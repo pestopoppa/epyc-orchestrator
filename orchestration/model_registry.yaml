@@ -1864,6 +1864,7 @@ server_mode:
       kv_kib_per_token_f16: 20.0
     chat_template_kwargs:
       enable_thinking: false
+      preserve_thinking: true
     chat_template_file: /mnt/raid0/llm/models/chat-templates/sha256/1443ea9ab4bb0a2663b1002a5d4baad970e9f0b2f42ca4ec12b4683838284551.jinja
     chat_template:
       provenance: epyc_built_terse_v1
@@ -2039,6 +2040,7 @@ server_mode:
     chat_template_kwargs:
       enable_thinking: true
       reasoning_effort: medium
+      preserve_thinking: true
     chat_template_file: /mnt/raid0/llm/models/chat-templates/sha256/1443ea9ab4bb0a2663b1002a5d4baad970e9f0b2f42ca4ec12b4683838284551.jinja
     chat_template:
       provenance: epyc_built_terse_v1
@@ -2107,6 +2109,7 @@ server_mode:
       kv_kib_per_token_f16_mtp_head_observed: 9.0
     chat_template_kwargs:
       enable_thinking: false
+      preserve_thinking: true
     model_role: qwen38_flash_next_ud_iq4xs_local
     chat_template:
       served_template_sha256: 12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce

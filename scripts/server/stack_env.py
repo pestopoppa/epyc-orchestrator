@@ -9,6 +9,7 @@ so existing call sites keep working.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, MutableMapping
 
 from src.roles import Role
@@ -340,12 +341,14 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
         2. LLVM-20 libomp prepended to LD_LIBRARY_PATH (canonical recipe)
         3. canonical OMP env stack (always applied)
         4. explicit base GGML_IQK override, if present, for v6 iqk A/B gates
-        5. registry recipe.env
+        5. declared chat-template preservation and registry recipe.env
         6. per-role override block (from v5 deployment draft)
 
     The per-role block is allowed to override OMP if it must, though no current
     role does so.
     """
+    from src.registry.registry_loader import chat_template_preservation_for_role
+
     # Keep parent-provided llama.cpp defaults from silently changing the argv
     # recipe (notably LLAMA_ARG_N_PARALLEL and KV-unified defaults).
     env: dict[str, str] = {
@@ -366,4 +369,13 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
         env["GGML_IQK"] = explicit_iqk
     env.update(recipe_env_for(role))
     env.update(_role_env_overrides(role))
+    # The pool launcher passes "worker" for every worker type, including those
+    # with distinct models. Only the launch role's own declaration applies here.
+    preserve = chat_template_preservation_for_role(role, inherit_host=False)
+    if preserve is not None:
+        key = "LLAMA_ARG_CHAT_TEMPLATE_KWARGS"
+        kwargs = json.loads(env.get(key, "{}"))
+        if "preserve_reasoning" not in kwargs:
+            kwargs.setdefault("preserve_thinking", preserve)
+        env[key] = json.dumps(kwargs)
     return env

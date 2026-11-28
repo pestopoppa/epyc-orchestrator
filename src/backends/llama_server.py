@@ -226,22 +226,40 @@ def _thinking_chat_lane(role_config: Any, request: Any) -> bool:
 def _chat_template_kwargs(role_config: Any, request: Any) -> dict[str, Any] | None:
     """The chat_template_kwargs for one /v1/chat/completions request.
 
-    J12: an explicit ``request.extra`` value wins; otherwise the role's registry default.
-    RI-23: a per-call override (``request.chat_template_kwargs``, set by
-    ``chat_completions_roles.thinking_off()``) is merged OVER that — a new dict, the
-    cached registry dict is never mutated. No override = exactly the pre-RI-23 value.
+    Legacy request kwargs replace the role's kwargs and typed per-call overrides
+    overlay them. Preservation follows the serving host unless the caller sets it,
+    independently of whether this generation is allowed to think.
     """
-    ctk = request.extra.get("chat_template_kwargs") if getattr(request, "extra", None) else None
-    if not ctk:
-        try:
-            from src.registry.registry_loader import chat_template_kwargs_for_role
-            ctk = chat_template_kwargs_for_role(getattr(request, "role", None) or role_config.name)
-        except Exception:
-            ctk = None
+    from src.registry.registry_loader import (
+        chat_template_kwargs_for_role,
+        chat_template_preservation_for_role,
+    )
+
+    role = getattr(request, "role", None) or getattr(role_config, "name", "")
+    explicit = request.extra.get("chat_template_kwargs") if getattr(request, "extra", None) else None
+    ctk = explicit or chat_template_kwargs_for_role(role)
     override = getattr(request, "chat_template_kwargs", None)
     if isinstance(override, dict) and override:
         ctk = {**(ctk or {}), **override}
-    return ctk
+    preserve = chat_template_preservation_for_role(role)
+    if preserve is None or (ctk and not isinstance(ctk, dict)):
+        return ctk
+
+    resolved = dict(ctk or {})
+    for source in (override, explicit):
+        if not isinstance(source, dict):
+            continue
+        if "preserve_thinking" in source:
+            if "preserve_reasoning" not in source:
+                resolved.pop("preserve_reasoning", None)
+            return resolved
+        if isinstance(source.get("preserve_reasoning"), bool):
+            # Use the template's native control too, so this overrides the
+            # launch default on templates that only read preserve_thinking.
+            resolved["preserve_thinking"] = source["preserve_reasoning"]
+            return resolved
+    resolved.setdefault("preserve_thinking", preserve)
+    return resolved
 
 
 def _response_text(response: Any) -> str:

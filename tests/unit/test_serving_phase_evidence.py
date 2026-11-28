@@ -192,6 +192,12 @@ def test_normal_eval_and_journal_observer_preserves_quality_goodput(tmp_path, mo
         "accepted_tasks_per_hour": 180.0,
     }
     assert result.details == before and event["paid_effort"] is None
+    assert (
+        event["evaluation_objective"]
+        == "minimize_paid_tokens_and_private_context_at_accepted_quality"
+    )
+    assert event["evaluation_constraints"] == ["accepted_output", "declared_task_deadline"]
+    assert event["private_context_export"] is None
     assert tower.observe_serving_phases(8, result)["decision"] == "insufficient_evidence"
     journal_dir = tmp_path / "journal"
     journal = ExperimentJournal(journal_dir, segment_snapshots=False)

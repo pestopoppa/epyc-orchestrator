@@ -409,7 +409,7 @@ def _receipt(row: dict) -> dict:
 
 
 def plan_serving_phase(report: dict, *, quality_goodput: dict | None = None) -> dict:
-    """Choose an investigation to test with equal-quality accepted tasks per hour."""
+    """Choose an investigation under the local-first paid-token/privacy objective."""
     rows = report["requests"]
     prefill = sorted(
         (r for r in rows if r["classification"] == "fresh_prefill_dominated"),
@@ -440,7 +440,10 @@ def plan_serving_phase(report: dict, *, quality_goodput: dict | None = None) -> 
         "reason_counts": reasons_by_count,
         "evidence_receipts": [_receipt(r) for r in prefill[:3]] or [_receipt(r) for r in rows[:3]],
         "matched_decode_evidence": decode,
-        "evaluation_objective": "accepted_tasks_per_hour_at_equal_quality",
+        "evaluation_objective": "minimize_paid_tokens_and_private_context_at_accepted_quality",
+        "evaluation_constraints": ["accepted_output", "declared_task_deadline"],
+        "reference_metrics": ["accepted_tasks_per_hour", "elapsed_seconds"],
         "quality_qualified_goodput": quality_goodput,
         "paid_effort": None,
+        "private_context_export": None,
     }

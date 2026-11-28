@@ -54,6 +54,85 @@ def server_config():
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("role", "extra_kwargs", "override", "expected"),
+    [
+        ("frontdoor", None, None, {"enable_thinking": False, "preserve_thinking": True}),
+        (
+            "architect_general",
+            {"enable_thinking": False, "reasoning_effort": "low"},
+            None,
+            {"enable_thinking": False, "reasoning_effort": "low", "preserve_thinking": True},
+        ),
+        (
+            "worker_general",
+            {"enable_thinking": False},
+            None,
+            {"enable_thinking": False, "preserve_thinking": True},
+        ),
+        (
+            "architect_general",
+            {"enable_thinking": False, "preserve_thinking": False},
+            None,
+            {"enable_thinking": False, "preserve_thinking": False},
+        ),
+        (
+            "architect_critic",
+            None,
+            {"enable_thinking": False, "preserve_thinking": False},
+            {"enable_thinking": False, "reasoning_effort": "medium", "preserve_thinking": False},
+        ),
+        (
+            "architect_general",
+            None,
+            {"preserve_reasoning": False},
+            {"enable_thinking": False, "preserve_reasoning": False, "preserve_thinking": False},
+        ),
+        ("worker_vision", None, None, None),
+    ],
+)
+def test_chat_preservation_wire_kwargs(role_config, stream, role, extra_kwargs, override, expected):
+    backend = LlamaServerBackend(
+        config=ServerConfig(base_url="http://test:8080", use_chat_completions=True)
+    )
+    request = InferenceRequest(
+        role=role,
+        prompt="continue",
+        chat_template_kwargs=override,
+    )
+    if extra_kwargs is not None:
+        request.extra = {"chat_template_kwargs": extra_kwargs}
+    captured = []
+
+    def reply(http_request):
+        assert http_request.url.path == "/v1/chat/completions"
+        captured.append(json.loads(http_request.content))
+        if stream:
+            return httpx.Response(
+                200,
+                text='data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n",
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    with (
+        httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as client,
+        patch.object(backend, "client", client),
+    ):
+        if stream:
+            result = backend.infer_stream_text(role_config, request)
+        else:
+            result = backend.infer(role_config, request)
+    assert result.success
+    assert len(captured) == 1
+    assert captured[0].get("chat_template_kwargs") == expected
+    assert getattr(request, "extra", {}).get("chat_template_kwargs") == extra_kwargs
+    assert request.chat_template_kwargs == override
+
+
 class TestServerConfig:
     """Tests for ServerConfig dataclass."""
 
@@ -671,7 +750,10 @@ class TestLlamaServerBackend:
         assert result.success is True
         assert result.output == "OK"
         assert captured_payload["stream"] is True
-        assert captured_payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert captured_payload["chat_template_kwargs"] == {
+            "enable_thinking": False,
+            "preserve_thinking": True,
+        }
 
     def test_chat_completions_stream_without_counts_stays_unknown(self, role_config):
         """Text chunks cannot supply token usage when the server omits it."""
@@ -1358,7 +1440,7 @@ class TestChatCompletionsSchemaForwarding:
         keys — the same set built before this change (TD-21.0) existed.
         """
         backend = self._backend()
-        request = InferenceRequest(role="worker_general", prompt="hi", n_tokens=16)
+        request = InferenceRequest(role=role_config.name, prompt="hi", n_tokens=16)
         captured = {}
 
         def _post(_path, json=None, timeout=None):

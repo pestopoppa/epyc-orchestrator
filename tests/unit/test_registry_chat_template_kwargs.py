@@ -22,10 +22,15 @@ def test_chat_template_kwargs_for_role_reads_server_mode():
     # process in the master registry — the 27B's thinking-on declaration now sits
     # under architect_critic, and architect_general (Flash-Next, :8074) carries
     # Flash-Next's own enable_thinking=false (its critic-era declaration).
-    assert rl.chat_template_kwargs_for_role("frontdoor") == {"enable_thinking": False}
+    assert rl.chat_template_kwargs_for_role("frontdoor") == {
+        "enable_thinking": False,
+        "preserve_thinking": True,
+    }
     assert rl.chat_template_kwargs_for_role("coder_escalation") == _ARCHITECT_THINKING
-    assert rl.chat_template_kwargs_for_role("architect_critic") == _ARCHITECT_THINKING
-    # INF-86: unpinned (GGUF-embedded template) thinking host gets preserve_thinking.
+    assert rl.chat_template_kwargs_for_role("architect_critic") == {
+        **_ARCHITECT_THINKING,
+        "preserve_thinking": True,
+    }
     assert rl.chat_template_kwargs_for_role("architect_general") == {
         "enable_thinking": False,
         "preserve_thinking": True,
@@ -75,27 +80,21 @@ def test_alias_thinking_kwarg_agrees_with_its_host():
     assert checked, "no alias with a thinking kwarg found: the guard would be vacuous"
 
 
-def test_preserve_thinking_only_on_unpinned_thinking_hosts():
-    """INF-86: roles served by the terse-pinned template are untouched; unpinned
-    thinking-capable hosts get preserve_thinking=true; no registry dict is mutated."""
-    loader = rl.RegistryLoader(validate_paths=False)
-    sm = loader._raw["server_mode"]
-    by_host = rl.serving_host_by_role(sm)
-    seen_pinned = seen_unpinned = 0
-    for role, cfg in sm.items():
-        raw = cfg.get("chat_template_kwargs") if isinstance(cfg, dict) else None
-        if not raw or "enable_thinking" not in raw:
-            continue
-        pinned = bool(sm[by_host.get(role, role)].get("chat_template_file"))
-        got = loader.get_role_chat_template_kwargs(role)
-        if pinned:
-            seen_pinned += 1
-            assert "preserve_thinking" not in got, role
-        else:
-            seen_unpinned += 1
-            assert got["preserve_thinking"] is True, role
-        assert "preserve_thinking" not in raw, "registry dict mutated"
-    assert seen_pinned and seen_unpinned
+def test_preservation_follows_supported_templates_and_their_aliases():
+    for role in (
+        "frontdoor",
+        "worker",
+        "worker_general",
+        "worker_summarize",
+        "architect_critic",
+        "coder_escalation",
+        "ingest_long_context",
+        "architect_general",
+    ):
+        assert rl.chat_template_preservation_for_role(role) is True, role
+    assert rl.chat_template_preservation_for_role("worker_vision") is None
+    assert rl.chat_template_preservation_for_role("nonexistent_role_xyz") is None
+    assert rl.chat_template_preservation_for_role("worker", inherit_host=False) is None
 
 
 def test_explicit_preserve_thinking_wins():

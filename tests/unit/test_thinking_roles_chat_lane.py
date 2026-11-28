@@ -28,7 +28,7 @@ from src import chat_completions_roles as cc
 from src.features import get_features, reset_features, set_features
 
 THINKING_ROLES = {"architect_critic", "coder_escalation", "ingest_long_context"}
-REGISTRY_CTK = {"enable_thinking": True, "reasoning_effort": "medium"}
+REGISTRY_CTK = {"enable_thinking": True, "reasoning_effort": "medium", "preserve_thinking": True}
 
 
 @pytest.fixture(autouse=True)
@@ -247,6 +247,7 @@ def test_per_call_override_merges_over_registry_kwargs(role_config, flag_on, thi
     assert captured["payload"]["chat_template_kwargs"] == {
         "enable_thinking": False,
         "reasoning_effort": "medium",
+        "preserve_thinking": True,
     }
     assert registry_ctk == REGISTRY_CTK  # cached registry dict never mutated
     assert result.reasoning_content is None

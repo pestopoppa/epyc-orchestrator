@@ -1024,6 +1024,29 @@ def chat_template_kwargs_for_role(role_name: str) -> dict[str, Any] | None:
         return None
 
 
+def chat_template_preservation_for_role(role_name: str, *, inherit_host: bool = True) -> bool | None:
+    """Read the declared preservation control, optionally following serving aliases."""
+    if _CTK_LOADER is None:
+        chat_template_kwargs_for_role(role_name)
+    if _CTK_LOADER is None:
+        return None
+    server_mode = _CTK_LOADER._raw.get("server_mode")
+    if not isinstance(server_mode, dict):
+        return None
+    names = (role_name,)
+    if inherit_host:
+        host = serving_host_by_role(server_mode).get(role_name)
+        if host and host != role_name:
+            names += (host,)
+    for name in names:
+        row = server_mode.get(name)
+        kwargs = row.get("chat_template_kwargs") if isinstance(row, dict) else None
+        preserve = kwargs.get("preserve_thinking") if isinstance(kwargs, dict) else None
+        if isinstance(preserve, bool):
+            return preserve
+    return None
+
+
 # ── Serving-host resolution (server_mode) ────────────────────────────
 # A role either owns a llama-server process (a `server_mode` row without
 # `alias_of`) or rides one: it is listed in a host row's `shared_with`, or it

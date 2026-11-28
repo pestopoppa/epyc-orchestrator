@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -19,6 +20,28 @@ def test_canonical_omp_env_applied_to_every_role() -> None:
     env = build_launch_env("frontdoor", base_env={})
     for key, value in _CANONICAL_OMP_ENV.items():
         assert env[key] == value
+
+
+def test_launch_preservation_default_is_scoped_to_supported_templates() -> None:
+    key = "LLAMA_ARG_CHAT_TEMPLATE_KWARGS"
+    ambient = {key: '{"preserve_thinking":false}'}
+    for role in ("frontdoor", "architect_critic", "architect_general"):
+        assert json.loads(build_launch_env(role, ambient)[key]) == {"preserve_thinking": True}
+    for role in ("worker", "worker_vision", "embedder"):
+        assert key not in build_launch_env(role, ambient)
+
+
+def test_launch_recipe_can_override_preservation(monkeypatch) -> None:
+    key = "LLAMA_ARG_CHAT_TEMPLATE_KWARGS"
+    for kwargs, expected in (
+        ({"enable_thinking": False}, {"enable_thinking": False, "preserve_thinking": True}),
+        ({"preserve_thinking": False}, {"preserve_thinking": False}),
+        ({"preserve_reasoning": False}, {"preserve_reasoning": False}),
+    ):
+        monkeypatch.setattr(
+            "scripts.server.stack_env.recipe_env_for", lambda role: {key: json.dumps(kwargs)}
+        )
+        assert json.loads(build_launch_env("frontdoor")[key]) == expected
 
 
 def test_llvm20_libdir_prepended_when_missing() -> None:
