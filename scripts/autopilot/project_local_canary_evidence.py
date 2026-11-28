@@ -13,6 +13,9 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT_COMMIT = "06b010e1361768b7d1d65b83cb4428df28a0d1c3"
+FRESH_VISION_COMMIT = "108c6e64e19cb3913c6e133b09eb83089c0f12a2"
+FRESH_VISION = "artifacts/analysis/ap-local-driving-pilot"
+FRESH_VISION_TASK = "AP-FRESH-VISION-DIMENSIONS"
 A3B = "artifacts/analysis/taskflow-harness-revalidation-20261126/final-20261127"
 REPEAT = "artifacts/analysis/27b-q38fn-full-tools-repeat-20261127"
 A3B_ACCOUNTING = f"{A3B}/paid-final-40/ACCOUNTING.json.gz"
@@ -52,8 +55,8 @@ def _json(path: Path) -> dict:
     return json.loads(path.read_bytes())
 
 
-def _pinned(path: str, payload: bytes) -> str:
-    return f"epyc-root@{ROOT_COMMIT}:{path}#sha256={hashlib.sha256(payload).hexdigest()}"
+def _pinned(path: str, payload: bytes, commit: str = ROOT_COMMIT) -> str:
+    return f"epyc-root@{commit}:{path}#sha256={hashlib.sha256(payload).hexdigest()}"
 
 
 def _repeat_input(root: Path, name: str) -> tuple[dict, str]:
@@ -393,6 +396,114 @@ def project_repeat(root: Path, bundle: dict) -> None:
         }
 
 
+def project_fresh_vision(root: Path, bundle: dict) -> None:
+    qualification_path = f"{FRESH_VISION}/cases/qualification.json"
+    qualification_bytes = (root / qualification_path).read_bytes()
+    case = json.loads(qualification_bytes)["fresh_cases"][FRESH_VISION_TASK]
+    bundle["sources"]["fresh_vision_qualification"] = _pinned(
+        qualification_path, qualification_bytes, FRESH_VISION_COMMIT
+    )
+    bundle["tasks"][FRESH_VISION_TASK] = "implementation"
+    context = "q38fn-c22-cpu-0-71-single-slot"
+    bundle["serving_contexts"][context] = {
+        "slots": 1,
+        "context_per_slot": 131072,
+        "draft": "shared MTP depth four",
+        "placement": "CPU 0–71; memory nodes 0–2",
+    }
+
+    for name in ("stock", "patch-first"):
+        source = f"{FRESH_VISION}/arms/vision-{name}.json"
+        payload = (root / source).read_bytes()
+        arm = json.loads(payload)
+        quality = arm["quality"]
+        review_path = f"{FRESH_VISION}/{quality['source_review_file']}"
+        review_bytes = (root / review_path).read_bytes()
+        review = json.loads(review_bytes)
+        native = arm["native"]
+        if (
+            arm["task"] != FRESH_VISION_TASK
+            or arm["arm"] != name
+            or arm["held"]
+            or arm["final"]["verdict"] != "verified"
+            or quality["dispatcher_verdict"] != "verified"
+            or quality["owner_grade"] != "pass"
+            or quality["check_codes"] != [0, 0]
+            or review["decision"] != "accept"
+            or review["case"] != FRESH_VISION_TASK
+            or review["arm"] != name
+            or review["baseline"] != case["baseline_commit"]
+            or quality["patch_sha256"] != review["candidate_patch_sha256"]
+            or hashlib.sha256(review_bytes).hexdigest() != quality["source_review_sha256"]
+            or arm["source"]["original_source_commit"] != case["original_source_revision"]
+            or arm["source"]["scoped_path_count"] != 1
+            or native["source_commit"] != BUILD
+            or native["claim_cpus"] != list(range(72))
+            or native["ready_model_alias"] != "qwen38_flash_next_ud_iq4xs_local"
+        ):
+            raise ValueError(f"fresh vision {name} lost its acceptance or scope binding")
+
+        arm_id = f"fresh-vision:{name}"
+        source_ref = _pinned(source, payload, FRESH_VISION_COMMIT)
+        owner_ref = _pinned(review_path, review_bytes, FRESH_VISION_COMMIT)
+        worker = arm["phases"]["worker"]
+        guidance = ["detailed owner brief"]
+        if arm["arm_guidance"]["delivered"]:
+            guidance.append("patch-first instruction delivered; exact action order unverified")
+        bundle["phases"][arm_id] = {
+            "source": source_ref,
+            "profile": name,
+            "sampling": {"seed": 223355},
+            "thinking": False,
+            "fresh_session": arm["custody"]["fresh_session"],
+            "task_spec_sha256": case["task_sha256"],
+            "wall_budget_s": arm["local_deadline_s"],
+            "primary_token_cap": None,
+            "chain_token_budget": 120000,
+            "worker_wall_s": arm["wall_s"],
+            "generated_known": worker["output_observed"],
+            "generation_unknown_receipts": worker["generation_unknown"],
+            "worker_status": quality["dispatcher_verdict"],
+            "censored": False,
+            "checks": ["pass", "pass"],
+            "qualified_check": "pass",
+            "qualified_check_evidence": owner_ref,
+            "guidance": guidance,
+        }
+        bundle["observations"][arm_id] = {
+            "task": FRESH_VISION_TASK,
+            "brief": "detailed",
+            "source": source_ref,
+            "model_id": MODEL_IDS["q38fn"],
+            "device": "cpu",
+            "build": BUILD,
+            "serving_context": context,
+            "tool_profile": "opencode-2.2.5-full",
+            "branch": f"fresh-vision-{name}",
+            "phases": [arm_id],
+            "paid_calls": [],
+            "paid_calls_complete": False,
+            "owner": "accepted",
+            "owner_evidence": owner_ref,
+            "task_deadline_s": arm["operational_deadline_s"],
+            "task_elapsed_s": arm["custody"]["launch_to_source_review_s"],
+            "route_hint": True,
+            "trusted_task_checks": {
+                "task_sha256": case["task_sha256"],
+                "source_revision": case["original_source_revision"],
+                "validator_sha256": quality["validator_sha256"],
+                "required_surfaces": [
+                    "one_pixel_axes",
+                    "proportional_lanczos_resize",
+                    "original_and_resized_diagnostic",
+                    "in_limit_identity",
+                    "rgb_conversion",
+                    "analyzer_entry",
+                ],
+            },
+        }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="EPYC root checkout with the committed evidence")
@@ -444,6 +555,7 @@ def main() -> None:
     }
     project_a3b(args.root, args.archived_runtime_parent, bundle)
     project_repeat(args.root, bundle)
+    project_fresh_vision(args.root, bundle)
     print("{")
     for index, (key, value) in enumerate(bundle.items()):
         if index:
