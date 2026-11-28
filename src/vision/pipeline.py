@@ -266,11 +266,18 @@ class VisionPipeline:
             image = image.convert("RGB")
 
         # Check dimensions and resize if needed
+        original_size = image.size
         if max(image.size) > MAX_IMAGE_DIMENSION:
             ratio = MAX_IMAGE_DIMENSION / max(image.size)
-            new_size = (int(image.width * ratio), int(image.height * ratio))
+            new_size = (
+                max(1, int(image.width * ratio)),
+                max(1, int(image.height * ratio)),
+            )
             image = image.resize(new_size, Image.Resampling.LANCZOS)
-            error = f"Image resized from {image.size} to fit {MAX_IMAGE_DIMENSION}px limit"
+            error = (
+                f"Image resized from {original_size} to {image.size} "
+                f"to fit {MAX_IMAGE_DIMENSION}px limit"
+            )
 
         return image, error
 

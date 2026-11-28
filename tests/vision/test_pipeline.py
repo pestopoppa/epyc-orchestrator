@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 from PIL import Image
 
+from src.vision.config import MAX_IMAGE_DIMENSION
 from src.vision.models import AnalyzerType, AnalyzeResult
 from src.vision.pipeline import VisionPipeline, get_pipeline
 
@@ -119,6 +120,25 @@ class TestVisionPipeline:
 
         assert max(processed.size) <= 4096
         assert error is not None  # Should have warning about resize
+
+    @pytest.mark.parametrize("vertical", [False, True], ids=["horizontal", "vertical"])
+    def test_analyze_preserves_single_pixel_minor_axis(self, vertical):
+        original_size = (MAX_IMAGE_DIMENSION * 2, 1)
+        resized_size = (MAX_IMAGE_DIMENSION, 1)
+        if vertical:
+            original_size = original_size[::-1]
+            resized_size = resized_size[::-1]
+
+        pipeline = VisionPipeline()
+        pipeline.initialize([AnalyzerType.EXIF_EXTRACT])
+        result = pipeline.analyze(
+            image=Image.new("L", original_size),
+            analyzers=[AnalyzerType.EXIF_EXTRACT],
+            store_results=False,
+        )
+
+        assert result.exif is not None
+        assert (result.exif.width, result.exif.height) == resized_size
 
     def test_compute_hash(self, sample_image_path):
         """Test file hashing for deduplication."""
