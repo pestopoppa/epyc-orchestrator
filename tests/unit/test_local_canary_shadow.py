@@ -110,13 +110,81 @@ def test_cli_protects_default_card_from_shadow_output(tmp_path):
 
 def test_replays_current_descriptors_and_full_repeat_matrix(evidence, report, tmp_path):
     assert set(report["observation_counts_by_model"]) == MODEL_IDS
-    assert len(evidence.phases) == 109
-    assert len(report["observations"]) == 78
+    assert len(evidence.phases) == 111
+    assert len(report["observations"]) == 80
     assert sum(row["branch"] == "initial" for row in report["observations"].values()) == 28
     missing = tmp_path / "missing_descriptors.yaml"
     missing.write_text("descriptor_version: 3\nmodels: []\n")
     with pytest.raises(ValueError, match="absent from compiled descriptors"):
         build_shadow_report(missing, evidence)
+
+
+def test_exact_vision_retains_two_accepted_arms_and_requires_its_original_checks(evidence, report):
+    key = "fresh-vision:patch-first"
+    binding = evidence.observations[key].trusted_task_checks
+    options = {
+        "task": "AP-FRESH-VISION-DIMENSIONS",
+        "compatible_serving_contexts": ["q38fn-c22-cpu-0-71-single-slot"],
+    }
+    plan = shadow_plan(evidence, _scenario(**options, trusted_task_checks=binding), MODEL_IDS)
+    assert plan["action"] == "local_first"
+    assert set(plan["preferred_hints"]) == {key, "fresh-vision:stock"}
+    assert plan["historical_main_only"] is None
+    row = report["observations"][key]
+    assert row["accepted_by_deadline"] is True
+    assert row["task_elapsed_s"] == 166.064
+    assert row["paid"]["usage"]["output_tokens"]["total"] is None
+    for checks in (None, binding.model_copy(update={"source_revision": "0" * 40})):
+        plan = shadow_plan(evidence, _scenario(**options, trusted_task_checks=checks), MODEL_IDS)
+        assert plan["preferred_hints"] == []
+
+
+def test_similar_vision_hint_is_advisory_and_requires_fresh_complete_owner_checks(evidence):
+    key = "fresh-vision:patch-first"
+    binding = evidence.observations[key].trusted_task_checks
+    checks = binding.model_copy(update={"task_sha256": "1" * 64, "source_revision": "2" * 40})
+    options = {
+        "task": "NEW-NARROW-RESIZE-TASK",
+        "vision_geometry_advisory": "oversized-single-pixel-axes",
+        "trusted_task_checks": checks,
+        "compatible_serving_contexts": ["q38fn-c22-cpu-0-71-single-slot"],
+    }
+    plan = shadow_plan(evidence, _scenario(**options), MODEL_IDS)
+    assert plan["evidence_match"] == "vision_geometry_advisory"
+    assert plan["action"] == "local_first"
+    assert set(plan["preferred_hints"]) == {key, "fresh-vision:stock"}
+    assert set(plan["fresh_owner_checks_required"]["required_surfaces"]) == set(
+        binding.required_surfaces
+    )
+    negatives = (
+        {"trusted_task_checks": None},
+        {"trusted_task_checks": binding},
+        {
+            "trusted_task_checks": checks.model_copy(
+                update={"required_surfaces": ["one_pixel_axes"]}
+            )
+        },
+        {"compatible_serving_contexts": None},
+        {"compatible_serving_contexts": ["q38fn-cpu"]},
+        {"vision_geometry_advisory": None},
+        {
+            "vision_geometry_advisory": None,
+            "task_analogy": {
+                "reference_task": "AP-FRESH-VISION-DIMENSIONS",
+                "basis": "general vision",
+                "exploratory": True,
+            },
+        },
+    )
+    for overrides in negatives:
+        plan = shadow_plan(evidence, _scenario(**(options | overrides)), MODEL_IDS)
+        assert plan["preferred_hints"] == []
+        assert plan["action"] == "owner_fallback"
+
+    rejected = evidence.model_copy(deep=True)
+    rejected.phases[key].qualified_check = "fail"
+    plan = shadow_plan(rejected, _scenario(**options), MODEL_IDS)
+    assert plan["preferred_hints"] == ["fresh-vision:stock"]
 
 
 def test_historical_costs_and_scope_are_preserved(report):

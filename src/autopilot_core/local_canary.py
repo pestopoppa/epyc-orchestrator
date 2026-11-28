@@ -13,6 +13,8 @@ from src.registry.model_descriptors import load_yaml_mapping
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 PositiveSeconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Count = Annotated[int, Field(ge=0)]
+SHA256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+FRESH_VISION_TASK = "AP-FRESH-VISION-DIMENSIONS"
 Scope = Literal["none", "diagnostic", "review_bundle", "full_context"]
 Verdict = Literal["accepted", "rejected", "unresolved"]
 Check = Literal["pass", "fail", "unknown"]
@@ -93,6 +95,13 @@ class Phase(Record):
         return self.qualified_check or (self.checks[-1] if self.checks else "unknown")
 
 
+class TrustedTaskChecks(Record):
+    task_sha256: SHA256
+    source_revision: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+    validator_sha256: dict[str, SHA256] = Field(min_length=1)
+    required_surfaces: list[str] = Field(min_length=1)
+
+
 class Observation(Record):
     task: str
     brief: Brief
@@ -114,6 +123,7 @@ class Observation(Record):
     task_elapsed_s: Seconds | None = None
     route_hint: bool = False
     generic_execution_guidance: bool = False
+    trusted_task_checks: TrustedTaskChecks | None = None
 
 
 class Baseline(Record):
@@ -209,11 +219,19 @@ class ShadowScenario(Record):
     actionable_local_diagnostic: bool = False
     paid_help_budgeted: bool = False
     packet: DiagnosticPacket | None = None
+    trusted_task_checks: TrustedTaskChecks | None = None
+    vision_geometry_advisory: Literal["oversized-single-pixel-axes"] | None = None
 
     @model_validator(mode="after")
     def check_analogy(self) -> ShadowScenario:
         if self.task_analogy is not None and self.task_analogy.reference_task == self.task:
             raise ValueError("task analogy must use a distinct reference task")
+        if self.vision_geometry_advisory and (
+            self.task_analogy is not None or self.task == FRESH_VISION_TASK
+        ):
+            raise ValueError(
+                "vision geometry advisories apply to distinct tasks without another analogy"
+            )
         return self
 
 
@@ -305,7 +323,10 @@ def shadow_plan(
 ) -> dict:
     """Use comparable local hints inside the declared deadline and privacy boundary."""
     analogy = scenario.task_analogy
-    reference_task = analogy.reference_task if analogy else scenario.task
+    advisory = scenario.vision_geometry_advisory
+    reference_task = (
+        FRESH_VISION_TASK if advisory else (analogy.reference_task if analogy else scenario.task)
+    )
     if analogy is not None and reference_task not in evidence.tasks:
         raise ValueError(f"unknown historical analogy task: {reference_task}")
     hints = {}
@@ -329,6 +350,31 @@ def shadow_plan(
             or not _candidate_accepted(evidence, row)
         ):
             continue
+        trusted = row.trusted_task_checks
+        requested = scenario.trusted_task_checks
+        if trusted is not None or advisory:
+            if (
+                trusted is None
+                or requested is None
+                or analogy is not None
+                or not scenario.constrained
+                or not scenario.deterministic_acceptance
+                or scenario.compatible_serving_contexts is None
+                or phase.task_spec_sha256 != trusted.task_sha256
+                or phase.qualified_check != "pass"
+                or "fail" in phase.checks
+                or row.task_deadline_s is None
+                or scenario.deadline_s < row.task_deadline_s
+                or _deadline_status(row, phase.worker_wall_s) != "met"
+            ):
+                continue
+            if advisory:
+                if requested.task_sha256 == trusted.task_sha256 or not (
+                    set(trusted.required_surfaces) <= set(requested.required_surfaces)
+                ):
+                    continue
+            elif requested != trusted:
+                continue
         costs = paid_costs(evidence, row.paid_calls, complete=row.paid_calls_complete)
         hints[row_id] = {
             "model_id": row.model_id,
@@ -341,6 +387,9 @@ def shadow_plan(
             "warnings_delivered": phase.warnings_delivered,
             "phase_budget_s": phase.wall_budget_s,
             "historical_cost_objective": _objective(costs),
+            "trusted_task_checks": (
+                row.trusted_task_checks.model_dump() if row.trusted_task_checks else None
+            ),
         }
     objectives = {
         row_id: hint["historical_cost_objective"]
@@ -366,7 +415,13 @@ def shadow_plan(
         "mode": "shadow",
         "task": scenario.task,
         "local_execution_context": scenario.local_execution_context,
-        "evidence_match": "analogy" if analogy else "exact_task",
+        "evidence_match": "vision_geometry_advisory"
+        if advisory
+        else ("analogy" if analogy else "exact_task"),
+        "vision_geometry_advisory": advisory,
+        "fresh_owner_checks_required": scenario.trusted_task_checks.model_dump()
+        if advisory and hints and scenario.trusted_task_checks
+        else None,
         "task_analogy": analogy.model_dump() if analogy else None,
         "action": _next_action(scenario, bool(hints)),
         "deadline": {
