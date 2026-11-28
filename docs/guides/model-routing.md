@@ -105,6 +105,38 @@ Mode-advantage signal is strongest on these suites (30B frontdoor <50%, speciali
 
 See [Chapter 15](../chapters/15-memrl-system.md) for MemRL architecture details.
 
+## Shadow advisory for oversized one-pixel images
+
+The local canary report can suggest Q38FN CPU with thinking off for a scoped
+task that downsizes oversized images with a one-pixel axis. It draws on two
+independent acceptances of the same vision fixture using C22, CPUs 0–71, and
+one slot. Both arms remain visible. The new task still needs its own owner
+acceptance, and its paid and private-context costs need fresh receipts.
+
+Copy the [example scenario](../../orchestration/examples/vision_geometry_shadow_advisory.json)
+to `scenario.json`. Replace the example task ID, source revision, task digest,
+and validator filenames and digests with the values from the new approved
+task packet. The repeated-digit digests in the example are placeholders.
+Confirm the listed serving context and declared time budgets fit the new run.
+
+Run this command from the orchestrator checkout.
+
+```bash
+python scripts/autopilot/gen_system_card.py --local-canary-shadow --local-canary-scenario scenario.json
+```
+
+The JSON plan labels the evidence match `vision_geometry_advisory` and lists
+the task's required owner checks. Include these six surfaces in that task's
+owner-check inventory and require passing checks covering each surface before
+acceptance.
+
+- `one_pixel_axes`
+- `proportional_lanczos_resize`
+- `original_and_resized_diagnostic`
+- `in_limit_identity`
+- `rgb_conversion`
+- `analyzer_entry`
+
 ---
 
 *See [MODELS.md](../reference/models/MODELS.md) for detailed model specifications.*
