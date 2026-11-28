@@ -151,6 +151,33 @@ class TestVisionAnalyzeEndpoint:
 
         assert response.status_code == 200
 
+    def test_analyze_reports_original_and_resized_dimensions(self, test_client, tmp_path):
+        from PIL import Image
+        from src.api.dependencies import dep_vision_pipeline
+        from src.vision.config import MAX_IMAGE_DIMENSION
+        from src.vision.pipeline import VisionPipeline
+
+        original_size = (MAX_IMAGE_DIMENSION * 2, 32)
+        resized_size = (MAX_IMAGE_DIMENSION, 16)
+        image_path = tmp_path / "oversized.png"
+        Image.new("RGB", original_size).save(image_path)
+        test_client.app.dependency_overrides[dep_vision_pipeline] = VisionPipeline
+
+        response = test_client.post(
+            "/v1/vision/analyze",
+            json={
+                "image_path": str(image_path),
+                "analyzers": ["exif_extract"],
+                "store_results": False,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["errors"] == [
+            f"Image resized from {original_size} to {resized_size} "
+            f"to fit {MAX_IMAGE_DIMENSION}px limit"
+        ]
+
 
 class TestBatchEndpoint:
     """Tests for /v1/vision/batch endpoint."""
