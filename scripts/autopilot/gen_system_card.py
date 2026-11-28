@@ -358,7 +358,43 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--stdout", action="store_true")
+    parser.add_argument(
+        "--local-canary-shadow",
+        action="store_true",
+        help="Replay saved local canaries as JSON on stdout",
+    )
+    parser.add_argument("--local-canary-evidence", type=Path)
+    parser.add_argument("--local-canary-scenario", type=Path)
     args = parser.parse_args(argv)
+
+    if args.local_canary_shadow:
+        if args.check or args.output is not None:
+            parser.error("the local canary shadow report only writes to stdout")
+        from src.autopilot_core.local_canary import (
+            CanaryEvidence,
+            ShadowScenario,
+            build_shadow_report,
+        )
+
+        evidence_path = args.local_canary_evidence or (
+            args.root / "orchestration" / "local_canary_evidence.json"
+        )
+        try:
+            evidence = CanaryEvidence.model_validate_json(evidence_path.read_bytes())
+            scenario = (
+                ShadowScenario.model_validate_json(args.local_canary_scenario.read_bytes())
+                if args.local_canary_scenario
+                else None
+            )
+            report = build_shadow_report(
+                args.root / "orchestration" / "model_descriptors.yaml", evidence, scenario
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0
+    if args.local_canary_evidence or args.local_canary_scenario:
+        parser.error("canary evidence and scenario options require --local-canary-shadow")
 
     text = generate_system_card(args.root)
     output = args.output or (args.root / "scripts" / "autopilot" / "system_card.md")
