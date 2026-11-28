@@ -13,10 +13,11 @@ def test_parent_llama_defaults_do_not_change_declared_launch(role):
         "PATH": "/usr/bin",
         "LLAMA_ARG_N_PARALLEL": "64",
         "LLAMA_ARG_KV_UNIFIED": "0",
+        "LLAMA_ARG_CHAT_TEMPLATE_KWARGS": '{"preserve_thinking":false}',
         "LLAMA_ARG_FUTURE_FLAG": "unexpected",
     }
     env = build_launch_env(role, ambient)
-    assert not any(key.startswith("LLAMA_ARG_") for key in env)
+    assert env == build_launch_env(role, {"PATH": "/usr/bin"})
     assert env["PATH"] == ambient["PATH"]
     assert ambient["LLAMA_ARG_N_PARALLEL"] == "64"
 
