@@ -1,0 +1,28 @@
+{
+  "task": "EXAMPLE-NARROW-OVERSIZED-IMAGE-RESIZE",
+  "brief": "detailed",
+  "constrained": true,
+  "deterministic_acceptance": true,
+  "deadline_s": 4200,
+  "local_phase_budget_s": 3600,
+  "fallback_reserve_s": 600,
+  "available_devices": ["cpu"],
+  "compatible_serving_contexts": ["q38fn-c22-cpu-0-71-single-slot"],
+  "vision_geometry_advisory": "oversized-single-pixel-axes",
+  "trusted_task_checks": {
+    "task_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "source_revision": "2222222222222222222222222222222222222222",
+    "validator_sha256": {
+      "verify_resize_geometry.py": "3333333333333333333333333333333333333333333333333333333333333333",
+      "verify_vision_analyzer_entry.py": "4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "required_surfaces": [
+      "one_pixel_axes",
+      "proportional_lanczos_resize",
+      "original_and_resized_diagnostic",
+      "in_limit_identity",
+      "rgb_conversion",
+      "analyzer_entry"
+    ]
+  }
+}
