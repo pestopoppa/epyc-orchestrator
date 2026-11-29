@@ -69,6 +69,14 @@ class TestPolicyLayer:
 class TestResolvePolicyChain:
     """Tests for resolve_policy_chain()."""
 
+    def test_deny_all_cannot_be_reopened_by_a_later_layer(self):
+        all_tools = frozenset({"read_file", "inspect_paper_card"})
+        layers = [
+            PolicyLayer(name="deny-all", deny=frozenset({"group:all"})),
+            PolicyLayer(name="later-allow", allow=frozenset({"group:all"})),
+        ]
+        assert resolve_policy_chain(layers, all_tools) == frozenset()
+
     def test_empty_chain_allows_all(self):
         result = resolve_policy_chain([], ALL_TOOLS)
         assert result == ALL_TOOLS

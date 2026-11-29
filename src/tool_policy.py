@@ -107,6 +107,9 @@ class PolicyLayer:
         expanded_deny: set[str] = set()
         for item in self.deny:
             if item.startswith("group:"):
+                if item == "group:all":
+                    expanded_deny.update(all_tools)
+                    continue
                 group = TOOL_GROUPS.get(item, frozenset())
                 if not group:
                     logger.debug("Unknown tool group in deny: %s", item)
