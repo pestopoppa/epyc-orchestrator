@@ -10,7 +10,9 @@ so existing call sites keep working.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable, MutableMapping
+from pathlib import Path
 
 from src.roles import Role
 
@@ -333,6 +335,42 @@ def recipe_env_for(role: str) -> dict[str, str]:
     return dict(declared)
 
 
+def champion_kernel_profile_env_for(
+    role: str,
+    profile: str | None = None,
+    *,
+    registry_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Return opt-in champion candidate kernel_env for `role` from model_registry.yaml.
+
+    Only active when `profile` is passed explicitly or `EPYC_KERNEL_PROFILE` is set in
+    the environment (e.g. `EPYC_KERNEL_PROFILE=c24_tier1`). Returns `{}` by default so
+    frozen production `v10` launches remain byte-for-byte unchanged until cutover.
+    """
+    selected = profile if profile is not None else os.environ.get("EPYC_KERNEL_PROFILE", "").strip()
+    if not selected:
+        return {}
+    import yaml
+
+    path = Path(registry_path) if registry_path else (
+        Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+    )
+    if not path.is_file():
+        return {}
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    profiles = ((doc.get("champion_kernel_profiles") or {}).get("profiles") or {})
+    prof = profiles.get(selected)
+    if not isinstance(prof, dict):
+        raise ValueError(f"unknown champion kernel profile {selected!r}; valid: {sorted(profiles)}")
+    roles_cfg = prof.get("roles") or {}
+    normalized = _STACK_ENV_CANONICAL_ALIASES.get(role, str(Role.from_string(role) or role))
+    entry = roles_cfg.get(normalized) or roles_cfg.get(role) or {}
+    if isinstance(entry, dict) and entry.get("alias_of"):
+        entry = roles_cfg.get(entry["alias_of"], {})
+    declared = entry.get("env", {}) if isinstance(entry, dict) else {}
+    return {str(k): str(v) for k, v in declared.items()}
+
+
 def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Compose the full env dict for a llama-server launch.
 
@@ -369,6 +407,9 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
         env["GGML_IQK"] = explicit_iqk
     env.update(recipe_env_for(role))
     env.update(_role_env_overrides(role))
+    profile_name = (base_env or {}).get("EPYC_KERNEL_PROFILE") or os.environ.get("EPYC_KERNEL_PROFILE", "").strip()
+    if profile_name:
+        env.update(champion_kernel_profile_env_for(role, profile=profile_name))
     # The pool launcher passes "worker" for every worker type, including those
     # with distinct models. Only the launch role's own declaration applies here.
     preserve = chat_template_preservation_for_role(role, inherit_host=False)

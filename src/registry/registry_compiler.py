@@ -78,6 +78,7 @@ _KEEP_SECTIONS_FULL = (
     # for the spec recipe, one of them decorative, is how `ngram-mod` came to sit in
     # per-role `acceleration` blocks while the policy said otherwise.
     "speculative_decoding_policy",
+    "champion_kernel_profiles",
 )
 
 # Top-level master sections that are DELIBERATELY not carried into the lean output,
