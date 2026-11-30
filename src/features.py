@@ -476,6 +476,18 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # unconditionally refuses security/guardrail/containment callers. Default OFF in test and prod;
     # off = incumbent KNN/rules routing unchanged.
     FeatureSpec("venn_bilinear_head", False, False, "VENN_BILINEAR_HEAD", "MEMRL-VENN-BILINEAR-HEAD-1: advisory-only Venn rank-16 BilinearHead (49,153 params, store-offline AWR, <0.5 ms CPU, grouped-CV debiased-ECE calibration gate) over EmbeddingGemma-2 episodic rows; unconditionally refuses security/guardrail callers (default off)"),
+    # HARNESS-SHEPHERD-PERM-AND-CRO-1 (2026-11-30): Shepherd deterministic filesystem confinement
+    # (symlink/inode/hardlink/NFC-casefold disjoint-root validation & PermissionPlan, strictly outside
+    # neural routing, no BranchFS kernel >= 6.9 FOPEN_PASSTHROUGH required), network egress taint
+    # enforcement + commit-time carrier verification gate, and non-destructive retained-proposal patch
+    # staging with three-way merge apply & explicit conflict refusal in src/edit_transaction.py.
+    # Default OFF in test and prod; off = byte-identical legacy edit_transaction behavior.
+    FeatureSpec("shepherd_edit_confinement", False, False, "SHEPHERD_EDIT_CONFINEMENT", "HARNESS-SHEPHERD-PERM-AND-CRO-1: Shepherd deterministic filesystem confinement (symlink/inode/NFC-casefold disjoint-root validation, PermissionPlan outside neural routing), network egress taint + commit-time verification gate, and retained-proposal three-way merge staging in edit_transaction.py (default off)"),
+    # HARNESS-SHEPHERD-PERM-AND-CRO-1 (2026-11-30): CRO fix-set/guard-set counterfactual suffix replay
+    # and Tree-GRPO two-level fork-point credit assignment in src/trace/replay/driver.py without
+    # duplicating step_events.py storage. Default OFF in test and prod; off = byte-identical legacy
+    # ReplayDriver behavior.
+    FeatureSpec("cro_suffix_replay", False, False, "CRO_SUFFIX_REPLAY", "HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix-set/guard-set counterfactual suffix replay and Tree-GRPO two-level fork-point credit assignment in src/trace/replay/driver.py without duplicating step_events storage (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1046,6 +1058,8 @@ class Features:
     barter_slot_valuation: bool = False  # ORCH-BARTER-SLOT-VAL-1: <50 us whole-slot joint (ready, victim) valuation in PrefixRouter (default off)
     sag_citation_and_fts_expand: bool = False  # UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki anchor relocator + SAG2 1-hop FTS5 expansion in ms.search/ms.expand (default off)
     venn_bilinear_head: bool = False  # MEMRL-VENN-BILINEAR-HEAD-1: advisory-only Venn rank-16 BilinearHead over EmbeddingGemma-2 episodic rows; refuses security callers (default off)
+    shepherd_edit_confinement: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: Shepherd confinement, egress taint, commit verification & retained-proposal 3-way merge staging (default off)
+    cro_suffix_replay: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix/guard counterfactual suffix replay & Tree-GRPO fork-point credit assignment (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

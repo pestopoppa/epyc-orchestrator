@@ -64,6 +64,7 @@ flags:
   context_compression: baseline
   context_fold_digest: baseline
   credential_redaction: baseline
+  cro_suffix_replay: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
   deep_research_mode: baseline
@@ -171,6 +172,7 @@ flags:
   session_log_verbatim: baseline
   session_scratchpad: baseline
   session_token_budget: baseline
+  shepherd_edit_confinement: baseline
   side_effect_tracking: baseline
   skill_injection_scan: baseline
   skillbank: baseline
