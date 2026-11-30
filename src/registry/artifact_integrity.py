@@ -315,6 +315,9 @@ def verify_gguf_for_launch(
 _GGUF_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 _T_STRING, _T_ARRAY = 8, 9
 CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
+CHAT_TEMPLATE_PREFIX = "tokenizer.chat_template."
+_CHAT_TEMPLATE_KEY_B = CHAT_TEMPLATE_KEY.encode()
+_CHAT_TEMPLATE_PREFIX_B = CHAT_TEMPLATE_PREFIX.encode()
 _open = open  # test hook: a counting wrapper proves the tensor data is never read
 
 
@@ -342,11 +345,14 @@ def _skip_value(fh: BinaryIO, vtype: int) -> None:
         raise TemplatePinError("?", "gguf", "-", "-", f" (unknown GGUF value type {vtype})")
 
 
-def read_gguf_chat_template(gguf_path: str | Path) -> bytes | None:
-    """``tokenizer.chat_template`` bytes from the GGUF header, or None if the key is absent.
+def read_gguf_chat_templates(gguf_path: str | Path) -> dict[str, bytes]:
+    """Read ``tokenizer.chat_template`` AND every named ``tokenizer.chat_template.<name>`` from GGUF header.
 
     Reads the KV section only (never tensor data). GGUF v2/v3; anything else raises ``TemplatePinError``.
+    Returns a mapping keyed by exact GGUF KV key name (e.g. ``tokenizer.chat_template`` and
+    ``tokenizer.chat_template.systemone``).
     """
+    templates: dict[str, bytes] = {}
     with _open(gguf_path, "rb") as fh:
         if _read_exact(fh, 4) != b"GGUF":
             raise TemplatePinError("?", str(gguf_path), "-", "-", " (not a GGUF: bad magic)")
@@ -358,13 +364,32 @@ def read_gguf_chat_template(gguf_path: str | Path) -> bytes | None:
             (klen,) = struct.unpack("<Q", _read_exact(fh, 8))
             key = _read_exact(fh, klen)
             (vtype,) = struct.unpack("<I", _read_exact(fh, 4))
-            if key == CHAT_TEMPLATE_KEY.encode():
+            if key == _CHAT_TEMPLATE_KEY_B or key.startswith(_CHAT_TEMPLATE_PREFIX_B):
                 if vtype != _T_STRING:
-                    raise TemplatePinError("?", str(gguf_path), "-", "-", " (chat_template is not a string)")
+                    k_str = key.decode("utf-8", errors="replace")
+                    raise TemplatePinError("?", str(gguf_path), "-", "-", f" ({k_str} is not a string)")
                 (vlen,) = struct.unpack("<Q", _read_exact(fh, 8))
-                return _read_exact(fh, vlen)
-            _skip_value(fh, vtype)
-    return None
+                templates[key.decode("utf-8", errors="replace")] = _read_exact(fh, vlen)
+            else:
+                _skip_value(fh, vtype)
+    return templates
+
+
+def named_gguf_chat_templates(gguf_path: str | Path) -> dict[str, bytes]:
+    """Return only named ``tokenizer.chat_template.<name>`` entries keyed by short ``<name>``."""
+    return {
+        key[len(CHAT_TEMPLATE_PREFIX):]: data
+        for key, data in read_gguf_chat_templates(gguf_path).items()
+        if key.startswith(CHAT_TEMPLATE_PREFIX) and len(key) > len(CHAT_TEMPLATE_PREFIX)
+    }
+
+
+def read_gguf_chat_template(gguf_path: str | Path) -> bytes | None:
+    """``tokenizer.chat_template`` bytes from the GGUF header, or None if the key is absent.
+
+    Reads the KV section only (never tensor data). GGUF v2/v3; anything else raises ``TemplatePinError``.
+    """
+    return read_gguf_chat_templates(gguf_path).get(CHAT_TEMPLATE_KEY)
 
 
 def template_sha256(data: bytes) -> str:
@@ -450,6 +475,59 @@ def check_template_pin(role: str, data: bytes | None, source: str, pinned: str |
     return []
 
 
+def check_named_template_pins(
+    role: str,
+    named_templates: dict[str, bytes],
+    source: str,
+    pinned_named: dict[str, str] | None,
+    *,
+    strict: bool,
+) -> list[str]:
+    """Verify every named ``tokenizer.chat_template.<name>`` key in a GGUF against optional pins.
+
+    - A pinned named template whose digest mismatches (or is absent from the GGUF) ALWAYS raises
+      ``TemplatePinError``.
+    - An unpinned named template embedded in the GGUF emits a warning (or raises ``TemplatePinError``
+      when ``strict=True``) so grafted/adversarial named templates (e.g. ``.systemone``, ``.tool_use``)
+      cannot slip silently past SEC-ART-4.
+    """
+    pins = dict(pinned_named or {})
+    warnings: list[str] = []
+    seen_pin_keys: set[str] = set()
+    for name, data in sorted(named_templates.items()):
+        full_key = name if name.startswith(CHAT_TEMPLATE_PREFIX) else f"{CHAT_TEMPLATE_PREFIX}{name}"
+        short_name = full_key[len(CHAT_TEMPLATE_PREFIX):]
+        expected: str | None = None
+        if full_key in pins:
+            expected = pins[full_key]
+            seen_pin_keys.add(full_key)
+        elif short_name in pins:
+            expected = pins[short_name]
+            seen_pin_keys.add(short_name)
+        actual = template_sha256(data)
+        if expected is None:
+            msg = f"role {role!r} carries unpinned named template {full_key!r} ({source}, sha256={actual})"
+            if strict:
+                raise TemplatePinError(role, f"{source}[{full_key}]", "<none>", actual, " (strict: named pin required)")
+            warnings.append(msg)
+            continue
+        if actual != expected:
+            raise TemplatePinError(role, f"{source}[{full_key}]", expected, actual)
+    for k, expected in sorted(pins.items()):
+        if k not in seen_pin_keys:
+            full_key = k if k.startswith(CHAT_TEMPLATE_PREFIX) else f"{CHAT_TEMPLATE_PREFIX}{k}"
+            raise TemplatePinError(role, f"{source}[{full_key}]", expected, "<missing>")
+    return warnings
+
+
+def _named_template_pins_for_role(registry: dict[str, Any], role: str) -> dict[str, str] | None:
+    sm = (registry.get("server_mode") or {}).get(role)
+    raw = sm.get("named_template_sha256") if isinstance(sm, dict) else None
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
+    return None
+
+
 # ---------------------------------------------------------------- the launch funnel
 
 _MODEL_FLAGS = ("-m", "--model", "-md", "--model-draft", "--mmproj", "-mm")
@@ -464,6 +542,7 @@ def verify_launch_argv(
     registry: dict[str, Any] | None = None,
     ledger: Path | None = None,
     hasher: Callable[[str | Path], str] = sha256_file,
+    named_template_pins: dict[str, str] | None = None,
 ) -> list[str]:
     """Verify the artifacts a llama-server argv is about to load. Raises ``ArtifactIntegrityError``.
 
@@ -492,13 +571,29 @@ def verify_launch_argv(
                 continue
             warnings += verify_gguf_for_launch(real, pin, strict=pins_strict, ledger=ledger, hasher=hasher)
     if check_template and role:
+        tmpl_strict = strict_enabled(TEMPLATE_PINS_STRICT, reg)
         data, source = effective_template_bytes(argv)
-        warnings += check_template_pin(
-            role, data, source, template_pin, strict=strict_enabled(TEMPLATE_PINS_STRICT, reg)
-        )
+        warnings += check_template_pin(role, data, source, template_pin, strict=tmpl_strict)
         # Logged only (not returned): the date pin is advisory and must not change callers' warning handling.
         for w in check_date_pin(role, data, reg):
             log.warning("artifact integrity: %s", w)
+        # Also inspect any named `tokenizer.chat_template.<name>` keys in the GGUF header (when no
+        # `--chat-template-file` overrides embedded templates, or when named pins are explicitly declared).
+        model = argv_value(argv, "-m", "--model")
+        tfile = argv_value(argv, "--chat-template-file")
+        eff_named_pins = named_template_pins if named_template_pins is not None else _named_template_pins_for_role(reg, role)
+        if model and (not tfile or eff_named_pins):
+            try:
+                named = named_gguf_chat_templates(model)
+            except OSError as exc:
+                raise ArtifactIntegrityError(f"cannot read GGUF header {model}: {exc}") from exc
+            if named or eff_named_pins:
+                warnings += check_named_template_pins(
+                    role, named, f"gguf:{model}", eff_named_pins, strict=tmpl_strict
+                )
+                for _n, ndata in sorted(named.items()):
+                    for w in check_date_pin(role, ndata, reg):
+                        log.warning("artifact integrity: %s", w)
     for w in warnings:
         log.warning("artifact integrity: %s", w)
     return warnings
@@ -506,8 +601,10 @@ def verify_launch_argv(
 
 __all__ = [
     "ArtifactIntegrityError", "GgufPinError", "TemplatePinError", "GgufPin", "PINS_STRICT",
-    "TEMPLATE_PINS_STRICT", "strict_enabled", "load_registry", "pin_index", "sha256_file", "shard_paths",
+    "TEMPLATE_PINS_STRICT", "CHAT_TEMPLATE_KEY", "CHAT_TEMPLATE_PREFIX",
+    "strict_enabled", "load_registry", "pin_index", "sha256_file", "shard_paths",
     "stat_fingerprint", "load_ledger", "update_ledger", "register_gguf", "verify_gguf_for_launch",
-    "read_gguf_chat_template", "template_sha256", "effective_template_bytes", "check_template_pin",
+    "read_gguf_chat_template", "read_gguf_chat_templates", "named_gguf_chat_templates",
+    "template_sha256", "effective_template_bytes", "check_template_pin", "check_named_template_pins",
     "verify_launch_argv", "argv_value", "template_reads_date", "date_pinned", "check_date_pin", "DATE_PIN_KEY",
 ]
