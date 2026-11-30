@@ -18,9 +18,14 @@ Wiring (P6.2.5 gate-pass conditional):
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
+import tempfile
+import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -29,6 +34,112 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 logger = logging.getLogger(__name__)
 
 DEFAULT_WEIGHTS_PATH = _REPO_ROOT / "orchestration/repl_memory/verifier_head_weights.npz"
+_WEIGHT_KEYS = ("W1", "b1", "W2", "b2", "W3", "b3")
+
+
+@dataclass(frozen=True)
+class _VerifierSnapshot:
+    """Immutable double-buffer snapshot for torn-read-free verifier inference."""
+
+    feature_dim: int
+    n_actions: int
+    input_dim: int
+    hidden1: int
+    hidden2: int
+    weights: Dict[str, np.ndarray]
+    feature_mean: Optional[np.ndarray]
+    feature_scale: Optional[np.ndarray]
+    generation: int
+    slot: int
+
+
+def _validate_verifier_weights(
+    weights: Dict[str, np.ndarray],
+    input_dim: int,
+    hidden1: int,
+    hidden2: int,
+) -> None:
+    """Validate required verifier MLP parameter keys and shapes."""
+    expected_shapes = {
+        "W1": (input_dim, hidden1),
+        "b1": (hidden1,),
+        "W2": (hidden1, hidden2),
+        "b2": (hidden2,),
+        "W3": (hidden2, 1),
+        "b3": (1,),
+    }
+    for key, shape in expected_shapes.items():
+        if key not in weights:
+            raise ValueError(f"Missing weight array '{key}'")
+        arr = np.asarray(weights[key])
+        if arr.shape != shape:
+            raise ValueError(f"Weight '{key}' shape {arr.shape} != expected {shape}")
+
+
+def _compute_payload_sha256(payload: Dict[str, np.ndarray]) -> str:
+    """Compute a deterministic SHA-256 over serialized .npz array contents."""
+    hasher = hashlib.sha256()
+    for key in sorted(payload.keys()):
+        if key == "_payload_sha256":
+            continue
+        arr = np.asarray(payload[key])
+        hasher.update(key.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(str(arr.shape).encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(arr.dtype.str.encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(np.ascontiguousarray(arr).tobytes())
+        hasher.update(b"\x01")
+    return hasher.hexdigest()
+
+
+def _atomic_save_npz(path: Path, save_dict: Dict[str, np.ndarray]) -> None:
+    """Atomically publish an .npz file via temp-file + flush/fsync + os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            np.savez_compressed(tmp_file, **save_dict)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_npz_generation(path: Path) -> int:
+    """Read on-disk generation counter from an existing .npz file (0 if absent)."""
+    if not path.exists():
+        return 0
+    try:
+        with np.load(path, allow_pickle=True) as data:
+            if "_generation" in data.files:
+                return int(np.asarray(data["_generation"]).reshape(-1)[0])
+            return 1
+    except Exception:
+        return 0
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
@@ -56,6 +167,7 @@ class VerifierHead:
         feature_dim: dimension of the request feature vector (matches classifier input_dim).
         n_actions: number of action classes (one-hot concatenated to features).
         hidden1, hidden2: hidden layer widths.
+        generation: optional monotonic model generation counter.
     """
 
     def __init__(
@@ -66,14 +178,24 @@ class VerifierHead:
         hidden2: int = 32,
         feature_mean: Optional[np.ndarray] = None,
         feature_scale: Optional[np.ndarray] = None,
+        generation: int = 0,
     ):
         self.feature_dim = feature_dim
         self.n_actions = n_actions
         self.input_dim = feature_dim + n_actions
         self.hidden1 = hidden1
         self.hidden2 = hidden2
-        self.feature_mean = self._coerce_normalizer(feature_mean, "feature_mean")
-        self.feature_scale = self._coerce_normalizer(feature_scale, "feature_scale")
+        self._feature_mean = self._coerce_normalizer(feature_mean, "feature_mean")
+        self._feature_scale = self._coerce_normalizer(feature_scale, "feature_scale")
+        self._swap_lock = threading.RLock()
+        self._generation: int = int(generation)
+        self._last_saved_generation: int = 0
+        self._active_slot: int = 0
+        self._slots: List[Optional[_VerifierSnapshot]] = [None, None]
+        self._reload_count: int = 0
+        self._state_reset_count: int = 0
+        self._state_generation: int = self._generation
+        self._session_state: Dict[str, Tuple[int, Any]] = {}
 
         rng = np.random.default_rng(42)
 
@@ -89,14 +211,98 @@ class VerifierHead:
             "W3": xavier(hidden2, 1),
             "b3": np.zeros(1, dtype=np.float32),
         }
+        self._publish_local_snapshot()
+
+    def _publish_local_snapshot(self) -> None:
+        """Refresh the active slot snapshot for in-place local updates."""
+        snap = _VerifierSnapshot(
+            feature_dim=self.feature_dim,
+            n_actions=self.n_actions,
+            input_dim=self.input_dim,
+            hidden1=self.hidden1,
+            hidden2=self.hidden2,
+            weights=self._weights,
+            feature_mean=self._feature_mean,
+            feature_scale=self._feature_scale,
+            generation=self._generation,
+            slot=self._active_slot,
+        )
+        self._slots[self._active_slot] = snap
+        self._active_snapshot = snap
+
+    @property
+    def feature_mean(self) -> Optional[np.ndarray]:
+        return self._active_snapshot.feature_mean
+
+    @feature_mean.setter
+    def feature_mean(self, value: Optional[np.ndarray]) -> None:
+        with self._swap_lock:
+            self._feature_mean = self._coerce_normalizer(value, "feature_mean")
+            self._publish_local_snapshot()
+
+    @property
+    def feature_scale(self) -> Optional[np.ndarray]:
+        return self._active_snapshot.feature_scale
+
+    @feature_scale.setter
+    def feature_scale(self, value: Optional[np.ndarray]) -> None:
+        with self._swap_lock:
+            self._feature_scale = self._coerce_normalizer(value, "feature_scale")
+            self._publish_local_snapshot()
+
+    @property
+    def generation(self) -> int:
+        return self._active_snapshot.generation
+
+    @property
+    def active_slot(self) -> int:
+        return self._active_snapshot.slot
+
+    @property
+    def reload_count(self) -> int:
+        return self._reload_count
+
+    @property
+    def state_reset_count(self) -> int:
+        return self._state_reset_count
+
+    @property
+    def state_generation(self) -> int:
+        return self._state_generation
+
+    def snapshot(self) -> _VerifierSnapshot:
+        """Return the active immutable snapshot in one atomic reference read."""
+        return self._active_snapshot
+
+    def get_session_state(self, session_id: str) -> Any:
+        """Return generation-bound session state, resetting stale generations."""
+        with self._swap_lock:
+            current_gen = self._active_snapshot.generation
+            entry = self._session_state.get(session_id)
+            if entry is None:
+                return None
+            entry_gen, value = entry
+            if entry_gen != current_gen:
+                self._session_state.pop(session_id, None)
+                return None
+            return value
+
+    def set_session_state(self, session_id: str, value: Any) -> int:
+        """Bind session state to the current model generation."""
+        with self._swap_lock:
+            current_gen = self._active_snapshot.generation
+            self._session_state[session_id] = (current_gen, value)
+            return current_gen
 
     @property
     def param_count(self) -> int:
-        return sum(w.size for w in self._weights.values())
+        snap = self._active_snapshot
+        return sum(w.size for w in snap.weights.values())
 
     @property
     def has_feature_normalizer(self) -> bool:
-        return self.feature_mean is not None and self.feature_scale is not None
+        snap = self._active_snapshot
+        return snap.feature_mean is not None and snap.feature_scale is not None
 
     def _coerce_normalizer(
         self,
@@ -117,16 +323,17 @@ class VerifierHead:
         mean: np.ndarray,
         scale: np.ndarray,
     ) -> None:
-        self.feature_mean = self._coerce_normalizer(mean, "feature_mean")
-        self.feature_scale = self._coerce_normalizer(scale, "feature_scale")
+        with self._swap_lock:
+            self._feature_mean = self._coerce_normalizer(mean, "feature_mean")
+            self._feature_scale = self._coerce_normalizer(scale, "feature_scale")
+            self._publish_local_snapshot()
 
     def normalize_features(self, features: np.ndarray) -> np.ndarray:
+        snap = self._active_snapshot
         feats = features.astype(np.float32)
-        if not self.has_feature_normalizer:
+        if snap.feature_mean is None or snap.feature_scale is None:
             return feats
-        assert self.feature_mean is not None
-        assert self.feature_scale is not None
-        return (feats - self.feature_mean) / self.feature_scale
+        return (feats - snap.feature_mean) / snap.feature_scale
 
     @staticmethod
     def join(features: np.ndarray, action_idx: int, n_actions: int) -> np.ndarray:
@@ -156,29 +363,42 @@ class VerifierHead:
         oh[np.arange(N), actions] = 1.0
         return np.concatenate([X, oh], axis=-1)
 
+    @staticmethod
+    def _forward_snapshot(
+        snap: _VerifierSnapshot,
+        Z: np.ndarray,
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        if Z.ndim == 1:
+            Z = Z.reshape(1, -1)
+
+        w = snap.weights
+        z1 = Z @ w["W1"] + w["b1"]
+        a1 = _relu(z1)
+        z2 = a1 @ w["W2"] + w["b2"]
+        a2 = _relu(z2)
+        z3 = a2 @ w["W3"] + w["b3"]
+        p = _sigmoid(z3).reshape(-1)
+
+        cache = {"Z": Z, "z1": z1, "a1": a1, "z2": z2, "a2": a2, "z3": z3}
+        return p, cache
+
     def forward(self, Z: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
         """Forward pass — Z is the JOINED input (N, feature_dim + n_actions).
 
         Returns:
             (p_correct, cache) where p_correct is (N,) in [0,1].
         """
-        if Z.ndim == 1:
-            Z = Z.reshape(1, -1)
-
-        z1 = Z @ self._weights["W1"] + self._weights["b1"]
-        a1 = _relu(z1)
-        z2 = a1 @ self._weights["W2"] + self._weights["b2"]
-        a2 = _relu(z2)
-        z3 = a2 @ self._weights["W3"] + self._weights["b3"]
-        p = _sigmoid(z3).reshape(-1)
-
-        cache = {"Z": Z, "z1": z1, "a1": a1, "z2": z2, "a2": a2, "z3": z3}
-        return p, cache
+        snap = self._active_snapshot
+        return self._forward_snapshot(snap, Z)
 
     def predict(self, features: np.ndarray, action_idx: int) -> float:
         """Predict P(correct) for a single (features, action) pair."""
-        z = self.join(self.normalize_features(features), action_idx, self.n_actions)
-        p, _ = self.forward(z)
+        snap = self._active_snapshot
+        feats = features.astype(np.float32)
+        if snap.feature_mean is not None and snap.feature_scale is not None:
+            feats = (feats - snap.feature_mean) / snap.feature_scale
+        z = self.join(feats, action_idx, snap.n_actions)
+        p, _ = self._forward_snapshot(snap, z)
         return float(p[0])
 
     def _compute_loss(
@@ -234,6 +454,11 @@ class VerifierHead:
         rng_seed: int = 42,
     ) -> Dict[str, List[float]]:
         """Train with mini-batch SGD and weighted BCE."""
+        # Ensure weights are writeable in case this instance was previously hot-swapped
+        if any(not w.flags.writeable for w in self._weights.values()):
+            self._weights = {k: v.copy() for k, v in self._weights.items()}
+            self._publish_local_snapshot()
+
         N = Z.shape[0]
         if sample_weights is None:
             sample_weights = np.ones(N, dtype=np.float32)
@@ -301,24 +526,173 @@ class VerifierHead:
 
         if best_weights:
             self._weights = best_weights
+        self._publish_local_snapshot()
 
         return history
 
-    def save(self, path: Path = DEFAULT_WEIGHTS_PATH) -> None:
+    def _resolve_next_generation(
+        self,
+        path: Path,
+        explicit_generation: Optional[int],
+    ) -> int:
+        if explicit_generation is not None:
+            gen = int(explicit_generation)
+            if gen < 1:
+                raise ValueError(f"generation must be >= 1, got {gen}")
+            return gen
+        disk_gen = _read_npz_generation(path)
+        if (
+            self._generation > 0
+            and self._last_saved_generation == 0
+            and self._generation > disk_gen
+        ):
+            return self._generation
+        return max(self._generation, disk_gen) + 1
+
+    def save(
+        self,
+        path: Path = DEFAULT_WEIGHTS_PATH,
+        *,
+        generation: Optional[int] = None,
+    ) -> int:
+        """Atomically save verifier weights, normalizer, generation, and checksum."""
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        save_dict = dict(self._weights)
-        save_dict["_config"] = np.array(
-            [self.feature_dim, self.n_actions, self.hidden1, self.hidden2],
-            dtype=np.int64,
-        )
-        if self.has_feature_normalizer:
-            assert self.feature_mean is not None
-            assert self.feature_scale is not None
-            save_dict["_feature_mean"] = self.feature_mean.astype(np.float32)
-            save_dict["_feature_scale"] = self.feature_scale.astype(np.float32)
-        np.savez_compressed(path, **save_dict)
-        logger.info("Saved verifier weights to %s (%d params)", path, self.param_count)
+        with self._swap_lock:
+            snap = self._active_snapshot
+            next_gen = self._resolve_next_generation(path, generation)
+
+            save_dict: Dict[str, np.ndarray] = {
+                key: np.array(snap.weights[key], dtype=np.float32, copy=True)
+                for key in _WEIGHT_KEYS
+            }
+            save_dict["_config"] = np.array(
+                [snap.feature_dim, snap.n_actions, snap.hidden1, snap.hidden2],
+                dtype=np.int64,
+            )
+            save_dict["_generation"] = np.array([next_gen], dtype=np.int64)
+            if snap.feature_mean is not None and snap.feature_scale is not None:
+                save_dict["_feature_mean"] = np.array(
+                    snap.feature_mean, dtype=np.float32, copy=True
+                )
+                save_dict["_feature_scale"] = np.array(
+                    snap.feature_scale, dtype=np.float32, copy=True
+                )
+
+            save_dict["_payload_sha256"] = np.array(
+                [_compute_payload_sha256(save_dict)], dtype="<U64"
+            )
+
+            _atomic_save_npz(path, save_dict)
+            self._generation = next_gen
+            self._last_saved_generation = next_gen
+            if self._state_generation == 0:
+                self._state_generation = next_gen
+            self._publish_local_snapshot()
+            logger.info(
+                "Saved verifier weights to %s (%d params, gen=%d)",
+                path,
+                self.param_count,
+                next_gen,
+            )
+            return next_gen
+
+    def hotswap(
+        self,
+        candidate: "VerifierHead",
+        *,
+        allow_same_generation: bool = False,
+    ) -> bool:
+        """Atomically swap weights/normalizer into the inactive buffer slot.
+
+        Rejects non-monotonic generations (candidate.generation < current) and,
+        unless allow_same_generation=True, duplicate generations. When the
+        generation advances, flips the double-buffer slot and resets all
+        generation-bound session state.
+        """
+        with self._swap_lock:
+            current_gen = self._active_snapshot.generation
+            cand_snap = candidate.snapshot()
+            new_gen = int(cand_snap.generation)
+            if new_gen < current_gen:
+                logger.warning(
+                    "Rejecting stale VerifierHead generation %d < current %d",
+                    new_gen,
+                    current_gen,
+                )
+                return False
+            if new_gen == current_gen and not allow_same_generation:
+                return False
+
+            _validate_verifier_weights(
+                cand_snap.weights,
+                cand_snap.input_dim,
+                cand_snap.hidden1,
+                cand_snap.hidden2,
+            )
+
+            next_slot = 1 - self._active_slot
+            frozen_weights: Dict[str, np.ndarray] = {}
+            for key in _WEIGHT_KEYS:
+                arr = np.array(cand_snap.weights[key], dtype=np.float32, copy=True)
+                arr.setflags(write=False)
+                frozen_weights[key] = arr
+
+            frozen_mean: Optional[np.ndarray] = None
+            frozen_scale: Optional[np.ndarray] = None
+            if cand_snap.feature_mean is not None and cand_snap.feature_scale is not None:
+                frozen_mean = np.array(cand_snap.feature_mean, dtype=np.float32, copy=True)
+                frozen_scale = np.array(cand_snap.feature_scale, dtype=np.float32, copy=True)
+                frozen_mean.setflags(write=False)
+                frozen_scale.setflags(write=False)
+
+            new_snap = _VerifierSnapshot(
+                feature_dim=cand_snap.feature_dim,
+                n_actions=cand_snap.n_actions,
+                input_dim=cand_snap.input_dim,
+                hidden1=cand_snap.hidden1,
+                hidden2=cand_snap.hidden2,
+                weights=frozen_weights,
+                feature_mean=frozen_mean,
+                feature_scale=frozen_scale,
+                generation=new_gen,
+                slot=next_slot,
+            )
+
+            # Stage in inactive buffer slot, then atomically flip active reference
+            self._slots[next_slot] = new_snap
+            self._active_slot = next_slot
+            self._active_snapshot = new_snap
+
+            self.feature_dim = new_snap.feature_dim
+            self.n_actions = new_snap.n_actions
+            self.input_dim = new_snap.input_dim
+            self.hidden1 = new_snap.hidden1
+            self.hidden2 = new_snap.hidden2
+            self._weights = new_snap.weights
+            self._feature_mean = new_snap.feature_mean
+            self._feature_scale = new_snap.feature_scale
+            self._generation = new_gen
+            self._last_saved_generation = max(self._last_saved_generation, new_gen)
+            self._reload_count += 1
+
+            if new_gen != self._state_generation:
+                self._session_state.clear()
+                self._state_generation = new_gen
+                self._state_reset_count += 1
+
+            return True
+
+    def reload(
+        self,
+        path: Path = DEFAULT_WEIGHTS_PATH,
+        *,
+        allow_same_generation: bool = False,
+    ) -> bool:
+        """Atomically reload verifier weights from disk if a valid newer generation exists."""
+        candidate = self.load(path)
+        if candidate is None:
+            return False
+        return self.hotswap(candidate, allow_same_generation=allow_same_generation)
 
     @classmethod
     def load(cls, path: Path = DEFAULT_WEIGHTS_PATH) -> Optional["VerifierHead"]:
@@ -326,22 +700,55 @@ class VerifierHead:
         if not path.exists():
             return None
         try:
-            data = np.load(path, allow_pickle=True)
-            cfg = data["_config"]
-            v = cls(
-                feature_dim=int(cfg[0]),
-                n_actions=int(cfg[1]),
-                hidden1=int(cfg[2]),
-                hidden2=int(cfg[3]),
+            with np.load(path, allow_pickle=True) as data:
+                payload = {k: data[k] for k in data.files}
+
+            if "_payload_sha256" in payload:
+                expected_sha = str(np.asarray(payload["_payload_sha256"]).reshape(-1)[0])
+                actual_sha = _compute_payload_sha256(payload)
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"Verifier checksum mismatch: expected {expected_sha}, got {actual_sha}"
+                    )
+
+            cfg = payload["_config"]
+            feature_dim, n_actions, hidden1, hidden2 = (
+                int(cfg[0]),
+                int(cfg[1]),
+                int(cfg[2]),
+                int(cfg[3]),
             )
-            for key in ["W1", "b1", "W2", "b2", "W3", "b3"]:
-                v._weights[key] = data[key].astype(np.float32)
-            if "_feature_mean" in data.files and "_feature_scale" in data.files:
-                v.set_feature_normalizer(
-                    data["_feature_mean"].astype(np.float32),
-                    data["_feature_scale"].astype(np.float32),
-                )
-            logger.info("Loaded verifier: %d params", v.param_count)
+            generation = 1
+            if "_generation" in payload:
+                generation = int(np.asarray(payload["_generation"]).reshape(-1)[0])
+                if generation < 1:
+                    raise ValueError(f"Invalid verifier generation: {generation}")
+
+            weights = {
+                key: np.array(payload[key], dtype=np.float32, copy=True)
+                for key in _WEIGHT_KEYS
+            }
+            _validate_verifier_weights(weights, feature_dim + n_actions, hidden1, hidden2)
+
+            feature_mean = None
+            feature_scale = None
+            if "_feature_mean" in payload and "_feature_scale" in payload:
+                feature_mean = np.array(payload["_feature_mean"], dtype=np.float32, copy=True)
+                feature_scale = np.array(payload["_feature_scale"], dtype=np.float32, copy=True)
+
+            v = cls(
+                feature_dim=feature_dim,
+                n_actions=n_actions,
+                hidden1=hidden1,
+                hidden2=hidden2,
+                feature_mean=feature_mean,
+                feature_scale=feature_scale,
+                generation=generation,
+            )
+            v._weights = weights
+            v._last_saved_generation = generation
+            v._publish_local_snapshot()
+            logger.info("Loaded verifier: %d params, gen=%d", v.param_count, generation)
             return v
         except Exception as e:
             logger.warning("Failed to load verifier weights: %s", e)

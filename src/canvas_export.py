@@ -6,7 +6,7 @@ in Obsidian and other compatible tools. Supports:
 - FailureGraph: Failures, symptoms, and mitigations
 - Session context: Combined view of active reasoning state
 
-Spatial layout uses force-directed positioning to minimize edge crossings.
+Spatial layout uses deterministic non-overlapping grid positioning by node role.
 Colors map to confidence (green=high, yellow=medium, red=low).
 """
 
@@ -59,7 +59,7 @@ COLORS = {
 
 @dataclass
 class CanvasNode:
-    """A node in the JSON Canvas."""
+    """A node in the JSON Canvas (Spec 1.0)."""
 
     id: str
     type: str  # "text", "group", "file", "link"
@@ -70,9 +70,14 @@ class CanvasNode:
     text: str = ""
     color: str | None = None
     label: str | None = None
+    file: str | None = None
+    subpath: str | None = None
+    url: str | None = None
+    background: str | None = None
+    backgroundStyle: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to JSON Canvas node format."""
+        """Convert to JSON Canvas 1.0 node format without leaking cross-type fields."""
         node: dict[str, Any] = {
             "id": self.id,
             "type": self.type,
@@ -83,34 +88,55 @@ class CanvasNode:
         }
         if self.type == "text":
             node["text"] = self.text
+        elif self.type == "file":
+            if self.file is not None:
+                node["file"] = self.file
+            if self.subpath is not None:
+                node["subpath"] = self.subpath
+        elif self.type == "link":
+            if self.url is not None:
+                node["url"] = self.url
+        elif self.type == "group":
+            if self.label:
+                node["label"] = self.label
+            if self.background:
+                node["background"] = self.background
+            if self.backgroundStyle:
+                node["backgroundStyle"] = self.backgroundStyle
         if self.color:
             node["color"] = self.color
-        if self.label:
-            node["label"] = self.label
         return node
 
 
 @dataclass
 class CanvasEdge:
-    """An edge in the JSON Canvas."""
+    """An edge in the JSON Canvas (Spec 1.0)."""
 
     id: str
     fromNode: str
     toNode: str
-    fromSide: str = "bottom"
-    toSide: str = "top"
+    fromSide: str | None = "bottom"
+    toSide: str | None = "top"
     color: str | None = None
     label: str | None = None
+    fromEnd: str | None = None
+    toEnd: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to JSON Canvas edge format."""
+        """Convert to JSON Canvas 1.0 edge format."""
         edge: dict[str, Any] = {
             "id": self.id,
             "fromNode": self.fromNode,
             "toNode": self.toNode,
-            "fromSide": self.fromSide,
-            "toSide": self.toSide,
         }
+        if self.fromSide:
+            edge["fromSide"] = self.fromSide
+        if self.fromEnd:
+            edge["fromEnd"] = self.fromEnd
+        if self.toSide:
+            edge["toSide"] = self.toSide
+        if self.toEnd:
+            edge["toEnd"] = self.toEnd
         if self.color:
             edge["color"] = self.color
         if self.label:
@@ -275,12 +301,29 @@ def export_hypothesis_graph(
             canvas.save(output_path)
         return canvas
 
-    # Create hypothesis nodes
-    positions = _layout_grid(len(hypotheses), start_x=300, start_y=100)
-    hypothesis_nodes = {}
+    # Create hypothesis nodes (deduplicated by ID)
+    hyp_cols = 3
+    hyp_start_x = 300
+    hyp_start_y = 100
+    unique_hyp_rows = []
+    seen_node_ids: set[str] = set()
+    for _, row in hypotheses.iterrows():
+        h_id = str(row["h.id"])
+        if h_id in seen_node_ids:
+            continue
+        seen_node_ids.add(h_id)
+        unique_hyp_rows.append(row)
 
-    for i, (_, row) in enumerate(hypotheses.iterrows()):
-        h_id = row["h.id"]
+    positions = _layout_grid(
+        len(unique_hyp_rows),
+        start_x=hyp_start_x,
+        start_y=hyp_start_y,
+        cols=hyp_cols,
+    )
+    hypothesis_nodes: dict[str, CanvasNode] = {}
+
+    for i, row in enumerate(unique_hyp_rows):
+        h_id = str(row["h.id"])
         claim = row["h.claim"]
         confidence = float(row["h.confidence"])
         tested = bool(row["h.tested"])
@@ -310,15 +353,17 @@ def export_hypothesis_graph(
         canvas.nodes.append(node)
         hypothesis_nodes[h_id] = node
 
-    # Add evidence nodes if requested
-    if include_evidence:
-        evidence_positions = _layout_grid(
-            len(hypotheses) * 2,  # Estimate 2 evidence per hypothesis
-            start_x=700,
-            start_y=100,
-            cols=2,
+    # Add evidence nodes if requested (deduplicated & placed strictly right of hypothesis grid)
+    if include_evidence and hypothesis_nodes:
+        actual_hyp_cols = min(len(hypothesis_nodes), hyp_cols)
+        hyp_right_edge = (
+            hyp_start_x + (actual_hyp_cols - 1) * (NODE_WIDTH + 50) + NODE_WIDTH
         )
-        evidence_idx = 0
+        evidence_start_x = hyp_right_edge + 150
+
+        evidence_meta: dict[str, dict[str, Any]] = {}
+        seen_edge_ids: set[str] = set()
+        pending_edges: list[CanvasEdge] = []
 
         for h_id in hypothesis_nodes:
             # Get supporting evidence
@@ -333,35 +378,32 @@ def export_hypothesis_graph(
             supports = result.get_as_df()
 
             for _, ev_row in supports.iterrows():
-                if evidence_idx >= len(evidence_positions):
-                    break
-                e_id = ev_row["e.id"]
-                source = ev_row["e.source"][:50]
-                x, y = evidence_positions[evidence_idx]
-                evidence_idx += 1
+                e_id = str(ev_row["e.id"])
+                source = str(ev_row["e.source"])[:50]
+                if e_id not in seen_node_ids:
+                    if e_id not in evidence_meta:
+                        evidence_meta[e_id] = {
+                            "source": source,
+                            "supports": True,
+                            "contradicts": False,
+                        }
+                    else:
+                        evidence_meta[e_id]["supports"] = True
 
-                ev_node = CanvasNode(
-                    id=e_id,
-                    type="text",
-                    x=x,
-                    y=y,
-                    width=200,
-                    height=60,
-                    text=f"+SUPPORTS\n{source}",
-                    color=COLORS["evidence"],
-                )
-                canvas.nodes.append(ev_node)
-
-                edge = CanvasEdge(
-                    id=f"edge_{e_id}_{h_id}",
-                    fromNode=e_id,
-                    toNode=h_id,
-                    fromSide="left",
-                    toSide="right",
-                    color=COLORS["high"],
-                    label="supports",
-                )
-                canvas.edges.append(edge)
+                edge_id = f"edge_{e_id}_supports_{h_id}"
+                if edge_id not in seen_edge_ids:
+                    seen_edge_ids.add(edge_id)
+                    pending_edges.append(
+                        CanvasEdge(
+                            id=edge_id,
+                            fromNode=e_id,
+                            toNode=h_id,
+                            fromSide="left",
+                            toSide="right",
+                            color=COLORS["high"],
+                            label="supports",
+                        )
+                    )
 
             # Get contradicting evidence
             result = graph.conn.execute(
@@ -375,35 +417,65 @@ def export_hypothesis_graph(
             contradicts = result.get_as_df()
 
             for _, ev_row in contradicts.iterrows():
-                if evidence_idx >= len(evidence_positions):
-                    break
-                e_id = ev_row["e.id"]
-                source = ev_row["e.source"][:50]
-                x, y = evidence_positions[evidence_idx]
-                evidence_idx += 1
+                e_id = str(ev_row["e.id"])
+                source = str(ev_row["e.source"])[:50]
+                if e_id not in seen_node_ids:
+                    if e_id not in evidence_meta:
+                        evidence_meta[e_id] = {
+                            "source": source,
+                            "supports": False,
+                            "contradicts": True,
+                        }
+                    else:
+                        evidence_meta[e_id]["contradicts"] = True
 
-                ev_node = CanvasNode(
-                    id=e_id,
-                    type="text",
-                    x=x,
-                    y=y,
-                    width=200,
-                    height=60,
-                    text=f"-CONTRADICTS\n{source}",
-                    color=COLORS["low"],
-                )
-                canvas.nodes.append(ev_node)
+                edge_id = f"edge_{e_id}_contradicts_{h_id}"
+                if edge_id not in seen_edge_ids:
+                    seen_edge_ids.add(edge_id)
+                    pending_edges.append(
+                        CanvasEdge(
+                            id=edge_id,
+                            fromNode=e_id,
+                            toNode=h_id,
+                            fromSide="left",
+                            toSide="right",
+                            color=COLORS["low"],
+                            label="contradicts",
+                        )
+                    )
 
-                edge = CanvasEdge(
-                    id=f"edge_{e_id}_{h_id}",
-                    fromNode=e_id,
-                    toNode=h_id,
-                    fromSide="left",
-                    toSide="right",
-                    color=COLORS["low"],
-                    label="contradicts",
-                )
-                canvas.edges.append(edge)
+        evidence_positions = _layout_grid(
+            len(evidence_meta),
+            start_x=evidence_start_x,
+            start_y=hyp_start_y,
+            cols=2,
+        )
+        for idx, (e_id, meta) in enumerate(evidence_meta.items()):
+            x, y = evidence_positions[idx]
+            if meta["supports"] and meta["contradicts"]:
+                ev_text = f"+/-EVIDENCE\n{meta['source']}"
+                ev_color = COLORS["medium"]
+            elif meta["contradicts"]:
+                ev_text = f"-CONTRADICTS\n{meta['source']}"
+                ev_color = COLORS["low"]
+            else:
+                ev_text = f"+SUPPORTS\n{meta['source']}"
+                ev_color = COLORS["evidence"]
+
+            ev_node = CanvasNode(
+                id=e_id,
+                type="text",
+                x=x,
+                y=y,
+                width=200,
+                height=60,
+                text=ev_text,
+                color=ev_color,
+            )
+            canvas.nodes.append(ev_node)
+            seen_node_ids.add(e_id)
+
+        canvas.edges.extend(pending_edges)
 
     if output_path:
         canvas.save(output_path)
@@ -448,13 +520,29 @@ def export_failure_graph(
             canvas.save(output_path)
         return canvas
 
-    # Layout failures in center
-    failure_positions = _layout_grid(len(failures), start_x=400, start_y=200, cols=2)
-    failure_nodes = {}
+    # Layout failures in center (deduplicated by ID)
+    failure_cols = 2
+    failure_start_x = 400
+    unique_failure_rows = []
+    seen_node_ids: set[str] = set()
+    for _, row in failures.iterrows():
+        f_id = str(row["f.id"])
+        if f_id in seen_node_ids:
+            continue
+        seen_node_ids.add(f_id)
+        unique_failure_rows.append(row)
 
-    for i, (_, row) in enumerate(failures.iterrows()):
-        f_id = row["f.id"]
-        desc = row["f.description"][:100]
+    failure_positions = _layout_grid(
+        len(unique_failure_rows),
+        start_x=failure_start_x,
+        start_y=200,
+        cols=failure_cols,
+    )
+    failure_nodes: dict[str, CanvasNode] = {}
+
+    for i, row in enumerate(unique_failure_rows):
+        f_id = str(row["f.id"])
+        desc = str(row["f.description"])[:100]
         severity = int(row["f.severity"])
         last_seen = row["f.last_seen"]
 
@@ -484,7 +572,9 @@ def export_failure_graph(
         canvas.nodes.append(node)
         failure_nodes[f_id] = node
 
-    # Add symptoms
+    seen_edge_ids: set[str] = set()
+
+    # Add symptoms (deduplicated across failures)
     symptom_idx = 0
     for f_id in failure_nodes:
         result = graph.conn.execute(
@@ -498,38 +588,49 @@ def export_failure_graph(
         symptoms = result.get_as_df()
 
         for _, s_row in symptoms.iterrows():
-            s_id = s_row["s.id"]
-            pattern = s_row["s.pattern"][:60]
+            s_id = str(s_row["s.id"])
+            pattern = str(s_row["s.pattern"])[:60]
 
-            x = 50
-            y = 100 + symptom_idx * 80
-            symptom_idx += 1
+            if s_id not in seen_node_ids:
+                x = 50
+                y = 100 + symptom_idx * 80
+                symptom_idx += 1
 
-            s_node = CanvasNode(
-                id=s_id,
-                type="text",
-                x=x,
-                y=y,
-                width=200,
-                height=60,
-                text=f"Symptom\n`{pattern}`",
-                color=COLORS["symptom"],
-            )
-            canvas.nodes.append(s_node)
+                s_node = CanvasNode(
+                    id=s_id,
+                    type="text",
+                    x=x,
+                    y=y,
+                    width=200,
+                    height=60,
+                    text=f"Symptom\n`{pattern}`",
+                    color=COLORS["symptom"],
+                )
+                canvas.nodes.append(s_node)
+                seen_node_ids.add(s_id)
 
-            edge = CanvasEdge(
-                id=f"edge_f_{f_id}_s_{s_id}",
-                fromNode=f_id,
-                toNode=s_id,
-                fromSide="left",
-                toSide="right",
-                label="has_symptom",
-            )
-            canvas.edges.append(edge)
+            edge_id = f"edge_f_{f_id}_s_{s_id}"
+            if edge_id not in seen_edge_ids:
+                seen_edge_ids.add(edge_id)
+                edge = CanvasEdge(
+                    id=edge_id,
+                    fromNode=f_id,
+                    toNode=s_id,
+                    fromSide="left",
+                    toSide="right",
+                    label="has_symptom",
+                )
+                canvas.edges.append(edge)
 
-    # Add mitigations
-    if include_mitigations:
+    # Add mitigations (deduplicated & placed strictly right of failure grid)
+    if include_mitigations and failure_nodes:
+        actual_failure_cols = min(len(failure_nodes), failure_cols)
+        failure_right_edge = (
+            failure_start_x + (actual_failure_cols - 1) * (NODE_WIDTH + 50) + NODE_WIDTH
+        )
+        mitigation_x = failure_right_edge + 100
         mitigation_idx = 0
+
         for f_id in failure_nodes:
             result = graph.conn.execute(
                 """
@@ -542,36 +643,40 @@ def export_failure_graph(
             mitigations = result.get_as_df()
 
             for _, m_row in mitigations.iterrows():
-                m_id = m_row["m.id"]
-                action = m_row["m.action"][:60]
+                m_id = str(m_row["m.id"])
+                action = str(m_row["m.action"])[:60]
                 success_rate = float(m_row["m.success_rate"])
 
-                x = 900
-                y = 100 + mitigation_idx * 80
-                mitigation_idx += 1
+                if m_id not in seen_node_ids:
+                    y = 100 + mitigation_idx * 90
+                    mitigation_idx += 1
 
-                m_node = CanvasNode(
-                    id=m_id,
-                    type="text",
-                    x=x,
-                    y=y,
-                    width=220,
-                    height=70,
-                    text=f"Mitigation ({success_rate:.0%})\n{action}",
-                    color=COLORS["mitigation"],
-                )
-                canvas.nodes.append(m_node)
+                    m_node = CanvasNode(
+                        id=m_id,
+                        type="text",
+                        x=mitigation_x,
+                        y=y,
+                        width=220,
+                        height=70,
+                        text=f"Mitigation ({success_rate:.0%})\n{action}",
+                        color=COLORS["mitigation"],
+                    )
+                    canvas.nodes.append(m_node)
+                    seen_node_ids.add(m_id)
 
-                edge = CanvasEdge(
-                    id=f"edge_f_{f_id}_m_{m_id}",
-                    fromNode=f_id,
-                    toNode=m_id,
-                    fromSide="right",
-                    toSide="left",
-                    color=COLORS["mitigation"],
-                    label="mitigated_by",
-                )
-                canvas.edges.append(edge)
+                edge_id = f"edge_f_{f_id}_m_{m_id}"
+                if edge_id not in seen_edge_ids:
+                    seen_edge_ids.add(edge_id)
+                    edge = CanvasEdge(
+                        id=edge_id,
+                        fromNode=f_id,
+                        toNode=m_id,
+                        fromSide="right",
+                        toSide="left",
+                        color=COLORS["mitigation"],
+                        label="mitigated_by",
+                    )
+                    canvas.edges.append(edge)
 
     if output_path:
         canvas.save(output_path)
@@ -642,8 +747,9 @@ def export_session_context(
         max_failures=15,
     )
 
-    # Offset failure nodes to bottom
-    y_offset = 600
+    # Offset failure nodes safely below hypothesis region
+    hyp_bottom = max((n.y + n.height for n in hyp_canvas.nodes), default=180)
+    y_offset = max(600, hyp_bottom + 120)
     for node in fail_canvas.nodes:
         node.y += y_offset
         node.id = f"fail_{node.id}"
@@ -655,12 +761,12 @@ def export_session_context(
         edge.id = f"fail_{edge.id}"
         canvas.edges.append(edge)
 
-    # Add separator
+    # Add separator strictly between hypothesis bottom and failure region
     separator = CanvasNode(
         id="separator",
         type="text",
         x=0,
-        y=y_offset - 50,
+        y=y_offset - 70,
         width=1200,
         height=30,
         text="--- Failure Patterns (Anti-Memory) ---",

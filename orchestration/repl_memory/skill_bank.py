@@ -99,6 +99,8 @@ class Skill:
         deprecated: Soft-delete for skills that degrade
         parent_id: Lineage — which skill this was evolved from
         teacher_model: Which teacher produced this
+        distillation_run_id: Provenance — distillation run that created this skill
+        batch_id: Provenance — distillation batch within the run
     """
 
     id: str
@@ -119,6 +121,8 @@ class Skill:
     deprecated: bool = False
     parent_id: Optional[str] = None
     teacher_model: str = "unknown"
+    distillation_run_id: Optional[str] = None
+    batch_id: Optional[str] = None
 
     def __post_init__(self):
         if self.skill_type not in SKILL_TYPES:
@@ -147,6 +151,8 @@ class Skill:
             "deprecated": self.deprecated,
             "parent_id": self.parent_id,
             "teacher_model": self.teacher_model,
+            "distillation_run_id": self.distillation_run_id,
+            "batch_id": self.batch_id,
         }
 
     @classmethod
@@ -209,7 +215,7 @@ class SkillBank:
         self._embedding_store = None
 
     def _create_schema(self) -> None:
-        """Create skills table if it doesn't exist."""
+        """Create skills and skill_revisions tables, migrating legacy DBs in place."""
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS skills (
                 id TEXT PRIMARY KEY,
@@ -230,14 +236,72 @@ class SkillBank:
                 deprecated INTEGER DEFAULT 0,
                 parent_id TEXT,
                 teacher_model TEXT NOT NULL,
+                distillation_run_id TEXT,
+                batch_id TEXT,
                 FOREIGN KEY (parent_id) REFERENCES skills(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS skill_revisions (
+                snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                skill_type TEXT NOT NULL,
+                principle TEXT NOT NULL,
+                when_to_apply TEXT NOT NULL,
+                task_types TEXT NOT NULL,
+                source_trajectory_ids TEXT NOT NULL,
+                source_outcome TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                retrieval_count INTEGER NOT NULL,
+                effectiveness_score REAL NOT NULL,
+                embedding_idx INTEGER,
+                deprecated INTEGER NOT NULL,
+                parent_id TEXT,
+                teacher_model TEXT NOT NULL,
+                distillation_run_id TEXT,
+                batch_id TEXT,
+                merged_run_id TEXT,
+                merged_batch_id TEXT,
+                merged_trajectory_ids TEXT NOT NULL DEFAULT '[]',
+                reason TEXT NOT NULL DEFAULT 'pre_merge',
+                captured_at TEXT NOT NULL,
+                rolled_back INTEGER DEFAULT 0,
+                FOREIGN KEY (skill_id) REFERENCES skills(id)
             );
 
             CREATE INDEX IF NOT EXISTS idx_skill_type ON skills(skill_type);
             CREATE INDEX IF NOT EXISTS idx_confidence_desc ON skills(confidence DESC);
             CREATE INDEX IF NOT EXISTS idx_deprecated ON skills(deprecated);
             CREATE INDEX IF NOT EXISTS idx_effectiveness ON skills(effectiveness_score DESC);
+            CREATE INDEX IF NOT EXISTS idx_parent_id ON skills(parent_id);
+            CREATE INDEX IF NOT EXISTS idx_skill_revisions_skill_rev
+                ON skill_revisions(skill_id, revision DESC, snapshot_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_skill_revisions_merged_run
+                ON skill_revisions(merged_run_id);
         """)
+
+        # Backward-compatible migration for existing skills.db files
+        existing_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(skills)").fetchall()
+        }
+        if "distillation_run_id" not in existing_cols:
+            self._conn.execute("ALTER TABLE skills ADD COLUMN distillation_run_id TEXT")
+        if "batch_id" not in existing_cols:
+            self._conn.execute("ALTER TABLE skills ADD COLUMN batch_id TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_distillation_run_id ON skills(distillation_run_id)"
+        )
+
+        rev_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(skill_revisions)").fetchall()
+        }
+        if "rolled_back" not in rev_cols:
+            self._conn.execute(
+                "ALTER TABLE skill_revisions ADD COLUMN rolled_back INTEGER DEFAULT 0"
+            )
         self._conn.commit()
 
     def _get_embedding_store(self):
@@ -292,8 +356,9 @@ class SkillBank:
                (id, title, skill_type, principle, when_to_apply, task_types,
                 source_trajectory_ids, source_outcome, confidence, retrieval_count,
                 effectiveness_score, embedding_idx, created_at, updated_at,
-                revision, deprecated, parent_id, teacher_model)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                revision, deprecated, parent_id, teacher_model,
+                distillation_run_id, batch_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 skill.id,
                 skill.title,
@@ -313,6 +378,8 @@ class SkillBank:
                 int(skill.deprecated),
                 skill.parent_id,
                 skill.teacher_model,
+                skill.distillation_run_id,
+                skill.batch_id,
             ),
         )
         self._conn.commit()
@@ -407,6 +474,7 @@ class SkillBank:
             "title", "principle", "when_to_apply", "task_types",
             "source_trajectory_ids", "confidence", "retrieval_count",
             "effectiveness_score", "revision", "deprecated", "parent_id",
+            "distillation_run_id", "batch_id",
         }
         updates = {}
         for k, v in fields.items():
@@ -446,6 +514,431 @@ class SkillBank:
             [(datetime.now().isoformat(), sid) for sid in skill_ids],
         )
         self._conn.commit()
+
+    # ── Provenance, Snapshots & Transitive Rollback ───────────────────────
+
+    def snapshot_revision(
+        self,
+        skill_id: str,
+        *,
+        reason: str = "pre_merge",
+        merged_run_id: Optional[str] = None,
+        merged_batch_id: Optional[str] = None,
+        merged_trajectory_ids: Optional[List[str]] = None,
+    ) -> Optional[int]:
+        """Capture a full pre-mutation snapshot of a skill into `skill_revisions`."""
+        row = self._conn.execute(
+            "SELECT * FROM skills WHERE id = ?", (skill_id,)
+        ).fetchone()
+        if row is None:
+            return None
+
+        cursor = self._conn.execute(
+            """INSERT INTO skill_revisions
+               (skill_id, revision, title, skill_type, principle, when_to_apply,
+                task_types, source_trajectory_ids, source_outcome, confidence,
+                retrieval_count, effectiveness_score, embedding_idx, deprecated,
+                parent_id, teacher_model, distillation_run_id, batch_id,
+                merged_run_id, merged_batch_id, merged_trajectory_ids,
+                reason, captured_at, rolled_back)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+            (
+                row["id"],
+                row["revision"],
+                row["title"],
+                row["skill_type"],
+                row["principle"],
+                row["when_to_apply"],
+                row["task_types"],
+                row["source_trajectory_ids"],
+                row["source_outcome"],
+                row["confidence"],
+                row["retrieval_count"],
+                row["effectiveness_score"],
+                row["embedding_idx"],
+                row["deprecated"],
+                row["parent_id"],
+                row["teacher_model"],
+                row["distillation_run_id"],
+                row["batch_id"],
+                merged_run_id,
+                merged_batch_id,
+                json.dumps(list(merged_trajectory_ids or [])),
+                reason,
+                datetime.now().isoformat(),
+            ),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid)
+
+    def get_revisions(
+        self,
+        skill_id: str,
+        *,
+        include_rolled_back: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Return revision snapshots for a skill, newest first."""
+        if include_rolled_back:
+            rows = self._conn.execute(
+                """SELECT * FROM skill_revisions
+                   WHERE skill_id = ?
+                   ORDER BY revision DESC, snapshot_id DESC""",
+                (skill_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """SELECT * FROM skill_revisions
+                   WHERE skill_id = ? AND rolled_back = 0
+                   ORDER BY revision DESC, snapshot_id DESC""",
+                (skill_id,),
+            ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "snapshot_id": r["snapshot_id"],
+                    "skill_id": r["skill_id"],
+                    "revision": r["revision"],
+                    "title": r["title"],
+                    "skill_type": r["skill_type"],
+                    "principle": r["principle"],
+                    "when_to_apply": r["when_to_apply"],
+                    "task_types": json.loads(r["task_types"]),
+                    "source_trajectory_ids": json.loads(r["source_trajectory_ids"]),
+                    "source_outcome": r["source_outcome"],
+                    "confidence": r["confidence"],
+                    "retrieval_count": r["retrieval_count"],
+                    "effectiveness_score": r["effectiveness_score"],
+                    "embedding_idx": r["embedding_idx"],
+                    "deprecated": bool(r["deprecated"]),
+                    "parent_id": r["parent_id"],
+                    "teacher_model": r["teacher_model"],
+                    "distillation_run_id": r["distillation_run_id"],
+                    "batch_id": r["batch_id"],
+                    "merged_run_id": r["merged_run_id"],
+                    "merged_batch_id": r["merged_batch_id"],
+                    "merged_trajectory_ids": json.loads(r["merged_trajectory_ids"]),
+                    "reason": r["reason"],
+                    "captured_at": r["captured_at"],
+                    "rolled_back": bool(r["rolled_back"]),
+                }
+            )
+        return out
+
+    def find_by_source_trajectory(
+        self,
+        task_id: str,
+        *,
+        include_deprecated: bool = False,
+    ) -> List[Skill]:
+        """Find all skills whose provenance includes exact `task_id`."""
+        sql = "SELECT * FROM skills" if include_deprecated else "SELECT * FROM skills WHERE deprecated = 0"
+        rows = self._conn.execute(sql).fetchall()
+        matches: List[Skill] = []
+        for row in rows:
+            sources = json.loads(row["source_trajectory_ids"])
+            if task_id in sources:
+                matches.append(self._row_to_skill(row))
+        return matches
+
+    def find_by_distillation_run(
+        self,
+        distillation_run_id: str,
+        *,
+        include_deprecated: bool = False,
+    ) -> List[Skill]:
+        """Find skills created by or actively merged from `distillation_run_id`."""
+        created_rows = self._conn.execute(
+            "SELECT * FROM skills WHERE distillation_run_id = ?",
+            (distillation_run_id,),
+        ).fetchall()
+        merged_ids = {
+            r["skill_id"]
+            for r in self._conn.execute(
+                """SELECT DISTINCT skill_id FROM skill_revisions
+                   WHERE merged_run_id = ? AND rolled_back = 0""",
+                (distillation_run_id,),
+            ).fetchall()
+        }
+
+        seen: set[str] = set()
+        results: List[Skill] = []
+        for row in created_rows:
+            skill = self._row_to_skill(row)
+            seen.add(skill.id)
+            if include_deprecated or not skill.deprecated:
+                results.append(skill)
+
+        for sid in sorted(merged_ids):
+            if sid in seen:
+                continue
+            skill = self.get_by_id(sid)
+            if skill is None:
+                continue
+            if include_deprecated or not skill.deprecated:
+                results.append(skill)
+        return results
+
+    def find_lineage_descendants(
+        self,
+        root_skill_ids: List[str],
+        *,
+        include_deprecated: bool = True,
+    ) -> List[Skill]:
+        """Transitively traverse `parent_id` edges to collect all descendant skills."""
+        visited: set[str] = set(root_skill_ids)
+        queue: List[str] = list(root_skill_ids)
+        descendants: List[Skill] = []
+
+        while queue:
+            parent_id = queue.pop(0)
+            child_rows = self._conn.execute(
+                "SELECT * FROM skills WHERE parent_id = ?", (parent_id,)
+            ).fetchall()
+            for row in child_rows:
+                cid = row["id"]
+                if cid in visited:
+                    continue
+                visited.add(cid)
+                queue.append(cid)
+                skill = self._row_to_skill(row)
+                if include_deprecated or not skill.deprecated:
+                    descendants.append(skill)
+
+        return descendants
+
+    def _restore_skill_from_revision_row(self, snap: sqlite3.Row) -> None:
+        """Restore `skills` row to a captured pre-poison `skill_revisions` row."""
+        now_iso = datetime.now().isoformat()
+        self._conn.execute(
+            """UPDATE skills
+               SET title = ?,
+                   skill_type = ?,
+                   principle = ?,
+                   when_to_apply = ?,
+                   task_types = ?,
+                   source_trajectory_ids = ?,
+                   source_outcome = ?,
+                   confidence = ?,
+                   retrieval_count = ?,
+                   effectiveness_score = ?,
+                   revision = ?,
+                   deprecated = ?,
+                   parent_id = ?,
+                   teacher_model = ?,
+                   distillation_run_id = ?,
+                   batch_id = ?,
+                   updated_at = ?
+               WHERE id = ?""",
+            (
+                snap["title"],
+                snap["skill_type"],
+                snap["principle"],
+                snap["when_to_apply"],
+                snap["task_types"],
+                snap["source_trajectory_ids"],
+                snap["source_outcome"],
+                snap["confidence"],
+                snap["retrieval_count"],
+                snap["effectiveness_score"],
+                snap["revision"],
+                snap["deprecated"],
+                snap["parent_id"],
+                snap["teacher_model"],
+                snap["distillation_run_id"],
+                snap["batch_id"],
+                now_iso,
+                snap["skill_id"],
+            ),
+        )
+        self._conn.execute(
+            """UPDATE skill_revisions
+               SET rolled_back = 1
+               WHERE skill_id = ? AND snapshot_id >= ?""",
+            (snap["skill_id"], snap["snapshot_id"]),
+        )
+
+    def _cascade_deprecate_descendants(
+        self,
+        seed_skill_ids: List[str],
+        already_handled: set[str],
+    ) -> List[str]:
+        """Deprecate all transitive `parent_id` descendants not yet handled."""
+        cascaded: List[str] = []
+        descendants = self.find_lineage_descendants(seed_skill_ids, include_deprecated=True)
+        now_iso = datetime.now().isoformat()
+        for desc in descendants:
+            if desc.id in already_handled:
+                continue
+            already_handled.add(desc.id)
+            if not desc.deprecated:
+                self._conn.execute(
+                    "UPDATE skills SET deprecated = 1, updated_at = ? WHERE id = ?",
+                    (now_iso, desc.id),
+                )
+            cascaded.append(desc.id)
+        return cascaded
+
+    def rollback_source_trajectory(
+        self,
+        task_id: str,
+        *,
+        cascade_lineage: bool = True,
+    ) -> Dict[str, Any]:
+        """Roll back all skills tainted by `task_id`.
+
+        - Merged skills with a clean pre-poison snapshot in `skill_revisions`
+          are restored to the latest revision that does not contain `task_id`.
+        - Skills originally created from `task_id` (no clean pre-poison snapshot)
+          are deprecated.
+        - When `cascade_lineage=True`, all transitive `parent_id` descendants of
+          affected skills are deprecated.
+        """
+        direct_skills = self.find_by_source_trajectory(task_id, include_deprecated=True)
+        direct_ids = [s.id for s in direct_skills]
+        restored_ids: List[str] = []
+        deprecated_ids: List[str] = []
+        restored_revisions: Dict[str, int] = {}
+        now_iso = datetime.now().isoformat()
+
+        for skill in direct_skills:
+            revs = self._conn.execute(
+                """SELECT * FROM skill_revisions
+                   WHERE skill_id = ? AND rolled_back = 0
+                   ORDER BY revision DESC, snapshot_id DESC""",
+                (skill.id,),
+            ).fetchall()
+            clean_snap = None
+            for rev in revs:
+                rev_sources = json.loads(rev["source_trajectory_ids"])
+                if task_id not in rev_sources:
+                    clean_snap = rev
+                    break
+
+            if clean_snap is not None:
+                self._restore_skill_from_revision_row(clean_snap)
+                restored_ids.append(skill.id)
+                restored_revisions[skill.id] = int(clean_snap["revision"])
+            else:
+                self._conn.execute(
+                    "UPDATE skills SET deprecated = 1, updated_at = ? WHERE id = ?",
+                    (now_iso, skill.id),
+                )
+                deprecated_ids.append(skill.id)
+
+        cascaded_ids: List[str] = []
+        if cascade_lineage and direct_ids:
+            cascaded_ids = self._cascade_deprecate_descendants(
+                direct_ids, set(direct_ids)
+            )
+            deprecated_ids.extend(cascaded_ids)
+
+        self._conn.commit()
+        return {
+            "scope": "trajectory",
+            "target": task_id,
+            "direct_skill_ids": direct_ids,
+            "restored_skill_ids": restored_ids,
+            "deprecated_skill_ids": deprecated_ids,
+            "cascaded_skill_ids": cascaded_ids,
+            "restored_revisions": restored_revisions,
+        }
+
+    def rollback_distillation_run(
+        self,
+        distillation_run_id: str,
+        *,
+        cascade_lineage: bool = True,
+    ) -> Dict[str, Any]:
+        """Roll back an entire distillation run (`distillation_run_id`).
+
+        - Skills merged by `distillation_run_id` are restored to the pre-merge
+          snapshot captured immediately prior to `distillation_run_id`.
+        - Skills created by `distillation_run_id` are deprecated.
+        - When `cascade_lineage=True`, all transitive `parent_id` descendants
+          are deprecated.
+        """
+        direct_skills = self.find_by_distillation_run(
+            distillation_run_id, include_deprecated=True
+        )
+        direct_ids = [s.id for s in direct_skills]
+        restored_ids: List[str] = []
+        deprecated_ids: List[str] = []
+        restored_revisions: Dict[str, int] = {}
+        now_iso = datetime.now().isoformat()
+
+        for skill in direct_skills:
+            pre_merge_snap = self._conn.execute(
+                """SELECT * FROM skill_revisions
+                   WHERE skill_id = ? AND merged_run_id = ? AND rolled_back = 0
+                   ORDER BY snapshot_id ASC
+                   LIMIT 1""",
+                (skill.id, distillation_run_id),
+            ).fetchone()
+
+            if (
+                pre_merge_snap is not None
+                and pre_merge_snap["distillation_run_id"] != distillation_run_id
+            ):
+                self._restore_skill_from_revision_row(pre_merge_snap)
+                restored_ids.append(skill.id)
+                restored_revisions[skill.id] = int(pre_merge_snap["revision"])
+            else:
+                self._conn.execute(
+                    "UPDATE skills SET deprecated = 1, updated_at = ? WHERE id = ?",
+                    (now_iso, skill.id),
+                )
+                deprecated_ids.append(skill.id)
+
+        cascaded_ids: List[str] = []
+        if cascade_lineage and direct_ids:
+            cascaded_ids = self._cascade_deprecate_descendants(
+                direct_ids, set(direct_ids)
+            )
+            deprecated_ids.extend(cascaded_ids)
+
+        self._conn.commit()
+        return {
+            "scope": "distillation_run",
+            "target": distillation_run_id,
+            "direct_skill_ids": direct_ids,
+            "restored_skill_ids": restored_ids,
+            "deprecated_skill_ids": deprecated_ids,
+            "cascaded_skill_ids": cascaded_ids,
+            "restored_revisions": restored_revisions,
+        }
+
+    def rollback_skill_lineage(self, skill_id: str) -> Dict[str, Any]:
+        """Deprecate a skill and all transitive `parent_id` descendants."""
+        skill = self.get_by_id(skill_id)
+        if skill is None:
+            return {
+                "scope": "lineage",
+                "target": skill_id,
+                "direct_skill_ids": [],
+                "restored_skill_ids": [],
+                "deprecated_skill_ids": [],
+                "cascaded_skill_ids": [],
+                "restored_revisions": {},
+            }
+
+        now_iso = datetime.now().isoformat()
+        self._conn.execute(
+            "UPDATE skills SET deprecated = 1, updated_at = ? WHERE id = ?",
+            (now_iso, skill_id),
+        )
+        cascaded_ids = self._cascade_deprecate_descendants([skill_id], {skill_id})
+        self._conn.commit()
+        return {
+            "scope": "lineage",
+            "target": skill_id,
+            "direct_skill_ids": [skill_id],
+            "restored_skill_ids": [],
+            "deprecated_skill_ids": [skill_id] + cascaded_ids,
+            "cascaded_skill_ids": cascaded_ids,
+            "restored_revisions": {},
+        }
 
     # ── Search ────────────────────────────────────────────────────────────
 
@@ -558,6 +1051,7 @@ class SkillBank:
 
     def _row_to_skill(self, row: sqlite3.Row) -> Skill:
         """Convert a SQLite Row to a Skill dataclass."""
+        keys = set(row.keys())
         return Skill(
             id=row["id"],
             title=row["title"],
@@ -577,6 +1071,8 @@ class SkillBank:
             deprecated=bool(row["deprecated"]),
             parent_id=row["parent_id"],
             teacher_model=row["teacher_model"],
+            distillation_run_id=row["distillation_run_id"] if "distillation_run_id" in keys else None,
+            batch_id=row["batch_id"] if "batch_id" in keys else None,
         )
 
     @staticmethod

@@ -13,12 +13,34 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# JSON Canvas 1.0 specification enums and color grammar
+VALID_NODE_TYPES = frozenset({"text", "file", "link", "group"})
+VALID_EDGE_SIDES = frozenset({"top", "right", "bottom", "left"})
+VALID_EDGE_ENDS = frozenset({"none", "arrow"})
+VALID_BACKGROUND_STYLES = frozenset({"cover", "ratio", "repeat"})
+VALID_COLOR_PRESETS = frozenset({"1", "2", "3", "4", "5", "6"})
+_GROUP_ONLY_FIELDS = ("label", "background", "backgroundStyle")
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+
+def _is_strict_int(value: Any) -> bool:
+    """Return True only for exact Python integers (rejects float and bool)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_canvas_color(value: Any) -> bool:
+    """Validate JSON Canvas 1.0 canvasColor (presets '1'..'6' or hex string)."""
+    if not isinstance(value, str):
+        return False
+    return value in VALID_COLOR_PRESETS or bool(_HEX_COLOR_RE.match(value))
 
 
 class ChangeType(str, Enum):
@@ -198,7 +220,18 @@ def compute_canvas_diff(baseline: dict[str, Any], current: dict[str, Any]) -> Ca
 
             if field_changes:
                 # Determine if it's a move or content modification
-                content_keys = {"text", "color", "label", "width", "height"}
+                content_keys = {
+                    "text",
+                    "file",
+                    "subpath",
+                    "url",
+                    "color",
+                    "label",
+                    "background",
+                    "backgroundStyle",
+                    "width",
+                    "height",
+                }
                 has_content_change = any(k in field_changes for k in content_keys)
 
                 if has_content_change:
@@ -436,7 +469,23 @@ def apply_constraints_to_plan(
 
 
 def validate_canvas_schema(canvas: dict[str, Any]) -> list[str]:
-    """Validate a canvas against JSON Canvas schema.
+    """Validate a canvas strictly against JSON Canvas 1.0 specification.
+
+    Enforces:
+    - Top-level dict with optional list `nodes` and `edges`
+    - Unique non-empty string `id` on all nodes and edges
+    - Strict integer (non-bool, non-float) `x`, `y`, `width`, `height` (width/height >= 0)
+    - Node `type` in {'text', 'file', 'link', 'group'} with type-required fields:
+      - text: required string `text`
+      - file: required non-empty string `file`, optional `#`-prefixed string `subpath`
+      - link: required non-empty string `url`
+      - group: optional string `label`, string `background`,
+        `backgroundStyle` in {'cover', 'ratio', 'repeat'}
+      - non-group nodes must not carry group-only fields (`label`, `background`, `backgroundStyle`)
+    - Edge `fromNode`/`toNode` referencing declared nodes, optional `fromSide`/`toSide`
+      in {'top', 'right', 'bottom', 'left'}, optional `fromEnd`/`toEnd` in {'none', 'arrow'},
+      optional string `label`
+    - Optional `color` matching JSON Canvas 1.0 `canvasColor` ('1'..'6' or hex)
 
     Args:
         canvas: Canvas dict to validate
@@ -444,7 +493,7 @@ def validate_canvas_schema(canvas: dict[str, Any]) -> list[str]:
     Returns:
         List of validation errors (empty if valid)
     """
-    errors = []
+    errors: list[str] = []
 
     if not isinstance(canvas, dict):
         return ["Canvas must be a dict"]
@@ -452,52 +501,137 @@ def validate_canvas_schema(canvas: dict[str, Any]) -> list[str]:
     nodes = canvas.get("nodes", [])
     edges = canvas.get("edges", [])
 
-    if not isinstance(nodes, list):
+    nodes_valid_list = isinstance(nodes, list)
+    edges_valid_list = isinstance(edges, list)
+    if not nodes_valid_list:
         errors.append("'nodes' must be a list")
-    if not isinstance(edges, list):
+    if not edges_valid_list:
         errors.append("'edges' must be a list")
 
     # Validate nodes
-    node_ids = set()
-    for i, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            errors.append(f"Node {i}: must be a dict")
-            continue
+    node_ids: set[str] = set()
+    if nodes_valid_list:
+        for i, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                errors.append(f"Node {i}: must be a dict")
+                continue
 
-        if "id" not in node:
-            errors.append(f"Node {i}: missing 'id'")
-        else:
-            if node["id"] in node_ids:
-                errors.append(f"Node {i}: duplicate id '{node['id']}'")
-            node_ids.add(node["id"])
+            if "id" not in node:
+                errors.append(f"Node {i}: missing 'id'")
+            elif not isinstance(node["id"], str) or not node["id"]:
+                errors.append(f"Node {i}: 'id' must be a non-empty string")
+            else:
+                if node["id"] in node_ids:
+                    errors.append(f"Node {i}: duplicate id '{node['id']}'")
+                node_ids.add(node["id"])
 
-        if "type" not in node:
-            errors.append(f"Node {i}: missing 'type'")
+            node_type = node.get("type")
+            if "type" not in node:
+                errors.append(f"Node {i}: missing 'type'")
+            elif not isinstance(node_type, str) or node_type not in VALID_NODE_TYPES:
+                errors.append(
+                    f"Node {i}: invalid 'type' {node_type!r} (expected one of {sorted(VALID_NODE_TYPES)})"
+                )
 
-        for required in ("x", "y", "width", "height"):
-            if required not in node:
-                errors.append(f"Node {i}: missing '{required}'")
-            elif not isinstance(node[required], int | float):
-                errors.append(f"Node {i}: '{required}' must be numeric")
+            for required in ("x", "y", "width", "height"):
+                if required not in node:
+                    errors.append(f"Node {i}: missing '{required}'")
+                elif not _is_strict_int(node[required]):
+                    errors.append(f"Node {i}: '{required}' must be an integer")
+                elif required in ("width", "height") and node[required] < 0:
+                    errors.append(f"Node {i}: '{required}' must be non-negative")
+
+            if "color" in node and not _is_valid_canvas_color(node["color"]):
+                errors.append(f"Node {i}: invalid 'color' {node['color']!r}")
+
+            if node_type == "text":
+                if "text" not in node:
+                    errors.append(f"Node {i}: text node missing required 'text'")
+                elif not isinstance(node["text"], str):
+                    errors.append(f"Node {i}: 'text' must be a string")
+            elif node_type == "file":
+                if "file" not in node:
+                    errors.append(f"Node {i}: file node missing required 'file'")
+                elif not isinstance(node["file"], str) or not node["file"]:
+                    errors.append(f"Node {i}: 'file' must be a non-empty string")
+                if "subpath" in node:
+                    subpath = node["subpath"]
+                    if not isinstance(subpath, str) or not subpath.startswith("#"):
+                        errors.append(
+                            f"Node {i}: 'subpath' must be a string starting with '#'"
+                        )
+            elif node_type == "link":
+                if "url" not in node:
+                    errors.append(f"Node {i}: link node missing required 'url'")
+                elif not isinstance(node["url"], str) or not node["url"]:
+                    errors.append(f"Node {i}: 'url' must be a non-empty string")
+            elif node_type == "group":
+                if "label" in node and not isinstance(node["label"], str):
+                    errors.append(f"Node {i}: 'label' must be a string")
+                if "background" in node and not isinstance(node["background"], str):
+                    errors.append(f"Node {i}: 'background' must be a string")
+                if "backgroundStyle" in node:
+                    bg_style = node["backgroundStyle"]
+                    if not isinstance(bg_style, str) or bg_style not in VALID_BACKGROUND_STYLES:
+                        errors.append(
+                            f"Node {i}: invalid 'backgroundStyle' {bg_style!r} "
+                            f"(expected one of {sorted(VALID_BACKGROUND_STYLES)})"
+                        )
+
+            if node_type in ("text", "file", "link"):
+                for group_field in _GROUP_ONLY_FIELDS:
+                    if group_field in node:
+                        errors.append(
+                            f"Node {i}: '{group_field}' is only valid on 'group' nodes"
+                        )
 
     # Validate edges
-    edge_ids = set()
-    for i, edge in enumerate(edges):
-        if not isinstance(edge, dict):
-            errors.append(f"Edge {i}: must be a dict")
-            continue
+    edge_ids: set[str] = set()
+    if edges_valid_list:
+        for i, edge in enumerate(edges):
+            if not isinstance(edge, dict):
+                errors.append(f"Edge {i}: must be a dict")
+                continue
 
-        if "id" not in edge:
-            errors.append(f"Edge {i}: missing 'id'")
-        else:
-            if edge["id"] in edge_ids:
-                errors.append(f"Edge {i}: duplicate id '{edge['id']}'")
-            edge_ids.add(edge["id"])
+            if "id" not in edge:
+                errors.append(f"Edge {i}: missing 'id'")
+            elif not isinstance(edge["id"], str) or not edge["id"]:
+                errors.append(f"Edge {i}: 'id' must be a non-empty string")
+            else:
+                if edge["id"] in edge_ids:
+                    errors.append(f"Edge {i}: duplicate id '{edge['id']}'")
+                edge_ids.add(edge["id"])
 
-        for required in ("fromNode", "toNode"):
-            if required not in edge:
-                errors.append(f"Edge {i}: missing '{required}'")
-            elif edge[required] not in node_ids:
-                errors.append(f"Edge {i}: {required} '{edge[required]}' not found in nodes")
+            for required in ("fromNode", "toNode"):
+                if required not in edge:
+                    errors.append(f"Edge {i}: missing '{required}'")
+                elif not isinstance(edge[required], str) or not edge[required]:
+                    errors.append(f"Edge {i}: '{required}' must be a non-empty string")
+                elif edge[required] not in node_ids:
+                    errors.append(f"Edge {i}: {required} '{edge[required]}' not found in nodes")
+
+            for side_field in ("fromSide", "toSide"):
+                if side_field in edge:
+                    side_val = edge[side_field]
+                    if not isinstance(side_val, str) or side_val not in VALID_EDGE_SIDES:
+                        errors.append(
+                            f"Edge {i}: invalid '{side_field}' {side_val!r} "
+                            f"(expected one of {sorted(VALID_EDGE_SIDES)})"
+                        )
+
+            for end_field in ("fromEnd", "toEnd"):
+                if end_field in edge:
+                    end_val = edge[end_field]
+                    if not isinstance(end_val, str) or end_val not in VALID_EDGE_ENDS:
+                        errors.append(
+                            f"Edge {i}: invalid '{end_field}' {end_val!r} "
+                            f"(expected one of {sorted(VALID_EDGE_ENDS)})"
+                        )
+
+            if "color" in edge and not _is_valid_canvas_color(edge["color"]):
+                errors.append(f"Edge {i}: invalid 'color' {edge['color']!r}")
+
+            if "label" in edge and not isinstance(edge["label"], str):
+                errors.append(f"Edge {i}: 'label' must be a string")
 
     return errors

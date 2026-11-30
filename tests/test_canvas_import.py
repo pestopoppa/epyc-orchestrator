@@ -364,7 +364,7 @@ class TestValidateCanvasSchema:
     def test_valid_canvas(self):
         canvas = {
             "nodes": [
-                {"id": "n1", "type": "text", "x": 0, "y": 0, "width": 100, "height": 50}
+                {"id": "n1", "type": "text", "x": 0, "y": 0, "width": 100, "height": 50, "text": "Node 1"}
             ],
             "edges": [
                 {"id": "e1", "fromNode": "n1", "toNode": "n1"}

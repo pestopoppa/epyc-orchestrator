@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -280,9 +281,11 @@ class DistillationReport:
     teacher_calls: int = 0
     prompt_chars: int = 0
     response_chars: int = 0
+    distillation_run_id: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "distillation_run_id": self.distillation_run_id,
             "total_trajectories": self.total_trajectories,
             "success_trajectories": self.success_trajectories,
             "failure_trajectories": self.failure_trajectories,
@@ -332,6 +335,8 @@ class DistillationPipeline:
         self,
         trajectories: List[Dict[str, Any]],
         failure_graph_summary: str = "No FailureGraph context available.",
+        *,
+        distillation_run_id: Optional[str] = None,
     ) -> DistillationReport:
         """
         Run full distillation on a set of trajectory dicts.
@@ -341,6 +346,7 @@ class DistillationPipeline:
                 - task_id, task_type, objective, routing_decision, outcome
             failure_graph_summary: Markdown summary from FailureGraph for
                 cross-referencing in failure lesson prompts
+            distillation_run_id: Optional explicit provenance ID for this run
 
         Returns:
             DistillationReport with counts and errors
@@ -348,7 +354,14 @@ class DistillationPipeline:
         import time
 
         start = time.monotonic()
-        report = DistillationReport(total_trajectories=len(trajectories))
+        run_id = (
+            distillation_run_id
+            or f"distill_{datetime.now().strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        )
+        report = DistillationReport(
+            total_trajectories=len(trajectories),
+            distillation_run_id=run_id,
+        )
 
         admitted_trajectories: List[Dict[str, Any]] = []
         for trajectory in trajectories:
@@ -378,19 +391,22 @@ class DistillationPipeline:
 
         if successes:
             skills = await self._distill_category(
-                successes, "routing", failure_graph_summary, report
+                successes, "routing", failure_graph_summary, report,
+                distillation_run_id=run_id,
             )
             all_skills.extend(skills)
 
         if failures:
             skills = await self._distill_category(
-                failures, "failure_lesson", failure_graph_summary, report
+                failures, "failure_lesson", failure_graph_summary, report,
+                distillation_run_id=run_id,
             )
             all_skills.extend(skills)
 
         if escalations:
             skills = await self._distill_category(
-                escalations, "escalation", failure_graph_summary, report
+                escalations, "escalation", failure_graph_summary, report,
+                distillation_run_id=run_id,
             )
             all_skills.extend(skills)
 
@@ -417,6 +433,8 @@ class DistillationPipeline:
         skill_type: str,
         failure_graph_summary: str,
         report: DistillationReport,
+        *,
+        distillation_run_id: Optional[str] = None,
     ) -> List[tuple[Skill, Optional[np.ndarray]]]:
         """Distill a category of trajectories into skills."""
         from .prompts import (
@@ -481,9 +499,20 @@ class DistillationPipeline:
                 continue
 
             # Convert to Skill objects
+            batch_id = (
+                f"{distillation_run_id}:{skill_type}:{i}"
+                if distillation_run_id
+                else f"{skill_type}:{i}"
+            )
             for raw in raw_skills:
                 try:
-                    skill = self._raw_to_skill(raw, skill_type, batch)
+                    skill = self._raw_to_skill(
+                        raw,
+                        skill_type,
+                        batch,
+                        distillation_run_id=distillation_run_id,
+                        batch_id=batch_id,
+                    )
                     embedding = self._embed_skill(skill)
                     results.append((skill, embedding))
                     report.skills_proposed += 1
@@ -498,8 +527,11 @@ class DistillationPipeline:
         raw: Dict[str, Any],
         default_skill_type: str,
         source_trajectories: List[Dict[str, Any]],
+        *,
+        distillation_run_id: Optional[str] = None,
+        batch_id: Optional[str] = None,
     ) -> Skill:
-        """Convert a parsed JSON dict to a Skill object."""
+        """Convert a parsed JSON dict to a Skill object with lossless batch provenance."""
         skill_type = raw.get("skill_type", default_skill_type)
         if skill_type not in ("general", "routing", "escalation", "failure_lesson"):
             skill_type = default_skill_type
@@ -509,7 +541,7 @@ class DistillationPipeline:
             task_types = [task_types]
 
         source_ids = [
-            t.get("task_id", "unknown") for t in source_trajectories[:10]
+            t.get("task_id", "unknown") for t in source_trajectories
         ]
 
         return Skill(
@@ -523,6 +555,8 @@ class DistillationPipeline:
             source_outcome=raw.get("source_outcome", "success"),
             confidence=0.5,  # New skills start neutral
             teacher_model=self.teacher.model_id,
+            distillation_run_id=distillation_run_id,
+            batch_id=batch_id,
         )
 
     def _embed_skill(self, skill: Skill) -> Optional[np.ndarray]:
@@ -579,9 +613,19 @@ class DistillationPipeline:
                     existing.skill_type == skill.skill_type
                     and _overlaps(existing.task_types, skill.task_types)
                 ):
-                    # Merge: update existing skill
+                    # Capture pre-merge snapshot before mutating existing skill
+                    self.skill_bank.snapshot_revision(
+                        existing.id,
+                        reason="pre_merge",
+                        merged_run_id=skill.distillation_run_id or report.distillation_run_id or None,
+                        merged_batch_id=skill.batch_id,
+                        merged_trajectory_ids=list(skill.source_trajectory_ids),
+                    )
+                    # Merge: update existing skill deterministically
                     merged_sources = list(
-                        set(existing.source_trajectory_ids + skill.source_trajectory_ids)
+                        dict.fromkeys(
+                            existing.source_trajectory_ids + skill.source_trajectory_ids
+                        )
                     )
                     self.skill_bank.update(
                         existing.id,
