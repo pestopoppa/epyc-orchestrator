@@ -74,6 +74,34 @@ except ImportError:
     _ROUTING_CLASSIFIER_AVAILABLE = False
     RoutingClassifier = None
 
+# Venn rank-16 BilinearHead (advisory-only offline outcome compiler; default-off flag)
+try:
+    from .venn_bilinear_head import (
+        BilinearHead,
+        CalibrationGateResult,
+        CompiledVennOutcomeHead,
+        SecurityCallerRefusedError,
+        VennAdvisoryScore,
+        compile_venn_bilinear_head,
+        debiased_ece,
+        debiased_ece_interval,
+        score_with_venn_flag,
+        validate_advisory_caller,
+    )
+    _VENN_BILINEAR_HEAD_AVAILABLE = True
+except ImportError:
+    _VENN_BILINEAR_HEAD_AVAILABLE = False
+    BilinearHead = None
+    CalibrationGateResult = None
+    CompiledVennOutcomeHead = None
+    SecurityCallerRefusedError = None
+    VennAdvisoryScore = None
+    compile_venn_bilinear_head = None
+    debiased_ece = None
+    debiased_ece_interval = None
+    score_with_venn_flag = None
+    validate_advisory_caller = None
+
 # Graph modules are optional (require kuzu)
 try:
     from .failure_graph import FailureGraph, FailureMode, Symptom, Mitigation
@@ -123,6 +151,17 @@ __all__ = [
     "StrategyEntry",
     # Routing classifier (optional)
     "RoutingClassifier",
+    # Venn rank-16 BilinearHead (advisory-only, default-off flag)
+    "BilinearHead",
+    "CalibrationGateResult",
+    "CompiledVennOutcomeHead",
+    "SecurityCallerRefusedError",
+    "VennAdvisoryScore",
+    "compile_venn_bilinear_head",
+    "debiased_ece",
+    "debiased_ece_interval",
+    "score_with_venn_flag",
+    "validate_advisory_caller",
     # Graphs (optional)
     "FailureGraph",
     "FailureMode",

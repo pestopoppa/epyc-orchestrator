@@ -56,9 +56,13 @@ class HybridRouter:
         admissible_roles_provider: Optional[Any] = None,
         bilinear_scorer: Optional[Any] = None,
         bilinear_selection_enabled: bool = False,
+        venn_bilinear_head: Optional[Any] = None,
+        venn_confidence_threshold: float = 0.7,
     ):
         self.action_outcome_scorer = action_outcome_scorer
         self.admissible_roles_provider = admissible_roles_provider
+        self.venn_bilinear_head = venn_bilinear_head
+        self.venn_confidence_threshold = float(venn_confidence_threshold)
         self.retriever = retriever
         self.rule_based = rule_based_router
         self.graph_router = graph_router
@@ -579,6 +583,88 @@ class HybridRouter:
             logger.debug("outcome routing abstained", exc_info=True)
             return None
 
+    def _try_venn_bilinear_route(
+        self, task_ir: Dict[str, Any]
+    ) -> Optional[List[str]]:
+        """Advisory-only Venn rank-16 BilinearHead fast path (MEMRL-VENN-BILINEAR-HEAD-1).
+
+        Gated strictly behind ``features().venn_bilinear_head`` (default False).
+        When the flag is off, returns ``None`` immediately with zero extra work.
+        Unconditionally propagates ``SecurityCallerRefusedError`` if a security,
+        guardrail, containment, or authoritative caller attempts to invoke it.
+        """
+        if self.venn_bilinear_head is None:
+            return None
+        from src.features import features
+        from .venn_bilinear_head import (
+            SecurityCallerRefusedError,
+            score_with_venn_flag,
+        )
+
+        caller = str(task_ir.get("caller") or "hybrid_router")
+        purpose = str(task_ir.get("purpose") or "advisory_routing")
+        domain = task_ir.get("domain")
+        authoritative = bool(task_ir.get("authoritative", False))
+
+        if not features().venn_bilinear_head:
+            # Even when the flag is off, validate security caller refusal if explicitly
+            # targeted at security/guardrail/containment when a Venn head is attached,
+            # while leaving ordinary routing callers 100% untouched.
+            if task_ir.get("caller") or task_ir.get("purpose") or task_ir.get("domain") or authoritative:
+                score_with_venn_flag(
+                    self.venn_bilinear_head,
+                    np.zeros(1, dtype=np.float32),
+                    caller=caller,
+                    purpose=purpose,
+                    authoritative=authoritative,
+                    domain=str(domain) if domain is not None else None,
+                )
+            return None
+
+        state_vec = task_ir.get("venn_state_vector")
+        if state_vec is None:
+            try:
+                emb = self.retriever.embedder.embed_task_ir(task_ir, side="query")
+                state_vec = np.asarray(emb, dtype=np.float32)
+            except Exception:
+                return None
+
+        try:
+            advisory = score_with_venn_flag(
+                self.venn_bilinear_head,
+                np.asarray(state_vec, dtype=np.float32),
+                caller=caller,
+                purpose=purpose,
+                authoritative=authoritative,
+                domain=str(domain) if domain is not None else None,
+            )
+        except SecurityCallerRefusedError:
+            raise
+        except Exception as exc:
+            logger.debug("Venn BilinearHead advisory scoring skipped: %s", exc)
+            return None
+
+        if advisory is None or not advisory.calibrated:
+            return None
+        if advisory.confidence < self.venn_confidence_threshold:
+            return None
+        routing = self._parse_routing_action(advisory.choice)
+        if not routing:
+            return None
+        self.retriever.update_last_role(routing[0])
+        self.last_decision_meta = {
+            "decision_source": "venn_bilinear_advisory",
+            "chosen_action": advisory.choice,
+            "venn_confidence": round(advisory.confidence, 4),
+            "venn_temperature": round(advisory.temperature, 4),
+            "venn_calibrated": advisory.calibrated,
+            "venn_latency_ms": round(advisory.latency_ms, 4),
+            "venn_head_sha256": advisory.head_sha256,
+            "advisory_only": True,
+            "authoritative": False,
+        }
+        return routing
+
     def route(
         self,
         task_ir: Dict[str, Any],
@@ -594,12 +680,17 @@ class HybridRouter:
             (routing_decision, strategy_used) tuple
             strategy_used is "learned" or "rules"
         """
+        preference_override = isinstance(task_ir.get("routing_preferences"), dict)
+        if not preference_override:
+            venn_routing = self._try_venn_bilinear_route(task_ir)
+            if venn_routing:
+                return (venn_routing, "venn_bilinear_advisory")
+
         outcome_role = self._try_outcome_route(task_ir, priors)
         if outcome_role:
             return ([outcome_role], "action_outcome")
 
         # Classifier fast-path: skip full retrieval if confident
-        preference_override = isinstance(task_ir.get("routing_preferences"), dict)
         if self.routing_classifier is not None and not preference_override:
             features = self._build_classifier_features(task_ir)
             if features is not None:

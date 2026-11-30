@@ -40,6 +40,31 @@ _FLAGS = {
     "-ub": "ubatch",
     "--ubatch-size": "ubatch",
 }
+_NONCAUSAL_FLAGS = {
+    "--ctx-checkpoints": "ctx_checkpoints",
+    "--cache-ram": "cache_ram",
+}
+FORBIDDEN_SERVER_FLAGS = frozenset(
+    {
+        "--override-kv",
+        "--lora",
+        "--lora-scaled",
+        "--control-vector",
+        "--control-vector-scaled",
+        "--models-dir",
+        "--model-url",
+        "--hf-repo",
+    }
+)
+# Known folded-RMSNorm calibration temperatures baked into weights (w' = (1 + w) / T - 1).
+# Because T is already folded into the final RMSNorm weight, callers MUST pass external T = 1.0.
+KNOWLINE_FOLDED_NORM_TEMPERATURES: dict[str, float] = {
+    "knowline-4b-gen5.5": 1.50,
+    "knowline-4b-gen5": 1.50,
+    "knowline-35b-a3b-gen1.5": 1.20,
+    "knowline-35b-a3b-gen1": 1.20,
+}
+_FOLDED_TEMP_TOL = 1e-6
 
 
 def _exact(f, n):
@@ -60,7 +85,7 @@ def _string(f):
     return _exact(f, n).decode("utf-8")
 
 
-def _value(f, kind, depth=0):
+def _value(f, kind, depth=0, *, capture_string_array=False):
     if kind in _SCALARS:
         return _number(f, _SCALARS[kind])
     if kind == 8:
@@ -72,14 +97,129 @@ def _value(f, kind, depth=0):
         if element in _SCALARS:
             size = struct.calcsize(_SCALARS[element]) * count
             f.seek(size, os.SEEK_CUR)
-        else:
-            for _ in range(count):
-                _value(f, element, depth + 1)
+            return None
+        if capture_string_array and element == 8 and count <= 1024:
+            return [_string(f) for _ in range(count)]
+        for _ in range(count):
+            _value(f, element, depth + 1)
         return None
     raise ValueError("unknown or nested GGUF metadata type")
 
 
-def read_decision_temperatures(path):
+def _parse_positive_temperature(value, *, label="decision temperature metadata"):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"invalid {label}")
+    try:
+        temp = float(value)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label}") from exc
+    if not math.isfinite(temp) or temp <= 0:
+        raise ValueError(f"invalid {label}")
+    return temp
+
+
+def detect_folded_norm_temperature(metadata, *, model_path=None, explicit_folded_temperature=None):
+    """Resolve weight-folded RMSNorm calibration temperature, if any.
+
+    Priority:
+      1. Explicit caller-supplied ``explicit_folded_temperature``.
+      2. Explicit GGUF metadata key (``<arch>.decision.folded_temperature``,
+         ``decision.folded_temperature``, or ``knowline.folded_temperature``).
+      3. Known KnowLine folded-RMSNorm model family in ``general.name``,
+         ``general.basename``, or ``model_path`` filename.
+    """
+    if explicit_folded_temperature is not None:
+        return _parse_positive_temperature(
+            explicit_folded_temperature, label="folded RMSNorm temperature"
+        )
+    arch = metadata.get("general.architecture")
+    meta_keys = []
+    if isinstance(arch, str) and arch:
+        meta_keys.append(f"{arch}.decision.folded_temperature")
+    meta_keys.extend(("decision.folded_temperature", "knowline.folded_temperature"))
+    for key in meta_keys:
+        if key in metadata:
+            return _parse_positive_temperature(
+                metadata[key], label="folded RMSNorm temperature"
+            )
+    candidates = []
+    for key in ("general.name", "general.basename"):
+        raw = metadata.get(key)
+        if isinstance(raw, str) and raw:
+            candidates.append(raw.lower())
+    if model_path is not None:
+        candidates.append(Path(model_path).name.lower())
+    # Match longer family keys first (e.g. gen5.5 before gen5).
+    for family, folded_t in sorted(
+        KNOWLINE_FOLDED_NORM_TEMPERATURES.items(), key=lambda item: -len(item[0])
+    ):
+        for candidate in candidates:
+            normalized = candidate.replace("_", "-")
+            if family in normalized:
+                return folded_t
+    return None
+
+
+def guard_folded_norm_temperature(
+    folded_norm_temperature,
+    decision_temperatures=None,
+    *,
+    external_temperature=None,
+    external_temperatures=None,
+    tol=_FOLDED_TEMP_TOL,
+):
+    """Fail closed if a folded-RMSNorm model would be double-scaled by an external T != 1.0.
+
+    KnowLine-4B-Gen5/5.5 (T=1.50) and KnowLine-35B-A3B-Gen1/1.5 (T=1.20) fold their
+    calibration temperature directly into ``model.language_model.norm.weight`` via
+    ``w' = (1 + w) / T - 1``. Any external temperature other than identity (1.0)
+    produces ``T_eff = T_folded * T_external`` and corrupts calibrated probabilities.
+    """
+    if folded_norm_temperature is None:
+        if external_temperature is not None:
+            _parse_positive_temperature(external_temperature, label="external temperature")
+        if external_temperatures is not None:
+            for key, val in external_temperatures.items():
+                _parse_positive_temperature(val, label=f"external temperature {key!r}")
+        return 1.0 if external_temperature is None else float(external_temperature)
+
+    folded_t = _parse_positive_temperature(
+        folded_norm_temperature, label="folded RMSNorm temperature"
+    )
+    is_folded = abs(folded_t - 1.0) > tol
+
+    if decision_temperatures:
+        for key, value in decision_temperatures.items():
+            temp = _parse_positive_temperature(value, label="decision temperature metadata")
+            if is_folded and abs(temp - 1.0) > tol:
+                raise ValueError(
+                    f"double-scaling KnowLine folded-RMSNorm temperature refused: "
+                    f"weights already fold T={folded_t:.4g}, but GGUF key {key!r} sets T={temp:.4g} "
+                    f"(must be 1.0)"
+                )
+
+    if external_temperature is not None:
+        ext_t = _parse_positive_temperature(external_temperature, label="external temperature")
+        if is_folded and abs(ext_t - 1.0) > tol:
+            raise ValueError(
+                f"double-scaling KnowLine folded-RMSNorm temperature refused: "
+                f"weights already fold T={folded_t:.4g}, external temperature T={ext_t:.4g} != 1.0"
+            )
+
+    if external_temperatures is not None:
+        for key, value in external_temperatures.items():
+            ext_t = _parse_positive_temperature(value, label=f"external temperature {key!r}")
+            if is_folded and abs(ext_t - 1.0) > tol:
+                raise ValueError(
+                    f"double-scaling KnowLine folded-RMSNorm temperature refused: "
+                    f"weights already fold T={folded_t:.4g}, external temperature {key!r}={ext_t:.4g} != 1.0"
+                )
+
+    return 1.0 if external_temperature is None else float(external_temperature)
+
+
+def read_decision_metadata(path):
+    """Read architecture, temperatures, causal attention flag, and decision metadata from GGUF."""
     with open(path, "rb") as f:
         if _exact(f, 4) != b"GGUF" or _number(f, "I") not in (2, 3):
             raise ValueError("unsupported GGUF header")
@@ -93,35 +233,137 @@ def read_decision_temperatures(path):
             if key in metadata:
                 raise ValueError("duplicate GGUF metadata key")
             kind = _number(f, "I")
-            metadata[key] = _value(f, kind)
+            metadata[key] = _value(
+                f, kind, capture_string_array=(key == "tokenizer.chat_templates")
+            )
         if f.tell() > os.fstat(f.fileno()).st_size:
             raise ValueError("truncated GGUF metadata")
     arch = metadata.get("general.architecture")
     if not isinstance(arch, str) or not arch:
         raise ValueError("GGUF missing architecture")
     prefix = arch + ".decision.temperature."
-    result = {}
+    temperatures = {}
     for key, value in metadata.items():
         marker = "decision.temperature."
         if key.startswith(marker) or "." + marker in key:
-            if (
-                not key.split(marker, 1)[1]
-                or isinstance(value, bool)
-                or not isinstance(value, (int, float, str))
-            ):
+            if not key.split(marker, 1)[1]:
                 raise ValueError("invalid decision temperature metadata")
-            try:
-                temp = float(value)
-            except ValueError as exc:
-                raise ValueError("invalid decision temperature metadata") from exc
-            if not math.isfinite(temp) or temp <= 0:
-                raise ValueError("invalid decision temperature metadata")
-            result[key] = value
-    return arch, prefix, result
+            _parse_positive_temperature(value, label="decision temperature metadata")
+            temperatures[key] = value
+
+    causal_key = arch + ".attention.causal"
+    attention_causal = None
+    if causal_key in metadata:
+        raw_causal = metadata[causal_key]
+        if not isinstance(raw_causal, bool):
+            raise ValueError(f"invalid {causal_key} metadata: expected bool")
+        attention_causal = raw_causal
+
+    other_attention_causal = {}
+    for key, value in metadata.items():
+        if key != causal_key and (key == "attention.causal" or key.endswith(".attention.causal")):
+            if not isinstance(value, bool):
+                raise ValueError(f"invalid {key} metadata: expected bool")
+            other_attention_causal[key] = value
+
+    decision_type_key = arch + ".decision.type"
+    decision_type = None
+    if decision_type_key in metadata:
+        raw_dt = metadata[decision_type_key]
+        if not isinstance(raw_dt, str) or not raw_dt.strip():
+            raise ValueError(f"invalid {decision_type_key} metadata: expected non-empty string")
+        decision_type = raw_dt
+
+    enable_thinking_key = arch + ".decision.enable_thinking"
+    decision_enable_thinking = None
+    if enable_thinking_key in metadata:
+        raw_et = metadata[enable_thinking_key]
+        if not isinstance(raw_et, bool):
+            raise ValueError(f"invalid {enable_thinking_key} metadata: expected bool")
+        decision_enable_thinking = raw_et
+
+    systemone_template = metadata.get("tokenizer.chat_template.systemone")
+    if systemone_template is not None and not isinstance(systemone_template, str):
+        raise ValueError("invalid tokenizer.chat_template.systemone metadata: expected string")
+    systemone_sha256 = (
+        hashlib.sha256(systemone_template.encode("utf-8")).hexdigest()
+        if isinstance(systemone_template, str)
+        else None
+    )
+
+    chat_templates = metadata.get("tokenizer.chat_templates")
+    if chat_templates is not None and (
+        not isinstance(chat_templates, list)
+        or not all(isinstance(item, str) for item in chat_templates)
+    ):
+        raise ValueError("invalid tokenizer.chat_templates metadata: expected string array")
+
+    folded_norm_temperature = detect_folded_norm_temperature(metadata, model_path=path)
+
+    return {
+        "architecture": arch,
+        "native_temperature_prefix": prefix,
+        "decision_temperatures": temperatures,
+        "attention_causal_key": causal_key,
+        "attention_causal": attention_causal,
+        "other_attention_causal": other_attention_causal,
+        "decision_type": decision_type,
+        "decision_enable_thinking": decision_enable_thinking,
+        "systemone_template": systemone_template,
+        "systemone_template_sha256": systemone_sha256,
+        "chat_templates": chat_templates,
+        "folded_norm_temperature": folded_norm_temperature,
+        "general_name": metadata.get("general.name") if isinstance(metadata.get("general.name"), str) else None,
+        "file_type": metadata.get("general.file_type") if isinstance(metadata.get("general.file_type"), int) and not isinstance(metadata.get("general.file_type"), bool) else None,
+    }
+
+
+def read_decision_temperatures(path):
+    info = read_decision_metadata(path)
+    return (
+        info["architecture"],
+        info["native_temperature_prefix"],
+        info["decision_temperatures"],
+    )
+
+
+def assert_no_forbidden_server_flags(argv):
+    """Reject ``--override-kv`` and unsupported runtime model override/adapter flags."""
+    for arg in argv[1:]:
+        flag = arg.split("=", 1)[0]
+        if flag in FORBIDDEN_SERVER_FLAGS:
+            raise ValueError(
+                f"server uses unsupported model override, adapter or router: {flag}"
+            )
+
+
+def parse_noncausal_safety_flags(argv):
+    """Parse optional non-causal v10 safety flags (``--ctx-checkpoints``, ``--cache-ram``)."""
+    assert_no_forbidden_server_flags(argv)
+    result = {}
+    i = 1
+    while i < len(argv):
+        token = argv[i]
+        key, sep, value = token.partition("=")
+        if key in _NONCAUSAL_FLAGS:
+            name = _NONCAUSAL_FLAGS[key]
+            if name in result:
+                raise ValueError("duplicate server flag: " + name)
+            if not sep:
+                i += 1
+                if i >= len(argv):
+                    raise ValueError("missing server flag value: " + key)
+                value = argv[i]
+            if not re.fullmatch(r"[0-9]+", value):
+                raise ValueError("invalid server flag: " + key)
+            result[name] = int(value)
+        i += 1
+    return result
 
 
 def parse_process_flags(argv):
-    """Read explicit flags, including aliases and '='; reject ambiguous duplicates."""
+    """Read explicit flags, including aliases and '='; reject forbidden & duplicate flags."""
+    assert_no_forbidden_server_flags(argv)
     result = {}
     i = 1
     while i < len(argv):
@@ -145,18 +387,84 @@ def parse_process_flags(argv):
     return result
 
 
-def capture_decision_backend_pin(model_path, argv, server_build_commit):
-    """Capture from a file and argv. Caller must bind them to the serving process."""
+def capture_decision_backend_pin(
+    model_path,
+    argv,
+    server_build_commit,
+    *,
+    expected_attention_causal=None,
+    folded_norm_temperature=None,
+    external_temperature=None,
+    external_temperatures=None,
+    max_block_tokens=None,
+):
+    """Capture from a file and argv. Caller must bind them to the serving process.
+
+    Enforces:
+      - ``--override-kv`` and adapter/router flags are strictly banned.
+      - ``<arch>.attention.causal`` is read and pinned (and fail-closed checked
+        against ``expected_attention_causal`` when supplied).
+      - KnowLine folded-RMSNorm temperature guard refuses double-scaling with
+        any non-identity GGUF or external temperature.
+      - For non-causal (``attention.causal == False``) GGUFs, rejects active
+        ``--ctx-checkpoints > 0`` and ``ubatch < max_block_tokens`` when checked.
+    """
     if not isinstance(server_build_commit, str) or not re.fullmatch(
         r"[0-9a-f]{7,40}", server_build_commit
     ):
         raise ValueError(
             "reported server build commit must be 7–40 lowercase hex characters"
         )
+    if expected_attention_causal is not None and not isinstance(expected_attention_causal, bool):
+        raise ValueError("expected_attention_causal must be a bool or None")
+    if max_block_tokens is not None and (
+        isinstance(max_block_tokens, bool)
+        or not isinstance(max_block_tokens, int)
+        or max_block_tokens < 1
+    ):
+        raise ValueError("max_block_tokens must be a positive int or None")
+
     flags = parse_process_flags(argv)
+    noncausal_flags = parse_noncausal_safety_flags(argv)
     path = Path(model_path)
     before = path.stat()
-    architecture, native_prefix, temperatures = read_decision_temperatures(path)
+    meta = read_decision_metadata(path)
+    architecture = meta["architecture"]
+    native_prefix = meta["native_temperature_prefix"]
+    temperatures = meta["decision_temperatures"]
+    attention_causal = meta["attention_causal"]
+
+    if expected_attention_causal is not None and attention_causal is not expected_attention_causal:
+        raise ValueError(
+            f"GGUF {meta['attention_causal_key']} mismatch: expected "
+            f"{expected_attention_causal!r}, observed {attention_causal!r} "
+            "(graft header rather than using banned --override-kv)"
+        )
+
+    if attention_causal is False:
+        if max_block_tokens is not None and flags["ubatch"] < max_block_tokens:
+            raise ValueError(
+                f"non-causal GGUF requires ubatch >= max_block_tokens "
+                f"({flags['ubatch']} < {max_block_tokens}; llama-context.cpp:2071 assert)"
+            )
+        if noncausal_flags.get("ctx_checkpoints", 0) > 0:
+            raise ValueError(
+                f"non-causal GGUF requires --ctx-checkpoints 0, got "
+                f"{noncausal_flags['ctx_checkpoints']} (server-context.cpp:3655 4-token split trap)"
+            )
+
+    resolved_folded_t = (
+        _parse_positive_temperature(folded_norm_temperature, label="folded RMSNorm temperature")
+        if folded_norm_temperature is not None
+        else meta["folded_norm_temperature"]
+    )
+    guard_folded_norm_temperature(
+        resolved_folded_t,
+        temperatures,
+        external_temperature=external_temperature,
+        external_temperatures=external_temperatures,
+    )
+
     digest = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
@@ -176,8 +484,21 @@ def capture_decision_backend_pin(model_path, argv, server_build_commit):
         "model_architecture": architecture,
         "native_temperature_prefix": native_prefix,
         "decision_temperatures": temperatures,
+        "attention_causal_key": meta["attention_causal_key"],
+        "attention_causal": attention_causal,
+        "decision_type": meta["decision_type"],
+        "decision_enable_thinking": meta["decision_enable_thinking"],
+        "systemone_template_sha256": meta["systemone_template_sha256"],
+        "weight_folded_temperature": resolved_folded_t,
+        "folded_norm_guard": (
+            "identity_only"
+            if resolved_folded_t is not None and abs(resolved_folded_t - 1.0) > _FOLDED_TEMP_TOL
+            else "none"
+        ),
+        "override_kv_banned": True,
         "server_build_commit": server_build_commit,
         "server_argv_flags": flags,
+        "noncausal_argv_flags": noncausal_flags,
         "server_build_commit_custody": "input",
     }
 
@@ -318,7 +639,17 @@ class PinnedCompletionClient:
         return data["content"]
 
 
-def capture_running_backend_pin(pid, model_path, base_url):
+def capture_running_backend_pin(
+    pid,
+    model_path,
+    base_url,
+    *,
+    expected_attention_causal=None,
+    folded_norm_temperature=None,
+    external_temperature=None,
+    external_temperatures=None,
+    max_block_tokens=None,
+):
     """Bind live process, model, listener and executable-reported build commit."""
     if type(pid) is not int or pid <= 0:
         raise ValueError("invalid process id")
@@ -342,20 +673,7 @@ def capture_running_backend_pin(pid, model_path, base_url):
         before = snapshot()
         argv = before[1]
         models = []
-        forbidden = {
-            "--override-kv",
-            "--lora",
-            "--lora-scaled",
-            "--control-vector",
-            "--control-vector-scaled",
-            "--models-dir",
-            "--model-url",
-            "--hf-repo",
-        }
-        if any(arg.split("=", 1)[0] in forbidden for arg in argv[1:]):
-            raise ValueError(
-                "server uses unsupported model override, adapter or router"
-            )
+        assert_no_forbidden_server_flags(argv)
         for i, arg in enumerate(argv[1:], 1):
             key, sep, val = arg.partition("=")
             if key in ("-m", "--model"):
@@ -404,7 +722,16 @@ def capture_running_backend_pin(pid, model_path, base_url):
         ) or re.search(r"(?im)^version:\s*\d+\s*\(([0-9a-f]{7,40})\)", version_text)
         if not match:
             raise ValueError("executable did not report a commit in --version")
-        result = capture_decision_backend_pin(model_path, argv, match.group(1))
+        result = capture_decision_backend_pin(
+            model_path,
+            argv,
+            match.group(1),
+            expected_attention_causal=expected_attention_causal,
+            folded_norm_temperature=folded_norm_temperature,
+            external_temperature=external_temperature,
+            external_temperatures=external_temperatures,
+            max_block_tokens=max_block_tokens,
+        )
         if before != snapshot() or socket_inode != listener_inode(pid, base_url):
             raise ValueError("process changed during capture")
         model_stat = Path(model_path).stat()

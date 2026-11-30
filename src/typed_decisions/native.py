@@ -223,6 +223,7 @@ Concurrency caveat:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import threading
@@ -250,15 +251,28 @@ from src.typed_decisions.types import (
 )
 
 __all__ = [
+    "HEADER_HEAD",
+    "HEADER_ITEM",
     "REASON_NATIVE_TOKENIZER_UNAVAILABLE",
     "REASON_NATIVE_UNKNOWN_CANDIDATE",
     "REASON_NATIVE_UNSUPPORTED_CANDIDATES",
     "CueStyle",
     "TokenizeFn",
+    "build_header_block",
     "build_native_prompt",
+    "canonicalize_json_utf8",
+    "canonicalize_state_text",
+    "combine_rotated_probabilities",
+    "cyclic_rotation_indices",
+    "debias_offsets",
+    "first_pass_offsets",
+    "gated_offsets",
     "native_diagnostics",
+    "rotate_choice_question",
     "run_typed_decisions_native",
     "run_typed_decisions_native_parallel",
+    "score_choice_advisory_venn",
+    "to_original_order",
 ]
 
 logger = logging.getLogger(__name__)
@@ -416,10 +430,203 @@ class _CandidateTokenizationError(Exception):
         self.detail = detail
 
 
+# MIT pre-state header layout constants (ported from PelaAI/KnowLine knowline_layout.py).
+HEADER_HEAD = "Questions that will be asked about the conversation or state below:\n"
+HEADER_ITEM = "- "
+
+
+def _sort_json_utf8(value: Any) -> Any:
+    """Recursively reorder JSON object keys in strict UTF-8 byte order."""
+    if isinstance(value, Mapping):
+        items: list[tuple[bytes, str, Any]] = []
+        for raw_key, raw_val in value.items():
+            if not isinstance(raw_key, str):
+                raise TypeError(
+                    f"JSON object keys must be str for UTF-8 canonicalization, got {type(raw_key).__name__}"
+                )
+            try:
+                key_bytes = raw_key.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"invalid UTF-8 JSON object key: {raw_key!r}") from exc
+            items.append((key_bytes, raw_key, _sort_json_utf8(raw_val)))
+        items.sort(key=lambda item: item[0])
+        return {key: val for _, key, val in items}
+    if isinstance(value, (list, tuple)):
+        return [_sort_json_utf8(item) for item in value]
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("invalid UTF-8 string in JSON payload") from exc
+    return value
+
+
+def canonicalize_json_utf8(
+    value: Any,
+    *,
+    indent: int | None = None,
+    separators: tuple[str, str] | None = None,
+) -> str:
+    """Serialize ``value`` to deterministic UTF-8 JSON with UTF-8 byte-ordered keys.
+
+    Matches C++ ``nlohmann::json`` / ``std::map<std::string>`` key ordering (UTF-8
+    unsigned byte order, distinct from UTF-16 code-unit order) and emits raw UTF-8
+    characters (``ensure_ascii=False``) so non-ASCII text such as Korean TD-17
+    tickets is never mangled into ``\\uXXXX`` escapes. Non-finite floats fail closed.
+    """
+    ordered = _sort_json_utf8(value)
+    if separators is None:
+        separators = (",", ":") if indent is None else (",", ": ")
+    return json.dumps(
+        ordered,
+        ensure_ascii=False,
+        sort_keys=False,
+        allow_nan=False,
+        indent=indent,
+        separators=separators,
+    )
+
+
+def canonicalize_state_text(
+    state: str | Mapping[str, Any] | Sequence[Any],
+    *,
+    indent: int | None = 2,
+) -> str:
+    """Canonicalize structured or JSON-encoded state using UTF-8 byte-ordered keys.
+
+    Mappings and non-string sequences are serialized with ``canonicalize_json_utf8``.
+    Plain strings that parse as a JSON object or array are re-serialized with UTF-8
+    byte-ordered keys; non-JSON prose strings are returned unchanged.
+    """
+    if isinstance(state, str):
+        stripped = state.strip()
+        if stripped and stripped[0] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return state
+            if isinstance(parsed, (dict, list)):
+                return canonicalize_json_utf8(parsed, indent=indent)
+        return state
+    if isinstance(state, (bytes, bytearray)):
+        raise TypeError("state must be str, mapping, or JSON sequence, not bytes")
+    return canonicalize_json_utf8(state, indent=indent)
+
+
+def build_header_block(
+    questions: Sequence[Question | _NativeQuestion],
+    *,
+    header_min_questions: int = 1,
+) -> str:
+    """Build the MIT pre-state question header block (stems only, no options).
+
+    Ported from ``PelaAI/KnowLine`` ``knowline_layout.py`` (MIT). Lists each
+    question stem before ``STATE:`` so the model reads the state knowing what
+    will be asked while keeping the shared prefix cacheable and compact (~1.03x).
+    """
+    if isinstance(header_min_questions, bool) or not isinstance(header_min_questions, int) or header_min_questions < 1:
+        raise ValueError(f"header_min_questions must be an int >= 1, got {header_min_questions!r}")
+    if len(questions) < header_min_questions:
+        return ""
+    stems = [_as_question(item).text for item in questions]
+    return HEADER_HEAD + "\n".join(HEADER_ITEM + stem for stem in stems) + "\n\n"
+
+
+def cyclic_rotation_indices(n: int, offset: int) -> list[int]:
+    """Original option indices in shown order for a cyclic rotation by ``offset``.
+
+    Ported from ``knowline_layout.py::rotation`` (MIT).
+    """
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"n must be an int >= 1, got {n!r}")
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise ValueError(f"offset must be an int, got {offset!r}")
+    shift = offset % n
+    return list(range(shift, n)) + list(range(shift))
+
+
+def first_pass_offsets(n: int) -> list[int]:
+    """Request order and its half-cycle rotation ``n // 2`` (MIT ``knowline_layout.py``)."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"n must be an int >= 1, got {n!r}")
+    return list(dict.fromkeys([0, n // 2])) if n >= 2 else [0]
+
+
+def gated_offsets(n: int) -> list[int]:
+    """Quarter/three-quarter cyclic shifts for 3+ options (MIT ``knowline_layout.py``)."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise ValueError(f"n must be an int >= 1, got {n!r}")
+    first = first_pass_offsets(n)
+    return [o for o in dict.fromkeys([n // 4, 3 * n // 4]) if o not in first] if n >= 3 else []
+
+
+def debias_offsets(n_options: int, debias: int) -> tuple[int, ...]:
+    """Deterministic cyclic rotation offsets for ``--debias N`` over ``n_options`` choices.
+
+    Returns up to ``min(debias, n_options)`` distinct evenly spaced offsets in
+    ``[0, n_options)``, always starting at ``0`` (unrotated request order).
+    """
+    if isinstance(n_options, bool) or not isinstance(n_options, int) or n_options < 1:
+        raise ValueError(f"n_options must be an int >= 1, got {n_options!r}")
+    if isinstance(debias, bool) or not isinstance(debias, int) or debias < 1:
+        raise ValueError(f"debias must be an int >= 1, got {debias!r}")
+    if debias == 1 or n_options == 1:
+        return (0,)
+    count = min(debias, n_options)
+    return tuple(dict.fromkeys((k * n_options) // count for k in range(count)))
+
+
+def to_original_order(shown_probs: Sequence[float], offset: int) -> list[float]:
+    """Map a probability vector in cyclically rotated shown order back to original order."""
+    n = len(shown_probs)
+    if n == 0:
+        return []
+    out = [0.0] * n
+    for shown_idx, orig_idx in enumerate(cyclic_rotation_indices(n, offset)):
+        out[orig_idx] = float(shown_probs[shown_idx])
+    return out
+
+
+def combine_rotated_probabilities(by_offset: Mapping[int, Sequence[float]]) -> list[float]:
+    """Equal-weight mean in original order across ``{offset: shown_order_probs}``."""
+    if not by_offset:
+        raise ValueError("combine_rotated_probabilities requires at least one rotation")
+    rows = [to_original_order(probs, offset) for offset, probs in by_offset.items()]
+    width = len(rows[0])
+    if any(len(row) != width for row in rows):
+        raise ValueError("all rotated probability vectors must have equal length")
+    return [math.fsum(row[i] for row in rows) / len(rows) for i in range(width)]
+
+
+def rotate_choice_question(question: Question, offset: int) -> Question:
+    """Return a copy of ``question`` with choice options (and descriptions) cyclically rotated."""
+    if question.kind is not QuestionKind.CHOICE:
+        return question
+    n = len(question.options)
+    order = cyclic_rotation_indices(n, offset)
+    if order == list(range(n)):
+        return question
+    rotated_options = tuple(question.options[i] for i in order)
+    rotated_descriptions = (
+        tuple(question.option_descriptions[i] for i in order)
+        if question.option_descriptions
+        else ()
+    )
+    return Question(
+        id=question.id,
+        kind=question.kind,
+        text=question.text,
+        options=rotated_options,
+        levels=question.levels,
+        criteria=question.criteria,
+        option_descriptions=rotated_descriptions,
+    )
+
+
 def run_typed_decisions_native(
     primitives: Any,
     *,
-    state: str,
+    state: str | Mapping[str, Any] | Sequence[Any],
     questions: Sequence[Question],
     role: str,
     n_tokens: int | None = None,
@@ -427,6 +634,10 @@ def run_typed_decisions_native(
     cue_style: CueStyle | str = CueStyle.ID_ONLY,
     tokenize_fn: TokenizeFn | None = None,
     single_token_keys: bool = True,
+    header: bool = False,
+    header_min_questions: int = 1,
+    debias: int = 1,
+    canonicalize_json_state: bool = False,
 ) -> DecisionResult:
     """Score one question catalogue in a single constrained generation.
 
@@ -438,7 +649,8 @@ def run_typed_decisions_native(
             immediately after the call (see the module docstring's concurrency
             caveat). Also the source of the default tokenizer's base URL when
             ``tokenize_fn`` is not given.
-        state: Task/context state injected after the stable prefix.
+        state: Task/context state injected after the stable prefix. May be a
+            mapping/sequence when ``canonicalize_json_state=True``.
         questions: The catalogue; ids must be unique and non-empty.
         role: Registry role the call is charged to.
         n_tokens: Output budget; defaults to exactly the cue tokens plus one
@@ -471,6 +683,18 @@ def run_typed_decisions_native(
             ``Decision.native_key``. Sets whose labels already bind are never
             re-keyed. ``False`` restores the TD-1b behavior (the whole
             question fails ``native_unsupported_candidates``).
+        header: MIT ``--header`` pre-state question-list layout (default off).
+            When True and ``len(questions) >= header_min_questions``, lists
+            every question stem before ``STATE:``.
+        header_min_questions: Minimum question count to emit the ``--header``
+            block (default 1).
+        debias: MIT ``--debias N`` cyclic choice rotation count (default 1 =
+            off, byte-identical to single-pass native). Values ``N >= 2``
+            score each ``choice`` question across up to ``min(N, len(options))``
+            evenly spaced cyclic rotations, map each rotation back to original
+            option order, and average equally.
+        canonicalize_json_state: When True, canonicalizes JSON/dict ``state``
+            with UTF-8 byte-ordered keys and ``ensure_ascii=False`` (default off).
 
     Returns:
         ``DecisionResult`` with ``mode="native"``. ``decisions`` holds the
@@ -481,6 +705,14 @@ def run_typed_decisions_native(
         failure per unresolved position, all in catalogue order. Questions are
         never silently defaulted.
     """
+    if isinstance(debias, bool) or not isinstance(debias, int) or debias < 1:
+        raise ValueError(f"debias must be an int >= 1, got {debias!r}")
+    if (
+        isinstance(header_min_questions, bool)
+        or not isinstance(header_min_questions, int)
+        or header_min_questions < 1
+    ):
+        raise ValueError(f"header_min_questions must be an int >= 1, got {header_min_questions!r}")
     catalogue = _validated_catalogue(questions)
     style = _normalize_cue_style(cue_style)
     tokenize = tokenize_fn if tokenize_fn is not None else _resolve_tokenize_fn(primitives, role)
@@ -488,7 +720,22 @@ def run_typed_decisions_native(
         tokenize if tokenize_fn is None and isinstance(tokenize, _HttpTokenizer) else None
     )
     try:
-        return _score_native_batch(
+        if debias == 1:
+            return _score_native_batch(
+                primitives,
+                state=state,
+                catalogue=catalogue,
+                role=role,
+                n_tokens=n_tokens,
+                n_probs=n_probs,
+                cue_style=style,
+                tokenize=tokenize,
+                single_token_keys=single_token_keys,
+                header=header,
+                header_min_questions=header_min_questions,
+                canonicalize_json_state=canonicalize_json_state,
+            )
+        return _run_debiased_native(
             primitives,
             state=state,
             catalogue=catalogue,
@@ -498,16 +745,144 @@ def run_typed_decisions_native(
             cue_style=style,
             tokenize=tokenize,
             single_token_keys=single_token_keys,
+            header=header,
+            header_min_questions=header_min_questions,
+            debias=debias,
+            canonicalize_json_state=canonicalize_json_state,
         )
     finally:
         if own_tokenizer is not None:
             own_tokenizer.close()
 
 
+def _run_debiased_native(
+    primitives: Any,
+    *,
+    state: str | Mapping[str, Any] | Sequence[Any],
+    catalogue: Sequence[Question],
+    role: str,
+    n_tokens: int | None,
+    n_probs: int | None,
+    cue_style: CueStyle,
+    tokenize: TokenizeFn | None,
+    single_token_keys: bool,
+    header: bool,
+    header_min_questions: int,
+    debias: int,
+    canonicalize_json_state: bool,
+) -> DecisionResult:
+    """Score choice questions over ``--debias N`` cyclic rotations and average in original order."""
+    offsets_by_qid: dict[str, tuple[int, ...]] = {
+        q.id: (debias_offsets(len(q.options), debias) if q.kind is QuestionKind.CHOICE else (0,))
+        for q in catalogue
+    }
+    max_passes = max(len(offs) for offs in offsets_by_qid.values())
+    by_qid_rotations: dict[str, dict[int, Decision]] = {q.id: {} for q in catalogue}
+    failures: list[ParseFailure] = []
+    failed_qids: set[str] = set()
+    raw_parts: list[str] = []
+    total_elapsed_ms = 0.0
+    base_prompt_sha256 = ""
+    base_layout: dict[str, Any] | None = None
+
+    for pass_idx in range(max_passes):
+        pass_questions: list[Question] = []
+        pass_offsets: dict[str, int] = {}
+        for q in catalogue:
+            offs = offsets_by_qid[q.id]
+            if pass_idx < len(offs):
+                offset = offs[pass_idx]
+                pass_questions.append(rotate_choice_question(q, offset))
+                pass_offsets[q.id] = offset
+        pass_result = _score_native_batch(
+            primitives,
+            state=state,
+            catalogue=pass_questions,
+            role=role,
+            n_tokens=n_tokens,
+            n_probs=n_probs,
+            cue_style=cue_style,
+            tokenize=tokenize,
+            single_token_keys=single_token_keys,
+            header=header,
+            header_min_questions=header_min_questions,
+            canonicalize_json_state=canonicalize_json_state,
+        )
+        if pass_idx == 0:
+            base_prompt_sha256 = pass_result.prompt_sha256
+            snapshot = getattr(primitives, "_last_native_layout", None)
+            if isinstance(snapshot, Mapping):
+                base_layout = dict(snapshot)
+        total_elapsed_ms += pass_result.elapsed_ms
+        raw_parts.append(pass_result.raw_text)
+
+        if any(f.reason == REASON_TRANSPORT_ERROR for f in pass_result.failures):
+            failures.extend(pass_result.failures)
+            failed_qids.update(pass_offsets.keys())
+            break
+
+        for failure in pass_result.failures:
+            failures.append(failure)
+            for qid in pass_offsets:
+                if f"question {qid!r}" in failure.detail:
+                    failed_qids.add(qid)
+        for decision in pass_result.decisions:
+            by_qid_rotations[decision.question_id][pass_offsets[decision.question_id]] = decision
+
+    decisions: list[Decision] = []
+    for q in catalogue:
+        if q.id in failed_qids:
+            continue
+        rotations = by_qid_rotations[q.id]
+        expected_offsets = offsets_by_qid[q.id]
+        if len(rotations) != len(expected_offsets):
+            continue
+        if q.kind is not QuestionKind.CHOICE or len(expected_offsets) == 1:
+            decisions.append(rotations[0])
+            continue
+        shown_by_offset: dict[int, list[float]] = {}
+        for offset in expected_offsets:
+            rot_q = rotate_choice_question(q, offset)
+            rot_probs = rotations[offset].probabilities
+            shown_by_offset[offset] = [float(rot_probs.get(label, 0.0)) for label in rot_q.options]
+        averaged = combine_rotated_probabilities(shown_by_offset)
+        raw_weights = {label: averaged[i] for i, label in enumerate(q.options)}
+        probabilities = normalize_probabilities(raw_weights)
+        value = max(q.options, key=lambda label: probabilities[label])
+        decisions.append(
+            Decision(
+                question_id=q.id,
+                kind=q.kind,
+                value=value,
+                probabilities=probabilities,
+                confidence=choice_confidence(probabilities),
+                mode="native",
+                token_logprob=None,
+                native_key=None,
+            )
+        )
+
+    if base_layout is not None:
+        base_layout["debias"] = debias
+        base_layout["debias_passes"] = max_passes
+        base_layout["header"] = header
+        base_layout["canonicalize_json_state"] = canonicalize_json_state
+        _record_native_layout(primitives, base_layout)
+
+    return DecisionResult(
+        decisions=tuple(decisions),
+        failures=tuple(failures),
+        raw_text="".join(raw_parts),
+        mode="native",
+        elapsed_ms=total_elapsed_ms,
+        prompt_sha256=base_prompt_sha256,
+    )
+
+
 def _score_native_batch(
     primitives: Any,
     *,
-    state: str,
+    state: str | Mapping[str, Any] | Sequence[Any],
     catalogue: Sequence[Question],
     role: str,
     n_tokens: int | None,
@@ -515,6 +890,9 @@ def _score_native_batch(
     cue_style: CueStyle,
     tokenize: TokenizeFn | None,
     single_token_keys: bool = True,
+    header: bool = False,
+    header_min_questions: int = 1,
+    canonicalize_json_state: bool = False,
 ) -> DecisionResult:
     """Tokenize, generate and slice one catalogue (tokenizer already resolved)."""
     if tokenize is None:
@@ -535,7 +913,13 @@ def _score_native_batch(
     # The token-bound questions (not bare ``Question`` objects) are rendered so
     # a re-keyed set shows its ``key = label`` legend; unkeyed sets render
     # byte-identically either way.
-    prompt = build_native_prompt(state, native_questions)
+    prompt = build_native_prompt(
+        state,
+        native_questions,
+        header=header,
+        header_min_questions=header_min_questions,
+        canonicalize_json_state=canonicalize_json_state,
+    )
     prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
     if not native_questions:
@@ -1206,8 +1590,12 @@ def _cue_text(
 
 
 def build_native_prompt(
-    state: str,
+    state: str | Mapping[str, Any] | Sequence[Any],
     questions: Sequence[Question | _NativeQuestion],
+    *,
+    header: bool = False,
+    header_min_questions: int = 1,
+    canonicalize_json_state: bool = False,
 ) -> str:
     """Build the deterministic native prompt for a batch, in catalogue order.
 
@@ -1222,6 +1610,14 @@ def build_native_prompt(
     decoder replays between answers — and shorter cues draw their grounding
     from this catalogue.
 
+    When ``header=True`` (MIT ``--header`` layout from KnowLine), the question
+    stems (without options) are listed immediately before ``STATE:`` whenever
+    ``len(questions) >= header_min_questions``. When ``canonicalize_json_state=True``
+    (or when ``state`` is a mapping/sequence), structured state is canonicalized
+    via ``canonicalize_state_text`` with UTF-8 byte-ordered JSON keys.
+    With all optional flags at their defaults, output is byte-identical to
+    the legacy TD-1d/TD-29 prompt.
+
     Accepts plain ``Question`` objects or the runner's token-bound
     ``_NativeQuestion`` (whose ``.question`` is used; a re-keyed one renders
     its ``key = label`` legend and asks for the key, TD-29); the runner calls it with
@@ -1229,8 +1625,17 @@ def build_native_prompt(
     catalogue may be longer than the exact runtime prompt. The exact runtime
     prompt is stored on the layout side channel (``_last_native_layout``).
     """
+    if canonicalize_json_state or not isinstance(state, str):
+        state_text = canonicalize_state_text(state)
+    else:
+        state_text = state
     lines = [_NATIVE_INSTRUCTIONS, ""]
-    lines.append(f"STATE:\n{neutralise_control_tokens(state)}")  # CT-12.3c: state is untrusted
+    if header:
+        hdr = build_header_block(questions, header_min_questions=header_min_questions)
+        if hdr:
+            lines.append(hdr.rstrip("\n"))
+            lines.append("")
+    lines.append(f"STATE:\n{neutralise_control_tokens(state_text)}")  # CT-12.3c: state is untrusted
     lines.append("")
     lines.append("QUESTION SEQUENCE:")
     for index, item in enumerate(questions, start=1):
@@ -2237,3 +2642,66 @@ def _logprob_for(
 def _is_token_id(value: Any) -> bool:
     """True for a real integer token id (``bool`` is not a token id)."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def score_choice_advisory_venn(
+    question: Question,
+    state_vector: Any,
+    head: Any,
+    *,
+    caller: str,
+    purpose: str = "advisory_routing",
+    authoritative: bool = False,
+    domain: str | None = None,
+    require_calibrated: bool = True,
+) -> Decision | None:
+    """Score a closed-set ``choice`` question via an offline Venn ``BilinearHead``.
+
+    Strictly advisory-only and gated behind ``features().venn_bilinear_head``
+    (default ``False``):
+      * Unconditionally raises ``SecurityCallerRefusedError`` for security,
+        guardrail, containment, or ``authoritative=True`` callers regardless of
+        flag state.
+      * Returns ``None`` immediately when ``features().venn_bilinear_head`` is
+        ``False`` or ``head is None``, preserving flag-off parity.
+      * Returns ``None`` (fail-open to LLM native/JSON path) when ``question``
+        is not a ``choice`` question, when ``require_calibrated=True`` and the
+        head has not passed the grouped-CV debiased-ECE gate, or when the head's
+        bound options do not match ``question.options``.
+    """
+    from orchestration.repl_memory.venn_bilinear_head import (
+        CompiledVennOutcomeHead,
+        score_with_venn_flag,
+    )
+
+    advisory = score_with_venn_flag(
+        head,
+        state_vector,
+        caller=caller,
+        purpose=purpose,
+        authoritative=authoritative,
+        domain=domain,
+    )
+    if advisory is None:
+        return None
+    if question.kind is not QuestionKind.CHOICE:
+        return None
+    target = head.head if isinstance(head, CompiledVennOutcomeHead) else head
+    if tuple(target.options) != tuple(question.options):
+        return None
+    if require_calibrated and not advisory.calibrated:
+        return None
+    probabilities = normalize_probabilities(
+        {label: float(advisory.probabilities[label]) for label in question.options}
+    )
+    value = max(question.options, key=lambda label: probabilities[label])
+    return Decision(
+        question_id=question.id,
+        kind=question.kind,
+        value=value,
+        probabilities=probabilities,
+        confidence=choice_confidence(probabilities),
+        mode="venn_advisory",
+        token_logprob=None,
+        native_key=None,
+    )

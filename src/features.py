@@ -470,6 +470,12 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # expansion in ms.search without duplicating step_events.py storage. Default OFF in test and prod;
     # off = zero latency overhead and byte-identical output.
     FeatureSpec("sag_citation_and_fts_expand", False, False, "SAG_CITATION_AND_FTS_EXPAND", "UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki zero-LLM SHA-256 + byte-range + word-LCS (CHANGED_THRESHOLD=0.6) anchor relocator and SAG2 1-hop rare-term interleaved FTS5 expansion in ms.search/ms.expand (default off)"),
+    # MEMRL-VENN-BILINEAR-HEAD-1 (2026-11-30): Venn rank-16 BilinearHead (49,153 params for 2304-d
+    # 3-field EmbeddingGemma-2 state x 768-d option), store-offline AWR training, <0.5 ms CPU scoring,
+    # and grouped-CV debiased-ECE calibration gate over episodic rows. Strictly advisory-only:
+    # unconditionally refuses security/guardrail/containment callers. Default OFF in test and prod;
+    # off = incumbent KNN/rules routing unchanged.
+    FeatureSpec("venn_bilinear_head", False, False, "VENN_BILINEAR_HEAD", "MEMRL-VENN-BILINEAR-HEAD-1: advisory-only Venn rank-16 BilinearHead (49,153 params, store-offline AWR, <0.5 ms CPU, grouped-CV debiased-ECE calibration gate) over EmbeddingGemma-2 episodic rows; unconditionally refuses security/guardrail callers (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1039,6 +1045,7 @@ class Features:
     episodic_routing_lookups: bool = True  # M-12k: False skips episodic lookups in routing (see registry)
     barter_slot_valuation: bool = False  # ORCH-BARTER-SLOT-VAL-1: <50 us whole-slot joint (ready, victim) valuation in PrefixRouter (default off)
     sag_citation_and_fts_expand: bool = False  # UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki anchor relocator + SAG2 1-hop FTS5 expansion in ms.search/ms.expand (default off)
+    venn_bilinear_head: bool = False  # MEMRL-VENN-BILINEAR-HEAD-1: advisory-only Venn rank-16 BilinearHead over EmbeddingGemma-2 episodic rows; refuses security callers (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
