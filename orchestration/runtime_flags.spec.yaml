@@ -40,6 +40,7 @@ flags:
   approval_gates: baseline
   architect_delegation: baseline
   architect_untrusted_boundary_sentence: baseline
+  autopilot_alert_push: baseline
   autopilot_alfworld_suite: baseline
   autopilot_bsv2_accept_gate: baseline
   autopilot_bsv2_accept_rigor: baseline
@@ -47,10 +48,12 @@ flags:
   autopilot_lh_trace_replay_precheck: baseline
   autopilot_lh_whole_trajectory_capture: baseline
   autopilot_speed_physical_bound: baseline
+  barter_slot_valuation: baseline
   batch_edit_mode: baseline
   binding_routing: baseline
   caching: baseline
   cascading_tool_policy: baseline
+  chat_finish_reason: baseline
   claude_code_mcp_chat: baseline
   codemode_prompt_v2: baseline
   codemode_stubs: baseline
@@ -66,8 +69,11 @@ flags:
   deep_research_mode: baseline
   deepconf: baseline
   deferred_tool_results: baseline
+  delegation_untrusted_data_field: baseline
+  deploy_ancestry_guard: baseline
   depth_model_overrides: baseline
   derived_prefill_timeout: baseline
+  empty_output_vacuity_guard: baseline
   episodic_routing_lookups: baseline
   episodic_source_label: baseline
   escalation_compression: baseline
@@ -81,8 +87,9 @@ flags:
   graph_router: baseline
   harness_failure_ratio_guard: baseline
   helpfulness_scoring: baseline
-  history_append_only: baseline
   hierarchical_speculation: baseline
+  history_append_only: baseline
+  http_post_guard: baseline
   ingest_triviality_guard: baseline
   injection_scanning: baseline
   input_formalizer: baseline
@@ -118,6 +125,7 @@ flags:
   plan_review: baseline
   prefix_stable_order: baseline
   process_reward_telemetry: baseline
+  progress_aware_retry_cap: baseline
   prompt_stable_prefix: baseline
   react_mode: baseline
   reasoning_length_alarm: baseline
@@ -126,13 +134,13 @@ flags:
   repl_answer_force: baseline
   repl_child_lane: baseline
   repl_classify: baseline
-  repl_plan_narration_nudge: baseline
-  repl_syntax_loop_breaker: baseline
   repl_compaction: baseline
   repl_embedding_pool: baseline
   repl_explicit_final: baseline
   repl_explicit_final_strict: baseline
   repl_handles: baseline
+  repl_plan_narration_nudge: baseline
+  repl_syntax_loop_breaker: baseline
   repl_think_fence_continue: baseline
   repl_thinking_budget: baseline
   repl_tool_arg_validation: baseline
@@ -149,11 +157,14 @@ flags:
   review_decision_shadow: baseline
   role_aware_compaction: baseline
   routing_classifier: baseline
+  sag_citation_and_fts_expand: baseline
   script_interception: baseline
   scripts: baseline
   segment_cache_dedup: baseline
   self_speculation: baseline
   semantic_classifiers: baseline
+  server_log_crash_class: baseline
+  serving_calls_json_schema_capture: baseline
   session_compaction: baseline
   session_compaction_llm_index: baseline
   session_log: baseline
@@ -172,6 +183,7 @@ flags:
   staged_rewards: baseline
   state_history_snapshots: baseline
   step_event_logging: baseline
+  step_feedback_in_prompt: baseline
   stream_degeneration_guard: baseline
   streaming: baseline
   structured_delimiters: baseline
@@ -179,11 +191,16 @@ flags:
   structured_tool_output: baseline
   swarm_fanout: baseline
   task_token_budget: baseline
+  test_result_skip_aware: baseline
+  thinking_budget_headroom: baseline
   thinking_roles_chat_lane: baseline
+  timeout_contention_class: baseline
   tool_call_arg_leak_guard: baseline
   tool_call_parse_error_retry: baseline
+  tool_denial_names_allowed: baseline
   tool_output_bound: baseline
   tool_output_compression: baseline
+  tool_process_cpu_pin: baseline
   tool_result_clearing: baseline
   tool_selector: baseline
   tool_selector_shadow: baseline
@@ -193,6 +210,7 @@ flags:
   trace_navigation_cross_session: baseline
   trace_navigation_tools: baseline
   trajectory_artifact: baseline
+  truncation_narrowing_hint: baseline
   tts_it_normalize: baseline
   tts_it_respell: baseline
   two_level_condensation: baseline
@@ -202,24 +220,8 @@ flags:
   typed_decisions_validate_first: baseline
   unified_streaming: baseline
   untrusted_tool_text: baseline
-  usage_root_capture: baseline
-  serving_calls_json_schema_capture: baseline
-  chat_finish_reason: baseline
-  truncation_narrowing_hint: baseline
-  autopilot_alert_push: baseline
-  empty_output_vacuity_guard: baseline
-  server_log_crash_class: baseline
-  progress_aware_retry_cap: baseline
-  tool_process_cpu_pin: baseline
-  step_feedback_in_prompt: baseline
-  test_result_skip_aware: baseline
-  deploy_ancestry_guard: baseline
-  timeout_contention_class: baseline
-  thinking_budget_headroom: baseline
-  tool_denial_names_allowed: baseline
-  delegation_untrusted_data_field: baseline
-  http_post_guard: baseline
   ure_uncertainty_shadow_log: baseline
+  usage_root_capture: baseline
   user_modeling: baseline
   v1_client_session_guard: baseline
   v1_escalation: baseline

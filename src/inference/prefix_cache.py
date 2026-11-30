@@ -50,9 +50,38 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, is_dataclass, replace
-from typing import Callable
+from typing import Callable, Sequence
+
+from src.inference.barter_slot_valuation import (
+    DEFAULT_HORIZON_S,
+    DEFAULT_PRESSURE_LAMBDA,
+    DEFAULT_TAU_S,
+    MAX_READY_CANDIDATES,
+    SHORT_WAIT_TTL_S,
+    GDNSuffixTruncationError,
+    JointAdmissionDecision,
+    PrefillCostProfile,
+    ReadyWorkflow,
+    ReclamationPlan,
+    SlotRecoveryUnit,
+    ToolWaitHistogram,
+    WorkflowProgress,
+    assert_no_gdn_suffix_truncation,
+    evaluate_joint_slot_valuation,
+    validate_reclamation_plan,
+)
+
+from src.features import features as _get_features
 
 logger = logging.getLogger(__name__)
+
+
+def barter_slot_valuation_enabled() -> bool:
+    """Return True iff ``features().barter_slot_valuation`` is enabled (default off)."""
+    try:
+        return bool(_get_features().barter_slot_valuation)
+    except Exception:  # noqa: BLE001 - unreadable == off
+        return False
 
 
 # =============================================================================
@@ -126,6 +155,16 @@ class SlotState:
     miss_count: int = 0
     last_role: str | None = None
     last_session_id: str | None = None
+    # ORCH-BARTER-SLOT-VAL-1 optional whole-slot recovery-unit metadata (unused when flag is off)
+    workflow_id: str | None = None
+    cached_tokens: int = 0
+    shared_prefix_tokens: int = 0
+    recovery_unit_bytes: int = 0
+    is_hybrid_gdn: bool = True
+    in_flight: bool = False
+    tool_pending: bool = False
+    tool_name: str | None = None
+    tool_wait_start: float | None = None
 
     @property
     def hit_rate(self) -> float:
@@ -158,12 +197,24 @@ class PrefixRouter:
         self,
         num_slots: int = 4,
         prefix_length: int = 256,
+        *,
+        short_wait_ttl_s: float = SHORT_WAIT_TTL_S,
+        tau_s: float = DEFAULT_TAU_S,
+        pressure_lambda: float = DEFAULT_PRESSURE_LAMBDA,
+        horizon_s: float = DEFAULT_HORIZON_S,
+        cost_profile: PrefillCostProfile | None = None,
     ):
         """Initialize the prefix router.
 
         Args:
             num_slots: Number of server slots to manage.
             prefix_length: Number of characters to use for prefix hashing.
+            short_wait_ttl_s: Minimum tool-wait hold duration (<1 s) preserved by
+                Barter whole-slot valuation when ``barter_slot_valuation`` is on.
+            tau_s: Positive reference time scale for Barter priority weights.
+            pressure_lambda: Holding-cost pressure weight for Barter valuation.
+            horizon_s: Discounting horizon for tool-wait survival moments.
+            cost_profile: Offline prefill/recovery-unit rebuild cost profile.
         """
         self.num_slots = num_slots
         self.prefix_length = prefix_length
@@ -182,6 +233,17 @@ class PrefixRouter:
         self.cache_hits = 0
         self.cache_misses = 0
 
+        # ORCH-BARTER-SLOT-VAL-1 state (only consulted when feature flag is True)
+        self.short_wait_ttl_s = short_wait_ttl_s
+        self.tau_s = tau_s
+        self.pressure_lambda = pressure_lambda
+        self._barter_histogram = ToolWaitHistogram(horizon_s=horizon_s)
+        self._barter_profile = cost_profile if cost_profile is not None else PrefillCostProfile()
+        self._workflows: dict[str, WorkflowProgress] = {}
+        self._slot_views: list[SlotRecoveryUnit] = [
+            SlotRecoveryUnit(slot_id=i) for i in range(num_slots)
+        ]
+
     def get_slot_for_prompt(
         self,
         prompt: str,
@@ -189,12 +251,20 @@ class PrefixRouter:
         *,
         role: str | None = None,
         session_id: str | None = None,
+        workflow_id: str | None = None,
+        prompt_tokens: int | None = None,
+        reusable_prefix_tokens: int = 0,
+        recovery_unit_bytes: int = 0,
+        is_hybrid_gdn: bool = True,
+        now: float | None = None,
     ) -> int:
         """Get the optimal slot for a prompt.
 
         Routes the prompt to a slot that:
         1. Has the same prefix cached (cache hit), or
-        2. Is the least recently used (cache miss with eviction)
+        2. Is the least recently used (cache miss with eviction) — or, when
+           ``features().barter_slot_valuation`` is enabled, the lowest-cost legal
+           whole-slot recovery unit respecting ``< 1 s`` short-wait TTL hold.
 
         Args:
             prompt: The prompt to route.
@@ -202,6 +272,12 @@ class PrefixRouter:
             role: Role of this caller, retained as slot metadata.
             session_id: Session of this caller, retained as slot metadata.
                 Identity does not partition prefixes or change LRU selection.
+            workflow_id: Optional workflow ID for Barter cross-turn progress.
+            prompt_tokens: Optional token count (estimated from chars if omitted).
+            reusable_prefix_tokens: Optional reusable prefix depth.
+            recovery_unit_bytes: Optional GDN recurrent-state + private KV bytes.
+            is_hybrid_gdn: Whether the slot holds hybrid GDN state (forbids suffix cuts).
+            now: Optional wall/monotonic timestamp for deterministic testing.
 
         Returns:
             Slot ID (0 to num_slots-1).
@@ -222,14 +298,38 @@ class PrefixRouter:
             slot.last_role = role
             slot.last_session_id = session_id
             slot.hit_count += 1
-            slot.last_access = time.time()
+            slot.last_access = now if now is not None else time.time()
+            if barter_slot_valuation_enabled():
+                slot.tool_pending = False
+                slot.tool_name = None
+                slot.tool_wait_start = None
+                if workflow_id is not None:
+                    slot.workflow_id = workflow_id
+                if prompt_tokens is not None and prompt_tokens > slot.cached_tokens:
+                    slot.cached_tokens = prompt_tokens
+                if recovery_unit_bytes > 0:
+                    slot.recovery_unit_bytes = recovery_unit_bytes
+                slot.is_hybrid_gdn = is_hybrid_gdn
             self._touch_lru(slot_id)
             self.cache_hits += 1
             logger.debug(f"Cache HIT: slot {slot_id} for prefix {prefix_hash[:8]}...")
             return slot_id
 
-        # Cache miss - allocate LRU slot
-        slot_id = self._allocate_slot(prefix_hash)
+        # Cache miss - allocate via Barter whole-slot valuation when flag is on,
+        # otherwise legacy LRU (zero behavior change when flag is off).
+        if barter_slot_valuation_enabled():
+            est_tokens = prompt_tokens if prompt_tokens is not None else max(1, len(prompt) // 4)
+            slot_id = self._allocate_slot_barter(
+                prefix_hash,
+                workflow_id=workflow_id,
+                prompt_tokens=est_tokens,
+                reusable_prefix_tokens=reusable_prefix_tokens,
+                recovery_unit_bytes=recovery_unit_bytes,
+                is_hybrid_gdn=is_hybrid_gdn,
+                now=now,
+            )
+        else:
+            slot_id = self._allocate_slot(prefix_hash)
         self.slots[slot_id].last_role = role
         self.slots[slot_id].last_session_id = session_id
         self.cache_misses += 1
@@ -284,6 +384,418 @@ class PrefixRouter:
         """
         self._lru_order.move_to_end(slot_id)
 
+    # -------------------------------------------------------------------------
+    # ORCH-BARTER-SLOT-VAL-1: Whole-slot joint (ready, victim) valuation
+    # -------------------------------------------------------------------------
+
+    def _slot_snapshots(self) -> list[SlotRecoveryUnit]:
+        """Populate reusable SlotRecoveryUnit views in LRU order (zero allocations)."""
+        views = self._slot_views
+        workflows = self._workflows
+        slots = self.slots
+        for rank, sid in enumerate(self._lru_order):
+            s = slots[sid]
+            v = views[rank]
+            v.slot_id = sid
+            v.prefix_hash = s.prefix_hash
+            v.workflow_id = s.workflow_id
+            v.cached_tokens = s.cached_tokens
+            v.shared_prefix_tokens = s.shared_prefix_tokens
+            v.recovery_unit_bytes = s.recovery_unit_bytes
+            v.is_hybrid_gdn = s.is_hybrid_gdn
+            v.in_flight = s.in_flight
+            v.tool_pending = s.tool_pending
+            v.tool_name = s.tool_name
+            v.tool_wait_start = s.tool_wait_start
+            if s.workflow_id and workflows:
+                wf = workflows.get(s.workflow_id)
+                if wf is not None:
+                    v.workflow_eligible_wait_s = wf.eligible_wait_s
+                    v.workflow_useful_service_s = wf.useful_service_s
+                else:
+                    v.workflow_eligible_wait_s = 0.0
+                    v.workflow_useful_service_s = 0.0
+            else:
+                v.workflow_eligible_wait_s = 0.0
+                v.workflow_useful_service_s = 0.0
+            v.lru_rank = rank
+        return views
+
+    def _commit_whole_slot(
+        self,
+        slot_id: int,
+        prefix_hash: str,
+        *,
+        workflow_id: str | None = None,
+        cached_tokens: int = 0,
+        recovery_unit_bytes: int = 0,
+        is_hybrid_gdn: bool = True,
+        role: str | None = None,
+        session_id: str | None = None,
+        now: float | None = None,
+        is_hit: bool = False,
+    ) -> int:
+        """Commit a whole-slot assignment (full recovery-unit replacement on miss)."""
+        slot = self.slots[slot_id]
+        if not is_hit:
+            if slot.prefix_hash and slot.prefix_hash in self.prefix_to_slot:
+                del self.prefix_to_slot[slot.prefix_hash]
+            slot.prefix_hash = prefix_hash
+            slot.miss_count += 1
+            self.prefix_to_slot[prefix_hash] = slot_id
+        else:
+            slot.hit_count += 1
+        slot.last_access = now if now is not None else time.time()
+        slot.last_role = role
+        slot.last_session_id = session_id
+        slot.workflow_id = workflow_id
+        slot.cached_tokens = cached_tokens
+        slot.shared_prefix_tokens = 0
+        slot.recovery_unit_bytes = recovery_unit_bytes
+        slot.is_hybrid_gdn = is_hybrid_gdn
+        slot.tool_pending = False
+        slot.tool_name = None
+        slot.tool_wait_start = None
+        self._touch_lru(slot_id)
+        return slot_id
+
+    def _allocate_slot_barter(
+        self,
+        prefix_hash: str,
+        *,
+        workflow_id: str | None = None,
+        prompt_tokens: int = 1,
+        reusable_prefix_tokens: int = 0,
+        recovery_unit_bytes: int = 0,
+        is_hybrid_gdn: bool = True,
+        now: float | None = None,
+    ) -> int:
+        """Whole-slot miss allocation via Barter valuation (respects <1 s TTL hold)."""
+        ts = now if now is not None else time.time()
+        wf = self._workflows.get(workflow_id) if workflow_id else None
+        req = ReadyWorkflow(
+            workflow_id=workflow_id or prefix_hash[:12],
+            prefix_hash=prefix_hash,
+            prompt_tokens=prompt_tokens,
+            reusable_prefix_tokens=reusable_prefix_tokens,
+            eligible_wait_s=wf.eligible_wait_s if wf is not None else 0.0,
+            useful_service_s=wf.useful_service_s if wf is not None else 0.0,
+            recovery_unit_bytes=recovery_unit_bytes,
+            is_hybrid_gdn=is_hybrid_gdn,
+        )
+        decision = evaluate_joint_slot_valuation(
+            (req,),
+            self._slot_snapshots(),
+            now=ts,
+            histogram=self._barter_histogram,
+            cost_profile=self._barter_profile,
+            tau_s=self.tau_s,
+            pressure_lambda=self.pressure_lambda,
+            short_wait_ttl_s=self.short_wait_ttl_s,
+            max_ready_candidates=1,
+            allow_defer=False,
+        )
+        if decision.slot_id is not None:
+            slot_id = decision.slot_id
+        else:
+            # All slots were in-flight or <1 s TTL-held; forced int fallback picks
+            # the oldest non-in-flight slot (or overall LRU if all in-flight).
+            slot_id = next(
+                (sid for sid in self._lru_order if not self.slots[sid].in_flight),
+                next(iter(self._lru_order)),
+            )
+        return self._commit_whole_slot(
+            slot_id,
+            prefix_hash,
+            workflow_id=workflow_id,
+            cached_tokens=prompt_tokens,
+            recovery_unit_bytes=recovery_unit_bytes,
+            is_hybrid_gdn=is_hybrid_gdn,
+            now=ts,
+            is_hit=False,
+        )
+
+    def mark_slot_in_flight(
+        self,
+        slot_id: int,
+        in_flight: bool = True,
+        *,
+        workflow_id: str | None = None,
+        cached_tokens: int | None = None,
+        recovery_unit_bytes: int | None = None,
+        is_hybrid_gdn: bool | None = None,
+    ) -> None:
+        """Update whether a slot has an active in-flight request."""
+        slot = self.slots[slot_id]
+        slot.in_flight = in_flight
+        if in_flight:
+            slot.tool_pending = False
+            slot.tool_name = None
+            slot.tool_wait_start = None
+        if workflow_id is not None:
+            slot.workflow_id = workflow_id
+        if cached_tokens is not None:
+            slot.cached_tokens = cached_tokens
+        if recovery_unit_bytes is not None:
+            slot.recovery_unit_bytes = recovery_unit_bytes
+        if is_hybrid_gdn is not None:
+            slot.is_hybrid_gdn = is_hybrid_gdn
+
+    def mark_slot_tool_pending(
+        self,
+        slot_id: int,
+        tool_name: str,
+        *,
+        now: float | None = None,
+        workflow_id: str | None = None,
+        cached_tokens: int | None = None,
+        recovery_unit_bytes: int | None = None,
+        is_hybrid_gdn: bool | None = None,
+    ) -> None:
+        """Mark a slot as holding retained state for a tool-pending workflow."""
+        slot = self.slots[slot_id]
+        slot.in_flight = False
+        slot.tool_pending = True
+        slot.tool_name = tool_name
+        slot.tool_wait_start = now if now is not None else time.time()
+        if workflow_id is not None:
+            slot.workflow_id = workflow_id
+        if cached_tokens is not None:
+            slot.cached_tokens = cached_tokens
+        if recovery_unit_bytes is not None:
+            slot.recovery_unit_bytes = recovery_unit_bytes
+        if is_hybrid_gdn is not None:
+            slot.is_hybrid_gdn = is_hybrid_gdn
+
+    def observe_tool_return(
+        self,
+        tool_name: str,
+        wait_s: float,
+        *,
+        returned: bool = True,
+    ) -> None:
+        """Update per-tool survival histogram when a tool call finishes."""
+        self._barter_histogram.observe(tool_name, wait_s, returned=returned)
+
+    def record_workflow_progress(
+        self,
+        workflow_id: str,
+        *,
+        eligible_wait_delta_s: float = 0.0,
+        useful_service_delta_s: float = 0.0,
+        reprefill_delta_s: float = 0.0,
+        completed_turn: bool = False,
+    ) -> WorkflowProgress:
+        """Accumulate non-resetting cross-turn workflow wait and useful service."""
+        wf = self._workflows.get(workflow_id)
+        if wf is None:
+            wf = WorkflowProgress(workflow_id=workflow_id)
+            self._workflows[workflow_id] = wf
+        if eligible_wait_delta_s > 0.0:
+            wf.eligible_wait_s += eligible_wait_delta_s
+        if useful_service_delta_s > 0.0:
+            wf.useful_service_s += useful_service_delta_s
+        if reprefill_delta_s > 0.0:
+            wf.reprefill_s += reprefill_delta_s
+        if completed_turn:
+            wf.completed_turns += 1
+        return wf
+
+    def truncate_slot_suffix(self, slot_id: int, keep_tokens: int) -> None:
+        """Reject arbitrary GDN suffix truncation; whole recovery-unit eviction only."""
+        slot = self.slots[slot_id]
+        assert_no_gdn_suffix_truncation(
+            slot.cached_tokens, keep_tokens, is_hybrid_gdn=slot.is_hybrid_gdn
+        )
+        if keep_tokens == 0:
+            if slot.prefix_hash and slot.prefix_hash in self.prefix_to_slot:
+                del self.prefix_to_slot[slot.prefix_hash]
+            slot.prefix_hash = ""
+            slot.cached_tokens = 0
+            slot.shared_prefix_tokens = 0
+            slot.recovery_unit_bytes = 0
+            slot.workflow_id = None
+            slot.tool_pending = False
+            slot.tool_name = None
+            slot.tool_wait_start = None
+
+    def select_joint_admission(
+        self,
+        ready_workflows: Sequence[ReadyWorkflow],
+        *,
+        now: float | None = None,
+        allow_defer: bool = True,
+        commit: bool = False,
+        max_ready_candidates: int = MAX_READY_CANDIDATES,
+    ) -> JointAdmissionDecision:
+        """Jointly select ``(ready_workflow, victim_slot)`` (or defer).
+
+        When ``features().barter_slot_valuation`` is ``False`` (default),
+        performs legacy FCFS + LRU slot selection with zero valuation overhead.
+        When ``True``, runs the ``< 50 us`` whole-slot Barter/FlashStates
+        joint valuation preserving ``< 1 s`` short-wait TTL hold and whole
+        recovery-unit eviction.
+        """
+        ts = now if now is not None else time.time()
+        if not ready_workflows:
+            return JointAdmissionDecision(
+                action="defer",
+                workflow_id=None,
+                slot_id=None,
+                margin=0.0,
+                opportunity=0.0,
+                reclamation_cost=0.0,
+                plan=ReclamationPlan(victim_slot_id=None, eviction_granularity="none"),
+            )
+
+        if not barter_slot_valuation_enabled():
+            # Legacy FCFS + LRU fallback (flag off = zero Barter behavior change).
+            req = ready_workflows[0]
+            if req.prefix_hash and req.prefix_hash in self.prefix_to_slot:
+                sid = self.prefix_to_slot[req.prefix_hash]
+                if not self.slots[sid].in_flight:
+                    if commit:
+                        self.total_routes += 1
+                        self.cache_hits += 1
+                        self._commit_whole_slot(
+                            sid,
+                            req.prefix_hash,
+                            workflow_id=req.workflow_id,
+                            cached_tokens=req.prompt_tokens,
+                            recovery_unit_bytes=req.recovery_unit_bytes,
+                            is_hybrid_gdn=req.is_hybrid_gdn,
+                            role=req.role,
+                            session_id=req.session_id,
+                            now=ts,
+                            is_hit=True,
+                        )
+                    return JointAdmissionDecision(
+                        action="admit_hit",
+                        workflow_id=req.workflow_id,
+                        slot_id=sid,
+                        margin=0.0,
+                        opportunity=0.0,
+                        reclamation_cost=0.0,
+                        plan=ReclamationPlan(victim_slot_id=None, eviction_granularity="none"),
+                    )
+            lru_sid = next(
+                (sid for sid in self._lru_order if not self.slots[sid].in_flight),
+                None,
+            )
+            if lru_sid is None:
+                return JointAdmissionDecision(
+                    action="defer",
+                    workflow_id=None,
+                    slot_id=None,
+                    margin=0.0,
+                    opportunity=0.0,
+                    reclamation_cost=0.0,
+                    plan=ReclamationPlan(victim_slot_id=None, eviction_granularity="none"),
+                )
+            old = self.slots[lru_sid]
+            action = "admit_free" if not old.prefix_hash else "admit_evict"
+            plan = (
+                ReclamationPlan(victim_slot_id=None, eviction_granularity="none")
+                if action == "admit_free"
+                else ReclamationPlan(
+                    victim_slot_id=lru_sid,
+                    eviction_granularity="whole_slot",
+                    evicted_tokens=old.cached_tokens,
+                    retained_tokens_after_cut=0,
+                    is_hybrid_gdn=old.is_hybrid_gdn,
+                )
+            )
+            if commit:
+                self.total_routes += 1
+                self.cache_misses += 1
+                self._commit_whole_slot(
+                    lru_sid,
+                    req.prefix_hash,
+                    workflow_id=req.workflow_id,
+                    cached_tokens=req.prompt_tokens,
+                    recovery_unit_bytes=req.recovery_unit_bytes,
+                    is_hybrid_gdn=req.is_hybrid_gdn,
+                    role=req.role,
+                    session_id=req.session_id,
+                    now=ts,
+                    is_hit=False,
+                )
+            return JointAdmissionDecision(
+                action=action,
+                workflow_id=req.workflow_id,
+                slot_id=lru_sid,
+                margin=0.0,
+                opportunity=0.0,
+                reclamation_cost=0.0,
+                plan=plan,
+            )
+
+        # Hydrate workflow progress onto ready candidates only when needed.
+        workflows = self._workflows
+        candidates: Sequence[ReadyWorkflow] = ready_workflows
+        if workflows:
+            need_hydrate = False
+            for req in ready_workflows:
+                if req.eligible_wait_s == 0.0 and req.useful_service_s == 0.0 and req.workflow_id in workflows:
+                    need_hydrate = True
+                    break
+            if need_hydrate:
+                hydrated: list[ReadyWorkflow] = []
+                for req in ready_workflows:
+                    wf = workflows.get(req.workflow_id)
+                    if wf is not None and req.eligible_wait_s == 0.0 and req.useful_service_s == 0.0:
+                        hydrated.append(
+                            ReadyWorkflow(
+                                workflow_id=req.workflow_id,
+                                prefix_hash=req.prefix_hash,
+                                prompt_tokens=req.prompt_tokens,
+                                reusable_prefix_tokens=req.reusable_prefix_tokens,
+                                eligible_wait_s=wf.eligible_wait_s,
+                                useful_service_s=wf.useful_service_s,
+                                recovery_unit_bytes=req.recovery_unit_bytes,
+                                is_hybrid_gdn=req.is_hybrid_gdn,
+                                role=req.role,
+                                session_id=req.session_id,
+                            )
+                        )
+                    else:
+                        hydrated.append(req)
+                candidates = hydrated
+
+        decision = evaluate_joint_slot_valuation(
+            candidates,
+            self._slot_snapshots(),
+            now=ts,
+            histogram=self._barter_histogram,
+            cost_profile=self._barter_profile,
+            tau_s=self.tau_s,
+            pressure_lambda=self.pressure_lambda,
+            short_wait_ttl_s=self.short_wait_ttl_s,
+            max_ready_candidates=max_ready_candidates,
+            allow_defer=allow_defer,
+        )
+        if commit and decision.action != "defer" and decision.slot_id is not None:
+            chosen = next(r for r in candidates if r.workflow_id == decision.workflow_id)
+            is_hit = decision.action == "admit_hit"
+            self.total_routes += 1
+            if is_hit:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+            self._commit_whole_slot(
+                decision.slot_id,
+                chosen.prefix_hash,
+                workflow_id=chosen.workflow_id,
+                cached_tokens=chosen.prompt_tokens,
+                recovery_unit_bytes=chosen.recovery_unit_bytes,
+                is_hybrid_gdn=chosen.is_hybrid_gdn,
+                role=chosen.role,
+                session_id=chosen.session_id,
+                now=ts,
+                is_hit=is_hit,
+            )
+        return decision
+
     def get_stats(self) -> dict[str, float | int]:
         """Get routing statistics.
 
@@ -337,6 +849,17 @@ class PrefixRouter:
             slot.prefix_length = 0
             slot.last_role = None
             slot.last_session_id = None
+            slot.workflow_id = None
+            slot.cached_tokens = 0
+            slot.shared_prefix_tokens = 0
+            slot.recovery_unit_bytes = 0
+            slot.is_hybrid_gdn = True
+            slot.in_flight = False
+            slot.tool_pending = False
+            slot.tool_name = None
+            slot.tool_wait_start = None
+        self._workflows.clear()
+        self._barter_histogram.clear()
 
 
 # =============================================================================

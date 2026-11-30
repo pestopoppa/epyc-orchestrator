@@ -460,6 +460,16 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # ChatRequest.episodic_lookups (False = off for that request only; absent/None = follow this flag), so
     # two arms can interleave on one server. Read LIVE per request, so POST /config toggles it with no restart.
     FeatureSpec("episodic_routing_lookups", True, True, "EPISODIC_ROUTING_LOOKUPS", "M-12k: episodic (MemRL/HybridRouter) lookups feed initial-role routing, mode selection and the Q-value gates; off = those lookups are skipped (rules routing), writes unchanged; per-request override ChatRequest.episodic_lookups=false"),
+    # ORCH-BARTER-SLOT-VAL-1 (2026-11-30): <50 us whole-slot joint (ready, victim) recovery-unit
+    # valuation heuristic in PrefixRouter inspired by Barter/FlashStates. Preserves <1 s short-wait
+    # TTL hold and strictly forbids arbitrary GDN suffix truncation. Default OFF in test and prod;
+    # off = identical legacy LRU PrefixRouter behaviour.
+    FeatureSpec("barter_slot_valuation", False, False, "BARTER_SLOT_VALUATION", "ORCH-BARTER-SLOT-VAL-1: <50 us whole-slot joint (ready, victim) recovery-unit valuation heuristic in PrefixRouter; preserves <1 s short-wait TTL hold and forbids GDN suffix truncation (default off)"),
+    # UTM-SAG-CITATOR-AND-EXPANSION-1 (2026-11-30): SAG-Wiki zero-LLM SHA-256 + byte-range + word-LCS
+    # (CHANGED_THRESHOLD=0.6) anchor relocator in ms.expand and SAG2 1-hop rare-term interleaved FTS5
+    # expansion in ms.search without duplicating step_events.py storage. Default OFF in test and prod;
+    # off = zero latency overhead and byte-identical output.
+    FeatureSpec("sag_citation_and_fts_expand", False, False, "SAG_CITATION_AND_FTS_EXPAND", "UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki zero-LLM SHA-256 + byte-range + word-LCS (CHANGED_THRESHOLD=0.6) anchor relocator and SAG2 1-hop rare-term interleaved FTS5 expansion in ms.search/ms.expand (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1027,6 +1037,8 @@ class Features:
     l3_textrow: bool = False
     episodic_source_label: bool = False  # M-27d.1: stamp request_source on episodic rows (write side)
     episodic_routing_lookups: bool = True  # M-12k: False skips episodic lookups in routing (see registry)
+    barter_slot_valuation: bool = False  # ORCH-BARTER-SLOT-VAL-1: <50 us whole-slot joint (ready, victim) valuation in PrefixRouter (default off)
+    sag_citation_and_fts_expand: bool = False  # UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki anchor relocator + SAG2 1-hop FTS5 expansion in ms.search/ms.expand (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
@@ -1282,9 +1294,9 @@ def features() -> Features:
     global _features, _features_runtime_last_check, _features_runtime_mtime, _features_runtime_path
     global _features_runtime_next_expiry
     now = time.monotonic()
-    path = runtime_flags_path()
     with _features_lock:
         if _features is None:
+            path = runtime_flags_path()
             loaded_at = _utc_now()
             _features = get_features(_runtime_at=loaded_at)
             _features_runtime_path = path
@@ -1294,6 +1306,7 @@ def features() -> Features:
             return _features
 
         if now - _features_runtime_last_check >= RUNTIME_FLAGS_TTL_S:
+            path = runtime_flags_path()
             mtime = _runtime_mtime(path)
             expired = _features_runtime_next_expiry is not None and now >= _features_runtime_next_expiry
             if path != _features_runtime_path or mtime != _features_runtime_mtime or expired:
