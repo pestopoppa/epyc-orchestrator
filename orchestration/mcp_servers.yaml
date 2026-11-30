@@ -4,13 +4,15 @@
 
 servers:
   "@anthropic/fetch":
+    # SEC-CONTROL-PLANE-HARDEN-1: pin exact version & disable floating auto-install
     command: "npx"
-    args: ["-y", "@anthropic/mcp-server-fetch"]
+    args: ["--no-install", "@anthropic/mcp-server-fetch@0.6.2"]
     timeout: 30
 
   "@community/arxiv-search":
+    # SEC-CONTROL-PLANE-HARDEN-1: pin exact version & disable floating auto-install
     command: "npx"
-    args: ["-y", "@anthropic/mcp-server-fetch"]  # fallback until dedicated arxiv server exists
+    args: ["--no-install", "@anthropic/mcp-server-fetch@0.6.2"]  # fallback until dedicated arxiv server exists
     timeout: 30
 
   "orchestrator":

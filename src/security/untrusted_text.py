@@ -72,6 +72,9 @@ def sanitize_tool_text(text: str, cap: int | None = None) -> str:
     text = text.replace(UNTRUSTED_CLOSE, "UNTRUSTED_TOOL_DATA>" + ZWSP + ">>")
     text = _ROLE_MARKER_RE.sub(_defang_role_marker, text)
     text = _ROLE_TAG_RE.sub(lambda m: "<" + ZWSP + m.group(1) + m.group(2), text)
+    from src.security.special_token_defang import defang_tool_output
+
+    text = defang_tool_output(text)
     return text + ("..." if truncated else "")
 
 

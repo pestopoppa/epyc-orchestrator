@@ -1085,9 +1085,12 @@ class HotSwapApplicator:
 
     def apply(self, params: dict[str, Any]) -> ApplyResult:
         try:
+            from src.api.routes.config import local_config_headers
+
             resp = httpx.post(
                 f"{self.url}/config",
                 json=params,
+                headers=local_config_headers(),
                 timeout=10,
             )
             resp.raise_for_status()

@@ -488,6 +488,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # duplicating step_events.py storage. Default OFF in test and prod; off = byte-identical legacy
     # ReplayDriver behavior.
     FeatureSpec("cro_suffix_replay", False, False, "CRO_SUFFIX_REPLAY", "HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix-set/guard-set counterfactual suffix replay and Tree-GRPO two-level fork-point credit assignment in src/trace/replay/driver.py without duplicating step_events storage (default off)"),
+    # ORCH-SPECIAL-TOKEN-DEFANG-1 (2026-11-30): dynamic llama-server /props + /tokenize single-token
+    # control-sequence defanger for untrusted tool outputs (src/security/special_token_defang.py).
+    # Default OFF in test and prod; off = zero-overhead no-op.
+    FeatureSpec("special_token_defang", False, False, "SPECIAL_TOKEN_DEFANG", "ORCH-SPECIAL-TOKEN-DEFANG-1: dynamically probe llama-server /props + /tokenize for single-token control sequences and neutralize them in untrusted tool outputs (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1060,6 +1064,7 @@ class Features:
     venn_bilinear_head: bool = False  # MEMRL-VENN-BILINEAR-HEAD-1: advisory-only Venn rank-16 BilinearHead over EmbeddingGemma-2 episodic rows; refuses security callers (default off)
     shepherd_edit_confinement: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: Shepherd confinement, egress taint, commit verification & retained-proposal 3-way merge staging (default off)
     cro_suffix_replay: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix/guard counterfactual suffix replay & Tree-GRPO fork-point credit assignment (default off)
+    special_token_defang: bool = False  # ORCH-SPECIAL-TOKEN-DEFANG-1: dynamic llama-server /props + /tokenize control-token defanger for untrusted tool outputs (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

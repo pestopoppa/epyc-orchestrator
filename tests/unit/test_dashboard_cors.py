@@ -20,8 +20,8 @@ from httpx import ASGITransport, AsyncClient
 
 from src.api.dashboard_cors import DashboardCORSMiddleware
 
-HUB_ORIGIN = "http://epyc-hub.example:8100"
-HUB_ORIGIN_HTTPS = "https://epyc-hub.example:8100"
+HUB_ORIGIN = "http://192.168.1.50:8100"
+HUB_ORIGIN_HTTPS = "https://10.0.0.12:8100"
 HUB_ORIGIN_LOCALHOST = "http://localhost:8100"
 
 DASHBOARD_API_PATH = "/dashboard/api/snapshot"
@@ -234,10 +234,15 @@ class TestPassthrough:
         "origin",
         [
             "http://localhost:8200",  # right host, wrong port
-            "http://epyc-hub.example",  # hub host, no port
+            "http://192.168.1.50",  # hub host, no port
+            "http://epyc-hub.example:8100",  # arbitrary public domain on :8100 rejected
+            "https://attacker.example:8100",  # arbitrary public HTTPS origin on :8100 rejected
+            "http://172.32.0.1:8100",  # outside RFC1918 172.16-31/12
+            "http://172.15.0.1:8100",  # outside RFC1918 172.16-31/12
+            "http://8.8.8.8:8100",  # public IPv4 on :8100 rejected
             "https://evil.example",
-            "http://evil.example:81000",  # port is a superstring of 8100
-            "http://evil.example:8100.attacker.test",
+            "http://192.168.1.50:81000",  # port is a superstring of 8100
+            "http://192.168.1.50:8100.attacker.test",
             "null",
         ],
     )

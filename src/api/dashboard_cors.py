@@ -15,12 +15,11 @@ Scope rationale — why this is not ``CORSMiddleware`` with a wider allowlist:
     with no response-header mutation at all.
 
 Policy:
-    * Allowed origins: ``^https?://[^/]+:8100$`` — the hub on any host, http or https.
-      Deliberately host-agnostic (the hub is reached by hostname, IP, or SSH-forwarded
-      localhost depending on the operator's client) and deliberately *not* a wildcard.
-      Safe only because credentials are never allowed: the browser sends no cookies or
-      auth headers, so a matching origin buys nothing an unauthenticated LAN client
-      could not fetch itself.
+    * Allowed origins: strict loopback (``127.0.0.1``, ``localhost``, ``[::1]``)
+      plus RFC1918 private LAN IPv4 ranges (``10.0.0.0/8``, ``172.16.0.0/12``,
+      ``192.168.0.0/16``) on port ``:8100`` (http or https), plus any explicit
+      origins listed in ``ORCHESTRATOR_DASHBOARD_ORIGINS``. Arbitrary public
+      internet origins on ``:8100`` are rejected (SEC-CONTROL-PLANE-HARDEN-1).
     * Credentials: never. ``Access-Control-Allow-Credentials`` is never emitted — and
       an inner one is *stripped* when we grant an origin (see ``send_with_cors``).
     * No ``Origin`` header, or a non-matching one: pass through untouched, so the
@@ -49,6 +48,7 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import re
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -59,12 +59,37 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 # and stays outside this middleware.
 DASHBOARD_PATH_PREFIXES: tuple[str, ...] = ("/dashboard/api/", "/dashboard/events/")
 
-# The epyc-root hub, any host, http or https. No wildcard, no credentials.
-HUB_ORIGIN_PATTERN = r"^https?://[^/]+:8100$"
+# Strict IPv4 octet (0..255) for RFC1918 LAN origin matching.
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+
+# Strict loopback (127.0.0.1, localhost, [::1]) + explicit RFC1918 LAN ranges
+# (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) on :8100, http or https.
+# No wildcard, no arbitrary public internet hosts, no credentials.
+HUB_ORIGIN_PATTERN = (
+    r"^https?://(?:"
+    r"127\.0\.0\.1"
+    r"|localhost"
+    r"|\[::1\]"
+    rf"|10\.{_OCTET}\.{_OCTET}\.{_OCTET}"
+    rf"|172\.(?:1[6-9]|2\d|3[01])\.{_OCTET}\.{_OCTET}"
+    rf"|192\.168\.{_OCTET}\.{_OCTET}"
+    r"):8100$"
+)
+
+# Optional comma-separated explicit origin allowlist override/extension
+# (e.g. Tailscale or operator-assigned LAN DNS origin on :8100).
+DASHBOARD_ORIGINS_ENV = "ORCHESTRATOR_DASHBOARD_ORIGINS"
 
 _ALLOW_METHODS = b"GET, POST, OPTIONS"
 _ALLOW_HEADERS = b"content-type"
 _MAX_AGE = b"3600"
+
+
+def _extra_allowed_origins() -> frozenset[str]:
+    raw = os.environ.get(DASHBOARD_ORIGINS_ENV, "")
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
 
 
 class DashboardCORSMiddleware:
@@ -91,7 +116,8 @@ class DashboardCORSMiddleware:
         """Return the raw ``Origin`` header iff it is an allowed hub origin."""
         for name, value in scope.get("headers", []):
             if name.lower() == b"origin":
-                if self._origin_re.match(value.decode("latin-1")):
+                decoded = value.decode("latin-1")
+                if self._origin_re.match(decoded) or decoded in _extra_allowed_origins():
                     return bytes(value)
                 return None
         return None

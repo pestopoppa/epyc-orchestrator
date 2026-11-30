@@ -324,6 +324,13 @@ def create_app() -> FastAPI:
         burst=_api_cfg.rate_limit_burst,
     )
 
+    # SEC-CONTROL-PLANE-HARDEN-1: block DNS-rebinding attacks by validating Host
+    # headers on all :8000 routes (placed right inside DashboardCORSMiddleware so
+    # DashboardCORSMiddleware remains outermost for hub preflights).
+    from src.api.routes.config import LocalTrustedHostMiddleware
+
+    app.add_middleware(LocalTrustedHostMiddleware)
+
     # RTG-47 Phase 1a — scoped CORS for the dashboard data plane so epyc-root hub
     # pages (:8100) can fetch /dashboard/api/* + /dashboard/events/* directly from
     # the browser. Added LAST, i.e. outermost: the global CORSMiddleware above
@@ -479,7 +486,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         "src.api:app",
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=8000,
         reload=True,
     )

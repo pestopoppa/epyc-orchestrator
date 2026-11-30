@@ -1043,6 +1043,10 @@ class LlamaServerBackend(ModelBackend):
         payload.update(request_fields(request, ctk))
         clamp_payload_thinking_budget(payload)
 
+        from src.security.special_token_defang import defang_chat_payload
+
+        defang_chat_payload(payload, self.config.base_url)
+
         try:
             http_start = time.perf_counter()
             _overall = request.timeout or self.config.timeout
@@ -2125,6 +2129,10 @@ class LlamaServerBackend(ModelBackend):
 
         payload.update(request_fields(request, ctk))
         clamp_payload_thinking_budget(payload)
+
+        from src.security.special_token_defang import defang_chat_payload
+
+        defang_chat_payload(payload, self.config.base_url)
 
         chunks: list[str] = []
         reasoning_chunks: list[str] = []

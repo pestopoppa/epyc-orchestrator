@@ -707,7 +707,14 @@ class StructuralLab:
         if pinned:
             return {"status": "error", "error": f"pinned observe-only security flags refused: {pinned}"}
         try:
-            resp = httpx.post(f"{self.url}/config", json=flags, timeout=10)
+            from src.api.routes.config import local_config_headers
+
+            resp = httpx.post(
+                f"{self.url}/config",
+                json=flags,
+                headers=local_config_headers(),
+                timeout=10,
+            )
             resp.raise_for_status()
             result = resp.json()
             result["attestation"] = self.attest_flags(flags)
@@ -803,7 +810,14 @@ class StructuralLab:
             return dict(resp.json().get("flags", {}))
         except Exception:
             try:
-                resp = httpx.post(f"{self.url}/config", json={}, timeout=10)
+                from src.api.routes.config import local_config_headers
+
+                resp = httpx.post(
+                    f"{self.url}/config",
+                    json={},
+                    headers=local_config_headers(),
+                    timeout=10,
+                )
                 resp.raise_for_status()
                 return dict(resp.json().get("features", {}))
             except Exception:
