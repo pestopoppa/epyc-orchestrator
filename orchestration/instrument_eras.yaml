@@ -665,6 +665,28 @@ eras:
       contradictory-final and sub-1e-6-drift answers. B7 golden scorer corpus: 0 verdict changes.
       Fuzz: orchestrator artifacts/scorer_fuzz/report.md (schema v2, cases digest 502c54e2869e).
 
+  - id: E22-cpu-membw-ddr5-5600-20261129
+    from: "2026-11-29T20:00:00Z"
+    scope: cpu_bench
+    memory_speed_mts: 5600
+    df_channel_interleave: true
+    stream_1numa_24t_gbs: 124.8
+    stream_socket_96t_interleave_gbs: 485.9
+    stream_socket_96t_local_gbs: 539.3
+    note: >
+      2026-11-29 post-reboot memory subsystem restoration (operator-verified).
+      12x96 GB Samsung DDR5 configured at 5600 MT/s (was 4800) with DF channel
+      interleaving ON (was OFF). Measured via scripts/session/preflight_membw.sh:
+      1-NUMA 24T = 117.8-124.8 GB/s (was 36.3 GB/s), 48T half = 248.8 GB/s,
+      96T local = 539.3 GB/s / --interleave=all = 485.9 GB/s (was 155.4 GB/s).
+      Local latency 122.2 ns (was ~127 ns). BIOS remains 4.0 (2026-03-23).
+      RECONCILIATION: ALL pre-2026-11-29 CPU bandwidth-bound benchmarks, decode
+      rooflines, and NUMA/--interleave=all placement conclusions are INVALID for
+      cross-era comparison and must be re-baselined under scripts/session/preflight_membw.sh
+      (fail-closed >=105 GB/s 24T, >=420 GB/s 96T). hsmp.py is retired (/dev/hsmp absent).
+      Do NOT reopen DF-interleave/APBDIS/FCLK investigation. Monitor host DIMMA~F vs 85C alarm.
+      Quality era cuts are FROZEN until AutoPilot completes a live post-v11 cycle.
+
 known_dead_instrument_items:
   # Discovered 2026-06-12 (fable5-findings-01-impl-plan §2.0). Until repaired, ALL T1 quality
   # numbers have effective n ~= 35 of 43 and ceiling ~= 2.44/3.0.
