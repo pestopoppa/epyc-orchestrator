@@ -58,9 +58,11 @@ from src.harness_loop.attempt_ledger import CLOSE as LEDGER_CLOSE, OPEN as LEDGE
 from src.harness_loop.chat_evaluator import ChatArmEvaluator, ItemScore, pass_share
 from src.harness_loop.credibility_judge import (
     CROSS_FAMILY_JUDGE,
+    LOCAL_OPTION_C_JUDGE,
     PINNED_JUDGE,
     CredibilityMatrixJudge,
     cloud_cli_transport,
+    local_sidecar_judge_transport,
 )
 from src.harness_loop.driver import CycleOutcome, CycleSpec, SiblingLoopDriver
 from src.harness_loop.editor import LocalEditorProposer, ReferenceEditorProposer
@@ -1578,7 +1580,45 @@ def _orch_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def build_context(args: argparse.Namespace, fakes: FakeBackends | None) -> Context:
+def resolve_pilot_judge_spec(*, fallback_entry: str = JUDGE_ENTRY) -> dict[str, Any]:
+    """Resolve the pilot credibility judge target, gated by ``typed_decisions_cpu_sidecar``.
+
+    When ``features().typed_decisions_cpu_sidecar`` is False (default), returns
+    the pinned cloud judge entry (``sonnet-5-5-low``) unchanged. When True,
+    resolves ``QuestionFamily.CREDIBILITY_JUDGE`` to Option C's local CPU Q8_0
+    ``elephant-1`` sidecar (``routing_decider_domain``, ``14:18:2:block:0.0:overwrite``).
+    """
+    from src.typed_decisions.sidecar_profiles import (
+        QuestionFamily,
+        ROLE_DOMAIN,
+        cpu_sidecar_enabled,
+        resolve_sidecar_route,
+    )
+
+    if not cpu_sidecar_enabled():
+        return {
+            "use_cpu_sidecar": False,
+            "judge_entry": fallback_entry,
+            "sidecar_profile": None,
+        }
+    resolution = resolve_sidecar_route(
+        QuestionFamily.CREDIBILITY_JUDGE,
+        fallback_role=ROLE_DOMAIN,
+        enabled=True,
+    )
+    return {
+        "use_cpu_sidecar": True,
+        "judge_entry": LOCAL_OPTION_C_JUDGE,
+        "sidecar_profile": resolution.to_provenance_dict(),
+    }
+
+
+def build_context(
+    args: argparse.Namespace,
+    fakes: FakeBackends | None,
+    *,
+    local_judge_primitives: Any = None,
+) -> Context:
     paths = RunPaths(args.run_dir)
     state = _load(paths.state, {}) or {}
     splits = load_frozen(paths, state)
@@ -1648,13 +1688,27 @@ def build_context(args: argparse.Namespace, fakes: FakeBackends | None) -> Conte
                                        answer_markers=markers)
 
     def make_judge() -> CredibilityMatrixJudge:
-        spec = registry[JUDGE_ENTRY]
-        if spec.egress not in clearances:
-            raise PilotBlocked(f"no operator egress clearance for {spec.egress!r}: the judge would send V items off-host")
-
         def evidence(c: Candidate, iid: str) -> str:
             return f"candidate answer: {evaluator.answer(sha256_text(c.mutated_text), iid)[:1500]}\n" \
                    f"original-instructions answer: {evaluator.answer(sha256_text(c.original_text), iid)[:1500]}"
+
+        judge_spec = resolve_pilot_judge_spec()
+        if judge_spec["use_cpu_sidecar"] and local_judge_primitives is not None:
+            return CredibilityMatrixJudge(
+                transport=local_sidecar_judge_transport(local_judge_primitives),
+                proposer_models=[ff.LOCAL_EDITOR_MODEL, ff.REFERENCE_EDITOR_MODEL],
+                local_editor_model=ff.LOCAL_EDITOR_MODEL,
+                reference_editor_model=ff.REFERENCE_EDITOR_MODEL,
+                egress_clearance=None,
+                judge_name=LOCAL_OPTION_C_JUDGE,
+                task_fn=lambda iid: str(items[iid]["prompt"]),
+                evidence_fn=evidence,
+                call_log_sink=lambda rec: _append_jsonl(paths.judge / "calls.jsonl", rec),
+            )
+
+        spec = registry[JUDGE_ENTRY]
+        if spec.egress not in clearances:
+            raise PilotBlocked(f"no operator egress clearance for {spec.egress!r}: the judge would send V items off-host")
 
         return CredibilityMatrixJudge(transport=cloud_cli_transport(run_fn),
                                       proposer_models=[ff.LOCAL_EDITOR_MODEL, ff.REFERENCE_EDITOR_MODEL],
@@ -1721,6 +1775,9 @@ def do_preflight(args: argparse.Namespace, fakes: FakeBackends | None) -> int:
                     lift=LIFT_RECORD, lift_token=LIFT_TOKEN, orch_sha=args.orch_sha,
                     cloud_call_estimate=estimate_cloud_calls(), request_estimate=estimate_requests(),
                     fake_backends=bool(fakes))
+    judge_spec = resolve_pilot_judge_spec()
+    if judge_spec["use_cpu_sidecar"]:
+        manifest["cpu_sidecar_judge_profile"] = judge_spec["sidecar_profile"]
     print("cloud call estimate:", json.dumps(manifest["cloud_call_estimate"], indent=1))
     print("request/wall estimate:", json.dumps(manifest["request_estimate"], indent=1))
     if not args.skip_cloud_verify:

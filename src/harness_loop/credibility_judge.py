@@ -49,6 +49,9 @@ from src.harness_loop.transport import (
 
 PINNED_JUDGE = "sonnet-5-5-low"
 CROSS_FAMILY_JUDGE = "codex-luna-low"
+#: Option C local CPU Q8_0 sidecar judge (elephant-1, 14:18:2:block:0.0:overwrite);
+#: strictly gated behind ``features().typed_decisions_cpu_sidecar`` (default off).
+LOCAL_OPTION_C_JUDGE = "local:routing_decider_domain"
 #: Only exact-version pins may judge a decision-grade matrix; the ``sonnet`` alias may move.
 ALLOWED_JUDGES = frozenset({PINNED_JUDGE, CROSS_FAMILY_JUDGE})
 
@@ -238,6 +241,82 @@ def to_verdict_matrix(
 JudgeTransport = Callable[[Any, str, Mapping[str, Any], str], Mapping[str, Any]]
 
 
+@dataclass(frozen=True)
+class _LocalSidecarJudgeSpec:
+    """In-process spec for the Option C CPU Q8_0 sidecar credibility judge."""
+
+    name: str
+    transport: str
+    model: str
+    egress: str
+    verified_live: bool
+    role: str
+    euler_loop_spec: str
+
+
+def local_sidecar_judge_transport(
+    primitives: Any,
+    *,
+    role: str | None = None,
+    n_tokens: int = 2048,
+) -> JudgeTransport:
+    """Local Option C CPU sidecar transport (elephant-1 Q8_0, zero cloud egress).
+
+    Calls ``primitives.llm_call`` with ``CREDIBILITY_RESPONSE_SCHEMA`` against
+    the Option C ``routing_decider_domain`` role. Never spawns processes or
+    contacts cloud endpoints.
+    """
+    import json
+
+    from src.typed_decisions.runner import _extract_json_object
+    from src.typed_decisions.sidecar_profiles import (
+        QuestionFamily,
+        ROLE_DOMAIN,
+        resolve_sidecar_route,
+    )
+
+    def _call(spec: Any, prompt: str, schema: Mapping[str, Any], model: str) -> Mapping[str, Any]:
+        eff_role = role
+        if eff_role is None:
+            res = resolve_sidecar_route(
+                QuestionFamily.CREDIBILITY_JUDGE,
+                fallback_role=getattr(spec, "role", ROLE_DOMAIN),
+                enabled=True,
+            )
+            eff_role = res.role
+        try:
+            raw = str(
+                primitives.llm_call(
+                    prompt,
+                    role=eff_role,
+                    n_tokens=n_tokens,
+                    json_schema=dict(schema),
+                    temperature=0.0,
+                    seed=0,
+                )
+                or ""
+            )
+        except Exception as exc:
+            raise TransportError(f"local sidecar judge call failed: {exc}") from exc
+        if raw.strip().startswith("[ERROR:"):
+            raise TransportError(raw.strip())
+        extracted = _extract_json_object(raw)
+        if extracted is None:
+            raise TransportError("local sidecar judge reply contained no JSON object")
+        try:
+            payload = json.loads(extracted)
+        except json.JSONDecodeError as exc:
+            raise TransportError(f"local sidecar judge JSON decode error: {exc}") from exc
+        usage = getattr(primitives, "last_usage", None)
+        return {
+            "payload": payload,
+            "usage": dict(usage) if isinstance(usage, Mapping) else None,
+            "resolved_model": model,
+        }
+
+    return _call
+
+
 def cloud_cli_transport(run_fn: Callable[..., tuple[int, str, str]] | None = None) -> JudgeTransport:
     """The real transport: ``cloud_judges.run_cloud_judge`` (one headless CLI call).
 
@@ -293,16 +372,57 @@ class CredibilityMatrixJudge:
         call_log_sink: Callable[[Mapping[str, Any]], Any] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if judge_name not in ALLOWED_JUDGES:
-            raise JudgeRefused(f"judge {judge_name!r} is not an exact-version pin "
-                               f"{sorted(ALLOWED_JUDGES)}")
-        if registry is None:
-            from src.typed_decisions.cloud_judges import load_registry
+        self.sidecar_profile: dict[str, Any] | None = None
+        if judge_name == LOCAL_OPTION_C_JUDGE:
+            from src.typed_decisions.sidecar_profiles import (
+                EULER_LOOP_ENV,
+                QuestionFamily,
+                ROLE_DOMAIN,
+                cpu_sidecar_enabled,
+                resolve_sidecar_route,
+            )
 
-            registry = load_registry()
-        spec = registry.get(judge_name)
-        if spec is None:
-            raise JudgeRefused(f"judge {judge_name!r} is not in the cloud judge registry")
+            if not cpu_sidecar_enabled():
+                raise JudgeRefused(
+                    f"judge {judge_name!r} requires feature flag typed_decisions_cpu_sidecar=True"
+                )
+            resolution = resolve_sidecar_route(
+                QuestionFamily.CREDIBILITY_JUDGE,
+                fallback_role=ROLE_DOMAIN,
+                enabled=True,
+            )
+            spec = _LocalSidecarJudgeSpec(
+                name=LOCAL_OPTION_C_JUDGE,
+                transport="local_cpu_sidecar",
+                model=resolution.model_file or "elephant-1.Q8_0.gguf",
+                egress="local",
+                verified_live=False,
+                role=resolution.role,
+                euler_loop_spec=resolution.euler_loop_spec or "",
+            )
+            self.sidecar_profile = resolution.to_provenance_dict()
+            if egress_clearance is None:
+                egress_clearance = EgressClearance(
+                    egress="local",
+                    suite_id="local-cpu-sidecar",
+                    cleared_by="local-host-no-egress",
+                )
+            option_c_caveat = (
+                f"Option C CPU Q8_0 sidecar {resolution.role} ({spec.model}, "
+                f"{EULER_LOOP_ENV}={spec.euler_loop_spec}, 0 MiB VRAM, local-only egress)"
+            )
+        else:
+            if judge_name not in ALLOWED_JUDGES:
+                raise JudgeRefused(f"judge {judge_name!r} is not an exact-version pin "
+                                   f"{sorted(ALLOWED_JUDGES)}")
+            if registry is None:
+                from src.typed_decisions.cloud_judges import load_registry
+
+                registry = load_registry()
+            spec = registry.get(judge_name)
+            if spec is None:
+                raise JudgeRefused(f"judge {judge_name!r} is not in the cloud judge registry")
+            option_c_caveat = None
         self.spec = spec
         self.judge_name = judge_name
         self.model_id = str(spec.model)
@@ -336,6 +456,8 @@ class CredibilityMatrixJudge:
             raise EgressRefused("; ".join(reasons))
         self.egress_clearance = egress_clearance
         caveats: list[str] = []
+        if option_c_caveat:
+            caveats.append(option_c_caveat)
         if not self.verified_live:
             caveats.append(f"cloud judge entry {judge_name!r} is verified_live=false (no live "
                            f"call has been checked end to end)")
@@ -390,6 +512,8 @@ class CredibilityMatrixJudge:
             "candidates": cids,
             "n_instances": len(iids),
         }
+        if self.sidecar_profile is not None:
+            record["sidecar_profile"] = dict(self.sidecar_profile)
         try:
             require_clearance(self.egress_clearance, self.egress, iids)
         except EgressRefused as exc:
@@ -420,6 +544,7 @@ __all__ = [
     "ALLOWED_JUDGES",
     "CREDIBILITY_RESPONSE_SCHEMA",
     "CROSS_FAMILY_JUDGE",
+    "LOCAL_OPTION_C_JUDGE",
     "PINNED_JUDGE",
     "REQUEST_SCHEMA_ID",
     "RESPONSE_SCHEMA_ID",
@@ -432,6 +557,7 @@ __all__ = [
     "JudgeRefused",
     "JudgeResponseInvalid",
     "cloud_cli_transport",
+    "local_sidecar_judge_transport",
     "parse_response",
     "render_judge_prompt",
     "to_verdict_matrix",

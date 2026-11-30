@@ -218,6 +218,7 @@ flags:
   tts_it_respell: baseline
   two_level_condensation: baseline
   typed_decisions: baseline
+  typed_decisions_cpu_sidecar: baseline
   typed_decisions_shadow: baseline
   typed_decisions_tool_args: baseline
   typed_decisions_validate_first: baseline

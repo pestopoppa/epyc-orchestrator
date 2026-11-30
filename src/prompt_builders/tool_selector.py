@@ -170,13 +170,15 @@ class OneShotToolSelector:
     expose ``last_usage`` (``{"prompt_tokens", "completion_tokens"}``) for token accounting."""
 
     def __init__(self, primitives: Any, tools: Sequence[Mapping[str, Any]],
-                 groups: Mapping[str, Sequence[str]], group_desc: Mapping[str, str], *, role: str = "worker"):
+                 groups: Mapping[str, Sequence[str]], group_desc: Mapping[str, str], *,
+                 role: str = "worker", question_family: str | None = None):
         self.primitives = primitives
         self.tools = list(tools)
         self.names = [t["name"] for t in self.tools]
         self.groups = {g: list(m) for g, m in groups.items()}
         self.group_desc = dict(group_desc)
         self.role = role
+        self.question_family = question_family
 
     def questions(self) -> list[Any]:
         from src.typed_decisions.types import Question, QuestionKind
@@ -189,11 +191,31 @@ class OneShotToolSelector:
 
     def select(self, query: str, k: int = DEFAULT_K) -> SelectionResult:
         from src.typed_decisions import run_typed_decisions
+        from src.typed_decisions.sidecar_profiles import (
+            QuestionFamily,
+            cpu_sidecar_enabled,
+            resolve_sidecar_route,
+        )
 
         t0 = time.perf_counter()
         before = dict(getattr(self.primitives, "usage_total", {}) or {})
-        result = run_typed_decisions(self.primitives, state=f"REQUEST:\n{query}", questions=self.questions(),
-                                     role=self.role, mode="json", max_retries=0, value_only=True)
+        effective_role = self.role
+        td_kwargs: dict[str, Any] = {
+            "state": f"REQUEST:\n{query}",
+            "questions": self.questions(),
+            "role": effective_role,
+            "mode": "json",
+            "max_retries": 0,
+            "value_only": True,
+        }
+        detail: dict[str, Any] = {}
+        if cpu_sidecar_enabled():
+            fam = self.question_family or QuestionFamily.TOOL_SELECTION
+            res = resolve_sidecar_route(fam, fallback_role=self.role, enabled=True)
+            td_kwargs["role"] = res.role
+            td_kwargs["question_family"] = res.family.value
+            detail["sidecar_profile"] = res.to_provenance_dict()
+        result = run_typed_decisions(self.primitives, **td_kwargs)
         after = dict(getattr(self.primitives, "usage_total", {}) or {})
         tin = int(after.get("prompt_tokens", 0)) - int(before.get("prompt_tokens", 0))
         tout = int(after.get("completion_tokens", 0)) - int(before.get("completion_tokens", 0))
@@ -207,9 +229,9 @@ class OneShotToolSelector:
         else:
             allowed = {n for g in flagged for n in self.groups[g]}
             cand = {n: s for n, s in sc.items() if n in allowed}
+        detail.update({"flagged_groups": flagged, "n_failures": len(result.failures)})
         return SelectionResult(VARIANT_ONESHOT, k, _topk(cand, self.names, k), cand,
-                               (time.perf_counter() - t0) * 1e3, tin, tout, fallback,
-                               {"flagged_groups": flagged, "n_failures": len(result.failures)})
+                               (time.perf_counter() - t0) * 1e3, tin, tout, fallback, detail)
 
 
 def render_tools_block(tools: Sequence[Mapping[str, Any]], selected: Sequence[str]) -> str:
@@ -464,7 +486,8 @@ class NativeEmbedProvider:
         return _topk(scores, [t["name"] for t in tools], k)
 
 
-def make_native_provider(variant: str, *, embedder: Any = None, primitives: Any = None, role: str = "worker") -> NativeProvider:
+def make_native_provider(variant: str, *, embedder: Any = None, primitives: Any = None,
+                         role: str = "worker", question_family: str | None = None) -> NativeProvider:
     """Provider for :func:`set_native_selector_provider`. ``embed``: C1 over the request's own tools (needs an embedder); the
     selector is MEMOISED per (embedder, tool-registry version), not rebuilt per call. ``oneshot``: C2 with one NOUL question per
     tool; it is SHADOW ONLY (``shadow_only``): the picker never calls it on the request's critical path. A missing dependency falls
@@ -476,7 +499,9 @@ def make_native_provider(variant: str, *, embedder: Any = None, primitives: Any 
         if variant == VARIANT_ONESHOT and primitives is not None:
             groups = {t["name"]: [t["name"]] for t in tools}
             desc = {t["name"]: t["description"][:120] for t in tools}
-            return OneShotToolSelector(primitives, tools, groups, desc, role=role).select(query, k).selected
+            return OneShotToolSelector(
+                primitives, tools, groups, desc, role=role, question_family=question_family
+            ).select(query, k).selected
         return _topk(lexical_scores(query, tools), [t["name"] for t in tools], k)
 
     provider.shadow_only = variant == VARIANT_ONESHOT  # type: ignore[attr-defined]

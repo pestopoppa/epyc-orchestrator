@@ -30,6 +30,23 @@ from __future__ import annotations
 
 from src.typed_decisions.native import run_typed_decisions_native
 from src.typed_decisions.runner import run_typed_decisions
+from src.typed_decisions.sidecar_profiles import (
+    ELEPHANT1_PROFILE,
+    KNOWLINE4B_PROFILE,
+    OPTION_C_PROFILES,
+    QUESTION_FAMILY_TO_ROLE,
+    ROLE_DOMAIN,
+    ROLE_PRIORITY,
+    EulerLoopSpec,
+    QuestionFamily,
+    SidecarProfile,
+    SidecarRouteResolution,
+    cpu_sidecar_enabled,
+    get_sidecar_profile,
+    option_c_summary,
+    resolve_sidecar_route,
+    split_questions_by_sidecar,
+)
 from src.typed_decisions.types import (
     Decision,
     DecisionResult,
@@ -41,9 +58,24 @@ from src.typed_decisions.types import (
 __all__ = [
     "Decision",
     "DecisionResult",
+    "ELEPHANT1_PROFILE",
+    "EulerLoopSpec",
+    "KNOWLINE4B_PROFILE",
+    "OPTION_C_PROFILES",
     "ParseFailure",
+    "QUESTION_FAMILY_TO_ROLE",
     "Question",
+    "QuestionFamily",
     "QuestionKind",
+    "ROLE_DOMAIN",
+    "ROLE_PRIORITY",
+    "SidecarProfile",
+    "SidecarRouteResolution",
+    "cpu_sidecar_enabled",
+    "get_sidecar_profile",
+    "option_c_summary",
+    "resolve_sidecar_route",
     "run_typed_decisions",
     "run_typed_decisions_native",
+    "split_questions_by_sidecar",
 ]

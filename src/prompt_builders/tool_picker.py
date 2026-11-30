@@ -409,13 +409,18 @@ def maybe_shadow_rerank(req_id: str, query: str, dicts: list[dict[str, Any]], ap
     def run() -> None:
         try:
             from src.prompt_builders.tool_selector import OneShotToolSelector
+            from src.typed_decisions.sidecar_profiles import cpu_sidecar_enabled
 
             groups = {d["name"]: [d["name"]] for d in dicts}
             desc = {d["name"]: str(d.get("description", ""))[:120] for d in dicts}
-            r = OneShotToolSelector(prim, dicts, groups, desc).select(query, k)
-            log_event({"type": "shadow", "request_id": req_id, "variant": "oneshot", "applied": list(applied), "shadow_selected": r.selected,
-                       "elapsed_ms": round(r.elapsed_ms, 1), "selector_in_tokens": r.selector_in_tokens,
-                       "selector_out_tokens": r.selector_out_tokens, "fallback": r.fallback}, environ)
+            sel_kwargs = {"question_family": "tool_selection"} if cpu_sidecar_enabled() else {}
+            r = OneShotToolSelector(prim, dicts, groups, desc, **sel_kwargs).select(query, k)
+            row = {"type": "shadow", "request_id": req_id, "variant": "oneshot", "applied": list(applied), "shadow_selected": r.selected,
+                   "elapsed_ms": round(r.elapsed_ms, 1), "selector_in_tokens": r.selector_in_tokens,
+                   "selector_out_tokens": r.selector_out_tokens, "fallback": r.fallback}
+            if "sidecar_profile" in r.detail:
+                row["sidecar_profile"] = r.detail["sidecar_profile"]
+            log_event(row, environ)
         except Exception as exc:  # noqa: BLE001
             log_event({"type": "shadow", "request_id": req_id, "error": f"{type(exc).__name__}: {exc}"[:160]}, environ)
 

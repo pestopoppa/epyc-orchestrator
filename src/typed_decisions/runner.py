@@ -59,6 +59,7 @@ from src.typed_decisions.types import (
 
 if TYPE_CHECKING:
     from src.typed_decisions.native import CueStyle, TokenizeFn
+    from src.typed_decisions.sidecar_profiles import QuestionFamily
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,7 @@ def run_typed_decisions(
     cue_style: CueStyle | str = "id_only",
     tokenize_fn: TokenizeFn | None = None,
     value_only: bool = False,
+    question_family: QuestionFamily | str | None = None,
 ) -> DecisionResult:
     """Run one typed-decision pass and return typed decisions / failures.
 
@@ -192,17 +194,25 @@ def run_typed_decisions(
         # transport reason, so a module-level import here would be circular.
         from src.typed_decisions.native import run_typed_decisions_native
 
-        return run_typed_decisions_native(
-            primitives,
-            state=state,
-            questions=questions,
-            role=role,
-            n_tokens=n_tokens,
-            cue_style=cue_style,
-            tokenize_fn=tokenize_fn,
-        )
+        native_kwargs: dict[str, Any] = {
+            "state": state,
+            "questions": questions,
+            "role": role,
+            "n_tokens": n_tokens,
+            "cue_style": cue_style,
+            "tokenize_fn": tokenize_fn,
+        }
+        if question_family is not None:
+            native_kwargs["question_family"] = question_family
+        return run_typed_decisions_native(primitives, **native_kwargs)
     if mode != "json":
         raise ValueError(f"unknown typed-decisions mode: {mode!r}")
+
+    if question_family is not None:
+        from src.typed_decisions.sidecar_profiles import resolve_sidecar_route
+
+        role = resolve_sidecar_route(question_family, fallback_role=role).role
+
     catalogue = _validated_catalogue(questions)
 
     schema = build_response_schema(catalogue, value_only=value_only)

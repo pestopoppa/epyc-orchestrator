@@ -203,6 +203,7 @@ def propose_joint_tool_call(
     descriptions: Mapping[str, str] | None = None,
     mode: str = "json",
     environ: Mapping[str, str] | None = None,
+    question_family: str | None = None,
 ) -> JointProposal:
     """Shadow-only: one typed call, then ``resolve_joint``. Never executes anything.
 
@@ -218,11 +219,28 @@ def propose_joint_tool_call(
         return JointProposal("abstained", None, None, f"catalogue_unbuildable: {exc}")
     try:
         from src.typed_decisions.runner import run_typed_decisions
-
-        result = run_typed_decisions(
-            primitives, state=state, questions=catalogue.questions, role=role,
-            mode=mode, value_only=(mode == "json"),
+        from src.typed_decisions.sidecar_profiles import (
+            QuestionFamily,
+            cpu_sidecar_enabled,
+            resolve_sidecar_route,
         )
+
+        td_kwargs: dict[str, Any] = {
+            "state": state,
+            "questions": catalogue.questions,
+            "role": role,
+            "mode": mode,
+            "value_only": (mode == "json"),
+        }
+        if cpu_sidecar_enabled():
+            res = resolve_sidecar_route(
+                question_family or QuestionFamily.TOOL_ARGS,
+                fallback_role=role,
+                enabled=True,
+            )
+            td_kwargs["role"] = res.role
+            td_kwargs["question_family"] = res.family.value
+        result = run_typed_decisions(primitives, **td_kwargs)
     except Exception as exc:  # fail open to the incumbent
         return JointProposal("abstained", None, None, f"{type(exc).__name__}: {exc}")
     return resolve_joint(catalogue, result, executed_tool=executed_tool)

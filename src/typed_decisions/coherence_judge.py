@@ -147,6 +147,7 @@ SCORING_MODES = ("auto", "native", "json")
 AUTO_BACKEND = "auto"
 LOCAL_BACKEND = "local"
 SIDECAR_BACKEND = sidecar.SIDECAR_BACKEND  # "local:champion_sidecar"
+CPU_SIDECAR_BACKEND = "local:cpu_sidecar"  # Option C unified CPU Q8_0 sidecar (flag-gated)
 DEFAULT_BACKEND = AUTO_BACKEND
 CLOUD_SCORING_MODE = "structured_output"
 CALL_SCHEMA = "epyc.orchestrator.coherence_judge_call.v1"
@@ -354,9 +355,12 @@ class JudgeRequest:
     #: head + divergence window + tail; "embedding" judges the most semantically
     #: divergent aligned chunks and needs an ``embed_fn`` passed to ``build_state``.
     excerpt_method: str = "positional"
+    #: TD-19 Option C: optional question family override (default ``"coherence"`` when
+    #: ``features().typed_decisions_cpu_sidecar`` is on). Ignored when the flag is off.
+    question_family: str | None = None
 
     def backend_parts(self) -> tuple[str, str | None]:
-        """("auto"|"local"|"sidecar", None) or ("cloud", <name>); ValueError otherwise."""
+        """("auto"|"local"|"sidecar"|"cpu_sidecar", None) or ("cloud", <name>); ValueError otherwise."""
         backend = (self.backend or DEFAULT_BACKEND).strip()
         if backend == AUTO_BACKEND:
             return "auto", None
@@ -364,6 +368,15 @@ class JudgeRequest:
             return "local", None
         if backend == SIDECAR_BACKEND:
             return "sidecar", None
+        if backend == CPU_SIDECAR_BACKEND:
+            from src.typed_decisions.sidecar_profiles import cpu_sidecar_enabled
+
+            if cpu_sidecar_enabled():
+                return "cpu_sidecar", None
+            raise ValueError(
+                f"backend {CPU_SIDECAR_BACKEND!r} requires feature flag "
+                "typed_decisions_cpu_sidecar=True"
+            )
         if backend.startswith("cloud:") and backend[len("cloud:") :].strip():
             return "cloud", backend[len("cloud:") :].strip()
         raise ValueError(
@@ -390,6 +403,10 @@ class JudgeRequest:
             raise ValueError("max_judged_tokens must be an integer >= 64")
         if self.excerpt_method not in EXCERPT_METHODS:
             raise ValueError(f"excerpt_method {self.excerpt_method!r} not in {EXCERPT_METHODS}")
+        if self.question_family is not None:
+            from src.typed_decisions.sidecar_profiles import normalize_question_family
+
+            normalize_question_family(self.question_family)
         kind, _ = self.backend_parts()
         if kind == "sidecar" and self.model not in (None, "", sidecar.SIDECAR_ROLE):
             raise ValueError(
@@ -936,6 +953,7 @@ def _score_local(
     scoring: str,
     run_fn: TypedRunFn,
     tokenize_fn: Any = None,
+    question_family: str | None = None,
 ) -> _LocalOutcome:
     question = build_question()
     seen: list[dict[str, str]] = []
@@ -944,6 +962,8 @@ def _score_local(
         kwargs: dict[str, Any] = {"state": state, "questions": [question], "role": role}
         if tokenize_fn is not None:
             kwargs["tokenize_fn"] = tokenize_fn
+        if question_family is not None:
+            kwargs["question_family"] = question_family
         result = run_fn(primitives, mode="native", **kwargs)
         failures = _failures(result)
         seen.extend(failures)
@@ -966,7 +986,10 @@ def _score_local(
                 "judge_unresolved", f"native arm produced no verdict (reasons: {reasons})"
             )
         fallback = {"from": "native", "reasons": reasons}
-    result = run_fn(primitives, mode="json", state=state, questions=[question], role=role)
+    json_kwargs: dict[str, Any] = {"state": state, "questions": [question], "role": role}
+    if question_family is not None:
+        json_kwargs["question_family"] = question_family
+    result = run_fn(primitives, mode="json", **json_kwargs)
     failures = _failures(result)
     seen.extend(failures)
     decision = _decision(result)
@@ -1041,7 +1064,7 @@ def default_served_build(primitives: Any, role: str) -> str | None:
 class _LocalTarget:
     """Where a local call goes, resolved before any inference."""
 
-    backend: str  # "local" | "local:champion_sidecar"
+    backend: str  # "local" | "local:champion_sidecar" | "local:cpu_sidecar"
     role: str
     primitives: Any
     served_model: str | None
@@ -1050,6 +1073,7 @@ class _LocalTarget:
     selection: dict[str, Any] | None = None
     sidecar: dict[str, Any] | None = None
     slot: int | None = None  # pinned server slot (sidecar only)
+    question_family: str | None = None  # Option C family when typed_decisions_cpu_sidecar is on
 
 
 def default_token_counter(primitives: Any, role: str) -> Any:
@@ -1263,12 +1287,58 @@ class CoherenceJudge:
             slot=self._sidecar_slot_fn(),
         )
 
+    def _cpu_sidecar_target(
+        self, request: JudgeRequest, scoring: str, selection: dict[str, Any] | None = None
+    ) -> _LocalTarget:
+        """Resolve an Option C CPU Q8_0 sidecar target (strictly flag-gated)."""
+        from src.typed_decisions.sidecar_profiles import (
+            QuestionFamily,
+            resolve_sidecar_route,
+        )
+
+        primitives = self._primitives_fn()
+        if primitives is None:
+            raise JudgeRefused("not_ready", "LLM primitives not initialized", status_code=503, retry_after_s=30)
+        family = request.question_family or QuestionFamily.COHERENCE
+        resolution = resolve_sidecar_route(family, fallback_role=self._default_role, enabled=True)
+        role = request.model or resolution.role
+        served = self._served_model_fn(primitives, role) or resolution.model_file
+        sel = {
+            **(selection or {}),
+            "chosen": CPU_SIDECAR_BACKEND,
+            "role": role,
+            "sidecar_profile": resolution.to_provenance_dict(),
+        }
+        return _LocalTarget(
+            backend=CPU_SIDECAR_BACKEND,
+            role=role,
+            primitives=primitives,
+            served_model=served,
+            build=self._served_build_fn(primitives, role),
+            scoring=scoring,
+            selection=sel,
+            sidecar=resolution.profile.to_metadata_dict() if resolution.profile else None,
+            question_family=resolution.family.value,
+        )
+
     def _resolve_auto(self, request: JudgeRequest) -> _LocalTarget:
         """``auto``: champion sidecar (native) -> production role (JSON) -> refuse.
+
+        When ``features().typed_decisions_cpu_sidecar`` is on (Option C, default off),
+        routes to the unified CPU Q8_0 sidecar role for ``request.question_family``
+        (default ``coherence`` -> ``elephant-1``, ``14:18:2:block:0.0:overwrite``).
 
         v11 flip (see the module docstring): once production serves SW-9, return
         ``self._production_target(request, request.scoring)`` here and drop the probe.
         """
+        from src.typed_decisions.sidecar_profiles import cpu_sidecar_enabled
+
+        if cpu_sidecar_enabled() and request.model is None:
+            return self._cpu_sidecar_target(
+                request,
+                request.scoring,
+                {"reason": "Option C typed_decisions_cpu_sidecar enabled"},
+            )
         if request.scoring == "json":
             return self._production_target(
                 request, "json", {"chosen": LOCAL_BACKEND, "reason": "scoring=json requested"}
@@ -1300,6 +1370,12 @@ class CoherenceJudge:
     def _resolve_local_target(self, request: JudgeRequest, kind: str) -> _LocalTarget:
         if kind == "auto":
             return self._resolve_auto(request)
+        if kind == "cpu_sidecar":
+            return self._cpu_sidecar_target(
+                request,
+                request.scoring,
+                {"reason": "explicit local:cpu_sidecar requested"},
+            )
         if kind == "sidecar":
             status = self._sidecar_probe_fn()
             if not status.ready:
@@ -1308,6 +1384,14 @@ class CoherenceJudge:
             if request.scoring == "json":
                 target.scoring = "json"
             return target
+        from src.typed_decisions.sidecar_profiles import cpu_sidecar_enabled
+
+        if cpu_sidecar_enabled() and request.model is None:
+            return self._cpu_sidecar_target(
+                request,
+                request.scoring,
+                {"reason": "Option C typed_decisions_cpu_sidecar enabled (local)"},
+            )
         return self._production_target(request, request.scoring)
 
     def _judge_local(
@@ -1384,6 +1468,7 @@ class CoherenceJudge:
                     scoring=target.scoring,
                     run_fn=self._typed_run_fn,
                     tokenize_fn=self._tokenize_fn,
+                    question_family=target.question_family,
                 )
                 serving = serving_telemetry(
                     primitives, slot=target.slot if target.backend == SIDECAR_BACKEND else None
@@ -1570,6 +1655,7 @@ __all__ = [
     "JudgeRequest",
     "JudgeVerdict",
     "AUTO_BACKEND",
+    "CPU_SIDECAR_BACKEND",
     "DEFAULT_BACKEND",
     "LOCAL_BACKEND",
     "PASS_VERDICT",

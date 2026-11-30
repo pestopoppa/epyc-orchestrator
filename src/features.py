@@ -395,6 +395,14 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("typed_decisions_tool_args", False, False, "TYPED_DECISIONS_TOOL_ARGS", "TD-4: closed-set typed selection of tool-call arguments; fail-open to the model-provided arguments"),
     # TD-29.M2: validate-first for the tool-argument shadow. Only meaningful with typed_decisions_tool_args on.
     FeatureSpec("typed_decisions_validate_first", False, False, "TYPED_DECISIONS_VALIDATE_FIRST", "TD-29.M2: validate the original tool kwargs against the lossless schema before any typed repair call; valid = zero repair calls, unsupported constraints refused, shadow only"),
+    # TD-19 Option C (2026-11-30): unified CPU Q8_0 typed-decision sidecar split by question family
+    # using both #40a damped Forward-Euler latent-loop-optimized models (0 MiB MI210 VRAM, 13.2 GiB RAM):
+    #   - elephant-1 (Q8_0, 8.9 GiB, non-causal openjev, LLAMA_QWEN35_EULER_LOOP=14:18:2:block:0.0:overwrite)
+    #     -> domain / coherence / tool_selection / routing / prepared_action / tool_args / codemode_tools / credibility_judge
+    #   - KnowLine-4B-Gen5.5 (Q8_0, 4.3 GiB, causal --header, LLAMA_QWEN35_EULER_LOOP=12:16:2:block:0.0:overwrite)
+    #     -> priority / triage / ood / fast_gate
+    # Default OFF in test and prod; off = 100% existing typed_decisions behavior preserved.
+    FeatureSpec("typed_decisions_cpu_sidecar", False, False, "TYPED_DECISIONS_CPU_SIDECAR", "TD-19 Option C: route typed-decision question families to the unified CPU Q8_0 #40a latent-loop sidecar pair (elephant-1 14:18:2:block:0.0:overwrite for domain/coherence/tool_selection/routing/prepared_action/tool_args/codemode_tools/credibility_judge; KnowLine-4B-Gen5.5 12:16:2:block:0.0:overwrite causal --header for priority/triage/ood/fast_gate; 0 MiB VRAM, 13.2 GiB host RAM; default off)"),
     # UFH-12 REPL-EMB-1.1/1.4: placement-aware pooled embedding client with the
     # neighbour in-flight cap (src/embedding_pool/). Default OFF in BOTH test and
     # prod; with it off the factories return None and no consumer is migrated.
@@ -973,6 +981,12 @@ class Features:
 
     # TD-29.M2: validate-first before any typed repair call (shadow). Default OFF.
     typed_decisions_validate_first: bool = False
+
+    # TD-19 Option C: unified CPU Q8_0 #40a latent-loop typed-decision sidecar pair
+    # (elephant-1 for domain/coherence/tool_selection/routing/prepared_action/tool_args/
+    # codemode_tools/credibility_judge; KnowLine-4B-Gen5.5 causal --header for
+    # priority/triage/ood/fast_gate). Default OFF in both test and prod.
+    typed_decisions_cpu_sidecar: bool = False
 
     # UFH-12 REPL-EMB-1.1/1.4: pooled embedding client (src/embedding_pool/).
     # Default OFF in both test and prod; get_pooled_embedder()/get_sync_embedder()

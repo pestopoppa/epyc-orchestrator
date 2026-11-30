@@ -623,6 +623,43 @@ def rotate_choice_question(question: Question, offset: int) -> Question:
     )
 
 
+def _resolve_option_c_native(
+    *,
+    role: str,
+    header: bool | None,
+    question_family: Any,
+) -> tuple[str, bool, dict[str, Any] | None]:
+    """Resolve Option C CPU sidecar role + ``--header`` posture when flag is on.
+
+    When ``typed_decisions_cpu_sidecar`` is False (default), returns
+    ``(role, bool(header) if header is not None else False, None)`` with zero
+    change to existing behavior.
+    """
+    from src.typed_decisions.sidecar_profiles import (
+        cpu_sidecar_enabled,
+        get_profile_by_role,
+        resolve_sidecar_route,
+    )
+
+    if not cpu_sidecar_enabled():
+        if question_family is not None:
+            # Fail closed on malformed explicit family names even when disabled.
+            resolve_sidecar_route(question_family, fallback_role=role, enabled=False)
+        return role, bool(header) if header is not None else False, None
+
+    if question_family is not None:
+        resolution = resolve_sidecar_route(question_family, fallback_role=role, enabled=True)
+        effective_header = resolution.use_header if header is None else bool(header)
+        return resolution.role, effective_header, resolution.to_provenance_dict()
+
+    profile = get_profile_by_role(role)
+    if profile is not None:
+        effective_header = profile.use_header if header is None else bool(header)
+        return profile.role, effective_header, profile.to_metadata_dict()
+
+    return role, bool(header) if header is not None else False, None
+
+
 def run_typed_decisions_native(
     primitives: Any,
     *,
@@ -634,10 +671,11 @@ def run_typed_decisions_native(
     cue_style: CueStyle | str = CueStyle.ID_ONLY,
     tokenize_fn: TokenizeFn | None = None,
     single_token_keys: bool = True,
-    header: bool = False,
+    header: bool | None = None,
     header_min_questions: int = 1,
     debias: int = 1,
     canonicalize_json_state: bool = False,
+    question_family: Any = None,
 ) -> DecisionResult:
     """Score one question catalogue in a single constrained generation.
 
@@ -713,6 +751,11 @@ def run_typed_decisions_native(
         or header_min_questions < 1
     ):
         raise ValueError(f"header_min_questions must be an int >= 1, got {header_min_questions!r}")
+    role, effective_header, sidecar_meta = _resolve_option_c_native(
+        role=role,
+        header=header,
+        question_family=question_family,
+    )
     catalogue = _validated_catalogue(questions)
     style = _normalize_cue_style(cue_style)
     tokenize = tokenize_fn if tokenize_fn is not None else _resolve_tokenize_fn(primitives, role)
@@ -731,9 +774,10 @@ def run_typed_decisions_native(
                 cue_style=style,
                 tokenize=tokenize,
                 single_token_keys=single_token_keys,
-                header=header,
+                header=effective_header,
                 header_min_questions=header_min_questions,
                 canonicalize_json_state=canonicalize_json_state,
+                sidecar_profile=sidecar_meta,
             )
         return _run_debiased_native(
             primitives,
@@ -745,10 +789,11 @@ def run_typed_decisions_native(
             cue_style=style,
             tokenize=tokenize,
             single_token_keys=single_token_keys,
-            header=header,
+            header=effective_header,
             header_min_questions=header_min_questions,
             debias=debias,
             canonicalize_json_state=canonicalize_json_state,
+            sidecar_profile=sidecar_meta,
         )
     finally:
         if own_tokenizer is not None:
@@ -770,6 +815,7 @@ def _run_debiased_native(
     header_min_questions: int,
     debias: int,
     canonicalize_json_state: bool,
+    sidecar_profile: Mapping[str, Any] | None = None,
 ) -> DecisionResult:
     """Score choice questions over ``--debias N`` cyclic rotations and average in original order."""
     offsets_by_qid: dict[str, tuple[int, ...]] = {
@@ -807,6 +853,7 @@ def _run_debiased_native(
             header=header,
             header_min_questions=header_min_questions,
             canonicalize_json_state=canonicalize_json_state,
+            sidecar_profile=sidecar_profile,
         )
         if pass_idx == 0:
             base_prompt_sha256 = pass_result.prompt_sha256
@@ -893,6 +940,7 @@ def _score_native_batch(
     header: bool = False,
     header_min_questions: int = 1,
     canonicalize_json_state: bool = False,
+    sidecar_profile: Mapping[str, Any] | None = None,
 ) -> DecisionResult:
     """Tokenize, generate and slice one catalogue (tokenizer already resolved)."""
     if tokenize is None:
@@ -934,6 +982,7 @@ def _score_native_batch(
                 n_tokens=0,
                 cue_style=cue_style,
                 excluded=tokenizer_failures,
+                sidecar_profile=sidecar_profile,
             ),
         )
         return DecisionResult(
@@ -969,6 +1018,7 @@ def _score_native_batch(
             n_tokens=n_tokens,
             cue_style=cue_style,
             excluded=tokenizer_failures,
+            sidecar_profile=sidecar_profile,
         ),
     )
     started = time.perf_counter()
@@ -1058,6 +1108,7 @@ def _native_layout(
     n_tokens: int,
     cue_style: CueStyle,
     excluded: Sequence[ParseFailure],
+    sidecar_profile: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """JSON-safe per-position layout attached to the primitives before the call."""
     positions: list[dict[str, Any]] = []
@@ -1085,7 +1136,7 @@ def _native_layout(
                 "candidates": [_layout_candidate(candidate) for candidate in native.candidates],
             }
         )
-    return {
+    layout: dict[str, Any] = {
         "prompt": prompt,
         "prompt_sha256": prompt_sha256,
         "cue_style": cue_style.value,
@@ -1095,6 +1146,9 @@ def _native_layout(
         "positions": positions,
         "excluded": [{"reason": failure.reason, "detail": failure.detail} for failure in excluded],
     }
+    if sidecar_profile is not None:
+        layout["sidecar_profile"] = dict(sidecar_profile)
+    return layout
 
 
 def _layout_candidate(candidate: _NativeCandidate) -> dict[str, Any]:
@@ -1707,6 +1761,8 @@ def run_typed_decisions_native_parallel(
     pin_slots: bool = False,
     warm_prefix: bool = False,
     single_token_keys: bool = True,
+    header: bool | None = None,
+    question_family: Any = None,
 ) -> DecisionResult:
     """Answer the catalogue with ONE constrained read per question, fanned out.
 
@@ -1763,6 +1819,11 @@ def run_typed_decisions_native_parallel(
     pool = list(primitives_pool)
     if not pool:
         raise ValueError("run_typed_decisions_native_parallel requires a non-empty primitives pool")
+    role, effective_header, sidecar_meta = _resolve_option_c_native(
+        role=role,
+        header=header,
+        question_family=question_family,
+    )
     catalogue = _validated_catalogue(questions)
     style = _normalize_cue_style(cue_style)
     tokenize = tokenize_fn if tokenize_fn is not None else _resolve_tokenize_fn(pool[0], role)
@@ -1788,7 +1849,7 @@ def run_typed_decisions_native_parallel(
         if own_tokenizer is not None:
             own_tokenizer.close()
 
-    prefix = build_native_prompt(state, native_questions)
+    prefix = build_native_prompt(state, native_questions, header=effective_header)
     prompt_sha256 = hashlib.sha256(prefix.encode("utf-8")).hexdigest()
     if not native_questions:
         return DecisionResult(
@@ -1950,6 +2011,7 @@ def run_typed_decisions_native_parallel(
                 n_tokens=len(jobs),
                 cue_style=style,
                 excluded=tokenizer_failures,
+                sidecar_profile=sidecar_meta,
             ),
             "shape": "per_question_parallel",
             "workers": len(pool),

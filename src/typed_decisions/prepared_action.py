@@ -109,6 +109,7 @@ def prepare_action(
     requested_model: str | None = None,
     resolved_model: str | None = None,
     serving_identity: Mapping[str, Any] | None = None,
+    question_family: str | None = None,
 ) -> PreparedAction:
     """Freeze the exact host menu and inputs before asking for a selection."""
     if not task_revision or not isinstance(task_revision, str):
@@ -122,6 +123,18 @@ def prepare_action(
         or any(choice not in catalog for choice in choices)
     ):
         raise ValueError("offered choices must be unique IDs from the catalog")
+    if question_family is not None:
+        from src.typed_decisions.sidecar_profiles import (
+            cpu_sidecar_enabled,
+            resolve_sidecar_route,
+        )
+
+        if cpu_sidecar_enabled():
+            res = resolve_sidecar_route(question_family, fallback_role="", enabled=True)
+            if requested_model is None:
+                requested_model = f"role:{res.role}"
+            if resolved_model is None:
+                resolved_model = res.model_file
     return PreparedAction(
         task_revision=task_revision,
         offered_choices=choices,

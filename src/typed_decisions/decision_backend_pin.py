@@ -66,6 +66,72 @@ KNOWLINE_FOLDED_NORM_TEMPERATURES: dict[str, float] = {
 }
 _FOLDED_TEMP_TOL = 1e-6
 
+# Phase 1 (#40a) damped Forward-Euler latent loop env var parsed by qwen35.cpp
+# (commits 858ab4376 / 59536262b): "<start>:<end>:<K>:<mode>:<cd_omega>:<kv_mode>".
+EULER_LOOP_ENV = "LLAMA_QWEN35_EULER_LOOP"
+_EULER_LOOP_MODES = frozenset({"block", "layer"})
+_EULER_LOOP_KV_MODES = frozenset({"first", "overwrite"})
+_EULER_LOOP_MAX_CD_OMEGA = 0.5  # RFC guardrail: omega >= 0.6 collapses calibration
+
+
+def parse_euler_loop_spec(raw):
+    """Parse and validate a ``LLAMA_QWEN35_EULER_LOOP`` spec string.
+
+    Format: ``<start>:<end>:<K>:<mode>:<cd_omega>:<kv_mode>``, e.g.
+    ``14:18:2:block:0.0:overwrite`` (elephant-1) or ``12:16:2:block:0.0:overwrite``
+    (KnowLine-4B-Gen5.5). Rejects ``kv_mode=none`` and ``cd_omega > 0.5``
+    (fail-closed against known divergence regimes in RFC-LOOPED-QWEN35-ELEPHANT1).
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"invalid {EULER_LOOP_ENV}: expected non-empty string")
+    parts = raw.strip().split(":")
+    if len(parts) != 6:
+        raise ValueError(
+            f"invalid {EULER_LOOP_ENV}={raw!r}: expected 6 colon-separated fields "
+            "'start:end:K:mode:cd_omega:kv_mode'"
+        )
+    start_s, end_s, k_s, mode, omega_s, kv_mode = parts
+    try:
+        start = int(start_s)
+        end = int(end_s)
+        k = int(k_s)
+    except ValueError as exc:
+        raise ValueError(f"invalid {EULER_LOOP_ENV}={raw!r}: start/end/K must be ints") from exc
+    if start < 0 or end <= start:
+        raise ValueError(
+            f"invalid {EULER_LOOP_ENV}={raw!r}: require 0 <= start < end, got [{start}:{end})"
+        )
+    if k < 1:
+        raise ValueError(f"invalid {EULER_LOOP_ENV}={raw!r}: K must be >= 1, got {k}")
+    if mode not in _EULER_LOOP_MODES:
+        raise ValueError(
+            f"invalid {EULER_LOOP_ENV}={raw!r}: mode must be one of {sorted(_EULER_LOOP_MODES)}"
+        )
+    try:
+        cd_omega = float(omega_s)
+    except ValueError as exc:
+        raise ValueError(f"invalid {EULER_LOOP_ENV}={raw!r}: cd_omega must be float") from exc
+    if not math.isfinite(cd_omega) or cd_omega < 0.0 or cd_omega > _EULER_LOOP_MAX_CD_OMEGA:
+        raise ValueError(
+            f"invalid {EULER_LOOP_ENV}={raw!r}: cd_omega must be in [0.0, {_EULER_LOOP_MAX_CD_OMEGA}]"
+        )
+    if kv_mode not in _EULER_LOOP_KV_MODES:
+        raise ValueError(
+            f"invalid {EULER_LOOP_ENV}={raw!r}: kv_mode must be one of {sorted(_EULER_LOOP_KV_MODES)} "
+            "(kv_mode='none' is forbidden)"
+        )
+    canonical = f"{start}:{end}:{k}:{mode}:{cd_omega}:{kv_mode}"
+    return {
+        "raw": raw.strip(),
+        "canonical": canonical,
+        "start_layer": start,
+        "end_layer": end,
+        "k": k,
+        "mode": mode,
+        "cd_omega": cd_omega,
+        "kv_mode": kv_mode,
+    }
+
 
 def _exact(f, n):
     value = f.read(n)
@@ -397,6 +463,8 @@ def capture_decision_backend_pin(
     external_temperature=None,
     external_temperatures=None,
     max_block_tokens=None,
+    euler_loop_spec=None,
+    expected_euler_loop_spec=None,
 ):
     """Capture from a file and argv. Caller must bind them to the serving process.
 
@@ -408,6 +476,8 @@ def capture_decision_backend_pin(
         any non-identity GGUF or external temperature.
       - For non-causal (``attention.causal == False``) GGUFs, rejects active
         ``--ctx-checkpoints > 0`` and ``ubatch < max_block_tokens`` when checked.
+      - When ``euler_loop_spec`` / ``expected_euler_loop_spec`` are supplied,
+        validates ``LLAMA_QWEN35_EULER_LOOP`` and fails closed on mismatch.
     """
     if not isinstance(server_build_commit, str) or not re.fullmatch(
         r"[0-9a-f]{7,40}", server_build_commit
@@ -423,6 +493,24 @@ def capture_decision_backend_pin(
         or max_block_tokens < 1
     ):
         raise ValueError("max_block_tokens must be a positive int or None")
+
+    parsed_euler = parse_euler_loop_spec(euler_loop_spec) if euler_loop_spec is not None else None
+    parsed_expected_euler = (
+        parse_euler_loop_spec(expected_euler_loop_spec)
+        if expected_euler_loop_spec is not None
+        else None
+    )
+    if parsed_expected_euler is not None:
+        if parsed_euler is None:
+            raise ValueError(
+                f"{EULER_LOOP_ENV} mismatch: expected {parsed_expected_euler['canonical']!r}, "
+                "observed unset"
+            )
+        if parsed_euler["canonical"] != parsed_expected_euler["canonical"]:
+            raise ValueError(
+                f"{EULER_LOOP_ENV} mismatch: expected {parsed_expected_euler['canonical']!r}, "
+                f"observed {parsed_euler['canonical']!r}"
+            )
 
     flags = parse_process_flags(argv)
     noncausal_flags = parse_noncausal_safety_flags(argv)
@@ -477,7 +565,7 @@ def capture_decision_backend_pin(
 
     if identity(before) != identity(opened) or identity(before) != identity(after):
         raise ValueError("GGUF changed during capture")
-    return {
+    pin = {
         "schema": "typed_decisions.llama_decision_backend.v1",
         "model_identity": list(identity(before)),
         "gguf_sha256": digest.hexdigest(),
@@ -501,6 +589,11 @@ def capture_decision_backend_pin(
         "noncausal_argv_flags": noncausal_flags,
         "server_build_commit_custody": "input",
     }
+    if parsed_euler is not None:
+        pin["euler_loop_env_key"] = EULER_LOOP_ENV
+        pin["euler_loop_spec"] = parsed_euler["canonical"]
+        pin["euler_loop_parsed"] = parsed_euler
+    return pin
 
 
 def listener_inode(pid, base_url):
@@ -649,6 +742,7 @@ def capture_running_backend_pin(
     external_temperature=None,
     external_temperatures=None,
     max_block_tokens=None,
+    expected_euler_loop_spec=None,
 ):
     """Bind live process, model, listener and executable-reported build commit."""
     if type(pid) is not int or pid <= 0:
@@ -702,9 +796,14 @@ def capture_running_backend_pin(
         # a git checkout whose source may not correspond to the serving binary.
         environ = (proc / "environ").read_bytes().split(b"\0")
         env = os.environ.copy()
+        observed_euler_loop_spec = None
+        euler_prefix = (EULER_LOOP_ENV + "=").encode("ascii")
         for item in environ:
             if item.startswith(b"LD_LIBRARY_PATH="):
                 env["LD_LIBRARY_PATH"] = os.fsdecode(item.split(b"=", 1)[1])
+            elif item.startswith(euler_prefix):
+                raw_euler = os.fsdecode(item.split(b"=", 1)[1]).strip()
+                observed_euler_loop_spec = raw_euler or None
         try:
             version = subprocess.run(
                 [str(exe_path), "--version"],
@@ -731,6 +830,8 @@ def capture_running_backend_pin(
             external_temperature=external_temperature,
             external_temperatures=external_temperatures,
             max_block_tokens=max_block_tokens,
+            euler_loop_spec=observed_euler_loop_spec,
+            expected_euler_loop_spec=expected_euler_loop_spec,
         )
         if before != snapshot() or socket_inode != listener_inode(pid, base_url):
             raise ValueError("process changed during capture")

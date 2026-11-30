@@ -238,6 +238,7 @@ def propose_shadow_typed_arguments(
     state: str,
     mode: str = "json",
     tool: Any = None,
+    question_family: str | None = None,
 ) -> ShadowArgumentProposal:
     """Observe a typed proposal; never return arguments for foreground dispatch."""
     if mode not in {"json", "native"} or not isinstance(full_schema, Mapping):
@@ -269,15 +270,28 @@ def propose_shadow_typed_arguments(
             return ShadowArgumentProposal("abstained", None, "required_argument_unmappable")
         if not mapping.questions:
             return ShadowArgumentProposal("abstained", None, "no_mappable_arguments")
-        with record_llm_calls(primitives) as call_log:
-            result = run_typed_decisions(
-                primitives,
-                state=state,
-                questions=mapping.questions,
-                role=role,
-                mode=mode,
-                value_only=(mode == "json"),
+        td_kwargs: dict[str, Any] = {
+            "state": state,
+            "questions": mapping.questions,
+            "role": role,
+            "mode": mode,
+            "value_only": (mode == "json"),
+        }
+        if features().typed_decisions_cpu_sidecar:
+            from src.typed_decisions.sidecar_profiles import (
+                QuestionFamily,
+                resolve_sidecar_route,
             )
+
+            res = resolve_sidecar_route(
+                question_family or QuestionFamily.TOOL_ARGS,
+                fallback_role=role,
+                enabled=True,
+            )
+            td_kwargs["role"] = res.role
+            td_kwargs["question_family"] = res.family.value
+        with record_llm_calls(primitives) as call_log:
+            result = run_typed_decisions(primitives, **td_kwargs)
         calls = tuple(dict(call) for call in call_log.calls)
         if result.failures:
             return ShadowArgumentProposal("abstained", None, "typed_failure", calls)
@@ -311,6 +325,7 @@ def submit_tool_argument_shadow(
     mode: str = "json",
     joint_proposal: Any = None,
     joint_tools: Mapping[str, Mapping[str, Any]] | None = None,
+    question_family: str | None = None,
 ) -> bool:
     """Queue the Q4 observer; never wait for it or change executed arguments."""
     full_schema = registry_parameters_to_full_schema(getattr(tool, "parameters", None))
@@ -333,6 +348,7 @@ def submit_tool_argument_shadow(
         mode=mode,
         joint_proposal=joint_proposal,
         joint_tools=copy.deepcopy(dict(joint_tools)) if joint_tools else None,
+        question_family=question_family,
     )
 
 
@@ -353,6 +369,7 @@ def _run_tool_argument_shadow(
     mode: str,
     joint_proposal: Any = None,
     joint_tools: Mapping[str, Mapping[str, Any]] | None = None,
+    question_family: str | None = None,
 ) -> None:
     """Run after foreground completion with isolated usage and one receipt."""
     started = time.perf_counter()
@@ -392,6 +409,7 @@ def _run_tool_argument_shadow(
                     state=state,
                     mode=mode,
                     tool=tool,
+                    question_family=question_family,
                 )
                 if joint_proposal is None and joint_tools:
                     # TD-12 joint source: one typed call over the tool catalogue, shadow only.
@@ -410,6 +428,7 @@ def _run_tool_argument_shadow(
                             role=role,
                             executed_tool=tool_name,
                             mode=mode,
+                            question_family=question_family,
                         )
         else:
             proposal = ShadowArgumentProposal("abstained", None, f"host_{validation.status}")
@@ -539,6 +558,7 @@ def maybe_typed_arguments(
     primitives: Any,
     role: str,
     mode: str = "native",
+    question_family: str | None = None,
 ) -> dict[str, Any] | None:
     """Return a validated closed-set argument dict, or ``None`` (fail-open).
 
@@ -552,6 +572,8 @@ def maybe_typed_arguments(
         role: Registry role the typed call is charged to.
         mode: Preferred decoding mode: ``"native"`` (default; native first with
             a JSON rerun on native-eligibility failures) or ``"json"``.
+        question_family: Optional Option C question family (default
+            ``"tool_args"`` when ``features().typed_decisions_cpu_sidecar`` is on).
 
     Returns:
         The assembled, schema-validated argument dict, or ``None`` when the
@@ -577,7 +599,29 @@ def maybe_typed_arguments(
                 len(mapping.skipped),
             )
             return None
-        result = _run_pass(primitives, state=state, mapping=mapping, role=role, mode=mode)
+        eff_role = role
+        eff_family: str | None = None
+        if features().typed_decisions_cpu_sidecar:
+            from src.typed_decisions.sidecar_profiles import (
+                QuestionFamily,
+                resolve_sidecar_route,
+            )
+
+            res = resolve_sidecar_route(
+                question_family or QuestionFamily.TOOL_ARGS,
+                fallback_role=role,
+                enabled=True,
+            )
+            eff_role = res.role
+            eff_family = res.family.value
+        result = _run_pass(
+            primitives,
+            state=state,
+            mapping=mapping,
+            role=eff_role,
+            mode=mode,
+            question_family=eff_family,
+        )
         if result is None or result.failures:
             return None
         return assemble_arguments(mapping.questions, result.decisions, schema)
@@ -593,11 +637,15 @@ def _run_pass(
     mapping: ToolQuestionMapping,
     role: str,
     mode: str,
+    question_family: str | None = None,
 ) -> DecisionResult | None:
     """Run the preferred mode, rerunning JSON on native-eligibility failures.
 
     ``None`` means the preferred mode is unknown (decline without a call).
     """
+    extra: dict[str, Any] = {}
+    if question_family is not None:
+        extra["question_family"] = question_family
     if mode == "json":
         return run_typed_decisions(
             primitives,
@@ -605,6 +653,7 @@ def _run_pass(
             questions=mapping.questions,
             role=role,
             mode="json",
+            **extra,
         )
     if mode != "native":
         logger.debug("typed tool args declined: unknown mode %r", mode)
@@ -615,6 +664,7 @@ def _run_pass(
         questions=mapping.questions,
         role=role,
         mode="native",
+        **extra,
     )
     if any(failure.reason in _NATIVE_ELIGIBILITY_FAILURES for failure in native.failures):
         logger.debug("native tool args not eligible; rerunning in json mode")
@@ -624,5 +674,6 @@ def _run_pass(
             questions=mapping.questions,
             role=role,
             mode="json",
+            **extra,
         )
     return native

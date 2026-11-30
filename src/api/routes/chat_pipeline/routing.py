@@ -619,14 +619,16 @@ def _plan_review_gate(
     if features().typed_decisions_shadow and not _quiescence.suppress("typed_decisions_shadow"):
         from src.typed_decisions.shadow import submit_route_shadow
 
-        submit_route_shadow(
-            primitives,
-            prompt=request.prompt,
-            context=request.context or "",
-            incumbent_roles=routing.routing_decision,
-            strategy=routing.routing_strategy,
-            task_id=routing.task_id,
-        )
+        shadow_kwargs = {
+            "prompt": request.prompt,
+            "context": request.context or "",
+            "incumbent_roles": routing.routing_decision,
+            "strategy": routing.routing_strategy,
+            "task_id": routing.task_id,
+        }
+        if features().typed_decisions_cpu_sidecar:
+            shadow_kwargs["question_family"] = "routing"
+        submit_route_shadow(primitives, **shadow_kwargs)
 
     plan_review_result = None
     # RI-3: Force plan review when factual risk is high, regardless of complexity heuristics.

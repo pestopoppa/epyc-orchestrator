@@ -189,6 +189,7 @@ def shadow_decision(
     role: str,
     log_path: str | Path,
     mode: str = "json",
+    question_family: str | None = None,
 ) -> None:
     """Run one shadow pass and append exactly one JSONL record. Never raises.
 
@@ -201,19 +202,49 @@ def shadow_decision(
         role: Registry role the shadow call is charged to.
         log_path: JSONL sink; parent directories are created.
         mode: Typed-decisions decoding mode (``"json"`` / ``"native"``).
+        question_family: Optional Option C question family (e.g. ``"routing"``,
+            ``"triage"``, ``"priority"``, ``"ood"``, ``"fast_gate"``). Only
+            takes effect when ``features().typed_decisions_cpu_sidecar`` is on.
     """
     started = time.perf_counter()
+    effective_role = role
+    effective_family: str | None = None
+    sidecar_meta: dict[str, object] | None = None
     try:
+        if features().typed_decisions_cpu_sidecar:
+            from src.typed_decisions.sidecar_profiles import (
+                QuestionFamily,
+                resolve_sidecar_route,
+                resolve_surface_family,
+            )
+
+            fam = (
+                question_family
+                if question_family is not None
+                else resolve_surface_family(surface, default=QuestionFamily.ROUTING)
+            )
+            resolution = resolve_sidecar_route(fam, fallback_role=role, enabled=True)
+            effective_role = resolution.role
+            effective_family = resolution.family.value
+            sidecar_meta = resolution.to_provenance_dict()
         question_list = list(questions)
         record = _success_record(
             surface=surface,
             mode=mode,
-            role=role,
+            role=effective_role,
             order=[str(question.id) for question in question_list],
             state_sha256=_sha256(str(state)),
-            result=_run(primitives, state=state, questions=question_list, role=role, mode=mode),
+            result=_run(
+                primitives,
+                state=state,
+                questions=question_list,
+                role=effective_role,
+                mode=mode,
+                question_family=effective_family,
+            ),
             incumbent=incumbent,
             elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            sidecar_profile=sidecar_meta,
         )
     except Exception as exc:
         logger.warning(
@@ -229,10 +260,11 @@ def shadow_decision(
                 _error_record(
                     surface=surface,
                     mode=mode,
-                    role=role,
+                    role=effective_role,
                     error=f"{type(exc).__name__}: {exc}",
                     incumbent=incumbent,
                     elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    sidecar_profile=sidecar_meta,
                 ),
             )
         return
@@ -251,6 +283,7 @@ def submit_shadow(
     role: str,
     log_path: str | Path | None = None,
     mode: str = "json",
+    question_family: str | None = None,
 ) -> bool:
     """Queue one shadow pass, returning immediately. True iff it was queued.
 
@@ -279,6 +312,7 @@ def submit_shadow(
             role=role,
             log_path=resolved,
             mode=mode,
+            question_family=question_family,
         )
     except Exception:
         _release_slot()
@@ -321,6 +355,7 @@ def submit_route_shadow(
     candidates: Sequence[str] | None = None,
     log_path: str | Path | None = None,
     mode: str = "json",
+    question_family: str | None = None,
 ) -> bool:
     """Plain-values entry point for the single routing call site.
 
@@ -346,6 +381,7 @@ def submit_route_shadow(
         role=role,
         log_path=log_path,
         mode=mode,
+        question_family=question_family,
     )
 
 
@@ -450,14 +486,17 @@ def _run(
     questions: Sequence[Question],
     role: str,
     mode: str,
+    question_family: str | None = None,
 ) -> DecisionResult:
-    result = run_typed_decisions(
-        primitives,
-        state=state,
-        questions=questions,
-        role=role,
-        mode=mode,
-    )
+    kwargs: dict[str, object] = {
+        "state": state,
+        "questions": questions,
+        "role": role,
+        "mode": mode,
+    }
+    if question_family is not None:
+        kwargs["question_family"] = question_family
+    result = run_typed_decisions(primitives, **kwargs)
     if not isinstance(result, DecisionResult):
         raise TypeError(
             f"run_typed_decisions returned {type(result).__name__!r}, not DecisionResult"
@@ -475,8 +514,9 @@ def _success_record(
     result: DecisionResult,
     incumbent: Mapping[str, object],
     elapsed_ms: float,
+    sidecar_profile: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    return {
+    record: dict[str, object] = {
         "timestamp": _utc_now(),
         "surface": surface,
         "mode": mode,
@@ -491,6 +531,9 @@ def _success_record(
         "incumbent": _incumbent_value(incumbent),
         "elapsed_ms": elapsed_ms,
     }
+    if sidecar_profile is not None:
+        record["sidecar_profile"] = dict(sidecar_profile)
+    return record
 
 
 def _error_record(
@@ -501,8 +544,9 @@ def _error_record(
     error: str,
     incumbent: Mapping[str, object],
     elapsed_ms: float,
+    sidecar_profile: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
-    return {
+    record: dict[str, object] = {
         "timestamp": _utc_now(),
         "status": "shadow_error",
         "error": error,
@@ -512,6 +556,9 @@ def _error_record(
         "incumbent": _incumbent_value(incumbent),
         "elapsed_ms": elapsed_ms,
     }
+    if sidecar_profile is not None:
+        record["sidecar_profile"] = dict(sidecar_profile)
+    return record
 
 
 def _decision_record(decision: Decision) -> dict[str, object]:

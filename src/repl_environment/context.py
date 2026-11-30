@@ -711,13 +711,29 @@ class _ContextMixin:
                         } or None
                     except Exception:
                         shadow_joint_tools = None
+                    requested_model = f"role:{self.role}"
+                    resolved_model = None
+                    if features().typed_decisions_cpu_sidecar:
+                        from src.typed_decisions.sidecar_profiles import (
+                            QuestionFamily,
+                            resolve_sidecar_route,
+                        )
+
+                        pa_res = resolve_sidecar_route(
+                            QuestionFamily.PREPARED_ACTION,
+                            fallback_role=str(self.role),
+                            enabled=True,
+                        )
+                        requested_model = f"role:{pa_res.role}"
+                        resolved_model = pa_res.model_file
                     prepared = prepare_action(
                         task_revision=revision,
                         catalog=catalog,
                         read_set=read_set,
                         expires_at_ns=time.time_ns() + 60_000_000_000,
                         offered_choices=offered,
-                        requested_model=f"role:{self.role}",
+                        requested_model=requested_model,
+                        resolved_model=resolved_model,
                         serving_identity=self._tool_serving_identity(tool_name),
                     )
             except Exception:
@@ -781,13 +797,28 @@ class _ContextMixin:
 
                 try:
                     if shadow_tool is not None and original_kwargs is not None:
+                        shadow_role = self.role
+                        shadow_extra: dict[str, Any] = {}
+                        if features().typed_decisions_cpu_sidecar:
+                            from src.typed_decisions.sidecar_profiles import (
+                                QuestionFamily,
+                                resolve_sidecar_route,
+                            )
+
+                            ta_res = resolve_sidecar_route(
+                                QuestionFamily.TOOL_ARGS,
+                                fallback_role=str(self.role),
+                                enabled=True,
+                            )
+                            shadow_role = ta_res.role
+                            shadow_extra["question_family"] = ta_res.family.value
                         submit_tool_argument_shadow(
                             primitives=getattr(self, "llm_primitives", None),
                             tool_name=tool_name,
                             tool=shadow_tool,
                             original_kwargs=original_kwargs,
                             state=shadow_state,
-                            role=self.role,
+                            role=shadow_role,
                             prepared=prepared,
                             validation=validation,
                             outcome=outcome,
@@ -798,6 +829,7 @@ class _ContextMixin:
                             ),
                             mode="json",
                             joint_tools=shadow_joint_tools,
+                            **shadow_extra,
                         )
                 except Exception:
                     log.exception("could not submit tool argument shadow")
@@ -862,11 +894,29 @@ class _ContextMixin:
         budget = manager.current_task_budget() if manager is not None else None
         primitives = getattr(self, "llm_primitives", None)
         urls = getattr(primitives, "server_urls", None)
+        selector_url = ""
+        if isinstance(urls, dict):
+            from src.features import features as _features
+
+            if _features().typed_decisions_cpu_sidecar:
+                from src.typed_decisions.sidecar_profiles import (
+                    QuestionFamily,
+                    resolve_sidecar_route,
+                )
+
+                _pa_role = resolve_sidecar_route(
+                    QuestionFamily.PREPARED_ACTION,
+                    fallback_role=str(self.role),
+                    enabled=True,
+                ).role
+                selector_url = str(urls.get(_pa_role) if _pa_role in urls else urls.get(str(self.role)))
+            else:
+                selector_url = str(urls.get(str(self.role)))
         read_set = {
             "role": str(getattr(self, "role", "")),
             "tool_context": repr(getattr(self, "tool_context", None)),
             "selector_instance": str(id(primitives)),
-            "selector_backend_url": str(urls.get(str(self.role))) if isinstance(urls, dict) else "",
+            "selector_backend_url": selector_url,
             "budget_remaining": budget.remaining_summary() if budget is not None else "",
         }
         return catalog, read_set, revision
@@ -895,7 +945,24 @@ class _ContextMixin:
         if not callable(getattr(primitives, "llm_call", None)):
             return False
         urls = getattr(primitives, "server_urls", None)
-        backend_url = urls.get(str(self.role)) if isinstance(urls, dict) else None
+        backend_url = None
+        if isinstance(urls, dict):
+            from src.features import features as _features
+
+            if _features().typed_decisions_cpu_sidecar:
+                from src.typed_decisions.sidecar_profiles import (
+                    QuestionFamily,
+                    resolve_sidecar_route,
+                )
+
+                _pa_role = resolve_sidecar_route(
+                    QuestionFamily.PREPARED_ACTION,
+                    fallback_role=str(self.role),
+                    enabled=True,
+                ).role
+                backend_url = urls.get(_pa_role) if _pa_role in urls else urls.get(str(self.role))
+            else:
+                backend_url = urls.get(str(self.role))
         tracker = getattr(primitives, "health_tracker", None)
         if backend_url and tracker is not None:
             try:
@@ -919,17 +986,35 @@ class _ContextMixin:
         if tool is None:
             return None
         try:
+            from src.features import features
             from src.typed_decisions.tool_args_integration import (
                 maybe_typed_arguments,
                 registry_parameters_to_schema,
             )
+
+            eff_role = getattr(self, "role", "")
+            extra_kwargs: dict[str, Any] = {}
+            if features().typed_decisions_cpu_sidecar:
+                from src.typed_decisions.sidecar_profiles import (
+                    QuestionFamily,
+                    resolve_sidecar_route,
+                )
+
+                ta_res = resolve_sidecar_route(
+                    QuestionFamily.TOOL_ARGS,
+                    fallback_role=str(eff_role),
+                    enabled=True,
+                )
+                eff_role = ta_res.role
+                extra_kwargs["question_family"] = ta_res.family.value
 
             return maybe_typed_arguments(
                 tool_name=tool_name,
                 parameters=registry_parameters_to_schema(getattr(tool, "parameters", None)),
                 state=getattr(self, "context", None),
                 primitives=getattr(self, "llm_primitives", None),
-                role=getattr(self, "role", ""),
+                role=eff_role,
+                **extra_kwargs,
             )
         except Exception:  # pragma: no cover - defensive: never break dispatch
             return None

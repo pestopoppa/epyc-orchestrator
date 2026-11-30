@@ -71,9 +71,14 @@ def describe_tool(tools: Sequence[Mapping[str, Any]], name: str) -> dict[str, An
 
 # --- CM-4 ---------------------------------------------------------------------------------------
 def classify_items(primitives: Any, items: Sequence[Any], labels: Sequence[str], instruction: str = "", *,
-                   role: str = "worker", max_items: int = 500) -> list[str | None]:
+                   role: str = "worker", max_items: int = 500, question_family: str | None = None) -> list[str | None]:
     """One typed-decision CHOICE call per item (Jev technique: value-only JSON, constrained label set)."""
     from src.typed_decisions import run_typed_decisions
+    from src.typed_decisions.sidecar_profiles import (
+        QuestionFamily,
+        cpu_sidecar_enabled,
+        resolve_sidecar_route,
+    )
     from src.typed_decisions.types import Question, QuestionKind
 
     labels = [str(x) for x in labels]
@@ -81,12 +86,25 @@ def classify_items(primitives: Any, items: Sequence[Any], labels: Sequence[str],
         raise ValueError("classify needs >= 2 unique labels")
     if len(items) > max_items:
         raise ValueError(f"classify is capped at {max_items} items per call")
+    effective_role = role
+    td_extra: dict[str, Any] = {}
+    if cpu_sidecar_enabled():
+        res = resolve_sidecar_route(
+            question_family or QuestionFamily.CODEMODE_TOOLS,
+            fallback_role=role,
+            enabled=True,
+        )
+        effective_role = res.role
+        td_extra["question_family"] = res.family.value
+    elif question_family is not None:
+        # Fail closed on invalid explicit family even when flag is off.
+        resolve_sidecar_route(question_family, fallback_role=role, enabled=False)
     q = Question(id="label", kind=QuestionKind.CHOICE, options=tuple(labels),
                  text=(instruction.strip() or "Pick the single best label for the item."))
     out: list[str | None] = []
     for it in items:
-        res = run_typed_decisions(primitives, state=f"ITEM:\n{it}", questions=[q], role=role, mode="json",
-                                  max_retries=0, value_only=True)
+        res = run_typed_decisions(primitives, state=f"ITEM:\n{it}", questions=[q], role=effective_role,
+                                  mode="json", max_retries=0, value_only=True, **td_extra)
         v = next((d.value for d in res.decisions if d.question_id == "label"), None)
         out.append(v if v in labels else None)
     return out
@@ -335,8 +353,8 @@ def install(env: Any, globals_dict: dict[str, Any], environ: Mapping[str, str] |
         globals_dict["describe_tool"] = lambda name: describe_tool(env._list_tools(), name)
         added += ["search_tools", "describe_tool"]
     if flag(ENV_CLASSIFY, environ) and getattr(env, "llm_primitives", None) is not None:
-        globals_dict["classify"] = lambda items, labels, instruction="": classify_items(
-            env.llm_primitives, items, labels, instruction)
+        globals_dict["classify"] = lambda items, labels, instruction="", question_family=None: classify_items(
+            env.llm_primitives, items, labels, instruction, question_family=question_family)
         added.append("classify")
     if flag(ENV_CLASSIFY, environ):
         budget = getattr(env, "_classifier_budget", None)

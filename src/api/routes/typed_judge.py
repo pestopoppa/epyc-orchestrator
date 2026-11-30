@@ -68,6 +68,7 @@ class CoherenceJudgeBody(BaseModel):
     caller: str | None = Field(None, max_length=200)
     divergence_offset: int | None = Field(None, ge=0)
     max_judged_tokens: int | None = Field(None, ge=64, le=32768)
+    question_family: str | None = Field(None, max_length=64)
 
 
 def _enabled() -> bool:
