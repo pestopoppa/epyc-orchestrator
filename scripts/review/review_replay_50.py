@@ -235,6 +235,25 @@ def latest_decision_detail(trace_db: Path, session_id: str) -> dict[str, Any]:
         return {}
 
 
+def _current_max_event_id(trace_db: Path) -> int:
+    """Return current max ``event.id`` in ``trace_db``, or 0 when absent/empty."""
+    import sqlite3
+
+    if not Path(trace_db).exists():
+        return 0
+    conn = sqlite3.connect(str(trace_db))
+    try:
+        has_event = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='event'"
+        ).fetchone()
+        if not has_event:
+            return 0
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM event").fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
 # ── runs ──────────────────────────────────────────────────────────────────────
 
 
@@ -244,6 +263,11 @@ def run_shadow(
     trace_db: Path,
     artifacts_dir: Path | None,
     report_out: Path,
+    *,
+    preserve_trace_db: bool = False,
+    attach_trace_db: Path | None = None,
+    max_review_turns: int = 1,
+    looped_review: bool = False,
 ) -> dict[str, Any]:
     """One shadow run: review_candidate + shadow_decide per question (TM-3/8 always-on)."""
     from src.proactive_delegation.review_service import ArchitectReviewService
@@ -253,9 +277,15 @@ def run_shadow(
         review_trace_coverage,
         verify_phase_metadata,
     )
+    from src.trace.store import merge_trace_dbs
 
     trace_db = Path(trace_db)
-    if trace_db.exists():
+    min_event_id: int | None = None
+    if preserve_trace_db:
+        # UTM-P1a.3: non-destructive mode preserves pre-existing rows (e.g. live
+        # orchestrator traces) and scopes TM-8/RD-12 gates to rows emitted here.
+        min_event_id = _current_max_event_id(trace_db)
+    elif trace_db.exists():
         trace_db.unlink()  # fresh run: a stale DB would pollute coverage
     # UTM-P1a.2: this script is its own harness, distinct from the in-process
     # orchestrator review plane, so its trace rows say so. Every review row also
@@ -272,51 +302,85 @@ def run_shadow(
     if artifacts_dir is not None:
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
+    effective_looped = bool(looped_review or max_review_turns > 1)
+    if effective_looped:
+        turns_cap = max(2, int(max_review_turns)) if max_review_turns > 1 else 3
+    else:
+        turns_cap = 1
+
     sessions: list[str] = []
     decisions: list[dict[str, Any]] = []
     for q in questions:
         task_id = q["task_id"]
         session_id = session_id_for(task_id)
         sessions.append(session_id)
-        view = build_sanitized_view(q)
+        base_view = build_sanitized_view(q)
         executor = q.get("executor_model_id")
+        feedback_history: list[str] = []
         t0 = time.perf_counter()
-        review = svc.review_candidate(
-            view,
-            subtask_id=task_id,
-            session_id=session_id,
-            executor_model_id=executor,
-            task_key=task_id,  # UTM-P1a.2: corpus id, pass-through
-        )
+        review = None
+        latency_ms: float | None = None
+        tokens: dict[str, int] = {"tokens_in": 0, "tokens_out": 0, "chars_out": 0}
+        turns_taken = 0
+        for turn_idx in range(turns_cap):
+            turns_taken = turn_idx + 1
+            view = dict(base_view)
+            if feedback_history:
+                view["outputs"] = list(base_view.get("outputs") or []) + [
+                    {
+                        "type": "revision_context",
+                        "ref": f"rev-{turn_idx}",
+                        "summary": "Previous review feedback: " + "; ".join(feedback_history[-3:]),
+                    }
+                ]
+            review = svc.review_candidate(
+                view,
+                subtask_id=task_id,
+                session_id=session_id,
+                executor_model_id=executor,
+                task_key=task_id,  # UTM-P1a.2: corpus id, pass-through
+                corpus_item_id=task_id,  # UTM-P1a.3: corpus bridge id
+                turn_ordinal=turn_idx if effective_looped else None,  # UTM-P1a.3
+            )
+            # Mirror the service's own accounting (written to the trace row) into the
+            # artifact telemetry so the two can never disagree (RD-12).
+            detail = latest_decision_detail(trace_db, session_id)
+            latency_ms = detail.get("latency_ms")
+            tokens = detail.get("tokens") or {"tokens_in": 0, "tokens_out": 0, "chars_out": 0}
+            if not effective_looped:
+                break
+            if review.decision.value in ("approve", "reject", "reject_to_empty"):
+                break
+            if review.feedback:
+                feedback_history.append(review.feedback)
+
+        assert review is not None
         wall_ms = (time.perf_counter() - t0) * 1000.0
-        # Mirror the service's own accounting (written to the trace row) into the
-        # artifact telemetry so the two can never disagree (RD-12).
-        detail = latest_decision_detail(trace_db, session_id)
-        latency_ms = detail.get("latency_ms")
-        tokens = detail.get("tokens") or {"tokens_in": 0, "tokens_out": 0, "chars_out": 0}
         artifact = svc.shadow_decide(
             review,
             session_id=session_id,
             latency_ms=latency_ms,
             tokens=tokens,
             executor_model_id=executor,
+            turn_ordinal=(turns_taken - 1) if effective_looped else None,
         )
         if artifacts_dir is not None:
             (artifacts_dir / f"{task_id}.json").write_text(
                 json.dumps(artifact, indent=2, sort_keys=True), encoding="utf-8"
             )
-        decisions.append(
-            {
-                "task_id": task_id,
-                "session_id": session_id,
-                "decision": artifact.get("decision"),
-                "shadow": artifact.get("shadow"),
-                "latency_ms": latency_ms,
-                "wall_ms": wall_ms,
-                "tokens_in": (tokens or {}).get("tokens_in", 0),
-                "tokens_out": (tokens or {}).get("tokens_out", 0),
-            }
-        )
+        entry: dict[str, Any] = {
+            "task_id": task_id,
+            "session_id": session_id,
+            "decision": artifact.get("decision"),
+            "shadow": artifact.get("shadow"),
+            "latency_ms": latency_ms,
+            "wall_ms": wall_ms,
+            "tokens_in": (tokens or {}).get("tokens_in", 0),
+            "tokens_out": (tokens or {}).get("tokens_out", 0),
+        }
+        if effective_looped:
+            entry["turns"] = turns_taken
+        decisions.append(entry)
         # TM-8: reminder events — exercise the cheap knob with emit=True (intake-835).
         svc.build_plan_reminder(
             plan_steps_for(q),
@@ -327,13 +391,13 @@ def run_shadow(
         )
 
     # Gates (TM-8 / RD-12) over the trace DB the run just wrote.
-    coverage = review_trace_coverage(trace_db, sessions)
-    metrics = aggregate_decision_metrics(trace_db, sessions)
-    enforcement = enforcement_side_effects(trace_db, sessions)
-    phase_meta = verify_phase_metadata(trace_db, sessions)
+    coverage = review_trace_coverage(trace_db, sessions, min_event_id=min_event_id)
+    metrics = aggregate_decision_metrics(trace_db, sessions, min_event_id=min_event_id)
+    enforcement = enforcement_side_effects(trace_db, sessions, min_event_id=min_event_id)
+    phase_meta = verify_phase_metadata(trace_db, sessions, min_event_id=min_event_id)
     server_usage = primitives.usage_log
 
-    report = {
+    report: dict[str, Any] = {
         "run": "shadow",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "n_questions": len(questions),
@@ -350,6 +414,17 @@ def run_shadow(
         "per_question": decisions,
         "server_usage": server_usage,
     }
+    if preserve_trace_db:
+        report["preserve_trace_db"] = True
+    if effective_looped:
+        report["looped_review"] = True
+        report["max_review_turns"] = turns_cap
+    if (
+        attach_trace_db is not None
+        and coverage.get("coverage_pct", 0.0) >= 100.0
+        and len(enforcement) == 0
+    ):
+        report["attach_merge"] = merge_trace_dbs([trace_db], Path(attach_trace_db))
     _write_report(report, report_out)
     _gate_check(report)
     return report
@@ -462,6 +537,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--trace-db", default=str(Path(_REPO) / "data" / "trace" / "review_replay_rd12.sqlite")
     )
+    parser.add_argument(
+        "--preserve-trace-db",
+        action="store_true",
+        help="UTM-P1a.3: do not unlink an existing --trace-db before running shadow replay",
+    )
+    parser.add_argument(
+        "--attach-trace-db",
+        default=None,
+        help="UTM-P1a.3: non-destructively merge passing replay rows into this target DB",
+    )
+    parser.add_argument(
+        "--looped-review",
+        action="store_true",
+        help="UTM-P1a.3: drive a multi-turn looped review (turn_ordinal 0..n) instead of one-shot",
+    )
+    parser.add_argument(
+        "--max-review-turns",
+        type=int,
+        default=1,
+        help="UTM-P1a.3: max review turns per question when >1 or --looped-review is set",
+    )
     parser.add_argument("--report", required=True, help="report JSON to write")
     parser.add_argument("--artifacts-dir", help="optional dir for per-question decision artifacts")
     parser.add_argument("--on-report", help="delta mode: reviewer-ON report JSON")
@@ -483,7 +579,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.mode == "shadow":
-            run_shadow(questions, primitives, Path(args.trace_db), args.artifacts_dir, report_out)
+            run_shadow(
+                questions,
+                primitives,
+                Path(args.trace_db),
+                args.artifacts_dir,
+                report_out,
+                preserve_trace_db=args.preserve_trace_db,
+                attach_trace_db=Path(args.attach_trace_db) if args.attach_trace_db else None,
+                max_review_turns=args.max_review_turns,
+                looped_review=args.looped_review,
+            )
         else:
             run_off(questions, primitives, report_out)
     except RuntimeError as exc:

@@ -98,6 +98,10 @@ def canonicalize_task_ir(task_ir: dict[str, Any] | None) -> dict[str, Any]:
     if task_id:
         out["task_id"] = task_id
 
+    corpus_item_id = _clean_text(src.get("corpus_item_id", ""), 64)
+    if corpus_item_id:
+        out["corpus_item_id"] = corpus_item_id
+
     context_preview = _clean_text(
         src.get("context_preview", src.get("context", "")),
         MAX_CONTEXT_PREVIEW_LEN,

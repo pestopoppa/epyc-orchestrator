@@ -37,6 +37,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from src.trace.pairing import (
+    extract_corpus_item_id,
+    load_corpus_bridge,
+    row_detail_dict,
+    row_matches_bridge,
+)
 from src.trace.store import (
     DEFAULT_DB_PATH,
     EVENT_PAIRING_COLUMNS,
@@ -58,14 +64,18 @@ _BASE_COLUMNS = (
 _PAIRING_COLUMN_NAMES = tuple(name for name, _ in EVENT_PAIRING_COLUMNS)
 
 
-def _select_columns(conn: sqlite3.Connection, prefix: str) -> str:
+def _select_columns(conn: sqlite3.Connection, prefix: str, *, schema: str = "") -> str:
     """Base columns plus the v2 pairing columns, NULL-projected when absent.
 
     ``query`` opens the store read-side without ``ensure_schema``, so it must
     read a v1 store (no pairing columns) as well as a v2 one. Every row dict
     carries the pairing keys either way.
     """
-    present = event_columns(conn)
+    present = (
+        {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(event)")}
+        if schema
+        else event_columns(conn)
+    )
     cols = [f"{prefix}{c.strip()}" for c in _BASE_COLUMNS.split(",")]
     for name in _PAIRING_COLUMN_NAMES:
         cols.append(f"{prefix}{name}" if name in present else f"NULL AS {name}")
@@ -85,6 +95,7 @@ def _normalize_bound_ts(ts: str) -> str:
 def _build_where(
     conn: sqlite3.Connection,
     *,
+    schema: str = "",
     from_ts: str | None = None,
     to_ts: str | None = None,
     session_id: str | None = None,
@@ -101,6 +112,13 @@ def _build_where(
     task_key: str | None = None,
 ) -> tuple[str, list[Any], str] | None:
     """Build shared FROM/WHERE SQL clause (applied BEFORE scoring, ranking, and LIMIT)."""
+    cols_present = (
+        {row[1] for row in conn.execute(f"PRAGMA {schema}.table_info(event)")}
+        if schema
+        else event_columns(conn)
+    )
+    if not cols_present:
+        return None
     pairing_filters = {
         "harness": harness,
         "seed": seed,
@@ -108,21 +126,22 @@ def _build_where(
         "task_key": task_key,
     }
     if any(v is not None for v in pairing_filters.values()):
-        missing = [n for n in _PAIRING_COLUMN_NAMES if n not in event_columns(conn)]
+        missing = [n for n in _PAIRING_COLUMN_NAMES if n not in cols_present]
         if missing:
             return None
 
+    tbl_prefix = f"{schema}." if schema else ""
     if text:
         # FTS5 path: join so bm25() is available for ranking; filters apply to event
         # in the WHERE clause BEFORE scoring and LIMIT/OFFSET.
         from_where = (
-            "FROM event_fts JOIN event e ON e.id = event_fts.rowid "
-            "WHERE event_fts MATCH ?"
+            f"FROM {tbl_prefix}event_fts JOIN {tbl_prefix}event e ON e.id = {tbl_prefix}event_fts.rowid "
+            f"WHERE {tbl_prefix}event_fts MATCH ?"
         )
         params: list[Any] = [text]
         prefix = "e."
     else:
-        from_where = "FROM event WHERE 1=1"
+        from_where = f"FROM {tbl_prefix}event WHERE 1=1"
         params = []
         prefix = ""
 
@@ -166,11 +185,32 @@ def _build_where(
     return from_where, params, prefix
 
 
-def query(
-    db_path: Path | str = DEFAULT_DB_PATH,
+_ATTACH_BATCH_SIZE = 8
+
+
+def _dedup_merged_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate merged rows across DBs by non-null ``(source_path, source_line)``."""
+    out: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int]] = set()
+    for row in rows:
+        sp = row.get("source_path")
+        sl = row.get("source_line")
+        if sp is not None and sl is not None:
+            key = (str(sp), int(sl))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        out.append(row)
+    return out
+
+
+def _query_single_ro(
+    db_path: Path,
+    *,
     from_ts: str | None = None,
     to_ts: str | None = None,
     session_id: str | None = None,
+    exclude_session_ids: Iterable[str] | None = None,
     trial_id: int | None = None,
     role: str | None = None,
     category: str | None = None,
@@ -178,38 +218,18 @@ def query(
     source: str | None = None,
     text: str | None = None,
     limit: int | None = 50,
-    order: str | None = None,
+    order: str = ORDER_RECENCY,
     harness: str | None = None,
     seed: int | None = None,
     turn_ordinal: int | None = None,
     task_key: str | None = None,
     offset: int = 0,
-    exclude_session_ids: Iterable[str] | None = None,
+    read_only_uri: bool = False,
 ) -> list[dict[str, Any]]:
-    """Query the trace store. Returns a list of row-dicts.
-
-    See the module docstring for ``order`` semantics. ``harness`` / ``seed`` /
-    ``turn_ordinal`` / ``task_key`` filter on the UTM-P1 pairing keys; against a
-    v1 store (columns absent) a pairing filter matches nothing. ``from_ts``,
-    ``to_ts``, and ``exclude_session_ids`` are applied in the SQL ``WHERE``
-    clause BEFORE bm25 ranking and ``LIMIT``/``OFFSET``.
-    """
-    if order is None:
-        order = ORDER_RELEVANCE if text else ORDER_RECENCY
-    if order not in _ORDERS:
-        raise ValueError(f"order must be one of {sorted(_ORDERS)}, got {order!r}")
-    if order == ORDER_RELEVANCE and not text:
-        raise ValueError("order='relevance' requires text= (bm25 needs an FTS match)")
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError(f"offset must be a non-negative integer, got {offset!r}")
-    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
-        raise ValueError(f"limit must be a non-negative integer or None, got {limit!r}")
-
-    db_path = Path(db_path)
-    if not db_path.exists():
-        return []
-
-    conn = sqlite3.connect(str(db_path))
+    if read_only_uri:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    else:
+        conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
         built = _build_where(
@@ -236,8 +256,6 @@ def query(
         sql = f"SELECT {cols} {from_where}"
 
         if order == ORDER_RELEVANCE:
-            # bm25() is lower-is-better in SQLite FTS5; (ts_utc DESC, id DESC) gives
-            # a strict deterministic total order for stable offset continuation.
             sql += " ORDER BY bm25(event_fts) ASC, e.ts_utc DESC, e.id DESC"
         else:
             sql += f" ORDER BY {prefix}ts_utc DESC, {prefix}id DESC"
@@ -257,6 +275,221 @@ def query(
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
+
+def _query_multi_db(
+    db_paths: Iterable[Path | str],
+    *,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+    session_id: str | None = None,
+    exclude_session_ids: Iterable[str] | None = None,
+    trial_id: int | None = None,
+    role: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    text: str | None = None,
+    limit: int | None = 50,
+    order: str = ORDER_RECENCY,
+    harness: str | None = None,
+    seed: int | None = None,
+    turn_ordinal: int | None = None,
+    task_key: str | None = None,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """Read-only SQLite ``ATTACH`` query across multiple trace stores (UTM-P1a.3)."""
+    resolved_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+    for p in db_paths:
+        path = Path(p)
+        if not path.exists():
+            continue
+        res = path.resolve()
+        if res not in seen_paths:
+            seen_paths.add(res)
+            resolved_paths.append(res)
+    if not resolved_paths:
+        return []
+
+    collected: list[dict[str, Any]] = []
+    if text:
+        # FTS5 bm25() requires per-DB execution; open each DB strictly read-only.
+        per_limit = None if limit is None else int(limit) + int(offset)
+        for res in resolved_paths:
+            collected.extend(
+                _query_single_ro(
+                    res,
+                    from_ts=from_ts,
+                    to_ts=to_ts,
+                    session_id=session_id,
+                    exclude_session_ids=exclude_session_ids,
+                    trial_id=trial_id,
+                    role=role,
+                    category=category,
+                    status=status,
+                    source=source,
+                    text=text,
+                    limit=per_limit,
+                    order=order,
+                    harness=harness,
+                    seed=seed,
+                    turn_ordinal=turn_ordinal,
+                    task_key=task_key,
+                    offset=0,
+                    read_only_uri=True,
+                )
+            )
+    else:
+        for start in range(0, len(resolved_paths), _ATTACH_BATCH_SIZE):
+            batch = resolved_paths[start : start + _ATTACH_BATCH_SIZE]
+            mem = sqlite3.connect(":memory:", uri=True)
+            mem.row_factory = sqlite3.Row
+            attached_schemas: list[str] = []
+            try:
+                union_parts: list[str] = []
+                union_params: list[Any] = []
+                for idx, res in enumerate(batch):
+                    schema = f"src_{idx}"
+                    mem.execute("ATTACH DATABASE ? AS " + schema, (f"{res.as_uri()}?mode=ro",))
+                    attached_schemas.append(schema)
+                    built = _build_where(
+                        mem,
+                        schema=schema,
+                        from_ts=from_ts,
+                        to_ts=to_ts,
+                        session_id=session_id,
+                        exclude_session_ids=exclude_session_ids,
+                        trial_id=trial_id,
+                        role=role,
+                        category=category,
+                        status=status,
+                        source=source,
+                        text=None,
+                        harness=harness,
+                        seed=seed,
+                        turn_ordinal=turn_ordinal,
+                        task_key=task_key,
+                    )
+                    if built is None:
+                        continue
+                    from_where, params, prefix = built
+                    cols = _select_columns(mem, prefix, schema=schema)
+                    union_parts.append(f"SELECT {cols} {from_where}")
+                    union_params.extend(params)
+                if union_parts:
+                    sql = " UNION ALL ".join(union_parts)
+                    sql = f"SELECT * FROM ({sql}) ORDER BY ts_utc DESC, id DESC"
+                    if limit is not None:
+                        sql += " LIMIT ?"
+                        union_params.append(int(limit) + int(offset))
+                    rows = mem.execute(sql, union_params).fetchall()
+                    collected.extend(dict(r) for r in rows)
+            finally:
+                for schema in attached_schemas:
+                    try:
+                        mem.execute(f"DETACH DATABASE {schema}")
+                    except sqlite3.Error:
+                        pass
+                mem.close()
+
+    collected.sort(key=lambda r: (r.get("ts_utc") or "", int(r.get("id") or 0)), reverse=True)
+    deduped = _dedup_merged_rows(collected)
+    if offset > 0:
+        deduped = deduped[offset:]
+    if limit is not None:
+        deduped = deduped[:limit]
+    return deduped
+
+
+def query(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+    session_id: str | None = None,
+    trial_id: int | None = None,
+    role: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    text: str | None = None,
+    limit: int | None = 50,
+    order: str | None = None,
+    harness: str | None = None,
+    seed: int | None = None,
+    turn_ordinal: int | None = None,
+    task_key: str | None = None,
+    offset: int = 0,
+    exclude_session_ids: Iterable[str] | None = None,
+    db_paths: Iterable[Path | str] | None = None,
+) -> list[dict[str, Any]]:
+    """Query the trace store. Returns a list of row-dicts.
+
+    See the module docstring for ``order`` semantics. ``harness`` / ``seed`` /
+    ``turn_ordinal`` / ``task_key`` filter on the UTM-P1 pairing keys; against a
+    v1 store (columns absent) a pairing filter matches nothing. ``from_ts``,
+    ``to_ts``, and ``exclude_session_ids`` are applied in the SQL ``WHERE``
+    clause BEFORE bm25 ranking and ``LIMIT``/``OFFSET``. ``db_paths`` queries
+    across multiple trace DBs read-only via SQLite ``ATTACH``.
+    """
+    if order is None:
+        order = ORDER_RELEVANCE if text else ORDER_RECENCY
+    if order not in _ORDERS:
+        raise ValueError(f"order must be one of {sorted(_ORDERS)}, got {order!r}")
+    if order == ORDER_RELEVANCE and not text:
+        raise ValueError("order='relevance' requires text= (bm25 needs an FTS match)")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"offset must be a non-negative integer, got {offset!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise ValueError(f"limit must be a non-negative integer or None, got {limit!r}")
+
+    if db_paths is not None:
+        return _query_multi_db(
+            db_paths,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            session_id=session_id,
+            exclude_session_ids=exclude_session_ids,
+            trial_id=trial_id,
+            role=role,
+            category=category,
+            status=status,
+            source=source,
+            text=text,
+            limit=limit,
+            order=order,
+            harness=harness,
+            seed=seed,
+            turn_ordinal=turn_ordinal,
+            task_key=task_key,
+            offset=offset,
+        )
+
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return []
+
+    return _query_single_ro(
+        db_path,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        session_id=session_id,
+        exclude_session_ids=exclude_session_ids,
+        trial_id=trial_id,
+        role=role,
+        category=category,
+        status=status,
+        source=source,
+        text=text,
+        limit=limit,
+        order=order,
+        harness=harness,
+        seed=seed,
+        turn_ordinal=turn_ordinal,
+        task_key=task_key,
+        offset=offset,
+        read_only_uri=False,
+    )
 
 
 def count_query(
@@ -320,23 +553,102 @@ def paired_runs(
     seed: int | None = None,
     harnesses: list[str] | None = None,
     limit: int = 10_000,
+    *,
+    db_paths: Iterable[Path | str] | None = None,
+    bridge: bool = False,
+    corpus_path: Path | str | None = None,
+    align_null_turns: bool = False,
 ) -> dict[int | None, dict[str, list[dict[str, Any]]]]:
-    """Pair runs of one task across harnesses (UTM-P1).
+    """Pair runs of one task across harnesses (UTM-P1 / UTM-P1a.3).
 
     Returns ``{turn_ordinal: {harness: [events...]}}`` for every event carrying
     ``task_key`` (and ``seed``, when given). Only rows that name a harness take
     part -- an unattributed row cannot be one side of a pair. Events inside a
     cell are in time order. ``harnesses`` restricts the output to those
     harnesses; turns that no listed harness reached are dropped.
+
+    UTM-P1a.3 extensions (all opt-in, preserving single-DB exact-key defaults):
+      * ``db_paths``: read-only SQLite ``ATTACH`` across multiple trace stores
+        (e.g. live ``events.sqlite`` + replay ``review_replay_rd12.sqlite``).
+      * ``bridge`` / ``corpus_path``: bridge live TaskIR UUIDs with pinned
+        corpus IDs (``rr50-NNN``) via ``corpus_item_id`` and normalized
+        ``task_fingerprint`` digests.
+      * ``align_null_turns``: align one-shot ``NULL``-ordinal rows onto turn
+        ``0`` for harnesses that have no explicit turn-0 row (non-mutating:
+        each row dict retains its stored ``turn_ordinal``).
     """
-    rows = query(db_path=db_path, task_key=task_key, seed=seed, limit=limit)
+    source_dbs = list(db_paths) if db_paths is not None else None
+    if bridge or corpus_path is not None:
+        corpus = load_corpus_bridge(corpus_path)
+        target_corpus_ids: set[str] = {task_key}
+        target_fingerprints: set[str] = set()
+        fp = corpus.fingerprint_for_item(task_key)
+        if fp:
+            target_fingerprints.add(fp)
+        if task_key.startswith("fp:"):
+            target_fingerprints.add(task_key)
+            target_corpus_ids.update(corpus.item_ids_for_fingerprint(task_key))
+
+        candidates = query(
+            db_path=db_path,
+            db_paths=source_dbs,
+            seed=seed,
+            limit=None,
+        )
+        for row in candidates:
+            detail = row_detail_dict(row)
+            if row.get("task_key") == task_key or extract_corpus_item_id(detail) == task_key:
+                cid = extract_corpus_item_id(detail)
+                if cid:
+                    target_corpus_ids.add(cid)
+                    cfp = corpus.fingerprint_for_item(cid)
+                    if cfp:
+                        target_fingerprints.add(cfp)
+                rfp = detail.get("task_fingerprint")
+                if isinstance(rfp, str) and rfp:
+                    target_fingerprints.add(rfp)
+                    target_corpus_ids.update(corpus.item_ids_for_fingerprint(rfp))
+
+        rows = [
+            row
+            for row in candidates
+            if row_matches_bridge(
+                row,
+                target_key=task_key,
+                target_corpus_ids=target_corpus_ids,
+                target_fingerprints=target_fingerprints,
+                known_corpus_ids=corpus.known_item_ids,
+            )
+        ]
+        if limit is not None:
+            rows = rows[:limit]
+    else:
+        rows = query(
+            db_path=db_path,
+            db_paths=source_dbs,
+            task_key=task_key,
+            seed=seed,
+            limit=limit,
+        )
+
     wanted = set(harnesses) if harnesses else None
+    attributed = [
+        row
+        for row in sorted(rows, key=lambda r: (r["ts_utc"] or "", r["id"]))
+        if row.get("harness") and (wanted is None or row.get("harness") in wanted)
+    ]
+    harnesses_with_zero = (
+        {r["harness"] for r in attributed if r.get("turn_ordinal") == 0}
+        if align_null_turns
+        else set()
+    )
     out: dict[int | None, dict[str, list[dict[str, Any]]]] = {}
-    for row in sorted(rows, key=lambda r: (r["ts_utc"] or "", r["id"])):
-        h = row.get("harness")
-        if not h or (wanted is not None and h not in wanted):
-            continue
-        out.setdefault(row.get("turn_ordinal"), {}).setdefault(h, []).append(row)
+    for row in attributed:
+        h = row["harness"]
+        turn = row.get("turn_ordinal")
+        if align_null_turns and turn is None and h not in harnesses_with_zero:
+            turn = 0
+        out.setdefault(turn, {}).setdefault(h, []).append(row)
     return out
 
 

@@ -292,6 +292,27 @@ def _pairing_ordinal(value: Any | None) -> int | None:
     return value
 
 
+def _pairing_bridge_detail(
+    mapping: Any | None,
+    *,
+    corpus_item_id: Any | None = None,
+) -> dict[str, str]:
+    """UTM-P1a.3: deterministic corpus/live bridge metadata for ``detail_json``."""
+    from src.trace.pairing import extract_corpus_item_id, task_fingerprint
+
+    out: dict[str, str] = {}
+    cid = _pairing_task_key(corpus_item_id) or extract_corpus_item_id(
+        mapping if isinstance(mapping, Mapping) else None
+    )
+    if cid:
+        out["corpus_item_id"] = cid
+    if isinstance(mapping, Mapping):
+        fp = task_fingerprint(mapping.get("objective") or mapping.get("prompt"))
+        if fp:
+            out["task_fingerprint"] = fp
+    return out
+
+
 def _estimate_tokens(text: str | None) -> int:
     """Cheap local token estimate (~4 chars/token) for decisions with no usage data."""
     if not text:
@@ -1088,6 +1109,7 @@ Rules:
         }
         if sampling_metadata:
             detail["sampling_policy"] = dict(sampling_metadata)
+        detail.update(_pairing_bridge_detail(spec))
         self._emit_review_event(
             category=CAT_REVIEW_DECISION,
             summary=f"review {subtask_id}: {review.decision.value}",
@@ -1494,6 +1516,8 @@ Rules:
         trial_id: int | None = None,
         executor_model_id: str | None = None,
         task_key: Any | None = None,
+        corpus_item_id: Any | None = None,
+        turn_ordinal: Any | None = None,
     ) -> ArchitectReview:
         """Pointwise review of a PRE-SANITIZED CandidatePackage view (RD-6).
 
@@ -1602,32 +1626,35 @@ Rules:
             parse_ok = True
 
         latency_ms = (time.perf_counter() - start) * 1000.0
+        detail: dict[str, Any] = {
+            "mode": "review_candidate",
+            "phase": "review",
+            "framing_neutral": True,
+            "pointwise": True,
+            "candidate_ref": (sanitized_view or {}).get("task_ref"),
+            "decision": review.decision.value,
+            "confidence": review.confidence,
+            "score": review.score,
+            "tripwire": review.tripwire,
+            "parse_ok": parse_ok,
+            "parse_failure": failure.to_dict() if failure else None,
+            "repaired": repaired,
+            "model_call_failed": model_call_failed,
+            "executor_model_id": executor_model_id,
+            "latency_ms": latency_ms,
+            "tokens": self._response_tokens(response, prompt),
+        }
+        detail.update(_pairing_bridge_detail(sanitized_view, corpus_item_id=corpus_item_id))
         self._emit_review_event(
             category=CAT_REVIEW_DECISION,
             summary=f"review_candidate {review.subtask_id}: {review.decision.value}",
             status=review.decision.value,
-            detail={
-                "mode": "review_candidate",
-                "phase": "review",
-                "framing_neutral": True,
-                "pointwise": True,
-                "candidate_ref": (sanitized_view or {}).get("task_ref"),
-                "decision": review.decision.value,
-                "confidence": review.confidence,
-                "score": review.score,
-                "tripwire": review.tripwire,
-                "parse_ok": parse_ok,
-                "parse_failure": failure.to_dict() if failure else None,
-                "repaired": repaired,
-                "model_call_failed": model_call_failed,
-                "executor_model_id": executor_model_id,
-                "latency_ms": latency_ms,
-                "tokens": self._response_tokens(response, prompt),
-            },
+            detail=detail,
             session_id=session_id,
             trial_id=trial_id,
             # UTM-P1a.2: pass-through of the caller's task identity (replay corpus id).
             task_key=task_key,
+            turn_ordinal=turn_ordinal,
         )
         return review
 
@@ -2556,6 +2583,8 @@ Rules:
         escalation_override: str | None = None,
         force_escalation: bool | None = None,
         suppress_escalation: bool | None = None,
+        task_key: Any | None = None,
+        turn_ordinal: Any | None = None,
     ) -> dict[str, Any]:
         """Run the full SHADOW decision pipeline over a review (RD-3/5/8 + opt-in HG-2/HG-3).
 
@@ -2729,6 +2758,8 @@ Rules:
             },
             session_id=session_id,
             trial_id=trial_id,
+            task_key=task_key,
+            turn_ordinal=turn_ordinal,
         )
         return artifact
 

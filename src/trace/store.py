@@ -549,3 +549,107 @@ def detail_to_json(detail: object) -> str:
     if isinstance(detail, str):
         return detail
     return json.dumps(detail, default=str, sort_keys=True)
+
+
+_EVENT_MERGE_COLUMNS: tuple[str, ...] = (
+    "ts_utc",
+    "source",
+    "source_path",
+    "source_line",
+    "session_id",
+    "trial_id",
+    "role",
+    "category",
+    "status",
+    "summary",
+    "detail_json",
+    "redacted",
+    "harness",
+    "seed",
+    "turn_ordinal",
+    "task_key",
+    "schema_version",
+)
+
+
+def merge_trace_dbs(
+    source_dbs: Iterable[Path | str],
+    target_db: Path | str,
+) -> dict[str, object]:
+    """Non-destructively merge ``event`` rows from ``source_dbs`` into ``target_db``.
+
+    Source DBs are attached strictly read-only (``mode=ro`` URI) and never
+    modified or unlinked. Deduplication honors ``UNIQUE(source_path, source_line)``
+    via ``INSERT OR IGNORE``. Pre-v2 rows preserve ``NULL`` pairing keys and
+    ``NULL`` ``schema_version`` (no back-fill).
+    """
+    target_path = Path(target_db)
+    ensure_schema(target_path).close()
+    target_resolved = target_path.resolve()
+
+    conn = sqlite3.connect(target_resolved.as_uri(), uri=True)
+    inserted_total = 0
+    skipped_total = 0
+    sources_merged: list[str] = []
+    missing_sources: list[str] = []
+    seen_sources: set[Path] = {target_resolved}
+
+    insert_cols = ", ".join(_EVENT_MERGE_COLUMNS)
+    try:
+        for src in source_dbs:
+            src_path = Path(src)
+            if not src_path.exists():
+                missing_sources.append(str(src_path))
+                continue
+            src_resolved = src_path.resolve()
+            if src_resolved in seen_sources:
+                continue
+            seen_sources.add(src_resolved)
+
+            src_uri = f"{src_resolved.as_uri()}?mode=ro"
+            conn.execute("ATTACH DATABASE ? AS src_merge", (src_uri,))
+            try:
+                has_event = conn.execute(
+                    "SELECT 1 FROM src_merge.sqlite_master "
+                    "WHERE type='table' AND name='event'"
+                ).fetchone()
+                if not has_event:
+                    continue
+                src_cols = {
+                    row[1] for row in conn.execute("PRAGMA src_merge.table_info(event)")
+                }
+                select_exprs = ", ".join(
+                    col if col in src_cols else f"NULL AS {col}"
+                    for col in _EVENT_MERGE_COLUMNS
+                )
+                src_total = int(
+                    conn.execute("SELECT COUNT(*) FROM src_merge.event").fetchone()[0]
+                )
+                before_count = int(
+                    conn.execute("SELECT COUNT(*) FROM main.event").fetchone()[0]
+                )
+                conn.execute(
+                    f"INSERT OR IGNORE INTO main.event ({insert_cols}) "
+                    f"SELECT {select_exprs} FROM src_merge.event"
+                )
+                conn.commit()
+                after_count = int(
+                    conn.execute("SELECT COUNT(*) FROM main.event").fetchone()[0]
+                )
+                inserted = after_count - before_count
+                skipped = max(0, src_total - inserted)
+                inserted_total += inserted
+                skipped_total += skipped
+                sources_merged.append(str(src_path))
+            finally:
+                conn.execute("DETACH DATABASE src_merge")
+    finally:
+        conn.close()
+
+    return {
+        "target_db": str(target_path),
+        "sources_merged": sources_merged,
+        "missing_sources": missing_sources,
+        "inserted": inserted_total,
+        "skipped_duplicates": skipped_total,
+    }

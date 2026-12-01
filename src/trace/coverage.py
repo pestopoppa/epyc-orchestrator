@@ -39,13 +39,20 @@ _ENFORCEMENT_STATUSES = frozenset({"enforced", "enforcement", "blocked_by_review
 _ENFORCEMENT_DETAIL_MARKERS = ('"enforced": true', '"enforcement": "acted"')
 
 
-def _rows(db_path: Path | str) -> list[Mapping[str, Any]]:
+def _rows(db_path: Path | str, *, min_event_id: int | None = None) -> list[Mapping[str, Any]]:
     path = Path(db_path)
     if not path.exists():
         return []
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     try:
+        if min_event_id is not None:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM event WHERE id > ?", (int(min_event_id),)
+                ).fetchall()
+            ]
         return [dict(r) for r in conn.execute("SELECT * FROM event").fetchall()]
     finally:
         conn.close()
@@ -63,6 +70,7 @@ def review_trace_coverage(
     session_ids: Iterable[str],
     *,
     categories: tuple[str, ...] = REVIEW_CATEGORIES,
+    min_event_id: int | None = None,
 ) -> dict[str, Any]:
     """% of review invocations (``session_ids``) that produced a trace row.
 
@@ -80,7 +88,7 @@ def review_trace_coverage(
     the gate FAILS LOUD rather than reporting a false 100%.
     """
     ids = list(session_ids)
-    rows = _rows(db_path)
+    rows = _rows(db_path, min_event_id=min_event_id)
     traced = {
         str(r.get("session_id"))
         for r in rows
@@ -101,6 +109,8 @@ def review_trace_coverage(
 def aggregate_decision_metrics(
     db_path: Path | str,
     session_ids: Iterable[str],
+    *,
+    min_event_id: int | None = None,
 ) -> dict[str, Any]:
     """Per-decision latency_ms + token + parse-failure aggregates (RD-12 → H-LB).
 
@@ -125,7 +135,7 @@ def aggregate_decision_metrics(
     """
     ids = set(session_ids)
     per: list[dict[str, Any]] = []
-    for row in _rows(db_path):
+    for row in _rows(db_path, min_event_id=min_event_id):
         if row.get("category") != "review_decision":
             continue
         sid = str(row.get("session_id") or "")
@@ -184,6 +194,8 @@ def aggregate_decision_metrics(
 def enforcement_side_effects(
     db_path: Path | str,
     session_ids: Iterable[str],
+    *,
+    min_event_id: int | None = None,
 ) -> list[dict[str, Any]]:
     """Rows under ``session_ids`` that look like enforcement — MUST be empty in shadow.
 
@@ -194,7 +206,7 @@ def enforcement_side_effects(
     """
     ids = set(session_ids)
     hits: list[dict[str, Any]] = []
-    for row in _rows(db_path):
+    for row in _rows(db_path, min_event_id=min_event_id):
         sid = str(row.get("session_id") or "")
         if sid not in ids:
             continue
@@ -212,6 +224,8 @@ def enforcement_side_effects(
 def verify_phase_metadata(
     db_path: Path | str,
     session_ids: Iterable[str],
+    *,
+    min_event_id: int | None = None,
 ) -> dict[str, Any]:
     """TM-8 verification half: are phase tags + executor-model-id + reminders recorded?
 
@@ -234,7 +248,7 @@ def verify_phase_metadata(
     reminders = 0
     phases: set[str] = set()
     untagged_sessions: set[str] = set()
-    for row in _rows(db_path):
+    for row in _rows(db_path, min_event_id=min_event_id):
         sid = str(row.get("session_id") or "")
         if sid not in ids:
             continue

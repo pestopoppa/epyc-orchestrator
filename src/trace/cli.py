@@ -16,6 +16,7 @@ from pathlib import Path
 from src.trace import (
     DEFAULT_DB_PATH,
     ensure_schema,
+    merge_trace_dbs,
     upsert_events,
 )
 from src.trace import ingest_agent_audit, ingest_autopilot, ingest_progress
@@ -26,7 +27,7 @@ from src.trace.navigation import (
     search_conversation,
     search_records,
 )
-from src.trace.query import decision_chain, query, stats, trial_context
+from src.trace.query import decision_chain, paired_runs, query, stats, trial_context
 
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
@@ -249,6 +250,49 @@ def _cmd_read_file(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_merge(args: argparse.Namespace) -> int:
+    target = args.target or args.db or DEFAULT_DB_PATH
+    summary = merge_trace_dbs(args.sources, target)
+    print(json.dumps(summary, indent=2, default=str))
+    return 0
+
+
+def _cmd_paired_runs(args: argparse.Namespace) -> int:
+    db_paths = args.attach_db if args.attach_db else None
+    if db_paths is not None and args.db:
+        db_paths = [args.db, *db_paths]
+    pairs = paired_runs(
+        args.task_key,
+        db_path=args.db or DEFAULT_DB_PATH,
+        db_paths=db_paths,
+        seed=args.seed,
+        harnesses=args.harness or None,
+        limit=args.limit,
+        bridge=args.bridge,
+        corpus_path=args.corpus,
+        align_null_turns=args.align_null_turns,
+    )
+    if args.json:
+        serializable = {
+            ("null" if turn is None else str(turn)): harnesses_map
+            for turn, harnesses_map in pairs.items()
+        }
+        print(json.dumps(serializable, indent=2, default=str))
+        return 0
+    for turn, harnesses_map in sorted(
+        pairs.items(), key=lambda item: (-1 if item[0] is None else int(item[0]))
+    ):
+        label = "NULL" if turn is None else str(turn)
+        print(f"turn={label}:")
+        for harness, rows in sorted(harnesses_map.items()):
+            print(f"  harness={harness} count={len(rows)}")
+            for r in rows:
+                print(f"    {_format_row(r)}")
+    if not pairs:
+        print("0 paired rows")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="trace", description="Unified trace / memory service CLI")
     p.add_argument("--db", help=f"sqlite path (default: {DEFAULT_DB_PATH})")
@@ -354,6 +398,23 @@ def main(argv: list[str] | None = None) -> int:
     prf.add_argument("--max-bytes", type=int, default=64_000)
     prf.add_argument("--json", action="store_true")
     prf.set_defaults(func=_cmd_read_file)
+
+    pm = sub.add_parser("merge", help="non-destructively merge source trace DBs into target DB")
+    pm.add_argument("--source", dest="sources", action="append", required=True)
+    pm.add_argument("--target", help="target DB path (defaults to --db or DEFAULT_DB_PATH)")
+    pm.set_defaults(func=_cmd_merge)
+
+    ppr = sub.add_parser("paired-runs", help="pair runs across harnesses and optional attached DBs")
+    ppr.add_argument("task_key")
+    ppr.add_argument("--attach-db", action="append", default=[])
+    ppr.add_argument("--seed", type=int)
+    ppr.add_argument("--harness", action="append", default=[])
+    ppr.add_argument("--limit", type=int, default=10_000)
+    ppr.add_argument("--bridge", action="store_true")
+    ppr.add_argument("--corpus", default=None)
+    ppr.add_argument("--align-null-turns", action="store_true")
+    ppr.add_argument("--json", action="store_true")
+    ppr.set_defaults(func=_cmd_paired_runs)
 
     args = p.parse_args(argv)
     return args.func(args)

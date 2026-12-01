@@ -18,7 +18,14 @@ from src.trace.store import (
     EventCategory,
     EventSource,
     ensure_schema,
+    merge_trace_dbs,
     upsert_events,
+)
+from src.trace.pairing import (
+    CorpusBridge,
+    load_corpus_bridge,
+    normalize_task_text,
+    task_fingerprint,
 )
 from src.trace.query import paired_runs, query, trial_context
 from src.trace.harness_schema import (
@@ -72,7 +79,12 @@ __all__ = [
     "EventCategory",
     "EventSource",
     "ensure_schema",
+    "merge_trace_dbs",
     "upsert_events",
+    "CorpusBridge",
+    "load_corpus_bridge",
+    "normalize_task_text",
+    "task_fingerprint",
     "paired_runs",
     "query",
     "trial_context",
