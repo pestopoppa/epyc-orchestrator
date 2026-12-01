@@ -40,6 +40,8 @@ class VoiceRoutingReason(str, Enum):
     INTERLOCUTOR_TIMEOUT = "interlocutor_timeout"
     INTERLOCUTOR_BACKEND_ERROR = "interlocutor_backend_error"
     CASCADE_UNAVAILABLE = "cascade_unavailable"
+    D5_ORCHESTRATOR_REQUIRED = "d5_orchestrator_required"
+    D5_LOCAL_SOCIAL = "d5_local_social"
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,7 @@ class VoiceRoutingDecision:
 
     turn_id: str
     session_id: str
-    selected_backend: Literal["interlocutor", "cascade", "none"]
+    selected_backend: Literal["interlocutor", "cascade", "local", "none"]
     reason: VoiceRoutingReason
     degraded: bool
     language: str | None = None

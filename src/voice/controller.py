@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import threading
 import time
@@ -28,6 +28,12 @@ from src.voice.contracts import (
     VoiceRoutingDecision,
     VoiceRoutingReason,
     VoiceTurn,
+)
+from src.voice.d5_routing import (
+    D5RoutingDecision,
+    D5RoutingDecisionLogger,
+    D5RoutingPolicy,
+    d5_local_response_for_turn,
 )
 from src.voice.language import (
     DEFAULT_CASCADE_LANGUAGES,
@@ -161,6 +167,10 @@ class VoiceController:
         context_manager: InterlocutorContextManager | None = None,
         barge_in_chain: BargeInCancellationChain | None = None,
         on_barge_in: Callable[[BargeInResult], None] | None = None,
+        d5_routing_policy: D5RoutingPolicy | None = None,
+        d5_decision_logger: D5RoutingDecisionLogger | None = None,
+        d5_local_responder: Callable[[VoiceTurn, D5RoutingDecision], Iterable[VoiceEvent]] | None = None,
+        d5_transcribe_missing: bool = True,
         owns_cascade: bool = False,
     ) -> None:
         if context_manager is not None and not isinstance(
@@ -171,6 +181,18 @@ class VoiceController:
             barge_in_chain, BargeInCancellationChain
         ):
             raise TypeError("barge_in_chain must be a BargeInCancellationChain or None")
+        if d5_routing_policy is not None and not isinstance(
+            d5_routing_policy, D5RoutingPolicy
+        ):
+            raise TypeError("d5_routing_policy must be a D5RoutingPolicy or None")
+        if d5_decision_logger is not None and not isinstance(
+            d5_decision_logger, D5RoutingDecisionLogger
+        ):
+            raise TypeError("d5_decision_logger must be a D5RoutingDecisionLogger or None")
+        if d5_local_responder is not None and not callable(d5_local_responder):
+            raise TypeError("d5_local_responder must be callable or None")
+        if not isinstance(d5_transcribe_missing, bool):
+            raise TypeError("d5_transcribe_missing must be a bool")
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
@@ -188,6 +210,14 @@ class VoiceController:
             else BargeInCancellationChain(clock=clock, concurrent_stage2=True)
         )
         self._on_barge_in = on_barge_in
+        self._d5_routing_policy = d5_routing_policy
+        self._d5_decision_logger = (
+            d5_decision_logger
+            if d5_decision_logger is not None
+            else (D5RoutingDecisionLogger() if d5_routing_policy is not None else None)
+        )
+        self._d5_local_responder = d5_local_responder
+        self._d5_transcribe_missing = d5_transcribe_missing
         self._circuit = _InterlocutorCircuit(
             failure_threshold=interlocutor_failure_threshold,
             cooldown_s=interlocutor_cooldown_s,
@@ -202,6 +232,7 @@ class VoiceController:
         self._total_turns = 0
         self._interlocutor_turns = 0
         self._cascade_turns = 0
+        self._local_turns = 0
         self._degraded_turns = 0
         self._language_fallback_turns = 0
         self._rejected_turns = 0
@@ -229,6 +260,26 @@ class VoiceController:
     @property
     def context_manager(self) -> InterlocutorContextManager | None:
         return self._context_manager
+
+    @property
+    def d5_routing_policy(self) -> D5RoutingPolicy | None:
+        return self._d5_routing_policy
+
+    @property
+    def d5_decision_logger(self) -> D5RoutingDecisionLogger | None:
+        return self._d5_decision_logger
+
+    @property
+    def d5_routing_decisions(self) -> tuple[D5RoutingDecision, ...]:
+        if self._d5_decision_logger is None:
+            return ()
+        return self._d5_decision_logger.decisions()
+
+    @property
+    def last_d5_routing_decision(self) -> D5RoutingDecision | None:
+        if self._d5_decision_logger is None:
+            return None
+        return self._d5_decision_logger.last_decision()
 
     def prepare_turn_context(
         self,
@@ -301,10 +352,25 @@ class VoiceController:
 
     def telemetry(self) -> dict[str, Any]:
         with self._state_lock:
+            d5_summary = (
+                self._d5_decision_logger.summary()
+                if self._d5_decision_logger is not None
+                else {
+                    "schema": "epyc.voice.d5_routing_decision.v1",
+                    "total_decisions": 0,
+                    "orchestrator_routes": 0,
+                    "local_routes": 0,
+                    "policy_mode_counts": {},
+                    "reason_counts": {},
+                    "jsonl_path": None,
+                    "last_decision": None,
+                }
+            )
             return {
                 "total_turns": self._total_turns,
                 "interlocutor_turns": self._interlocutor_turns,
                 "cascade_turns": self._cascade_turns,
+                "local_turns": self._local_turns,
                 "degraded_turns": self._degraded_turns,
                 "language_fallback_turns": self._language_fallback_turns,
                 "rejected_turns": self._rejected_turns,
@@ -324,6 +390,15 @@ class VoiceController:
                     if self._last_context_trim is not None
                     else None
                 ),
+                "d5_routing": {
+                    "configured": self._d5_routing_policy is not None,
+                    "policy_mode": (
+                        self._d5_routing_policy.policy_mode
+                        if self._d5_routing_policy is not None
+                        else None
+                    ),
+                    **d5_summary,
+                },
                 "barge_in_count": self._barge_in_count,
                 "barge_in_retained_count": self._barge_in_retained_count,
                 "barge_in_partial_failures": self._barge_in_partial_failures,
@@ -384,14 +459,14 @@ class VoiceController:
                 or language_supported(turn.language, self._cascade_languages)
             )
 
-            selection = self._select_initial_backend(
+            selection = self._select_initial_backend_with_d5(
                 turn,
                 normalized_lang=normalized_lang,
                 primary_lang=primary_lang,
                 interlocutor_lang_ok=interlocutor_lang_ok,
                 cascade_lang_ok=cascade_lang_ok,
             )
-            action, reason, degraded, error_detail = selection
+            turn, action, reason, degraded, error_detail, d5_decision = selection
 
             if action == "reject_unsupported_language":
                 decision = self._record_decision(
@@ -414,6 +489,21 @@ class VoiceController:
                     if trim_result.trimmed:
                         self._context_trim_count += 1
                     self._context_tokens_reclaimed += trim_result.reclaimed_tokens
+
+            if action == "d5_local":
+                assert d5_decision is not None
+                with self._state_lock:
+                    owner.backend_name = "local"
+                self._record_decision(
+                    turn=turn,
+                    selected_backend="local",
+                    reason=reason,
+                    degraded=False,
+                    normalized_lang=normalized_lang,
+                    primary_lang=primary_lang,
+                )
+                yield from self._stream_d5_local(turn, d5_decision, owner)
+                return
 
             if action == "interlocutor":
                 assert self._interlocutor is not None
@@ -495,6 +585,110 @@ class VoiceController:
             with self._state_lock:
                 owner.stream_done = True
                 self._retire_if_finished(owner)
+
+    def _select_initial_backend_with_d5(
+        self,
+        turn: VoiceTurn,
+        *,
+        normalized_lang: str | None,
+        primary_lang: str | None,
+        interlocutor_lang_ok: bool,
+        cascade_lang_ok: bool,
+    ) -> tuple[VoiceTurn, str, VoiceRoutingReason, bool, str | None, D5RoutingDecision | None]:
+        if self._d5_routing_policy is None:
+            action, reason, degraded, detail = self._select_initial_backend(
+                turn,
+                normalized_lang=normalized_lang,
+                primary_lang=primary_lang,
+                interlocutor_lang_ok=interlocutor_lang_ok,
+                cascade_lang_ok=cascade_lang_ok,
+            )
+            return turn, action, reason, degraded, detail, None
+
+        if turn.language is not None and not interlocutor_lang_ok and not cascade_lang_ok:
+            return (
+                turn,
+                "reject_unsupported_language",
+                VoiceRoutingReason.UNSUPPORTED_LANGUAGE,
+                False,
+                self._unsupported_language_detail(turn.language),
+                None,
+            )
+
+        evaluated_turn = turn
+        if (
+            evaluated_turn.transcript is None
+            and evaluated_turn.audio_chunk
+            and self._d5_transcribe_missing
+            and getattr(self._d5_routing_policy, "requires_transcript", True)
+        ):
+            try:
+                transcribed = self._cascade.ingest(evaluated_turn.audio_chunk)
+                if isinstance(transcribed, str):
+                    evaluated_turn = replace(evaluated_turn, transcript=transcribed)
+            except Exception:
+                pass
+
+        d5_decision = self._d5_routing_policy.evaluate(evaluated_turn)
+        if self._d5_decision_logger is not None:
+            self._d5_decision_logger.log(d5_decision)
+        evaluated_turn = replace(
+            evaluated_turn,
+            metadata={**evaluated_turn.metadata, "d5_routing": d5_decision.to_dict()},
+        )
+
+        if (
+            evaluated_turn.response_mode == "verbatim"
+            or evaluated_turn.must_preserve
+            or evaluated_turn.include_display
+        ):
+            return (
+                evaluated_turn,
+                "cascade",
+                VoiceRoutingReason.POLICY_REQUIRES_CASCADE,
+                False,
+                None,
+                d5_decision,
+            )
+
+        if d5_decision.route_to_orchestrator:
+            return (
+                evaluated_turn,
+                "cascade",
+                VoiceRoutingReason.D5_ORCHESTRATOR_REQUIRED,
+                False,
+                None,
+                d5_decision,
+            )
+
+        if self._d5_local_responder is not None:
+            return (
+                evaluated_turn,
+                "d5_local",
+                VoiceRoutingReason.D5_LOCAL_SOCIAL,
+                False,
+                None,
+                d5_decision,
+            )
+
+        if self._interlocutor is not None:
+            action, reason, degraded, detail = self._select_initial_backend(
+                evaluated_turn,
+                normalized_lang=normalized_lang,
+                primary_lang=primary_lang,
+                interlocutor_lang_ok=interlocutor_lang_ok,
+                cascade_lang_ok=cascade_lang_ok,
+            )
+            return evaluated_turn, action, reason, degraded, detail, d5_decision
+
+        return (
+            evaluated_turn,
+            "d5_local",
+            VoiceRoutingReason.D5_LOCAL_SOCIAL,
+            False,
+            None,
+            d5_decision,
+        )
 
     def _select_initial_backend(
         self,
@@ -670,10 +864,28 @@ class VoiceController:
     def _stream_cascade(
         self, backend: VoiceBackend, turn: VoiceTurn, owner: _ActiveTurn
     ) -> Iterator[VoiceEvent]:
+        yield from self._stream_validated_events(lambda: backend.respond(turn), owner)
+
+    def _stream_d5_local(
+        self, turn: VoiceTurn, decision: D5RoutingDecision, owner: _ActiveTurn
+    ) -> Iterator[VoiceEvent]:
+        def _produce() -> Iterable[VoiceEvent]:
+            if self._d5_local_responder is not None:
+                return self._d5_local_responder(turn, decision)
+            return (
+                VoiceEvent("text_delta", d5_local_response_for_turn(turn, decision)),
+                VoiceEvent("end"),
+            )
+
+        yield from self._stream_validated_events(_produce, owner)
+
+    def _stream_validated_events(
+        self, producer: Callable[[], Iterable[VoiceEvent]], owner: _ActiveTurn
+    ) -> Iterator[VoiceEvent]:
         terminal_seen = False
         iterator = None
         try:
-            iterator = iter(backend.respond(turn))
+            iterator = iter(producer())
             for index, event in enumerate(iterator):
                 with self._state_lock:
                     if owner.cancelled:
@@ -862,6 +1074,8 @@ class VoiceController:
                 self._interlocutor_turns += 1
             elif selected_backend == "cascade":
                 self._cascade_turns += 1
+            elif selected_backend == "local":
+                self._local_turns += 1
             else:
                 self._rejected_turns += 1
             if degraded:
