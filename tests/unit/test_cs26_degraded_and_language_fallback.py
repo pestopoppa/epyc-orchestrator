@@ -723,8 +723,8 @@ def test_voice_route_and_controller_end_to_end_degraded_and_language_fallback(
     )
     caching = CachingBackend(backend, PrefixRouter(num_slots=2))
     prims = LLMPrimitives(mock_mode=False, config=LLMPrimitivesConfig(output_cap=8192))
-    prims.server_urls = {"frontdoor": server_url}
-    prims._backends = {"frontdoor": caching}
+    prims.server_urls = {"architect_critic": server_url}
+    prims._backends = {"architect_critic": caching}
     registry_stub = SimpleNamespace(
         get_role=lambda _role: None,
         get_role_defaults=lambda _role: (2048, 0.0, None),

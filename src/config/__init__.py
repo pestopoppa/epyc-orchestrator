@@ -71,6 +71,7 @@ from .models import (
     ThinkHarderConfigData,
     TimeoutsConfig,
     VisionConfig,
+    VoiceRoutingConfigData,
     WorkerPoolPathsConfig,
     reset_stack_prior_server_url_cache,
 )
@@ -414,6 +415,16 @@ if PYDANTIC_SETTINGS_AVAILABLE:
             extra="ignore",
         )
 
+    class VoiceRoutingSettings(BaseSettings):
+        _voice_defaults = VoiceRoutingConfigData()
+        cognition_target: str = _voice_defaults.cognition_target
+        max_tokens: int = _voice_defaults.max_tokens
+
+        model_config = SettingsConfigDict(
+            env_prefix="ORCHESTRATOR_VOICE_",
+            extra="ignore",
+        )
+
     class OrchestratorSettings(BaseSettings):
         mock_mode: bool = True
         debug: bool = False
@@ -440,6 +451,7 @@ if PYDANTIC_SETTINGS_AVAILABLE:
         health_tracker: HealthTrackerSettings = PydanticField(
             default_factory=HealthTrackerSettings
         )
+        voice: VoiceRoutingSettings = PydanticField(default_factory=VoiceRoutingSettings)
 
         model_config = SettingsConfigDict(
             env_prefix="ORCHESTRATOR_",
@@ -700,6 +712,14 @@ def _load_from_env() -> OrchestratorConfigData:
             default_cooldown_s=_env_float(f"{P}HEALTH_TRACKER_DEFAULT_COOLDOWN_S", 30.0),
             max_cooldown_s=_env_float(f"{P}HEALTH_TRACKER_MAX_COOLDOWN_S", 300.0),
         ),
+        voice=VoiceRoutingConfigData(
+            cognition_target=_env_str(
+                f"{P}VOICE_COGNITION_TARGET", VoiceRoutingConfigData().cognition_target
+            ),
+            max_tokens=_env_int(
+                f"{P}VOICE_MAX_TOKENS", VoiceRoutingConfigData().max_tokens
+            ),
+        ),
         # paths, features, vision, delegation, services, worker_pool
         # use plain defaults (env var override via pydantic-settings only)
     )
@@ -935,6 +955,10 @@ def get_config() -> OrchestratorConfigData:
                 default_cooldown_s=settings.health_tracker.default_cooldown_s,
                 max_cooldown_s=settings.health_tracker.max_cooldown_s,
             ),
+            voice=VoiceRoutingConfigData(
+                cognition_target=settings.voice.cognition_target,
+                max_tokens=settings.voice.max_tokens,
+            ),
             # These sections use plain defaults (path serialization is complex)
             paths=PathsConfig(),
             vision=VisionConfig(),
@@ -990,6 +1014,7 @@ __all__ = [
     "ThinkHarderConfigData",
     "TimeoutsConfig",
     "VisionConfig",
+    "VoiceRoutingConfigData",
     "WorkerPoolPathsConfig",
     "_env_bool",
     "_env_float",

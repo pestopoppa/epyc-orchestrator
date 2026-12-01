@@ -1,0 +1,11 @@
+# CS-17: Declarative voice cognition routing configuration.
+#
+# Per KVU-11 and ARCHSWAP-20260927, the default voice cognition target is
+# `architect_critic` (Qwen3.8-27B Q8 on MI210 :8083).
+# After CS-12 measures 35B-A3B on the second MI210 against :8083 on the CS-4
+# routing and fidelity sets, switching the default target is a config change
+# here (or via ORCHESTRATOR_VOICE_COGNITION_TARGET), never a code change.
+version: 1
+voice_routing:
+  cognition_target: architect_critic
+  max_tokens: 2048

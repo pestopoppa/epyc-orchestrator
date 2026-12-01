@@ -209,11 +209,15 @@ async def voice_turn(
     if not features().voice_turn:
         raise HTTPException(status_code=404, detail="voice turns are not enabled")
     from src.api.routes.chat_utils import role_timeout_for
-    from src.roles import Role
+    from src.config import get_config
+    from src.voice.routing_config import (
+        VoiceRoutingConfigError,
+        resolve_voice_cognition_target,
+    )
 
     # Match /chat's role-specific request budget and start it at ingress, so
     # session setup and prompt construction consume (never extend) the budget.
-    deadline_s = time.perf_counter() + max(1.0, float(role_timeout_for(str(Role.FRONTDOOR))))
+    ingress_ts = time.perf_counter()
     session_id = _resolve_voice_session_id(body.session_id, body.x_session_id, x_session_id)
     if not body.user_request.strip():
         raise HTTPException(status_code=422, detail="user_request must not be blank")
@@ -233,6 +237,19 @@ async def voice_turn(
         raise HTTPException(status_code=404, detail="session not found")
     if state.registry is None:
         raise HTTPException(status_code=503, detail="inference service is not ready")
+
+    cfg = get_config()
+    try:
+        voice_target = resolve_voice_cognition_target(
+            config=cfg,
+            registry=state.registry,
+        )
+    except VoiceRoutingConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"voice cognition target is invalid or unconfigured: {exc}",
+        ) from exc
+    deadline_s = ingress_ts + max(1.0, float(role_timeout_for(voice_target.role)))
 
     from src.session.lease import HeldSessionLease
 
@@ -258,14 +275,14 @@ async def voice_turn(
         raise
 
     try:
-        from src.config import get_config
         from src.api.routes.openai_compat import _direct_call_prompt
         from src.llm_primitives import LLMPrimitives
-        from src.roles import Role
 
+        cfg_urls = dict(cfg.server_urls.as_dict()) if hasattr(cfg, "server_urls") else {}
+        cfg_urls[voice_target.role] = voice_target.server_url
         primitives = LLMPrimitives(
             mock_mode=False,
-            server_urls=get_config().server_urls.as_dict(),
+            server_urls=cfg_urls,
             registry=state.registry,
             health_tracker=state.health_tracker,
             admission_controller=getattr(state, "admission", None),
@@ -339,7 +356,7 @@ async def voice_turn(
         prompt = (f"{context}\n\n" if context else "") + neutralise_control_tokens(
             f"User: {body.user_request}"
         )
-        prompt = _direct_call_prompt(prompt, Role.FRONTDOOR, state.registry)
+        prompt = _direct_call_prompt(prompt, voice_target.role, state.registry)
     except Exception:
         await lease_guard.__aexit__(None, None, None)
         raise
@@ -390,8 +407,11 @@ async def voice_turn(
             )
             with chunk_ctx:
                 return primitives.llm_call(
-                    prompt, role=Role.FRONTDOOR, n_tokens=2048,
-                    skip_suffix=True, on_chunk=sink,
+                    prompt,
+                    role=voice_target.role,
+                    n_tokens=voice_target.max_tokens,
+                    skip_suffix=True,
+                    on_chunk=sink,
                 )
 
         try:
@@ -416,7 +436,9 @@ async def voice_turn(
                         elif kind == "result":
                             full_answer = value
                         elif kind == "timeout":
-                            raise TimeoutError("voice turn exceeded the FRONTDOOR request deadline")
+                            raise TimeoutError(
+                                f"voice turn exceeded the {voice_target.role} request deadline"
+                            )
                         else:
                             raise value
             if not isinstance(full_answer, str):

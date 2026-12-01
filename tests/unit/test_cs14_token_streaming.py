@@ -592,7 +592,9 @@ def test_voice_route_end_to_end_real_streaming_ttft_under_50ms(monkeypatch):
         active_streams.append(stream)
         return httpx.Response(200, stream=stream)
 
-    real_prims = _build_real_streaming_primitives(monkeypatch, handler)
+    real_prims = _build_real_streaming_primitives(
+        monkeypatch, handler, role="architect_critic"
+    )
     monkeypatch.setattr("src.chat_completions_roles.chat_completions_roles", lambda: set())
     monkeypatch.setattr(lp_mod, "LLMPrimitives", lambda **_kw: real_prims)
 
@@ -666,7 +668,9 @@ def test_voice_route_real_primitives_inband_error_emits_error_not_spoken_text(mo
     def fail_before_chunk(_req: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("backend down")
 
-    real_prims = _build_real_streaming_primitives(monkeypatch, fail_before_chunk)
+    real_prims = _build_real_streaming_primitives(
+        monkeypatch, fail_before_chunk, role="architect_critic"
+    )
     monkeypatch.setattr("src.chat_completions_roles.chat_completions_roles", lambda: set())
     monkeypatch.setattr(lp_mod, "LLMPrimitives", lambda **_kw: real_prims)
 
@@ -720,7 +724,9 @@ def test_voice_route_mid_stream_disconnect_cancels_backend_and_drains_worker(mon
         active_streams.append(stream)
         return httpx.Response(200, stream=stream)
 
-    real_prims = _build_real_streaming_primitives(monkeypatch, handler)
+    real_prims = _build_real_streaming_primitives(
+        monkeypatch, handler, role="architect_critic"
+    )
     monkeypatch.setattr("src.chat_completions_roles.chat_completions_roles", lambda: set())
     monkeypatch.setattr(lp_mod, "LLMPrimitives", lambda **_kw: real_prims)
 
@@ -1168,7 +1174,9 @@ def test_voice_route_real_primitives_mid_stream_error_after_chunk_emits_error_an
             ),
         )
 
-    real_prims = _build_real_streaming_primitives(monkeypatch, fail_mid_stream)
+    real_prims = _build_real_streaming_primitives(
+        monkeypatch, fail_mid_stream, role="architect_critic"
+    )
     monkeypatch.setattr("src.chat_completions_roles.chat_completions_roles", lambda: set())
     monkeypatch.setattr(lp_mod, "LLMPrimitives", lambda **_kw: real_prims)
 

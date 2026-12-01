@@ -1737,6 +1737,24 @@ class FeaturesConfig:
     caching: bool = True
 
 
+def _voice_routing_defaults() -> tuple[str, int]:
+    try:
+        from src.voice.routing_config import load_voice_routing_config
+
+        cfg = load_voice_routing_config()
+        return cfg.cognition_target, cfg.max_tokens
+    except Exception:
+        return "architect_critic", 2048
+
+
+@dataclass
+class VoiceRoutingConfigData:
+    """Configuration for voice cognition routing (CS-17)."""
+
+    cognition_target: str = field(default_factory=lambda: _voice_routing_defaults()[0])
+    max_tokens: int = field(default_factory=lambda: _voice_routing_defaults()[1])
+
+
 @dataclass
 class OrchestratorConfigData:
     """Root configuration for the orchestrator system.
@@ -1777,3 +1795,4 @@ class OrchestratorConfigData:
     session_lifecycle: SessionLifecycleConfigData = field(default_factory=SessionLifecycleConfigData)
     health_tracker: HealthTrackerConfigData = field(default_factory=HealthTrackerConfigData)
     external_backends: ExternalBackendsConfig = field(default_factory=ExternalBackendsConfig)
+    voice: VoiceRoutingConfigData = field(default_factory=VoiceRoutingConfigData)

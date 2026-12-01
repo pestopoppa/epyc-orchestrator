@@ -239,7 +239,7 @@ def _build_real_streaming_primitives(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[httpx.Request], httpx.Response],
     *,
-    role: str = "frontdoor",
+    role: str = "architect_critic",
     use_chat_completions: bool = False,
 ) -> LLMPrimitives:
     """Build real LLMPrimitives -> CachingBackend -> LlamaServerBackend over MockTransport."""
@@ -568,7 +568,7 @@ def test_p1_voice_streaming_chat_completions_lane_strips_think_and_keeps_ttft_un
         monkeypatch, handler, use_chat_completions=True
     )
     app = _build_voice_app(
-        monkeypatch, real_store, lambda **_kw: prims, chat_roles={"frontdoor"}
+        monkeypatch, real_store, lambda **_kw: prims, chat_roles={"architect_critic"}
     )
     first_spoken_ts: list[float] = []
 
