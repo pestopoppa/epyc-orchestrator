@@ -8,7 +8,6 @@ an async _migrate_kv thread for the OLD session.
 from __future__ import annotations
 
 import importlib
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -17,7 +16,6 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 ca_mod = importlib.import_module("src.backends.concurrency_aware")
 

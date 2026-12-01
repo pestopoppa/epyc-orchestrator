@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 from src.autopilot_core.itt_quality import itt_counts, itt_delta_flag  # noqa: E402
 from src.autopilot_core.sequential_replay import (  # noqa: E402

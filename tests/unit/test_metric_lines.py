@@ -6,12 +6,9 @@ producer-parser contract: it must fail if a field is added to only one side.
 """
 from __future__ import annotations
 
-import math
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from metric_lines import (  # type: ignore[import-not-found]
     DEFAULT_SCHEMA_VERSION,

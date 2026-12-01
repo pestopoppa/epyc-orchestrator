@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import sys
 import fcntl
 import threading
 from pathlib import Path
@@ -16,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts/autopilot"))
 import mutation_author_capture as author
 import crossover_diagnostics as crossover
 from bsv_observe import _conflict_severity

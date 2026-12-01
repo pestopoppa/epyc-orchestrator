@@ -22,7 +22,6 @@ production code would (state-file load / `.update()`), never a bare call to
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -34,7 +33,6 @@ from src.autopilot_core.pareto_math import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from pareto_archive import ParetoArchive, ParetoEntry  # noqa: E402
 

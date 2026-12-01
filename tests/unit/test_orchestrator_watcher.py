@@ -12,7 +12,6 @@ Covers:
 
 from __future__ import annotations
 
-import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -20,8 +19,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from scripts.server.fleet_markers import (  # noqa: E402
     LAUNCH_SOURCE_EXTERNAL,

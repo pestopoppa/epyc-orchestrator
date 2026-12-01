@@ -7,13 +7,10 @@ importantly, that a missing element is reported as missing rather than invented.
 """
 
 import json
-import sys
 from dataclasses import asdict
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "autopilot"))
 
 from experiment_journal import (  # noqa: E402
     ExperimentJournal,

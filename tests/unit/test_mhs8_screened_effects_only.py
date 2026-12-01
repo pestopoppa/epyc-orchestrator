@@ -12,13 +12,11 @@ Also pins the CodeMutation construction-site audit the box asked for.
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 
 from species.prompt_forge import (  # noqa: E402
     MUTATION_REQUIRE_SCREEN_ENV,

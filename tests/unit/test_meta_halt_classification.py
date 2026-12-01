@@ -7,12 +7,10 @@ instrument-noise problem.
 """
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from autopilot import _classify_meta_halt  # type: ignore[import-not-found]
 
