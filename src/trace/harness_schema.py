@@ -12,6 +12,7 @@ this module is the **build-first foundation** that HLE / BSV / URE / EXM all wri
 | approval_record    | URE-2  | router / escalation              |
 | failure_case       | EXM-1  | trace ingest                     |
 | working_state      | EXM-2  | orchestrator working memory      |
+| consult_integration_quality | P4-1 | consult lifecycle / harness     |
 
 Contract (from the handoff):
 1. every record carries `schema_version` and is keyed by a stable integer `id`;
@@ -27,14 +28,20 @@ These tables live alongside the `event` table in the same SQLite store
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 # Bumped only on additive, backward-compatible schema changes.
 # v3 (URE-2): additive columns + audit-immutability trigger + query indices on approval_record.
-SCHEMA_VERSION = 3
+# v4 (P4-1): additive consult_integration_quality table.
+SCHEMA_VERSION = 4
+CONSULT_INTEGRATION_QUALITY_SCHEMA_ID: str = "epyc.trace.consult_integration_quality.v1"
 
 
 class GovernanceLevel:
@@ -204,6 +211,165 @@ class WorkingState:
     created_ts_utc: str = field(default_factory=_now_iso)
 
 
+def _validate_optional_bool(value: Any, field_name: str) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{field_name} must be bool or None, got {type(value).__name__}")
+
+
+def _validate_optional_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be float or None, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"{field_name} must be >= {min_value}, got {fval}")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value}, got {fval}")
+    return fval
+
+
+def _parse_metadata(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, dict):
+            raise ValueError("metadata JSON must decode to a dict")
+        return parsed
+    if isinstance(value, Mapping):
+        return dict(value)
+    raise ValueError(f"metadata must be a mapping, JSON str, or None, got {type(value).__name__}")
+
+
+@dataclass
+class ConsultIntegrationQualityRecord:
+    """P4-1: consult integration-quality metrics persisted as harness trace state.
+
+    Captures all five P4-1 metrics without blending into MemRL delegation reward:
+    1. ``advice_adopted_correctly`` — did the requester act on the advice?
+    2. ``issue_catch_rate`` — did consult catch real issues missed by delegation alone?
+    3. ``false_block_rate`` — did consult flag a non-issue and block unnecessarily?
+    4. ``downstream_answer_quality_delta`` — quality delta vs no-consult baseline
+    5. ``contention_impact_tax`` — cross-role latency cost of running consults
+    """
+
+    advice_adopted_correctly: bool | None = None
+    issue_catch_rate: float | None = None
+    false_block_rate: float | None = None
+    downstream_answer_quality_delta: float | None = None
+    contention_impact_tax: float | None = None
+    requester_role: str | None = None
+    consult_role: str | None = None
+    task_id: str | None = None
+    session_id: str | None = None
+    record_source: str = "harness_schema"
+    record_schema: str = CONSULT_INTEGRATION_QUALITY_SCHEMA_ID
+    event_id: int | None = None
+    skill: str | None = None
+    metadata: dict[str, Any] | str | None = None
+    schema_version: int = SCHEMA_VERSION
+    created_ts_utc: str = field(default_factory=_now_iso)
+    record_id: int | None = None
+
+    def __post_init__(self) -> None:
+        self.advice_adopted_correctly = _validate_optional_bool(
+            self.advice_adopted_correctly, "advice_adopted_correctly"
+        )
+        self.issue_catch_rate = _validate_optional_float(
+            self.issue_catch_rate, "issue_catch_rate", min_value=0.0, max_value=1.0
+        )
+        self.false_block_rate = _validate_optional_float(
+            self.false_block_rate, "false_block_rate", min_value=0.0, max_value=1.0
+        )
+        self.downstream_answer_quality_delta = _validate_optional_float(
+            self.downstream_answer_quality_delta, "downstream_answer_quality_delta"
+        )
+        self.contention_impact_tax = _validate_optional_float(
+            self.contention_impact_tax, "contention_impact_tax"
+        )
+        self.record_source = str(self.record_source or "").strip() or "harness_schema"
+        self.record_schema = (
+            str(self.record_schema or "").strip() or CONSULT_INTEGRATION_QUALITY_SCHEMA_ID
+        )
+        for attr in ("requester_role", "consult_role", "task_id", "session_id", "skill"):
+            raw = getattr(self, attr)
+            if raw is not None:
+                cleaned = str(raw).strip()
+                setattr(self, attr, cleaned or None)
+        if self.metadata is not None:
+            self.metadata = _parse_metadata(self.metadata)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "record_schema": self.record_schema,
+            "record_source": self.record_source,
+            "schema_version": self.schema_version,
+            "created_ts_utc": self.created_ts_utc,
+            "event_id": self.event_id,
+            "task_id": self.task_id,
+            "session_id": self.session_id,
+            "requester_role": self.requester_role,
+            "consult_role": self.consult_role,
+            "skill": self.skill,
+            "advice_adopted_correctly": self.advice_adopted_correctly,
+            "issue_catch_rate": self.issue_catch_rate,
+            "false_block_rate": self.false_block_rate,
+            "downstream_answer_quality_delta": self.downstream_answer_quality_delta,
+            "contention_impact_tax": self.contention_impact_tax,
+            "metadata": dict(self.metadata) if isinstance(self.metadata, dict) else self.metadata,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ConsultIntegrationQualityRecord:
+        raw_adopted = data.get("advice_adopted_correctly")
+        if raw_adopted in (0, 1) and not isinstance(raw_adopted, bool):
+            raw_adopted = bool(raw_adopted)
+        raw_meta = data.get("metadata")
+        if raw_meta is None and "metadata_json" in data:
+            raw_meta = data.get("metadata_json")
+        return cls(
+            record_id=data.get("record_id") if data.get("record_id") is not None else data.get("id"),
+            advice_adopted_correctly=raw_adopted,
+            issue_catch_rate=data.get("issue_catch_rate"),
+            false_block_rate=data.get("false_block_rate"),
+            downstream_answer_quality_delta=data.get("downstream_answer_quality_delta"),
+            contention_impact_tax=data.get("contention_impact_tax"),
+            requester_role=data.get("requester_role"),
+            consult_role=data.get("consult_role"),
+            task_id=data.get("task_id"),
+            session_id=data.get("session_id"),
+            record_source=str(data.get("record_source") or "harness_schema"),
+            record_schema=str(
+                data.get("record_schema") or CONSULT_INTEGRATION_QUALITY_SCHEMA_ID
+            ),
+            event_id=data.get("event_id"),
+            skill=data.get("skill"),
+            metadata=raw_meta,
+            schema_version=int(data.get("schema_version") or SCHEMA_VERSION),
+            created_ts_utc=str(data.get("created_ts_utc") or _now_iso()),
+        )
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ConsultIntegrationQualityRecord:
+        return cls.from_dict(row)
+
+
 # ─── DDL ──────────────────────────────────────────────────────────────────────
 
 
@@ -345,6 +511,30 @@ CREATE TABLE IF NOT EXISTS working_state (
 );
 CREATE INDEX IF NOT EXISTS ws_lookup ON working_state(scope, owner, key, superseded);
 CREATE INDEX IF NOT EXISTS ws_state_id ON working_state(state_id);
+
+CREATE TABLE IF NOT EXISTS consult_integration_quality (
+  id INTEGER PRIMARY KEY,
+  event_id INTEGER,
+  task_id TEXT,
+  session_id TEXT,
+  requester_role TEXT,
+  consult_role TEXT,
+  skill TEXT,
+  advice_adopted_correctly INTEGER,
+  issue_catch_rate REAL,
+  false_block_rate REAL,
+  downstream_answer_quality_delta REAL,
+  contention_impact_tax REAL,
+  record_source TEXT NOT NULL DEFAULT 'harness_schema',
+  record_schema TEXT NOT NULL DEFAULT 'epyc.trace.consult_integration_quality.v1',
+  metadata_json TEXT,
+  schema_version INTEGER NOT NULL,
+  created_ts_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ciq_task ON consult_integration_quality(task_id);
+CREATE INDEX IF NOT EXISTS ciq_session ON consult_integration_quality(session_id);
+CREATE INDEX IF NOT EXISTS ciq_consult_role ON consult_integration_quality(consult_role);
+CREATE INDEX IF NOT EXISTS ciq_requester_role ON consult_integration_quality(requester_role);
 """
 
 
@@ -700,6 +890,338 @@ def set_working_state(conn: sqlite3.Connection, w: WorkingState) -> int:
     )
 
 
+def insert_consult_integration_quality(
+    conn: sqlite3.Connection, c: ConsultIntegrationQualityRecord
+) -> int:
+    """Insert a P4-1 ConsultIntegrationQualityRecord row and return its integer id."""
+    row_id = _insert(
+        conn,
+        "consult_integration_quality",
+        [
+            "event_id",
+            "task_id",
+            "session_id",
+            "requester_role",
+            "consult_role",
+            "skill",
+            "advice_adopted_correctly",
+            "issue_catch_rate",
+            "false_block_rate",
+            "downstream_answer_quality_delta",
+            "contention_impact_tax",
+            "record_source",
+            "record_schema",
+            "metadata_json",
+            "schema_version",
+            "created_ts_utc",
+        ],
+        [
+            c.event_id,
+            c.task_id,
+            c.session_id,
+            c.requester_role,
+            c.consult_role,
+            c.skill,
+            None if c.advice_adopted_correctly is None else int(c.advice_adopted_correctly),
+            c.issue_catch_rate,
+            c.false_block_rate,
+            c.downstream_answer_quality_delta,
+            c.contention_impact_tax,
+            c.record_source,
+            c.record_schema,
+            _jdump(c.metadata),
+            c.schema_version,
+            c.created_ts_utc,
+        ],
+    )
+    c.record_id = row_id
+    return row_id
+
+
+def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _resolve_consult_conn(
+    target: sqlite3.Connection | Path | str | None, *, write: bool
+) -> tuple[sqlite3.Connection | None, bool]:
+    if isinstance(target, sqlite3.Connection):
+        if write and not _has_table(target, "consult_integration_quality"):
+            ensure_harness_schema(target)
+        return target, False
+    if target is None:
+        from src.trace.store import DEFAULT_DB_PATH
+
+        path = DEFAULT_DB_PATH
+    else:
+        path = Path(target)
+    if write:
+        from src.trace.store import ensure_schema
+
+        return ensure_schema(path), True
+    if not path.exists():
+        return None, False
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    return conn, True
+
+
+def emit_consult_integration_quality(
+    target: sqlite3.Connection | Path | str | ConsultIntegrationQualityRecord | None = None,
+    record: ConsultIntegrationQualityRecord | None = None,
+    *,
+    advice_adopted_correctly: bool | None = None,
+    issue_catch_rate: float | None = None,
+    false_block_rate: float | None = None,
+    downstream_answer_quality_delta: float | None = None,
+    contention_impact_tax: float | None = None,
+    requester_role: str | None = None,
+    consult_role: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    event_id: int | None = None,
+    skill: str | None = None,
+    metadata: dict[str, Any] | str | None = None,
+    record_source: str = "harness_schema",
+    enabled: bool | None = None,
+) -> ConsultIntegrationQualityRecord | None:
+    """Emit a P4-1 consult integration-quality record into the canonical trace store.
+
+    Gated behind ``features().consult_integration_metrics`` (default ``False``).
+    When disabled, performs zero DB opens, zero schema writes, and zero inserts.
+    """
+    if isinstance(target, ConsultIntegrationQualityRecord) and record is None:
+        record = target
+        target = None
+
+    if enabled is None:
+        from src.features import features
+
+        is_enabled = bool(features().consult_integration_metrics)
+    else:
+        is_enabled = bool(enabled)
+    if not is_enabled:
+        return None
+
+    if record is None:
+        record = ConsultIntegrationQualityRecord(
+            advice_adopted_correctly=advice_adopted_correctly,
+            issue_catch_rate=issue_catch_rate,
+            false_block_rate=false_block_rate,
+            downstream_answer_quality_delta=downstream_answer_quality_delta,
+            contention_impact_tax=contention_impact_tax,
+            requester_role=requester_role,
+            consult_role=consult_role,
+            task_id=task_id,
+            session_id=session_id,
+            record_source=record_source,
+            event_id=event_id,
+            skill=skill,
+            metadata=metadata,
+        )
+
+    conn, owns = _resolve_consult_conn(target, write=True)
+    assert conn is not None
+    try:
+        row_id = insert_consult_integration_quality(conn, record)
+        row = conn.execute(
+            "SELECT * FROM consult_integration_quality WHERE id = ? LIMIT 1",
+            (row_id,),
+        ).fetchone()
+        if row is None:
+            return record
+        cols = [
+            d[0]
+            for d in conn.execute("SELECT * FROM consult_integration_quality LIMIT 0").description
+        ]
+        return ConsultIntegrationQualityRecord.from_row(dict(zip(cols, row)))
+    finally:
+        if owns:
+            conn.close()
+
+
+def query_consult_integration_quality(
+    target: sqlite3.Connection | Path | str | None = None,
+    *,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    requester_role: str | None = None,
+    consult_role: str | None = None,
+    skill: str | None = None,
+    limit: int | None = 100,
+    offset: int = 0,
+    order: str = "desc",
+) -> list[ConsultIntegrationQualityRecord]:
+    """Read-only query over persisted P4-1 consult integration-quality records."""
+    if order not in ("asc", "desc"):
+        raise ValueError(f"order must be 'asc' or 'desc', got {order!r}")
+    if offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset}")
+    if limit is not None and limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
+
+    conn, owns = _resolve_consult_conn(target, write=False)
+    if conn is None:
+        return []
+    try:
+        if not _has_table(conn, "consult_integration_quality"):
+            return []
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if requester_role is not None:
+            clauses.append("requester_role = ?")
+            params.append(requester_role)
+        if consult_role is not None:
+            clauses.append("consult_role = ?")
+            params.append(consult_role)
+        if skill is not None:
+            clauses.append("skill = ?")
+            params.append(skill)
+        sql = (
+            f"SELECT * FROM consult_integration_quality WHERE {' AND '.join(clauses)} "
+            f"ORDER BY id {'ASC' if order == 'asc' else 'DESC'}"
+        )
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+        elif offset:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(offset)
+        rows = conn.execute(sql, params).fetchall()
+        cols = [
+            d[0]
+            for d in conn.execute("SELECT * FROM consult_integration_quality LIMIT 0").description
+        ]
+        return [ConsultIntegrationQualityRecord.from_row(dict(zip(cols, row))) for row in rows]
+    finally:
+        if owns:
+            conn.close()
+
+
+def _mean_or_none(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return sum(values) / len(values)
+
+
+def _aggregate_consult_records(records: list[ConsultIntegrationQualityRecord]) -> dict[str, Any]:
+    adopted_vals = [
+        r.advice_adopted_correctly for r in records if r.advice_adopted_correctly is not None
+    ]
+    adopted_true = sum(1 for v in adopted_vals if v)
+    catch_vals = [r.issue_catch_rate for r in records if r.issue_catch_rate is not None]
+    false_block_vals = [r.false_block_rate for r in records if r.false_block_rate is not None]
+    quality_delta_vals = [
+        r.downstream_answer_quality_delta
+        for r in records
+        if r.downstream_answer_quality_delta is not None
+    ]
+    contention_vals = [
+        r.contention_impact_tax for r in records if r.contention_impact_tax is not None
+    ]
+    return {
+        "count": len(records),
+        "advice_adopted_correctly_count": len(adopted_vals),
+        "advice_adopted_correctly_true_count": adopted_true,
+        "advice_adopted_correctly_rate": (
+            adopted_true / len(adopted_vals) if adopted_vals else None
+        ),
+        "mean_issue_catch_rate": _mean_or_none(catch_vals),
+        "mean_false_block_rate": _mean_or_none(false_block_vals),
+        "mean_downstream_answer_quality_delta": _mean_or_none(quality_delta_vals),
+        "mean_contention_impact_tax": _mean_or_none(contention_vals),
+        "metric_counts": {
+            "advice_adopted_correctly": len(adopted_vals),
+            "issue_catch_rate": len(catch_vals),
+            "false_block_rate": len(false_block_vals),
+            "downstream_answer_quality_delta": len(quality_delta_vals),
+            "contention_impact_tax": len(contention_vals),
+        },
+    }
+
+
+def summarize_consult_integration_quality(
+    records_or_target: (
+        Iterable[ConsultIntegrationQualityRecord | Mapping[str, Any]]
+        | sqlite3.Connection
+        | Path
+        | str
+        | None
+    ) = None,
+    *,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    requester_role: str | None = None,
+    consult_role: str | None = None,
+    skill: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate P4-1 consult integration-quality metrics across records or a trace store."""
+    if records_or_target is None or isinstance(
+        records_or_target, (sqlite3.Connection, Path, str)
+    ):
+        records = query_consult_integration_quality(
+            records_or_target,
+            task_id=task_id,
+            session_id=session_id,
+            requester_role=requester_role,
+            consult_role=consult_role,
+            skill=skill,
+            limit=None,
+        )
+    else:
+        parsed: list[ConsultIntegrationQualityRecord] = []
+        for item in records_or_target:
+            rec = (
+                item
+                if isinstance(item, ConsultIntegrationQualityRecord)
+                else ConsultIntegrationQualityRecord.from_dict(item)
+            )
+            if task_id is not None and rec.task_id != task_id:
+                continue
+            if session_id is not None and rec.session_id != session_id:
+                continue
+            if requester_role is not None and rec.requester_role != requester_role:
+                continue
+            if consult_role is not None and rec.consult_role != consult_role:
+                continue
+            if skill is not None and rec.skill != skill:
+                continue
+            parsed.append(rec)
+        records = parsed
+
+    summary = _aggregate_consult_records(records)
+    by_consult_role: dict[str, list[ConsultIntegrationQualityRecord]] = {}
+    by_requester_role: dict[str, list[ConsultIntegrationQualityRecord]] = {}
+    for rec in records:
+        by_consult_role.setdefault(rec.consult_role or "unknown", []).append(rec)
+        by_requester_role.setdefault(rec.requester_role or "unknown", []).append(rec)
+
+    summary.update(
+        {
+            "record_schema": CONSULT_INTEGRATION_QUALITY_SCHEMA_ID,
+            "record_source": "harness_schema",
+            "by_consult_role": {
+                role: _aggregate_consult_records(group)
+                for role, group in sorted(by_consult_role.items())
+            },
+            "by_requester_role": {
+                role: _aggregate_consult_records(group)
+                for role, group in sorted(by_requester_role.items())
+            },
+        }
+    )
+    return summary
+
+
 # ─── retrieval helpers ───────────────────────────────────────────────────────────
 
 
@@ -878,5 +1400,6 @@ def table_counts(conn: sqlite3.Connection) -> dict[str, int]:
         "approval_record",
         "failure_case",
         "working_state",
+        "consult_integration_quality",
     ]
     return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}

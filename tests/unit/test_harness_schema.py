@@ -48,6 +48,7 @@ HARNESS_TABLES = {
     "approval_record",
     "failure_case",
     "working_state",
+    "consult_integration_quality",
 }
 
 
@@ -548,6 +549,7 @@ def test_cross_family_event_id_linkage(db_path: Path) -> None:
         "approval_record": 1,
         "failure_case": 1,
         "working_state": 0,
+        "consult_integration_quality": 0,
     }
     # The approval points at the signature, which points at the metrics.
     approval_row = conn.execute(

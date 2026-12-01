@@ -53,6 +53,7 @@ flags:
   autopilot_planner_numeric_tell: baseline
   autopilot_proxy_check_enforce: baseline
   autopilot_rlvr_verifiers: baseline
+  autopilot_rubric_judge_validity_gate: baseline
   autopilot_speed_physical_bound: baseline
   barter_slot_valuation: baseline
   batch_edit_mode: baseline
@@ -69,6 +70,7 @@ flags:
   codemode_stubs: baseline
   compaction_failed_action_ledger: baseline
   compaction_shadow: baseline
+  consult_integration_metrics: baseline
   content_cache: baseline
   context_arm_ab: baseline
   context_compression: baseline

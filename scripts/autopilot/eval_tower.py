@@ -4422,6 +4422,45 @@ def _configured_rubric_judge_roles() -> list[str]:
     return [role.strip() for role in raw.split(",") if role.strip()]
 
 
+def _rubric_judge_validity_gate_enabled() -> bool:
+    try:
+        from src.flag_env import flag_env
+
+        raw = str(flag_env().get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", "")).strip().lower()
+    except Exception:
+        raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _filter_validated_rubric_judge_roles(
+    roles: list[str],
+    *,
+    quality_axis_enabled: bool = True,
+) -> tuple[list[str], str]:
+    """EV-16 (S3-EV-02): fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES."""
+    if not roles or not _rubric_judge_validity_gate_enabled():
+        return roles, "validity_gate_disabled"
+    try:
+        from scripts.benchmark.ev16_rubric_judge_validity import evaluate_rubric_judge_validity
+    except ImportError:
+        from ev16_rubric_judge_validity import evaluate_rubric_judge_validity  # type: ignore[import-not-found]
+
+    receipt_path = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_RECEIPT", "").strip() or None
+    decision = evaluate_rubric_judge_validity(
+        judge_roles=roles,
+        receipt=receipt_path,
+        quality_axis_enabled=quality_axis_enabled,
+    )
+    if not decision.allowed:
+        log.warning(
+            "EV-16 fail-closed refusal for AUTOPILOT_RUBRIC_JUDGE_ROLES=%r: %s",
+            roles,
+            decision.reason,
+        )
+        return [], decision.reason
+    return list(decision.validated_roles), decision.reason
+
+
 def _rubric_judge_timeout_s(default_timeout: int) -> int:
     raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_TIMEOUT_S", "").strip()
     if not raw:
@@ -5079,6 +5118,12 @@ class EvalTower:
             tool_events=tool_events,
         )
         judge_roles = _configured_rubric_judge_roles()
+        if not judge_roles:
+            return fallback, "heuristic_fallback"
+        judge_roles, _validity_reason = _filter_validated_rubric_judge_roles(
+            judge_roles,
+            quality_axis_enabled=True,
+        )
         if not judge_roles:
             return fallback, "heuristic_fallback"
 

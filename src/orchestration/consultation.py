@@ -320,3 +320,43 @@ def consult(
             primitives=primitives,
         )
     return advisory, stats
+
+
+def record_consult_integration_quality(
+    *,
+    requester_role: str | None = None,
+    consult_role: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    skill: str | None = None,
+    advice_adopted_correctly: bool | None = None,
+    issue_catch_rate: float | None = None,
+    false_block_rate: float | None = None,
+    downstream_answer_quality_delta: float | None = None,
+    contention_impact_tax: float | None = None,
+    event_id: int | None = None,
+    metadata: dict[str, Any] | None = None,
+    target: Any = None,
+):
+    """P4-1 helper: emit consult integration-quality telemetry to the harness trace store.
+
+    Inert (zero writes) unless ``features().consult_integration_metrics`` is True.
+    Never writes to MemRL reward heads (P4-2 stays untouched).
+    """
+    from src.trace.harness_schema import emit_consult_integration_quality
+
+    return emit_consult_integration_quality(
+        target,
+        advice_adopted_correctly=advice_adopted_correctly,
+        issue_catch_rate=issue_catch_rate,
+        false_block_rate=false_block_rate,
+        downstream_answer_quality_delta=downstream_answer_quality_delta,
+        contention_impact_tax=contention_impact_tax,
+        requester_role=requester_role,
+        consult_role=consult_role,
+        task_id=task_id,
+        session_id=session_id,
+        event_id=event_id,
+        skill=skill,
+        metadata=metadata,
+    )
