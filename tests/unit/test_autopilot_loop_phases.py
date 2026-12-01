@@ -721,3 +721,21 @@ def test_patched_gate_env_global_is_what_attestation_reads(monkeypatch) -> None:
     payload = autopilot._startup_attestation_payload()
     assert payload["missing_or_mismatch"]["LOOP82_TEST_KEY"] == {"expected": "on", "actual": ""}
     assert "LOOP82_TEST_KEY" in payload["gate_env"]
+
+
+# ── B1-19: dead definitions stay removed ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_pool_total_question_count",
+        "SYSTEM_CARD_PATH",
+        "_read_baseline_yaml",
+        "invoke_controller",
+        "_invoke_controller_impl",
+        "_canonical_action",
+    ],
+)
+def test_dead_definitions_are_gone(name: str) -> None:
+    assert name not in autopilot.__dict__

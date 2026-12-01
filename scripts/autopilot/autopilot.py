@@ -146,7 +146,7 @@ from phase_status import (
 
 # 2026-05-22 Tranche-5 refactor — extracted modules. Public names re-imported below.
 import controller_io
-from controller_io import PLANNER_ARCHIVE_PATH, invoke_controller as _invoke_controller_impl
+from controller_io import PLANNER_ARCHIVE_PATH
 from run_manifest import build_run_manifest, manifest_drift_reasons
 import harness_layers
 import rejected_mutation_ledger
@@ -211,7 +211,6 @@ from src.autopilot_core.action_identity import (
     INFRA_REGIME_DIGEST_KEY,
     SERVED_CONTENT_KEY,
     action_config_identity,
-    canonical_action,
     config_fingerprint,
     row_config_identity,
     served_content_files,
@@ -315,7 +314,6 @@ if TYPE_CHECKING:
 
 _EPHEMERAL_ACTION_KEYS = EPHEMERAL_ACTION_KEYS
 _action_signature = action_signature
-_canonical_action = canonical_action
 _config_fingerprint = config_fingerprint
 
 STATE_PATH = ORCH_ROOT / "orchestration" / "autopilot_state.json"
@@ -1321,12 +1319,6 @@ def _pool_question_count_summary() -> tuple[int | None, dict[int, int]]:
         }
         return total, tier_counts
     return None, {}
-
-
-def _pool_total_question_count() -> int | None:
-    """Return the question-pool size from metadata or cached per-tier scan."""
-    total, _tier_counts = _pool_question_count_summary()
-    return total
 
 
 def _eval_question_results(entry: JournalEntry) -> list[dict[str, Any]]:
@@ -6260,7 +6252,6 @@ def _autopilot_logging_handlers(
 # ── Controller Prompt Template ───────────────────────────────────
 
 CONSTITUTION_PATH = SCRIPT_DIR / "constitution.md"
-# B4-14: SYSTEM_CARD_PATH removed (unused; live controller renders system card dynamically).
 STACK_PRIORS_PATH = ORCH_ROOT / "orchestration" / "derived" / "stack_priors.yaml"
 REPO_READINESS_PICKUP_ENV = "AUTOPILOT_REPO_READINESS_PICKUP"
 STARTUP_ATTESTATION_PATHS = (
@@ -8955,21 +8946,6 @@ def _query_slot_memory() -> str:
     if not lines:
         return "  (no slot data returned; slot_compact has no target)"
     return "\n".join(lines)
-
-
-# ── Claude CLI Controller ────────────────────────────────────────
-# Controller invocation, action extraction, and AP-9 single-variable
-# validation moved to controller_io.py (2026-05-22 refactor). Wrapper below
-# preserves the original cwd=ORCH_ROOT semantics.
-
-
-def invoke_controller(
-    prompt: str,
-    session_id: str | None = None,
-    timeout: int = 300,
-) -> tuple[str, str | None]:
-    """Invoke Claude CLI for meta-reasoning."""
-    return _invoke_controller_impl(prompt, session_id=session_id, timeout=timeout, cwd=ORCH_ROOT)
 
 
 # ── Action Dispatch (moved to actions.py, 2026-05-22 refactor) ──
@@ -13495,13 +13471,6 @@ def cmd_peaf(args: argparse.Namespace) -> None:
         )
     else:
         print("  → keep collecting.")
-
-
-def _read_baseline_yaml(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    data = yaml.safe_load(path.read_text())
-    return data if isinstance(data, dict) else {}
 
 
 def _drop_top_level_yaml_block(text: str, key: str) -> str:
