@@ -1128,9 +1128,184 @@ def _sampling_metadata(sampling_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {"sampling": dict(sorted(sampling_kwargs.items()))}
 
 
-def _repl_token_contract_metadata(request: OpenAIChatRequest) -> dict[str, Any]:
-    """Report the legacy outer-turn limits, which are not a request budget."""
+_REPL_PER_CALL_CEILING = 1024
+_REPL_SAFETY_MAX_TURNS = 5
+
+
+def _explicit_repl_max_tokens_enabled() -> bool:
+    """Return True when HS-OD-4 explicit cumulative REPL token-budget contract is on."""
+    from src.features import features as _features
+
+    return bool(getattr(_features(), "explicit_repl_max_tokens_contract", False))
+
+
+def _read_known_completion_tokens(primitives: Any) -> int | None:
+    """Return confirmed cumulative completion tokens for this request, or None if unknown.
+
+    Per HS-OD-4 Option A, absent, partial, pending, censored, or ``unknown`` usage
+    never collapses to zero so unknown accounting cannot authorize extra turns or
+    falsely report budget exhaustion.
+    """
+    getter = getattr(primitives, "get_request_usage", None)
+    if not callable(getter):
+        return None
+    summary = getter()
+    if not isinstance(summary, dict):
+        return None
+    if summary.get("usage_status") == "unknown":
+        return None
+    calls = summary.get("calls")
+    if isinstance(calls, list):
+        if not calls:
+            return None
+        for call in calls:
+            if not isinstance(call, dict):
+                return None
+            if call.get("pending") or call.get("censored"):
+                return None
+            if _token_count(call.get("completion_tokens")) is None:
+                return None
+    return _token_count(summary.get("completion_tokens"))
+
+
+@dataclass
+class _ReplBudgetState:
+    """Per-request model-generation token budget tracker for default text REPL mode."""
+
+    total_budget: int
+    explicit_contract: bool
+    max_turns: int
+    initial_n_tokens: int
+    per_turn_n_tokens: list[int]
+    turns_executed: int = 0
+    consumed_tokens: int | None = None
+    remaining_tokens: int | None = None
+    status: str = "legacy"
+
+    @classmethod
+    def for_request(
+        cls, request: OpenAIChatRequest, *, explicit_contract: bool
+    ) -> "_ReplBudgetState":
+        if not explicit_contract:
+            max_turns = request.max_tokens // 500 if request.max_tokens else 3
+            max_turns = min(max(max_turns, 1), 5)
+            return cls(
+                total_budget=int(request.max_tokens),
+                explicit_contract=False,
+                max_turns=max_turns,
+                initial_n_tokens=_REPL_PER_CALL_CEILING,
+                per_turn_n_tokens=[],
+                status="legacy",
+            )
+        total_budget = int(request.max_tokens)
+        initial_n_tokens = min(total_budget, _REPL_PER_CALL_CEILING)
+        return cls(
+            total_budget=total_budget,
+            explicit_contract=True,
+            max_turns=_REPL_SAFETY_MAX_TURNS,
+            initial_n_tokens=initial_n_tokens,
+            per_turn_n_tokens=[],
+            remaining_tokens=total_budget,
+            status="within_budget",
+        )
+
+    def next_call_n_tokens(self, primitives: Any) -> tuple[int | None, str | None]:
+        """Return ``(n_tokens, stop_reason)`` for the next outer REPL generation call."""
+        if not self.explicit_contract:
+            self.per_turn_n_tokens.append(_REPL_PER_CALL_CEILING)
+            return _REPL_PER_CALL_CEILING, None
+
+        if self.turns_executed == 0:
+            known = _read_known_completion_tokens(primitives)
+            if known is not None:
+                self.consumed_tokens = known
+                remaining = self.total_budget - known
+                self.remaining_tokens = max(0, remaining)
+                if remaining <= 0:
+                    self.status = "exhausted"
+                    return None, "length"
+                n_tokens = min(remaining, _REPL_PER_CALL_CEILING)
+            else:
+                n_tokens = self.initial_n_tokens
+            self.per_turn_n_tokens.append(n_tokens)
+            return n_tokens, None
+
+        known = _read_known_completion_tokens(primitives)
+        if known is None:
+            self.remaining_tokens = None
+            self.status = "unknown_usage"
+            return None, "unknown_usage"
+
+        self.consumed_tokens = known
+        remaining = self.total_budget - known
+        self.remaining_tokens = max(0, remaining)
+        if remaining <= 0:
+            self.status = "exhausted"
+            return None, "length"
+        n_tokens = min(remaining, _REPL_PER_CALL_CEILING)
+        self.per_turn_n_tokens.append(n_tokens)
+        return n_tokens, None
+
+    def settle_after_turn(self, primitives: Any, *, is_final: bool) -> str:
+        """Update post-turn accounting and return the resulting ``finish_reason``."""
+        self.turns_executed += 1
+        if not self.explicit_contract:
+            return "stop"
+
+        known = _read_known_completion_tokens(primitives)
+        if known is not None:
+            self.consumed_tokens = known
+            self.remaining_tokens = max(0, self.total_budget - known)
+        else:
+            self.remaining_tokens = None
+
+        if is_final:
+            self.status = "answered"
+            return "stop"
+        if known is None:
+            self.status = "unknown_usage"
+            return "stop"
+        if self.remaining_tokens == 0:
+            self.status = "exhausted"
+            return "length"
+        if self.turns_executed >= self.max_turns:
+            self.status = "max_turns_reached"
+        else:
+            self.status = "within_budget"
+        return "stop"
+
+
+def _repl_token_contract_metadata(
+    request: OpenAIChatRequest,
+    *,
+    budget_state: _ReplBudgetState | None = None,
+) -> dict[str, Any]:
+    """Report outer-turn token limits (legacy turn-count vs explicit HS-OD-4 budget)."""
     explicit = "max_tokens" in request.model_fields_set
+    if budget_state is not None and budget_state.explicit_contract:
+        effective_n_tokens = budget_state.initial_n_tokens
+        semantics = "cumulative_generation_budget"
+        return {
+            "max_tokens_semantics": semantics,
+            "effective_n_tokens": effective_n_tokens,
+            "max_turns": budget_state.max_turns,
+            "token_budget": {
+                "requested": request.max_tokens if explicit else None,
+                "effective_value": request.max_tokens,
+                "effective_source": "request" if explicit else "schema_default",
+                "interpretation": semantics,
+                "max_tokens_semantics": semantics,
+                "effective_n_tokens": effective_n_tokens,
+                "max_turns": budget_state.max_turns,
+                "per_outer_generation_limit": _REPL_PER_CALL_CEILING,
+                "total_generation_limit": request.max_tokens,
+                "turns_executed": budget_state.turns_executed,
+                "per_turn_n_tokens": list(budget_state.per_turn_n_tokens),
+                "consumed_tokens": budget_state.consumed_tokens,
+                "remaining_tokens": budget_state.remaining_tokens,
+                "budget_status": budget_state.status,
+            },
+        }
     return {"token_budget": {
         "requested": request.max_tokens if explicit else None,
         "effective_value": request.max_tokens,
@@ -1904,6 +2079,7 @@ async def openai_chat_completions(
             else:
                 # Real orchestration with streaming
                 repl_for_metadata: REPLEnvironment | None = None
+                repl_budget_state: _ReplBudgetState | None = None
                 if primitives is None:
                     # Mirrors the 503 the non-streaming path raises for the same
                     # condition. This previously streamed the message as assistant
@@ -2129,12 +2305,23 @@ async def openai_chat_completions(
                             **_repl_memrl_kwargs(state),
                         )
                         repl_for_metadata = repl
+                        repl_budget_state = _ReplBudgetState.for_request(
+                            request,
+                            explicit_contract=_explicit_repl_max_tokens_enabled(),
+                        )
 
                         # Run orchestration loop (simplified for streaming)
-                        max_turns = request.max_tokens // 500 if request.max_tokens else 3
-                        max_turns = min(max(max_turns, 1), 5)
+                        max_turns = repl_budget_state.max_turns
 
                         for turn in range(max_turns):
+                            call_n_tokens, stop_reason = repl_budget_state.next_call_n_tokens(
+                                primitives
+                            )
+                            if call_n_tokens is None:
+                                if stop_reason == "length":
+                                    finish_reason = "length"
+                                break
+
                             repl_state = repl.get_state()
                             root_prompt = build_root_lm_prompt(
                                 state=repl_state,
@@ -2148,7 +2335,7 @@ async def openai_chat_completions(
                                 code = primitives.llm_call(
                                     root_prompt,
                                     role=role,
-                                    n_tokens=1024,
+                                    n_tokens=call_n_tokens,
                                     **sampling_kwargs,
                                 )
                                 _raise_admission_denied_text(code)
@@ -2207,15 +2394,23 @@ async def openai_chat_completions(
 
                             # Execute in REPL
                             result = _execute_repl_turn(repl, code)
+                            turn_finish = repl_budget_state.settle_after_turn(
+                                primitives, is_final=bool(result.is_final)
+                            )
 
                             if result.is_final:
                                 response_text = result.final_answer or ""
                                 # RI-23: the reasoning of the turn that answered.
                                 response_reasoning = turn_reasoning
                                 repl_final_answered = True
+                                finish_reason = "stop"
                                 break
                             elif result.output:
                                 response_text = result.output
+
+                            if turn_finish == "length":
+                                finish_reason = "length"
+                                break
                         else:
                             # Max turns reached
                             response_text = response_text or f"[Completed {max_turns} turns]"
@@ -2345,7 +2540,12 @@ async def openai_chat_completions(
                     meta["repl_disabled"] = True
                 meta.update(_sampling_metadata(sampling_kwargs))
                 if locals().get("repl_for_metadata") is not None:
-                    meta.update(_repl_token_contract_metadata(request))
+                    meta.update(
+                        _repl_token_contract_metadata(
+                            request,
+                            budget_state=locals().get("repl_budget_state"),
+                        )
+                    )
                 if client_mode and use_real_mode:
                     _apply_client_tool_contract_metadata(meta, client_tool_calls)
                 else:
@@ -2455,9 +2655,11 @@ async def openai_chat_completions(
                 # Mock mode fallback
                 response_text = f"[MOCK] Processed via {role}: {prompt[:100]}..."
                 repl_for_metadata = None
+                repl_budget_state = None
             else:
                 # Real orchestration
                 repl_for_metadata = None
+                repl_budget_state = None
                 try:
                     if primitives is None:
                         raise HTTPException(
@@ -2524,12 +2726,23 @@ async def openai_chat_completions(
                             **_repl_memrl_kwargs(state),
                         )
                         repl_for_metadata = repl
+                        repl_budget_state = _ReplBudgetState.for_request(
+                            request,
+                            explicit_contract=_explicit_repl_max_tokens_enabled(),
+                        )
 
-                        max_turns = request.max_tokens // 500 if request.max_tokens else 3
-                        max_turns = min(max(max_turns, 1), 5)
+                        max_turns = repl_budget_state.max_turns
 
                         response_text = ""
                         for turn in range(max_turns):
+                            call_n_tokens, stop_reason = repl_budget_state.next_call_n_tokens(
+                                primitives
+                            )
+                            if call_n_tokens is None:
+                                if stop_reason == "length":
+                                    finish_reason = "length"
+                                break
+
                             repl_state = repl.get_state()
                             root_prompt = build_root_lm_prompt(
                                 state=repl_state,
@@ -2542,7 +2755,7 @@ async def openai_chat_completions(
                             code = primitives.llm_call(
                                 root_prompt,
                                 role=role,
-                                n_tokens=1024,
+                                n_tokens=call_n_tokens,
                                 **sampling_kwargs,
                             )
                             _raise_admission_denied_text(code)
@@ -2560,15 +2773,23 @@ async def openai_chat_completions(
                             code = auto_wrap_final(code)
 
                             result = _execute_repl_turn(repl, code)
+                            turn_finish = repl_budget_state.settle_after_turn(
+                                primitives, is_final=bool(result.is_final)
+                            )
 
                             if result.is_final:
                                 response_text = result.final_answer or ""
                                 # RI-23: the reasoning of the turn that answered.
                                 response_reasoning = turn_reasoning
                                 repl_final_answered = True
+                                finish_reason = "stop"
                                 break
                             elif result.output:
                                 response_text = result.output
+
+                            if turn_finish == "length":
+                                finish_reason = "length"
+                                break
 
                     # TE-1: /chat's post-answer escalation hooks (flag v1_escalation).
                     if escalation_plan is not None and escalation_plan.enabled:
@@ -2659,7 +2880,12 @@ async def openai_chat_completions(
                 **_sampling_metadata(sampling_kwargs),
             }
             if repl_for_metadata is not None:
-                response_meta.update(_repl_token_contract_metadata(request))
+                response_meta.update(
+                    _repl_token_contract_metadata(
+                        request,
+                        budget_state=repl_budget_state,
+                    )
+                )
             if client_mode and use_real_mode:
                 _apply_client_tool_contract_metadata(response_meta, client_tool_calls)
             else:

@@ -84,6 +84,7 @@ flags:
   eval_batch_serving: baseline
   exec_containment: baseline
   exec_write_flags: baseline
+  explicit_repl_max_tokens_contract: baseline
   final_schema_validation: baseline
   generalized_interrupts: baseline
   generation_monitor: baseline

@@ -564,6 +564,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # sigmoid(v_model^T W v_prompt + b) over compiled model descriptors and normalized prompt
     # features/embeddings for cold-start model routing. Default OFF in test and prod.
     FeatureSpec("dar4_bilinear_predictor", False, False, "DAR4_BILINEAR_PREDICTOR", "DAR-4: descriptor-conditioned bilinear predictor Q(prompt, model) over compiled model descriptors and normalized prompt features/embeddings (default off)"),
+    # HS-OD-4 (2026-12-01): make request.max_tokens an explicit cumulative model-generation
+    # token budget in default text REPL mode (per-call ceiling 1024, independent 5-turn safety
+    # ceiling, fail-closed on unknown usage, explicit token_budget metadata). Default OFF in
+    # test and prod; off = 100% unchanged legacy turn-count mapping & 1024-token REPL calls.
+    FeatureSpec("explicit_repl_max_tokens_contract", False, False, "EXPLICIT_REPL_MAX_TOKENS_CONTRACT", "HS-OD-4: enforce request.max_tokens as cumulative model-generation budget in default text REPL mode with explicit contract metadata (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1161,6 +1166,7 @@ class Features:
     repl_explicit_egress_bounds: bool = False  # D-i: explicit per-channel bounds across KERNEL_EGRESS_CHANNELS (default off)
     opt_in_final_expr_render: bool = False  # D-i: opt-in auto-rendering of REPL cell final expression (default off)
     dar4_bilinear_predictor: bool = False  # DAR-4: descriptor-conditioned bilinear Q(prompt, model) predictor (default off)
+    explicit_repl_max_tokens_contract: bool = False  # HS-OD-4: cumulative request.max_tokens budget + explicit metadata in default text REPL mode (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
