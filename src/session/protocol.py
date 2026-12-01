@@ -65,6 +65,7 @@ CHECKPOINT_RESTORE_OPTIONAL_FIELDS = (
     "pickled_globals",
     "code_log",
     "code_log_metrics",
+    "handle_store",
 )
 
 
@@ -112,6 +113,8 @@ def normalize_checkpoint_for_repl_restore(
     normalized.setdefault("pickled_globals", {})
     normalized.setdefault("code_log", [])
     normalized.setdefault("code_log_metrics", {})
+    if normalized.get("handle_store") is None:
+        normalized.pop("handle_store", None)
 
     missing_required = [
         key for key in CHECKPOINT_RESTORE_REQUIRED_FIELDS

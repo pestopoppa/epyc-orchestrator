@@ -727,6 +727,13 @@ async def _execute_repl_body(
         # it, so a preamble placed only there never reached the model.
         root_prompt = f"{root_prompt}\n\n{_schema_preamble}"
 
+    _cache_affinity_bonus = 0.0
+    if _get_features().cache_affinity_session_stickiness:
+        _router = getattr(state, "hybrid_router", None)
+        _meta = getattr(_router, "last_decision_meta", None) if _router is not None else None
+        if isinstance(_meta, dict):
+            _cache_affinity_bonus = float(_meta.get("cache_affinity_bonus", 0.0) or 0.0)
+
     task_state = TaskState(
         task_id=task_id,
         prompt=root_prompt,
@@ -739,6 +746,7 @@ async def _execute_repl_body(
         tool_required=routing.tool_required,
         tool_hint=routing.tool_hint,
         difficulty_band=routing.difficulty_band,
+        cache_affinity_bonus=_cache_affinity_bonus,
     )
     # UFH14-B1 F2: wall-time forced-answer point (None unless repl_answer_force
     # is on and the request has a deadline).
@@ -1083,6 +1091,12 @@ async def _execute_repl_body(
             session = session_store.get_session(session_id)
             if session:
                 repl_checkpoint = repl.checkpoint()
+                raw_handle_store = repl_checkpoint.get("handle_store")
+                handle_store = (
+                    {str(k): str(v) for k, v in raw_handle_store.items()}
+                    if isinstance(raw_handle_store, dict)
+                    else None
+                )
                 checkpoint = Checkpoint(
                     id=str(uuid.uuid4()),
                     session_id=session_id,
@@ -1099,6 +1113,7 @@ async def _execute_repl_body(
                     skipped_user_globals=repl_checkpoint.get("skipped_user_globals", []),
                     code_log=list(repl_checkpoint.get("code_log", []) or []),
                     code_log_metrics=dict(repl_checkpoint.get("code_log_metrics", {}) or {}),
+                    handle_store=handle_store,
                     protocol_version=1,
                 )
                 if session_lease is not None:

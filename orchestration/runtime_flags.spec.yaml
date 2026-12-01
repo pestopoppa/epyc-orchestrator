@@ -61,6 +61,7 @@ flags:
   batch_edit_mode: baseline
   binding_routing: baseline
   broker_v6_kernel_floor: baseline
+  cache_affinity_session_stickiness: baseline
   caching: baseline
   cascading_tool_policy: baseline
   chat_finish_reason: baseline

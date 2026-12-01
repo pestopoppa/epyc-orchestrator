@@ -221,6 +221,23 @@ def _json_col(row: Any, name: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _optional_json_dict_col(row: Any, name: str) -> dict[str, str] | None:
+    """Read an optional JSON dict column where SQL NULL means absent (None)."""
+    try:
+        raw = row[name]
+    except (IndexError, KeyError):
+        return None
+    if raw is None or raw == "":
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    return {str(k): str(v) for k, v in value.items()}
+
+
 def _json_list_col(row: Any, name: str) -> list:
     """Read a JSON list column, tolerating rows from before the column existed."""
     try:
@@ -435,7 +452,8 @@ class SQLiteSessionStore(BaseSessionStore):
                     skipped_user_globals TEXT DEFAULT '[]',
                     pickled_globals TEXT DEFAULT '{}',
                     code_log TEXT DEFAULT '[]',
-                    code_log_metrics TEXT DEFAULT '{}'
+                    code_log_metrics TEXT DEFAULT '{}',
+                    handle_store TEXT DEFAULT NULL
                 )
             """)
 
@@ -549,6 +567,8 @@ class SQLiteSessionStore(BaseSessionStore):
             conn.execute("ALTER TABLE checkpoints ADD COLUMN code_log TEXT DEFAULT '[]'")
         if "code_log_metrics" not in columns:
             conn.execute("ALTER TABLE checkpoints ADD COLUMN code_log_metrics TEXT DEFAULT '{}'")
+        if "handle_store" not in columns:
+            conn.execute("ALTER TABLE checkpoints ADD COLUMN handle_store TEXT DEFAULT NULL")
 
         msg_columns = {
             (row["name"] if isinstance(row, sqlite3.Row) else row[1])
@@ -2012,8 +2032,8 @@ class SQLiteSessionStore(BaseSessionStore):
                     id, session_id, created_at, context_hash, artifacts,
                     execution_count, exploration_calls, message_count, trigger,
                     user_globals, variable_lineage, skipped_user_globals,
-                    pickled_globals, code_log, code_log_metrics
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pickled_globals, code_log, code_log_metrics, handle_store
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     checkpoint.id,
@@ -2031,6 +2051,11 @@ class SQLiteSessionStore(BaseSessionStore):
                     json.dumps(checkpoint.pickled_globals),
                     json.dumps(checkpoint.code_log),
                     json.dumps(checkpoint.code_log_metrics),
+                    (
+                        json.dumps(checkpoint.handle_store)
+                        if checkpoint.handle_store is not None
+                        else None
+                    ),
                 ),
             )
             conn.execute(
@@ -2174,6 +2199,7 @@ class SQLiteSessionStore(BaseSessionStore):
             pickled_globals=_json_col(row, "pickled_globals"),
             code_log=_json_list_col(row, "code_log"),
             code_log_metrics=_json_col(row, "code_log_metrics"),
+            handle_store=_optional_json_dict_col(row, "handle_store"),
         )
 
     def get_latest_checkpoint(self, session_id: str) -> Checkpoint | None:

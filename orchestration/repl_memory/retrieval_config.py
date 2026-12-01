@@ -52,7 +52,9 @@ class RetrievalResult:
     failure_penalty: float = 0.0  # Risk score from failure graph (0-1)
     hypothesis_confidence: float = 1.0  # Confidence from hypothesis graph (0-1)
     adjusted_score: float = 0.0  # Final score after graph adjustments
-    cache_affinity: float = 0.0  # Bonus for warm KV cache on same role (0-0.15)
+    cache_affinity: float = 0.0  # Bonus for warm KV cache on physical (server_url, slot_id) (0.0 when disabled/weight=0)
+    cold_reprefill_tokens: int = 0  # Estimated cold re-prefill tokens if switched off warm (server_url, slot_id)
+    cache_affinity_server_key: str = ""  # Canonical "server_url#slot_id" affinity key
     warnings: List[str] = field(default_factory=list)  # Low-confidence warnings
 
 
@@ -105,6 +107,17 @@ class RetrievalConfig:
     warm_probability_miss: float = field(default_factory=lambda: _retr_cfg().warm_probability_miss)
     warm_cost_fallback_s: float = field(default_factory=lambda: _retr_cfg().warm_cost_fallback_s)
     cold_cost_fallback_s: float = field(default_factory=lambda: _retr_cfg().cold_cost_fallback_s)
+    # TD-33 physical (server_url, slot_id) cache-affinity + stickiness (reward weights default 0.0)
+    cache_affinity_weight: float = field(default_factory=lambda: _retr_cfg().cache_affinity_weight)
+    cold_reprefill_penalty_weight: float = field(
+        default_factory=lambda: _retr_cfg().cold_reprefill_penalty_weight
+    )
+    stickiness_escalation_threshold: float = field(
+        default_factory=lambda: _retr_cfg().stickiness_escalation_threshold
+    )
+    cold_reprefill_reference_tokens: int = field(
+        default_factory=lambda: _retr_cfg().cold_reprefill_reference_tokens
+    )
 
 
 @dataclass

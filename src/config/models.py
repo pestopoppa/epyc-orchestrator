@@ -1461,6 +1461,12 @@ class MemRLRetrievalConfigData:
     warm_probability_miss: float = 0.2
     warm_cost_fallback_s: float = 1.0
     cold_cost_fallback_s: float = 3.0
+    # TD-33: physical (server_url, slot_id) cache-affinity + stickiness knobs.
+    # Reward weights MUST land at 0.0 (live reward changes are human-only era decisions).
+    cache_affinity_weight: float = 0.0
+    cold_reprefill_penalty_weight: float = 0.0
+    stickiness_escalation_threshold: float = 0.15
+    cold_reprefill_reference_tokens: int = 8192
 
 
 @dataclass

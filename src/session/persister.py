@@ -207,6 +207,13 @@ class SessionPersister:
                 )
                 skipped_user_globals.extend(evicted_user_globals)
 
+        raw_handle_store = repl_checkpoint.get("handle_store")
+        handle_store = (
+            {str(k): str(v) for k, v in raw_handle_store.items()}
+            if isinstance(raw_handle_store, dict)
+            else None
+        )
+
         checkpoint = Checkpoint(
             id=str(uuid.uuid4()),
             session_id=self.session_id,
@@ -223,6 +230,7 @@ class SessionPersister:
             skipped_user_globals=skipped_user_globals,
             code_log=list(repl_checkpoint.get("code_log", []) or []),
             code_log_metrics=dict(repl_checkpoint.get("code_log_metrics", {}) or {}),
+            handle_store=handle_store,
         )
 
         # Save to store

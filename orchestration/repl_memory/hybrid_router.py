@@ -305,6 +305,24 @@ class HybridRouter:
             logger.debug("URE-1 uncertainty shadow hook failed", exc_info=True)
         try:
             from src.features import features as _features
+            if _features().cache_affinity_session_stickiness:
+                self._merge_decision_meta(
+                    {
+                        "cache_affinity_bonus": round(
+                            float(getattr(top[0], "cache_affinity", 0.0)), 6
+                        ) if top else 0.0,
+                        "cold_reprefill_tokens": int(
+                            getattr(top[0], "cold_reprefill_tokens", 0)
+                        ) if top else 0,
+                        "cache_affinity_server_key": str(
+                            getattr(top[0], "cache_affinity_server_key", "")
+                        ) if top else "",
+                    }
+                )
+        except Exception:
+            logger.debug("TD-33 cache affinity meta hook failed", exc_info=True)
+        try:
+            from src.features import features as _features
             if _features().ure_uncertainty_escalation:
                 from src.routing.uncertainty_escalation import assess_routing_uncertainty
                 self._set_decision_meta_field(
@@ -313,6 +331,33 @@ class HybridRouter:
                 )
         except Exception:
             logger.debug("URE-1 uncertainty escalation shadow hook failed", exc_info=True)
+
+    def apply_session_stickiness(
+        self,
+        stickiness_state: Any,
+        candidate_role: str,
+        *,
+        quality_gap: float = 0.0,
+        prompt_tokens: int = 0,
+        server_urls: Optional[Dict[str, str]] = None,
+        candidate_slot_id: int = 0,
+    ) -> Any:
+        """Apply TD-33 session-stickiness hysteresis using retriever config knobs."""
+        from src.routing.cache_affinity import evaluate_session_stickiness
+
+        cfg = getattr(self.retriever, "config", None)
+        return evaluate_session_stickiness(
+            stickiness_state,
+            candidate_role,
+            quality_gap=quality_gap,
+            prompt_tokens=prompt_tokens,
+            server_urls=server_urls or getattr(self.retriever, "_server_urls", None),
+            candidate_slot_id=candidate_slot_id,
+            escalation_threshold=float(getattr(cfg, "stickiness_escalation_threshold", 0.15)),
+            cache_affinity_weight=float(getattr(cfg, "cache_affinity_weight", 0.0)),
+            cold_reprefill_penalty_weight=float(getattr(cfg, "cold_reprefill_penalty_weight", 0.0)),
+            reference_tokens=int(getattr(cfg, "cold_reprefill_reference_tokens", 8192)),
+        )
 
     def _get_adaptive_graph_weight(self) -> float:
         """Compute adaptive blend weight based on episodic store size.

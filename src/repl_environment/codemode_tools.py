@@ -22,7 +22,6 @@ so with no flag set nothing here is installed and the REPL globals are byte-iden
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -256,7 +255,28 @@ class HandleStore:
         return dict(self._data)
 
     def restore(self, snap: Mapping[str, str] | None) -> None:
-        self._data, self._staged = dict(snap or {}), {}
+        if snap is None:
+            self._data, self._staged = {}, {}
+            return
+        validated: dict[str, str] = {}
+        total = 0
+        for name, raw in snap.items():
+            if not isinstance(name, str) or not _NAME.match(name):
+                raise ValueError("handle name must match [A-Za-z_][A-Za-z0-9_.-]{0,63}")
+            if not isinstance(raw, str):
+                raise ValueError(f"handle {name!r} snapshot value must be a JSON string")
+            try:
+                json.loads(raw)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f"handle {name!r} snapshot is not valid JSON: {e}") from e
+            size = len(raw.encode())
+            if size > self.max_value:
+                raise ValueError(f"value is {size} bytes; the per-value cap is {self.max_value}")
+            total += size
+            if total > self.max_total:
+                raise ValueError(f"store would hold {total} bytes; the total cap is {self.max_total}")
+            validated[name] = raw
+        self._data, self._staged = validated, {}
 
 
 def replay_default_on(environ: Mapping[str, str] | None = None) -> bool:

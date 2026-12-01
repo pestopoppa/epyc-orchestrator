@@ -420,13 +420,16 @@ class Checkpoint:
     # D-c1: bounded per-step code log and counterfactual sizing metrics.
     code_log: list[dict[str, Any]] = field(default_factory=list)
     code_log_metrics: dict[str, Any] = field(default_factory=dict)
+    # CM-5: optional branch-replayed handle store snapshot ({name: json_str}).
+    # None when ORCHESTRATOR_REPL_HANDLES was off (zero overhead).
+    handle_store: dict[str, str] | None = None
     # Session checkpoint payload protocol version for restore compatibility.
     # 0 indicates legacy payloads that did not persist explicit version metadata.
     protocol_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for storage."""
-        return {
+        payload = {
             "id": self.id,
             "session_id": self.session_id,
             "created_at": self.created_at.isoformat(),
@@ -444,10 +447,19 @@ class Checkpoint:
             "code_log_metrics": self.code_log_metrics,
             "protocol_version": self.protocol_version,
         }
+        if self.handle_store is not None:
+            payload["handle_store"] = dict(self.handle_store)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Checkpoint:
         """Deserialize from storage."""
+        raw_handle_store = data.get("handle_store")
+        handle_store = (
+            {str(k): str(v) for k, v in raw_handle_store.items()}
+            if isinstance(raw_handle_store, dict)
+            else None
+        )
         return cls(
             id=data["id"],
             session_id=data["session_id"],
@@ -464,6 +476,7 @@ class Checkpoint:
             pickled_globals=data.get("pickled_globals", {}) or {},
             code_log=list(data.get("code_log") or []),
             code_log_metrics=dict(data.get("code_log_metrics") or {}),
+            handle_store=handle_store,
             protocol_version=int(data.get("protocol_version", 0) or 0),
         )
 

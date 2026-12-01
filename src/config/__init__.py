@@ -327,6 +327,10 @@ if PYDANTIC_SETTINGS_AVAILABLE:
         warm_probability_miss: float = 0.2
         warm_cost_fallback_s: float = 1.0
         cold_cost_fallback_s: float = 3.0
+        cache_affinity_weight: float = 0.0
+        cold_reprefill_penalty_weight: float = 0.0
+        stickiness_escalation_threshold: float = 0.15
+        cold_reprefill_reference_tokens: int = 8192
 
         model_config = SettingsConfigDict(
             env_prefix="ORCHESTRATOR_MEMRL_RETRIEVAL_",
@@ -922,6 +926,10 @@ def get_config() -> OrchestratorConfigData:
                 warm_probability_miss=settings.memrl_retrieval.warm_probability_miss,
                 warm_cost_fallback_s=settings.memrl_retrieval.warm_cost_fallback_s,
                 cold_cost_fallback_s=settings.memrl_retrieval.cold_cost_fallback_s,
+                cache_affinity_weight=settings.memrl_retrieval.cache_affinity_weight,
+                cold_reprefill_penalty_weight=settings.memrl_retrieval.cold_reprefill_penalty_weight,
+                stickiness_escalation_threshold=settings.memrl_retrieval.stickiness_escalation_threshold,
+                cold_reprefill_reference_tokens=settings.memrl_retrieval.cold_reprefill_reference_tokens,
             ),
             think_harder=ThinkHarderConfigData(
                 min_expected_roi=settings.think_harder.min_expected_roi,

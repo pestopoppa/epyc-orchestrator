@@ -100,6 +100,9 @@ class TwoPhaseRetriever:
         self.config = config or RetrievalConfig()
         self._state_lock = threading.RLock()
         self._last_role_used: Optional[str] = None
+        self._last_server_slot: Optional[Any] = None  # ServerSlotKey when TD-33 active
+        self._last_prefix_tokens: int = 0
+        self._server_urls: Optional[Dict[str, str]] = None
         self._risk_budget_stats: Dict[str, int] = {"events": 0, "abstains": 0}
 
     def _extract_role_from_memory(self, memory: MemoryEntry) -> str:
@@ -114,13 +117,72 @@ class TwoPhaseRetriever:
             first = first.split(":", 1)[0]
         return first
 
+    def _resolve_memory_server_slot(self, memory: MemoryEntry) -> Any:
+        """Resolve physical (server_url, slot_id) for a candidate memory."""
+        from src.routing.cache_affinity import ServerSlotKey, resolve_server_slot
+
+        context = memory.context or {}
+        slot_id = int(context.get("slot_id", 0) or 0)
+        explicit_url = str(context.get("server_url", "") or "").strip()
+        if explicit_url:
+            return ServerSlotKey(server_url=explicit_url, slot_id=slot_id)
+        role = self._extract_role_from_memory(memory)
+        return resolve_server_slot(role, server_urls=self._server_urls, slot_id=slot_id)
+
+    def _score_memory_cache_affinity(self, memory: MemoryEntry) -> Tuple[float, float, int, str]:
+        """Return (net_adj, bonus, cold_reprefill_tokens, server_key) for TD-33.
+
+        Inert (0.0, 0.0, 0, "") when ``cache_affinity_session_stickiness`` is False.
+        """
+        from src.routing.cache_affinity import (
+            cache_affinity_stickiness_enabled,
+            score_server_slot_affinity,
+        )
+
+        if not cache_affinity_stickiness_enabled():
+            return 0.0, 0.0, 0, ""
+
+        context = memory.context or {}
+        cand_key = self._resolve_memory_server_slot(memory)
+        with self._state_lock:
+            warm_key = self._last_server_slot
+            default_prompt_tokens = self._last_prefix_tokens
+        prompt_tokens = int(context.get("prompt_tokens", default_prompt_tokens) or default_prompt_tokens)
+        est = score_server_slot_affinity(
+            cand_key,
+            warm_key=warm_key,
+            prompt_tokens=prompt_tokens,
+            cache_affinity_weight=float(getattr(self.config, "cache_affinity_weight", 0.0)),
+            cold_reprefill_penalty_weight=float(
+                getattr(self.config, "cold_reprefill_penalty_weight", 0.0)
+            ),
+            reference_tokens=int(getattr(self.config, "cold_reprefill_reference_tokens", 8192)),
+            enabled=True,
+        )
+        return (
+            est.net_affinity_adjustment,
+            est.cache_affinity_bonus,
+            est.cold_reprefill_tokens,
+            est.server_key,
+        )
+
     def _estimate_cost_components(self, memory: MemoryEntry) -> Tuple[float, float, float]:
         """Estimate (p_warm, warm_cost_s, cold_cost_s) for an action."""
+        from src.routing.cache_affinity import cache_affinity_stickiness_enabled
+
         context = memory.context or {}
         role = self._extract_role_from_memory(memory)
         with self._state_lock:
             last_role = self._last_role_used
-        if role and last_role and role == last_role:
+            last_slot = self._last_server_slot
+
+        if cache_affinity_stickiness_enabled() and last_slot is not None:
+            cand_slot = self._resolve_memory_server_slot(memory)
+            is_warm = cand_slot == last_slot
+        else:
+            is_warm = bool(role and last_role and role == last_role)
+
+        if is_warm:
             p_warm = self.config.warm_probability_hit
         else:
             p_warm = self.config.warm_probability_miss
@@ -331,6 +393,10 @@ class TwoPhaseRetriever:
                 pref_perf=pref_perf,
                 pref_cost=pref_cost,
             )
+            aff_adj, aff_bonus, cold_tokens, aff_server_key = self._score_memory_cache_affinity(
+                memory
+            )
+            selection = selection + aff_adj
 
             results.append(
                 RetrievalResult(
@@ -353,6 +419,9 @@ class TwoPhaseRetriever:
                     routing_perf_term=perf_term,
                     routing_cost_term=cost_term,
                     routing_preference_active=pref_active or cost_tau != 1.0,
+                    cache_affinity=aff_bonus,
+                    cold_reprefill_tokens=cold_tokens,
+                    cache_affinity_server_key=aff_server_key,
                 )
             )
 
@@ -385,14 +454,46 @@ class TwoPhaseRetriever:
 
         return None
 
-    def update_last_role(self, role: str) -> None:
-        """Update the last-used role for cache affinity tracking.
-
-        Call this after each routing decision to enable Phase 2.5
-        cache affinity bonus on the next retrieval.
-        """
+    def update_last_role(
+        self,
+        role: str,
+        *,
+        server_url: Optional[str] = None,
+        slot_id: int = 0,
+        prefix_tokens: int = 0,
+    ) -> None:
+        """Update the last-used role (and physical server/slot when TD-33 active)."""
         with self._state_lock:
             self._last_role_used = role
+            from src.routing.cache_affinity import (
+                ServerSlotKey,
+                cache_affinity_stickiness_enabled,
+                resolve_server_slot,
+            )
+
+            if cache_affinity_stickiness_enabled():
+                if server_url:
+                    self._last_server_slot = ServerSlotKey(server_url=server_url, slot_id=slot_id)
+                elif role:
+                    self._last_server_slot = resolve_server_slot(
+                        role, server_urls=self._server_urls, slot_id=slot_id
+                    )
+                if prefix_tokens > 0:
+                    self._last_prefix_tokens = int(prefix_tokens)
+
+    def update_last_server_slot(
+        self,
+        server_url: str,
+        slot_id: int = 0,
+        prefix_tokens: int = 0,
+    ) -> None:
+        """Explicitly update the physical ``(server_url, slot_id)`` KV cache anchor."""
+        from src.routing.cache_affinity import ServerSlotKey
+
+        with self._state_lock:
+            self._last_server_slot = ServerSlotKey(server_url=server_url, slot_id=slot_id)
+            if prefix_tokens >= 0:
+                self._last_prefix_tokens = int(prefix_tokens)
 
     def should_use_learned(
         self,
@@ -836,6 +937,10 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
                 pref_perf=pref_perf,
                 pref_cost=pref_cost,
             )
+            aff_adj, aff_bonus, cold_tokens, aff_server_key = self._score_memory_cache_affinity(
+                memory
+            )
+            selection = selection + aff_adj
             # Calculate adjusted score
             adjusted_score = selection * (1 - failure_penalty) * hypothesis_confidence
 
@@ -860,6 +965,9 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
                     failure_penalty=failure_penalty,
                     hypothesis_confidence=hypothesis_confidence,
                     adjusted_score=adjusted_score,
+                    cache_affinity=aff_bonus,
+                    cold_reprefill_tokens=cold_tokens,
+                    cache_affinity_server_key=aff_server_key,
                     warnings=warnings,
                 )
             )
