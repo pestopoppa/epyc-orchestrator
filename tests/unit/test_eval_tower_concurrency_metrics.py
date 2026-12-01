@@ -1551,7 +1551,7 @@ def test_aggregate_quality_denominator_excludes_error_rows() -> None:
     assert out.details["n_questions"] == 3
     assert out.details["n_scored"] == 2
     assert out.details["quality_denominator"] == 2
-    assert out.details["quality_denominator_semantics"] == "non_error_question_results"
+    assert out.details["quality_denominator_semantics"] == "scored_plus_task_failed_rows"
     assert out.details["errors"] == 1
     assert out.details["scoring_errors"] == 1
     assert out.details["per_suite_total_counts"] == {"math": 3}

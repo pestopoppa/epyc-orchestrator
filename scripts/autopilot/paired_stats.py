@@ -234,10 +234,10 @@ def _exact_two_sided_binomial_p(b: int, c: int) -> float:
 # accumulate. Standard McNemar guidance (Fleiss, *Statistical Methods for Rates
 # and Proportions*) is that the chi-square/normal approximation is adequate when
 # the number of discordant pairs ``b + c >= 25``; below that the exact binomial
-# is preferred. The exact path is also the ONLY numerically safe path at large n:
-# ``_exact_two_sided_binomial_p`` divides by ``2**n``, which overflows float64
-# for n beyond ~1000 — so switching to the closed-form normal above the threshold
-# is both statistically and numerically motivated. Switch point: n_discordant
+# is preferred. The exact path is also O(n^2) in time at large n (Python bigint
+# division is exact and does not overflow, but ~7 s at n=10k), so the closed-form
+# normal above the threshold is motivated by accuracy and cost. Switch point:
+# n_discordant
 # <= 25 -> exact_binomial, > 25 -> normal_approx.
 MCNEMAR_EXACT_MAX_DISCORDANT = 25
 

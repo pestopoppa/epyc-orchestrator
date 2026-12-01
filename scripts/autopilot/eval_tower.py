@@ -2369,15 +2369,6 @@ def _live_safe_concurrency(role: str, topology_cap: int) -> int:
     return bounded
 
 
-def _forced_roles_for_questions(questions: Sequence[Mapping[str, Any]]) -> list[str]:
-    roles: list[str] = []
-    for q in questions:
-        role = str(q.get("force_role") or "").strip()
-        if role and role not in roles:
-            roles.append(role)
-    return roles
-
-
 @dataclass(frozen=True)
 class _EvalResourceLane:
     key: str
@@ -4913,7 +4904,7 @@ class EvalTower:
         return self._sentinels
 
     def _load_tool_sentinels(self) -> list[dict]:
-        """Tool-use sentinels — appended to T0 only when AUTOPILOT_TOOL_SENTINELS=1.
+        """Tool-use sentinels — appended to T1/T2 (not T0) only when AUTOPILOT_TOOL_SENTINELS=1.
 
         Returns [] (byte-identical legacy behavior) unless the env flag is set
         AND tool_sentinels.yaml exists. These questions pin force_mode="repl" and
@@ -7186,7 +7177,10 @@ class EvalTower:
                 "n_questions": total_count,
                 "n_scored": n_scored,
                 "quality_denominator": n_scored,
-                "quality_denominator_semantics": "non_error_question_results",
+                "quality_denominator_semantics": "scored_plus_task_failed_rows",
+                "excluded_from_quality_denominator": total_count - n_scored,
+                # Deprecated alias of excluded_from_quality_denominator (infra +
+                # scoring exclusions, NOT an error count; kept for consumers).
                 "scoring_errors": total_count - n_scored,
                 # Disposition split of the excluded rows. `errors` is the total;
                 # these say WHAT KIND of failure produced it, so a run cannot
@@ -9105,20 +9099,6 @@ class EvalTower:
             self.TAP_PATH,
             n_lines,
             logger=log,
-        )
-
-    @staticmethod
-    def _trim_trace_text(trace_text: Any, max_chars: int) -> str:
-        return eval_tower_trace_feedback.trim_trace_text(trace_text, max_chars)
-
-    @staticmethod
-    def _trace_ir_steps(
-        trace_text: str, *, max_steps: int = 12, preview_chars: int = 240
-    ) -> list[dict[str, Any]]:
-        return eval_tower_trace_feedback.trace_ir_steps(
-            trace_text,
-            max_steps=max_steps,
-            preview_chars=preview_chars,
         )
 
     @classmethod
