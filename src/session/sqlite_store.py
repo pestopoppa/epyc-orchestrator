@@ -221,6 +221,21 @@ def _json_col(row: Any, name: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _json_list_col(row: Any, name: str) -> list:
+    """Read a JSON list column, tolerating rows from before the column existed."""
+    try:
+        raw = row[name]
+    except (IndexError, KeyError):
+        return []
+    if not raw:
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return value if isinstance(value, list) else []
+
+
 # Default paths — sourced from centralized config (on RAID array per CLAUDE.md)
 from src.config import get_config as _get_config
 
@@ -418,7 +433,9 @@ class SQLiteSessionStore(BaseSessionStore):
                     user_globals TEXT DEFAULT '{}',
                     variable_lineage TEXT DEFAULT '{}',
                     skipped_user_globals TEXT DEFAULT '[]',
-                    pickled_globals TEXT DEFAULT '{}'
+                    pickled_globals TEXT DEFAULT '{}',
+                    code_log TEXT DEFAULT '[]',
+                    code_log_metrics TEXT DEFAULT '{}'
                 )
             """)
 
@@ -528,6 +545,10 @@ class SQLiteSessionStore(BaseSessionStore):
             conn.execute("ALTER TABLE checkpoints ADD COLUMN skipped_user_globals TEXT DEFAULT '[]'")
         if "pickled_globals" not in columns:
             conn.execute("ALTER TABLE checkpoints ADD COLUMN pickled_globals TEXT DEFAULT '{}'")
+        if "code_log" not in columns:
+            conn.execute("ALTER TABLE checkpoints ADD COLUMN code_log TEXT DEFAULT '[]'")
+        if "code_log_metrics" not in columns:
+            conn.execute("ALTER TABLE checkpoints ADD COLUMN code_log_metrics TEXT DEFAULT '{}'")
 
         msg_columns = {
             (row["name"] if isinstance(row, sqlite3.Row) else row[1])
@@ -1991,8 +2012,8 @@ class SQLiteSessionStore(BaseSessionStore):
                     id, session_id, created_at, context_hash, artifacts,
                     execution_count, exploration_calls, message_count, trigger,
                     user_globals, variable_lineage, skipped_user_globals,
-                    pickled_globals
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pickled_globals, code_log, code_log_metrics
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     checkpoint.id,
@@ -2008,6 +2029,8 @@ class SQLiteSessionStore(BaseSessionStore):
                     json.dumps(checkpoint.variable_lineage),
                     json.dumps(checkpoint.skipped_user_globals),
                     json.dumps(checkpoint.pickled_globals),
+                    json.dumps(checkpoint.code_log),
+                    json.dumps(checkpoint.code_log_metrics),
                 ),
             )
             conn.execute(
@@ -2129,22 +2152,8 @@ class SQLiteSessionStore(BaseSessionStore):
             for r in rows
         ]
 
-    def get_latest_checkpoint(self, session_id: str) -> Checkpoint | None:
-        """Get the most recent checkpoint for a session."""
-        with self._get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM checkpoints
-                WHERE session_id = ?
-                ORDER BY created_at DESC
-                LIMIT 1
-                """,
-                (session_id,),
-            ).fetchone()
-
-        if not row:
-            return None
-
+    @staticmethod
+    def _checkpoint_from_row(row: Any) -> Checkpoint:
         return Checkpoint(
             id=row["id"],
             session_id=row["session_id"],
@@ -2163,7 +2172,27 @@ class SQLiteSessionStore(BaseSessionStore):
                 json.loads(row["skipped_user_globals"]) if row["skipped_user_globals"] else []
             ),
             pickled_globals=_json_col(row, "pickled_globals"),
+            code_log=_json_list_col(row, "code_log"),
+            code_log_metrics=_json_col(row, "code_log_metrics"),
         )
+
+    def get_latest_checkpoint(self, session_id: str) -> Checkpoint | None:
+        """Get the most recent checkpoint for a session."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM checkpoints
+                WHERE session_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            ).fetchone()
+
+        if not row:
+            return None
+
+        return self._checkpoint_from_row(row)
 
     def get_checkpoints(self, session_id: str, limit: int = 10) -> list[Checkpoint]:
         """Get recent checkpoints for a session."""
@@ -2178,28 +2207,7 @@ class SQLiteSessionStore(BaseSessionStore):
                 (session_id, limit),
             ).fetchall()
 
-        return [
-            Checkpoint(
-                id=row["id"],
-                session_id=row["session_id"],
-                created_at=datetime.fromisoformat(row["created_at"]),
-                context_hash=row["context_hash"],
-                artifacts=json.loads(row["artifacts"]),
-                execution_count=row["execution_count"],
-                exploration_calls=row["exploration_calls"],
-                message_count=row["message_count"],
-                trigger=row["trigger"],
-                user_globals=json.loads(row["user_globals"]) if row["user_globals"] else {},
-                variable_lineage=(
-                    json.loads(row["variable_lineage"]) if row["variable_lineage"] else {}
-                ),
-                skipped_user_globals=(
-                    json.loads(row["skipped_user_globals"]) if row["skipped_user_globals"] else []
-                ),
-                pickled_globals=_json_col(row, "pickled_globals"),
-            )
-            for row in rows
-        ]
+        return [self._checkpoint_from_row(row) for row in rows]
 
     # =========================================================================
     # Search
@@ -2520,6 +2528,10 @@ class SQLiteSessionStore(BaseSessionStore):
                         f"policy={entry.reconciliation_policy.value}"
                     )
                 context.context_summary = context.format_for_injection()
+        if features().dc1_resume_preamble_telemetry:
+            from src.session.dc1_resume_telemetry import record_resume_preamble_event
+
+            record_resume_preamble_event(context)
         return context
 
     def close(self) -> None:

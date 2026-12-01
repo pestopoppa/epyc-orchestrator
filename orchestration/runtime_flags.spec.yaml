@@ -77,6 +77,7 @@ flags:
   cro_suffix_replay: baseline
   dar4_bilinear_predictor: baseline
   datafilter_tool_sanitizer: baseline
+  dc1_resume_preamble_telemetry: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
   deep_research_mode: baseline

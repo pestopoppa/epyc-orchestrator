@@ -539,6 +539,8 @@ async def _execute_repl_body(
             session_persistence["lease_error"] = session_lease.error
             session_persistence["restore_error"] = "session_lease_unavailable"
             session_persistence["save_error"] = "session_lease_unavailable"
+    _dc1_pre_checkpoint: Checkpoint | None = None
+    _dc1_pre_exploration_count: int = 0
     if session_id and session_store and not lease_blocked:
         try:
             checkpoint = session_store.get_latest_checkpoint(session_id)
@@ -551,6 +553,11 @@ async def _execute_repl_body(
                 session_persistence["restore_protocol"] = protocol_diag
                 reconciliation = repl.restore(restore_payload) or {}
                 session_persistence["restore_success"] = True
+                if _episode_features().dc1_resume_preamble_telemetry:
+                    _dc1_pre_checkpoint = checkpoint
+                    _dc1_pre_exploration_count = len(
+                        getattr(getattr(repl, "_exploration_log", None), "events", []) or []
+                    )
                 # Report what ACTUALLY landed in the live namespace, not what the
                 # payload claimed — a name can be dropped at restore (builtin
                 # collision) and the claimed count would never show it.
@@ -1029,6 +1036,44 @@ async def _execute_repl_body(
         parallel_tools = all(t in read_only for t in tools_called) and len(tools_called) >= 2
 
     if (
+        _dc1_pre_checkpoint is not None
+        and session_id
+        and _get_features().dc1_resume_preamble_telemetry
+    ):
+        try:
+            from src.session.dc1_resume_telemetry import (
+                build_prose_preamble_for_checkpoint,
+                record_post_resume_attribution,
+                split_post_resume_code_log,
+            )
+
+            current_code_log = (
+                repl.get_code_log() if hasattr(repl, "get_code_log") else []
+            )
+            post_code_log = split_post_resume_code_log(
+                _dc1_pre_checkpoint.code_log, current_code_log
+            )
+            all_events = list(
+                getattr(getattr(repl, "_exploration_log", None), "events", []) or []
+            )
+            post_events = all_events[_dc1_pre_exploration_count:]
+            prose_preamble = build_prose_preamble_for_checkpoint(
+                session_store, session_id, _dc1_pre_checkpoint
+            )
+            record_post_resume_attribution(
+                session_id=session_id,
+                prose_preamble=prose_preamble,
+                pre_code_log=_dc1_pre_checkpoint.code_log,
+                post_code_log=post_code_log,
+                pre_code_log_metrics=_dc1_pre_checkpoint.code_log_metrics,
+                post_exploration_events=post_events,
+                checkpoint_id=_dc1_pre_checkpoint.id,
+                task_id=task_id,
+            )
+        except Exception:
+            log.debug("D-c1 post-resume attribution telemetry failed", exc_info=True)
+
+    if (
         session_id
         and session_store
         and not lease_blocked
@@ -1052,6 +1097,8 @@ async def _execute_repl_body(
                     pickled_globals=repl_checkpoint.get("pickled_globals", {}),
                     variable_lineage=repl_checkpoint.get("variable_lineage", {}),
                     skipped_user_globals=repl_checkpoint.get("skipped_user_globals", []),
+                    code_log=list(repl_checkpoint.get("code_log", []) or []),
+                    code_log_metrics=dict(repl_checkpoint.get("code_log_metrics", {}) or {}),
                     protocol_version=1,
                 )
                 if session_lease is not None:

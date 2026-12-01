@@ -63,6 +63,8 @@ CHECKPOINT_RESTORE_OPTIONAL_FIELDS = (
     "variable_lineage",
     "skipped_user_globals",
     "pickled_globals",
+    "code_log",
+    "code_log_metrics",
 )
 
 
@@ -108,6 +110,8 @@ def normalize_checkpoint_for_repl_restore(
     normalized.setdefault("variable_lineage", {})
     normalized.setdefault("skipped_user_globals", [])
     normalized.setdefault("pickled_globals", {})
+    normalized.setdefault("code_log", [])
+    normalized.setdefault("code_log_metrics", {})
 
     missing_required = [
         key for key in CHECKPOINT_RESTORE_REQUIRED_FIELDS

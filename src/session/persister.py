@@ -221,6 +221,8 @@ class SessionPersister:
             pickled_globals=pickled_globals,
             variable_lineage=variable_lineage,
             skipped_user_globals=skipped_user_globals,
+            code_log=list(repl_checkpoint.get("code_log", []) or []),
+            code_log_metrics=dict(repl_checkpoint.get("code_log_metrics", {}) or {}),
         )
 
         # Save to store

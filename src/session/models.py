@@ -417,6 +417,9 @@ class Checkpoint:
     # Signed, allowlist-checked pickles for values JSON cannot hold (D-a).
     # {name: envelope} — see src/repl_environment/safe_pickle.py.
     pickled_globals: dict[str, Any] = field(default_factory=dict)
+    # D-c1: bounded per-step code log and counterfactual sizing metrics.
+    code_log: list[dict[str, Any]] = field(default_factory=list)
+    code_log_metrics: dict[str, Any] = field(default_factory=dict)
     # Session checkpoint payload protocol version for restore compatibility.
     # 0 indicates legacy payloads that did not persist explicit version metadata.
     protocol_version: int = 1
@@ -437,6 +440,8 @@ class Checkpoint:
             "variable_lineage": self.variable_lineage,
             "skipped_user_globals": self.skipped_user_globals,
             "pickled_globals": self.pickled_globals,
+            "code_log": self.code_log,
+            "code_log_metrics": self.code_log_metrics,
             "protocol_version": self.protocol_version,
         }
 
@@ -457,6 +462,8 @@ class Checkpoint:
             variable_lineage=data.get("variable_lineage", {}),
             skipped_user_globals=data.get("skipped_user_globals", []),
             pickled_globals=data.get("pickled_globals", {}) or {},
+            code_log=list(data.get("code_log") or []),
+            code_log_metrics=dict(data.get("code_log_metrics") or {}),
             protocol_version=int(data.get("protocol_version", 0) or 0),
         )
 

@@ -52,6 +52,18 @@ from src.session.side_effect_journal import (
     hash_normalized_args,
     normalize_args,
 )
+from src.session.dc1_resume_telemetry import (
+    DC1_TELEMETRY_SCHEMA,
+    DECISION_CLOSE_NEGLIGIBLE,
+    DECISION_DESIGN_CODE_LOG,
+    attribute_post_resume_rederivation,
+    compute_paired_preamble_sizing,
+    emit_dc1_telemetry_record,
+    record_post_resume_attribution,
+    record_resume_preamble_event,
+    render_code_log_preamble,
+    summarize_dc1_telemetry,
+)
 from src.session.sqlite_store import SessionEmbeddingsRefused, SQLiteSessionStore
 
 logger = logging.getLogger(__name__)
@@ -100,4 +112,15 @@ __all__ = [
     "Checkpoint",
     "ResumeContext",
     "DocumentChangeInfo",
+    # D-c1 resume preamble & re-derivation telemetry
+    "DC1_TELEMETRY_SCHEMA",
+    "DECISION_CLOSE_NEGLIGIBLE",
+    "DECISION_DESIGN_CODE_LOG",
+    "attribute_post_resume_rederivation",
+    "compute_paired_preamble_sizing",
+    "emit_dc1_telemetry_record",
+    "record_post_resume_attribution",
+    "record_resume_preamble_event",
+    "render_code_log_preamble",
+    "summarize_dc1_telemetry",
 ]

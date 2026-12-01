@@ -863,6 +863,10 @@ class _StateMixin:
         # Restore the code log (measurement input only — never injected into a
         # prompt; see D-c/D-c1).
         self._code_log = list(checkpoint.get("code_log", []) or [])
+        restored_metrics = checkpoint.get("code_log_metrics") or {}
+        self._code_log_elided = int(
+            restored_metrics.get("steps_elided", 0) if isinstance(restored_metrics, dict) else 0
+        )
         self._curated = dict(checkpoint.get("curated", {}) or {})
 
         # Restore findings buffer

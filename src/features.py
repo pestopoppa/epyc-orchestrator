@@ -598,6 +598,9 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # CODEMODE-GUARDS (intake-2789) & CODEMODE-EFFECT (intake-2790): both default OFF.
     FeatureSpec("codemode_guards", False, False, "CODEMODE_GUARDS", "CODEMODE-GUARDS (intake-2789): per-cell per-tool call cap returning structured non-retryable call_limit error and middle (head+tail) truncation of oversized cell output with original char/token count marker (default off)", env_on="1", env_off="0"),
     FeatureSpec("codemode_effect_wal", False, False, "CODEMODE_EFFECT_WAL", "CODEMODE-EFFECT (intake-2790): durable append-only fsynced WAL written before external tool dispatch and resolved to explicit unknown outcome on resume (default off)", env_on="1", env_off="0"),
+    # D-c1 (2026-12-01): paired resume-preamble sizing (prose vs code_log) &
+    # post-resume re-derivation attribution telemetry (default off; zero writes when off).
+    FeatureSpec("dc1_resume_preamble_telemetry", False, False, "DC1_RESUME_PREAMBLE_TELEMETRY", "D-c1: emit paired prose-vs-code-log resume preamble sizing and post-resume re-derivation attribution telemetry to JSONL (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1208,6 +1211,7 @@ class Features:
     per_turn_self_check_noul: bool = False  # HS-TD-2: observe-only per-turn noul self-check before handback; never gates (default off)
     codemode_guards: bool = False  # CODEMODE-GUARDS (intake-2789): per-cell per-tool call cap & middle output truncation (default off)
     codemode_effect_wal: bool = False  # CODEMODE-EFFECT (intake-2790): durable fsynced WAL before external dispatch & unknown on resume (default off)
+    dc1_resume_preamble_telemetry: bool = False  # D-c1: paired resume-preamble sizing & post-resume re-derivation telemetry (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
