@@ -36,7 +36,7 @@ from urllib.parse import quote
 import httpx
 import yaml
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from src.roles import Role
 from src.api.routes.dashboard_machine_frame import project_machine_frame

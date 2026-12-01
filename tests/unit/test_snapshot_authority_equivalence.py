@@ -118,11 +118,13 @@ def test_pre_p2_snapshot_falls_back_until_current_format_rebuild(rows):
     )
     assert current is not None
 
-    # Recreate the old archive payload from the pinned pre-P2 result. The only archive
-    # field added by B5-12 is an additive exclusion counter; this fixture's
-    # representative clusters are unchanged by B5-M2.
+    # Recreate the old archive payload from the pinned pre-P2 result. B5-12 and W3
+    # (42b35184) added additive exclusion slots; this fixture's representative clusters
+    # are unchanged by B5-M2.
     pre_p2_archive = json.loads(json.dumps(current))
     pre_p2_archive["exclusions"].pop("unmeasured_objectives")
+    rrb = pre_p2_archive["exclusions"].pop("role_restart_boundary")
+    assert rrb == {"events_applied": 0, "excluded_trial_ids": []}
     digest = hashlib.sha256(
         json.dumps(pre_p2_archive, sort_keys=True, default=str).encode()
     ).hexdigest()

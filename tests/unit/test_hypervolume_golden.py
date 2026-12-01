@@ -54,8 +54,11 @@ def test_replay_payload_matches_pre_memo_golden(rows, policy, exclude_before_ts)
     payload = reconstruct_archive_from_journal_rows(
         rows, None, objective_policy=policy, exclude_before_ts=exclude_before_ts
     )
-    # B5-12 added this telemetry slot after the capture; everything else stays pinned.
+    # B5-12 and W3 (42b35184) added additive exclusion slots after the capture;
+    # everything else stays pinned to the exact pre-memo golden digest.
     unmeasured = payload["exclusions"].pop("unmeasured_objectives")
+    rrb = payload["exclusions"].pop("role_restart_boundary")
+    assert rrb == {"events_applied": 0, "excluded_trial_ids": []}
     if exclude_before_ts is None:
         assert unmeasured["count"] == UNMEASURED[policy]
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

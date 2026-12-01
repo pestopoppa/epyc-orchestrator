@@ -11,6 +11,7 @@ from typing import Any, Iterable
 from src.autopilot_core.action_identity import representative_cluster_key
 from src.autopilot_core.baseline_ledger import canonical_jsonable
 from src.autopilot_core.journal_reconstruction import (
+    ROLE_RESTART_BOUNDARY_EVENT_TYPES,
     fold_frontier_entry,
     fold_supersession_events,
     parse_journal_ts,
@@ -247,6 +248,8 @@ def archive_payload_from_verified_snapshot(
         return None
     latest_snapshot_index, _latest_event = snapshot_indices[-1]
     post_snapshot_events = ledger_events_list[latest_snapshot_index + 1:]
+    if any(event.get("type") in ROLE_RESTART_BOUNDARY_EVENT_TYPES for event in post_snapshot_events):
+        return None
     tail_events = [
         event
         for event in post_snapshot_events
@@ -541,6 +544,23 @@ def _merge_exclusion_slot(
     }
 
 
+def _merge_role_restart_boundary_meta(
+    prefix: dict[str, Any],
+    tail: dict[str, Any],
+) -> dict[str, Any]:
+    excluded_ids = {
+        int(value)
+        for value in list(prefix.get("excluded_trial_ids") or [])
+        + list(tail.get("excluded_trial_ids") or [])
+        if isinstance(value, int) or str(value).isdigit()
+    }
+    return {
+        "events_applied": int(prefix.get("events_applied") or 0)
+        + int(tail.get("events_applied") or 0),
+        "excluded_trial_ids": sorted(excluded_ids),
+    }
+
+
 def _merge_archive_exclusions(
     prefix: dict[str, Any],
     tail: dict[str, Any] | None = None,
@@ -570,6 +590,10 @@ def _merge_archive_exclusions(
             tail.get("truncated_above_cap") or {},
         ),
         "max_trial_id_cap": max_trial_id_cap,
+        "role_restart_boundary": _merge_role_restart_boundary_meta(
+            prefix.get("role_restart_boundary") or {},
+            tail.get("role_restart_boundary") or {},
+        ),
         # A tail row with an unmeasured axis forces full replay, so only the prefix counts.
         "unmeasured_objectives": _merge_exclusion_slot(
             prefix.get("unmeasured_objectives") or {},
