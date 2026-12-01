@@ -25,6 +25,11 @@ _PROGRESS_LOG_DIR_ENV = "ORCHESTRATOR_PROGRESS_LOG_DIR"
 _PREVIOUS_PROGRESS_LOG_DIR = os.environ.get(_PROGRESS_LOG_DIR_ENV)
 _TEST_PROGRESS_LOG_TEMP = tempfile.TemporaryDirectory(prefix="orchestrator-pytest-progress-")
 os.environ[_PROGRESS_LOG_DIR_ENV] = _TEST_PROGRESS_LOG_TEMP.name
+# Hermetic API runtime mode (A1-10): replaces PYTEST_CURRENT_TEST sniffing in src/api.
+# Literal-path import of a dependency-free module; must run before `src.api` import.
+from src.api_runtime_mode import configure as _configure_api_runtime_mode  # noqa: E402
+
+_configure_api_runtime_mode(run_lifespan=False, watch_disconnect=False, inline_plan_calls=True)
 # Isolate URE-2 live escalation SQLite writes from data/trace/events.sqlite during pytest.
 _TRACE_DB_PATH_ENV = "ORCHESTRATOR_TRACE_DB_PATH"
 _TEST_TRACE_DB_TEMP = tempfile.TemporaryDirectory(prefix="orchestrator-pytest-trace-")

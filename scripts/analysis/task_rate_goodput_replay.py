@@ -17,7 +17,6 @@ if str(REPO) not in sys.path:
 
 from src.autopilot_core.journal_reconstruction import (  # noqa: E402
     fold_supersession_events,
-    reconstruct_archive_from_journal_rows,
 )
 from src.autopilot_core.pareto_math import dominates  # noqa: E402
 from src.autopilot_core.tier_specs import (  # noqa: E402
@@ -27,6 +26,14 @@ from src.autopilot_core.tier_specs import (  # noqa: E402
     goodput_qph_from_row,
     task_rate_objectives_from_row,
     task_rate_qph_from_row_if_available,
+)
+from src.autopilot_core.task_rate import (  # noqa: E402
+    as_float as _as_float,
+    as_int as _as_int,
+    frontier_for as _frontier_for,
+    replay_archive,
+    row_details as _details,
+    tokens_per_solved_task as _tokens_per_solved_task,
 )
 from scripts.autopilot.journal_shards import resolve_journal_paths  # noqa: E402
 
@@ -69,24 +76,7 @@ def _read_state(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _as_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
-
-def _as_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _details(row: dict[str, Any]) -> dict[str, Any]:
-    eval_details = row.get("eval_details") or {}
-    details = eval_details.get("details") or {}
-    return details if isinstance(details, dict) else {}
 
 
 def _n_questions(row: dict[str, Any]) -> int | None:
@@ -115,17 +105,6 @@ def _eval_wall_s(row: dict[str, Any]) -> float | None:
     )
 
 
-def _tokens_per_solved_task(row: dict[str, Any]) -> float | None:
-    details = _details(row)
-    existing = _as_float(details.get("tokens_per_solved_task"))
-    if existing is not None:
-        return existing
-    tokens = _as_float(details.get("tokens_generated"))
-    solved = _as_float(details.get("correct"))
-    if tokens is None or solved is None or solved <= 0:
-        return None
-    return tokens / solved
-
 
 def _fmt(value: Any, digits: int = 2) -> str:
     number = _as_float(value)
@@ -138,14 +117,6 @@ def _trial_id(entry: dict[str, Any]) -> int | None:
     return _as_int(entry.get("trial_id"))
 
 
-def _frontier_for(archive: dict[str, Any]) -> list[dict[str, Any]]:
-    frontiers = archive.get("frontiers_by_tier") or {}
-    return (
-        frontiers.get(str(DEFAULT_FRONTIER_TIER))
-        or frontiers.get(DEFAULT_FRONTIER_TIER)
-        or archive.get("frontier")
-        or []
-    )
 
 
 def _archive(
@@ -156,29 +127,14 @@ def _archive(
     current_run_only: bool,
 ) -> dict[str, Any]:
     try:
-        pareto_epoch_ts = float(state.get("pareto_epoch_ts") or 0.0) or None
-    except (TypeError, ValueError):
-        pareto_epoch_ts = None
-    try:
-        deinflate_factor = float(state.get("pareto_pre_epoch_speed_factor", 0.5))
-    except (TypeError, ValueError):
-        deinflate_factor = 0.5
-    try:
-        exclude_before_ts = float(state.get("pareto_exclude_before_ts") or 0.0) or None
-    except (TypeError, ValueError):
-        exclude_before_ts = None
-    archive = reconstruct_archive_from_journal_rows(
-        rows,
-        None,
-        current_run_only=current_run_only,
-        deinflate_before_ts=pareto_epoch_ts,
-        deinflate_factor=deinflate_factor,
-        exclude_before_ts=exclude_before_ts,
-        objective_policy=objective_policy,
-    )
-    if archive is None:
-        raise SystemExit("no reconstructable journal rows")
-    return archive
+        return replay_archive(
+            rows,
+            state,
+            objective_policy=objective_policy,
+            current_run_only=current_run_only,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _dominators(

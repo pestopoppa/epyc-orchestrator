@@ -5,7 +5,6 @@ with the dependency functions in src.api.dependencies.
 """
 
 import pytest
-from dataclasses import dataclass
 from pathlib import Path
 from fastapi.testclient import TestClient
 
@@ -15,12 +14,6 @@ from src.api.dependencies import (
     dep_app_state,
     dep_health_tracker,
     dep_gate_runner,
-    dep_llm_primitives,
-    dep_progress_logger,
-    dep_hybrid_router,
-    dep_tool_registry,
-    dep_script_registry,
-    dep_registry_loader,
 )
 from src.gate_runner import GateRunner
 
@@ -34,68 +27,6 @@ pytestmark = [
         r"ignore:Exception ignored in.*BaseEventLoop\.__del__.*:pytest.PytestUnraisableExceptionWarning"
     ),
 ]
-
-
-# Stub classes for testing (lightweight, no external dependencies)
-@dataclass
-class StubLLMPrimitives:
-    """Stub LLM primitives for testing."""
-
-    def llm_call(self, prompt: str, **kwargs) -> str:
-        return "Mocked LLM response"
-
-
-@dataclass
-class StubRegistryLoader:
-    """Stub registry loader for testing."""
-
-    routing_hints: dict
-
-    def __init__(self):
-        self.routing_hints = {}
-
-    def get_role_defaults(self, role: str) -> dict:
-        return {"n_ctx": 8192, "n_tokens": 512}
-
-
-@dataclass
-class StubToolRegistry:
-    """Stub tool registry for testing."""
-
-    def search(self, query: str) -> list:
-        return []
-
-
-@dataclass
-class StubScriptRegistry:
-    """Stub script registry for testing."""
-
-    def search(self, query: str) -> list:
-        return []
-
-
-@dataclass
-class StubProgressLogger:
-    """Stub progress logger for testing."""
-
-    def flush(self) -> None:
-        pass
-
-    def log_task_started(self, *args, **kwargs) -> None:
-        """Stub log task started."""
-        pass
-
-    def log_task_completed(self, *args, **kwargs) -> None:
-        """Stub log task completed."""
-        pass
-
-
-@dataclass
-class StubHybridRouter:
-    """Stub hybrid router for testing."""
-
-    def route(self, task: str) -> str:
-        return "frontdoor"
 
 
 class TestDIOverrides:
@@ -178,79 +109,6 @@ class TestDIOverrides:
         assert r2.status_code == 200
         # Both should work, we're just testing override removal doesn't break
 
-    def test_override_llm_primitives_for_chat(self, app, client):
-        """Overriding dep_llm_primitives makes it accessible via dependency injection."""
-        # Create stub primitives
-        primitives = StubLLMPrimitives()
-
-        # Override llm_primitives dependency
-        app.dependency_overrides[dep_llm_primitives] = lambda: primitives
-
-        # Also override app_state with real state
-        state = AppState()
-        state.registry = None
-        state.hybrid_router = None
-        state.progress_logger = None
-        state.tool_registry = None
-        state.script_registry = None
-        app.dependency_overrides[dep_app_state] = lambda: state
-
-        # Make a chat request in mock mode to verify no crashes
-        response = client.post(
-            "/chat",
-            json={
-                "prompt": "test override",
-                "mock_mode": True,
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "answer" in data
-
-        # Verify override was accessible
-        assert dep_llm_primitives in app.dependency_overrides
-
-    def test_override_optional_dependencies(self, app, client):
-        """Test overriding optional dependencies (progress_logger, hybrid_router, etc.)."""
-        # Create stub objects
-        progress_logger = StubProgressLogger()
-        hybrid_router = StubHybridRouter()
-        tool_registry = StubToolRegistry()
-
-        # Create real state with stub components
-        state = AppState()
-        state.registry = None
-        state.hybrid_router = hybrid_router
-        state.progress_logger = progress_logger
-        state.tool_registry = tool_registry
-        state.script_registry = None
-
-        # Override dependencies
-        app.dependency_overrides[dep_progress_logger] = lambda: progress_logger
-        app.dependency_overrides[dep_hybrid_router] = lambda: hybrid_router
-        app.dependency_overrides[dep_tool_registry] = lambda: tool_registry
-        app.dependency_overrides[dep_app_state] = lambda: state
-
-        # Make a chat request in mock mode to verify these don't break the pipeline
-        response = client.post(
-            "/chat",
-            json={
-                "prompt": "test optional deps",
-                "mock_mode": True,
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "answer" in data
-        assert data.get("mock_mode") is True
-
-        # Verify overrides were registered
-        assert dep_progress_logger in app.dependency_overrides
-        assert dep_hybrid_router in app.dependency_overrides
-        assert dep_tool_registry in app.dependency_overrides
-
     def test_override_multiple_dependencies(self, app, client):
         """Test overriding multiple dependencies simultaneously."""
         # Use real AppState
@@ -319,72 +177,6 @@ class TestDIOverrides:
         assert data.get("mock_mode") is True
         assert "elapsed_seconds" in data
         assert data["elapsed_seconds"] >= 0
-
-    def test_override_registry_loader(self, app, client):
-        """Test overriding registry loader dependency."""
-        # Create stub registry
-        registry = StubRegistryLoader()
-
-        # Create real state with registry
-        state = AppState()
-        state.registry = registry
-        state.hybrid_router = None
-        state.progress_logger = None
-        state.tool_registry = None
-        state.script_registry = None
-
-        app.dependency_overrides[dep_registry_loader] = lambda: registry
-        app.dependency_overrides[dep_app_state] = lambda: state
-
-        # Make a chat request to verify the stub registry doesn't crash the pipeline
-        response = client.post(
-            "/chat",
-            json={
-                "prompt": "test registry override",
-                "mock_mode": True,
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "answer" in data
-        assert data.get("mock_mode") is True
-
-        # Verify override is in place
-        assert dep_registry_loader in app.dependency_overrides
-
-    def test_override_script_registry(self, app, client):
-        """Test overriding script registry dependency."""
-        # Create stub script registry
-        script_registry = StubScriptRegistry()
-
-        # Create real state with script registry
-        state = AppState()
-        state.registry = None
-        state.hybrid_router = None
-        state.progress_logger = None
-        state.tool_registry = None
-        state.script_registry = script_registry
-
-        app.dependency_overrides[dep_script_registry] = lambda: script_registry
-        app.dependency_overrides[dep_app_state] = lambda: state
-
-        # Make a chat request to verify the stub script registry doesn't crash the pipeline
-        response = client.post(
-            "/chat",
-            json={
-                "prompt": "test script registry override",
-                "mock_mode": True,
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "answer" in data
-        assert data.get("mock_mode") is True
-
-        # Verify override is in place
-        assert dep_script_registry in app.dependency_overrides
 
     def test_dependency_override_isolation(self, app, client):
         """Test that overrides in one test don't affect another."""

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -283,16 +282,22 @@ async def lifespan(app: FastAPI):
     state.health_tracker.reset()
 
 
-def create_app() -> FastAPI:
+def create_app(*, run_lifespan: bool | None = None) -> FastAPI:
     """Create and configure the FastAPI application.
+
+    Args:
+        run_lifespan: Run the app lifespan. ``None`` defers to
+            ``src.api_runtime_mode`` (True in production; conftest turns it off
+            because TestClient startup can deadlock on recursive config bootstrap).
 
     Returns:
         Configured FastAPI application.
     """
-    # TestClient startup can deadlock in some test environments when lifespan
-    # initialization performs recursive config bootstrap. For pytest suites we
-    # disable lifespan and rely on route-level lazy initialization.
-    lifespan_ctx = None if os.getenv("PYTEST_CURRENT_TEST") else lifespan
+    from src.api_runtime_mode import get_mode
+
+    if run_lifespan is None:
+        run_lifespan = get_mode().run_lifespan
+    lifespan_ctx = lifespan if run_lifespan else None
 
     app = FastAPI(
         title="Orchestrator API",

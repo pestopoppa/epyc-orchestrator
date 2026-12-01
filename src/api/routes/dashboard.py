@@ -140,10 +140,10 @@ from src.autopilot_core.tier_specs import (
 # The replay tool owns the canonical counterfactual archive pass and the
 # tokens-per-solved derivation. Reuse it for the historical policy comparison
 # and companion telemetry rather than reimplementing either calculation.
-from scripts.analysis.task_rate_goodput_replay import (
-    _archive as _task_rate_replay_archive,
-    _frontier_for as _task_rate_replay_frontier,
-    _tokens_per_solved_task as _task_rate_tokens_per_solved,
+from src.autopilot_core.task_rate import (
+    frontier_for as _task_rate_replay_frontier,
+    replay_archive as _task_rate_replay_archive,
+    tokens_per_solved_task as _task_rate_tokens_per_solved,
 )
 from scripts.autopilot.phase_status import (
     build_phase_health_report,
@@ -4043,7 +4043,7 @@ def _objective_policy_comparison_summary(
             objective_policy=active_policy,
             current_run_only=True,
         )
-    except (Exception, SystemExit) as exc:  # SystemExit: replay raises on empty archive
+    except Exception as exc:  # replay raises ValueError on empty archive
         out["error"] = f"divergence replay failed: {exc}"
         return out
 

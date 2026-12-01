@@ -21,6 +21,7 @@ from src.api.routes.chat_pipeline.telemetry import (
     llm_completion_meta,
     work_completion_meta,
 )
+from src.api_runtime_mode import get_mode
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.api.routes.chat_utils import RoutingResult
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
@@ -131,11 +132,8 @@ def _log_plan_steps_parsed(state, task_id: str, steps: list[dict]) -> None:
 
 
 def _should_inline_plan_call_for_test(primitives: LLMPrimitives) -> bool:
-    """Use inline call only in test/mocked contexts to avoid teardown hangs."""
-    if os.getenv("PYTEST_CURRENT_TEST"):
-        return True
-    llm_call = getattr(primitives, "llm_call", None)
-    return type(llm_call).__module__.startswith("unittest.mock")
+    """Inline call only when the runtime mode asks for it (tests; avoids teardown hangs)."""
+    return get_mode().inline_plan_calls
 
 
 def _parse_plan_steps(raw: str) -> list[dict]:

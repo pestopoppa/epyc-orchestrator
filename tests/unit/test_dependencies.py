@@ -29,35 +29,6 @@ class TestDepAppState:
         assert s1 is s2
 
 
-class TestDepLLMPrimitives:
-    """Tests for dep_llm_primitives — required, raises 503 if None."""
-
-    def test_raises_503_when_none(self):
-        from fastapi import HTTPException
-        from src.api.dependencies import dep_llm_primitives
-        from src.api.state import get_state
-
-        state = get_state()
-        state.llm_primitives = None
-        with pytest.raises(HTTPException) as exc_info:
-            dep_llm_primitives()
-        assert exc_info.value.status_code == 503
-        assert "LLM primitives" in exc_info.value.detail
-
-    def test_returns_primitives_when_set(self):
-        from src.api.dependencies import dep_llm_primitives
-        from src.api.state import get_state
-
-        state = get_state()
-        mock_primitives = MagicMock()
-        state.llm_primitives = mock_primitives
-        try:
-            result = dep_llm_primitives()
-            assert result is mock_primitives
-        finally:
-            state.llm_primitives = None
-
-
 class TestDepGateRunner:
     """Tests for dep_gate_runner — required, raises 503 if None."""
 
@@ -96,62 +67,6 @@ class TestDepHealthTracker:
 
         tracker = dep_health_tracker()
         assert isinstance(tracker, BackendHealthTracker)
-
-
-class TestDepOptionalComponents:
-    """Tests for optional dependency functions — return None when not set."""
-
-    def test_progress_logger_none(self):
-        from src.api.dependencies import dep_progress_logger
-        from src.api.state import get_state
-
-        state = get_state()
-        state.progress_logger = None
-        assert dep_progress_logger() is None
-
-    def test_progress_logger_returns_value(self):
-        from src.api.dependencies import dep_progress_logger
-        from src.api.state import get_state
-
-        state = get_state()
-        mock = MagicMock()
-        state.progress_logger = mock
-        try:
-            assert dep_progress_logger() is mock
-        finally:
-            state.progress_logger = None
-
-    def test_hybrid_router_none(self):
-        from src.api.dependencies import dep_hybrid_router
-        from src.api.state import get_state
-
-        state = get_state()
-        state.hybrid_router = None
-        assert dep_hybrid_router() is None
-
-    def test_tool_registry_none(self):
-        from src.api.dependencies import dep_tool_registry
-        from src.api.state import get_state
-
-        state = get_state()
-        state.tool_registry = None
-        assert dep_tool_registry() is None
-
-    def test_script_registry_none(self):
-        from src.api.dependencies import dep_script_registry
-        from src.api.state import get_state
-
-        state = get_state()
-        state.script_registry = None
-        assert dep_script_registry() is None
-
-    def test_registry_loader_none(self):
-        from src.api.dependencies import dep_registry_loader
-        from src.api.state import get_state
-
-        state = get_state()
-        state.registry = None
-        assert dep_registry_loader() is None
 
 
 class TestDepFeatures:

@@ -26,6 +26,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
+from src.api_runtime_mode import get_mode
+
 log = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -265,9 +267,7 @@ async def chat(
     # Track active requests for idle-time Q-scoring (thread-safe)
     state.increment_active()
     cancel_event = threading.Event()
-    use_disconnect_watcher = bool(
-        request.real_mode and "PYTEST_CURRENT_TEST" not in os.environ
-    )
+    use_disconnect_watcher = bool(request.real_mode and get_mode().watch_disconnect)
     watcher = (
         asyncio.create_task(watch_disconnect(http_request, cancel_event))
         if use_disconnect_watcher
