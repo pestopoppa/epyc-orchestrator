@@ -616,6 +616,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # boundary-only "data, not instructions" sentence. Both default OFF in test and prod.
     FeatureSpec("control_token_neutraliser", False, False, "CONTROL_TOKEN_NEUTRALISER", "CT-12.3(a): orchestrator-side control-token neutraliser at untrusted content boundaries with off/warn/neutralise modes (defaults to warn when enabled; default off)"),
     FeatureSpec("architect_boundary_sentence", False, False, "ARCHITECT_BOUNDARY_SENTENCE", "CT-21: inject architect-only boundary-only 'data, not instructions' sentence for architect roles (default off)"),
+    # EV-10b (eval-tower-program.md:37): cross-family surrogate-verifier scoring producer wiring (default OFF).
+    FeatureSpec("autopilot_surrogate_verifier", False, False, "AUTOPILOT_SURROGATE_VERIFIER", "EV-10b: cross-family surrogate-verifier scoring producer wiring for leak-constrained tasks; enforces check_cross_family(), preserves ground-truth oracles as authoritative arbiter, returns only opaque correctness bit to author path, and emits eval_details.details.surrogate_feedback (default off)", env_name="AUTOPILOT_SURROGATE_VERIFIER", env_parse=_env_in("1", "true", "yes", "on"), env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1231,6 +1233,7 @@ class Features:
     dc1_resume_preamble_telemetry: bool = False  # D-c1: paired resume-preamble sizing & post-resume re-derivation telemetry (default off)
     consult_integration_metrics: bool = False  # P4-1: emit consult integration-quality metrics via harness_schema (default off)
     autopilot_rubric_judge_validity_gate: bool = False  # EV-16: fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default off)
+    autopilot_surrogate_verifier: bool = False  # EV-10b: cross-family surrogate-verifier scoring producer wiring (default off)
     control_token_neutraliser: bool = False  # CT-12.3(a): orchestrator control-token neutraliser with off/warn/neutralise modes (default off)
     architect_boundary_sentence: bool = False  # CT-21: architect-only boundary-only 'data, not instructions' sentence (default off)
 

@@ -4652,6 +4652,65 @@ class EvalTower:
         self._on_question_lock = threading.Lock()
         self.on_question = on_question
         self.on_progress = on_progress
+        self._surrogate_verifier: Any | None = None
+        self._surrogate_verifier_model: str = ""
+
+    def set_surrogate_verifier(
+        self,
+        verifier_session: Any | None,
+        *,
+        verifier_model: str = "",
+    ) -> None:
+        """Configure an optional EV-10b cross-family surrogate verifier session."""
+        self._surrogate_verifier = verifier_session
+        self._surrogate_verifier_model = str(verifier_model or "")
+
+    def _maybe_run_surrogate_verifier(
+        self,
+        result: EvalResult,
+        results: Sequence[QuestionResult],
+        questions: Sequence[Mapping[str, Any]],
+        *,
+        surrogate_verifier: Any | None = None,
+        surrogate_verifier_model: str | None = None,
+    ) -> EvalResult:
+        """EV-10b default-off hook: emit ``details['surrogate_feedback']`` when enabled."""
+        try:
+            import surrogate_verifier as sv
+        except ImportError:  # pragma: no cover - package-qualified fallback
+            from scripts.autopilot import surrogate_verifier as sv
+
+        if not sv.surrogate_verifier_enabled():
+            return result
+
+        session = surrogate_verifier if surrogate_verifier is not None else self._surrogate_verifier
+        if session is None:
+            result.details["surrogate_verifier_status"] = "unconfigured"
+            return result
+
+        v_model = str(
+            surrogate_verifier_model
+            or getattr(session, "model_identity", "")
+            or self._surrogate_verifier_model
+            or os.environ.get("AUTOPILOT_SURROGATE_VERIFIER_MODEL", "")
+        )
+        session_fn = session if callable(session) else getattr(session, "verify", None)
+        if not callable(session_fn):
+            raise TypeError("surrogate_verifier must be callable or expose a callable .verify(task)")
+
+        tasks = sv.build_eval_tower_surrogate_tasks(questions, results)
+        if not tasks:
+            result.details["surrogate_verifier_status"] = "no_eligible_tasks"
+            return result
+
+        batch = sv.run_surrogate_verification(
+            tasks,
+            verifier_session=session_fn,
+            verifier_model=v_model,
+            cross_family_fn=check_cross_family,
+        )
+        result.details["surrogate_feedback"] = batch.to_journal_payload()
+        return result
 
     def set_question_artifact_dir(self, directory: str | Path | None) -> None:
         """Persist per-arm question rows under ``directory`` (window-runner path).
@@ -7429,6 +7488,9 @@ class EvalTower:
         n: int = 100,
         seed: int = 42,
         trial_id: int | None = None,
+        *,
+        surrogate_verifier: Any | None = None,
+        surrogate_verifier_model: str | None = None,
     ) -> EvalResult:
         """Tier 1: 100 stratified questions from benchmark pool, ~5min."""
         configured_core_id = os.environ.get("AUTOPILOT_T1_CORE_ID", "").strip()
@@ -7797,6 +7859,13 @@ class EvalTower:
             }
         if alfworld_note:
             result.details["alfworld_slice"] = alfworld_note
+        self._maybe_run_surrogate_verifier(
+            result,
+            results,
+            questions,
+            surrogate_verifier=surrogate_verifier,
+            surrogate_verifier_model=surrogate_verifier_model,
+        )
         return _stamp_eval_instrument(
             result,
             questions=instrument_questions,
@@ -7860,6 +7929,8 @@ class EvalTower:
         exclude_qids: set[str] | None = None,
         process_verifier: Any | None = None,
         verification_n: int = 10,
+        surrogate_verifier: Any | None = None,
+        surrogate_verifier_model: str | None = None,
     ) -> EvalResult:
         """Tier 2 with an opt-in whole-call owned-process drain boundary."""
         try:
@@ -7871,6 +7942,8 @@ class EvalTower:
                 exclude_qids=exclude_qids,
                 process_verifier=process_verifier,
                 verification_n=verification_n,
+                surrogate_verifier=surrogate_verifier,
+                surrogate_verifier_model=surrogate_verifier_model,
             )
         finally:
             finalize = getattr(process_verifier, "finalize", None)
@@ -7887,6 +7960,8 @@ class EvalTower:
         exclude_qids: set[str] | None = None,
         process_verifier: Any | None = None,
         verification_n: int = 10,
+        surrogate_verifier: Any | None = None,
+        surrogate_verifier_model: str | None = None,
     ) -> EvalResult:
         """Tier 2: 500+ full benchmark, ~30min."""
         pool = self._load_pool()
@@ -8108,6 +8183,13 @@ class EvalTower:
                 [q for q in questions if q.get("eval_partition") == "core"]
             )
             result.details["t1_core_exclusion_policy"] = t1_core_exclusion_policy
+        self._maybe_run_surrogate_verifier(
+            result,
+            results,
+            questions,
+            surrogate_verifier=surrogate_verifier,
+            surrogate_verifier_model=surrogate_verifier_model,
+        )
         return _stamp_eval_instrument(
             result,
             questions=instrument_questions,

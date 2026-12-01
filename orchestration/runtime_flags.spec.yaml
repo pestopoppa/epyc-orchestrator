@@ -56,6 +56,7 @@ flags:
   autopilot_rlvr_verifiers: baseline
   autopilot_rubric_judge_validity_gate: baseline
   autopilot_speed_physical_bound: baseline
+  autopilot_surrogate_verifier: baseline
   barter_slot_valuation: baseline
   batch_edit_mode: baseline
   binding_routing: baseline
