@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Iterable, MutableMapping
 from pathlib import Path
@@ -422,17 +423,73 @@ def recipe_env_for(role: str) -> dict[str, str]:
     return dict(declared)
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_WAVE_NOTE_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_NON_ENV_KEYS = frozenset({"ENV_NOTES", "NOTE", "NOTES", "COMMENT", "SOURCE"})
+# Short surface aliases -> matcher over the registry `surface:` string.
+_SURFACE_ALIASES = {
+    "gpu": "MI210_100PCT_VRAM",
+    "vram": "MI210_100PCT_VRAM",
+    "mi210": "MI210_100PCT_VRAM",
+    "hybrid": "HYBRID_",
+}
+
+
+def _normalize_env_value(value: object) -> str | None:
+    """Scalar -> env string; None for non-scalars. Strips `'1 (Wave 4)'` -> `'1'`."""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    text = _WAVE_NOTE_RE.sub("", str(value)).strip()
+    return text
+
+
+def _normalize_env_block(declared: object) -> dict[str, str]:
+    """Keep only valid env pairs; drop metadata keys (env_notes, note, `_x`, lowercase)."""
+    if not isinstance(declared, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in declared.items():
+        k = str(key)
+        if k.startswith("_") or k.upper() in _NON_ENV_KEYS or not _ENV_KEY_RE.match(k):
+            continue
+        v = _normalize_env_value(value)
+        if v is None:
+            continue
+        out[k] = v
+    return out
+
+
+def _surface_matches(entry_surface: object, wanted: str) -> bool:
+    have = str(entry_surface or "").upper()
+    want = _SURFACE_ALIASES.get(wanted.strip().lower(), wanted.strip()).upper()
+    if not have or not want:
+        return False
+    return have == want or (want.endswith("_") and have.startswith(want)) or (
+        want in _SURFACE_ALIASES.values() and want in have
+    )
+
+
 def champion_kernel_profile_env_for(
     role: str,
     profile: str | None = None,
     *,
     registry_path: Path | str | None = None,
+    profile_role: str | None = None,
+    surface: str | None = None,
 ) -> dict[str, str]:
     """Return opt-in champion candidate kernel_env for `role` from model_registry.yaml.
 
     Only active when `profile` is passed explicitly or `EPYC_KERNEL_PROFILE` is set in
-    the environment (e.g. `EPYC_KERNEL_PROFILE=c24_tier1`). Returns `{}` by default so
-    frozen production `v10` launches remain byte-for-byte unchanged until cutover.
+    the environment (e.g. `EPYC_KERNEL_PROFILE=c27_r5_20261201`). Returns `{}` by default
+    so frozen production `v10` launches remain byte-for-byte unchanged until cutover.
+
+    Entry selection (first hit wins): explicit `profile_role` / `EPYC_KERNEL_PROFILE_ROLE`
+    -> `surface` / `EPYC_KERNEL_SURFACE` (an entry named `<role>_*` or `<role>` whose
+    `surface:` matches; aliases gpu/vram/mi210/hybrid) -> the role's own entry. An
+    unmatched surface falls back to the default entry. Env values are normalized
+    (wave annotations stripped, bools/numbers cast) and metadata keys dropped.
     """
     selected = profile if profile is not None else os.environ.get("EPYC_KERNEL_PROFILE", "").strip()
     if not selected:
@@ -451,11 +508,39 @@ def champion_kernel_profile_env_for(
         raise ValueError(f"unknown champion kernel profile {selected!r}; valid: {sorted(profiles)}")
     roles_cfg = prof.get("roles") or {}
     normalized = _STACK_ENV_CANONICAL_ALIASES.get(role, str(Role.from_string(role) or role))
-    entry = roles_cfg.get(normalized) or roles_cfg.get(role) or {}
-    if isinstance(entry, dict) and entry.get("alias_of"):
+
+    want_role = (
+        profile_role if profile_role is not None else os.environ.get("EPYC_KERNEL_PROFILE_ROLE", "")
+    ).strip()
+    want_surface = (
+        surface if surface is not None else os.environ.get("EPYC_KERNEL_SURFACE", "")
+    ).strip()
+
+    entry: object = {}
+    if want_role:
+        if want_role not in roles_cfg:
+            raise ValueError(
+                f"unknown profile_role {want_role!r} in profile {selected!r}; valid: {sorted(roles_cfg)}"
+            )
+        entry = roles_cfg[want_role]
+    else:
+        if want_surface:
+            for name in (normalized, role):
+                for key, cand in roles_cfg.items():
+                    if (key == name or str(key).startswith(f"{name}_")) and isinstance(cand, dict):
+                        if _surface_matches(cand.get("surface"), want_surface):
+                            entry = cand
+                            break
+                if entry:
+                    break
+        if not entry:
+            entry = roles_cfg.get(normalized) or roles_cfg.get(role) or {}
+    seen = 0
+    while isinstance(entry, dict) and entry.get("alias_of") and seen < 8:
         entry = roles_cfg.get(entry["alias_of"], {})
+        seen += 1
     declared = entry.get("env", {}) if isinstance(entry, dict) else {}
-    return {str(k): str(v) for k, v in declared.items()}
+    return _normalize_env_block(declared)
 
 
 def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -496,7 +581,14 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
     env.update(_role_env_overrides(role))
     profile_name = (base_env or {}).get("EPYC_KERNEL_PROFILE") or os.environ.get("EPYC_KERNEL_PROFILE", "").strip()
     if profile_name:
-        env.update(champion_kernel_profile_env_for(role, profile=profile_name))
+        env.update(
+            champion_kernel_profile_env_for(
+                role,
+                profile=profile_name,
+                profile_role=(base_env or {}).get("EPYC_KERNEL_PROFILE_ROLE"),
+                surface=(base_env or {}).get("EPYC_KERNEL_SURFACE"),
+            )
+        )
     # The pool launcher passes "worker" for every worker type, including those
     # with distinct models. Only the launch role's own declaration applies here.
     preserve = chat_template_preservation_for_role(role, inherit_host=False)
