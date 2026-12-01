@@ -266,6 +266,7 @@ def _register_data_tools(registry: ToolRegistry) -> None:
         parameters={
             "path": {"type": "string", "description": "Path to JSON file", "required": True},
         },
+        side_effects=["read_only"],
     )
     def read_json(path: str) -> dict[str, Any]:
         """Read and parse a JSON file."""
@@ -320,6 +321,7 @@ def _register_file_tools(registry: ToolRegistry) -> None:
                 "required": False,
             },
         },
+        side_effects=["read_only"],
     )
     def read_file(path: str, max_lines: int | None = None) -> dict[str, Any]:
         """Read contents of a file."""
@@ -367,6 +369,7 @@ def _register_file_tools(registry: ToolRegistry) -> None:
                 "required": False,
             },
         },
+        side_effects=["read_only"],
     )
     def list_files(path: str, pattern: str = "*") -> dict[str, Any]:
         """List files in a directory."""

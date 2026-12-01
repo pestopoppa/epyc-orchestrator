@@ -70,7 +70,7 @@ HOT_SWAP_FEATURES = {
     # exec_containment and untrusted_tool_text are deliberately ABSENT: security flags, pinned observe-only
     # (species/structural_lab.py PINNED_OBSERVE_ONLY_FLAGS).
     "tool_selector", "tool_selector_shadow", "repl_explicit_final", "repl_explicit_final_strict",
-    "repl_turn_memory", "codemode_prompt_v2", "codemode_stubs", "repl_tool_search",
+    "repl_turn_memory", "codemode_prompt_v2", "codemode_prompt_compact", "codemode_stubs", "repl_tool_search",
     "structured_read_only", "repl_classify", "repl_handles", "repl_write_dedupe",
     "pdf_route_lighton", "l3_textrow",
     # AEI-CHAT-FINISH-REASON / AEI-TRUNC-NOTICE. http_post_guard is a security flag: ABSENT, pinned observe-only.

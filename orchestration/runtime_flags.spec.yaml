@@ -64,6 +64,7 @@ flags:
   claude_code_mcp_chat: baseline
   codemode_effect_wal: baseline
   codemode_guards: baseline
+  codemode_prompt_compact: baseline
   codemode_prompt_v2: baseline
   codemode_stubs: baseline
   compaction_failed_action_ledger: baseline

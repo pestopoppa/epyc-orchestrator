@@ -166,7 +166,7 @@ def registry_with_trace_navigation(registry: Any, env: Any) -> Any:
             ensure_ascii=False,
             sort_keys=True,
         ),
-        side_effects=[],
+        side_effects=["read_only"],
         allowed_callers=["direct", "chain"],
     ), update=True)
     local.register_tool(Tool(
@@ -183,7 +183,7 @@ def registry_with_trace_navigation(registry: Any, env: Any) -> Any:
             ensure_ascii=False,
             sort_keys=True,
         ),
-        side_effects=[],
+        side_effects=["read_only"],
         allowed_callers=["direct", "chain"],
     ), update=True)
     return local

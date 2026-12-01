@@ -13,7 +13,6 @@ Types come from the JSON schemas; a return type comes from an optional ``returns
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -36,7 +35,7 @@ def _one_line(text: str, limit: int = 160) -> str:
     return t if len(t) <= limit else t[: limit - 3].rstrip() + "..."
 
 
-def render_stub(tool: Mapping[str, Any]) -> str:
+def render_stub(tool: Mapping[str, Any], *, compact: bool = False) -> str:
     """Def-line stub plus one-line docstring for one ``{name, description, parameters[, returns, returns_doc]}`` tool."""
     name = str(tool["name"])
     params = tool.get("parameters") or {}
@@ -48,6 +47,10 @@ def render_stub(tool: Mapping[str, Any]) -> str:
         ty = _PY_TYPES.get(str(spec.get("type", "string")), "Any")
         (required if spec.get("required") else optional).append(f"{pn}: {ty}" if spec.get("required") else f"{pn}: {ty} = None")
     ret = str(tool.get("returns") or "Any")
+    if compact:
+        note = _one_line(tool.get("returns_doc") or tool.get("description", ""), 64)
+        suffix = f"  # {note}" if note else ""
+        return f"def {name}({', '.join(required + optional)}) -> {ret}: ...{suffix}"
     doc = f"  # {_one_line(tool['returns_doc'], 100)}" if tool.get("returns_doc") else ""
     return f"def {name}({', '.join(required + optional)}) -> {ret}:{doc}\n    \"\"\"{_one_line(tool.get('description', ''))}\"\"\""
 
@@ -63,6 +66,11 @@ STUB_CORE_LINES = (
 
 
 def render_stubs_block(tools: Sequence[Mapping[str, Any]], selected: Sequence[str]) -> str:
+    from src.prompt_builders.codemode_prompt import prompt_compact_enabled
+
+    compact = prompt_compact_enabled()
     by = {t["name"]: t for t in tools}
-    body = [render_stub(by[n]) for n in selected if n in by]
+    body = [render_stub(by[n], compact=compact) for n in selected if n in by]
+    if compact:
+        return "\n".join(["## Selected Tools", "```python", *body, "```"])
     return "\n".join(["## Tools (selected for this request)", *STUB_CORE_LINES, "", "```python", *body, "```"])

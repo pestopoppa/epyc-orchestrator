@@ -221,6 +221,10 @@ class PromptBuilder:
 
         from src.prompt_builders import codemode_prompt as _cm
 
+        if self.config.codemode and _cm.prompt_compact_enabled():  # CM-COMPACT (default off)
+            from src.prompt_builders.tool_selector import selector_variant
+
+            return _cm.compact_tools_text(selector_active=selector_variant() != "off")
         if self.config.codemode and _cm.prompt_v2_enabled():  # codemode fix 3 (default off; tool-task variant only)
             return _cm.V2_TOOLS
 
@@ -260,6 +264,8 @@ class PromptBuilder:
                 _log.warning("Failed to read rules_file %s: %s", self.config.rules_file, exc)
         from src.prompt_builders import codemode_prompt as _cm
 
+        if self.config.codemode and _cm.prompt_compact_enabled():  # CM-COMPACT (default off)
+            return _cm.compact_rules()
         if self.config.codemode and _cm.prompt_v2_enabled():  # codemode fix 3 (default off; tool-task variant only)
             return _cm.v2_rules()
         return DEFAULT_ROOT_LM_RULES
@@ -322,11 +328,12 @@ class PromptBuilder:
         _counter_tail = _stable_prefix or bool(getattr(_get_features(), "repl_turn_counter_tail", False))
         from src.prompt_builders import codemode_prompt as _cm
 
-        _system_text = (
-            _cm.V2_SYSTEM  # codemode fix 3 (default off; tool-task variant only)
-            if self.config.codemode and _cm.prompt_v2_enabled()
-            else resolve_prompt("root_lm_system", _ROOT_LM_SYSTEM_FALLBACK)
-        )
+        if self.config.codemode and _cm.prompt_compact_enabled():
+            _system_text = _cm.COMPACT_SYSTEM
+        elif self.config.codemode and _cm.prompt_v2_enabled():
+            _system_text = _cm.V2_SYSTEM  # codemode fix 3 (default off; tool-task variant only)
+        else:
+            _system_text = resolve_prompt("root_lm_system", _ROOT_LM_SYSTEM_FALLBACK)
         prompt = RootLMPrompt(
             system=with_agent_file(_system_text, role) if role else _system_text,
             tools=self._resolve_tools() if _stable_prefix else _selected_tools_or(self._resolve_tools(), original_prompt),

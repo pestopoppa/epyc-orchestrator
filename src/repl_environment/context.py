@@ -1264,10 +1264,22 @@ class _ContextMixin:
         import json as _json
 
         result = self._invoke_tool(tool_name, **kwargs)
+        # CM-3: ToolRegistry.invoke() returns a ToolOutput envelope when
+        # structured_read_only or structured_tool_output is enabled. Serialize
+        # success outputs transparently and error/pending envelopes via to_machine()
+        # so json.loads(CALL(...)) never receives a repr string.
+        if hasattr(result, "to_machine") and hasattr(result, "ok"):
+            payload = (
+                result.output
+                if result.ok and getattr(result, "status", "success") == "success"
+                else result.to_machine()
+            )
+        else:
+            payload = result
         try:
-            return _json.dumps(result, indent=2, default=str)
+            return _json.dumps(payload, indent=2, default=str)
         except (TypeError, ValueError):
-            return str(result)
+            return str(payload)
 
     def _list_tools(self, deferred: bool = False) -> list[dict[str, Any]]:
         """List available tools for the current role.

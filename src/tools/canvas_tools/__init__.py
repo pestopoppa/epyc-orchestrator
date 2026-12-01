@@ -252,6 +252,7 @@ def register_canvas_tools(registry: ToolRegistry) -> int:
                 "description": "Path to baseline canvas for diff comparison",
             },
         },
+        side_effects=["read_only"],
     )(import_canvas_edits)
 
     registry.register_handler(
@@ -265,6 +266,7 @@ def register_canvas_tools(registry: ToolRegistry) -> int:
                 "description": "Directory to search (defaults to logs/canvases)",
             },
         },
+        side_effects=["read_only"],
     )(list_canvases)
 
     return 3

@@ -179,6 +179,7 @@ def register_read_tool(registry: ToolRegistry) -> int:
             },
         },
         handler=read_file,
+        side_effects=["read_only"],
     )
 
     registry.register_tool(tool)

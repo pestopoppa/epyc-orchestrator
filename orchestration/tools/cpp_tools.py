@@ -819,6 +819,7 @@ def register_math_tools(registry) -> int:
                 "b": {"type": "array", "required": True, "description": "Right-hand side vector"},
             },
             handler=lambda A, b: tools.matrix_solve(A, b),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -838,6 +839,7 @@ def register_math_tools(registry) -> int:
                 },
             },
             handler=lambda A, vectors=False: tools.matrix_eigenvalues(A, vectors),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -859,6 +861,7 @@ def register_math_tools(registry) -> int:
                 },
             },
             handler=lambda y0, t_span, coefficients=None: tools.solve_ode(y0, t_span, coefficients),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -882,6 +885,7 @@ def register_math_tools(registry) -> int:
             handler=lambda bounds, function="constant", n_samples=10000: (
                 tools.monte_carlo_integrate(bounds, function, n_samples)
             ),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -903,6 +907,7 @@ def register_math_tools(registry) -> int:
                 },
             },
             handler=lambda x, y, plot_type="line": tools.plot(x, y, plot_type),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -935,6 +940,7 @@ def register_math_tools(registry) -> int:
             handler=lambda log_density, x0, n_samples=10000, proposal_std=1.0: tools.mcmc(
                 log_density, x0, n_samples, proposal_std
             ),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -962,6 +968,7 @@ def register_math_tools(registry) -> int:
             handler=lambda bounds, objective, n_iter=25: tools.bayesopt(
                 bounds, objective, n_iter=n_iter
             ),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -979,6 +986,7 @@ def register_math_tools(registry) -> int:
                 "title": {"type": "string", "required": False, "description": "Plot title"},
             },
             handler=lambda x, y, title="": tools.plot_sixel(x, y, title=title),
+            side_effects=["read_only"],
         ),
         update=True,
     )
@@ -995,6 +1003,7 @@ def register_math_tools(registry) -> int:
                 "format": {"type": "string", "required": False, "description": "unicode or ascii"},
             },
             handler=lambda latex, format="unicode": tools.render_math(latex, format),
+            side_effects=["read_only"],
         ),
         update=True,
     )

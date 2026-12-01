@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
+from typing import Any
 
 from src.graph.helpers import _validate_final_answer
 from src.structured_output.repair import parse_with_repair
@@ -84,6 +84,15 @@ def _batch_repair_completer(llm_primitives, role: str, persona: str | None):
     return complete
 
 
+def _unwrap_tool_result(result: Any) -> Any:
+    """Unwrap CM-3 / structured ToolOutput envelopes for combined-op callers."""
+    if hasattr(result, "to_machine") and hasattr(result, "ok"):
+        if not result.ok:
+            return f"[ERROR: {getattr(result, 'output', 'tool failed')}]"
+        return getattr(result, "output", result)
+    return result
+
+
 class _CombinedOpsMixin:
     """Mixin providing combined REPL operations to reduce turn count.
 
@@ -115,10 +124,12 @@ class _CombinedOpsMixin:
         if self.tool_registry is None:
             return "[ERROR: No tool registry configured — cannot invoke web_search]"
         try:
-            result = self._registry_invoke_observed(
-                "web_search",
-                query=query,
-                max_results=max_results,
+            result = _unwrap_tool_result(
+                self._registry_invoke_observed(
+                    "web_search",
+                    query=query,
+                    max_results=max_results,
+                )
             )
             import json as _json
             if isinstance(result, (dict, list)):
@@ -161,10 +172,12 @@ class _CombinedOpsMixin:
         results = {}
         for query in queries:
             try:
-                result = self._registry_invoke_observed(
-                    "web_search",
-                    query=query,
-                    max_results=max_results,
+                result = _unwrap_tool_result(
+                    self._registry_invoke_observed(
+                        "web_search",
+                        query=query,
+                        max_results=max_results,
+                    )
                 )
                 results[query] = result
             except Exception as e:
@@ -222,19 +235,23 @@ class _CombinedOpsMixin:
 
         # Step 1: web search
         try:
-            web_result = self._registry_invoke_observed(
-                "web_search",
-                query=query,
-                max_results=max_results,
+            web_result = _unwrap_tool_result(
+                self._registry_invoke_observed(
+                    "web_search",
+                    query=query,
+                    max_results=max_results,
+                )
             )
         except Exception as e:
             web_result = f"[ERROR: {type(e).__name__}: {e}]"
 
         # Step 2: wikipedia verification
         try:
-            wiki_result = self._registry_invoke_observed(
-                "search_wikipedia",
-                query=query,
+            wiki_result = _unwrap_tool_result(
+                self._registry_invoke_observed(
+                    "search_wikipedia",
+                    query=query,
+                )
             )
         except Exception as e:
             wiki_result = f"[ERROR: {type(e).__name__}: {e}]"

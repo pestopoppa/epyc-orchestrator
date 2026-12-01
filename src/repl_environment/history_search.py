@@ -155,7 +155,7 @@ def install(env, state):
             local.register_tool(Tool(name='grep_history', description='Search this session verbatim log, oldest first; offset is a match index.',
                 category=ToolCategory.DATA, parameters={'pattern': {'type': 'string', 'required': True},
                 'context_lines': {'type': 'integer'}, 'offset': {'type': 'integer'}, 'count': {'type': 'boolean'}, 'page_size': {'type': 'integer'}},
-                handler=env._grep_history, side_effects=[], allowed_callers=['direct', 'chain']), update=True)
+                handler=env._grep_history, side_effects=["read_only"], allowed_callers=['direct', 'chain']), update=True)
             env.tool_registry = local
     globals_dict = {'grep_history': env._grep_history}
     env._count_tool_calls(globals_dict)

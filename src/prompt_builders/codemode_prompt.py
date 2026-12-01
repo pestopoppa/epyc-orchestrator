@@ -12,18 +12,23 @@ tool request) AND the flag set. The QA / coding prompt (everything else) is unto
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 
 from src.flag_env import flag_env
 
 ENV_PROMPT = "ORCHESTRATOR_CODEMODE_PROMPT"
+ENV_COMPACT = "ORCHESTRATOR_CODEMODE_PROMPT_COMPACT"
 ENV_STUBS = "ORCHESTRATOR_CODEMODE_STUBS"
 
 
 def prompt_v2_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = flag_env() if environ is None else environ
     return str(env.get(ENV_PROMPT, "")).strip().lower() == "v2"
+
+
+def prompt_compact_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = flag_env() if environ is None else environ
+    return str(env.get(ENV_COMPACT, "")).strip().lower() in ("1", "true", "on", "yes")
 
 
 def _stubs_on(environ: Mapping[str, str] | None = None) -> bool:
@@ -128,3 +133,42 @@ def v2_rules() -> str:
 ## OTHER RULES
 - NEVER send full context to llm_call - use peek() or grep() first.
 - Do NOT reason in Python comments. Think first, then write only executable statements ending with FINAL()."""
+
+
+# ── CM-COMPACT (intake-2789): compact code-mode prompt variant (default off) ───────────────────────
+COMPACT_SYSTEM = (
+    "Write ONLY valid Python for the sandboxed REPL (no prose, no markdown). "
+    'Simple questions: FINAL("answer"). '
+    "Tool/file tasks: batch calls/loops in one snippet, then call FINAL(answer)."
+)
+
+COMPACT_TOOLS = """\
+Globals: `context: str`, `artifacts: dict`, `peek(n, file_path)`, `grep(pattern, file_path=None)`, `read_file(path)`, `list_dir(path)`, `file_info(path)`, `file_write_safe(path, content)`, `llm_call(prompt, role='worker')`, `escalate(reason, target_role=None)`, `FINAL(answer)`.
+Tools: `TOOL(name, **kw)` (object) / `CALL(name, **kw)` (JSON) / `list_tools()` (print names only)."""
+
+COMPACT_TOOLS_SELECTED = """\
+Globals: `context: str`, `artifacts: dict`, `peek(n, file_path)`, `grep(pattern, file_path=None)`, `file_info(path)`, `llm_call(prompt, role='worker')`, `escalate(reason, target_role=None)`, `FINAL(answer)`.
+Call selected functions directly (raise on error), or `TOOL`/`CALL`; discover more with `search_tools(q)`, `describe_tool(n)`, `list_tools()`."""
+
+
+def compact_tools_text(*, selector_active: bool = False) -> str:
+    return COMPACT_TOOLS_SELECTED if selector_active else COMPACT_TOOLS
+
+
+def compact_rules() -> str:
+    if _stubs_on():
+        listing = 'names = list_dir("data/inbox")'
+    else:
+        listing = 'names = [e["name"] for e in list_dir("data/inbox")["files"]]'
+    return f"""\
+- Blocked (pre-exec refusal): `open()`, `eval()`, `exec()`, `compile()`, `dir()`, `getattr()`, `hasattr()`, `vars()`, `globals()`, `locals()`, `os`, `pathlib`, `sys`, `subprocess`, `shutil`, `socket`, `tempfile`, `threading`.
+- Files: `read_file(p)`, `peek(n, file_path=p)` (`peek(n)` reads `context`), `list_dir(p)`, `file_write_safe(p, s)`.
+- Preloaded: `json`, `math`, `re`, `statistics`, `collections`, `itertools`, `datetime`.
+- Batch loops/calls in ONE snippet; end with `FINAL(answer)`. Fix only the failing line on error. Never pass full `context` to `llm_call`.
+Example:
+```python
+{listing}
+total = sum(json.loads(read_file("data/inbox/" + n))["qty"] for n in names)
+file_write_safe("out/summary.json", json.dumps({{"total_qty": total, "files": len(names)}}))
+FINAL("wrote %d files" % len(names))
+```"""

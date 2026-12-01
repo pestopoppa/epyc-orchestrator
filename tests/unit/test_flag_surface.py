@@ -83,6 +83,12 @@ def _prompt_v2():
     return prompt_v2_enabled()
 
 
+def _prompt_compact():
+    from src.prompt_builders.codemode_prompt import prompt_compact_enabled
+
+    return prompt_compact_enabled()
+
+
 def _stubs():
     from src.prompt_builders.codemode_stubs import stubs_enabled
 
@@ -134,6 +140,7 @@ CASES = {
     "repl_explicit_final_strict": (_explicit_final, "strict", "tools"),
     "repl_turn_memory": (_turn_memory, 4, 0),
     "codemode_prompt_v2": (_prompt_v2, True, False),
+    "codemode_prompt_compact": (_prompt_compact, True, False),
     "codemode_stubs": (_stubs, True, False),
     "repl_tool_search": (_cm("ENV_SEARCH"), True, False),
     "structured_read_only": (_structured_read_only, True, False),
@@ -155,6 +162,7 @@ def test_every_new_flag_is_registered_with_its_original_env_name():
         "repl_explicit_final_strict": "ORCHESTRATOR_REPL_EXPLICIT_FINAL",
         "repl_turn_memory": "ORCHESTRATOR_REPL_TURN_MEMORY",
         "codemode_prompt_v2": "ORCHESTRATOR_CODEMODE_PROMPT",
+        "codemode_prompt_compact": "ORCHESTRATOR_CODEMODE_PROMPT_COMPACT",
         "codemode_stubs": "ORCHESTRATOR_CODEMODE_STUBS",
         "repl_tool_search": "ORCHESTRATOR_REPL_TOOL_SEARCH",
         "structured_read_only": "ORCHESTRATOR_STRUCTURED_READ_ONLY",
@@ -223,6 +231,7 @@ ENV_SAMPLES = [
     ("ORCHESTRATOR_REPL_EXPLICIT_FINAL", ["", "0", "off", "1", "strict", "tools", "weird"]),
     ("ORCHESTRATOR_REPL_TURN_MEMORY", ["", "0", "4", "-3", "abc", "99"]),
     ("ORCHESTRATOR_CODEMODE_PROMPT", ["", "v2", "v1", "V2"]),
+    ("ORCHESTRATOR_CODEMODE_PROMPT_COMPACT", ["", "1", "0", "true"]),
     ("ORCHESTRATOR_CODEMODE_STUBS", ["", "1", "0", "true", "on", "no"]),
     ("ORCHESTRATOR_REPL_TOOL_SEARCH", ["", "1", "0", "yes"]),
     ("ORCHESTRATOR_STRUCTURED_READ_ONLY", ["", "1", "0"]),

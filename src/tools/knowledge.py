@@ -355,6 +355,7 @@ def register_knowledge_tools(registry: "ToolRegistry") -> int:
                 },
             },
             handler=search_arxiv,
+            side_effects=["read_only"],
         ),
         Tool(
             name="search_papers",
@@ -378,6 +379,7 @@ def register_knowledge_tools(registry: "ToolRegistry") -> int:
                 },
             },
             handler=search_papers,
+            side_effects=["read_only"],
         ),
         Tool(
             name="search_wikipedia",
@@ -401,6 +403,7 @@ def register_knowledge_tools(registry: "ToolRegistry") -> int:
                 },
             },
             handler=search_wikipedia,
+            side_effects=["read_only"],
         ),
         Tool(
             name="get_wikipedia_article",
@@ -419,6 +422,7 @@ def register_knowledge_tools(registry: "ToolRegistry") -> int:
                 },
             },
             handler=get_wikipedia_article,
+            side_effects=["read_only"],
         ),
         Tool(
             name="search_books",
@@ -442,6 +446,7 @@ def register_knowledge_tools(registry: "ToolRegistry") -> int:
                 },
             },
             handler=search_books,
+            side_effects=["read_only"],
         ),
     ]
 

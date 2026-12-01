@@ -366,6 +366,7 @@ def register_fetch_tool(registry: ToolRegistry) -> int:
             },
         },
         handler=fetch_docs,
+        side_effects=["read_only"],
     )
 
     registry.register_tool(tool)

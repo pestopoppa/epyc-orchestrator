@@ -418,6 +418,7 @@ def register_search_tool(registry: ToolRegistry) -> int:
             },
         },
         handler=web_search,
+        side_effects=["read_only"],
     )
 
     registry.register_tool(tool)

@@ -88,6 +88,7 @@ def register_data_tools(registry: ToolRegistry) -> int:
             },
         },
         handler=json_parse,
+        side_effects=["read_only"],
     )
 
     registry.register_tool(tool)

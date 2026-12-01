@@ -212,6 +212,7 @@ def register_list_tool(registry: ToolRegistry) -> int:
             },
         },
         handler=list_dir,
+        side_effects=["read_only"],
     )
 
     registry.register_tool(tool)
