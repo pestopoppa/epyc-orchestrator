@@ -32,15 +32,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Default server URL — sourced from centralized config
-from src.config import get_config as _get_config
 
-DEFAULT_OCR_URL = _get_config().server_urls.ocr_server
+def _get_config():
+    """Resolve config lazily (A3-20): nothing is read at import time."""
+    from src.config import get_config
 
-# Timeouts
-SINGLE_PAGE_TIMEOUT = _get_config().timeouts.ocr_single_page
-PDF_TIMEOUT = _get_config().timeouts.ocr_pdf
-HEALTH_CHECK_TIMEOUT = _get_config().timeouts.health_check
+    return get_config()
+
+
+def __getattr__(name: str):
+    """Module-level config-backed constants, resolved on access (not import)."""
+    if name == "DEFAULT_OCR_URL":
+        return _get_config().server_urls.ocr_server
+    if name == "SINGLE_PAGE_TIMEOUT":
+        return _get_config().timeouts.ocr_single_page
+    if name == "PDF_TIMEOUT":
+        return _get_config().timeouts.ocr_pdf
+    if name == "HEALTH_CHECK_TIMEOUT":
+        return _get_config().timeouts.health_check
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 
 def _use_local_structured_pdf_extractor() -> bool:
@@ -161,12 +172,14 @@ class DocumentFormalizerClient:
             print(result.full_text)
     """
 
-    def __init__(self, base_url: str = DEFAULT_OCR_URL):
+    def __init__(self, base_url: str | None = None):
         """Initialize the client.
 
         Args:
             base_url: Base URL of the LightOnOCR server (default: http://localhost:9001)
         """
+        if base_url is None:
+            base_url = _get_config().server_urls.ocr_server
         self.base_url = base_url.rstrip("/")
         self._client: httpx.AsyncClient | None = None
 
@@ -175,7 +188,7 @@ class DocumentFormalizerClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
-                timeout=httpx.Timeout(PDF_TIMEOUT, connect=10.0),
+                timeout=httpx.Timeout(_get_config().timeouts.ocr_pdf, connect=10.0),
             )
         return self._client
 
@@ -201,7 +214,7 @@ class DocumentFormalizerClient:
         """
         try:
             client = await self._get_client()
-            response = await client.get("/health", timeout=HEALTH_CHECK_TIMEOUT)
+            response = await client.get("/health", timeout=_get_config().timeouts.health_check)
             return response.status_code == 200
         except (httpx.RequestError, httpx.TimeoutException):
             return False
@@ -217,7 +230,7 @@ class DocumentFormalizerClient:
         Args:
             image: PIL Image, bytes, or base64 string.
             output_format: Output format ("text", "bbox", or "json").
-            timeout: Request timeout in seconds (default: SINGLE_PAGE_TIMEOUT).
+            timeout: Request timeout in seconds (default: config timeouts.ocr_single_page).
 
         Returns:
             PageOCRResult with text and bounding boxes.
@@ -245,7 +258,7 @@ class DocumentFormalizerClient:
             response = await client.post(
                 "/v1/document/ocr",
                 data={"image": image_b64, "output_format": output_format},
-                timeout=SINGLE_PAGE_TIMEOUT if timeout is None else timeout,
+                timeout=_get_config().timeouts.ocr_single_page if timeout is None else timeout,
             )
 
             if response.status_code != 200:
@@ -295,7 +308,7 @@ class DocumentFormalizerClient:
                     "/v1/document/pdf",
                     files={"file": (path.name, f, "application/pdf")},
                     data={"output_format": output_format, "max_pages": str(max_pages)},
-                    timeout=PDF_TIMEOUT,
+                    timeout=_get_config().timeouts.ocr_pdf,
                 )
 
             if response.status_code != 200:

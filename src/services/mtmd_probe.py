@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -40,4 +41,27 @@ def mtmd_subprocess_env(cli_path: str | Path, threads: int) -> dict[str, str]:
     return env
 
 
-__all__ = ["mtmd_subprocess_env", "run_mtmd_probe"]
+_STRICT_VERSION_RE = re.compile(r"version: (\d+) \(([0-9a-f]+)\)")
+
+
+def probe_mtmd_version(path: Path, *, strict: bool = False) -> str | None:
+    """Run the shared probe; return a version string if it exits successfully.
+
+    ``strict=True`` requires the ``version: <n> (<hash>)`` build identity and
+    returns just that match; ``strict=False`` returns the first stripped line
+    containing ``version:``. Single implementation behind the lightonocr server
+    and ``VLDescribeAnalyzer`` (A3-20).
+    """
+    proc = run_mtmd_probe(path)
+    if proc is None or proc.returncode != 0:
+        return None
+    if strict:
+        match = _STRICT_VERSION_RE.search(proc.stdout)
+        return match.group(0) if match else None
+    for line in proc.stdout.splitlines():
+        if "version:" in line:
+            return line.strip()
+    return None
+
+
+__all__ = ["mtmd_subprocess_env", "probe_mtmd_version", "run_mtmd_probe"]

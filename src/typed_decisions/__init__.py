@@ -28,45 +28,82 @@ a live route; TD-5 performs that wiring, gated by the default-off
 
 from __future__ import annotations
 
-from src.typed_decisions.native import run_typed_decisions_native
-from src.typed_decisions.runner import run_typed_decisions
-from src.typed_decisions.self_check import (
-    SelfCheckInput,
-    SelfCheckTelemetry,
-    SelfCheckVerdict,
-    build_primitives_self_check_checker,
-    build_self_check_question,
-    load_self_check_jsonl,
-    offline_heuristic_self_check,
-    per_turn_self_check_enabled,
-    run_turn_self_check,
-    run_turn_self_check_async,
-    summarize_self_check_disagreements,
-)
-from src.typed_decisions.sidecar_profiles import (
-    ELEPHANT1_PROFILE,
-    KNOWLINE4B_PROFILE,
-    OPTION_C_PROFILES,
-    QUESTION_FAMILY_TO_ROLE,
-    ROLE_DOMAIN,
-    ROLE_PRIORITY,
-    EulerLoopSpec,
-    QuestionFamily,
-    SidecarProfile,
-    SidecarRouteResolution,
-    cpu_sidecar_enabled,
-    get_sidecar_profile,
-    option_c_summary,
-    resolve_sidecar_route,
-    split_questions_by_sidecar,
-)
-from src.typed_decisions.types import (
-    Decision,
-    DecisionResult,
-    ParseFailure,
-    Question,
-    QuestionKind,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+# Lazy public surface (A3-13): importing a light submodule such as
+# ``src.typed_decisions.prepared_action`` no longer eagerly loads ``native`` and
+# ``runner``. Names resolve on first attribute access.
+_LAZY_EXPORTS: dict[str, str] = {
+    "Decision": "src.typed_decisions.types",
+    "DecisionResult": "src.typed_decisions.types",
+    "ELEPHANT1_PROFILE": "src.typed_decisions.sidecar_profiles",
+    "EulerLoopSpec": "src.typed_decisions.sidecar_profiles",
+    "KNOWLINE4B_PROFILE": "src.typed_decisions.sidecar_profiles",
+    "OPTION_C_PROFILES": "src.typed_decisions.sidecar_profiles",
+    "ParseFailure": "src.typed_decisions.types",
+    "QUESTION_FAMILY_TO_ROLE": "src.typed_decisions.sidecar_profiles",
+    "Question": "src.typed_decisions.types",
+    "QuestionFamily": "src.typed_decisions.sidecar_profiles",
+    "QuestionKind": "src.typed_decisions.types",
+    "ROLE_DOMAIN": "src.typed_decisions.sidecar_profiles",
+    "ROLE_PRIORITY": "src.typed_decisions.sidecar_profiles",
+    "SelfCheckInput": "src.typed_decisions.self_check",
+    "SelfCheckTelemetry": "src.typed_decisions.self_check",
+    "SelfCheckVerdict": "src.typed_decisions.self_check",
+    "SidecarProfile": "src.typed_decisions.sidecar_profiles",
+    "SidecarRouteResolution": "src.typed_decisions.sidecar_profiles",
+    "build_primitives_self_check_checker": "src.typed_decisions.self_check",
+    "build_self_check_question": "src.typed_decisions.self_check",
+    "cpu_sidecar_enabled": "src.typed_decisions.sidecar_profiles",
+    "get_sidecar_profile": "src.typed_decisions.sidecar_profiles",
+    "load_self_check_jsonl": "src.typed_decisions.self_check",
+    "offline_heuristic_self_check": "src.typed_decisions.self_check",
+    "option_c_summary": "src.typed_decisions.sidecar_profiles",
+    "per_turn_self_check_enabled": "src.typed_decisions.self_check",
+    "resolve_sidecar_route": "src.typed_decisions.sidecar_profiles",
+    "run_turn_self_check": "src.typed_decisions.self_check",
+    "run_turn_self_check_async": "src.typed_decisions.self_check",
+    "run_typed_decisions": "src.typed_decisions.runner",
+    "run_typed_decisions_native": "src.typed_decisions.native",
+    "split_questions_by_sidecar": "src.typed_decisions.sidecar_profiles",
+    "summarize_self_check_disagreements": "src.typed_decisions.self_check"
+}
+
+if TYPE_CHECKING:  # pragma: no cover - static analysis only
+    from src.typed_decisions.native import run_typed_decisions_native
+    from src.typed_decisions.runner import run_typed_decisions
+    from src.typed_decisions.self_check import SelfCheckInput
+    from src.typed_decisions.self_check import SelfCheckTelemetry
+    from src.typed_decisions.self_check import SelfCheckVerdict
+    from src.typed_decisions.self_check import build_primitives_self_check_checker
+    from src.typed_decisions.self_check import build_self_check_question
+    from src.typed_decisions.self_check import load_self_check_jsonl
+    from src.typed_decisions.self_check import offline_heuristic_self_check
+    from src.typed_decisions.self_check import per_turn_self_check_enabled
+    from src.typed_decisions.self_check import run_turn_self_check
+    from src.typed_decisions.self_check import run_turn_self_check_async
+    from src.typed_decisions.self_check import summarize_self_check_disagreements
+    from src.typed_decisions.sidecar_profiles import ELEPHANT1_PROFILE
+    from src.typed_decisions.sidecar_profiles import EulerLoopSpec
+    from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
+    from src.typed_decisions.sidecar_profiles import OPTION_C_PROFILES
+    from src.typed_decisions.sidecar_profiles import QUESTION_FAMILY_TO_ROLE
+    from src.typed_decisions.sidecar_profiles import QuestionFamily
+    from src.typed_decisions.sidecar_profiles import ROLE_DOMAIN
+    from src.typed_decisions.sidecar_profiles import ROLE_PRIORITY
+    from src.typed_decisions.sidecar_profiles import SidecarProfile
+    from src.typed_decisions.sidecar_profiles import SidecarRouteResolution
+    from src.typed_decisions.sidecar_profiles import cpu_sidecar_enabled
+    from src.typed_decisions.sidecar_profiles import get_sidecar_profile
+    from src.typed_decisions.sidecar_profiles import option_c_summary
+    from src.typed_decisions.sidecar_profiles import resolve_sidecar_route
+    from src.typed_decisions.sidecar_profiles import split_questions_by_sidecar
+    from src.typed_decisions.types import Decision
+    from src.typed_decisions.types import DecisionResult
+    from src.typed_decisions.types import ParseFailure
+    from src.typed_decisions.types import Question
+    from src.typed_decisions.types import QuestionKind
 
 __all__ = [
     "Decision",
@@ -103,3 +140,16 @@ __all__ = [
     "split_questions_by_sidecar",
     "summarize_self_check_disagreements",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -51,14 +51,11 @@ def test_explicit_kernel_path_overrides_bypass_store_lookup_on_import() -> None:
         kernel_paths.backend_dir = fail_if_looked_up
         kernel_paths.server_binary = fail_if_looked_up
 
-        from src.config.models import PathsConfig, VisionConfig, WorkerPoolPathsConfig
+        from src.config.models import PathsConfig, VisionConfig
         import scripts.server.stack_paths as stack_paths
 
         assert PathsConfig().llama_cpp_bin == Path(os.environ["ORCHESTRATOR_PATHS_LLAMA_CPP_BIN"])
         assert VisionConfig().llama_mtmd_cli == Path(os.environ["ORCHESTRATOR_PATHS_LLAMA_MTMD"])
-        assert WorkerPoolPathsConfig().llama_server_path == Path(
-            os.environ["ORCHESTRATOR_PATHS_LLAMA_SERVER"]
-        )
         assert stack_paths._PATHS["llama_cpp_bin"] == Path(
             os.environ["ORCHESTRATOR_PATHS_LLAMA_CPP_BIN"]
         )
@@ -68,7 +65,6 @@ def test_explicit_kernel_path_overrides_bypass_store_lookup_on_import() -> None:
         os.environ["ORCHESTRATOR_PATHS_LLAMA_SERVER"] = ""
         assert PathsConfig().llama_cpp_bin == Path("")
         assert VisionConfig().llama_mtmd_cli == Path("")
-        assert WorkerPoolPathsConfig().llama_server_path == Path("")
         assert stack_paths._get_paths()["llama_cpp_bin"] == Path("")
         """,
         env=env,
@@ -91,9 +87,9 @@ import src.registry.kernel_paths as kernel_paths
 kernel_paths.PRODUCTION_ROOT = Path(sys.argv[1])
 assert not kernel_paths.PRODUCTION_ROOT.exists()
 
-from src.config.models import PathsConfig, VisionConfig, WorkerPoolPathsConfig
+from src.config.models import PathsConfig, VisionConfig
 
-for construct in (PathsConfig, VisionConfig, WorkerPoolPathsConfig):
+for construct in (PathsConfig, VisionConfig):
     try:
         construct()
     except kernel_paths.KernelPathError:

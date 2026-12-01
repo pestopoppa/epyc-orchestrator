@@ -46,8 +46,6 @@ SINK_CALLS = {"llm_call", "llm_batch", "_http_call", "chat_completion_call"}
 ACCOUNTED_ELSEWHERE = {
     # prompts that are request.prompt / request.context: neutralised in ChatRequest (CT-12.3a)
     "api/routes/chat.py::_try_cheap_first": "request.prompt/context neutralised by ChatRequest",
-    "api/routes/chat.py::chat_stream": "request.prompt neutralised by ChatRequest / builder",
-    "api/routes/chat.py::generate": "request.prompt neutralised by ChatRequest / builder",
     "api/routes/chat_pipeline/stages.py::_execute_react": "build_root_lm_prompt neutralises its inputs",
     "api/routes/chat_pipeline/stream_adapter.py::_stream_repl": "build_root_lm_prompt/build_escalation_prompt neutralise",
     "api/routes/chat_pipeline/proactive_stage.py::_request_plan_steps": "plan_prompt comes from build_task_decomposition_prompt (called in _execute_proactive), which neutralises",
@@ -56,6 +54,7 @@ ACCOUNTED_ELSEWHERE = {
     "api/routes/openai_compat.py::_run_client_tool_completion": "messages come from OpenAIChatRequest (content + tool_calls neutralised, CT-12.3a)",
     "api/routes/openai_compat.py::_call": "closure inside _run_client_tool_completion (picker re-call): sends the same already-neutralised OpenAIChatRequest messages, plus server-executed list_tools/search_tools/describe_tool results rendered from the CLIENT's own tool definitions (names/descriptions the same client already supplied in this request; no tool-output text)",
     "api/routes/openai_compat.py::generate_stream": "OpenAIChatRequest messages neutralised (CT-12.3a)",
+    "api/routes/openai_compat.py::_create_v1_streaming_response": "extracted /v1 streaming layer (LOOP-83): sends prompts derived from OpenAIChatRequest messages neutralised at the request boundary (CT-12.3a)",
     "api/routes/chat_utils.py::_formalize_output": "build_formalizer_prompt neutralises",
     "api/routes/voice.py::response_events": "prompt neutralised in voice_turn before templating",
     "api/routes/voice.py::invoke_turn": "closure inside response_events: prompt neutralised in voice_turn before templating",
@@ -67,9 +66,6 @@ ACCOUNTED_ELSEWHERE = {
     "graph/session_log.py::summarize_session_with_worker": "build_session_summary_prompt / build_scratchpad_extraction_prompt neutralise",
     "trace/approval_live.py::call_escalation": "re-answers with request.prompt neutralised by ChatRequest",
     # worker pool: the single sink (_http_call) neutralises; these are pass-throughs
-    "services/worker_pool.py::call": "pass-through to _http_call, which neutralises",
-    "services/worker_pool.py::batch": "pass-through to _http_call, which neutralises",
-    "services/worker_pool.py::_call_with_worker": "pass-through to _http_call, which neutralises",
     # typed-decision plane: STATE neutralised in the prompt builders
     "typed_decisions/runner.py::run_typed_decisions": "_build_prompt neutralises STATE",
     "typed_decisions/native.py::_score_native_batch": "build_native_prompt neutralises STATE",
@@ -214,41 +210,6 @@ def test_restricted_executor_wrappers_are_clean():
     ex._llm_call(INJ, role="worker")
     assert clean(prim.llm_call.call_args.args[0])
     assert has_control_tokens(ex._peek(100))  # data plane stays raw
-
-
-def test_worker_pool_http_call_neutralises_before_templating():
-    from src.services.worker_pool import WorkerPoolManager
-
-    seen = {}
-
-    class _Resp:
-        status = 200
-
-        async def json(self):
-            return {"content": "ok"}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return None
-
-    class _Session:
-        def post(self, url, json=None):
-            seen["payload"] = json
-            return _Resp()
-
-    pool = SimpleNamespace(_http_session=_Session())
-    worker = SimpleNamespace(
-        url="http://x", config=SimpleNamespace(model_path="/m/Qwen3-7B-Q4_K_M.gguf"), error_count=0,
-    )
-    out = asyncio.run(WorkerPoolManager._http_call(pool, worker, INJ, 0.2, 16))
-    assert out == "ok"
-    prompt = seen["payload"]["prompt"]
-    assert not has_control_tokens(prompt.replace("<|im_start|>user\n", "").replace(
-        "<|im_end|>\n<|im_start|>assistant\n", ""))
-    # our own template markers are intact (exactly the two ChatML specials around the user turn)
-    assert prompt.startswith("<|im_start|>user\n") and prompt.endswith("<|im_start|>assistant\n")
 
 
 def test_prompt_builders_that_bypass_the_main_builder():
@@ -437,7 +398,6 @@ def test_orchestrator_authored_prompts_never_use_bracket_role_framing():
 
 
 def test_consolidation_summary_is_sent_as_a_prompt_not_a_user_role_message():
-    import asyncio
 
     from src.graph.session_log import consolidate_segment
 

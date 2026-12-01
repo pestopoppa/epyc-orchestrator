@@ -1441,13 +1441,12 @@ def _tokenize_question(
 def _single_token_key_alphabet() -> str:
     """The TD-9 single-token code alphabet (A-Z then 0-9, 36 symbols).
 
-    Reused from ``routing_replay`` so routing codes and native keys are one
-    mechanism. Lazy import: ``routing_replay`` pulls ``llm_primitives``
-    statistics that the native hot path should not load at import time.
+    Defined in ``types`` and shared with ``routing_replay`` so routing codes
+    and native keys are one mechanism.
     """
-    from src.typed_decisions.routing_replay import _CODE_ALPHABET
+    from src.typed_decisions.types import CODE_ALPHABET
 
-    return _CODE_ALPHABET
+    return CODE_ALPHABET
 
 
 def _bind_single_token_keys(

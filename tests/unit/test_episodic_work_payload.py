@@ -90,7 +90,6 @@ def _isolate_kernel_path_config(tmp_path, monkeypatch):
     config = get_config()
     assert str(config.paths.llama_cpp_bin) == expected["ORCHESTRATOR_PATHS_LLAMA_CPP_BIN"]
     assert str(config.vision.llama_mtmd_cli) == expected["ORCHESTRATOR_PATHS_LLAMA_MTMD"]
-    assert str(config.worker_pool.llama_server_path) == expected["ORCHESTRATOR_PATHS_LLAMA_SERVER"]
     yield
     reset_features()
     reset_config()

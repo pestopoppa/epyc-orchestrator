@@ -59,7 +59,6 @@ from .models import (
     TimeoutsConfig,
     VisionConfig,
     VoiceRoutingConfigData,
-    WorkerPoolPathsConfig,
     reset_stack_prior_server_url_cache,
 )
 from .validation import (
@@ -132,7 +131,6 @@ __all__ = [
     "TimeoutsConfig",
     "VisionConfig",
     "VoiceRoutingConfigData",
-    "WorkerPoolPathsConfig",
     "_env_bool",
     "_env_float",
     "_env_int",

@@ -18,7 +18,5 @@ Encoding & Compression:
     - prompt_compressor: LLMLingua-2 extractive token selection
 
 Inference Support:
-    - draft_cache: Content-addressed cache for two-stage summarization
     - corpus_retrieval: N-gram index retrieval for prompt-lookup acceleration
-    - worker_pool: Heterogeneous worker pool for parallel task execution
 """

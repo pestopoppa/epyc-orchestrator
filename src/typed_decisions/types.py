@@ -187,3 +187,8 @@ class DecisionResult:
     mode: str
     elapsed_ms: float
     prompt_sha256: str
+
+
+# Single-token code alphabet (A-Z then 0-9, 36 symbols) shared by TD-9 routing
+# codes and the native-path question keys (A3-13).
+CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

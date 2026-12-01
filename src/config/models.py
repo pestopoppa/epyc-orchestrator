@@ -18,7 +18,6 @@ from src.env_parsing import env_int as _env_int_rp
 from src.roles import Role
 from src.registry.kernel_paths import (
     backend_dir as _kernel_backend_dir,
-    server_binary as _kernel_server_binary,
 )
 from src.registry.stack_priors_reader import live_stack_serving_url_values
 
@@ -1492,15 +1491,6 @@ class ServicesConfig:
     )
     lightonocr_max_tokens: int = 2048
 
-    draft_cache_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_DRAFT_CACHE", f"{_get_default_llm_root()}/cache/drafts"
-            )
-        )
-    )
-    draft_cache_ttl_hours: float = 24.0
-
     archive_extract_dir: Path = field(
         default_factory=lambda: Path(
             os.environ.get(
@@ -1704,31 +1694,6 @@ class ExternalBackendsConfig:
         return bool(self.openai.api_key)
 
 
-@dataclass
-class WorkerPoolPathsConfig:
-    """Paths for worker pool management."""
-
-    llama_server_path: Path = field(
-        default_factory=lambda: Path(
-            os.environ["ORCHESTRATOR_PATHS_LLAMA_SERVER"]
-            if "ORCHESTRATOR_PATHS_LLAMA_SERVER" in os.environ
-            else str(_kernel_server_binary("cpu"))
-        )
-    )
-    log_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("ORCHESTRATOR_PATHS_LOG_DIR", f"{_get_default_project_root()}/logs")
-        )
-    )
-    model_base: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_MODEL_BASE", f"{_get_default_llm_root()}/models"
-            )
-        )
-    )
-
-
 def _voice_routing_defaults() -> tuple[str, int]:
     try:
         from src.voice.routing_config import load_voice_routing_config
@@ -1778,7 +1743,6 @@ class OrchestratorConfigData:
     memrl_retrieval: MemRLRetrievalConfigData = field(default_factory=MemRLRetrievalConfigData)
     think_harder: ThinkHarderConfigData = field(default_factory=ThinkHarderConfigData)
     services: ServicesConfig = field(default_factory=ServicesConfig)
-    worker_pool: WorkerPoolPathsConfig = field(default_factory=WorkerPoolPathsConfig)
     api: ApiConfig = field(default_factory=ApiConfig)
     session_persistence: SessionPersistenceConfigData = field(
         default_factory=SessionPersistenceConfigData

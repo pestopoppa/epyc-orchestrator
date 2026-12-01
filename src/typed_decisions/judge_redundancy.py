@@ -76,14 +76,20 @@ from pathlib import Path
 from typing import Any
 
 from src import spec_policy
-from src.typed_decisions.measure import (
-    MeasurementError,
-    _last_inference_meta,
-    _live_primitives as _configured_live_primitives,
-    _now_iso,
-    _require_primitives,
-    _write_receipt,
+from src.typed_decisions._harness import (
+    last_inference_meta as _last_inference_meta,
 )
+from src.typed_decisions._harness import (
+    live_primitives,
+    require_primitives,
+)
+from src.typed_decisions._harness import (
+    now_iso as _now_iso,
+)
+from src.typed_decisions._harness import (
+    write_receipt as _write_receipt,
+)
+from src.typed_decisions.measure import MeasurementError
 from src.typed_decisions.runner import _extract_json_object, run_typed_decisions
 from src.typed_decisions.types import Question, QuestionKind
 
@@ -1435,6 +1441,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="directory for the default receipt path",
     )
     return parser
+
+
+def _require_primitives(primitives: Any, study: str) -> None:
+    require_primitives(primitives, study, MeasurementError)
+
+
+def _configured_live_primitives() -> Any:
+    return live_primitives(MeasurementError)
 
 
 def _live_primitives(*, server_url: str | None = None, role: str = "worker") -> Any:

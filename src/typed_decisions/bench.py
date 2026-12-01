@@ -59,7 +59,8 @@ from typing import Any
 
 from src.typed_decisions.call_recorder import CallLog, record_llm_calls
 from src.typed_decisions.native import CueStyle, TokenizeFn, run_typed_decisions_native
-from src.typed_decisions.measure import _load_provenance, parse_server_url_overrides
+from src.typed_decisions._harness import last_inference_meta, live_primitives, load_provenance
+from src.typed_decisions.measure import parse_server_url_overrides
 from src.typed_decisions.runner import run_typed_decisions
 from src.typed_decisions.types import DecisionResult, Question
 
@@ -239,24 +240,6 @@ def _cue_styles(
 
 
 # ── report assembly ───────────────────────────────────────────────────────
-
-
-def _meta_snapshot(primitives: Any) -> dict[str, Any] | None:
-    """Both call sites read this immediately after their own `run_typed_decisions*` call, in
-    the SAME synchronous `for` loop iteration (no thread/task boundary crossed) -- TD-21.33: the
-    per-call-safe getter applies cleanly. Runtime `isinstance` (not a `TYPE_CHECKING` import) so
-    the hand-rolled `_BenchPrimitives` test double keeps its pre-existing exact behavior.
-    """
-    from src.llm_primitives import LLMPrimitives
-
-    meta = (
-        primitives.get_last_inference_meta()
-        if isinstance(primitives, LLMPrimitives)
-        else getattr(primitives, "_last_inference_meta", None)
-    )
-    if not isinstance(meta, Mapping):
-        return None
-    return {str(key): value for key, value in meta.items()}
 
 
 def _arm_record(
@@ -444,7 +427,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         overrides = parse_server_url_overrides(args.server_url or ())
-        provenance = _load_provenance(args.provenance_file)
+        provenance = load_provenance(args.provenance_file)
         primitives = (
             _live_primitives(server_url_overrides=overrides) if overrides else _live_primitives()
         )
@@ -471,27 +454,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+_meta_snapshot = last_inference_meta  # historical private name (tests/seam)
+
+
 def _live_primitives(server_url_overrides: Mapping[str, str] | None = None) -> Any:
-    """Build live ``LLMPrimitives`` for --live runs; import stays lazy/offline.
-
-    ``server_url_overrides`` (role -> URL) points roles at a side instance.
-    """
-    from src.config import get_config
-    from src.llm_primitives import LLMPrimitives
-
-    config = get_config()
-    server_urls = dict(config.server_urls.as_dict())
-    server_urls.update(server_url_overrides or {})
-    primitives = LLMPrimitives(
-        mock_mode=False,
-        server_urls=server_urls,
-        num_slots=config.server.num_slots,
-    )
-    if not getattr(primitives, "_backends", None):
-        raise BenchmarkError(
-            "no LLM backends available for the configured server URLs; start the stack first"
-        )
-    return primitives
+    """Build live ``LLMPrimitives`` for --live runs (shared ``_harness`` impl)."""
+    return live_primitives(BenchmarkError, server_url_overrides)
 
 
 def _load_state(path: str | Path) -> str:

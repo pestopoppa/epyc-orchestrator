@@ -23,7 +23,6 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from PIL import Image
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("lightonocr-server")
 
 # Lazy loading
@@ -217,6 +216,7 @@ async def pdf_endpoint(
 
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--host", default="0.0.0.0")

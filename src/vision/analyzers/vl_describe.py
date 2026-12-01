@@ -18,7 +18,7 @@ from typing import Any
 from PIL import Image
 
 from src.structured_output.repair import http_chat_completer, parse_with_repair
-from src.services.mtmd_probe import mtmd_subprocess_env, run_mtmd_probe
+from src.services.mtmd_probe import mtmd_subprocess_env, probe_mtmd_version
 from src.vision.analyzers.base import Analyzer, AnalyzerResult
 from src.vision.config import (
     LLAMA_MTMD_CLI,
@@ -315,13 +315,7 @@ class VLDescribeAnalyzer(Analyzer):
     @staticmethod
     def _mtmd_runs(path: Path) -> str | None:
         """Return the first version line when the shared probe exits successfully."""
-        proc = run_mtmd_probe(path)
-        if proc is None or proc.returncode != 0:
-            return None
-        for line in proc.stdout.splitlines():
-            if "version:" in line:
-                return line.strip()
-        return None
+        return probe_mtmd_version(path)
 
     def _resolve_mtmd_cli(self) -> Path | None:
         """Return the configured (kernel-store) llama-mtmd-cli if it RUNS, else None.

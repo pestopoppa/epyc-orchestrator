@@ -101,7 +101,13 @@ from src.llm_primitives.stat_tests import (
     wilson_interval,
 )
 from src.typed_decisions.runner import run_typed_decisions
-from src.typed_decisions.types import Decision, DecisionResult, Question, QuestionKind
+from src.typed_decisions.types import (
+    CODE_ALPHABET,
+    Decision,
+    DecisionResult,
+    Question,
+    QuestionKind,
+)
 
 __all__ = [
     "DEFAULT_N",
@@ -151,7 +157,7 @@ ENV_ROLE = "TD_ROUTING_REPLAY_ROLE"
 # TD-9: single-token routing codes. A..Z first (matching the handoff's A..E
 # obligation), then digits 0..9; a corpus with more than 36 distinct actions is
 # refused rather than given a multi-character code.
-_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+_CODE_ALPHABET = CODE_ALPHABET
 
 # The acceptance bar TD-9 was written against: the native arm must resolve at
 # least this fraction of rows without the JSON fallback.

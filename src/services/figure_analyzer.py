@@ -31,12 +31,24 @@ from src.models.document import FigureRef
 
 logger = logging.getLogger(__name__)
 
-# Vision API configuration — sourced from centralized config
-from src.config import get_config as _get_config
 
-VISION_API_URL = _get_config().server_urls.vision_api
-VISION_TIMEOUT = _get_config().timeouts.vision_figure
-MAX_CONCURRENT_ANALYSIS = _get_config().delegation.max_concurrent_analysis
+def _get_config():
+    """Resolve config lazily (A3-20): nothing is read at import time."""
+    from src.config import get_config
+
+    return get_config()
+
+
+def __getattr__(name: str):
+    """Module-level config-backed constants, resolved on access (not import)."""
+    if name == "VISION_API_URL":
+        return _get_config().server_urls.vision_api
+    if name == "VISION_TIMEOUT":
+        return _get_config().timeouts.vision_figure
+    if name == "MAX_CONCURRENT_ANALYSIS":
+        return _get_config().delegation.max_concurrent_analysis
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # Default prompt for figure description
 DEFAULT_FIGURE_PROMPT = (
@@ -105,9 +117,9 @@ class FigureAnalyzer:
 
     def __init__(
         self,
-        vision_api_url: str = VISION_API_URL,
-        timeout: float = VISION_TIMEOUT,
-        max_concurrent: int = MAX_CONCURRENT_ANALYSIS,
+        vision_api_url: str | None = None,
+        timeout: float | None = None,
+        max_concurrent: int | None = None,
         vl_prompt: str | None = None,
     ):
         """Initialize the figure analyzer.
@@ -118,9 +130,14 @@ class FigureAnalyzer:
             max_concurrent: Maximum concurrent vision API calls.
             vl_prompt: Custom prompt for figure description.
         """
-        self.vision_api_url = vision_api_url
-        self.timeout = timeout
-        self.max_concurrent = max_concurrent
+        cfg = _get_config()
+        self.vision_api_url = (
+            cfg.server_urls.vision_api if vision_api_url is None else vision_api_url
+        )
+        self.timeout = cfg.timeouts.vision_figure if timeout is None else timeout
+        self.max_concurrent = (
+            cfg.delegation.max_concurrent_analysis if max_concurrent is None else max_concurrent
+        )
         self.vl_prompt = vl_prompt or DEFAULT_FIGURE_PROMPT
         self._client: httpx.AsyncClient | None = None
 

@@ -23,7 +23,6 @@ from src.config import (
     ServicesConfig,
     TimeoutsConfig,
     VisionConfig,
-    WorkerPoolPathsConfig,
     get_config,
     reset_config,
 )
@@ -147,7 +146,6 @@ class TestConfigImports:
             ChatPipelineConfig,
             DelegationConfig,
             ServicesConfig,
-            WorkerPoolPathsConfig,
         )
 
         for cls in [
@@ -157,7 +155,6 @@ class TestConfigImports:
             ChatPipelineConfig,
             DelegationConfig,
             ServicesConfig,
-            WorkerPoolPathsConfig,
         ]:
             assert cls is not None
 
@@ -219,7 +216,6 @@ class TestGetConfig:
         assert isinstance(cfg.chat, ChatPipelineConfig)
         assert isinstance(cfg.delegation, DelegationConfig)
         assert isinstance(cfg.services, ServicesConfig)
-        assert isinstance(cfg.worker_pool, WorkerPoolPathsConfig)
         assert isinstance(cfg.monitor, MonitorConfigData)
         assert isinstance(cfg.paths, PathsConfig)
         assert isinstance(cfg.llm, LLMConfig)
@@ -648,14 +644,6 @@ class TestServicesDefaults:
         cfg = ServicesConfig()
         assert cfg.lightonocr_max_tokens == 2048
 
-    def test_draft_cache(self, monkeypatch):
-        for k in list(os.environ):
-            if k.startswith("ORCHESTRATOR_PATHS_"):
-                monkeypatch.delenv(k, raising=False)
-        cfg = ServicesConfig()
-        assert str(cfg.draft_cache_dir).startswith("/mnt/raid0/")
-        assert cfg.draft_cache_ttl_hours == 24.0
-
     def test_archive_limits(self):
         cfg = ServicesConfig()
         assert cfg.max_archive_size == 500 * 1024 * 1024
@@ -738,25 +726,6 @@ class TestPathsDefaults:
             assert cfg.log_dir == proj_root / "logs"
         finally:
             reset_config()
-
-
-# ── WorkerPoolPathsConfig defaults ───────────────────────────────────────
-
-
-class TestWorkerPoolPathsDefaults:
-    def test_paths_on_raid(self, monkeypatch):
-        for k in list(os.environ):
-            if k.startswith("ORCHESTRATOR_PATHS_"):
-                monkeypatch.delenv(k, raising=False)
-        monkeypatch.setattr(
-            "src.registry.kernel_paths.backend_dir",
-            lambda _b="cpu": Path("/mnt/raid0/llm/kernels/production/cpu"),
-        )
-        monkeypatch.setenv("ORCHESTRATOR_PATHS_PROJECT_ROOT", "/mnt/raid0/llm/epyc-orchestrator")
-        cfg = WorkerPoolPathsConfig()
-        assert str(cfg.llama_server_path).startswith("/mnt/raid0/")
-        assert str(cfg.log_dir).startswith("/mnt/raid0/")
-        assert str(cfg.model_base).startswith("/mnt/raid0/")
 
 
 # ── Environment variable overrides ───────────────────────────────────────

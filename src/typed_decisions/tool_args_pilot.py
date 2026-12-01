@@ -86,16 +86,25 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
 from src.typed_decisions.call_recorder import CallLog, record_llm_calls
-from src.typed_decisions.measure import (
-    MeasurementError,
-    _last_inference_meta,
-    _live_primitives,
-    _load_provenance,
-    _now_iso,
-    _require_primitives,
-    _write_receipt,
-    parse_server_url_overrides,
+from src.typed_decisions._harness import (
+    last_inference_meta as _last_inference_meta,
 )
+from src.typed_decisions._harness import (
+    live_primitives as _harness_live_primitives,
+)
+from src.typed_decisions._harness import (
+    load_provenance as _load_provenance,
+)
+from src.typed_decisions._harness import (
+    now_iso as _now_iso,
+)
+from src.typed_decisions._harness import (
+    require_primitives as _harness_require_primitives,
+)
+from src.typed_decisions._harness import (
+    write_receipt as _write_receipt,
+)
+from src.typed_decisions.measure import MeasurementError, parse_server_url_overrides
 from src.typed_decisions.runner import _extract_json_object, run_typed_decisions
 from src.typed_decisions.tool_args import (
     ToolArgumentError,
@@ -197,6 +206,16 @@ _TICKET_CASES: tuple[tuple[str, str, bool, int, str | None], ...] = (
     ("ticket-05", "p1", False, 6, "infra"),
     ("ticket-06", "p2", True, 1, None),
 )
+
+
+
+def _require_primitives(primitives: Any, study: str) -> None:
+    require = _harness_require_primitives
+    require(primitives, study, MeasurementError)
+
+
+def _live_primitives(server_url_overrides: Mapping[str, str] | None = None) -> Any:
+    return _harness_live_primitives(MeasurementError, server_url_overrides)
 
 
 @dataclass(frozen=True)

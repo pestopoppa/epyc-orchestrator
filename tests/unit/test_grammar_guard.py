@@ -7,7 +7,7 @@ making a backend call. Offline: all backends are mocks.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -113,52 +113,3 @@ def test_llama_server_backend_payload_keeps_plain_gbnf(role_config):
     backend = LlamaServerBackend(config=ServerConfig(base_url="http://localhost:8080"))
     request = InferenceRequest(role="test", prompt="hi", n_tokens=8, grammar=GBNF)
     assert backend._build_payload(role_config, request)["grammar"] == GBNF
-
-
-# ── entrypoint: WorkerPoolManager (call / batch / _http_call) ────────────────
-
-aiohttp = pytest.importorskip("aiohttp", reason="aiohttp required for worker_pool tests")
-
-from src.services.worker_pool import (  # noqa: E402
-    WorkerConfig,
-    WorkerInstance,
-    WorkerPoolConfig,
-    WorkerPoolManager,
-    WorkerTier,
-)
-
-
-@pytest.fixture
-def pool_and_worker():
-    cfg = WorkerPoolConfig(
-        enabled=True,
-        workers={
-            "explore": WorkerConfig(
-                name="explore", port=8082, model_path="/models/explore.gguf",
-                tier=WorkerTier.HOT, threads=4, slots=2, task_types=["explore"],
-            ),
-        },
-    )
-    pool = WorkerPoolManager(config=cfg)
-    pool._http_session = MagicMock()
-    return pool, WorkerInstance(config=cfg.workers["explore"])
-
-
-async def test_worker_pool_http_call_rejects_llguidance_without_post(pool_and_worker):
-    pool, worker = pool_and_worker
-    with pytest.raises(HTTPException) as exc:
-        await pool._http_call(worker, "p", 0.2, 16, grammar=BAD)
-    assert exc.value.status_code == 400
-    pool._http_session.post.assert_not_called()
-
-
-async def test_worker_pool_call_and_batch_reject_llguidance_without_post(pool_and_worker):
-    pool, _ = pool_and_worker
-    pool.initialize = AsyncMock()
-    pool._select_workers = AsyncMock()
-    for coro in (pool.call("p", grammar=BAD), pool.batch(["a", "b"], grammar=BAD)):
-        with pytest.raises(HTTPException) as exc:
-            await coro
-        assert exc.value.status_code == 400
-    pool._select_workers.assert_not_called()
-    pool._http_session.post.assert_not_called()

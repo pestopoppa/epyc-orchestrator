@@ -32,37 +32,21 @@ try:
 except ImportError:
     HAS_PDFIUM = False
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("lightonocr-llama-server")
 
-# Configuration — centralized defaults, env vars take priority
-from src.config import get_config as _get_config
-from src.services.mtmd_probe import mtmd_subprocess_env, run_mtmd_probe
+from src.services.mtmd_probe import mtmd_subprocess_env, probe_mtmd_version
 
-_svc = _get_config().services
-_vis = _get_config().vision
 
-MODEL_PATH = os.environ.get(
-    "LIGHTONOCR_MODEL",
-    str(_svc.lightonocr_model),
-)
-MMPROJ_PATH = os.environ.get(
-    "LIGHTONOCR_MMPROJ",
-    str(_svc.lightonocr_mmproj),
-)
-_CONFIGURED_CLI_PATH = os.environ.get(
-    "LLAMA_MTMD_CLI",
-    str(_vis.llama_mtmd_cli),
-)
+def _get_config():
+    """Resolve config lazily (A3-20): nothing is read or probed at import time."""
+    from src.config import get_config
+
+    return get_config()
 
 
 def _probe_mtmd_cli(path: Path) -> str | None:
     """Return the strict build identity if the shared probe exits successfully."""
-    proc = run_mtmd_probe(path)
-    if proc is None or proc.returncode != 0:
-        return None
-    match = re.search(r"version: (\d+) \(([0-9a-f]+)\)", proc.stdout)
-    return match.group(0) if match else None
+    return probe_mtmd_version(path, strict=True)
 
 
 def _resolve_mtmd_cli(configured: str) -> str:
@@ -79,12 +63,38 @@ def _resolve_mtmd_cli(configured: str) -> str:
     return configured
 
 
-CLI_PATH = _resolve_mtmd_cli(_CONFIGURED_CLI_PATH)
+def __getattr__(name: str):
+    """Config-backed module settings, resolved on first access and then cached.
+
+    Import stays free of config reads and ``llama-mtmd-cli --version`` probes; a
+    test (or caller) may still assign these names on the module to override.
+    """
+    cfg = _get_config
+    if name == "MODEL_PATH":
+        value = os.environ.get("LIGHTONOCR_MODEL", str(cfg().services.lightonocr_model))
+    elif name == "MMPROJ_PATH":
+        value = os.environ.get("LIGHTONOCR_MMPROJ", str(cfg().services.lightonocr_mmproj))
+    elif name == "CLI_PATH":
+        configured = os.environ.get("LLAMA_MTMD_CLI", str(cfg().vision.llama_mtmd_cli))
+        value = _resolve_mtmd_cli(configured)
+    elif name == "MAX_TOKENS":
+        value = int(
+            os.environ.get("LIGHTONOCR_MAX_TOKENS", str(cfg().services.lightonocr_max_tokens))
+        )
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str):
+    g = globals()
+    return g[name] if name in g else __getattr__(name)
+
 
 # Worker pool configuration (8×12 optimal based on benchmarks)
 NUM_WORKERS = int(os.environ.get("LIGHTONOCR_WORKERS", "8"))
 THREADS_PER_WORKER = int(os.environ.get("LIGHTONOCR_THREADS", "12"))
-MAX_TOKENS = int(os.environ.get("LIGHTONOCR_MAX_TOKENS", str(_svc.lightonocr_max_tokens)))
 TIMEOUT_SEC = int(os.environ.get("LIGHTONOCR_TIMEOUT", "300"))  # 5 min for complex pages
 
 
@@ -136,11 +146,11 @@ class LlamaOCRWorker:
     async def _run_inference(self, image_path: str) -> OCRResult:
         """Execute llama-mtmd-cli subprocess."""
         cmd = [
-            CLI_PATH,
+            _lazy("CLI_PATH"),
             "-m",
-            MODEL_PATH,
+            _lazy("MODEL_PATH"),
             "--mmproj",
-            MMPROJ_PATH,
+            _lazy("MMPROJ_PATH"),
             "--image",
             image_path,
             "-p",
@@ -148,7 +158,7 @@ class LlamaOCRWorker:
             "-t",
             str(self.threads),
             "-n",
-            str(MAX_TOKENS),
+            str(_lazy("MAX_TOKENS")),
             "--no-warmup",
         ]
 
@@ -176,7 +186,7 @@ class LlamaOCRWorker:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,  # Separate stderr from stdout
-                env=mtmd_subprocess_env(CLI_PATH, self.threads),
+                env=mtmd_subprocess_env(_lazy("CLI_PATH"), self.threads),
             )
 
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=TIMEOUT_SEC)
@@ -313,7 +323,7 @@ async def health():
     """Health check endpoint."""
     return {
         "status": "healthy",
-        "model": Path(MODEL_PATH).name,
+        "model": Path(_lazy("MODEL_PATH")).name,
         "workers": NUM_WORKERS,
         "threads_per_worker": THREADS_PER_WORKER,
     }
@@ -432,6 +442,8 @@ async def pdf_endpoint(
 
 def main():
     global NUM_WORKERS, THREADS_PER_WORKER
+
+    logging.basicConfig(level=logging.INFO)
 
     parser = argparse.ArgumentParser(
         description="LightOnOCR-2 GGUF server with parallel worker pool"

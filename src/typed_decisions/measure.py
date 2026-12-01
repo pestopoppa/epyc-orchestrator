@@ -65,16 +65,22 @@ import io
 import json
 import random
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue
 from typing import Any
 
 from src.llm_primitives.stat_tests import expected_calibration_error
+from src.typed_decisions._harness import (
+    last_inference_meta,
+    live_primitives,
+    load_provenance,
+    now_iso,
+    require_primitives,
+    write_receipt,
+)
 from src.typed_decisions.runner import run_typed_decisions
 from src.typed_decisions.types import (
     Decision,
@@ -119,19 +125,21 @@ class MeasurementError(RuntimeError):
 
 # ── Shared helpers ────────────────────────────────────────────────────────
 
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+# Shared study helpers live in ``_harness`` (A3-13); private aliases keep the
+# historical names/monkeypatch seams used by the studies and tests.
+_now_iso = now_iso
+_write_receipt = write_receipt
+_last_inference_meta = last_inference_meta
+_load_provenance = load_provenance
 
 
 def _require_primitives(primitives: Any, study: str) -> None:
-    """Fail loudly when the caller has no live primitives to measure."""
-    if primitives is None or not callable(getattr(primitives, "llm_call", None)):
-        got = "None" if primitives is None else type(primitives).__name__
-        raise MeasurementError(
-            f"{study} study requires a live primitives object exposing llm_call(...); "
-            f"got {got}. Measurement harnesses never fabricate numbers."
-        )
+    require_primitives(primitives, study, MeasurementError)
+
+
+def _live_primitives(server_url_overrides: Mapping[str, str] | None = None) -> Any:
+    return live_primitives(MeasurementError, server_url_overrides)
+
 
 
 def _validate_unique_ids(questions: Sequence[Question]) -> None:
@@ -240,31 +248,6 @@ def _calibration_source_binding_from_bytes(
             "path_hint": basename,
         }
     return {"schema": _CALIBRATION_INPUT_BINDING_SCHEMA, "inputs": inputs}
-
-
-def _write_receipt(
-    receipt: dict[str, Any],
-    *,
-    receipt_path: str | Path | None,
-    artifacts_dir: str | Path | None,
-) -> Path:
-    if receipt_path is not None:
-        path = Path(receipt_path)
-    else:
-        base = (
-            Path(artifacts_dir)
-            if artifacts_dir is not None
-            else Path(tempfile.gettempdir()) / "typed_decisions"
-        )
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        path = base / f"{receipt['study']}-{stamp}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    receipt["receipt_path"] = str(path)
-    path.write_text(
-        json.dumps(receipt, indent=2, sort_keys=True, default=str) + "\n",
-        encoding="utf-8",
-    )
-    return path
 
 
 def _plan_orderings(
@@ -1010,30 +993,6 @@ def _fanout_run_record(
     }
 
 
-def _last_inference_meta(primitives: Any) -> dict[str, Any] | None:
-    """Every call site (this module's batched/sequential/pooled-parallel fanout records,
-    `judge_redundancy.py`, `tool_args_pilot.py`) reads this immediately after its OWN
-    `run_typed_decisions*` call on the SAME `primitives`/pooled-`instance` object, in the SAME
-    synchronous call (no thread/task boundary crossed within the reading function) -- TD-21.33:
-    the per-call-safe getter applies cleanly. The pooled-parallel arm additionally never shares
-    one instance across concurrent workers at all (see `_require_primitives`'s "a shared object
-    would race" check above), so it was never racy even on the plain attribute; migrating it is
-    for uniformity, not correctness. Runtime `isinstance` (not a `TYPE_CHECKING` import) so the
-    hand-rolled `_FakePrimitives`/similar test doubles that predate `get_last_inference_meta`
-    keep their pre-existing exact behavior.
-    """
-    from src.llm_primitives import LLMPrimitives
-
-    meta = (
-        primitives.get_last_inference_meta()
-        if isinstance(primitives, LLMPrimitives)
-        else getattr(primitives, "_last_inference_meta", None)
-    )
-    if not isinstance(meta, Mapping):
-        return None
-    return {str(key): value for key, value in meta.items()}
-
-
 def _fanout_arm_summary(
     records: Sequence[dict[str, Any]],
     wall_ms: float,
@@ -1618,32 +1577,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-def _live_primitives(server_url_overrides: Mapping[str, str] | None = None) -> Any:
-    """Build live ``LLMPrimitives`` for --live runs; import stays lazy/offline.
-
-    ``server_url_overrides`` (role -> base URL) points roles at a side instance
-    — e.g. a champion-kernel sidecar on a spare port — instead of the
-    configured stack, without editing any config (TD-29 test bed, operator
-    ruling 6, 2026-09-29). Every other role keeps its configured URL.
-    """
-    from src.config import get_config
-    from src.llm_primitives import LLMPrimitives
-
-    config = get_config()
-    server_urls = dict(config.server_urls.as_dict())
-    server_urls.update(server_url_overrides or {})
-    primitives = LLMPrimitives(
-        mock_mode=False,
-        server_urls=server_urls,
-        num_slots=config.server.num_slots,
-    )
-    if not getattr(primitives, "_backends", None):
-        raise MeasurementError(
-            "no LLM backends available for the configured server URLs; start the stack first"
-        )
-    return primitives
-
-
 def parse_server_url_overrides(items: Sequence[str]) -> dict[str, str]:
     """Parse repeatable ``ROLE=URL`` CLI values into a role -> URL mapping.
 
@@ -1663,16 +1596,6 @@ def parse_server_url_overrides(items: Sequence[str]) -> dict[str, str]:
             raise ValueError(f"--server-url gives role {role!r} two URLs")
         overrides[role] = url
     return overrides
-
-
-def _load_provenance(path: str | Path | None) -> dict[str, Any] | None:
-    """Load a ``--provenance-file`` JSON object (embedded verbatim in receipts)."""
-    if path is None:
-        return None
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"provenance file {path} must contain a JSON object")
-    return dict(payload)
 
 
 def _load_json_bytes(raw: bytes) -> Any:

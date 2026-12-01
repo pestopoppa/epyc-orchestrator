@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -99,37 +97,6 @@ def test_record_http_call_not_double_counted_inside_recorded_call(log_file):
     finally:
         sc._IN_CALL.reset(tok)
     assert _recs(log_file) == []
-
-
-@pytest.mark.asyncio
-async def test_worker_pool_http_call_records_and_result_unchanged(log_file):
-    from src.services.worker_pool import WorkerPoolManager
-
-    pool = WorkerPoolManager.__new__(WorkerPoolManager)
-    resp = AsyncMock()
-    resp.status = 200
-    resp.json = AsyncMock(return_value={
-        "content": "hi", "stop_type": "eos", "tokens_predicted": 2, "tokens_evaluated": 7,
-        "timings": {"prompt_n": 7, "predicted_n": 2, "cache_n": 0}})
-    post = MagicMock()
-    post.return_value.__aenter__ = AsyncMock(return_value=resp)
-    post.return_value.__aexit__ = AsyncMock(return_value=None)
-    pool._http_session = SimpleNamespace(post=post)
-    worker = SimpleNamespace(url="http://127.0.0.1:8092", error_count=0,
-                             config=SimpleNamespace(name="worker_explore", model_path="/m/x-Q4_K_M.gguf"))
-    out = await pool._http_call(worker, "prompt", temperature=0.1, max_tokens=32)
-    assert out == "hi"
-    (r,) = _recs(log_file)
-    assert r["method"] == "worker_pool_completion" and r["role"] == "worker_explore"
-    assert r["finish_reason"] == "eos" and r["server"]["port"] == 8092
-    assert r["result"]["tokens_generated"] == 2 and r["timings"]["prompt_n"] == 7
-
-    resp.status = 500
-    resp.text = AsyncMock(return_value="boom")
-    with pytest.raises(RuntimeError, match="Worker returned 500"):
-        await pool._http_call(worker, "prompt", temperature=0.1, max_tokens=32)
-    r2 = _recs(log_file)[-1]
-    assert r2["outcome"] == "exception" and r2["notes"]["http_status"] == 500
 
 
 def test_repair_completer_records(log_file):

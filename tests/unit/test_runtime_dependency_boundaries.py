@@ -30,7 +30,6 @@ def load(path, missing=None):
 class BoundaryTests(unittest.TestCase):
     def test_direct_imports_have_base_distributions(self):
         sources = {
-            "src/services/worker_pool.py": {"aiohttp": "aiohttp"},
             "src/db/models/vision.py": {"sqlalchemy": "sqlalchemy"},
             "src/vision/search.py": {"sqlalchemy": "sqlalchemy"},
             "src/graph/langgraph/nodes.py": {"langchain_core": "langchain-core"},
