@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import itertools
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -209,7 +210,14 @@ def test_serving_record_carries_blocks_and_flag_off_is_unchanged(monkeypatch):
         "layout_schema",
     ):
         rec.pop(k, None)
-    base.pop("record_id"), rec.pop("record_id")
+    for r in (base, rec):
+        rid = r.pop("record_id")
+        pb = r["phase_breakdown"]
+        sid = pb["stream_id"]
+        assert isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{32}", rid)
+        assert isinstance(sid, str) and re.fullmatch(r"[0-9a-f]{32}", sid)
+        assert sid == rid
+        pb["stream_id"] = "<normalized>"
     assert rec == base
 
 
