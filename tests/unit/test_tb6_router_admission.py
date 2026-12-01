@@ -223,8 +223,8 @@ class TestMoeForbiddenNp2:
 
 class TestVramVsBwCollapseSheddingAndFallback:
     def test_bw_collapse_binds_before_vram_cap_sheds_and_falls_back(self):
-        # q38fn_hybrid: vram_cap_gib=2.8, bw_collapse_budget_gib=1.5, kv_bytes_per_token=17408.
-        # 98,304 tokens -> 98304 * 17408 / 1024^3 = 1.59375 GiB (> 1.5 BW collapse, < 2.8 VRAM cap).
+        # q38fn_hybrid: vram_cap_gib=2.8, bw_collapse_budget_gib=1.5, kv_bytes_per_token=17952.
+        # 98,304 tokens -> 98304 * 17952 / 1024^3 = 1.643555 GiB (> 1.5 BW collapse, < 2.8 VRAM cap).
         ctrl = GpuConcurrencyAdmissionController()
         shed = ctrl.evaluate_admission(
             "q38fn_hybrid",
@@ -265,7 +265,7 @@ class TestVramVsBwCollapseSheddingAndFallback:
         assert queued.binding_constraint == "bw_collapse"
 
     def test_vram_cap_exceeded_sheds_or_rejects(self):
-        # 200,000 tokens * 17408 B = 3.242 GiB > 2.8 GiB vram_cap_gib
+        # 200,000 tokens * 17952 B = 3.344 GiB > 2.8 GiB vram_cap_gib
         ctrl = GpuConcurrencyAdmissionController()
         shed = ctrl.evaluate_admission(
             "q38fn_hybrid",

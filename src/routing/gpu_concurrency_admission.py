@@ -22,16 +22,23 @@ Implements the non-inference GPU admission & concurrency-policy layer specified 
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping
+
+import yaml
 
 logger = logging.getLogger(__name__)
 
 _GIB_BYTES = 1024 * 1024 * 1024
+DEFAULT_MODEL_REGISTRY_PATH = (
+    Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+)
 
 ACTION_ADMIT = "ADMIT"
 ACTION_QUEUE = "QUEUE"
@@ -173,7 +180,8 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
     )
 
     # 2. inkling2_mini: Inkling-2-Mini-GSQ-RCO-IQ3_S on MI210 (MoE, forbidden np=2)
-    # Architecture: 8 full-attn visit caches (f16 KV ~16,384 B/tok), 10.91 GiB weights.
+    # Architecture: 8 full-attn visit caches (16,384 elems/tok -> 32,768 B/tok at f16 KV),
+    # 40 SWA visit caches (window=1024, fixed), 10.91 GiB weights.
     # C27-r5 verified points: np1 88.75 (17.61 GiB), np4 113.12 (19.39 GiB),
     # np8 217.79 (13.05 GiB), np16 252.57 (13.93 GiB), np32 316.74 (15.55 GiB),
     # np64 379.33 (18.83 GiB), d32768 np1 44.83.
@@ -182,7 +190,7 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         role="inkling2_mini",
         port=0,
         is_moe=True,
-        kv_bytes_per_token=16384,
+        kv_bytes_per_token=32768,
         vram_cap_gib=48.0,
         bw_collapse_budget_gib=8.0,
         np_ceiling_by_budget={2048: 64, 8192: 32, 16384: 16, 32768: 4},
@@ -216,6 +224,8 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
     )
 
     # 3. q38fn_hybrid: Qwen3.8-Flash-Next-UD-IQ4_XS hybrid MI210+16T (:8074, MoE, forbidden np=2)
+    # KV geometry (qwen4exp, q8_0/q8_0): 12 full-attn trunk layers (13,056 B/tok) +
+    # 12 QSA indexer layers (4,896 B/tok) = 17,952 B/tok (f16 = 33,792 B/tok).
     # C27-r5 MTP verified points: d1k 52.48, d16k 45.14, d32k 45.45, d45k 38.76 (61.05-61.06 GiB VRAM).
     # Concurrent np2/np4 (Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4.json):
     #   np2 d1k 46.78 (dip below np1 52.48 -> forbidden), np4 d1k 55.01 (61.73 GiB),
@@ -225,7 +235,7 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         role="architect_general",
         port=8074,
         is_moe=True,
-        kv_bytes_per_token=17408,
+        kv_bytes_per_token=17952,
         vram_cap_gib=2.8,
         bw_collapse_budget_gib=1.5,
         np_ceiling_by_budget={2048: 4, 8192: 1, 16384: 1, 32768: 1},
@@ -260,13 +270,168 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
     }
 
 
-OPTIMAL_GPU_SERVING_CATALOG: Mapping[str, GpuServingSurface] = MappingProxyType(
-    _build_default_catalog()
-)
-
-
 def _normalize_key(identifier: str) -> str:
     return str(identifier or "").strip().lower()
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        iv = int(value)
+        if iv > 0 and iv == value:
+            return iv
+    return None
+
+
+def _extract_kv_bytes_from_block(block: Any) -> int | None:
+    if not isinstance(block, Mapping):
+        return None
+    direct = _positive_int(block.get("kv_bytes_per_token"))
+    if direct is not None:
+        return direct
+    return None
+
+
+def _is_gpu_server_entry(entry: Any) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    dev = str(entry.get("device") or "").strip().lower()
+    return any(tok in dev for tok in ("rocm", "cuda", "gpu"))
+
+
+def resolve_registry_kv_bytes_per_token(
+    registry_doc: Mapping[str, Any],
+    surface: GpuServingSurface,
+) -> int | None:
+    """Resolve ``kv_bytes_per_token`` for a ``GpuServingSurface`` from parsed registry YAML."""
+    server_mode = registry_doc.get("server_mode")
+    if not isinstance(server_mode, Mapping):
+        server_mode = {}
+    roles = registry_doc.get("roles")
+    if not isinstance(roles, Mapping):
+        roles = {}
+
+    sm_entry = server_mode.get(surface.role)
+    if not isinstance(sm_entry, Mapping):
+        sm_entry = {}
+
+    # Candidate role keys in `roles:` (model_role first, then surface.role, then aliases / model.name match)
+    role_keys: list[str] = []
+    model_role = sm_entry.get("model_role")
+    if isinstance(model_role, str) and model_role.strip():
+        role_keys.append(model_role.strip())
+    for candidate in (surface.role, *surface.aliases):
+        if isinstance(candidate, str) and candidate in roles and candidate not in role_keys:
+            role_keys.append(candidate)
+    needle_model = _normalize_key(surface.model_id)
+    for rkey, rval in roles.items():
+        if not isinstance(rval, Mapping):
+            continue
+        rmodel = rval.get("model")
+        if isinstance(rmodel, Mapping) and _normalize_key(rmodel.get("name", "")) == needle_model:
+            if str(rkey) not in role_keys:
+                role_keys.append(str(rkey))
+
+    gpu_candidates: list[Any] = []
+    shape_candidates: list[Any] = []
+
+    if _is_gpu_server_entry(sm_entry):
+        shape_candidates.append(sm_entry.get("serving_shape"))
+    gpu_candidates.append(sm_entry.get("optimal_gpu_serving"))
+
+    for rkey in role_keys:
+        rval = roles.get(rkey)
+        if not isinstance(rval, Mapping):
+            continue
+        accel = rval.get("acceleration")
+        if isinstance(accel, Mapping):
+            gpu_candidates.append(accel.get("optimal_gpu_serving"))
+        gpu_candidates.append(rval.get("optimal_gpu_serving"))
+        gpu_candidates.append(rval.get("serving_shape"))
+
+    # Fallback: `server_mode.<role>.serving_shape` even when device is omitted (e.g. minimal YAML)
+    if sm_entry.get("serving_shape") not in shape_candidates:
+        shape_candidates.append(sm_entry.get("serving_shape"))
+
+    ordered = (
+        shape_candidates + gpu_candidates
+        if _is_gpu_server_entry(sm_entry)
+        else gpu_candidates + shape_candidates
+    )
+    for block in ordered:
+        val = _extract_kv_bytes_from_block(block)
+        if val is not None:
+            return val
+    return None
+
+
+def load_gpu_serving_catalog_from_registry(
+    registry_path: Path | str | None = None,
+    *,
+    base_catalog: Mapping[str, GpuServingSurface] | None = None,
+) -> dict[str, GpuServingSurface]:
+    """Load the GPU serving catalog, overriding ``kv_bytes_per_token`` from ``model_registry.yaml``.
+
+    Falls back cleanly to the built-in GGUF-verified catalog when the registry file
+    is absent, unreadable, or omits an experimental GPU model row.
+    """
+    catalog = dict(base_catalog) if base_catalog is not None else _build_default_catalog()
+    path = Path(registry_path) if registry_path is not None else DEFAULT_MODEL_REGISTRY_PATH
+    try:
+        if not path.is_file():
+            return catalog
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - fail safe to verified built-in catalog
+        logger.warning("Failed reading %s for GPU KV constants (%s); using built-in catalog", path, exc)
+        return catalog
+
+    if not isinstance(doc, Mapping):
+        return catalog
+
+    for key, surface in list(catalog.items()):
+        reg_kv = resolve_registry_kv_bytes_per_token(doc, surface)
+        if reg_kv is not None and reg_kv != surface.kv_bytes_per_token:
+            catalog[key] = dataclasses.replace(surface, kv_bytes_per_token=reg_kv)
+    return catalog
+
+
+def read_registry_kv_bytes_per_token(
+    role_or_model: str,
+    registry_path: Path | str | None = None,
+) -> int | None:
+    """Read ``kv_bytes_per_token`` directly for a registry role or GPU catalog entry."""
+    path = Path(registry_path) if registry_path is not None else DEFAULT_MODEL_REGISTRY_PATH
+    if path.is_file():
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                needle = str(role_or_model or "").strip()
+                server_mode = doc.get("server_mode")
+                if isinstance(server_mode, Mapping) and needle in server_mode:
+                    sm_entry = server_mode[needle]
+                    if isinstance(sm_entry, Mapping):
+                        val = _extract_kv_bytes_from_block(sm_entry.get("serving_shape"))
+                        if val is not None:
+                            return val
+                roles = doc.get("roles")
+                if isinstance(roles, Mapping) and needle in roles:
+                    r_entry = roles[needle]
+                    if isinstance(r_entry, Mapping):
+                        accel = r_entry.get("acceleration")
+                        if isinstance(accel, Mapping):
+                            val = _extract_kv_bytes_from_block(accel.get("optimal_gpu_serving"))
+                            if val is not None:
+                                return val
+        except Exception:  # noqa: BLE001
+            pass
+    surface = find_gpu_serving_surface(role_or_model)
+    return surface.kv_bytes_per_token if surface is not None else None
+
+
+OPTIMAL_GPU_SERVING_CATALOG: Mapping[str, GpuServingSurface] = MappingProxyType(
+    load_gpu_serving_catalog_from_registry()
+)
 
 
 def find_gpu_serving_surface(
@@ -398,8 +563,14 @@ class GpuConcurrencyAdmissionController:
     def __init__(
         self,
         catalog: Mapping[str, GpuServingSurface] | None = None,
+        *,
+        registry_path: Path | str | None = None,
     ) -> None:
-        base = dict(catalog) if catalog is not None else dict(OPTIMAL_GPU_SERVING_CATALOG)
+        base = (
+            dict(catalog)
+            if catalog is not None
+            else load_gpu_serving_catalog_from_registry(registry_path)
+        )
         self._catalog: dict[str, GpuServingSurface] = base
         self._lock = threading.RLock()
         self._slots: dict[str, dict[str, ActiveGpuSlot]] = {}
@@ -803,6 +974,7 @@ __all__ = [
     "ACTION_SHED_BUDGET",
     "ActiveGpuSlot",
     "AdmissionDecision",
+    "DEFAULT_MODEL_REGISTRY_PATH",
     "GpuConcurrencyAdmissionController",
     "GpuServingSurface",
     "OPTIMAL_GPU_SERVING_CATALOG",
@@ -813,6 +985,9 @@ __all__ = [
     "get_gpu_admission_controller",
     "get_gpu_serving_surface",
     "gpu_np_budget_admission_enabled",
+    "load_gpu_serving_catalog_from_registry",
     "lookup_np_policy",
+    "read_registry_kv_bytes_per_token",
     "reset_gpu_admission_controller",
+    "resolve_registry_kv_bytes_per_token",
 ]
