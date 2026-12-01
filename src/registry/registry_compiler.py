@@ -64,7 +64,7 @@ _KEEP_SECTIONS_FULL = (
     "escalation_chains",
     "routing_hints",
     "command_templates",
-    "dflash_drafters",
+    # DRAFT-SEL-2b: top-level `dflash_drafters` is retired & rejected by drafter_selection.
     "deprecated_models",
     "observations",
     "optimized_params",

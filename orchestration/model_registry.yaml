@@ -508,23 +508,6 @@ command_templates:
   server_start: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\n"
   server_start_moe: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\
     \ \\\n  --override-kv {override_key}=int:{experts}\n"
-dflash_drafters:
-  Qwen3-8B-DFlash-b16:
-    path: /mnt/raid0/llm/cache/dflash/Qwen3-8B-DFlash-b16
-    source: z-lab/Qwen3-8B-DFlash-b16
-    params: 1B
-    block_size: 16
-    target_model: Qwen3-8B
-    format: safetensors
-    status: downloaded
-  Qwen3-Coder-30B-A3B-DFlash:
-    path: /mnt/raid0/llm/cache/dflash/Qwen3-Coder-30B-A3B-DFlash
-    source: z-lab/Qwen3-Coder-30B-A3B-DFlash
-    params: 0.5B
-    block_size: 16
-    target_model: Qwen3-Coder-30B-A3B
-    format: safetensors
-    status: downloaded
 deprecated_models:
 - model: DeepSeek-V4.1-Flash-DSpark (Sept DSpark drafter)
   path_was: /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash-DSpark.gguf
@@ -2855,7 +2838,6 @@ server_mode:
       aliases moved onto the 35B that was already serving frontdoor and worker_summarize. Not a distinct model and not a distinct server.'
     model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
     model_path: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
-    draft_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
     chat_template_kwargs:
       enable_thinking: false
     memory_gb: 0

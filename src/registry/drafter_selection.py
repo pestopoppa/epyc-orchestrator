@@ -133,6 +133,40 @@ def _alias_set(server_mode: dict[str, Any]) -> dict[str, str]:
     return aliases
 
 
+def _all_server_aliases(server_mode: dict[str, Any]) -> dict[str, str]:
+    """alias role -> host server, combining shared_with and alias_of declarations."""
+    aliases = _alias_set(server_mode)
+    for role, entry in server_mode.items():
+        if isinstance(entry, dict):
+            alias_of = entry.get("alias_of")
+            if isinstance(alias_of, str) and alias_of and role not in aliases:
+                aliases[str(role)] = alias_of
+    return aliases
+
+
+def _check_retired_drafter_residuals(registry: dict[str, Any]) -> list[str]:
+    """Reject retired top-level `dflash_drafters` and stale alias `draft_model*` fields."""
+    errors: list[str] = []
+    if "dflash_drafters" in registry:
+        errors.append(
+            "top-level 'dflash_drafters' section is retired (DRAFT-SEL-2b): "
+            "fold active drafters onto roles.<model_role>.drafters or delete the section."
+        )
+    server_mode = registry.get("server_mode") or {}
+    for alias, host_name in sorted(_all_server_aliases(server_mode).items()):
+        alias_entry = server_mode.get(alias)
+        if not isinstance(alias_entry, dict):
+            continue
+        for key in ("draft_model", "draft_model_path"):
+            if key in alias_entry:
+                errors.append(
+                    f"server_mode.{alias}.{key} is a stale alias field (DRAFT-SEL-2b): "
+                    f"{alias!r} is an alias on {host_name!r}'s process and launches no "
+                    f"drafter of its own. Delete {key!r} from server_mode.{alias}."
+                )
+    return errors
+
+
 def _hand_carried(block: Any) -> list[str]:
     if not isinstance(block, dict):
         return []
@@ -166,6 +200,7 @@ def resolve(
 ) -> Resolution:
     """Decide the drafter for every ACTIVE launching server. Pure; never raises."""
     res = Resolution()
+    res.errors.extend(_check_retired_drafter_residuals(master))
     server_mode = master.get("server_mode") or {}
     roles = master.get("roles") or {}
     aliases = _alias_set(server_mode)
@@ -342,7 +377,11 @@ def project(lean: dict[str, Any], master: dict[str, Any], resolution: Resolution
 
         # Aliases share the process, so they read the host's drafter, never their own.
         for alias in host.get("shared_with") or []:
-            for block_owner in (server_mode.get(alias), roles.get(alias)):
+            alias_sm = server_mode.get(alias)
+            if isinstance(alias_sm, dict):
+                alias_sm.pop("draft_model", None)
+                alias_sm.pop("draft_model_path", None)
+            for block_owner in (alias_sm, roles.get(alias)):
                 if not isinstance(block_owner, dict):
                     continue
                 accel = dict(block_owner.get("acceleration") or {})
@@ -357,7 +396,7 @@ def project(lean: dict[str, Any], master: dict[str, Any], resolution: Resolution
 
 def check_lean(lean: dict[str, Any], selection: dict[str, str]) -> list[str]:
     """Validator rule over the COMPILED lean: projection present, intact, and current."""
-    errors: list[str] = []
+    errors = _check_retired_drafter_residuals(lean)
     server_mode = lean.get("server_mode") or {}
     roles = lean.get("roles") or {}
     aliases = _alias_set(server_mode)
