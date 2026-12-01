@@ -2076,7 +2076,7 @@ def _restore_autopilot_dispatch_pause(pause_result: dict[str, Any]) -> dict[str,
         "state_path": str(state_path),
         "restored": False,
     }
-    if pause_result.get("status") != "ok" or not pause_result.get("paused_set"):
+    if not pause_result.get("paused_set"):
         result["reason"] = "pause_not_set"
         return result
     if pause_result.get("paused_pre") is not False:
@@ -2167,7 +2167,7 @@ def _apply_registry_overrides(
     registry_path: Path,
     overrides: dict[str, Any],
 ) -> dict[str, Any]:
-    """Apply dotted YAML overrides and return the exact rollback record."""
+    """Apply dotted YAML overrides and return the exact byte + key rollback snapshot."""
     import copy
 
     if not overrides:
@@ -2176,8 +2176,12 @@ def _apply_registry_overrides(
             "registry_path": str(registry_path),
             "override_keys": [],
             "rollback_record": [],
+            "prior_bytes": None,
+            "prior_sha256": None,
         }
 
+    prior_bytes = registry_path.read_bytes()
+    prior_sha256 = sha256(prior_bytes).hexdigest()
     data = _load_yaml_mapping(registry_path)
     rollback_record: list[dict[str, Any]] = []
     for dotted_path, value in overrides.items():
@@ -2197,6 +2201,8 @@ def _apply_registry_overrides(
         "registry_path": str(registry_path),
         "override_keys": sorted(overrides),
         "rollback_record": rollback_record,
+        "prior_bytes": prior_bytes,
+        "prior_sha256": prior_sha256,
     }
 
 
@@ -2204,17 +2210,28 @@ def _restore_registry_overrides(
     *,
     registry_path: Path,
     rollback_record: list[dict[str, Any]],
+    prior_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Restore a registry file from an override rollback record."""
-    if not rollback_record:
+    """Restore a registry file byte-identically from snapshot bytes or rollback record."""
+    if not rollback_record and prior_bytes is None:
         return {
             "status": "skipped",
             "registry_path": str(registry_path),
             "restored_keys": [],
         }
 
+    restored_keys = [str(record.get("path") or "") for record in rollback_record]
+    if prior_bytes is not None:
+        tmp = registry_path.with_suffix(registry_path.suffix + ".tmp")
+        tmp.write_bytes(prior_bytes)
+        os.replace(tmp, registry_path)
+        return {
+            "status": "ok",
+            "registry_path": str(registry_path),
+            "restored_keys": sorted(restored_keys),
+        }
+
     data = _load_yaml_mapping(registry_path)
-    restored_keys: list[str] = []
     for record in rollback_record:
         dotted_path = str(record.get("path") or "")
         parent, leaf = _resolve_dotted_parent(data, dotted_path)
@@ -2222,7 +2239,6 @@ def _restore_registry_overrides(
             parent[leaf] = record.get("value")
         else:
             parent.pop(leaf, None)
-        restored_keys.append(dotted_path)
 
     _write_yaml_mapping_atomic(registry_path, data)
     return {
@@ -2270,6 +2286,190 @@ def restart_api(
     return _reload_api_via_stack(env_overrides=None, url=url)
 
 
+def wait_for_health(port: int, timeout: int = 120, path: str = "/health") -> bool:
+    """Poll http://localhost:<port><path> via stack_health.wait_for_health."""
+    from scripts.server.stack_health import wait_for_health as _stack_wait_for_health
+
+    return bool(_stack_wait_for_health(port, timeout=timeout, path=path))
+
+
+def _resolve_role_health_ports(
+    role: str,
+    *,
+    stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH,
+) -> list[int]:
+    """Resolve listening port(s) for a role's health gate from stack priors or PORT_MAP."""
+    role = role.strip()
+    if not role:
+        return []
+    if role == "orchestrator":
+        return [8000]
+
+    ports: set[int] = set()
+    try:
+        from src.registry.stack_priors import (
+            live_stack_role_records,
+            stack_prior_launch_entries,
+        )
+
+        record = live_stack_role_records(stack_priors_path).get(role)
+        if isinstance(record, dict):
+            for entry in stack_prior_launch_entries(record):
+                port = entry.get("port")
+                if isinstance(port, int):
+                    ports.add(port)
+                elif isinstance(port, str) and port.isdigit():
+                    ports.add(int(port))
+    except Exception:
+        pass
+
+    if not ports:
+        try:
+            from scripts.server.stack_manifest import PORT_MAP
+
+            mapped = PORT_MAP.get(role)
+            if isinstance(mapped, int):
+                ports.add(mapped)
+        except Exception:
+            pass
+
+    return sorted(ports)
+
+
+def _run_role_health_gate(
+    *,
+    role: str,
+    url: str,
+    wait_for_health_fn: Callable[..., bool] | None,
+    health_timeout_s: int,
+    stack_priors_path: Path,
+) -> tuple[bool, dict[str, Any], str, str]:
+    """Run health gate for orchestrator or model roles.
+
+    Returns ``(ok, gate_payload, failure_reason, failure_detail)``.
+    """
+    if role == "orchestrator" and wait_for_health_fn is None:
+        health = health_check(url)
+        if health:
+            return (
+                True,
+                {"status": "ok", "method": "health_check", "url": url},
+                "",
+                "",
+            )
+        return (
+            False,
+            {
+                "status": "error",
+                "method": "health_check",
+                "url": url,
+                "failure_reason": health.failure_reason,
+                "failure_detail": health.failure_detail,
+            },
+            health.failure_reason,
+            health.failure_detail,
+        )
+
+    ports = _resolve_role_health_ports(role, stack_priors_path=stack_priors_path)
+    health_fn = wait_for_health_fn or wait_for_health
+    if not ports:
+        if wait_for_health_fn is None:
+            return (
+                True,
+                {"status": "skipped", "method": "wait_for_health", "ports": [], "reason": "no_port_mapping"},
+                "",
+                "",
+            )
+        ports = [0]
+
+    checked: list[dict[str, Any]] = []
+    for port in ports:
+        try:
+            ok = bool(health_fn(port, timeout=health_timeout_s))
+        except Exception as exc:
+            checked.append({"port": port, "ok": False, "error": str(exc)})
+            return (
+                False,
+                {"status": "error", "method": "wait_for_health", "ports": ports, "checks": checked},
+                "health_gate_exception",
+                f"wait_for_health raised on port {port}: {exc}",
+            )
+        checked.append({"port": port, "ok": ok})
+        if not ok:
+            return (
+                False,
+                {"status": "error", "method": "wait_for_health", "ports": ports, "checks": checked},
+                "health_gate_failed",
+                f"wait_for_health returned False for role {role!r} on port {port}",
+            )
+    return (
+        True,
+        {"status": "ok", "method": "wait_for_health", "ports": ports, "checks": checked},
+        "",
+        "",
+    )
+
+
+def _invoke_reload_runner(
+    reload_runner: Callable[..., Any],
+    *,
+    role: str,
+    env_overrides: dict[str, str] | None,
+    env_unset: list[str],
+) -> dict[str, Any]:
+    """Invoke an injectable reload runner hook with the exact stack reload contract."""
+    block = _ap3_restart_block()
+    if block is not None:
+        log.warning("AP3 role restart for %s refused: %s", role, block["reason"])
+        return {
+            "status": "refused",
+            "method": "stack_reload",
+            "refusal": block,
+            "error": f"refused: {block['reason']}",
+            "env_keys": sorted((env_overrides or {}).keys()),
+            "env_unset": sorted(env_unset),
+        }
+
+    stack_script = ORCH_ROOT / "scripts" / "server" / "orchestrator_stack.py"
+    env = os.environ.copy()
+    for key in env_unset:
+        env.pop(key, None)
+    if env_overrides:
+        env.update({str(k): str(v) for k, v in env_overrides.items()})
+
+    cmd = [_stack_reload_python(), str(stack_script), "reload", role]
+    try:
+        raw = reload_runner(
+            cmd,
+            cwd=str(ORCH_ROOT),
+            env=env,
+            timeout=180,
+            check=True,
+        )
+    except Exception as exc:
+        log.error("Stack role reload failed for %s: %s", role, exc)
+        return {
+            "status": "error",
+            "error": str(exc),
+            "method": "stack_reload",
+            "env_keys": sorted((env_overrides or {}).keys()),
+            "env_unset": sorted(env_unset),
+        }
+    if isinstance(raw, dict):
+        out = dict(raw)
+        out.setdefault("status", "ok")
+        out.setdefault("method", "stack_reload")
+        out.setdefault("env_keys", sorted((env_overrides or {}).keys()))
+        out.setdefault("env_unset", sorted(env_unset))
+        return out
+    return {
+        "status": "ok",
+        "method": "stack_reload",
+        "env_keys": sorted((env_overrides or {}).keys()),
+        "env_unset": sorted(env_unset),
+    }
+
+
 def restart_role(
     role: str,
     env_overrides: dict[str, str] | None = None,
@@ -2284,27 +2484,53 @@ def restart_role(
     smoke_check: RoleSmokeCheck | None = None,
     require_smoke_check: bool = False,
     require_explicit_affected_roles: bool = False,
-    pause_dispatch: bool = False,
+    pause_dispatch: bool | None = None,
     autopilot_state_path: Path | None = None,
     dispatch_pause_grace_s: float = 11.0,
     registry_path: Path = DEFAULT_MODEL_REGISTRY_PATH,
+    *,
+    env_unset: list[str] | None = None,
+    reload_runner: Callable[..., Any] | None = None,
+    wait_for_health_fn: Callable[..., bool] | None = None,
+    health_timeout_s: int = 120,
+    strict: bool = False,
+    stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH,
 ) -> dict[str, Any]:
-    """Reload one stack role with rollback to the prior environment on failure.
+    """Reload one stack role with dispatch pause, health/smoke gates, and rollback.
 
-    This is a dormant W3 applicator primitive. Capability promotion remains
-    gated elsewhere; callers must still journal restart boundaries before use.
+    This is the W3 safe role-restart applicator primitive:
+    1. Strictly validates scope/smoke hooks when strict or required flags are set.
+    2. Pauses AutoPilot dispatch via the lease-interlocked state path (failing closed).
+    3. Captures prior env + byte-level registry snapshot and applies overrides.
+    4. Invokes ``orchestrator_stack.py reload <role>`` (or injectable ``reload_runner``).
+    5. Runs ``wait_for_health`` / ``health_check`` + one canned ``smoke_check``.
+    6. On failure or exception, restores byte-identical prior registry + env, reloads
+       prior state, journals ``role_restart_boundary`` / ``exogenous_role_restart``,
+       and cleanly restores AutoPilot dispatch in ``finally:``.
     """
-    import os
+    if strict:
+        require_explicit_affected_roles = True
+        require_smoke_check = True
+
+    effective_pause_dispatch = (
+        bool(pause_dispatch)
+        if pause_dispatch is not None
+        else (autopilot_state_path is not None or strict)
+    )
 
     dispatch_pause: dict[str, Any] | None = None
     registry_apply: dict[str, Any] | None = None
     registry_rollback_record: list[dict[str, Any]] = []
+    registry_prior_bytes: bytes | None = None
     try:
         role = role.strip()
         if not role:
             return {"status": "error", "error": "role is required", "method": "stack_reload"}
 
-        if affected_roles is None:
+        cleaned_affected: list[str] | None = None
+        if affected_roles is not None:
+            cleaned_affected = [str(item).strip() for item in affected_roles if str(item).strip()]
+        if cleaned_affected is None or (require_explicit_affected_roles and not cleaned_affected):
             if require_explicit_affected_roles:
                 return {
                     "status": "error",
@@ -2313,11 +2539,16 @@ def restart_role(
                     "error": "affected_roles required for strict role restart",
                     "reason": "affected_roles_required",
                 }
-            resolved_affected_roles = resolve_restart_affected_roles(role)
+            if stack_priors_path == DEFAULT_STACK_PRIORS_PATH:
+                resolved_affected_roles = resolve_restart_affected_roles(role)
+            else:
+                resolved_affected_roles = resolve_restart_affected_roles(
+                    role, stack_priors_path=stack_priors_path
+                )
         else:
-            resolved_affected_roles = _ordered_roles(role, list(affected_roles))
+            resolved_affected_roles = _ordered_roles(role, cleaned_affected)
 
-        if require_smoke_check and smoke_check is None:
+        if require_smoke_check and (smoke_check is None or not callable(smoke_check)):
             return {
                 "status": "error",
                 "method": "stack_reload",
@@ -2327,7 +2558,7 @@ def restart_role(
                 "reason": "smoke_check_required",
             }
 
-        if pause_dispatch:
+        if effective_pause_dispatch:
             dispatch_pause = _pause_autopilot_dispatch(
                 state_path=autopilot_state_path,
                 grace_s=dispatch_pause_grace_s,
@@ -2342,8 +2573,10 @@ def restart_role(
                 }
 
         env_overrides = dict(env_overrides or {})
+        env_unset_list = list(env_unset or [])
         registry_overrides = dict(registry_overrides or {})
-        prior_env = {key: os.environ.get(key) for key in env_overrides}
+        all_env_keys = sorted(set(env_overrides) | set(env_unset_list))
+        prior_env = {key: os.environ.get(key) for key in all_env_keys}
 
         if registry_overrides:
             try:
@@ -2352,6 +2585,7 @@ def restart_role(
                     overrides=registry_overrides,
                 )
                 registry_rollback_record = list(registry_apply["rollback_record"])
+                registry_prior_bytes = registry_apply.get("prior_bytes")
             except Exception as exc:
                 return {
                     "status": "error",
@@ -2362,25 +2596,61 @@ def restart_role(
                     "registry_path": str(registry_path),
                 }
 
-        first = _reload_role_via_stack(
-            role=role,
-            env_overrides=env_overrides,
-            env_unset=[],
-        )
-        first["role"] = role
-        first["affected_roles"] = list(resolved_affected_roles)
-        if registry_apply is not None:
-            first["registry_overrides"] = {
-                "status": registry_apply["status"],
-                "registry_path": registry_apply["registry_path"],
-                "override_keys": registry_apply["override_keys"],
-            }
-        if dispatch_pause is not None:
-            first["dispatch_pause"] = dispatch_pause
-        if first.get("status") == "ok":
-            if role == "orchestrator":
-                health = health_check(url)
-                if health:
+        started_at = datetime.now(timezone.utc).isoformat()
+
+        def _do_reload(
+            *,
+            target_role: str,
+            overrides: dict[str, str] | None,
+            unset: list[str],
+        ) -> dict[str, Any]:
+            if reload_runner is not None:
+                return _invoke_reload_runner(
+                    reload_runner,
+                    role=target_role,
+                    env_overrides=overrides,
+                    env_unset=unset,
+                )
+            return _reload_role_via_stack(
+                role=target_role,
+                env_overrides=overrides,
+                env_unset=unset,
+            )
+
+        first: dict[str, Any] = {
+            "status": "error",
+            "method": "stack_reload",
+            "role": role,
+            "affected_roles": list(resolved_affected_roles),
+        }
+        try:
+            first = _do_reload(
+                target_role=role,
+                overrides=env_overrides,
+                unset=env_unset_list,
+            )
+            first["role"] = role
+            first["affected_roles"] = list(resolved_affected_roles)
+            if registry_apply is not None:
+                first["registry_overrides"] = {
+                    "status": registry_apply["status"],
+                    "registry_path": registry_apply["registry_path"],
+                    "override_keys": registry_apply["override_keys"],
+                }
+            if dispatch_pause is not None:
+                first["dispatch_pause"] = dispatch_pause
+
+            if first.get("status") == "ok":
+                health_ok, health_payload, fail_reason, fail_detail = _run_role_health_gate(
+                    role=role,
+                    url=url,
+                    wait_for_health_fn=wait_for_health_fn,
+                    health_timeout_s=health_timeout_s,
+                    stack_priors_path=stack_priors_path,
+                )
+                if role != "orchestrator" or wait_for_health_fn is not None:
+                    first["health_gate"] = health_payload
+                if health_ok:
                     smoke = _run_role_smoke_check(
                         role=role,
                         affected_roles=resolved_affected_roles,
@@ -2390,12 +2660,13 @@ def restart_role(
                     if smoke.failed:
                         first.update(smoke.to_dict())
                     else:
+                        finished_at = datetime.now(timezone.utc).isoformat()
                         _attach_restart_boundary_event(
                             first,
                             journal=journal,
                             role=role,
                             affected_roles=resolved_affected_roles,
-                            env_keys=sorted(env_overrides),
+                            env_keys=all_env_keys,
                             registry_override_keys=sorted(registry_overrides),
                             trial_id=trial_id,
                             reason=boundary_reason,
@@ -2403,52 +2674,35 @@ def restart_role(
                                 boundary_evidence, smoke.to_dict()
                             ),
                             actor=actor,
+                            started_at=started_at,
+                            finished_at=finished_at,
                         )
                         return first
-                if first.get("status") == "ok":
+                elif first.get("status") == "ok":
                     first.update(
                         {
                             "status": "error",
-                            "error": health.failure_reason,
-                            "detail": health.failure_detail,
+                            "error": fail_reason,
+                            "detail": fail_detail,
                         }
                     )
-            else:
-                smoke = _run_role_smoke_check(
-                    role=role,
-                    affected_roles=resolved_affected_roles,
-                    smoke_check=smoke_check,
-                )
-                first["smoke_check"] = smoke.to_dict()
-                if smoke.failed:
-                    first.update(smoke.to_dict())
-                else:
-                    _attach_restart_boundary_event(
-                        first,
-                        journal=journal,
-                        role=role,
-                        affected_roles=resolved_affected_roles,
-                        env_keys=sorted(env_overrides),
-                        registry_override_keys=sorted(registry_overrides),
-                        trial_id=trial_id,
-                        reason=boundary_reason,
-                        evidence=_restart_boundary_evidence(
-                            boundary_evidence, smoke.to_dict()
-                        ),
-                        actor=actor,
-                    )
-                    return first
+        except Exception as exc:
+            first["status"] = "error"
+            first["error"] = f"role restart exception: {exc}"
+            if dispatch_pause is not None:
+                first["dispatch_pause"] = dispatch_pause
 
         rollback_overrides = {
             key: value for key, value in prior_env.items() if value is not None
         }
         rollback_unset = [key for key, value in prior_env.items() if value is None]
         registry_rollback = None
-        if registry_rollback_record:
+        if registry_rollback_record or registry_prior_bytes is not None:
             try:
                 registry_rollback = _restore_registry_overrides(
                     registry_path=registry_path,
                     rollback_record=registry_rollback_record,
+                    prior_bytes=registry_prior_bytes,
                 )
             except Exception as exc:
                 registry_rollback = {
@@ -2456,10 +2710,10 @@ def restart_role(
                     "registry_path": str(registry_path),
                     "error": str(exc),
                 }
-        rollback = _reload_role_via_stack(
-            role=role,
-            env_overrides=rollback_overrides,
-            env_unset=rollback_unset,
+        rollback = _do_reload(
+            target_role=role,
+            overrides=rollback_overrides,
+            unset=rollback_unset,
         )
         first["rollback"] = {
             "attempted": True,
@@ -2468,12 +2722,13 @@ def restart_role(
         }
         if registry_rollback is not None:
             first["rollback"]["registry"] = registry_rollback
+        finished_at = datetime.now(timezone.utc).isoformat()
         _attach_restart_boundary_event(
             first,
             journal=journal,
             role=role,
             affected_roles=resolved_affected_roles,
-            env_keys=sorted(env_overrides),
+            env_keys=all_env_keys,
             registry_override_keys=sorted(registry_overrides),
             trial_id=trial_id,
             reason=boundary_reason,
@@ -2481,6 +2736,8 @@ def restart_role(
                 boundary_evidence, first.get("smoke_check")
             ),
             actor=actor,
+            started_at=started_at,
+            finished_at=finished_at,
         )
         return first
     finally:
@@ -2514,32 +2771,256 @@ def _attach_restart_boundary_event(
     evidence: dict[str, Any] | None = None,
     command: str | None = None,
     actor: str,
+    started_at: str = "",
+    finished_at: str = "",
 ) -> None:
-    """Attach an append-only restart-boundary event when a journal is provided."""
+    """Attach append-only restart-boundary + exogenous_role_restart events."""
     if journal is None:
         return
     append = getattr(journal, "append_role_restart_boundary_event", None)
-    if append is None:
+    append_exo = getattr(journal, "append_exogenous_role_restart_event", None)
+    if append is None and append_exo is None:
         result["restart_boundary_error"] = "journal lacks append_role_restart_boundary_event"
         return
-    try:
-        payload = {
-            "role": role,
-            "affected_roles": list(affected_roles or [role]),
-            "env_keys": env_keys,
-            "registry_override_keys": registry_override_keys,
-            "status": str(result.get("status", "")),
-            "rollback_status": str((result.get("rollback") or {}).get("status", "")),
-            "reason": reason,
-            "actor": actor,
-            "boundary_trial_id": trial_id,
-            "command": command or f"orchestrator_stack.py reload {role}",
+    payload = {
+        "role": role,
+        "affected_roles": list(affected_roles or [role]),
+        "env_keys": env_keys,
+        "registry_override_keys": registry_override_keys,
+        "status": str(result.get("status", "")),
+        "rollback_status": str((result.get("rollback") or {}).get("status", "")),
+        "reason": reason,
+        "actor": actor,
+        "boundary_trial_id": trial_id,
+        "command": command or f"orchestrator_stack.py reload {role}",
+    }
+    if evidence is not None:
+        payload["evidence"] = evidence
+    if append is not None:
+        try:
+            result["restart_boundary_event"] = append(**payload)
+        except Exception as exc:
+            result["restart_boundary_error"] = str(exc)
+    if append_exo is not None:
+        try:
+            result["exogenous_role_restart_event"] = append_exo(
+                **payload,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+        except Exception as exc:
+            result["exogenous_role_restart_error"] = str(exc)
+
+
+def execute_batched_restart_protocol(
+    *,
+    role: str,
+    affected_roles: list[str] | None,
+    smoke_check: RoleSmokeCheck | None,
+    trial_runner: Callable[[int], Any],
+    n_trials: int,
+    capability_row: dict[str, Any] | None = None,
+    capability_id: str | None = None,
+    env_overrides: dict[str, str] | None = None,
+    registry_overrides: dict[str, Any] | None = None,
+    restore_after_batch: bool = True,
+    url: str = ORCHESTRATOR_URL,
+    journal: Any | None = None,
+    trial_id: int | None = None,
+    pause_dispatch: bool | None = None,
+    autopilot_state_path: Path | None = None,
+    dispatch_pause_grace_s: float = 11.0,
+    registry_path: Path = DEFAULT_MODEL_REGISTRY_PATH,
+    reload_runner: Callable[..., Any] | None = None,
+    wait_for_health_fn: Callable[..., bool] | None = None,
+    health_timeout_s: int = 120,
+    stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH,
+    actor: str = "config_applicator.execute_batched_restart_protocol",
+) -> dict[str, Any]:
+    """Execute the §C.2 batched restart-class trial protocol: 1 restart -> N trials -> restore.
+
+    Strict caller validation:
+    - Explicit ``affected_roles`` required (never inferred).
+    - Explicit callable ``smoke_check`` required.
+    - Capability row ``trial_protocol`` (when supplied or looked up) enforces
+      ``class == "batched_restart"``, ``n_trials >= min_trials``, and
+      ``restore_after_batch is True``.
+    """
+    role = str(role or "").strip()
+    if not role:
+        return {"status": "error", "reason": "role_required", "error": "role is required"}
+
+    if capability_row is None and capability_id:
+        from src.registry.capability_registry import get_capability_row
+
+        capability_row = get_capability_row(capability_id)
+
+    min_trials = 1
+    if isinstance(capability_row, dict):
+        trial_protocol = capability_row.get("trial_protocol")
+        if not isinstance(trial_protocol, dict):
+            return {
+                "status": "error",
+                "reason": "missing_trial_protocol",
+                "error": "capability row lacks trial_protocol",
+            }
+        if trial_protocol.get("class") != "batched_restart":
+            return {
+                "status": "error",
+                "reason": "invalid_trial_protocol_class",
+                "error": f"expected batched_restart, got {trial_protocol.get('class')!r}",
+            }
+        min_trials = int(trial_protocol.get("min_trials") or 1)
+        if trial_protocol.get("restore_after_batch") is True and restore_after_batch is not True:
+            return {
+                "status": "error",
+                "reason": "restore_after_batch_required",
+                "error": "capability trial_protocol requires restore_after_batch=True",
+            }
+
+    cleaned_affected = (
+        [str(r).strip() for r in affected_roles if str(r).strip()]
+        if affected_roles is not None
+        else []
+    )
+    if not cleaned_affected:
+        return {
+            "status": "error",
+            "reason": "affected_roles_required",
+            "error": "affected_roles required for batched restart protocol",
         }
-        if evidence is not None:
-            payload["evidence"] = evidence
-        result["restart_boundary_event"] = append(**payload)
+    if role not in cleaned_affected:
+        return {
+            "status": "error",
+            "reason": "role_not_in_affected_roles",
+            "error": f"target role {role!r} must be listed in explicit affected_roles",
+        }
+    if smoke_check is None or not callable(smoke_check):
+        return {
+            "status": "error",
+            "reason": "smoke_check_required",
+            "error": "smoke_check hook required for batched restart protocol",
+        }
+    if type(n_trials) is not int or n_trials < min_trials:
+        return {
+            "status": "error",
+            "reason": "insufficient_batch_trials",
+            "error": f"batched restart protocol requires n_trials >= {min_trials} (got {n_trials!r})",
+        }
+    if not restore_after_batch:
+        return {
+            "status": "error",
+            "reason": "restore_after_batch_required",
+            "error": "restore_after_batch=True is required",
+        }
+
+    env_overrides = dict(env_overrides or {})
+    registry_overrides = dict(registry_overrides or {})
+    prior_env = {key: os.environ.get(key) for key in env_overrides}
+    prior_registry_bytes: bytes | None = None
+    if registry_overrides:
+        prior_registry_bytes = registry_path.read_bytes()
+
+    apply_result = restart_role(
+        role=role,
+        env_overrides=env_overrides,
+        registry_overrides=registry_overrides,
+        url=url,
+        journal=journal,
+        affected_roles=cleaned_affected,
+        trial_id=trial_id,
+        boundary_reason="batched_restart_apply",
+        actor=actor,
+        smoke_check=smoke_check,
+        require_smoke_check=True,
+        require_explicit_affected_roles=True,
+        pause_dispatch=pause_dispatch,
+        autopilot_state_path=autopilot_state_path,
+        dispatch_pause_grace_s=dispatch_pause_grace_s,
+        registry_path=registry_path,
+        reload_runner=reload_runner,
+        wait_for_health_fn=wait_for_health_fn,
+        health_timeout_s=health_timeout_s,
+        stack_priors_path=stack_priors_path,
+    )
+    if apply_result.get("status") != "ok":
+        return {
+            "status": "error",
+            "reason": "apply_restart_failed",
+            "error": apply_result.get("error") or "apply restart failed",
+            "role": role,
+            "affected_roles": cleaned_affected,
+            "restarts_count": 1,
+            "trials_completed": 0,
+            "trial_results": [],
+            "apply_restart": apply_result,
+            "restored": True,
+        }
+
+    trial_results: list[Any] = []
+    batch_error: str | None = None
+    restore_result: dict[str, Any] | None = None
+    restored = False
+    try:
+        for idx in range(n_trials):
+            trial_results.append(trial_runner(idx))
     except Exception as exc:
-        result["restart_boundary_error"] = str(exc)
+        batch_error = str(exc)
+    finally:
+        if prior_registry_bytes is not None:
+            tmp = registry_path.with_suffix(registry_path.suffix + ".tmp")
+            tmp.write_bytes(prior_registry_bytes)
+            os.replace(tmp, registry_path)
+
+        restore_env_overrides = {
+            key: value for key, value in prior_env.items() if value is not None
+        }
+        restore_env_unset = [key for key, value in prior_env.items() if value is None]
+        restore_result = restart_role(
+            role=role,
+            env_overrides=restore_env_overrides,
+            env_unset=restore_env_unset,
+            registry_overrides=None,
+            url=url,
+            journal=journal,
+            affected_roles=cleaned_affected,
+            trial_id=trial_id,
+            boundary_reason="batched_restart_restore",
+            actor=actor,
+            smoke_check=smoke_check,
+            require_smoke_check=True,
+            require_explicit_affected_roles=True,
+            pause_dispatch=pause_dispatch,
+            autopilot_state_path=autopilot_state_path,
+            dispatch_pause_grace_s=dispatch_pause_grace_s,
+            registry_path=registry_path,
+            reload_runner=reload_runner,
+            wait_for_health_fn=wait_for_health_fn,
+            health_timeout_s=health_timeout_s,
+            stack_priors_path=stack_priors_path,
+        )
+        restored = restore_result.get("status") == "ok"
+
+    status = "ok" if (batch_error is None and restored) else "error"
+    out: dict[str, Any] = {
+        "status": status,
+        "role": role,
+        "affected_roles": cleaned_affected,
+        "restarts_count": 1,
+        "trials_requested": n_trials,
+        "trials_completed": len(trial_results),
+        "trial_results": trial_results,
+        "apply_restart": apply_result,
+        "restore_restart": restore_result,
+        "restored": restored,
+    }
+    if batch_error is not None:
+        out["error"] = f"batch trial exception: {batch_error}"
+    elif not restored:
+        out["error"] = (
+            (restore_result or {}).get("error") or "batched restart restore failed"
+        )
+    return out
 
 
 def _ap3_restart_block() -> dict[str, Any] | None:

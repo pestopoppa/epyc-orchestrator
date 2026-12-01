@@ -292,6 +292,51 @@ def load_capability_registry(
     return list(capabilities)
 
 
+def get_capability_row(
+    capability_id: str,
+    capabilities: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Return the capability row with the given id, or None if absent."""
+    target = str(capability_id or "").strip()
+    if not target:
+        return None
+    caps = capabilities if capabilities is not None else load_capability_registry()
+    for cap in caps:
+        if str(cap.get("id") or "") == target:
+            return cap
+    return None
+
+
+def resolve_capability_for_action(
+    action: dict[str, Any],
+    capabilities: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Match an action dict to its capability registry row, if any."""
+    if not isinstance(action, dict):
+        return None
+    caps = capabilities if capabilities is not None else load_capability_registry()
+
+    cap_id = str(action.get("capability_id") or "").strip()
+    if cap_id:
+        return get_capability_row(cap_id, caps)
+
+    surface = str(action.get("surface") or "").strip()
+    if surface:
+        for cap in caps:
+            if str(cap.get("id") or "") == surface or str(cap.get("surface") or "") == surface:
+                return cap
+        if surface == "spec_decode_role_restart":
+            return get_capability_row("draft_max_p_split", caps)
+
+    params = action.get("params")
+    if isinstance(params, dict) and any(str(k).startswith("role_restart.") for k in params):
+        if any("compaction" in str(k) for k in params):
+            return get_capability_row("ea_compaction_profiles", caps)
+        return get_capability_row("draft_max_p_split", caps)
+
+    return None
+
+
 def _capability_gate_reason(entry: dict[str, Any]) -> str:
     actionable_by = str(entry.get("actionable_by", "")).strip()
     promotion_state = str(entry.get("promotion_state", "")).strip()

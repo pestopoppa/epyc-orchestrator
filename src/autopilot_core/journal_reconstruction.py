@@ -7,10 +7,7 @@ from datetime import datetime
 from typing import Any, Iterable
 
 from src.autopilot_core.action_identity import config_fingerprint_from_row
-from src.autopilot_core.learning_exclusions import (
-    WITHIN_NOISE_EXCLUSIONS,
-    row_is_representative_member,
-)
+from src.autopilot_core.learning_exclusions import row_is_representative_member
 from src.autopilot_core.pareto_math import dominates, hypervolume, median_objectives
 from src.autopilot_core.tier_specs import (
     DEFAULT_FRONTIER_TIER,
@@ -32,6 +29,12 @@ from src.autopilot_core.tier_specs import (
 
 
 SUPERSESSION_EVENT_TYPE = "supersession"
+ROLE_RESTART_BOUNDARY_EVENT_TYPE = "role_restart_boundary"
+EXOGENOUS_ROLE_RESTART_EVENT_TYPE = "exogenous_role_restart"
+ROLE_RESTART_BOUNDARY_EVENT_TYPES = (
+    ROLE_RESTART_BOUNDARY_EVENT_TYPE,
+    EXOGENOUS_ROLE_RESTART_EVENT_TYPE,
+)
 
 
 def _trial_id_from_row(row: dict[str, Any]) -> int | None:
@@ -43,6 +46,165 @@ def _trial_id_from_row(row: dict[str, Any]) -> int | None:
 
 def _is_supersession_event(row: dict[str, Any]) -> bool:
     return row.get("type") == SUPERSESSION_EVENT_TYPE and "trial_id" not in row
+
+
+def _is_role_restart_boundary_event(row: dict[str, Any]) -> bool:
+    return row.get("type") in ROLE_RESTART_BOUNDARY_EVENT_TYPES and "trial_id" not in row
+
+
+def _trial_window_ts(row: dict[str, Any]) -> tuple[float | None, float | None]:
+    eval_details = row.get("eval_details")
+    if not isinstance(eval_details, dict):
+        eval_details = {}
+    nested_details = eval_details.get("details")
+    if not isinstance(nested_details, dict):
+        nested_details = {}
+    config_snapshot = row.get("config_snapshot")
+    if not isinstance(config_snapshot, dict):
+        config_snapshot = {}
+
+    t_end = (
+        parse_journal_ts(row.get("finished_at"))
+        or parse_journal_ts(eval_details.get("finished_at"))
+        or parse_journal_ts(nested_details.get("finished_at"))
+        or parse_journal_ts(row.get("timestamp"))
+    )
+    t_start = (
+        parse_journal_ts(row.get("started_at"))
+        or parse_journal_ts(eval_details.get("started_at"))
+        or parse_journal_ts(nested_details.get("started_at"))
+        or parse_journal_ts(config_snapshot.get("started_at"))
+    )
+    if t_start is None and t_end is not None:
+        for container in (row, eval_details, nested_details):
+            wall_raw = container.get("eval_wall_s")
+            if isinstance(wall_raw, (int, float)) and not isinstance(wall_raw, bool) and wall_raw > 0:
+                t_start = t_end - float(wall_raw)
+                break
+    if t_start is None:
+        t_start = t_end
+    if t_end is None:
+        t_end = t_start
+    return t_start, t_end
+
+
+def _boundary_window_ts(event: dict[str, Any]) -> tuple[float | None, float | None]:
+    b_start = parse_journal_ts(event.get("started_at"))
+    b_end = parse_journal_ts(event.get("finished_at")) or parse_journal_ts(event.get("timestamp"))
+    if b_start is None:
+        b_start = b_end
+    if b_end is None:
+        b_end = b_start
+    return b_start, b_end
+
+
+def trial_spans_restart_boundary(row: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Return True when a trial row's execution window crosses a role-restart boundary."""
+    if not isinstance(row, dict) or not isinstance(event, dict):
+        return False
+    if not _is_role_restart_boundary_event(event):
+        return False
+    if str(event.get("status") or "").strip().lower() == "refused":
+        return False
+    if str(event.get("command") or "").strip() == "ap3-numa-prewarm":
+        return False
+
+    trial_id = _trial_id_from_row(row)
+    explicit_ids = event.get("spanning_trial_ids")
+    if trial_id is not None and isinstance(explicit_ids, list):
+        for item in explicit_ids:
+            try:
+                if int(item) == trial_id:
+                    return True
+            except (TypeError, ValueError):
+                continue
+
+    t_start, t_end = _trial_window_ts(row)
+    b_start, b_end = _boundary_window_ts(event)
+    if t_start is None or t_end is None or b_start is None or b_end is None:
+        return False
+    if t_end < t_start or b_end < b_start:
+        return False
+    # Point-in-time rows with no duration span only if strictly bounded by a window.
+    if t_start == t_end and b_start == b_end:
+        return False
+    return t_start <= b_end and b_start <= t_end
+
+
+def find_spanning_restart_trials(
+    rows: Iterable[dict[str, Any]],
+    boundary_events: Iterable[dict[str, Any]] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Map trial_id -> spanning exclusion metadata for trials crossing restart boundaries."""
+    raw_rows = list(rows)
+    events = (
+        [dict(ev) for ev in boundary_events if isinstance(ev, dict)]
+        if boundary_events is not None
+        else [row for row in raw_rows if _is_role_restart_boundary_event(row)]
+    )
+    exclusions: dict[int, dict[str, Any]] = {}
+    if not events:
+        return exclusions
+
+    for row in raw_rows:
+        if _is_role_restart_boundary_event(row) or _is_supersession_event(row):
+            continue
+        trial_id = _trial_id_from_row(row)
+        if trial_id is None:
+            continue
+        for event in events:
+            if trial_spans_restart_boundary(row, event):
+                role = str(event.get("role") or "unknown")
+                affected = event.get("affected_roles")
+                affected_str = (
+                    ", ".join(str(r) for r in affected)
+                    if isinstance(affected, list) and affected
+                    else role
+                )
+                reason = (
+                    f"auto-excluded: trial spanned {event.get('type') or EXOGENOUS_ROLE_RESTART_EVENT_TYPE} "
+                    f"boundary for {role} (affected_roles={affected_str})"
+                )
+                exclusions[trial_id] = {
+                    "bug_corrupted_by": EXOGENOUS_ROLE_RESTART_EVENT_TYPE,
+                    "bug_corrupted_reason": reason,
+                    "event": copy.deepcopy(event),
+                }
+                break
+    return exclusions
+
+
+def fold_role_restart_boundary_exclusions(
+    rows: Iterable[dict[str, Any]],
+    boundary_events: Iterable[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Mark any trial spanning an exogenous role-restart boundary as auto-excluded."""
+    raw_rows = list(rows)
+    exclusions = find_spanning_restart_trials(raw_rows, boundary_events=boundary_events)
+    if not exclusions:
+        return raw_rows, {"events_applied": 0, "excluded_trial_ids": []}
+
+    folded_rows: list[dict[str, Any]] = []
+    excluded_ids: list[int] = []
+    for row in raw_rows:
+        trial_id = _trial_id_from_row(row)
+        excl = exclusions.get(trial_id) if trial_id is not None else None
+        if excl is None:
+            folded_rows.append(row)
+            continue
+        folded = dict(row)
+        if not folded.get("bug_corrupted_by"):
+            folded["bug_corrupted_by"] = excl["bug_corrupted_by"]
+        if not folded.get("bug_corrupted_reason"):
+            folded["bug_corrupted_reason"] = excl["bug_corrupted_reason"]
+        if not folded.get("keep_revert_decision"):
+            folded["keep_revert_decision"] = "excluded"
+        folded_rows.append(folded)
+        excluded_ids.append(trial_id)
+    return folded_rows, {
+        "events_applied": len(excluded_ids),
+        "excluded_trial_ids": sorted(set(excluded_ids)),
+    }
 
 
 def _fold_supersession_events(
@@ -208,6 +370,9 @@ def reconstruct_archive_from_journal_rows(
     if current_run_only:
         selected_rows, run_meta = latest_journal_run_rows(selected_rows)
     selected_rows, supersession_meta = _fold_supersession_events(selected_rows)
+    selected_rows, role_restart_boundary_meta = fold_role_restart_boundary_exclusions(
+        selected_rows
+    )
 
     all_entries: list[dict[str, Any]] = []
     frontiers_by_tier: dict[int, list[dict[str, Any]]] = {}
@@ -377,6 +542,7 @@ def reconstruct_archive_from_journal_rows(
             "exclude_before_ts": exclude_before_ts,
             "truncated_above_cap": truncated_cap,
             "max_trial_id_cap": max_trial_id,
+            "role_restart_boundary": role_restart_boundary_meta,
         },
         "supersessions": supersession_meta,
     }

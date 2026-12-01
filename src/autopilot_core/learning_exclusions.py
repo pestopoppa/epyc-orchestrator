@@ -39,6 +39,17 @@ def classify_learning_exclusion(verdict: Any, eval_result: Any) -> tuple[str, st
         return "exogenous_operator_reload", reason, "exogenous_reload"
 
     details = getattr(eval_result, "details", {}) or {}
+    if isinstance(details, dict) and (
+        details.get("spanning_role_restart_boundary")
+        or details.get("exogenous_role_restart_boundary")
+    ):
+        boundary = details.get("exogenous_role_restart_boundary") or details.get(
+            "spanning_role_restart_boundary"
+        )
+        role = boundary.get("role", "unknown") if isinstance(boundary, dict) else "unknown"
+        reason = f"trial spanned exogenous_role_restart boundary for {role}"
+        return "exogenous_role_restart", reason, "exogenous_role_restart"
+
     if isinstance(details, dict) and details.get("eval_contaminated_by_abandoned_requests"):
         try:
             orphan_count = int(details.get("eval_orphan_contamination_count") or 0)

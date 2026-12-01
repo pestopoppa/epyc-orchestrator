@@ -92,6 +92,7 @@ class DeficiencyCategory(str, Enum):
     # EXOGENOUS_RELOAD, bug_corrupted_by gets set so the planner's
     # trustworthiness gate excludes the affected trial from hypothesis chains.
     EXOGENOUS_CACHE_FLUSH = "exogenous_cache_flush"
+    EXOGENOUS_ROLE_RESTART = "exogenous_role_restart"
 
 DEFAULT_JOURNAL_DIR = Path(__file__).resolve().parents[2] / "orchestration"
 MAX_TRIALS_PER_FILE = 1000
@@ -155,6 +156,11 @@ SPEED_AXIS_RESEED_EVENT_TYPE = "speed_axis_reseed"
 BASELINE_LEDGER_EVENT_TYPES = (BASELINE_PROMOTION_EVENT_TYPE, SPEED_AXIS_RESEED_EVENT_TYPE)
 JOURNAL_SNAPSHOT_EVENT_TYPE = "journal_snapshot"
 ROLE_RESTART_BOUNDARY_EVENT_TYPE = "role_restart_boundary"
+EXOGENOUS_ROLE_RESTART_EVENT_TYPE = "exogenous_role_restart"
+ROLE_RESTART_BOUNDARY_EVENT_TYPES = (
+    ROLE_RESTART_BOUNDARY_EVENT_TYPE,
+    EXOGENOUS_ROLE_RESTART_EVENT_TYPE,
+)
 
 
 def json_sanitize(obj: Any) -> Any:
@@ -1070,6 +1076,9 @@ class RoleRestartBoundaryEvent:
     boundary_trial_id: int | None = None
     command: str = ""
     evidence: dict[str, Any] | None = None
+    started_at: str = ""
+    finished_at: str = ""
+    spanning_trial_ids: list[int] = field(default_factory=list)
     timestamp: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -1658,6 +1667,47 @@ class ExperimentJournal:
             )
         ))
 
+    def _append_restart_boundary_record(
+        self,
+        *,
+        event_type: str,
+        role: str,
+        affected_roles: list[str] | None = None,
+        env_keys: list[str] | None = None,
+        registry_override_keys: list[str] | None = None,
+        status: str,
+        rollback_status: str = "",
+        reason: str,
+        policy_version: str,
+        actor: str = "config_applicator.restart_role",
+        boundary_trial_id: int | None = None,
+        command: str = "",
+        evidence: dict[str, Any] | None = None,
+        started_at: str = "",
+        finished_at: str = "",
+        spanning_trial_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        return self.append_ledger_event(asdict(
+            RoleRestartBoundaryEvent(
+                role=role,
+                affected_roles=list(affected_roles or [role]),
+                env_keys=sorted(env_keys or []),
+                registry_override_keys=sorted(registry_override_keys or []),
+                status=status,
+                rollback_status=rollback_status,
+                reason=reason,
+                policy_version=policy_version,
+                actor=actor,
+                boundary_trial_id=boundary_trial_id,
+                command=command,
+                evidence=copy.deepcopy(evidence) if evidence is not None else None,
+                started_at=started_at,
+                finished_at=finished_at,
+                spanning_trial_ids=list(spanning_trial_ids or []),
+                type=event_type,
+            )
+        ))
+
     def append_role_restart_boundary_event(
         self,
         *,
@@ -1673,24 +1723,68 @@ class ExperimentJournal:
         boundary_trial_id: int | None = None,
         command: str = "",
         evidence: dict[str, Any] | None = None,
+        started_at: str = "",
+        finished_at: str = "",
+        spanning_trial_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Append an intentional role-restart boundary event."""
-        return self.append_ledger_event(asdict(
-            RoleRestartBoundaryEvent(
-                role=role,
-                affected_roles=list(affected_roles or [role]),
-                env_keys=sorted(env_keys or []),
-                registry_override_keys=sorted(registry_override_keys or []),
-                status=status,
-                rollback_status=rollback_status,
-                reason=reason,
-                policy_version=policy_version,
-                actor=actor,
-                boundary_trial_id=boundary_trial_id,
-                command=command,
-                evidence=copy.deepcopy(evidence) if evidence is not None else None,
-            )
-        ))
+        return self._append_restart_boundary_record(
+            event_type=ROLE_RESTART_BOUNDARY_EVENT_TYPE,
+            role=role,
+            affected_roles=affected_roles,
+            env_keys=env_keys,
+            registry_override_keys=registry_override_keys,
+            status=status,
+            rollback_status=rollback_status,
+            reason=reason,
+            policy_version=policy_version,
+            actor=actor,
+            boundary_trial_id=boundary_trial_id,
+            command=command,
+            evidence=evidence,
+            started_at=started_at,
+            finished_at=finished_at,
+            spanning_trial_ids=spanning_trial_ids,
+        )
+
+    def append_exogenous_role_restart_event(
+        self,
+        *,
+        role: str,
+        affected_roles: list[str] | None = None,
+        env_keys: list[str] | None = None,
+        registry_override_keys: list[str] | None = None,
+        status: str,
+        rollback_status: str = "",
+        reason: str,
+        policy_version: str = "exogenous-role-restart-v1",
+        actor: str = "config_applicator.restart_role",
+        boundary_trial_id: int | None = None,
+        command: str = "",
+        evidence: dict[str, Any] | None = None,
+        started_at: str = "",
+        finished_at: str = "",
+        spanning_trial_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Append an ``exogenous_role_restart`` boundary event for spanning-trial exclusion."""
+        return self._append_restart_boundary_record(
+            event_type=EXOGENOUS_ROLE_RESTART_EVENT_TYPE,
+            role=role,
+            affected_roles=affected_roles,
+            env_keys=env_keys,
+            registry_override_keys=registry_override_keys,
+            status=status,
+            rollback_status=rollback_status,
+            reason=reason,
+            policy_version=policy_version,
+            actor=actor,
+            boundary_trial_id=boundary_trial_id,
+            command=command,
+            evidence=evidence,
+            started_at=started_at,
+            finished_at=finished_at,
+            spanning_trial_ids=spanning_trial_ids,
+        )
 
     # ── queries ──────────────────────────────────────────────────
 
@@ -1748,6 +1842,33 @@ class ExperimentJournal:
         """Return loaded append-only role restart boundary event rows."""
         return self.ledger_events(ROLE_RESTART_BOUNDARY_EVENT_TYPE)
 
+    def exogenous_role_restart_events(self) -> list[dict[str, Any]]:
+        """Return loaded append-only ``exogenous_role_restart`` boundary event rows."""
+        return self.ledger_events(EXOGENOUS_ROLE_RESTART_EVENT_TYPE)
+
+    def all_role_restart_boundary_events(self) -> list[dict[str, Any]]:
+        """Return all role-restart boundary events (both legacy and exogenous_role_restart)."""
+        return [
+            event
+            for event in self.ledger_events()
+            if event.get("type") in ROLE_RESTART_BOUNDARY_EVENT_TYPES
+        ]
+
+    def find_spanning_role_restart_trials(self) -> dict[int, dict[str, Any]]:
+        """Return {trial_id: exclusion_info} for trials spanning any role-restart boundary."""
+        from src.autopilot_core.journal_reconstruction import find_spanning_restart_trials
+
+        events = self.all_role_restart_boundary_events()
+        if not events or not self._entries:
+            return {}
+        rows = [asdict(entry) for entry in self._entries]
+        return find_spanning_restart_trials(rows, boundary_events=events)
+
+    def is_trial_excluded_by_role_restart(self, entry: JournalEntry | int) -> bool:
+        """Return True if a trial (or trial_id) spans any recorded role-restart boundary."""
+        trial_id = entry.trial_id if isinstance(entry, JournalEntry) else int(entry)
+        return trial_id in self.find_spanning_role_restart_trials()
+
     def latest_journal_snapshot_event(self) -> dict[str, Any] | None:
         """Return the newest snapshot event by ledger order, if any."""
         events = self.journal_snapshot_events()
@@ -1779,20 +1900,29 @@ class ExperimentJournal:
         return overrides_by_trial
 
     def entries_with_supersessions(self) -> list[JournalEntry]:
-        """Return trial entries with append-only supersession events folded in.
+        """Return trial entries with supersession and spanning-boundary exclusions folded in.
 
         This is the runtime read view: persisted trial rows stay immutable, while
         planner-facing trust and prompt helpers see operator supersession events
-        such as post-hoc resource-contention exclusions.
+        and auto-exclusions for trials spanning exogenous role-restart boundaries.
         """
         overrides_by_trial = self._supersession_overrides_by_trial()
-        if not overrides_by_trial:
+        spanning_exclusions = self.find_spanning_role_restart_trials()
+        if not overrides_by_trial and not spanning_exclusions:
             return list(self._entries)
         entries: list[JournalEntry] = []
         for entry in self._entries:
-            overrides = overrides_by_trial.get(entry.trial_id)
+            overrides = copy.deepcopy(overrides_by_trial.get(entry.trial_id) or {})
+            spanning = spanning_exclusions.get(entry.trial_id)
+            if spanning is not None:
+                if not entry.bug_corrupted_by and "bug_corrupted_by" not in overrides:
+                    overrides["bug_corrupted_by"] = spanning["bug_corrupted_by"]
+                if not entry.bug_corrupted_reason and "bug_corrupted_reason" not in overrides:
+                    overrides["bug_corrupted_reason"] = spanning["bug_corrupted_reason"]
+                if not entry.keep_revert_decision and "keep_revert_decision" not in overrides:
+                    overrides["keep_revert_decision"] = "excluded"
             if overrides:
-                entries.append(replace(entry, **copy.deepcopy(overrides)))
+                entries.append(replace(entry, **overrides))
             else:
                 entries.append(entry)
         return entries

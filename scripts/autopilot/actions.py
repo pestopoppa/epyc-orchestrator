@@ -503,6 +503,8 @@ class _ActionContext:
     watcher: Any | None = None
     # AP-LH-DISTILL: per-dispatch Life-Harness state (see _lh_prepare); None when both flags are off.
     lh: dict[str, Any] | None = None
+    # W3: validated batched restart-class protocol context when capability row declares one.
+    restart_protocol: dict[str, Any] | None = None
 
 
 # AP-LH-DISTILL action types that carry a harness-layer annotation / replay record.
@@ -930,6 +932,167 @@ def _action_seed_batch(action: dict[str, Any], ctx: _ActionContext):
     return eval_result, "seeder"
 
 
+def _resolve_restart_protocol_overrides(
+    *,
+    action: dict[str, Any],
+    explicit_params: dict[str, Any],
+    capability_row: dict[str, Any],
+    role: str,
+) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+    """Build (env_overrides, registry_overrides, errors) for a batched restart trial."""
+    env_overrides = {
+        str(k): str(v) for k, v in (action.get("env_overrides") or {}).items()
+    }
+    registry_overrides = dict(action.get("registry_overrides") or {})
+    errors: list[str] = []
+
+    if explicit_params:
+        try:
+            from config_applicator import (
+                _ap3_role_restart_groups,
+                normalize_ap3_role_restart_params,
+            )
+        except ImportError:
+            from scripts.autopilot.config_applicator import (
+                _ap3_role_restart_groups,
+                normalize_ap3_role_restart_params,
+            )
+
+        role_restart_params = {
+            k: v
+            for k, v in explicit_params.items()
+            if k.startswith("role_restart.")
+        }
+        other_params = {
+            k: v
+            for k, v in explicit_params.items()
+            if not k.startswith("role_restart.")
+        }
+        if role_restart_params:
+            normalized = normalize_ap3_role_restart_params(role_restart_params)
+            groups, group_errors = _ap3_role_restart_groups(normalized)
+            errors.extend(group_errors)
+            for grp_role, grp_overrides in groups.items():
+                if grp_role != role:
+                    errors.append(
+                        f"role mismatch: params target {grp_role!r} but restart role is {role!r}"
+                    )
+                else:
+                    registry_overrides.update(grp_overrides)
+
+        kind = str(capability_row.get("kind") or "")
+        cap_surface = str(capability_row.get("surface") or "")
+        for key, value in other_params.items():
+            if kind == "env":
+                env_name = cap_surface if cap_surface and not cap_surface.startswith("orchestration/") else str(key)
+                env_overrides[env_name] = str(value)
+            elif "." in str(key):
+                registry_overrides[str(key)] = value
+            elif cap_surface and "<role>" in cap_surface and ":" in cap_surface:
+                path_part = cap_surface.split(":", 1)[1].replace("<role>", role)
+                if "," in path_part:
+                    path_part = path_part.split(",", 1)[0]
+                registry_overrides[path_part] = value
+            else:
+                env_overrides[str(key)] = str(value)
+    return env_overrides, registry_overrides, errors
+
+
+def _execute_batched_restart_numeric_trial(
+    *,
+    action: dict[str, Any],
+    ctx: _ActionContext,
+    surface: str,
+    explicit_params: dict[str, Any],
+    restart_proto: dict[str, Any],
+) -> tuple[EvalResult | SkipOutcome | None, str]:
+    """Run one restart -> N trials -> restore via config_applicator."""
+    try:
+        from config_applicator import execute_batched_restart_protocol
+    except ImportError:
+        from scripts.autopilot.config_applicator import execute_batched_restart_protocol
+
+    cap_row = restart_proto["capability_row"]
+    role = restart_proto["role"]
+    affected_roles = restart_proto["affected_roles"]
+    smoke_check = restart_proto["smoke_check"]
+    n_trials = restart_proto["n_trials"]
+    restore_after_batch = restart_proto["restore_after_batch"]
+
+    env_overrides, registry_overrides, override_errors = _resolve_restart_protocol_overrides(
+        action=action,
+        explicit_params=explicit_params,
+        capability_row=cap_row,
+        role=role,
+    )
+    if override_errors:
+        return (
+            SkipOutcome("invalid", "; ".join(override_errors), "numeric_trial"),
+            "numeric_swarm",
+        )
+
+    kwargs: dict[str, Any] = {
+        "role": role,
+        "affected_roles": affected_roles,
+        "smoke_check": smoke_check,
+        "trial_runner": lambda _idx: ctx.tower.hybrid_eval(),
+        "n_trials": n_trials,
+        "capability_row": cap_row,
+        "env_overrides": env_overrides,
+        "registry_overrides": registry_overrides,
+        "restore_after_batch": restore_after_batch,
+        "journal": ctx.journal,
+        "trial_id": ctx.state.get("trial_counter"),
+        "pause_dispatch": restart_proto.get("pause_dispatch"),
+        "autopilot_state_path": restart_proto.get("autopilot_state_path"),
+        "dispatch_pause_grace_s": restart_proto.get("dispatch_pause_grace_s", 0.0),
+        "reload_runner": restart_proto.get("reload_runner"),
+        "wait_for_health_fn": restart_proto.get("wait_for_health_fn"),
+    }
+    if restart_proto.get("registry_path") is not None:
+        kwargs["registry_path"] = restart_proto["registry_path"]
+
+    batch_result = execute_batched_restart_protocol(**kwargs)
+    ctx.state["_last_batched_restart_result"] = batch_result
+    if batch_result.get("status") != "ok" and not batch_result.get("trial_results"):
+        return (
+            SkipOutcome(
+                "skipped",
+                str(batch_result.get("error") or "batched restart protocol failed"),
+                "numeric_trial",
+            ),
+            "numeric_swarm",
+        )
+
+    trial_results = [
+        res for res in (batch_result.get("trial_results") or []) if res is not None
+    ]
+    if not trial_results:
+        return (
+            SkipOutcome(
+                "skipped",
+                str(batch_result.get("error") or "batched restart returned no trial results"),
+                "numeric_trial",
+            ),
+            "numeric_swarm",
+        )
+    representative = trial_results[-1]
+    if hasattr(representative, "details") and isinstance(representative.details, dict):
+        representative.details.setdefault("numeric_trial_applied_params", dict(explicit_params))
+        representative.details["batched_restart_protocol"] = {
+            "capability_id": cap_row.get("id"),
+            "role": role,
+            "affected_roles": list(affected_roles),
+            "restarts_count": batch_result.get("restarts_count"),
+            "trials_requested": batch_result.get("trials_requested"),
+            "trials_completed": batch_result.get("trials_completed"),
+            "restored": batch_result.get("restored"),
+            "status": batch_result.get("status"),
+        }
+    action["params"] = dict(explicit_params)
+    return representative, "numeric_swarm"
+
+
 def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
     ctx.state.pop(PLANNER_NUMERIC_STATE_KEY, None)  # AP-67: never inherit an aborted trial's marker
     surface = action.get("surface", "memrl_retrieval")
@@ -964,6 +1127,15 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
         )
 
     if explicit_params:
+        restart_proto = ctx.restart_protocol if isinstance(ctx.restart_protocol, dict) else None
+        if restart_proto is not None:
+            return _execute_batched_restart_numeric_trial(
+                action=action,
+                ctx=ctx,
+                surface=surface,
+                explicit_params=explicit_params,
+                restart_proto=restart_proto,
+            )
         preimage = _capture_param_preimage(explicit_params) if _multitier_runtime_enabled() else None
         if preimage is not None and preimage.get("status") != "ok":
             return (
@@ -3600,6 +3772,186 @@ def _is_forced_seq_candidate_replay(
     return marker_trial == current_trial
 
 
+def validate_restart_class_dispatch(
+    action: dict[str, Any],
+    *,
+    capability_row: dict[str, Any] | None = None,
+    capability_registry: list[dict[str, Any]] | None = None,
+    state: dict[str, Any] | None = None,
+    smoke_check: Any | None = None,
+    affected_roles: list[str] | None = None,
+    reload_runner: Any | None = None,
+    wait_for_health_fn: Any | None = None,
+    autopilot_state_path: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Enforce batched restart-class trial_protocol at the dispatch gate.
+
+    Returns ``(restart_protocol_context, error_reason)``.
+    Non-restart capabilities return ``(None, None)``.
+    Strict validation: explicit ``affected_roles`` and callable ``smoke_check``
+    are mandatory whenever a capability row declares a restart applicator or
+    ``batched_restart`` protocol — restart scope is NEVER inferred.
+    """
+    from src.registry.capability_registry import (
+        get_capability_row,
+        resolve_capability_for_action,
+    )
+
+    state_dict = state if isinstance(state, dict) else {}
+    cap_row = capability_row
+    if cap_row is None:
+        explicit_cap_id = str(action.get("capability_id") or "").strip()
+        if explicit_cap_id:
+            cap_row = get_capability_row(explicit_cap_id, capability_registry)
+            if cap_row is None:
+                return None, f"unknown capability_id {explicit_cap_id!r}"
+        else:
+            cap_row = resolve_capability_for_action(action, capability_registry)
+
+    if cap_row is None:
+        return None, None
+
+    applicator = str(cap_row.get("applicator") or "")
+    trial_protocol = cap_row.get("trial_protocol")
+    if applicator not in {"role_restart", "stack_restart"} and not isinstance(
+        trial_protocol, dict
+    ):
+        return None, None
+
+    if not isinstance(trial_protocol, dict) or trial_protocol.get("class") != "batched_restart":
+        return (
+            None,
+            f"capability {cap_row.get('id')!r} restart applicator requires batched_restart trial_protocol",
+        )
+
+    raw_affected = (
+        affected_roles
+        if affected_roles is not None
+        else action.get("affected_roles")
+        if "affected_roles" in action
+        else state_dict.get("_restart_affected_roles")
+    )
+    if raw_affected is None or not isinstance(raw_affected, (list, tuple)):
+        return (
+            None,
+            "batched restart-class trial rejected: explicit affected_roles required "
+            "(never infer restart scope)",
+        )
+    cleaned_affected = [str(r).strip() for r in raw_affected if str(r).strip()]
+    if not cleaned_affected:
+        return (
+            None,
+            "batched restart-class trial rejected: explicit affected_roles must be non-empty "
+            "(never infer restart scope)",
+        )
+
+    smoke_hook = (
+        smoke_check
+        if smoke_check is not None
+        else action.get("smoke_check")
+        or action.get("smoke_hook")
+        or state_dict.get("_restart_smoke_check")
+    )
+    if smoke_hook is None or not callable(smoke_hook):
+        return (
+            None,
+            "batched restart-class trial rejected: explicit callable smoke_check hook required",
+        )
+
+    role = str(action.get("role") or state_dict.get("_restart_role") or "").strip()
+    if not role and isinstance(action.get("params"), dict):
+        try:
+            from config_applicator import (
+                AP3_ROLE_RESTART_KNOB_SPECS,
+                _AP3_ROLE_RESTART_BY_APPLY_KEY,
+                normalize_ap3_role_restart_params,
+            )
+        except ImportError:
+            from scripts.autopilot.config_applicator import (
+                AP3_ROLE_RESTART_KNOB_SPECS,
+                _AP3_ROLE_RESTART_BY_APPLY_KEY,
+                normalize_ap3_role_restart_params,
+            )
+        param_roles: set[str] = set()
+        for key in normalize_ap3_role_restart_params(dict(action["params"])):
+            spec = AP3_ROLE_RESTART_KNOB_SPECS.get(key) or _AP3_ROLE_RESTART_BY_APPLY_KEY.get(key)
+            if spec is not None:
+                param_roles.add(spec.role)
+        if len(param_roles) == 1:
+            role = next(iter(param_roles))
+    if not role:
+        return (
+            None,
+            "batched restart-class trial rejected: explicit target role required "
+            "(never infer restart scope)",
+        )
+    if role not in cleaned_affected:
+        return (
+            None,
+            f"batched restart-class trial rejected: target role {role!r} missing from "
+            f"explicit affected_roles {cleaned_affected!r}",
+        )
+
+    min_trials = int(trial_protocol.get("min_trials") or 1)
+    n_trials = (
+        action.get("n_trials")
+        if "n_trials" in action
+        else state_dict.get("_restart_n_trials")
+    )
+    if type(n_trials) is not int or n_trials < min_trials:
+        return (
+            None,
+            f"batched restart-class trial rejected: capability {cap_row.get('id')!r} "
+            f"requires n_trials >= {min_trials} (got {n_trials!r})",
+        )
+
+    restore_after_batch = action.get(
+        "restore_after_batch", state_dict.get("_restart_restore_after_batch", True)
+    )
+    if trial_protocol.get("restore_after_batch") is True and restore_after_batch is not True:
+        return (
+            None,
+            "batched restart-class trial rejected: restore_after_batch=True is required",
+        )
+
+    return (
+        {
+            "capability_row": cap_row,
+            "role": role,
+            "affected_roles": cleaned_affected,
+            "smoke_check": smoke_hook,
+            "n_trials": n_trials,
+            "restore_after_batch": bool(restore_after_batch),
+            "pause_dispatch": state_dict.get("_restart_pause_dispatch"),
+            "dispatch_pause_grace_s": float(
+                state_dict.get("_restart_pause_grace_s", 0.0) or 0.0
+            ),
+            "autopilot_state_path": (
+                autopilot_state_path
+                or (
+                    Path(str(state_dict["_restart_autopilot_state_path"]))
+                    if state_dict.get("_restart_autopilot_state_path")
+                    else None
+                )
+            ),
+            "registry_path": (
+                registry_path
+                or (
+                    Path(str(state_dict["_restart_registry_path"]))
+                    if state_dict.get("_restart_registry_path")
+                    else None
+                )
+            ),
+            "reload_runner": reload_runner or state_dict.get("_restart_reload_runner"),
+            "wait_for_health_fn": (
+                wait_for_health_fn or state_dict.get("_restart_wait_for_health_fn")
+            ),
+        },
+        None,
+    )
+
+
 def dispatch_action(
     action: dict[str, Any],
     seeder: "Seeder",
@@ -3615,6 +3967,14 @@ def dispatch_action(
     evo: "EvolutionManager | None" = None,
     watcher: Any | None = None,
     allowed_action_types: Iterable[str] | None = None,
+    *,
+    capability_registry: list[dict[str, Any]] | None = None,
+    restart_smoke_check: Any | None = None,
+    restart_affected_roles: list[str] | None = None,
+    reload_runner: Any | None = None,
+    wait_for_health_fn: Any | None = None,
+    autopilot_state_path: Path | None = None,
+    registry_path: Path | None = None,
 ) -> tuple[EvalResult | SkipOutcome | None, str]:
     """Execute an action and return (eval_result, species_name).
 
@@ -3668,6 +4028,21 @@ def dispatch_action(
         log.warning("Dirty-tree fence: %s — skipping trial", dirty_reason)
         return SkipOutcome("skipped", f"Dirty-tree fence: {dirty_reason}", action_type), action_type
 
+    restart_protocol, restart_err = validate_restart_class_dispatch(
+        action,
+        capability_registry=capability_registry,
+        state=state,
+        smoke_check=restart_smoke_check,
+        affected_roles=restart_affected_roles,
+        reload_runner=reload_runner,
+        wait_for_health_fn=wait_for_health_fn,
+        autopilot_state_path=autopilot_state_path,
+        registry_path=registry_path,
+    )
+    if restart_err:
+        log.warning("Restart-class dispatch gate: %s", restart_err)
+        return SkipOutcome("invalid", restart_err, action_type), action_type
+
     log.info("Dispatching action: %s", action_type)
 
     handler = _ACTION_HANDLERS.get(action_type)
@@ -3688,6 +4063,7 @@ def dispatch_action(
         strategy_store=strategy_store,
         evo=evo,
         watcher=watcher,
+        restart_protocol=restart_protocol,
     )
     if hasattr(ctx.tower, "set_trial_context"):
         ctx.tower.set_trial_context(ctx.state.get("trial_counter"))

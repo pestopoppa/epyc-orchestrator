@@ -190,7 +190,20 @@ _ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
         "allowed": {"type", "n_questions", "suites"},
     },
     "numeric_trial": {
-        "allowed": {"type", "surface", "params"},
+        "allowed": {
+            "type",
+            "surface",
+            "params",
+            "capability_id",
+            "role",
+            "affected_roles",
+            "smoke_check",
+            "smoke_hook",
+            "n_trials",
+            "restore_after_batch",
+            "env_overrides",
+            "registry_overrides",
+        },
         "enums": {"surface": _NUMERIC_SURFACES},
     },
     "prompt_mutation": {

@@ -32,6 +32,7 @@ def _hermetic_ap3_restart_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     ``_REAL_AP3_RESTART_BLOCK`` with its own inputs injected.
     """
     monkeypatch.setattr(applicator, "_ap3_restart_block", lambda: None)
+    monkeypatch.setattr(applicator, "wait_for_health", lambda *args, **kwargs: True)
 
 
 def test_ap3_restart_block_refuses_when_gpu_quiet_exclusive(
