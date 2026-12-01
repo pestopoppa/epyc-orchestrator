@@ -66,11 +66,9 @@ class _FileExplorationMixin:
 
     def _increment_exploration(self) -> None:
         """Thread-safe increment of exploration call counter."""
-        lock = getattr(self, "_state_lock", None)
-        if lock:
-            with lock:
-                self._exploration_calls += 1
-        else:
+        from src.repl_environment.parallel_dispatch import locked_state
+
+        with locked_state(self):
             self._exploration_calls += 1
 
     def _track_research(self, tool: str, query: str, content: str) -> None:
@@ -82,16 +80,19 @@ class _FileExplorationMixin:
             content: Tool output content
         """
         if hasattr(self, "_research_context"):
+            from src.repl_environment.parallel_dispatch import locked_state
+
             try:
-                node_id = self._research_context.add(
-                    tool=tool,
-                    query=query,
-                    content=content[:8000],
-                    parent_id=getattr(self, "_last_research_node", None),
-                )
-                self._last_research_node = node_id
+                with locked_state(self, "_research_lock"):
+                    node_id = self._research_context.add(
+                        tool=tool,
+                        query=query,
+                        content=content[:8000],
+                        parent_id=getattr(self, "_last_research_node", None),
+                    )
+                    self._last_research_node = node_id
             except Exception:
-                pass  # Silently ignore research tracking failures
+                logger.debug("file_exploration._track_research failed", exc_info=True)
 
     def _is_repl_trace_spill(self, file_path: str) -> bool:
         from src.repl_environment import trace_capture
@@ -113,30 +114,6 @@ class _FileExplorationMixin:
         if offset < 0:
             offset = max(0, len(text) + offset)
         return text[offset:][:int(n)]
-
-    @staticmethod
-    def _read_file_page(path: str, n: int, offset: int) -> str:
-        """Read ``n`` characters of a file starting at character ``offset``.
-
-        ``newline=""`` disables newline translation so character offsets match the
-        text that was written (exact recall of spilled output, TOC-SP-2). A
-        negative offset counts from the end of the file. A negative ``n`` reads to
-        the end, as the historical ``f.read(n)`` did.
-        """
-        n = int(n)
-        offset = int(offset)
-        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            if offset < 0:
-                text = f.read()
-                start = max(0, len(text) + offset)
-                return text[start:] if n < 0 else text[start:start + n]
-            remaining = offset
-            while remaining > 0:
-                chunk = f.read(min(remaining, 1 << 20))
-                if not chunk:
-                    return ""
-                remaining -= len(chunk)
-            return f.read(n)
 
     def _read_registered_artifact(self, path: str, n: int, offset: int) -> str:
         """Read only the exact previously registered inode, without following symlinks."""
@@ -582,7 +559,9 @@ class _FileExplorationMixin:
             entries.sort(key=lambda x: (x["type"] == "file", x["name"]))
 
             # Frecency-weighted re-sort within type groups (feature-flagged)
-            if os.environ.get("REPL_FRECENCY", "").lower() in ("1", "true", "on"):
+            from src.repl_environment._paths import frecency_enabled
+
+            if frecency_enabled():
                 try:
                     from src.repl_environment.file_recency import FrecencyStore
 

@@ -82,7 +82,6 @@ import glob
 import json
 import os
 import re
-import shlex
 import subprocess
 import tempfile
 import threading
@@ -804,10 +803,3 @@ def fold_python_touched(touched_file: str) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(touched_file)
-
-
-def shell_split(cmd: str) -> list[str]:
-    try:
-        return shlex.split(cmd)
-    except ValueError:
-        return []

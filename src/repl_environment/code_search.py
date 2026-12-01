@@ -335,11 +335,9 @@ class _CodeSearchMixin:
 
     def _nextplaid_search(self, query: str, index: str, limit: int) -> str:
         """Internal: execute search against a NextPLAID index."""
-        lock = getattr(self, "_state_lock", None)
-        if lock:
-            with lock:
-                self._exploration_calls += 1
-        else:
+        from src.repl_environment.parallel_dispatch import locked_state
+
+        with locked_state(self):
             self._exploration_calls += 1
 
         if index not in VALID_INDICES:
@@ -380,9 +378,9 @@ class _CodeSearchMixin:
                     results.append(entry)
 
             # Frecency boost for search results (feature-flagged)
-            import os as _os
+            from src.repl_environment._paths import frecency_enabled
 
-            if results and _os.environ.get("REPL_FRECENCY", "").lower() in ("1", "true", "on"):
+            if results and frecency_enabled():
                 try:
                     from src.repl_environment.file_recency import FrecencyStore
 
@@ -407,13 +405,14 @@ class _CodeSearchMixin:
 
             # Track in research context
             tool_name = "code_search" if index == "code" else "doc_search"
-            node_id = self._research_context.add(
-                tool=tool_name,
-                query=query[:100],
-                content=json.dumps(results[:3]),
-                parent_id=self._last_research_node,
-            )
-            self._last_research_node = node_id
+            with locked_state(self, "_research_lock"):
+                node_id = self._research_context.add(
+                    tool=tool_name,
+                    query=query[:100],
+                    content=json.dumps(results[:3]),
+                    parent_id=self._last_research_node,
+                )
+                self._last_research_node = node_id
 
             output = json.dumps(response, indent=2)
             return self._maybe_wrap_tool_output(output)
@@ -477,11 +476,9 @@ class _CodeSearchMixin:
         always get a valid response shape.
         """
         started = time.perf_counter()
-        lock = getattr(self, "_state_lock", None)
-        if lock:
-            with lock:
-                self._exploration_calls += 1
-        else:
+        from src.repl_environment.parallel_dispatch import locked_state
+
+        with locked_state(self):
             self._exploration_calls += 1
 
         bin_path = os.environ.get("REPL_COLGREP_BIN", COLGREP_BIN)
@@ -596,7 +593,9 @@ class _CodeSearchMixin:
             results.append(entry)
 
         # Frecency boost (same flag as NextPLAID path)
-        if results and os.environ.get("REPL_FRECENCY", "").lower() in ("1", "true", "on"):
+        from src.repl_environment._paths import frecency_enabled
+
+        if results and frecency_enabled():
             try:
                 from src.repl_environment.file_recency import FrecencyStore
 
@@ -639,13 +638,14 @@ class _CodeSearchMixin:
             },
             response,
         )
-        node_id = self._research_context.add(
-            tool="code_search",
-            query=query[:100],
-            content=json.dumps(results[:3]),
-            parent_id=self._last_research_node,
-        )
-        self._last_research_node = node_id
+        with locked_state(self, "_research_lock"):
+            node_id = self._research_context.add(
+                tool="code_search",
+                query=query[:100],
+                content=json.dumps(results[:3]),
+                parent_id=self._last_research_node,
+            )
+            self._last_research_node = node_id
 
         output = json.dumps(response, indent=2)
         return self._maybe_wrap_tool_output(output)

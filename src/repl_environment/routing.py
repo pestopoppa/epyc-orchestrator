@@ -10,7 +10,11 @@ import logging
 
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.delegation_reports import load_report
-from src.graph.helpers import _validate_final_answer
+from src.repl_environment.schema_prompt import (
+    render_schema_preamble as _render_delegate_schema_preamble,
+    render_schema_retry_prompt as _render_delegate_schema_retry_prompt,
+    validate_against_schema as _validate_final_answer,
+)
 from src.orchestration.delegation_records import (
     HANDOFF_CONTEXT_CAP_CHARS,
     delegation_record_capture_enabled,
@@ -85,34 +89,6 @@ def _recall_unavailable(reason: str) -> dict:
     }
 
 
-def _render_delegate_schema_preamble(schema: dict) -> str:
-    """Prompt prefix for schema-constrained delegate calls."""
-    return (
-        "Return only a JSON value matching this JSON Schema. Do not wrap it in markdown "
-        "or add prose.\n```json\n"
-        + json.dumps(schema, indent=2)
-        + "\n```"
-    )
-
-
-def _render_delegate_schema_retry_prompt(
-    original_prompt: str,
-    schema: dict,
-    err: str,
-    rejected: str,
-) -> str:
-    rejected_trunc = rejected[:500]
-    if len(rejected) > 500:
-        rejected_trunc += f"...[truncated {len(rejected) - 500} chars]"
-    return (
-        f"{_render_delegate_schema_preamble(schema)}\n\n"
-        "Your previous response failed schema validation.\n"
-        f"Validation error: {err}\n"
-        f"Rejected response: {rejected_trunc}\n\n"
-        f"Original task:\n{original_prompt}"
-    )
-
-
 class _RoutingMixin:
     """Mixin providing routing and delegation tools (_recall, _escalate, _my_role, _route_advice, _delegate).
 
@@ -142,11 +118,9 @@ class _RoutingMixin:
         Returns:
             JSON string with similar past tasks and routing advice.
         """
-        lock = getattr(self, "_state_lock", None)
-        if lock:
-            with lock:
-                self._exploration_calls += 1
-        else:
+        from src.repl_environment.parallel_dispatch import locked_state
+
+        with locked_state(self):
             self._exploration_calls += 1
 
         # Use retriever if available (reuses shared MemRL components)

@@ -16,7 +16,7 @@ import threading
 import uuid
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
-from typing import Any, Protocol, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from src.repl_environment.types import (
     ExplorationLog,
@@ -70,71 +70,18 @@ if TYPE_CHECKING:
     from orchestration.repl_memory.progress_logger import ProgressLogger
 
 
-class FileToolsContract(Protocol):
-    """Contract for filesystem-oriented mixin methods used by REPLEnvironment."""
-
-    def _list_dir(self, path: str = ".") -> str: ...
-    def _file_info(self, path: str) -> str: ...
-    def _peek(
-        self, n: int = 500, file_path: str | None = None, offset: int = 0, length: int | None = None
-    ) -> str: ...
-    def _grep(self, pattern: str) -> str: ...
-
-
-class DocumentToolsContract(Protocol):
-    """Contract for document processing mixin methods."""
-
-    def _ocr_document(self, path: str) -> str: ...
-    def _extract_figure(self, path: str, page: int, index: int) -> str: ...
-
-
-class RoutingContract(Protocol):
-    """Contract for routing/delegation-related mixin methods."""
-
-    def _my_role(self) -> str: ...
-    def _route_advice(self, query: str) -> str: ...
-    def _delegate(
-        self,
-        prompt: str,
-        to_role: str = "worker_general",
-        parallel: bool = False,
-        reason: str = "",
-        persona: str = "",
-        schema: dict[str, Any] | None = None,
-        max_retries: int = 1,
-    ) -> str | list[str]: ...
-    def _escalate(self, reason: str) -> str: ...
-
-
-class ProcedureToolsContract(Protocol):
-    """Contract for script/procedure mixin methods."""
-
-    def _script(self, script_id: str, **kwargs: Any) -> Any: ...
-    def _find_scripts(self, query: str) -> list[dict[str, Any]]: ...
-
-
-class StateContract(Protocol):
-    """Contract for state-tracking mixin methods."""
-
-    def get_state(self) -> dict[str, Any]: ...
-    def clear_state(self) -> None: ...
-
-
 def _get_allowed_file_paths() -> list[str]:
-    """Get allowed file path prefixes from config with fallback."""
-    try:
-        from src.config import get_config
+    """Get allowed file path prefixes from config with log-once fallback (A4-20)."""
+    from src.repl_environment._paths import file_allowlist
 
-        cfg = get_config()
-        llm_root = str(cfg.paths.llm_root)
-        # Ensure trailing slash for prefix matching
-        return [
-            llm_root if llm_root.endswith("/") else f"{llm_root}/",
-            "/tmp/",
-        ]
-    except Exception:
-        llm_root = os.environ.get("ORCHESTRATOR_PATHS_LLM_ROOT", "/mnt/raid0/llm")
-        return [f"{llm_root}/" if not llm_root.endswith("/") else llm_root, "/tmp/"]
+    return file_allowlist()
+
+
+class _LazyAllowedFilePaths:
+    """Non-data descriptor that avoids import-time get_config() reads (A4-21)."""
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> list[str]:
+        return _get_allowed_file_paths()
 
 
 class REPLEnvironment(
@@ -167,8 +114,8 @@ class REPLEnvironment(
     - `find_scripts(query)`: Find scripts matching a description
     """
 
-    # Allowed file paths for file operations (security)
-    ALLOWED_FILE_PATHS = _get_allowed_file_paths()
+    # Allowed file paths for file operations (security; resolved lazily per A4-21)
+    ALLOWED_FILE_PATHS = _LazyAllowedFilePaths()
 
     def __init__(
         self,
@@ -263,6 +210,8 @@ class REPLEnvironment(
         )
         self._session_read_artifacts: dict[str, tuple[str, int, int, int, int]] = {}
         self._last_spill_summary: str | None = None  # Rolling summary across spills
+        self._spill_summary_failures: int = 0
+        self._spill_summary_warned: bool = False
         self._tool_invocations = 0  # Count of TOOL()/CALL() invocations
         self._cell_tool_call_counts: dict[str, int] = {}
         self._active_counted_tool: str | None = None
@@ -294,9 +243,12 @@ class REPLEnvironment(
         self._research_context = ResearchContext()
         self._last_research_node: str | None = None
 
-        # Thread-safe lock for parallel tool dispatch (protects state mutations
-        # in _exploration_calls, _exploration_log, _grep_hits_buffer, artifacts)
+        # Thread-safe locks for parallel read-only tool dispatch:
+        # _state_lock protects _exploration_calls, _cell_tool_call_counts, _provisional_answers.
+        # _research_lock protects _research_context.add and _last_research_node without
+        # blocking _state_lock during research tracking.
         self._state_lock = threading.Lock()
+        self._research_lock = threading.Lock()
 
         # Feature flags (lazy import to avoid circular deps)
         from src.features import features as _get_features
@@ -366,46 +318,6 @@ class REPLEnvironment(
         # Snapshot built-in/injected globals so get_state() can highlight
         # user-defined variables created by model code in later turns.
         self._builtin_global_keys = frozenset(self._globals.keys())
-
-        # Verify mixin contracts are satisfied (runtime validation)
-        # This ensures all required attributes exist before mixin methods are called
-        required_attrs = [
-            # Core state
-            "config",
-            "context",
-            "artifacts",
-            "role",
-            "task_id",
-            # Counters
-            "_exploration_calls",
-            "_execution_count",
-            "_tool_invocations",
-            "_invoked_tools",
-            # Logs and buffers
-            "_exploration_log",
-            "_grep_hits_buffer",
-            "_findings_buffer",
-            # Research context
-            "_research_context",
-            "_last_research_node",
-            # State
-            "_final_answer",
-            "_globals",
-            # Optional dependencies
-            "llm_primitives",
-            "tool_registry",
-            "script_registry",
-            "progress_logger",
-            "_retriever",
-            "_hybrid_router",
-            # Methods
-            "_validate_file_path",
-            "_build_globals",
-        ]
-        for attr in required_attrs:
-            assert hasattr(self, attr), (
-                f"Mixin contract violated: missing required attribute '{attr}'"
-            )
 
     @property
     def timed_out(self) -> bool:
@@ -684,15 +596,10 @@ class REPLEnvironment(
         if _cm_guards.enabled():
             if getattr(self, "_active_counted_tool", None) == name:
                 return
+            from src.repl_environment.parallel_dispatch import locked_state
+
             per_tool_cap = _cm_guards.resolve_per_tool_call_cap(getattr(self, "config", None))
-            lock = getattr(self, "_state_lock", None)
-            if lock is not None:
-                with lock:
-                    counts = getattr(self, "_cell_tool_call_counts", None)
-                    if counts is None:
-                        counts = self._cell_tool_call_counts = {}
-                    _cm_guards.check_and_increment_tool_call(counts, name, per_tool_cap)
-            else:
+            with locked_state(self):
                 counts = getattr(self, "_cell_tool_call_counts", None)
                 if counts is None:
                     counts = self._cell_tool_call_counts = {}
@@ -807,7 +714,7 @@ class REPLEnvironment(
                 if isinstance(raw, dict) and raw.get("success") is True:
                     self._exploration_log.add_event("read_file", {"file_path": absolute}, raw.get("content", ""))
         except Exception:
-            pass  # Experiment telemetry must never affect the permitted read.
+            _log.debug("read_file exploration telemetry failed", exc_info=True)  # Experiment telemetry must never affect the permitted read.
         return result
 
     def _validate_file_path(self, path: str) -> tuple[bool, str | None]:
@@ -862,16 +769,17 @@ class REPLEnvironment(
             allowed_prefixes = [tr if tr.endswith("/") else f"{tr}/"]
         else:
             allowed_prefixes = list(self.ALLOWED_FILE_PATHS)
-        for allowed in allowed_prefixes:
-            if resolved.startswith(allowed):
-                # AP-54 eval knowledge fence: no-op unless the request carried
-                # `eval_fence` (then it records the path, and denies when armed).
-                from src.repl_environment.knowledge_fence import check_path
+        from src.repl_environment._paths import is_path_under_any
 
-                fence_denial = check_path(path)
-                if fence_denial is not None:
-                    return False, fence_denial
-                return True, None
+        if is_path_under_any(resolved, allowed_prefixes):
+            # AP-54 eval knowledge fence: no-op unless the request carried
+            # `eval_fence` (then it records the path, and denies when armed).
+            from src.repl_environment.knowledge_fence import check_path
+
+            fence_denial = check_path(path)
+            if fence_denial is not None:
+                return False, fence_denial
+            return True, None
         return False, f"Path not in allowed locations: {allowed_prefixes}"
 
     def _maybe_wrap_tool_output(self, output: str) -> str:
@@ -919,7 +827,7 @@ class REPLEnvironment(
             try:
                 tools.update(self.tool_registry.get_read_only_tools())
             except Exception:
-                pass
+                _log.debug("_get_read_only_tools failed", exc_info=True)
         return tools
 
     def _validate_code(self, code: str) -> None:
@@ -1277,8 +1185,17 @@ class REPLEnvironment(
                 )
                 self._last_spill_summary = summary
                 return f"{header}\n{summary}\n{footer}"
-            except Exception:
-                pass  # Fall through to static summary
+            except Exception as exc:
+                self._spill_summary_failures = getattr(self, "_spill_summary_failures", 0) + 1
+                if not getattr(self, "_spill_summary_warned", False):
+                    self._spill_summary_warned = True
+                    _log.warning(
+                        "_spill_output worker summary failed (falling back to static summary): %s",
+                        exc,
+                        exc_info=True,
+                    )
+                else:
+                    _log.debug("_spill_output worker summary failed", exc_info=True)
 
         # 3. Fallback: static head/tail
         head = "\n".join(lines[:15])
@@ -1361,7 +1278,7 @@ class REPLEnvironment(
                 names = [t if isinstance(t, str) else getattr(t, "name", str(t)) for t in tools]
                 parts.append(f"Available tools: {', '.join(names)}")
         except Exception:
-            pass
+            _log.debug("_tool_hint_if_relevant list_tools failed", exc_info=True)
 
         parts.append("Run list_tools() for full details.")
         parts.append("--- End Hint ---")
@@ -1401,12 +1318,15 @@ class REPLEnvironment(
         try:
             self._validate_code(code)
         except REPLSecurityError as e:
+            self._record_code_log(code, ok=False)
             return ExecutionResult(
                 output="",
                 is_final=False,
-                error=self._bound_error(str(e)),
+                error=self._error_text_for_result(str(e)),
                 elapsed_seconds=time.perf_counter() - start_time,
             )
+
+        self._record_code_log(code, ok=True)
 
         # Check for FINAL() call - treat as completion.
         # Try triple-quoted strings first (models wrap multi-line code in
@@ -1598,9 +1518,7 @@ class REPLEnvironment(
                             }
                         ],
                     }
-                    results = execute_parallel_calls(
-                        parallel_calls, self._globals, self._state_lock
-                    )
+                    results = execute_parallel_calls(parallel_calls, self._globals)
                     # Inject results into globals for subsequent code
                     for var_name, value in results.items():
                         if var_name and not var_name.startswith("_result_"):
@@ -1612,9 +1530,10 @@ class REPLEnvironment(
                         val = results.get(key, "")
                         label = c.target_var or c.func_name
                         parts.append(f"[{label}]: {val}")
-                    observation = self._spill_output(
+                    raw_obs = self._bundle_cap_output(
                         "Observation:\n" + "\n---\n".join(parts)
                     )
+                    observation = self._spill_output(raw_obs)
                     self._finalize_active_chain_meta()
                     return ExecutionResult(
                         output=observation,
@@ -1630,6 +1549,10 @@ class REPLEnvironment(
                 )
                 if dep_result is not None:
                     self._finalize_active_chain_meta()
+                    if self._context_bundle is not None:
+                        dep_result.output = self._bundle_cap_output(dep_result.output or "")
+                        if dep_result.error:
+                            dep_result.error = self._bundle_cap_output(dep_result.error)
                     return dep_result
                 if self._active_tool_chain_meta is not None:
                     self._active_tool_chain_meta["fallback_to_seq"] = True
@@ -1640,26 +1563,51 @@ class REPLEnvironment(
         from src.repl_environment import child_lane as _child_lane
 
         if _child_lane.enabled():
-            return _child_lane.execute_structured_in_lane(self, code, start_time, tool_calls)
+            lane_res = _child_lane.execute_structured_in_lane(self, code, start_time, tool_calls)
+            if self._context_bundle is not None:
+                lane_res.output = self._bundle_cap_output(lane_res.output or "")
+                if lane_res.error:
+                    lane_res.error = self._bundle_cap_output(lane_res.error)
+            return lane_res
 
-        # Execute the code (single tool or simple expression)
+        try:
+            return self._exec_with_alarm(
+                code,
+                start_time,
+                render_final_expr=render_final_expr,
+                structured=True,
+                tool_calls=tool_calls,
+            )
+        finally:
+            self._finalize_active_chain_meta()
+
+    def _exec_with_alarm(
+        self,
+        code: str,
+        start_time: float,
+        *,
+        render_final_expr: bool | None = None,
+        structured: bool = False,
+        tool_calls: list[str] | None = None,
+    ) -> ExecutionResult:
+        """Shared SIGALRM + stdout/stderr capture + cap -> spill -> suggestions pipeline (A4-15)."""
+        import time
+
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
+        _deadline_state: dict = {"hit": False}
+        timeout_handler = self._make_deadline_handler(_deadline_state)
 
         old_handler = None
         _alarm_set = False
-        _deadline_state: dict = {"hit": False}
         try:
             if hasattr(signal, "SIGALRM"):
                 try:
-
-                    old_handler = signal.signal(
-                        signal.SIGALRM, self._make_deadline_handler(_deadline_state)
-                    )
+                    old_handler = signal.signal(signal.SIGALRM, timeout_handler)
                     signal.alarm(self.config.timeout_seconds)
                     _alarm_set = True
                 except ValueError:
-                    pass
+                    pass  # Not main thread — skip signal-based timeout
 
             try:
                 egress_bounds = egress_bounds_enabled()
@@ -1667,7 +1615,6 @@ class REPLEnvironment(
                 with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
                     final_expr_out = self._exec_cell(code, render_final_expr=render_final)
                 if _deadline_state["hit"]:
-                    # the deadline fired but model code swallowed it: still a timeout
                     raise REPLDeadline(self.timeout_error)
 
                 output = self._format_cell_output(
@@ -1677,37 +1624,38 @@ class REPLEnvironment(
                     egress_bounds=egress_bounds,
                 )
 
-                # Redact credentials before they enter model context
                 from src.repl_environment.redaction import redact_if_enabled
 
                 output = redact_if_enabled(output)
 
-                # Format as observation for React-style loop
-                if output:
-                    observation = f"Observation: {output.strip()}"
-                else:
-                    observation = "Observation: [No output]"
+                if structured:
+                    output = f"Observation: {output.strip()}" if output else "Observation: [No output]"
 
-                if egress_bounds:
-                    observation, _ = bound_egress_channel("tool_output", observation)
-                else:
-                    # Spill large output to file with summary
-                    observation = self._finalize_cell_output(observation)
+                # INF-78 OAB-7: per-turn print cap runs BEFORE _spill_output in BOTH modes
+                # so a capped turn never spills uncapped bytes or calls the worker summarizer.
+                output = self._bundle_cap_output(output)
 
-                # S3a: Append contextual suggestions (feature-gated)
-                _tool_name = tool_calls[0] if tool_calls else ""
-                observation = self._maybe_append_suggestions(_tool_name, observation)
-                if egress_bounds:
-                    observation, _ = bound_egress_channel("tool_output", observation)
+                if structured:
+                    if egress_bounds:
+                        output, _ = bound_egress_channel("tool_output", output)
+                    else:
+                        output = self._finalize_cell_output(output)
+                    _tool_name = tool_calls[0] if tool_calls else ""
+                    output = self._maybe_append_suggestions(_tool_name, output)
+                    if egress_bounds:
+                        output, _ = bound_egress_channel("tool_output", output)
+                else:
+                    output = self._finalize_cell_output(output)
+                    if egress_bounds and not stderr_capture.getvalue() and not final_expr_out:
+                        output, _ = bound_egress_channel("stdout", output)
 
                 return ExecutionResult(
-                    output=observation,
+                    output=output,
                     is_final=False,
                     elapsed_seconds=time.perf_counter() - start_time,
                 )
 
             except REPLDeadline:
-                # Disarm the self-re-arming alarm first, then report a terminal timeout.
                 signal.alarm(0)
                 self.mark_timed_out()
                 return self._timeout_result(start_time)
@@ -1716,8 +1664,9 @@ class REPLEnvironment(
                 final_out = stdout_capture.getvalue()
                 if egress_bounds_enabled():
                     final_out, _ = bound_egress_channel("stdout", final_out)
+                output = self._bundle_cap_output(final_out)
                 return ExecutionResult(
-                    output=final_out,
+                    output=output,
                     is_final=True,
                     final_answer=e.answer,
                     elapsed_seconds=time.perf_counter() - start_time,
@@ -1728,7 +1677,7 @@ class REPLEnvironment(
                 return ExecutionResult(
                     output="",
                     is_final=False,
-                    error=self._bound_error(f"SyntaxError: {e}{hint}"),
+                    error=self._error_text_for_result(f"SyntaxError: {e}{hint}"),
                     elapsed_seconds=time.perf_counter() - start_time,
                 )
 
@@ -1746,13 +1695,14 @@ class REPLEnvironment(
                 return ExecutionResult(
                     output=self._bundle_cap_output(err_out),
                     is_final=False,
-                    error=self._bound_error(_exception_schema.format_exception(e, hint=hint)),
+                    error=self._error_text_for_result(
+                        _exception_schema.format_exception(e, hint=hint)
+                    ),
                     elapsed_seconds=time.perf_counter() - start_time,
                     error_detail=error_detail,
                 )
 
         finally:
-            self._finalize_active_chain_meta()
             if _alarm_set:
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, old_handler)
@@ -1913,7 +1863,7 @@ class REPLEnvironment(
 
             if parallel_calls:
                 only_calls = [pc for _, pc in parallel_calls]
-                results = execute_parallel_calls(only_calls, self._globals, self._state_lock)
+                results = execute_parallel_calls(only_calls, self._globals)
                 for s, pc in parallel_calls:
                     key = pc.target_var or f"_result_{pc.index}"
                     val = results.get(key, "")
@@ -2030,15 +1980,9 @@ class REPLEnvironment(
 
         # Structured mode: React-style one-tool-per-turn execution
         if self._structured_mode:
-            result = self._execute_structured(
+            return self._execute_structured(
                 code, start_time, render_final_expr=render_final_expr
             )
-            if self._context_bundle is not None:
-                result.output = self._bundle_cap_output(result.output or "")
-                if result.error:
-                    # exception text reaches the root prompt too: same private cap copy
-                    result.error = self._bundle_cap_output(result.error)
-            return result
 
         # Sanitize Unicode characters that models copy from question text
         code = sanitize_code_unicode(code)
@@ -2065,117 +2009,12 @@ class REPLEnvironment(
         if _child_lane.enabled():
             return _child_lane.execute_in_lane(self, code, start_time)
 
-        # Set up timeout handler
-        _deadline_state: dict = {"hit": False}
-        timeout_handler = self._make_deadline_handler(_deadline_state)
-
-        # Capture stdout/stderr
-        stdout_capture = io.StringIO()
-        stderr_capture = io.StringIO()
-
-        old_handler = None
-        _alarm_set = False
-        try:
-            # Set timeout (Unix only, main thread only)
-            if hasattr(signal, "SIGALRM"):
-                try:
-                    old_handler = signal.signal(signal.SIGALRM, timeout_handler)
-                    signal.alarm(self.config.timeout_seconds)
-                    _alarm_set = True
-                except ValueError:
-                    pass  # Not main thread — skip signal-based timeout
-
-            try:
-                egress_bounds = egress_bounds_enabled()
-                render_final = self._should_render_final_expr(render_final_expr)
-                with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                    final_expr_out = self._exec_cell(code, render_final_expr=render_final)
-                if _deadline_state["hit"]:
-                    # the deadline fired but model code swallowed it: still a timeout
-                    raise REPLDeadline(self.timeout_error)
-
-                output = self._format_cell_output(
-                    stdout_capture.getvalue(),
-                    stderr_capture.getvalue(),
-                    final_expr_out,
-                    egress_bounds=egress_bounds,
-                )
-
-                # Redact credentials before they enter model context
-                from src.repl_environment.redaction import redact_if_enabled
-
-                output = redact_if_enabled(output)
-
-                # INF-78 OAB-7: per-turn print cap while a context bundle is attached.
-                output = self._bundle_cap_output(output)
-
-                # Spill large output to file with summary (unless egress bounds already
-                # bounded single-channel output, or combined output exceeds config cap).
-                output = self._finalize_cell_output(output)
-
-                if egress_bounds and not stderr_capture.getvalue() and not final_expr_out:
-                    output, _ = bound_egress_channel("stdout", output)
-
-                return ExecutionResult(
-                    output=output,
-                    is_final=False,
-                    elapsed_seconds=time.perf_counter() - start_time,
-                )
-
-            except REPLDeadline:
-                # Disarm the self-re-arming alarm first, then report a terminal timeout.
-                signal.alarm(0)
-                self.mark_timed_out()
-                return self._timeout_result(start_time)
-
-            except FinalSignal as e:
-                final_out = stdout_capture.getvalue()
-                if egress_bounds_enabled():
-                    final_out, _ = bound_egress_channel("stdout", final_out)
-                output = self._bundle_cap_output(final_out)
-                return ExecutionResult(
-                    output=output,
-                    is_final=True,
-                    final_answer=e.answer,
-                    elapsed_seconds=time.perf_counter() - start_time,
-                )
-
-            except SyntaxError as e:
-                hint = self._tool_hint_if_relevant(code, e)
-                return ExecutionResult(
-                    output="",
-                    is_final=False,
-                    error=self._bound_error(f"SyntaxError: {e}{hint}"),
-                    elapsed_seconds=time.perf_counter() - start_time,
-                )
-
-            except Exception as e:
-                if isinstance(e, REPLTimeout):
-                    self.mark_timed_out()
-                    return self._timeout_result(start_time)
-                from src.repl_environment.codemode_guards import CodemodeCallLimitError
-
-                error_detail = e.to_dict() if isinstance(e, CodemodeCallLimitError) else None
-                hint = "" if error_detail is not None else self._tool_hint_if_relevant(code, e)
-                err_out = stdout_capture.getvalue()
-                if egress_bounds_enabled():
-                    err_out, _ = bound_egress_channel("stdout", err_out)
-                return ExecutionResult(
-                    # INF-78 OAB-7: the print cap holds on the error path too -- for the
-                    # printed output AND the exception text (`raise ValueError(context[...])`
-                    # would otherwise carry a pulled value into the root prompt uncapped).
-                    output=self._bundle_cap_output(err_out),
-                    is_final=False,
-                    error=self._error_text_for_result(_exception_schema.format_exception(e, hint=hint)),
-                    elapsed_seconds=time.perf_counter() - start_time,
-                    error_detail=error_detail,
-                )
-
-        finally:
-            # Clear timeout
-            if _alarm_set:
-                signal.alarm(0)
-                signal.signal(signal.SIGALRM, old_handler)
+        return self._exec_with_alarm(
+            code,
+            start_time,
+            render_final_expr=render_final_expr,
+            structured=False,
+        )
 
 
 def create_repl_environment(

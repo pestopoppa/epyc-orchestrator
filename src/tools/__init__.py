@@ -2,8 +2,6 @@
 
 This package provides tools that orchestrator models can invoke:
 - web/     Web/knowledge retrieval (fetch, search, crawl)
-- file/    File operations (read, write, list)
-- code/    Code execution (run_tests, lint, format)
 - data/    Data processing (json_ops, yaml_ops, text)
 - compute  Deterministic sandboxed arithmetic/math evaluation
 
@@ -42,22 +40,6 @@ def register_all_tools(registry: ToolRegistry) -> int:
         count += register_web_tools(registry)
     except ImportError as e:
         logger.debug("Web tools not available: %s", e)
-
-    # Import and register file tools
-    try:
-        from src.tools.file import register_file_tools
-
-        count += register_file_tools(registry)
-    except ImportError as e:
-        logger.debug("File tools not available: %s", e)
-
-    # Import and register code tools
-    try:
-        from src.tools.code import register_code_tools
-
-        count += register_code_tools(registry)
-    except ImportError as e:
-        logger.debug("Code tools not available: %s", e)
 
     # Import and register data tools
     try:

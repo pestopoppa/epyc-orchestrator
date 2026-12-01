@@ -335,7 +335,7 @@ def test_parallel_dispatch_workers_see_the_carrier() -> None:
         _ParallelCall(func_name="probe", args=(), kwargs={}, target_var=f"v{i}", index=i)
         for i in range(3)
     ]
-    out = execute_parallel_calls(calls, {"probe": kf.armed}, state_lock=None)
+    out = execute_parallel_calls(calls, {"probe": kf.armed})
     assert out == {"v0": True, "v1": True, "v2": True}
 
 

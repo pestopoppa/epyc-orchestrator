@@ -5,7 +5,6 @@ Tests AST extraction, lock safety, result ordering, and fallback behavior.
 
 from __future__ import annotations
 
-import threading
 import time
 from unittest.mock import MagicMock
 
@@ -184,9 +183,8 @@ class TestExecuteParallelCalls:
             _ParallelCall("grep", ["pattern"], {}, "b", 1),
         ]
         globs = {"peek": slow_peek, "grep": slow_grep}
-        lock = threading.Lock()
 
-        results = execute_parallel_calls(calls, globs, lock)
+        results = execute_parallel_calls(calls, globs)
         assert results["a"] == "peek_result"
         assert results["b"] == "grep_result"
 
@@ -202,10 +200,9 @@ class TestExecuteParallelCalls:
             _ParallelCall("t3", [], {}, "c", 2),
         ]
         globs = {"t1": slow_tool, "t2": slow_tool, "t3": slow_tool}
-        lock = threading.Lock()
 
         start = time.perf_counter()
-        results = execute_parallel_calls(calls, globs, lock)
+        results = execute_parallel_calls(calls, globs)
         elapsed = time.perf_counter() - start
 
         assert elapsed < 0.25  # Should be ~0.1s, definitely <0.25s
@@ -220,9 +217,8 @@ class TestExecuteParallelCalls:
             _ParallelCall("good", [], {}, "b", 1),
         ]
         globs = {"bad": failing_tool, "good": lambda: "ok"}
-        lock = threading.Lock()
 
-        results = execute_parallel_calls(calls, globs, lock)
+        results = execute_parallel_calls(calls, globs)
         assert "[ERROR:" in results["a"]
         assert results["b"] == "ok"
 
@@ -232,8 +228,28 @@ class TestExecuteParallelCalls:
             _ParallelCall("t2", [], {}, None, 1),
         ]
         globs = {"t1": lambda: "r1", "t2": lambda: "r2"}
-        lock = threading.Lock()
 
-        results = execute_parallel_calls(calls, globs, lock)
+        results = execute_parallel_calls(calls, globs)
         assert results["_result_0"] == "r1"
         assert results["_result_1"] == "r2"
+
+    def test_parallel_peek_research_context_ids_unique(self, tmp_path):
+        """A4-14: concurrent parallel peeks must produce unique ResearchContext node IDs."""
+        from src.repl_environment import REPLEnvironment
+
+        f1 = tmp_path / "a.txt"
+        f2 = tmp_path / "b.txt"
+        f1.write_text("alpha content line")
+        f2.write_text("beta content line")
+
+        repl = REPLEnvironment(context="ctx", structured_mode=True)
+        repl._validate_file_path = lambda p: (True, None)
+
+        iterations = 50
+        code = f'a = peek(10, file_path="{f1}")\nb = peek(10, file_path="{f2}")'
+        for _ in range(iterations):
+            res = repl.execute(code)
+            assert res.error is None
+
+        assert len(repl._research_context.nodes) == 2 * iterations
+        assert len(set(repl._research_context.nodes.keys())) == 2 * iterations

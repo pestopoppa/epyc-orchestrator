@@ -342,15 +342,6 @@ def _sign(blob: bytes) -> str:
     return hmac.new(_resolve_hmac_key(), blob, hashlib.sha256).hexdigest()
 
 
-def is_safely_picklable(value: Any) -> bool:
-    """Cheap pre-check: would :func:`dumps` accept this value?"""
-    try:
-        dumps(value)
-        return True
-    except Exception:
-        return False
-
-
 def dumps(value: Any) -> dict[str, Any]:
     """Serialize ``value`` to a signed, size-capped envelope.
 

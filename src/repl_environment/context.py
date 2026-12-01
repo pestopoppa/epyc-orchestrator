@@ -344,25 +344,10 @@ class _ContextMixin:
                 raw_text = str(payload)
                 is_json = False
 
+        from src.repl_environment.parallel_dispatch import locked_state
+
         turn = int(getattr(self, "_provisional_turn", 0) or getattr(self, "_execution_count", 0) or 0)
-        lock = getattr(self, "_state_lock", None)
-        if lock is not None:
-            with lock:
-                seq = int(getattr(self, "_provisional_seq", 0)) + 1
-                self._provisional_seq = seq
-                buf = getattr(self, "_provisional_answers", None)
-                if buf is None:
-                    buf = self._provisional_answers = []
-                buf.append({
-                    "turn": turn,
-                    "seq": seq,
-                    "raw": raw_text,
-                    "raw_type": raw_type,
-                    "is_json": is_json,
-                })
-                if len(buf) > MAX_PROVISIONAL_ANSWERS:
-                    del buf[: len(buf) - MAX_PROVISIONAL_ANSWERS]
-        else:
+        with locked_state(self):
             seq = int(getattr(self, "_provisional_seq", 0)) + 1
             self._provisional_seq = seq
             buf = getattr(self, "_provisional_answers", None)
@@ -426,7 +411,7 @@ class _ContextMixin:
                 ):
                     memory_guidance = f"\n## Similar past situations\n{recall_result}"
             except Exception:
-                pass  # Recall is best-effort
+                log.debug("context recall failed", exc_info=True)
 
         # Query tool co-occurrence for recovery suggestions
         tool_suggestions = ""
@@ -438,7 +423,7 @@ class _ContextMixin:
                 if suggestions:
                     tool_suggestions = f"\n## Suggested next tools\n{suggestions}"
             except Exception:
-                pass  # Suggestions are best-effort
+                log.debug("context suggestions failed", exc_info=True)
 
         # Build recovery guidance
         lines = [
@@ -1051,16 +1036,19 @@ class _ContextMixin:
 
         # Track in research context
         if hasattr(self, "_research_context"):
+            from src.repl_environment.parallel_dispatch import locked_state
+
             try:
-                node_id = self._research_context.add(
-                    tool="TOOL",
-                    query=f"{tool_name}({', '.join(f'{k}={v!r}' for k, v in list(kwargs.items())[:3])})",
-                    content=str(result)[:8000],
-                    parent_id=getattr(self, "_last_research_node", None),
-                )
-                self._last_research_node = node_id
+                with locked_state(self, "_research_lock"):
+                    node_id = self._research_context.add(
+                        tool="TOOL",
+                        query=f"{tool_name}({', '.join(f'{k}={v!r}' for k, v in list(kwargs.items())[:3])})",
+                        content=str(result)[:8000],
+                        parent_id=getattr(self, "_last_research_node", None),
+                    )
+                    self._last_research_node = node_id
             except Exception:
-                pass  # Silently ignore research tracking failures
+                log.debug("context._invoke_tool research tracking failed", exc_info=True)
 
         return result
 
@@ -1149,6 +1137,7 @@ class _ContextMixin:
                 if can_use(self.role, name, context=getattr(self, "tool_context", None)):
                     choices.append(name)
             except Exception:
+                log.debug("eligible tool check failed", exc_info=True)
                 continue
         return tuple(sorted(choices))
 

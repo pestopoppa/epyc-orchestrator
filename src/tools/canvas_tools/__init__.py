@@ -16,22 +16,11 @@ from src.tool_registry import ToolCategory, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-# Canvas directory is determined lazily to avoid import-time config access
-_canvas_dir_cache: Path | None = None
-
-
 def _get_canvas_dir() -> Path:
-    """Get the canvas directory from config or fallback."""
-    global _canvas_dir_cache
-    if _canvas_dir_cache is None:
-        try:
-            from src.config import get_config
+    """Get the canvas directory from config with log-once fallback (A4-20)."""
+    from src.repl_environment._paths import canvas_dir
 
-            _canvas_dir_cache = get_config().paths.log_dir / "canvases"
-        except Exception:
-            # Fallback if config not available
-            _canvas_dir_cache = Path.cwd() / "logs" / "canvases"
-    return _canvas_dir_cache
+    return canvas_dir()
 
 
 def export_reasoning_canvas(

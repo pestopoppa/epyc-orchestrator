@@ -297,12 +297,9 @@ def _build_fixtures(tmp_path: Path, monkeypatch) -> dict[str, Any]:
     """Create realistic small (5-item) and max-size/truncated fixtures inside tmp_path."""
     import orchestration.tools.system as sys_tools
     from orchestration.tools import task_management as tm
-    from src.tools.file import list as pkg_list, read as pkg_read
     from src.user_modeling import profile_store as ps
 
     monkeypatch.setattr(sys_tools, "ALLOWED_PATHS", [str(tmp_path) + "/"])
-    monkeypatch.setattr(pkg_read, "ALLOWED_PATHS", [str(tmp_path) + "/"])
-    monkeypatch.setattr(pkg_list, "ALLOWED_PATHS", [str(tmp_path) + "/"])
 
     # Files for read_file / read_json / search_files / list_files / list_directory
     small_dir = tmp_path / "dir_small"
@@ -506,8 +503,6 @@ def test_yaml_system_read_file_and_src_tools_readonly_shapes(monkeypatch, tmp_pa
     )
 
     pkg_cases = {
-        "read_file": (lambda n: {"file_path": fx["large_txt"] if n > 10 else fx["small_txt"], "limit": n}, 5, 2000),
-        "list_dir": (lambda n: {"directory": fx["large_dir"] if n > 10 else fx["small_dir"], "limit": n}, 5, 100),
         "json_parse": (lambda n: {"content": json.dumps({"a": list(range(n))})}, 5, 1000),
         "web_search": (lambda n: {"query": "epyc", "max_results": n}, 5, 50),
         "fetch_docs": (lambda n: {"url": "https://docs.python.org/" + ("large" if n > 10 else "small"), "max_length": 1000}, 5, 50),

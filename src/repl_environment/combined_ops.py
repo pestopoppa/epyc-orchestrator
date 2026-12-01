@@ -13,51 +13,26 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from typing import Any
 
-from src.graph.helpers import _validate_final_answer
+from src.env_parsing import env_bool
+from src.repl_environment.schema_prompt import (
+    render_schema_preamble as _render_child_schema_preamble,
+    render_schema_retry_prompt as _render_child_schema_retry_prompt,
+    validate_against_schema as _validate_final_answer,
+)
 from src.structured_output.repair import parse_with_repair
 from src.security.control_tokens import neutralise_control_tokens
 
 logger = logging.getLogger(__name__)
 
-_FEATURE_FLAG_VALUES = {"1", "true", "on"}
 _MAX_QUERIES = 5
 _MAX_SCHEMA_RETRIES = 2
 
 
 def _feature_enabled() -> bool:
     """Check whether combined ops are enabled via env var."""
-    return os.environ.get("REPL_COMBINED_OPS", "").strip().lower() in _FEATURE_FLAG_VALUES
-
-
-def _render_child_schema_preamble(schema: dict) -> str:
-    """Prompt prefix for schema-constrained child LLM calls."""
-    return (
-        "Return only a JSON value matching this JSON Schema. Do not wrap it in markdown "
-        "or add prose.\n```json\n"
-        + json.dumps(schema, indent=2)
-        + "\n```"
-    )
-
-
-def _render_child_schema_retry_prompt(
-    original_prompt: str,
-    schema: dict,
-    err: str,
-    rejected: str,
-) -> str:
-    rejected_trunc = rejected[:500]
-    if len(rejected) > 500:
-        rejected_trunc += f"...[truncated {len(rejected) - 500} chars]"
-    return (
-        f"{_render_child_schema_preamble(schema)}\n\n"
-        "Your previous response failed schema validation.\n"
-        f"Validation error: {err}\n"
-        f"Rejected response: {rejected_trunc}\n\n"
-        f"Original task:\n{original_prompt}"
-    )
+    return env_bool("REPL_COMBINED_OPS", default=False)
 
 
 def _batch_repair_completer(llm_primitives, role: str, persona: str | None):

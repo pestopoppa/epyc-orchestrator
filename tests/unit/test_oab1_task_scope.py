@@ -344,7 +344,7 @@ def test_parallel_dispatch_workers_see_their_scope(roots):
         _ParallelCall(func_name="probe", args=(), kwargs={}, target_var=f"v{i}", index=i)
         for i in range(3)
     ]
-    out = execute_parallel_calls(calls, {"probe": lambda: str(TR.get_task_root())}, state_lock=None)
+    out = execute_parallel_calls(calls, {"probe": lambda: str(TR.get_task_root())})
     assert set(out.values()) == {os.path.realpath(roots.a)}
 
 

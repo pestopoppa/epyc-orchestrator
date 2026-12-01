@@ -15,8 +15,9 @@ from __future__ import annotations
 import ast
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -236,17 +237,23 @@ def _extract_parallel_calls(
     return calls if len(calls) > 1 else None
 
 
+@contextmanager
+def locked_state(obj: Any, lock_attr: str = "_state_lock") -> Iterator[None]:
+    """Acquire ``getattr(obj, lock_attr, None)`` if present, else no-op."""
+    lock = getattr(obj, lock_attr, None)
+    with lock if lock is not None else nullcontext():
+        yield
+
+
 def execute_parallel_calls(
     calls: list[_ParallelCall],
     globals_dict: dict[str, Any],
-    state_lock,
 ) -> dict[str, Any]:
     """Execute extracted calls in parallel via ThreadPoolExecutor.
 
     Args:
         calls: List of extracted parallel calls.
         globals_dict: The REPL globals dict (for looking up callables).
-        state_lock: Lock for thread-safe state mutations in tool implementations.
 
     Returns:
         Dict mapping target_var (or f"_result_{index}") to call results.

@@ -19,21 +19,10 @@ _SHELL_TIMEOUT = int(_registry_timeout("repl", "shell_command", 30))
 
 
 def _get_project_root() -> str:
-    """Get project root from config with fallback."""
-    import os
-    from pathlib import Path
+    """Get project root from config with log-once fallback (A4-20)."""
+    from src.repl_environment._paths import project_root_str
 
-    try:
-        from src.config import get_config
-
-        root = str(get_config().paths.project_root)
-        if Path(root).exists():
-            return root
-    except Exception:
-        pass
-
-    # Fallback: cwd
-    return os.getcwd()
+    return project_root_str()
 
 
 class _ExternalAccessMixin:

@@ -97,31 +97,6 @@ def test_gate_runner_on_real_pass_and_non_pytest_unchanged(tmp_path, monkeypatch
     assert res.passed is True and res.test_counts is None
 
 
-def _run_tests_tool(monkeypatch, stdout, big=False):
-    from src.tools.code import run_tests as rt
-
-    out = ("x" * 20000 + "\n" if big else "") + stdout
-    monkeypatch.setattr(rt, "_validate_path", lambda p: (True, ""))
-    monkeypatch.setattr(subprocess, "run", _fake_run(out))
-    return rt.run_tests(test_path="tests/", working_dir=str(REPO_ROOT))
-
-
-def test_run_tests_tool_off_and_on(monkeypatch):
-    off = _run_tests_tool(monkeypatch, ALL_SKIPPED)
-    assert off["success"] is True and "skipped" not in off and "cause" not in off
-    _on(monkeypatch)
-    on = _run_tests_tool(monkeypatch, ALL_SKIPPED)
-    assert on["success"] is False and on["cause"] == "skipped" and on["skipped"] == 4
-    assert on["skip_reasons"][0]["count"] == 3
-
-
-def test_run_tests_tool_parses_before_truncation(monkeypatch):
-    _on(monkeypatch)
-    # Summary sits at the end of >16k output; the legacy scan runs on truncated text.
-    out = _run_tests_tool(monkeypatch, REAL_PASS, big=True)
-    assert out["passed"] == 4 and out["success"] is True
-
-
 def _builtin_run_tests(monkeypatch, stdout):
     from src import builtin_tools
 

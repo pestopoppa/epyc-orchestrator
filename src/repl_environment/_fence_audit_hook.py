@@ -76,12 +76,11 @@ def _fence_install(config, rules_src):
     exec(compile(rules_src, "<fence-rules>", "exec"), ns)
     ns["os"] = private_path.os
     classify = ns["classify"]
+    parse_argv = ns["parse_argv"]
     posixpath = private_path
     python_prefixes = tuple(ns["PYTHON_EXECUTABLE_PREFIXES"])
-    recursive_commands = frozenset(ns["RECURSIVE_COMMANDS"]) | {
-        "tar", "cp", "rsync", "zip", "git", "scp", "7z", "cpio", "rg", "ag", "ack", "grep"}
-    interpreters = python_prefixes + ("perl", "ruby", "node", "php", "lua", "tclsh", "Rscript",
-                                      "julia", "deno", "bun", "busybox")
+    recursive_commands = ns["HOOK_RECURSIVE_COMMANDS"]
+    interpreters = python_prefixes + tuple(ns["HOOK_INTERPRETER_SUFFIXES"])
 
     deny = bool(config.get("deny"))
     hook_only = config.get("enforcement", "hook-only") == "hook-only"
@@ -117,24 +116,11 @@ def _fence_install(config, rules_src):
     touched_file = config.get("touched_file")
     out = open(touched_file, "a", buffering=1, encoding="utf-8") if touched_file else None
 
-    operators = frozenset({";", "&&", "||", "|", "&", "(", ")", "|&", ";;", ">", "<", ">>"})
-    wrappers = frozenset({"env", "timeout", "nice", "nohup", "xargs", "stdbuf", "time", "exec",
-                          "command", "setsid", "taskset", "numactl", "sudo", "doas", "chroot",
-                          "unshare", "nsenter", "flock", "ionice", "chrt", "watch", "parallel"})
-    shells = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh"})
-    shell_meta = ("$", "`", "*", "?", "[", "{", "~")
-    ctypes_symbols = frozenset({
-        "open", "open64", "openat", "openat64", "openat2", "fopen", "fopen64", "freopen",
-        "opendir", "fdopendir", "scandir", "scandirat", "nftw", "ftw", "fts_open", "creat",
-        "syscall", "execve", "execv", "execvp", "execvpe", "execl", "execlp", "fexecve",
-        "system", "popen", "posix_spawn", "posix_spawnp", "fork", "vfork", "clone",
-        "dlopen", "dlmopen", "readlink", "readlinkat", "name_to_handle_at",
-        "open_by_handle_at", "sendfile", "copy_file_range", "splice", "mmap", "mmap64",
-        "link", "linkat", "rename", "renameat", "renameat2", "symlink", "symlinkat", "chdir",
-        "fchdir", "getdents", "getdents64"})
-    integrity_events = frozenset({"gc.get_objects", "gc.get_referrers", "gc.get_referents",
-                                  "sys._current_frames", "sys._current_exceptions",
-                                  "sys.setprofile", "sys.settrace"})
+    operators = ns["SHELL_OPERATORS"]
+    shells = ns["SHELLS"]
+    shell_meta = ns["SHELL_META"]
+    ctypes_symbols = ns["CTYPES_FENCE_SYMBOLS"]
+    integrity_events = ns["INTEGRITY_EVENTS"]
     events = frozenset({
         "open", "os.scandir", "os.listdir", "os.fwalk", "glob.glob", "glob.glob/2",
         "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
@@ -252,13 +238,15 @@ def _fence_install(config, rules_src):
             check(cwd, what="subprocess cwd")
         else:
             cwd = getcwd()
-        for i, word in enumerate(words):
-            if basename(word) in wrappers:
-                for follower in words[i + 1:]:
-                    if follower in operators:
-                        break
-                    if not follower.startswith("-"):
-                        commands.append(basename(follower))
+        commands, path_words, recursive = parse_argv(
+            words,
+            commands,
+            cwd,
+            recursive_commands=recursive_commands,
+            exists_fn=exists,
+            basename_fn=basename,
+            join_fn=join,
+        )
         if deny:
             for command in commands:
                 if command.startswith(interpreters):
@@ -266,23 +254,98 @@ def _fence_install(config, rules_src):
             if hook_only and any(w == "-C" or w.startswith("--chdir") or w.startswith("--directory")
                                  for w in words):
                 refuse("subprocess " + commands[0], "changes directory before reading")
-        flags = [w for w in words if w.startswith("-")]
-        recursive = any(c in recursive_commands for c in commands) or (
-            "ls" in commands and any(f == "--recursive" or (not f.startswith("--") and "R" in f)
-                                     for f in flags))
-        path_words = []
-        for word in words:
-            if word in operators or basename(word) in commands and "/" not in word:
-                continue
-            value = word.split("=", 1)[1] if word.startswith("--") and "=" in word else word
-            if not value or value.startswith("-"):
-                continue
-            if "/" in value or value in (".", "..") or exists(join(cwd, value)):
-                path_words.append(value)
         for value in path_words:
             check(value, cwd=cwd, tree=recursive, what="subprocess argument")
         if recursive and not path_words:
             check(cwd, cwd=cwd, tree=True, what="recursive subprocess in")
+
+    def _on_open(event, args):
+        if args and (not isinstance(args[0], int) or isinstance(args[0], bool)):
+            check(args[0], what="open")
+
+    def _on_dir_list(event, args):
+        check("." if not args or args[0] is None else args[0], what=event)
+
+    def _on_fwalk(event, args):
+        top = args[0] if args else "."
+        dir_fd = args[4] if len(args) > 4 else None
+        base = as_path(dir_fd) if dir_fd is not None else None
+        if base and isinstance(top, str) and not isabs(top):
+            check(join(base, top), cwd=base, what="os.fwalk")
+        else:
+            check(top, what="os.fwalk")
+
+    def _on_glob(event, args):
+        pattern = fsdecode(args[0]) if args and args[0] is not None else ""
+        root_dir = args[2] if event == "glob.glob/2" and len(args) > 2 else None
+        base = as_path(root_dir) if root_dir is not None else None
+        if base:
+            check(base, what="glob root")
+        cuts = [pattern.find(c) for c in "*?[" if c in pattern]
+        cut = min(cuts) if cuts else len(pattern)
+        prefix = pattern[:cut]
+        if cut < len(pattern):
+            prefix = dirname(prefix)
+        if prefix:
+            check(prefix, cwd=base, what="glob")
+
+    def _on_pair_op(event, args):
+        for value in args[:2]:
+            check(value, tree=event != "os.link" and event != "shutil.copyfile", what=event)
+
+    def _on_single_path(event, args):
+        check(args[0] if args else None, what=event)
+
+    def _on_popen(event, args):
+        executable, argv, cwd = args[0], args[1], args[2]
+        if isinstance(argv, (list, tuple)) and executable is not None and argv:
+            argv = [executable] + list(argv[1:])
+        check_command(argv if argv is not None else [executable], cwd)
+
+    def _on_system(event, args):
+        check_command(args[0])
+
+    def _on_exec(event, args):
+        check_command([args[0]] + list(args[1] or [])[1:])
+
+    def _on_spawn(event, args):
+        check_command([args[1]] + list(args[2] or [])[1:])
+
+    def _on_dlopen(event, args):
+        name = as_path(args[0]) if args else None
+        if deny and hook_only and name and not name.startswith(internal) \
+                and not basename(name).startswith(("libpython", "_ctypes")):
+            refuse("ctypes.dlopen(%s)" % name, "can bypass the fence")
+
+    def _on_dlsym(event, args):
+        name = args[1] if len(args) > 1 else ""
+        name = fsdecode(name) if isinstance(name, bytes) else str(name)
+        if deny and hook_only and name in ctypes_symbols:
+            refuse("ctypes symbol %s" % name, "can bypass the fence")
+
+    handlers = types.MappingProxyType({
+        "open": _on_open,
+        "os.scandir": _on_dir_list,
+        "os.listdir": _on_dir_list,
+        "os.fwalk": _on_fwalk,
+        "glob.glob": _on_glob,
+        "glob.glob/2": _on_glob,
+        "os.link": _on_pair_op,
+        "os.rename": _on_pair_op,
+        "shutil.copyfile": _on_pair_op,
+        "shutil.copytree": _on_pair_op,
+        "shutil.move": _on_pair_op,
+        "os.symlink": _on_single_path,
+        "os.chdir": _on_single_path,
+        "subprocess.Popen": _on_popen,
+        "os.system": _on_system,
+        "os.exec": _on_exec,
+        "os.posix_spawn": _on_exec,
+        "os.spawn": _on_spawn,
+        "ctypes.dlopen": _on_dlopen,
+        "ctypes.dlsym": _on_dlsym,
+        "ctypes.dlsym/handle": _on_dlsym,
+    })
 
     def hook(event, args):
         if event not in events:
@@ -299,62 +362,12 @@ def _fence_install(config, rules_src):
             if deny:
                 refuse(event, "can reach the fence internals")
             return
+        handler = handlers.get(event)
+        if handler is None:
+            return
         local.active = True
         try:
-            if event == "open":
-                if args and (not isinstance(args[0], int) or isinstance(args[0], bool)):
-                    check(args[0], what="open")
-            elif event in ("os.scandir", "os.listdir"):
-                check("." if not args or args[0] is None else args[0], what=event)
-            elif event == "os.fwalk":
-                top = args[0] if args else "."
-                dir_fd = args[4] if len(args) > 4 else None
-                base = as_path(dir_fd) if dir_fd is not None else None
-                if base and isinstance(top, str) and not isabs(top):
-                    check(join(base, top), cwd=base, what="os.fwalk")
-                else:
-                    check(top, what="os.fwalk")
-            elif event in ("glob.glob", "glob.glob/2"):
-                pattern = fsdecode(args[0]) if args and args[0] is not None else ""
-                root_dir = args[2] if event == "glob.glob/2" and len(args) > 2 else None
-                base = as_path(root_dir) if root_dir is not None else None
-                if base:
-                    check(base, what="glob root")
-                cuts = [pattern.find(c) for c in "*?[" if c in pattern]
-                cut = min(cuts) if cuts else len(pattern)
-                prefix = pattern[:cut]
-                if cut < len(pattern):
-                    prefix = dirname(prefix)
-                if prefix:
-                    check(prefix, cwd=base, what="glob")
-            elif event in ("os.link", "os.rename", "shutil.copyfile", "shutil.copytree", "shutil.move"):
-                for value in args[:2]:
-                    check(value, tree=event != "os.link" and event != "shutil.copyfile", what=event)
-            elif event == "os.symlink":
-                check(args[0] if args else None, what=event)
-            elif event == "os.chdir":
-                check(args[0] if args else None, what="os.chdir")
-            elif event == "subprocess.Popen":
-                executable, argv, cwd = args[0], args[1], args[2]
-                if isinstance(argv, (list, tuple)) and executable is not None and argv:
-                    argv = [executable] + list(argv[1:])
-                check_command(argv if argv is not None else [executable], cwd)
-            elif event == "os.system":
-                check_command(args[0])
-            elif event in ("os.exec", "os.posix_spawn"):
-                check_command([args[0]] + list(args[1] or [])[1:])
-            elif event == "os.spawn":
-                check_command([args[1]] + list(args[2] or [])[1:])
-            elif event == "ctypes.dlopen":
-                name = as_path(args[0]) if args else None
-                if deny and hook_only and name and not name.startswith(internal) \
-                        and not basename(name).startswith(("libpython", "_ctypes")):
-                    refuse("ctypes.dlopen(%s)" % name, "can bypass the fence")
-            elif event in ("ctypes.dlsym", "ctypes.dlsym/handle"):
-                name = args[1] if len(args) > 1 else ""
-                name = fsdecode(name) if isinstance(name, bytes) else str(name)
-                if deny and hook_only and name in ctypes_symbols:
-                    refuse("ctypes symbol %s" % name, "can bypass the fence")
+            handler(event, args)
         finally:
             local.active = False
 

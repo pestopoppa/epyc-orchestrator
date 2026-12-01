@@ -33,20 +33,10 @@ _CACHE_TTL_SECONDS = 900  # 15 minutes
 
 
 def _get_project_root() -> Path:
-    """Get project root from config with fallback."""
-    import os
+    """Get project root from config with log-once fallback (A4-20)."""
+    from src.repl_environment._paths import project_root
 
-    try:
-        from src.config import get_config
-
-        root = get_config().paths.project_root
-        if root.exists():
-            return root
-    except Exception:
-        pass
-
-    # Fallback: cwd
-    return Path(os.getcwd())
+    return project_root()
 
 
 def _load_source_registry() -> dict[str, Any]:
