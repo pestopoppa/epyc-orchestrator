@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import math
 from pathlib import Path
 from typing import Any
@@ -207,12 +206,36 @@ def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[b
     decode = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
     needed = prompt_tokens + decode
     frontdoor = str(Role.FRONTDOOR)
+    from src.backends.prefix_len_router import (
+        check_slot_fit,
+        default_safety_margin_tokens,
+        prefix_len_router_enabled,
+    )
+
+    plr_on = prefix_len_router_enabled()
     try:
-        limit = get_context_limit_resolver().limit_for_role(frontdoor)
+        resolver = get_context_limit_resolver()
+        limit = (
+            resolver.max_limit_for_role(frontdoor)
+            if plr_on
+            else resolver.limit_for_role(frontdoor)
+        )
     except Exception:
         log.debug("Frontdoor context limit lookup failed", exc_info=True)
         limit = None
     if limit is not None:
+        if plr_on:
+            margin = default_safety_margin_tokens()
+            fit_res = check_slot_fit(
+                prompt_tokens, decode, limit.per_request_n_ctx, safety_margin=margin
+            )
+            fits = fit_res.fits
+            return (not fits), (
+                f"~{prompt_tokens} prompt + {decode} decode + {margin} margin = "
+                f"{fit_res.required_tokens} tokens "
+                f"{'fits' if fits else 'does not fit'} widest {frontdoor} per-request n_ctx "
+                f"{limit.per_request_n_ctx} ({limit.source})"
+            )
         fits = limit.fits(prompt_tokens, decode)
         return (not fits), (
             f"~{prompt_tokens} prompt + {decode} decode = {needed} tokens "
@@ -227,19 +250,52 @@ def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[b
     )
 
 
-def _long_context_target(effective_chars: int) -> str:
+def _long_context_target(effective_chars: int, max_tokens: int | None = None) -> str:
     """ingest_long_context, unless its live per-request context cannot hold the
     request and a configured larger-context role can (context_overflow_roles)."""
     default_role = str(Role.INGEST_LONG_CONTEXT)
     needed = _ceil_div(effective_chars, CONSERVATIVE_CHARS_PER_TOKEN)
+    from src.backends.prefix_len_router import (
+        check_slot_fit,
+        default_safety_margin_tokens,
+        prefix_len_router_enabled,
+    )
+
+    plr_on = prefix_len_router_enabled()
+    decode = (
+        max_tokens
+        if isinstance(max_tokens, int) and max_tokens > 0
+        else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
+    )
+    margin = default_safety_margin_tokens() if plr_on else 0
     try:
         resolver = get_context_limit_resolver()
-        limit = resolver.limit_for_role(default_role)
-        if limit is None or limit.fits(needed):
-            return default_role
-        alternative = resolver.larger_context_role(
-            needed, candidates=context_overflow_roles(), exclude={default_role}
+        limit = (
+            resolver.max_limit_for_role(default_role)
+            if plr_on
+            else resolver.limit_for_role(default_role)
         )
+        if limit is None:
+            return default_role
+        if plr_on:
+            if check_slot_fit(needed, decode, limit.per_request_n_ctx, safety_margin=margin).fits:
+                return default_role
+            alternative = None
+            for cand in context_overflow_roles():
+                if cand == default_role:
+                    continue
+                cand_lim = resolver.max_limit_for_role(cand)
+                if cand_lim is not None and check_slot_fit(
+                    needed, decode, cand_lim.per_request_n_ctx, safety_margin=margin
+                ).fits:
+                    alternative = (cand, cand_lim)
+                    break
+        else:
+            if limit.fits(needed):
+                return default_role
+            alternative = resolver.larger_context_role(
+                needed, candidates=context_overflow_roles(), exclude={default_role}
+            )
     except Exception:
         log.debug("Long-context capacity check failed; keeping %s", default_role, exc_info=True)
         return default_role
@@ -298,7 +354,7 @@ def select_initial_route(
     if long_context_enabled:
         use_long, detail = _needs_long_context(effective_chars, request.max_tokens)
         if use_long:
-            target = _long_context_target(effective_chars)
+            target = _long_context_target(effective_chars, request.max_tokens)
             log.info("Long-context routing guard → %s: %s", target, detail)
             return [target], "long_context_guard", skill_context
         if effective_chars > 0:

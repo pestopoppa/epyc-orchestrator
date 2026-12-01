@@ -871,16 +871,37 @@ class ContextLimitResolver:
             self._fork_caps_cache[url] = (now + ttl, caps)
         return caps
 
+    def limits_for_role(
+        self, role: str, urls: list[str] | str | None = None
+    ) -> list[ContextLimit]:
+        """Per-instance context limits for every configured URL of ``role``."""
+        if isinstance(urls, str):
+            urls = split_urls(urls)
+        candidates = list(urls or []) or self.urls_for_role(role)
+        return [lim for lim in (self.limit_for_url(u) for u in candidates) if lim is not None]
+
+    def max_limit_for_role(
+        self, role: str, urls: list[str] | str | None = None
+    ) -> ContextLimit | None:
+        """The widest (largest) per-request limit across the role's instances.
+
+        Counterpart to :meth:`limit_for_role` (which returns the conservative
+        minimum). Used when length-aware routing (``prefix_len_router``) can
+        steer longer prompts away from narrow instances (e.g. ``:8070`` 16k)
+        onto wider instances of the same role (e.g. ``:8080``/``:8180`` 64k).
+        """
+        limits = self.limits_for_role(role, urls)
+        if not limits:
+            return None
+        return max(limits, key=lambda lim: lim.per_request_n_ctx)
+
     def limit_for_role(self, role: str, urls: list[str] | str | None = None) -> ContextLimit | None:
         """The binding (smallest) per-request limit across the role's instances.
 
         A role served by several instances (frontdoor: -np 4 on :8070, -np 1 on
         :8080/:8180) can land on any of them, so the safe answer is the minimum.
         """
-        if isinstance(urls, str):
-            urls = split_urls(urls)
-        candidates = list(urls or []) or self.urls_for_role(role)
-        limits = [lim for lim in (self.limit_for_url(u) for u in candidates) if lim is not None]
+        limits = self.limits_for_role(role, urls)
         if not limits:
             return None
         return min(limits, key=lambda lim: lim.per_request_n_ctx)

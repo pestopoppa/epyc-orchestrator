@@ -124,6 +124,7 @@ flags:
     since: 2026-11-17
   personas: baseline
   plan_review: baseline
+  prefix_len_router: baseline
   prefix_stable_order: baseline
   process_reward_telemetry: baseline
   progress_aware_retry_cap: baseline

@@ -59,20 +59,42 @@ def _record_streaming_handoff(
         pass
 
 
+def _extract_backend_url(backend: Any, fallback: str) -> str:
+    """Extract base_url from a CachingBackend or LlamaServerBackend."""
+    inner = getattr(backend, "backend", None) or getattr(backend, "_backend", backend)
+    config = getattr(inner, "config", None)
+    url = getattr(config, "base_url", None) if config is not None else None
+    if isinstance(url, str) and url.strip():
+        return url.strip().rstrip("/")
+    return fallback
+
+
 class RoundRobinBackend:
     """Distributes inference requests across multiple backend instances.
 
     Thread-safe via a simple lock on the counter. For our workload
     (serial roles with admission control), contention is negligible.
+    When ``features().prefix_len_router`` is enabled, replaces blind modulo
+    rotation with pre-call prompt-length fit filtering and SMG-style
+    prefix-hash cache-affinity scoring.
     """
 
-    def __init__(self, backends: list[Any], role: str = ""):
+    def __init__(
+        self,
+        backends: list[Any],
+        role: str = "",
+        *,
+        prefix_len_router: Any = None,
+        context_limit_resolver: Any = None,
+    ):
         if not backends:
             raise ValueError("RoundRobinBackend requires at least one backend")
         self._backends = backends
         self._role = role
         self._counter = 0
         self._lock = threading.Lock()
+        self._prefix_len_router = prefix_len_router
+        self._context_limit_resolver = context_limit_resolver
         # DS-1: Queue depth telemetry — per-instance active request tracking
         self._active_per_instance: list[int] = [0] * len(backends)
         self._total_per_instance: list[int] = [0] * len(backends)
@@ -93,6 +115,77 @@ class RoundRobinBackend:
             self._last_request_ts = time.monotonic()
         return backend, idx
 
+    def _next_for_request(self, request: Any) -> tuple[Any, int]:
+        from src.backends.prefix_len_router import (
+            SlotCandidate,
+            extract_request_max_tokens,
+            extract_request_prompt_text,
+            extract_request_prompt_tokens,
+            get_prefix_len_router,
+            prefix_len_router_enabled,
+        )
+
+        if request is None or not prefix_len_router_enabled():
+            return self._next()
+
+        from src.backends.context_limits import get_context_limit_resolver
+
+        router = self._prefix_len_router or get_prefix_len_router()
+        resolver = self._context_limit_resolver or get_context_limit_resolver()
+        prompt_text = extract_request_prompt_text(request)
+        exact_tokens = extract_request_prompt_tokens(request)
+        max_tokens = extract_request_max_tokens(request)
+
+        with self._lock:
+            backends_snapshot = list(self._backends)
+            active_snapshot = list(self._active_per_instance)
+
+        candidates: list[SlotCandidate] = []
+        for idx, backend in enumerate(backends_snapshot):
+            fallback_id = f"{self._role or 'rr'}:idx:{idx}"
+            url = _extract_backend_url(backend, fallback_id)
+            limit = resolver.limit_for_url(url) if url.startswith(("http://", "https://")) else None
+            n_ctx = limit.per_request_n_ctx if limit is not None else None
+            max_conc = (limit.total_slots or 1) if limit is not None else 1
+            candidates.append(
+                SlotCandidate(
+                    instance_id=url,
+                    role=self._role,
+                    n_ctx=n_ctx,
+                    url=url,
+                    tier=0,
+                    priority=idx,
+                    in_flight=active_snapshot[idx] if idx < len(active_snapshot) else 0,
+                    max_concurrency=max(1, int(max_conc)),
+                    healthy=True,
+                    internal_idx=idx,
+                )
+            )
+
+        decision = router.route(
+            candidates,
+            prompt=prompt_text,
+            exact_prompt_tokens=exact_tokens,
+            max_tokens=max_tokens,
+            primary_role=self._role,
+            record_prefix=False,
+        )
+        if not decision.admitted or decision.selected is None:
+            raise router.to_overflow_error(decision, role=self._role)
+
+        chosen_idx = int(decision.selected.internal_idx or 0)
+        with self._lock:
+            if chosen_idx < 0 or chosen_idx >= len(self._backends):
+                chosen_idx = self._counter % len(self._backends)
+            backend = self._backends[chosen_idx]
+            self._counter += 1
+            self._active_per_instance[chosen_idx] += 1
+            self._total_per_instance[chosen_idx] += 1
+            self._last_request_ts = time.monotonic()
+
+        router.record_dispatch(decision.selected.instance_id, prompt=prompt_text)
+        return backend, chosen_idx
+
     def _release(self, idx: int) -> None:
         with self._lock:
             self._active_per_instance[idx] = max(0, self._active_per_instance[idx] - 1)
@@ -100,14 +193,14 @@ class RoundRobinBackend:
     # === Forward all CachingBackend / LlamaServerBackend interface methods ===
 
     def infer(self, role_config: Any, request: Any) -> Any:
-        backend, idx = self._next()
+        backend, idx = self._next_for_request(request)
         try:
             return backend.infer(role_config, request)
         finally:
             self._release(idx)
 
     def infer_streaming(self, role_config: Any, request: Any) -> Any:
-        backend, idx = self._next()
+        backend, idx = self._next_for_request(request)
         _t0 = time.time()
         _err: BaseException | None = None
         try:
@@ -120,7 +213,7 @@ class RoundRobinBackend:
             _record_streaming_handoff(backend, role_config, request, _t0, _err)
 
     def infer_stream_text(self, role_config: Any, request: Any, on_chunk: Any = None) -> Any:
-        backend, idx = self._next()
+        backend, idx = self._next_for_request(request)
         try:
             return backend.infer_stream_text(role_config, request, on_chunk=on_chunk)
         finally:

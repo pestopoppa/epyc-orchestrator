@@ -264,6 +264,8 @@ class ConcurrencyAwareBackend:
         native_batch_width: int = 1,
         slot_save_dir: "str | PathLike[str] | None" = None,
         kv_slot_policy: "_kv_slot_files.KvSlotRetentionPolicy | None" = None,
+        prefix_len_router: Any = None,
+        context_limit_resolver: Any = None,
     ):
         if not quarter_backends:
             raise ValueError("ConcurrencyAwareBackend requires at least one quarter backend")
@@ -275,6 +277,8 @@ class ConcurrencyAwareBackend:
         self._native_batch_width = max(1, int(native_batch_width))
         self._native_full_active = 0
         self._lock = threading.Lock()
+        self._prefix_len_router = prefix_len_router
+        self._context_limit_resolver = context_limit_resolver
 
         # WP-12 fleet layer: when this backend IS the fleet (one CAB per
         # physical fleet), the shared BackendHealthTracker is injected so
@@ -566,16 +570,154 @@ class ConcurrencyAwareBackend:
 
         return disjoint + overlapping
 
-    def _select(self, session_id: str = "") -> tuple[Any, int, bool]:
+    def _prefix_len_route(
+        self,
+        request: Any,
+        candidate_idxs: list[int],
+    ) -> tuple[list[int], Any, str, Any] | None:
+        """Rank fitting instances via PrefixLenRouter when ``prefix_len_router`` flag is on.
+
+        Returns ``(ranked_internal_idxs, decision, prompt_text, router)`` or
+        ``None`` when the feature flag is off or ``request`` is None. Raises
+        ``ContextOverflowError`` (``source="prefix_len_router"``) when no
+        candidate in this backend fits the prompt + decode + safety margin.
+        """
+        if request is None:
+            return None
+        from src.backends.prefix_len_router import (
+            SlotCandidate,
+            extract_request_max_tokens,
+            extract_request_prompt_text,
+            extract_request_prompt_tokens,
+            get_prefix_len_router,
+            prefix_len_router_enabled,
+        )
+
+        if not prefix_len_router_enabled():
+            return None
+
+        from src.backends.context_limits import get_context_limit_resolver
+
+        router = self._prefix_len_router or get_prefix_len_router()
+        resolver = self._context_limit_resolver or get_context_limit_resolver()
+        prompt_text = extract_request_prompt_text(request)
+        exact_tokens = extract_request_prompt_tokens(request)
+        max_tokens = extract_request_max_tokens(request)
+
+        with self._lock:
+            full_in_flight = (
+                self._native_full_active
+                if self._native_full_active > 0
+                else (1 if self._full_active else 0)
+            )
+            quarter_active = list(self._quarter_active)
+
+        slot_candidates: list[SlotCandidate] = []
+        for priority, ca_idx in enumerate(candidate_idxs):
+            url = self._endpoint_url_for_idx(ca_idx) or ""
+            inst_id = url or f"{self._role or 'ca'}:idx:{ca_idx}"
+            limit = (
+                resolver.limit_for_url(url)
+                if url.startswith(("http://", "https://"))
+                else None
+            )
+            n_ctx = limit.per_request_n_ctx if limit is not None else None
+            if ca_idx == -1:
+                in_flight = full_in_flight
+                max_conc = max(1, self._native_batch_width)
+            else:
+                in_flight = 1 if (0 <= ca_idx < len(quarter_active) and quarter_active[ca_idx]) else 0
+                max_conc = 1
+            slot_candidates.append(
+                SlotCandidate(
+                    instance_id=inst_id,
+                    role=self._role,
+                    n_ctx=n_ctx,
+                    url=url,
+                    tier=0,
+                    priority=priority,
+                    in_flight=in_flight,
+                    max_concurrency=max_conc,
+                    healthy=self._candidate_available(ca_idx),
+                    internal_idx=ca_idx,
+                )
+            )
+
+        decision, ranked = router.rank_candidates(
+            slot_candidates,
+            prompt=prompt_text,
+            exact_prompt_tokens=exact_tokens,
+            max_tokens=max_tokens,
+            primary_role=self._role,
+            record_prefix=False,
+        )
+        if not decision.admitted or not ranked:
+            raise router.to_overflow_error(decision, role=self._role)
+
+        ranked_idxs = [int(c.internal_idx) for c in ranked if c.internal_idx is not None]
+        return ranked_idxs, decision, prompt_text, router
+
+    def _select(self, session_id: str = "", request: Any = None) -> tuple[Any, int, bool]:
         """Select the best backend for the next request.
 
         Args:
             session_id: Optional session identifier for affinity routing.
+            request: Optional InferenceRequest for length/prefix-aware routing
+                when ``features().prefix_len_router`` is enabled.
 
         Returns (backend, index, is_full) where index is:
             -1 for full instance
             0..N for quarter instances
         """
+        if request is not None:
+            candidate_idxs: list[int] = []
+            with self._lock:
+                sticky_q = self._quarter_for_session_locked(session_id) if session_id else None
+            if sticky_q is not None and 0 <= sticky_q < len(self._quarters):
+                candidate_idxs.append(sticky_q)
+            if self._full is not None and self._full_slot_aligned:
+                candidate_idxs.append(-1)
+            for q_idx in self._quarter_preference_order:
+                if q_idx != sticky_q:
+                    candidate_idxs.append(q_idx)
+
+            routed = self._prefix_len_route(request, candidate_idxs)
+            if routed is not None:
+                ranked_idxs, _decision, prompt_text, router = routed
+                chosen_idx = ranked_idxs[0]
+                with self._lock:
+                    self._total_requests += 1
+                    if chosen_idx == -1 and self._full is not None:
+                        self._full_active = True
+                        self._full_requests += 1
+                        if session_id:
+                            self._full_last_session = session_id
+                            self._set_session_state(
+                                session_id,
+                                state=_STATE_ASSIGNED_FULL,
+                                quarter=None,
+                            )
+                        backend = self._full
+                        is_full = True
+                    else:
+                        self._quarter_active[chosen_idx] = True
+                        self._quarter_requests += 1
+                        if session_id:
+                            self._session_quarter[session_id] = chosen_idx
+                            self._set_session_state(
+                                session_id,
+                                state=_STATE_ASSIGNED_QUARTER,
+                                quarter=chosen_idx,
+                            )
+                        backend = self._quarters[chosen_idx]
+                        is_full = False
+                chosen_id = (
+                    self._endpoint_url_for_idx(chosen_idx)
+                    or f"{self._role or 'ca'}:idx:{chosen_idx}"
+                )
+                router.record_dispatch(chosen_id, prompt=prompt_text)
+                return backend, chosen_idx, is_full
+
         with self._lock:
             self._total_requests += 1
 
@@ -1471,7 +1613,7 @@ class ConcurrencyAwareBackend:
             with self._lock:
                 self._session_last_seen[session_id] = time.monotonic()
         if not self._per_region_locks_enabled():
-            backend, idx, is_full = self._select(session_id=session_id)
+            backend, idx, is_full = self._select(session_id=session_id, request=request)
             try:
                 yield (backend, idx, is_full)
             finally:
@@ -1515,6 +1657,15 @@ class ConcurrencyAwareBackend:
             and bool(str(getattr(request, "batch_id", "") or "").strip())
             and batch_placement_mode is not BatchPlacementMode.MIXED_ROLE_SPLIT
         )
+        if native_batch and request is not None:
+            # Guard native_batch shortcut against narrow full-instance overflow when enabled.
+            from src.backends.prefix_len_router import prefix_len_router_enabled
+
+            if prefix_len_router_enabled():
+                try:
+                    self._prefix_len_route(request, [-1])
+                except Exception:
+                    native_batch = False
         if native_batch:
             request_tag = str(getattr(request, "batch_id", "") or "")
             try:
@@ -1616,6 +1767,18 @@ class ConcurrencyAwareBackend:
                 continue  # already at the head
             # internal quarter q_idx → its TRUE NUMA_CONFIG topology idx (port-resolved)
             candidates.append((q_idx, self._quarter_topology_idx[q_idx]))
+
+        # RTG-W27-PREFIX-LEN-ROUTER: filter out too-narrow instances and rank
+        # fitting instances by SMG prefix-hash cache affinity + load balance.
+        # Flag OFF → None (candidates and emit_full remain byte-identical).
+        _plr_record: tuple[Any, str] | None = None
+        _plr_routed = self._prefix_len_route(request, [ca_idx for ca_idx, _topo in candidates])
+        if _plr_routed is not None:
+            _ranked_idxs, _plr_decision, _plr_prompt_text, _plr_router = _plr_routed
+            _by_ca = {ca_idx: (ca_idx, topo_idx) for ca_idx, topo_idx in candidates}
+            candidates = [_by_ca[ca_idx] for ca_idx in _ranked_idxs if ca_idx in _by_ca]
+            emit_full = any(ca_idx == -1 for ca_idx, _topo in candidates)
+            _plr_record = (_plr_router, _plr_prompt_text)
 
         chosen_ctx = None
         chosen_idx = -2
@@ -1860,16 +2023,21 @@ class ConcurrencyAwareBackend:
                     chosen_idx = -1
                 else:
                     # Quarters-only (no full slot, e.g. a demoted misaligned
-                    # full): there is no all-region idx-0 instance to block on.
-                    # Block on the first-preference quarter's TRUE region locks
-                    # instead — never grab the unserved all-region idx-0 lock.
-                    first_q = (
-                        self._quarter_preference_order[0]
-                        if self._quarter_preference_order
-                        else 0
-                    )
+                    # full, or full filtered out by prefix_len_router): there
+                    # is no fitting all-region idx-0 instance to block on.
+                    # Block on the first fitting candidate's TRUE region locks
+                    # instead — never grab an unserved or too-narrow full lock.
+                    if _plr_record is not None and candidates:
+                        first_q, first_topo = candidates[0]
+                    else:
+                        first_q = (
+                            self._quarter_preference_order[0]
+                            if self._quarter_preference_order
+                            else 0
+                        )
+                        first_topo = self._quarter_topology_idx[first_q]
                     blocking_ctx = cpu_region_lock_for_instance(
-                        self._topology_role, self._quarter_topology_idx[first_q],
+                        self._topology_role, first_topo,
                         timeout_s=60.0, deadline_s=deadline_s,
                     )
                     chosen_ctx = blocking_ctx
@@ -1975,6 +2143,14 @@ class ConcurrencyAwareBackend:
 
         backend = self._full if chosen_idx == -1 else self._quarters[chosen_idx]
         is_full = (chosen_idx == -1)
+
+        if _plr_record is not None:
+            _plr_router, _plr_prompt_text = _plr_record
+            _chosen_id = (
+                self._endpoint_url_for_idx(chosen_idx)
+                or f"{self._role or 'ca'}:idx:{chosen_idx}"
+            )
+            _plr_router.record_dispatch(_chosen_id, prompt=_plr_prompt_text)
 
         try:
             yield (backend, chosen_idx, is_full)

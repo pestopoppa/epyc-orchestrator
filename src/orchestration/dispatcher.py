@@ -59,10 +59,11 @@ class DispatchResult:
     routing_strategy: str = "rules"  # "learned" or "rules"
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    context_route: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
-        return {
+        out: dict[str, Any] = {
             "task_id": self.task_id,
             "timestamp": self.timestamp,
             "roles_used": self.roles_used,
@@ -84,6 +85,9 @@ class DispatchResult:
             "warnings": self.warnings,
             "errors": self.errors,
         }
+        if self.context_route is not None:
+            out["context_route"] = self.context_route
+        return out
 
 
 class DispatchError(Exception):
@@ -126,6 +130,8 @@ class Dispatcher:
         validate_paths: bool = True,
         progress_logger: "ProgressLogger | None" = None,
         hybrid_router: "HybridRouter | None" = None,
+        prefix_len_router: Any = None,
+        context_limit_resolver: Any = None,
     ):
         """Initialize the dispatcher.
 
@@ -134,15 +140,106 @@ class Dispatcher:
             validate_paths: Validate model paths exist.
             progress_logger: Optional ProgressLogger for MemRL integration.
             hybrid_router: Optional HybridRouter for learned routing.
+            prefix_len_router: Optional PrefixLenRouter for RTG-W27 length/prefix routing.
+            context_limit_resolver: Optional ContextLimitResolver for per-slot n_ctx facts.
         """
         self.registry = registry or RegistryLoader(
             validate_paths=validate_paths, allow_missing=True
         )
         self.progress_logger = progress_logger
         self.hybrid_router = hybrid_router
+        self.prefix_len_router = prefix_len_router
+        self.context_limit_resolver = context_limit_resolver
         self._warnings: list[str] = []
         self._errors: list[str] = []
         self._routing_strategy: str = "rules"  # Track last routing strategy
+
+    def resolve_context_route(
+        self,
+        task_ir: dict[str, Any],
+        primary_role: str,
+        *,
+        fallback_roles: list[str] | None = None,
+        role_urls: dict[str, list[str]] | None = None,
+    ) -> Any:
+        """Evaluate pre-call fit + SMG prefix-hash affinity across heterogeneous slots.
+
+        Returns a ``RouteDecision`` when ``features().prefix_len_router`` is on
+        and at least one slot has a known ``n_ctx``; otherwise returns ``None``.
+        """
+        from src.backends.prefix_len_router import (
+            SlotCandidate,
+            extract_request_max_tokens,
+            extract_request_prompt_text,
+            extract_request_prompt_tokens,
+            get_prefix_len_router,
+            prefix_len_router_enabled,
+        )
+
+        if not prefix_len_router_enabled():
+            return None
+
+        from src.backends.context_limits import (
+            context_overflow_roles,
+            get_context_limit_resolver,
+            split_urls,
+        )
+
+        resolver = self.context_limit_resolver or get_context_limit_resolver()
+        router = self.prefix_len_router or get_prefix_len_router()
+
+        ordered_roles = [primary_role]
+        for fb in (fallback_roles if fallback_roles is not None else context_overflow_roles()):
+            if fb and fb not in ordered_roles:
+                ordered_roles.append(fb)
+
+        candidates: list[SlotCandidate] = []
+        any_known_limit = False
+        for tier_idx, cand_role in enumerate(ordered_roles):
+            if role_urls is not None and cand_role in role_urls:
+                urls = list(role_urls[cand_role])
+            else:
+                urls = resolver.urls_for_role(cand_role)
+            if not urls and cand_role in self.registry.roles:
+                urls = split_urls(f"role://{cand_role}")
+            for priority, url in enumerate(urls):
+                limit = (
+                    resolver.limit_for_url(url)
+                    if url.startswith(("http://", "https://"))
+                    else None
+                )
+                n_ctx = limit.per_request_n_ctx if limit is not None else None
+                if n_ctx is not None:
+                    any_known_limit = True
+                max_conc = (limit.total_slots or 1) if limit is not None else 1
+                candidates.append(
+                    SlotCandidate(
+                        instance_id=url,
+                        role=cand_role,
+                        n_ctx=n_ctx,
+                        url=url,
+                        tier=tier_idx,
+                        priority=priority,
+                        in_flight=0,
+                        max_concurrency=max(1, int(max_conc)),
+                        healthy=True,
+                    )
+                )
+
+        if not candidates or not any_known_limit:
+            return None
+
+        prompt_text = extract_request_prompt_text(task_ir)
+        exact_tokens = extract_request_prompt_tokens(task_ir)
+        max_tokens = extract_request_max_tokens(task_ir)
+        return router.route(
+            candidates,
+            prompt=prompt_text,
+            exact_prompt_tokens=exact_tokens,
+            max_tokens=max_tokens,
+            primary_role=primary_role,
+            record_prefix=True,
+        )
 
     def dispatch(self, task_ir: dict[str, Any]) -> DispatchResult:
         """Dispatch a TaskIR to generate execution plan.
@@ -164,6 +261,33 @@ class Dispatcher:
         # Determine roles needed (uses HybridRouter if available)
         roles_used = self._determine_roles(task_ir)
 
+        # RTG-W27-PREFIX-LEN-ROUTER: flag-gated pre-call fit + prefix-affinity
+        # route selection across heterogeneous slots and ordered fallback roles.
+        context_route: dict[str, Any] | None = None
+        role_overrides: dict[str, str] = {}
+        if roles_used:
+            primary_role = roles_used[0]
+            decision = self.resolve_context_route(task_ir, primary_role)
+            if decision is not None:
+                context_route = decision.to_dict()
+                if not decision.admitted:
+                    self._errors.append(
+                        f"Context overflow refusal ({decision.refusal_reason}): "
+                        f"required={decision.required_tokens} tokens exceeds max available "
+                        f"n_ctx={decision.max_available_n_ctx}"
+                    )
+                elif (
+                    decision.cross_role_fallback
+                    and decision.selected is not None
+                    and decision.selected.role in self.registry.roles
+                ):
+                    target_role = decision.selected.role
+                    role_overrides[primary_role] = target_role
+                    roles_used = [target_role] + [
+                        r for r in roles_used[1:] if r != target_role
+                    ]
+                    self._routing_strategy = f"{self._routing_strategy}:prefix_len_fallback"
+
         # Log task start with routing decision (MemRL integration)
         if self.progress_logger:
             self.progress_logger.log_task_started(
@@ -173,8 +297,12 @@ class Dispatcher:
                 routing_strategy=self._routing_strategy,
             )
 
-        # Generate step executions
-        steps = self._generate_steps(task_ir, roles_used)
+        # Generate step executions (skip command emission on structured context refusal)
+        steps = (
+            []
+            if (context_route is not None and not context_route.get("admitted", True))
+            else self._generate_steps(task_ir, roles_used, role_overrides=role_overrides)
+        )
 
         return DispatchResult(
             task_id=task_id,
@@ -184,6 +312,7 @@ class Dispatcher:
             steps=steps,
             warnings=self._warnings,
             errors=self._errors,
+            context_route=context_route,
         )
 
     def _determine_roles(self, task_ir: dict[str, Any]) -> list[str]:
@@ -271,10 +400,15 @@ class Dispatcher:
         return normalized
 
     def _generate_steps(
-        self, task_ir: dict[str, Any], roles_used: list[str]
+        self,
+        task_ir: dict[str, Any],
+        roles_used: list[str],
+        *,
+        role_overrides: dict[str, str] | None = None,
     ) -> list[StepExecution]:
         """Generate step execution plans from TaskIR."""
         steps = []
+        overrides = role_overrides or {}
 
         plan = task_ir.get("plan", {})
         plan_steps = plan.get("steps", [])
@@ -288,8 +422,10 @@ class Dispatcher:
             depends_on = step.get("depends_on", [])
             parallel_group = step.get("parallel_group")
 
-            # Map actor to registry role
+            # Map actor to registry role (honoring any pre-call context-overflow fallback)
             registry_role = self._map_actor_to_role(actor, roles_used)
+            if registry_role in overrides:
+                registry_role = overrides[registry_role]
 
             # Get role config and generate command
             role_config = None

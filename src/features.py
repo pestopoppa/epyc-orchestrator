@@ -500,6 +500,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # control-sequence defanger for untrusted tool outputs (src/security/special_token_defang.py).
     # Default OFF in test and prod; off = zero-overhead no-op.
     FeatureSpec("special_token_defang", False, False, "SPECIAL_TOKEN_DEFANG", "ORCH-SPECIAL-TOKEN-DEFANG-1: dynamically probe llama-server /props + /tokenize for single-token control sequences and neutralize them in untrusted tool outputs (default off)"),
+    # RTG-W27-PREFIX-LEN-ROUTER (2026-12-01): LiteLLM-style pre-call prompt-length fit check and
+    # ordered fallback across heterogeneous slots (:8070 16k vs :8080/:8180 64k vs
+    # ingest_long_context) plus SMG/SGLang-Router deterministic prefix-hash cache-affinity scoring.
+    # Default OFF in test and prod; off = byte-identical legacy dispatch.
+    FeatureSpec("prefix_len_router", False, False, "PREFIX_LEN_ROUTER", "RTG-W27-PREFIX-LEN-ROUTER: pre-call prompt-length fit checks + ordered fallback across heterogeneous instances/roles and SMG-style prefix-hash cache-affinity tie-breaking (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1079,6 +1084,7 @@ class Features:
     shepherd_edit_confinement: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: Shepherd confinement, egress taint, commit verification & retained-proposal 3-way merge staging (default off)
     cro_suffix_replay: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix/guard counterfactual suffix replay & Tree-GRPO fork-point credit assignment (default off)
     special_token_defang: bool = False  # ORCH-SPECIAL-TOKEN-DEFANG-1: dynamic llama-server /props + /tokenize control-token defanger for untrusted tool outputs (default off)
+    prefix_len_router: bool = False  # RTG-W27-PREFIX-LEN-ROUTER: pre-call fit check + ordered fallback + SMG prefix-hash cache-affinity routing (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

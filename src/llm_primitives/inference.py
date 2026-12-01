@@ -911,8 +911,13 @@ class InferenceMixin:
                 on_chunk=_forward_chunk if on_chunk is not None else None,
             )
 
+        # RTG-W27-PREFIX-LEN-ROUTER: pre-call prompt-length fit check and
+        # ordered cross-role fallback BEFORE any HTTP dispatch (0 HTTP 400s).
+        # Flag OFF → returns `role` untouched with zero overhead.
+        effective_role = self._preflight_prefix_len_route(prompt, role, n_tokens)
+
         try:
-            result = _call_on(role)
+            result = _call_on(effective_role)
         except ContextOverflowError as overflow:
             if streamed_chunks:
                 # A second generation after visible partial output would splice
@@ -935,7 +940,7 @@ class InferenceMixin:
             result = recover_context_overflow(
                 overflow,
                 prompt=prompt,
-                role=role,
+                role=effective_role,
                 call=_call_on,
                 reroute_candidates=reroute_candidates,
                 urls_for_role=(lambda r: server_urls.get(r)) if server_urls else None,
@@ -1008,6 +1013,126 @@ class InferenceMixin:
                 cache._remember_native_usage(cache_key, result, native_usage)
 
         return result
+
+    def _preflight_prefix_len_route(
+        self,
+        prompt: str,
+        role: str,
+        n_tokens: int,
+    ) -> str:
+        """Pre-call fit check + ordered fallback across heterogeneous instances and roles.
+
+        Active only when ``features().prefix_len_router`` is True. Checks Tier 0
+        (all instances of ``role``) followed by ordered Tier 1+ fallback roles
+        (``context_overflow_roles()`` present on this primitives instance).
+        Raises ``ContextOverflowError(..., source="prefix_len_router")`` when
+        known slot limits prove NO candidate can fit (preventing HTTP 400).
+        """
+        from src.backends.prefix_len_router import (
+            SlotCandidate,
+            extract_request_prompt_text,
+            get_prefix_len_router,
+            prefix_len_router_enabled,
+        )
+
+        if not prefix_len_router_enabled():
+            return role
+
+        from src.backends.context_limits import (
+            context_overflow_roles,
+            get_context_limit_resolver,
+            split_urls,
+        )
+
+        resolver = get_context_limit_resolver()
+        router = get_prefix_len_router()
+        server_urls = getattr(self, "server_urls", None) or {}
+        backends = getattr(self, "_backends", None) or {}
+        health_tracker = getattr(self, "health_tracker", None)
+        chat_payload = _request_chat_payload(self)
+        prompt_text = extract_request_prompt_text(
+            {"chat_payload": chat_payload, "prompt": prompt} if chat_payload is not None else None,
+            prompt=prompt,
+        )
+
+        ordered_roles: list[str] = [role]
+        for fallback_role in context_overflow_roles():
+            if fallback_role == role or fallback_role in ordered_roles:
+                continue
+            if (
+                fallback_role in backends
+                or fallback_role in server_urls
+                or getattr(self, "model_server", None) is not None
+            ):
+                ordered_roles.append(fallback_role)
+
+        candidates: list[SlotCandidate] = []
+        any_known_limit = False
+        for tier_idx, cand_role in enumerate(ordered_roles):
+            raw_urls = server_urls.get(cand_role)
+            urls = split_urls(raw_urls) if raw_urls else resolver.urls_for_role(cand_role)
+            for priority, url in enumerate(urls):
+                limit = resolver.limit_for_url(url)
+                n_ctx = limit.per_request_n_ctx if limit is not None else None
+                if n_ctx is not None:
+                    any_known_limit = True
+                healthy = True
+                if health_tracker is not None:
+                    try:
+                        healthy = bool(health_tracker.is_available(url))
+                    except Exception:
+                        healthy = True
+                max_conc = (limit.total_slots or 1) if limit is not None else 1
+                candidates.append(
+                    SlotCandidate(
+                        instance_id=url,
+                        role=cand_role,
+                        n_ctx=n_ctx,
+                        url=url,
+                        tier=tier_idx,
+                        priority=priority,
+                        in_flight=0,
+                        max_concurrency=max(1, int(max_conc)),
+                        healthy=healthy,
+                    )
+                )
+
+        if not candidates or not any_known_limit:
+            return role
+
+        decision = router.route(
+            candidates,
+            prompt=prompt_text,
+            max_tokens=n_tokens,
+            primary_role=role,
+            record_prefix=False,
+        )
+        if not decision.admitted or decision.selected is None:
+            raise router.to_overflow_error(decision, role=role)
+
+        target_role = decision.selected.role
+        if target_role != role:
+            log.warning(
+                "PrefixLenRouter pre-call fallback: %s -> %s "
+                "(required=%d tokens, target_url=%s, target_n_ctx=%s, affinity=%.3f)",
+                role,
+                target_role,
+                decision.required_tokens,
+                decision.selected.url,
+                decision.selected.n_ctx,
+                decision.cache_affinity,
+            )
+            # Single-instance fallback backends (e.g. CachingBackend for ingest_long_context)
+            # do not pass through ConcurrencyAwareBackend/RoundRobinBackend, so record prefix here.
+            target_backend = backends.get(target_role)
+            if target_backend is not None and not hasattr(target_backend, "_prefix_len_router"):
+                router.record_dispatch(decision.selected.instance_id, prompt=prompt_text)
+        else:
+            role_backend = backends.get(role)
+            if role_backend is not None and not hasattr(role_backend, "_prefix_len_router"):
+                router.record_dispatch(decision.selected.instance_id, prompt=prompt_text)
+
+        return target_role
 
     def _real_call_single(
         self,
@@ -1313,9 +1438,17 @@ class InferenceMixin:
         max_tokens_clamp = None
         try:
             from src.backends.context_limits import get_context_limit_resolver
+            from src.backends.prefix_len_router import prefix_len_router_enabled
 
-            _clamp_limit = get_context_limit_resolver().limit_for_role(
-                role, (self.server_urls or {}).get(role) if self.server_urls else None
+            _resolver = get_context_limit_resolver()
+            _role_urls = (self.server_urls or {}).get(role) if self.server_urls else None
+            # When prefix_len_router is on, heterogeneous roles steer wide prompts
+            # to wider instances (:8080/:8180 64k instead of :8070 16k), so clamp
+            # against the widest instance limit rather than the narrowest.
+            _clamp_limit = (
+                _resolver.max_limit_for_role(role, _role_urls)
+                if prefix_len_router_enabled()
+                else _resolver.limit_for_role(role, _role_urls)
             )
             clamped, max_tokens_clamp = _clamp_max_tokens(prompt, n_tokens, _clamp_limit)
         except Exception:
