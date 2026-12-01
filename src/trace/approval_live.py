@@ -136,13 +136,14 @@ def record_live_escalation(
         conn = ensure_schema(_resolve_db_path(db_path))
         with conn:
             transaction = _Transaction(conn)
+            sig_hash = _hash([task_signature, path_hash, outcome, model])
             signature_id = insert_behavior_signature(
                 transaction,
                 BehaviorSignature(
                     answer_hash=_hash(answer) if answer is not None else None,
                     route_path_hash=path_hash,
                     escalation_path_hash=path_hash,
-                    signature_hash=_hash([task_signature, path_hash, outcome, model]),
+                    signature_hash=sig_hash,
                     signature_confidence="partial",
                 ),
             )
@@ -161,6 +162,7 @@ def record_live_escalation(
                     actor="system",
                     downstream_outcome=outcome,
                     behavior_signature_id=signature_id,
+                    behavior_signature=sig_hash,
                 ),
             )
     except Exception:

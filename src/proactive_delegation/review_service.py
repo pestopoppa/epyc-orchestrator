@@ -21,7 +21,7 @@ import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, TYPE_CHECKING
+from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
 
 from src.config import get_config
 from src.config import _registry_timeout
@@ -585,6 +585,7 @@ Rules:
         trace_sink: "Callable[[Any], None] | None" = None,
         trace_db_path: "str | None" = None,
         harness: "str | None" = REVIEW_HARNESS,
+        escalation_trace_store: Any | None = None,
     ):
         """Initialize the review service.
 
@@ -648,6 +649,9 @@ Rules:
         # TM-3: trace emission sink (injectable for tests; default → src/trace/emit.py).
         self._trace_sink = trace_sink
         self._trace_db_path = trace_db_path
+        # URE-2 additive hook: optional canonical trace store for approval/escalation state.
+        # Inert by default (None) so existing callers stay byte-identical.
+        self._escalation_trace_store = escalation_trace_store
         # UTM-P1a: pairing-key stamp (see REVIEW_HARNESS). Empty string == None.
         self.harness = (str(harness).strip() or None) if harness is not None else None
         # RD-12: distinct fallback counters. ``parse_failure_count`` counts reviewer
@@ -1779,6 +1783,186 @@ Rules:
             )
         return artifact
 
+    # ── URE-2: approval/escalation harness-state persistence helpers ──────────
+
+    @property
+    def escalation_trace_store(self) -> Any | None:
+        """Optional attached URE-2 :class:`EscalationTraceStore` (inert when None)."""
+        return self._escalation_trace_store
+
+    def attach_escalation_trace_store(self, trace_store: Any | None) -> None:
+        """Attach (or detach when ``None``) a URE-2 trace store to this review service."""
+        self._escalation_trace_store = trace_store
+
+    def update_downstream_outcome(
+        self,
+        request_id: str,
+        downstream_outcome: str,
+        *,
+        actor: str | None = None,
+        note: str | None = None,
+        record_id: int | None = None,
+        escalation_id: str | None = None,
+        governance_level: str | None = None,
+        updated_ts_utc: str | None = None,
+        escalation_trace_store: Any | None = None,
+    ) -> Any:
+        """Backfill ``downstream_outcome`` on a persisted URE-2 approval record."""
+        from src.trace.escalation_state import update_downstream_outcome as _update_outcome
+
+        target = (
+            escalation_trace_store
+            if escalation_trace_store is not None
+            else self._escalation_trace_store
+            if self._escalation_trace_store is not None
+            else self._trace_db_path
+        )
+        if target is None:
+            raise ValueError("no escalation trace store attached to ArchitectReviewService")
+        return _update_outcome(
+            target,
+            request_id,
+            downstream_outcome,
+            actor=actor,
+            note=note,
+            record_id=record_id,
+            escalation_id=escalation_id,
+            governance_level=governance_level,
+            updated_ts_utc=updated_ts_utc,
+        )
+
+    def _resolve_ure2_model_name(self, executor_model_id: str | None) -> str | None:
+        if isinstance(executor_model_id, str) and executor_model_id.strip():
+            return executor_model_id.strip()
+        getter = getattr(getattr(self.primitives, "registry", None), "get_role", None)
+        if callable(getter):
+            try:
+                name = getattr(getattr(getter(self.architect_role), "model", None), "name", None)
+                if isinstance(name, str) and name.strip():
+                    return name.strip()
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _derive_ure2_request_id(
+        review: ArchitectReview,
+        request_id: str | None,
+        session_id: Any | None,
+        trial_id: int | None,
+    ) -> str:
+        if isinstance(request_id, str) and request_id.strip():
+            return request_id.strip()
+        parts = [
+            str(p)
+            for p in (session_id, f"trial-{trial_id}" if trial_id is not None else None, review.subtask_id)
+            if p is not None and str(p).strip()
+        ]
+        return ":".join(parts) if parts else f"review-{uuid.uuid4().hex[:12]}"
+
+    @staticmethod
+    def _derive_ure2_task_signature(
+        review: ArchitectReview,
+        task_signature: str | None,
+        session_id: Any | None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> str:
+        if isinstance(task_signature, str) and task_signature.strip():
+            return task_signature.strip()
+        payload: dict[str, Any] = {
+            "subtask_id": review.subtask_id,
+            "session_id": str(session_id) if session_id is not None else None,
+        }
+        if extra:
+            payload.update(extra)
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def _sink_and_store_share_target(sink: Any, store: Any) -> bool:
+        if sink.trace_store is store:
+            return True
+        sink_conn = getattr(sink, "_conn", None)
+        store_conn = getattr(store, "conn", None)
+        if sink_conn is not None and store_conn is sink_conn:
+            return True
+        if sink_conn is not None and store is sink_conn:
+            return True
+        try:
+            from pathlib import Path
+
+            sink_db = None
+            if sink_conn is not None:
+                rows = sink_conn.execute("PRAGMA database_list").fetchall()
+                if rows and rows[0][2]:
+                    sink_db = Path(rows[0][2]).resolve()
+            store_db = None
+            if isinstance(store, (str, Path)):
+                store_db = Path(store).resolve()
+            elif getattr(store, "db_path", None) is not None:
+                store_db = Path(store.db_path).resolve()
+            elif store_conn is not None:
+                rows = store_conn.execute("PRAGMA database_list").fetchall()
+                if rows and rows[0][2]:
+                    store_db = Path(rows[0][2]).resolve()
+            return sink_db is not None and store_db is not None and sink_db == store_db
+        except Exception:
+            return False
+
+    def _dispatch_ure2_escalation_sink_and_store(
+        self,
+        *,
+        record: Any,
+        escalation_sink: Any | None,
+        escalation_trace_store: Any | None,
+        sink_subject: Mapping[str, Any] | None,
+        sink_reason: str | None,
+        sink_options: Mapping[str, Any] | None,
+    ) -> tuple[str | None, Any | None]:
+        """Dispatch optional EscalationSink + URE-2 trace-store persistence without duplicates."""
+        from src.proactive_delegation.escalation_sink import EscalationSink
+        from src.trace.escalation_state import persist_escalation_approval
+
+        store = (
+            escalation_trace_store
+            if escalation_trace_store is not None
+            else self._escalation_trace_store
+        )
+        esc_id: str | None = None
+        persisted: Any | None = None
+        written_by_sink = False
+
+        if escalation_sink is not None and sink_subject is not None and sink_reason is not None:
+            if isinstance(escalation_sink, EscalationSink) and escalation_sink.approval_state_enabled:
+                esc_id = escalation_sink.escalate(
+                    subject=sink_subject,
+                    reason=sink_reason,
+                    options=sink_options,
+                    approval_record=record,
+                )
+                written_by_sink = True
+                found = escalation_sink.query_approval_records(escalation_id=esc_id, limit=1)
+                persisted = found[0] if found else None
+            else:
+                raw_id = escalation_sink.escalate(
+                    subject=sink_subject,
+                    reason=sink_reason,
+                    options=sink_options,
+                )
+                esc_id = raw_id if isinstance(raw_id, str) else None
+
+        if store is not None:
+            if written_by_sink and self._sink_and_store_share_target(escalation_sink, store):
+                return esc_id, persisted
+            rec_to_write = (
+                replace(record, escalation_id=record.escalation_id or esc_id)
+                if esc_id is not None
+                else record
+            )
+            persisted = persist_escalation_approval(store, rec_to_write)
+        return esc_id, persisted
+
     def escalate(
         self,
         review: ArchitectReview,
@@ -1787,12 +1971,22 @@ Rules:
         session_id: Any | None = None,
         trial_id: int | None = None,
         executor_model_id: str | None = None,
+        request_id: str | None = None,
+        task_signature: str | None = None,
+        alternatives_considered: Sequence[str] | None = None,
+        uncertainty_score: float | None = None,
+        uncertainty_components: Mapping[str, float] | None = None,
+        approval_boundary: str | None = None,
+        actor: str | None = None,
+        behavior_signature: str | None = None,
+        escalation_trace_store: Any | None = None,
     ) -> ArchitectReview:
         """RD-8 escalate stub: route to the escalation pipeline surface.
 
         Emits a REVIEW_ESCALATION trace event and returns the decision unchanged.
         No UI (HS-4-gated). This is the server-side stub surface the escalation
-        pipeline consumes.
+        pipeline consumes. When a URE-2 ``escalation_trace_store`` is attached,
+        also persists a structured :class:`EscalationApprovalRecord`.
         """
         self._emit_review_event(
             category=CAT_REVIEW_ESCALATION,
@@ -1809,6 +2003,58 @@ Rules:
             session_id=session_id,
             trial_id=trial_id,
         )
+        store = (
+            escalation_trace_store
+            if escalation_trace_store is not None
+            else self._escalation_trace_store
+        )
+        if store is not None:
+            from src.trace.escalation_state import (
+                DownstreamOutcome,
+                EscalationApprovalRecord,
+                persist_escalation_approval,
+            )
+
+            eff_reason = (reason or review.feedback or "REVIEWER_ESCALATE").strip()
+            comps = dict(uncertainty_components or {})
+            if "reviewer_uncertainty" not in comps and review.confidence is not None:
+                comps["reviewer_uncertainty"] = round(
+                    max(0.0, min(1.0, 1.0 - float(review.confidence))), 6
+                )
+            u_score = (
+                uncertainty_score
+                if uncertainty_score is not None
+                else comps.get("reviewer_uncertainty")
+            )
+            record = EscalationApprovalRecord(
+                request_id=self._derive_ure2_request_id(review, request_id, session_id, trial_id),
+                task_signature=self._derive_ure2_task_signature(
+                    review, task_signature, session_id, {"phase": "escalation"}
+                ),
+                selected_role=self.architect_role,
+                selected_model=self._resolve_ure2_model_name(executor_model_id),
+                alternatives_considered=tuple(alternatives_considered)
+                if alternatives_considered is not None
+                else (review.decision.value, "escalate"),
+                quality_score=float(review.score) if review.score is not None else None,
+                uncertainty_score=u_score,
+                uncertainty_components=comps,
+                trigger_reason=eff_reason,
+                approval_boundary=approval_boundary
+                or "escalate review decision for higher-tier or human adjudication; "
+                "no implicit auto-approval",
+                actor=actor or "system:review_service",
+                downstream_outcome=DownstreamOutcome.PENDING,
+                behavior_signature=behavior_signature,
+                metadata={
+                    "phase": "escalation",
+                    "subtask_id": review.subtask_id,
+                    "decision": review.decision.value,
+                    "session_id": str(session_id) if session_id is not None else None,
+                    "trial_id": trial_id,
+                },
+            )
+            persist_escalation_approval(store, record)
         return review
 
     # ── HG-2: conclusive vs. inconclusive verifier-disagreement rule ──────────
@@ -1822,12 +2068,22 @@ Rules:
         session_id: Any | None = None,
         trial_id: int | None = None,
         executor_model_id: str | None = None,
+        request_id: str | None = None,
+        task_signature: str | None = None,
+        alternatives_considered: Sequence[str] | None = None,
+        uncertainty_score: float | None = None,
+        uncertainty_components: Mapping[str, float] | None = None,
+        approval_boundary: str | None = None,
+        actor: str | None = None,
+        behavior_signature: str | None = None,
+        escalation_trace_store: Any | None = None,
     ) -> tuple[ArchitectReview, VerifierDisagreementResult]:
         """Apply the HG-2 conclusive vs. inconclusive verifier-disagreement rule.
 
         * Reviewer vs. CONCLUSIVE gate conflict -> ESCALATE (preserving / emitting
           the mechanical RD-3 ``fa_candidate`` / ``fr_candidate`` event and
-          optionally persisting a durable escalation via ``escalation_sink``).
+          optionally persisting a durable escalation via ``escalation_sink`` and/or
+          URE-2 ``escalation_trace_store``).
         * Reviewer vs. INCONCLUSIVE gate conflict -> STAYS WITH THE REVIEWER
           (no escalation, no ``fa_candidate`` / ``fr_candidate``; records a
           structured non-escalating disposition trace event).
@@ -1920,21 +2176,77 @@ Rules:
                 trial_id=trial_id,
             )
 
-            if escalation_sink is not None:
+            sink_subject = {
+                "subtask_id": review.subtask_id,
+                "report_id": report_id,
+                "original_decision": review.decision.value,
+                "disagreement_event": disagreement.disagreement_event,
+            }
+            sink_options = {
+                "rule": "HG-2",
+                "conflicting_conclusive_checks": [
+                    c.to_dict() for c in disagreement.conflicting_conclusive_checks
+                ],
+            }
+            store = (
+                escalation_trace_store
+                if escalation_trace_store is not None
+                else self._escalation_trace_store
+            )
+            from src.proactive_delegation.escalation_sink import EscalationSink
+
+            sink_wants_ure2 = (
+                isinstance(escalation_sink, EscalationSink)
+                and escalation_sink.approval_state_enabled
+            )
+            if store is not None or sink_wants_ure2:
+                from src.trace.escalation_state import build_hg2_escalation_record
+
+                hg2_record = build_hg2_escalation_record(
+                    request_id=self._derive_ure2_request_id(
+                        review, request_id, session_id, trial_id
+                    ),
+                    task_signature=self._derive_ure2_task_signature(
+                        review,
+                        task_signature,
+                        session_id,
+                        {"rule": "HG-2", "report_id": report_id},
+                    ),
+                    selected_role=self.architect_role,
+                    selected_model=self._resolve_ure2_model_name(executor_model_id),
+                    original_decision=review.decision.value,
+                    disagreement_dict=disagreement.to_dict(),
+                    trigger_reason=esc_reason,
+                    quality_score=float(review.score) if review.score is not None else None,
+                    reviewer_confidence=float(review.confidence)
+                    if review.confidence is not None
+                    else None,
+                    alternatives_considered=alternatives_considered,
+                    uncertainty_score=uncertainty_score,
+                    uncertainty_components=uncertainty_components,
+                    approval_boundary=approval_boundary,
+                    actor=actor or "system:review_service",
+                    behavior_signature=behavior_signature,
+                    report_id=report_id,
+                    subtask_id=review.subtask_id,
+                    extra_metadata={
+                        "session_id": str(session_id) if session_id is not None else None,
+                        "trial_id": trial_id,
+                    },
+                )
+                self._dispatch_ure2_escalation_sink_and_store(
+                    record=hg2_record,
+                    escalation_sink=escalation_sink,
+                    escalation_trace_store=store,
+                    sink_subject=sink_subject,
+                    sink_reason=esc_reason,
+                    sink_options=sink_options,
+                )
+            elif escalation_sink is not None:
                 escalation_sink.escalate(
-                    subject={
-                        "subtask_id": review.subtask_id,
-                        "report_id": report_id,
-                        "original_decision": review.decision.value,
-                        "disagreement_event": disagreement.disagreement_event,
-                    },
+                    subject=sink_subject,
                     reason=esc_reason,
-                    options={
-                        "rule": "HG-2",
-                        "conflicting_conclusive_checks": [
-                            c.to_dict() for c in disagreement.conflicting_conclusive_checks
-                        ],
-                    },
+                    options=sink_options,
                 )
             return adjusted, disagreement
 
@@ -1975,6 +2287,15 @@ Rules:
         session_id: Any | None = None,
         trial_id: int | None = None,
         executor_model_id: str | None = None,
+        request_id: str | None = None,
+        task_signature: str | None = None,
+        alternatives_considered: Sequence[str] | None = None,
+        uncertainty_score: float | None = None,
+        uncertainty_components: Mapping[str, float] | None = None,
+        approval_boundary: str | None = None,
+        actor: str | None = None,
+        behavior_signature: str | None = None,
+        escalation_trace_store: Any | None = None,
     ) -> tuple[ArchitectReview, ProtectedActionAssessment]:
         """Enforce the HG-3 protected-action gate aligned with ``SafetyGate``.
 
@@ -1983,12 +2304,63 @@ Rules:
         protected_branch_merges, db_migrations) cannot be silently auto-approved:
         without ``human_approved=True`` it is escalated to ``ReviewDecision.ESCALATE``
         with ``approved_output=None``, traced, and optionally persisted to
-        ``escalation_sink``.
+        ``escalation_sink`` and/or URE-2 ``escalation_trace_store``.
         """
         assessment, gate_result = evaluate_protected_action_gate(
             action_context, human_approved=human_approved
         )
+        store = (
+            escalation_trace_store
+            if escalation_trace_store is not None
+            else self._escalation_trace_store
+        )
         if gate_result is None:
+            if assessment.is_protected and human_approved and store is not None:
+                from src.trace.escalation_state import (
+                    DownstreamOutcome,
+                    build_hg3_escalation_record,
+                    persist_escalation_approval,
+                )
+                from src.trace.harness_schema import GovernanceLevel
+
+                approved_record = build_hg3_escalation_record(
+                    request_id=self._derive_ure2_request_id(
+                        review, request_id, session_id, trial_id
+                    ),
+                    task_signature=self._derive_ure2_task_signature(
+                        review,
+                        task_signature,
+                        session_id,
+                        {
+                            "rule": "HG-3",
+                            "matched_classes": list(assessment.matched_class_names),
+                        },
+                    ),
+                    selected_role=self.architect_role,
+                    selected_model=self._resolve_ure2_model_name(executor_model_id),
+                    original_decision=review.decision.value,
+                    protected_assessment_dict=assessment.to_dict(),
+                    trigger_reason=PROTECTED_ACTION_ESCALATION_REASON,
+                    quality_score=float(review.score) if review.score is not None else None,
+                    reviewer_confidence=float(review.confidence)
+                    if review.confidence is not None
+                    else None,
+                    alternatives_considered=alternatives_considered,
+                    uncertainty_score=uncertainty_score,
+                    uncertainty_components=uncertainty_components,
+                    approval_boundary=approval_boundary,
+                    actor=actor or "human",
+                    downstream_outcome=DownstreamOutcome.APPROVED,
+                    governance_level=GovernanceLevel.HUMAN_REVIEWED,
+                    behavior_signature=behavior_signature,
+                    subtask_id=review.subtask_id,
+                    extra_metadata={
+                        "human_approved": True,
+                        "session_id": str(session_id) if session_id is not None else None,
+                        "trial_id": trial_id,
+                    },
+                )
+                persist_escalation_approval(store, approved_record)
             return review, assessment
 
         adjusted = replace(
@@ -2016,19 +2388,73 @@ Rules:
             session_id=session_id,
             trial_id=trial_id,
         )
-        if escalation_sink is not None:
+        sink_subject = {
+            "subtask_id": review.subtask_id,
+            "original_decision": review.decision.value,
+            "matched_classes": list(assessment.matched_class_names),
+            "contract_digest": assessment.contract_digest,
+        }
+        sink_options = {
+            "rule": "HG-3",
+            "matches": [m.to_dict() for m in assessment.matches],
+        }
+        from src.proactive_delegation.escalation_sink import EscalationSink
+
+        sink_wants_ure2 = (
+            isinstance(escalation_sink, EscalationSink)
+            and escalation_sink.approval_state_enabled
+        )
+        if store is not None or sink_wants_ure2:
+            from src.trace.escalation_state import build_hg3_escalation_record
+
+            hg3_record = build_hg3_escalation_record(
+                request_id=self._derive_ure2_request_id(
+                    review, request_id, session_id, trial_id
+                ),
+                task_signature=self._derive_ure2_task_signature(
+                    review,
+                    task_signature,
+                    session_id,
+                    {
+                        "rule": "HG-3",
+                        "matched_classes": list(assessment.matched_class_names),
+                    },
+                ),
+                selected_role=self.architect_role,
+                selected_model=self._resolve_ure2_model_name(executor_model_id),
+                original_decision=review.decision.value,
+                protected_assessment_dict=assessment.to_dict(),
+                trigger_reason=PROTECTED_ACTION_ESCALATION_REASON,
+                quality_score=float(review.score) if review.score is not None else None,
+                reviewer_confidence=float(review.confidence)
+                if review.confidence is not None
+                else None,
+                alternatives_considered=alternatives_considered,
+                uncertainty_score=uncertainty_score,
+                uncertainty_components=uncertainty_components,
+                approval_boundary=approval_boundary,
+                actor=actor or "system:review_service",
+                behavior_signature=behavior_signature,
+                subtask_id=review.subtask_id,
+                extra_metadata={
+                    "human_approved": False,
+                    "session_id": str(session_id) if session_id is not None else None,
+                    "trial_id": trial_id,
+                },
+            )
+            self._dispatch_ure2_escalation_sink_and_store(
+                record=hg3_record,
+                escalation_sink=escalation_sink,
+                escalation_trace_store=store,
+                sink_subject=sink_subject,
+                sink_reason=PROTECTED_ACTION_ESCALATION_REASON,
+                sink_options=sink_options,
+            )
+        elif escalation_sink is not None:
             escalation_sink.escalate(
-                subject={
-                    "subtask_id": review.subtask_id,
-                    "original_decision": review.decision.value,
-                    "matched_classes": list(assessment.matched_class_names),
-                    "contract_digest": assessment.contract_digest,
-                },
+                subject=sink_subject,
                 reason=PROTECTED_ACTION_ESCALATION_REASON,
-                options={
-                    "rule": "HG-3",
-                    "matches": [m.to_dict() for m in assessment.matches],
-                },
+                options=sink_options,
             )
         return adjusted, assessment
 
@@ -2048,6 +2474,15 @@ Rules:
         human_approved: bool = False,
         use_verifier_disagreement_rule: bool = False,
         escalation_sink: Any | None = None,
+        request_id: str | None = None,
+        task_signature: str | None = None,
+        alternatives_considered: Sequence[str] | None = None,
+        uncertainty_score: float | None = None,
+        uncertainty_components: Mapping[str, float] | None = None,
+        approval_boundary: str | None = None,
+        actor: str | None = None,
+        behavior_signature: str | None = None,
+        escalation_trace_store: Any | None = None,
     ) -> dict[str, Any]:
         """Run the full SHADOW decision pipeline over a review (RD-3/5/8 + opt-in HG-2/HG-3).
 
@@ -2070,6 +2505,15 @@ Rules:
                 session_id=session_id,
                 trial_id=trial_id,
                 executor_model_id=executor_model_id,
+                request_id=request_id,
+                task_signature=task_signature,
+                alternatives_considered=alternatives_considered,
+                uncertainty_score=uncertainty_score,
+                uncertainty_components=uncertainty_components,
+                approval_boundary=approval_boundary,
+                actor=actor,
+                behavior_signature=behavior_signature,
+                escalation_trace_store=escalation_trace_store,
             )
             if protected_assessment.is_protected and not human_approved:
                 already_escalated = True
@@ -2084,6 +2528,15 @@ Rules:
                         session_id=session_id,
                         trial_id=trial_id,
                         executor_model_id=executor_model_id,
+                        request_id=request_id,
+                        task_signature=task_signature,
+                        alternatives_considered=alternatives_considered,
+                        uncertainty_score=uncertainty_score,
+                        uncertainty_components=uncertainty_components,
+                        approval_boundary=approval_boundary,
+                        actor=actor,
+                        behavior_signature=behavior_signature,
+                        escalation_trace_store=escalation_trace_store,
                     )
                     if disagreement_result.should_escalate:
                         already_escalated = True
@@ -2101,7 +2554,19 @@ Rules:
         )
         if r.decision == ReviewDecision.ESCALATE and not already_escalated:
             self.escalate(
-                r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,
+                r,
+                session_id=session_id,
+                trial_id=trial_id,
+                executor_model_id=executor_model_id,
+                request_id=request_id,
+                task_signature=task_signature,
+                alternatives_considered=alternatives_considered,
+                uncertainty_score=uncertainty_score,
+                uncertainty_components=uncertainty_components,
+                approval_boundary=approval_boundary,
+                actor=actor,
+                behavior_signature=behavior_signature,
+                escalation_trace_store=escalation_trace_store,
             )
         artifact = self.mark_reject_admissibility(
             r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,

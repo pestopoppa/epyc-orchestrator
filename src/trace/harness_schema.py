@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 # Bumped only on additive, backward-compatible schema changes.
-SCHEMA_VERSION = 2
+# v3 (URE-2): additive columns + audit-immutability trigger + query indices on approval_record.
+SCHEMA_VERSION = 3
 
 
 class GovernanceLevel:
@@ -144,7 +145,7 @@ class ApprovalRecord:
     task_signature: str | None = None
     selected_role: str | None = None
     selected_model: str | None = None
-    alternatives: list | str | None = None
+    alternatives: list | tuple | str | None = None
     quality_score: float | None = None
     uncertainty_score: float | None = None
     uncertainty_components: dict | str | None = None
@@ -153,6 +154,14 @@ class ApprovalRecord:
     actor: str | None = None
     downstream_outcome: str | None = None
     behavior_signature_id: int | None = None
+    behavior_signature: str | None = None
+    escalation_id: str | None = None
+    governance_level: str | None = None
+    metadata: dict | str | None = None
+    outcome_updated_ts_utc: str | None = None
+    outcome_actor: str | None = None
+    outcome_history: list | tuple | str | None = None
+    record_schema: str | None = None
     schema_version: int = SCHEMA_VERSION
     created_ts_utc: str = field(default_factory=_now_iso)
 
@@ -272,6 +281,14 @@ CREATE TABLE IF NOT EXISTS approval_record (
   actor TEXT,
   downstream_outcome TEXT,
   behavior_signature_id INTEGER,
+  behavior_signature TEXT,
+  escalation_id TEXT,
+  governance_level TEXT,
+  metadata_json TEXT,
+  outcome_updated_ts_utc TEXT,
+  outcome_actor TEXT,
+  outcome_history TEXT,
+  record_schema TEXT,
   schema_version INTEGER NOT NULL,
   created_ts_utc TEXT NOT NULL
 );
@@ -331,11 +348,67 @@ CREATE INDEX IF NOT EXISTS ws_state_id ON working_state(state_id);
 """
 
 
+_APPROVAL_RECORD_V3_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("behavior_signature", "TEXT"),
+    ("escalation_id", "TEXT"),
+    ("governance_level", "TEXT"),
+    ("metadata_json", "TEXT"),
+    ("outcome_updated_ts_utc", "TEXT"),
+    ("outcome_actor", "TEXT"),
+    ("outcome_history", "TEXT"),
+    ("record_schema", "TEXT"),
+)
+
+_APPROVAL_RECORD_V3_INDICES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS ar_behavior_sig ON approval_record(behavior_signature)",
+    "CREATE INDEX IF NOT EXISTS ar_behavior_sig_id ON approval_record(behavior_signature_id)",
+    "CREATE INDEX IF NOT EXISTS ar_actor ON approval_record(actor)",
+    "CREATE INDEX IF NOT EXISTS ar_escalation ON approval_record(escalation_id)",
+    "CREATE INDEX IF NOT EXISTS ar_outcome ON approval_record(downstream_outcome)",
+)
+
+# URE-2 audit-immutability guard: downstream outcome backfill may update ONLY
+# downstream_outcome, outcome_updated_ts_utc, outcome_actor, outcome_history,
+# and governance_level. All original decision-time audit fields are immutable.
+_APPROVAL_RECORD_IMMUTABLE_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS approval_record_immutable_audit
+BEFORE UPDATE ON approval_record
+WHEN
+  NEW.request_id IS NOT OLD.request_id OR
+  NEW.event_id IS NOT OLD.event_id OR
+  NEW.task_signature IS NOT OLD.task_signature OR
+  NEW.selected_role IS NOT OLD.selected_role OR
+  NEW.selected_model IS NOT OLD.selected_model OR
+  NEW.alternatives IS NOT OLD.alternatives OR
+  NEW.quality_score IS NOT OLD.quality_score OR
+  NEW.uncertainty_score IS NOT OLD.uncertainty_score OR
+  NEW.uncertainty_components IS NOT OLD.uncertainty_components OR
+  NEW.trigger_reason IS NOT OLD.trigger_reason OR
+  NEW.approval_boundary IS NOT OLD.approval_boundary OR
+  NEW.actor IS NOT OLD.actor OR
+  NEW.behavior_signature_id IS NOT OLD.behavior_signature_id OR
+  NEW.behavior_signature IS NOT OLD.behavior_signature OR
+  NEW.escalation_id IS NOT OLD.escalation_id OR
+  NEW.metadata_json IS NOT OLD.metadata_json OR
+  NEW.record_schema IS NOT OLD.record_schema OR
+  NEW.schema_version IS NOT OLD.schema_version OR
+  NEW.created_ts_utc IS NOT OLD.created_ts_utc
+BEGIN
+  SELECT RAISE(ABORT, 'approval_record audit fields are immutable');
+END;
+"""
+
+
 def ensure_harness_schema(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Create the harness/memory record tables if absent. Idempotent."""
     conn.executescript(_HARNESS_SCHEMA)
     _ensure_column(conn, "behavior_signature", "event_id", "INTEGER")
     conn.execute("CREATE INDEX IF NOT EXISTS bs_event ON behavior_signature(event_id)")
+    for col_name, col_type in _APPROVAL_RECORD_V3_COLUMNS:
+        _ensure_column(conn, "approval_record", col_name, col_type)
+    for idx_sql in _APPROVAL_RECORD_V3_INDICES:
+        conn.execute(idx_sql)
+    conn.execute(_APPROVAL_RECORD_IMMUTABLE_TRIGGER)
     conn.execute("INSERT INTO failure_case_fts(failure_case_fts) VALUES('rebuild')")
     conn.commit()
     return conn
@@ -344,7 +417,13 @@ def ensure_harness_schema(conn: sqlite3.Connection) -> sqlite3.Connection:
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, column_type: str) -> None:
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in columns:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "duplicate column" in msg or "readonly" in msg or "read-only" in msg:
+                return
+            raise
 
 
 # ─── insert helpers ─────────────────────────────────────────────────────────────
@@ -470,6 +549,8 @@ def insert_behavior_signature(conn: sqlite3.Connection, b: BehaviorSignature) ->
 
 
 def insert_approval_record(conn: sqlite3.Connection, a: ApprovalRecord) -> int:
+    if a.governance_level is not None and a.governance_level not in GovernanceLevel.ALL:
+        raise ValueError(f"invalid governance_level: {a.governance_level!r}")
     return _insert(
         conn,
         "approval_record",
@@ -488,6 +569,14 @@ def insert_approval_record(conn: sqlite3.Connection, a: ApprovalRecord) -> int:
             "actor",
             "downstream_outcome",
             "behavior_signature_id",
+            "behavior_signature",
+            "escalation_id",
+            "governance_level",
+            "metadata_json",
+            "outcome_updated_ts_utc",
+            "outcome_actor",
+            "outcome_history",
+            "record_schema",
             "schema_version",
             "created_ts_utc",
         ],
@@ -506,6 +595,14 @@ def insert_approval_record(conn: sqlite3.Connection, a: ApprovalRecord) -> int:
             a.actor,
             a.downstream_outcome,
             a.behavior_signature_id,
+            a.behavior_signature,
+            a.escalation_id,
+            a.governance_level,
+            _jdump(a.metadata),
+            a.outcome_updated_ts_utc,
+            a.outcome_actor,
+            _jdump(a.outcome_history),
+            a.record_schema,
             a.schema_version,
             a.created_ts_utc,
         ],

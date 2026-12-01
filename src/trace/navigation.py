@@ -234,6 +234,53 @@ def get_conversation(
     }
 
 
+def get_escalation_approvals(
+    *,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    request_id: str | None = None,
+    task_signature: str | None = None,
+    behavior_signature: str | None = None,
+    actor: str | None = None,
+    selected_role: str | None = None,
+    trigger_reason: str | None = None,
+    downstream_outcome: str | None = None,
+    escalation_id: str | None = None,
+    limit: int | None = 50,
+    offset: int = 0,
+    order: str = "desc",
+) -> list[dict[str, Any]]:
+    """Read-only navigation query over persisted URE-2 escalation/approval records."""
+
+    norm_offset = _require_nonnegative_int(offset, "offset")
+    norm_limit = None if limit is None else _require_nonnegative_int(limit, "limit")
+    if order not in ("asc", "desc"):
+        raise TraceNavigationError(f"order must be 'asc' or 'desc', got {order!r}")
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    from src.trace.escalation_state import query_escalation_approvals
+
+    conn = _connect_readonly(path)
+    try:
+        rows = query_escalation_approvals(
+            conn,
+            request_id=request_id,
+            task_signature=task_signature,
+            behavior_signature=behavior_signature,
+            actor=actor,
+            selected_role=selected_role,
+            trigger_reason=trigger_reason,
+            downstream_outcome=downstream_outcome,
+            escalation_id=escalation_id,
+            limit=norm_limit,
+            offset=norm_offset,
+            order=order,
+        )
+        return [rec.to_dict() for rec in rows]
+    finally:
+        conn.close()
+
+
 def read_file(
     path: Path | str,
     *,

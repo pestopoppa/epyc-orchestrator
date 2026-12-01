@@ -40,7 +40,8 @@ import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace as _dc_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -170,6 +171,8 @@ class EscalationSink:
         db_path: str | Path | None = None,
         *,
         conn: sqlite3.Connection | None = None,
+        trace_store: Any | None = None,
+        persist_approval_state: bool = False,
     ) -> None:
         if not _STORE_AVAILABLE:  # pragma: no cover - defensive
             raise EscalationError(
@@ -182,6 +185,41 @@ class EscalationSink:
             path = Path(db_path) if db_path is not None else Path(_TRACE_DEFAULT_DB_PATH)
             self._conn = ensure_schema(path)
         self._source = getattr(EventSource, "REVIEW_PLANE", "review_plane")
+        # URE-2 additive hook: inert by default unless trace_store is attached or
+        # persist_approval_state=True (or an explicit approval_record is passed).
+        self._trace_store = trace_store
+        self._persist_approval_state = bool(persist_approval_state)
+
+    @property
+    def trace_store(self) -> Any | None:
+        """Attached URE-2 :class:`EscalationTraceStore` (or None)."""
+        return self._trace_store
+
+    @property
+    def approval_state_enabled(self) -> bool:
+        """True when URE-2 harness-state persistence is enabled on this sink."""
+        return self._trace_store is not None or self._persist_approval_state
+
+    def attach_trace_store(self, trace_store: Any | None) -> None:
+        """Attach (or detach when ``None``) a URE-2 trace store to this sink."""
+        self._trace_store = trace_store
+
+    def _approval_target(self) -> Any:
+        return self._trace_store if self._trace_store is not None else self._conn
+
+    @staticmethod
+    def _default_approval_boundary(reason: str) -> str:
+        if reason == "PROTECTED_ACTION_GATE":
+            return (
+                "permit protected action only after explicit human adjudication; "
+                "silent auto-approve prohibited"
+            )
+        if reason in ("VERIFIER_DISAGREEMENT_CONCLUSIVE", "CONFLICTING_AUTHORITATIVE_EVIDENCE"):
+            return (
+                "adjudicate verifier-reviewer conflict before proceeding; "
+                "blocks silent auto-approve"
+            )
+        return f"adjudicate escalation ({reason}); permits no implicit execution until resolved"
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def close(self) -> None:
@@ -207,6 +245,19 @@ class EscalationSink:
         escalation_id: str | None = None,
         idempotency_key: str | None = None,
         cause_id: str | None = None,
+        approval_record: Any | None = None,
+        request_id: str | None = None,
+        task_signature: str | None = None,
+        selected_role: str | None = None,
+        selected_model: str | None = None,
+        alternatives_considered: Sequence[str] | None = None,
+        quality_score: float | None = None,
+        uncertainty_score: float | None = None,
+        uncertainty_components: Mapping[str, float] | None = None,
+        approval_boundary: str | None = None,
+        actor: str | None = None,
+        behavior_signature: str | None = None,
+        governance_level: str | None = None,
     ) -> str:
         """Raise an escalation; return its ``escalation_id``.
 
@@ -216,6 +267,12 @@ class EscalationSink:
         explicit ``escalation_id``) makes the call idempotent: re-raising the same
         key is a no-op that returns the existing id (append-only dedup — no
         duplicate CREATED event).
+
+        URE-2 additive hook: when ``trace_store`` is attached,
+        ``persist_approval_state=True``, or an explicit ``approval_record`` is
+        passed, also persists an :class:`EscalationApprovalRecord` into the
+        canonical trace store linked to this escalation's ``event_id`` and
+        ``escalation_id``. Default behavior without these opt-ins is unchanged.
         """
         if reason not in ESCALATION_REASONS:
             raise ValueError(
@@ -234,12 +291,13 @@ class EscalationSink:
             return esc_id
 
         subject_payload = subject if isinstance(subject, Mapping) else {"ref": str(subject)}
+        opts = dict(options or {})
         detail = {
             "escalation_id": esc_id,
             "event": ESCALATION_CREATED,
             "reason_code": reason,
             "subject": dict(subject_payload),
-            "options": dict(options or {}),
+            "options": opts,
             "cause_id": cause_id,
             "created_at": _now_iso(),
         }
@@ -254,12 +312,176 @@ class EscalationSink:
             detail_json=_canonical(detail),
         )
         upsert_events(self._conn, [ev])
+
+        if approval_record is not None or self.approval_state_enabled:
+            self._persist_ure2_approval_record(
+                esc_id=esc_id,
+                reason=reason,
+                subject_payload=subject_payload,
+                options=opts,
+                cause_id=cause_id,
+                approval_record=approval_record,
+                request_id=request_id,
+                task_signature=task_signature,
+                selected_role=selected_role,
+                selected_model=selected_model,
+                alternatives_considered=alternatives_considered,
+                quality_score=quality_score,
+                uncertainty_score=uncertainty_score,
+                uncertainty_components=uncertainty_components,
+                approval_boundary=approval_boundary,
+                actor=actor,
+                behavior_signature=behavior_signature,
+                governance_level=governance_level,
+            )
         return esc_id
+
+    def _persist_ure2_approval_record(
+        self,
+        *,
+        esc_id: str,
+        reason: str,
+        subject_payload: Mapping[str, Any],
+        options: Mapping[str, Any],
+        cause_id: str | None,
+        approval_record: Any | None,
+        request_id: str | None,
+        task_signature: str | None,
+        selected_role: str | None,
+        selected_model: str | None,
+        alternatives_considered: Sequence[str] | None,
+        quality_score: float | None,
+        uncertainty_score: float | None,
+        uncertainty_components: Mapping[str, float] | None,
+        approval_boundary: str | None,
+        actor: str | None,
+        behavior_signature: str | None,
+        governance_level: str | None,
+    ) -> Any:
+        from src.trace.escalation_state import (
+            DownstreamOutcome,
+            EscalationApprovalRecord,
+            persist_escalation_approval,
+        )
+        from src.trace.harness_schema import GovernanceLevel
+
+        created = self._created_row(esc_id)
+        event_id = int(created["id"]) if created is not None and created.get("id") else None
+
+        if isinstance(approval_record, EscalationApprovalRecord):
+            record = _dc_replace(
+                approval_record,
+                escalation_id=approval_record.escalation_id or esc_id,
+                event_id=approval_record.event_id or event_id,
+            )
+        else:
+            req_id = (
+                request_id
+                or (
+                    str(subject_payload["request_id"])
+                    if subject_payload.get("request_id")
+                    else None
+                )
+                or cause_id
+                or esc_id
+            )
+            task_sig = (
+                task_signature
+                or (
+                    str(subject_payload["task_signature"])
+                    if subject_payload.get("task_signature")
+                    else None
+                )
+                or hashlib.sha256(_canonical(dict(subject_payload)).encode("utf-8")).hexdigest()
+            )
+            sel_role = (
+                selected_role
+                or (
+                    str(subject_payload["selected_role"])
+                    if subject_payload.get("selected_role")
+                    else None
+                )
+                or "escalation_queue"
+            )
+            sel_model = selected_model or (
+                str(subject_payload["selected_model"])
+                if subject_payload.get("selected_model")
+                else None
+            )
+            alts_raw = (
+                alternatives_considered
+                if alternatives_considered is not None
+                else options.get("alternatives_considered") or options.get("alternatives") or ()
+            )
+            q_score = (
+                quality_score
+                if quality_score is not None
+                else options.get("quality_score")
+            )
+            u_score = (
+                uncertainty_score
+                if uncertainty_score is not None
+                else options.get("uncertainty_score")
+            )
+            u_comps = (
+                uncertainty_components
+                if uncertainty_components is not None
+                else options.get("uncertainty_components") or {}
+            )
+            boundary = (
+                approval_boundary
+                or (
+                    str(options["approval_boundary"])
+                    if options.get("approval_boundary")
+                    else None
+                )
+                or self._default_approval_boundary(reason)
+            )
+            rec_actor = (
+                actor
+                or (str(options["actor"]) if options.get("actor") else None)
+                or "system:escalation_sink"
+            )
+            beh_sig = behavior_signature or (
+                str(options["behavior_signature"])
+                if options.get("behavior_signature")
+                else None
+            )
+            gov = governance_level or GovernanceLevel.RAW
+            record = EscalationApprovalRecord(
+                request_id=req_id,
+                task_signature=task_sig,
+                selected_role=sel_role,
+                selected_model=sel_model,
+                alternatives_considered=tuple(alts_raw),
+                quality_score=q_score,
+                uncertainty_score=u_score,
+                uncertainty_components=dict(u_comps),
+                trigger_reason=reason,
+                approval_boundary=boundary,
+                actor=rec_actor,
+                downstream_outcome=DownstreamOutcome.PENDING,
+                behavior_signature=beh_sig,
+                event_id=event_id,
+                escalation_id=esc_id,
+                governance_level=gov,
+                metadata={
+                    "cause_id": cause_id,
+                    "subject": dict(subject_payload),
+                    "options": dict(options),
+                },
+            )
+        return persist_escalation_approval(self._approval_target(), record)
 
     def resolve(
         self,
         escalation_id: str,
         resolution: Mapping[str, Any] | str,
+        *,
+        actor: str | None = None,
+        downstream_outcome: str | None = None,
+        note: str | None = None,
+        governance_level: str | None = None,
     ) -> bool:
         """Move an open escalation to its terminal RESOLVED state.
 
@@ -269,6 +491,12 @@ class EscalationSink:
         Terminal-state-safe: raises :class:`EscalationNotFound` if the id is
         unknown and :class:`EscalationStateError` if it is already resolved (a
         terminal state is immutable — corrections must be a NEW escalation).
+
+        URE-2 additive hook: when a linked ``approval_record`` exists for this
+        ``escalation_id`` and URE-2 approval-state tracking is enabled (or an
+        explicit outcome/actor backfill argument is supplied), automatically
+        backfills ``downstream_outcome`` on the canonical trace-store record
+        while preserving immutability of all prior audit fields.
         """
         if self._created_row(escalation_id) is None:
             raise EscalationNotFound(escalation_id)
@@ -303,7 +531,104 @@ class EscalationSink:
             detail_json=_canonical(detail),
         )
         upsert_events(self._conn, [ev])
+
+        if self.approval_state_enabled or downstream_outcome is not None:
+            self._backfill_resolved_approval(
+                escalation_id=escalation_id,
+                code=code,
+                res=res,
+                actor=actor,
+                downstream_outcome=downstream_outcome,
+                note=note,
+                governance_level=governance_level,
+            )
         return True
+
+    def _backfill_resolved_approval(
+        self,
+        *,
+        escalation_id: str,
+        code: str,
+        res: Mapping[str, Any],
+        actor: str | None,
+        downstream_outcome: str | None,
+        note: str | None,
+        governance_level: str | None,
+    ) -> None:
+        from src.trace.escalation_state import (
+            RESOLUTION_CODE_TO_OUTCOME,
+            DownstreamOutcome,
+            query_escalation_approvals,
+            update_downstream_outcome as _update_outcome,
+        )
+        from src.trace.harness_schema import GovernanceLevel
+
+        target = self._approval_target()
+        matches = query_escalation_approvals(target, escalation_id=escalation_id, limit=1)
+        if not matches:
+            return
+        existing = matches[0]
+        if DownstreamOutcome.is_terminal(existing.downstream_outcome):
+            return
+        outcome = (
+            downstream_outcome
+            or (str(res["downstream_outcome"]) if res.get("downstream_outcome") else None)
+            or RESOLUTION_CODE_TO_OUTCOME.get(code, DownstreamOutcome.COMPLETED)
+        )
+        eff_actor = (
+            actor
+            or (str(res["actor"]) if res.get("actor") else None)
+            or ("human" if code == "RESOLVED_HUMAN" else "system:escalation_sink")
+        )
+        eff_note = note or (str(res["note"]) if res.get("note") else None)
+        eff_gov = governance_level
+        if eff_gov is None:
+            if code == "RESOLVED_HUMAN" or eff_actor.startswith("human"):
+                eff_gov = GovernanceLevel.HUMAN_REVIEWED
+            elif code == "RESOLVED_AUTOMATED":
+                eff_gov = GovernanceLevel.AUTO_VERIFIED
+        _update_outcome(
+            target,
+            existing.request_id,
+            outcome,
+            actor=eff_actor,
+            note=eff_note,
+            escalation_id=escalation_id,
+            governance_level=eff_gov,
+        )
+
+    def update_downstream_outcome(
+        self,
+        request_id: str,
+        downstream_outcome: str,
+        *,
+        actor: str | None = None,
+        note: str | None = None,
+        record_id: int | None = None,
+        escalation_id: str | None = None,
+        governance_level: str | None = None,
+        updated_ts_utc: str | None = None,
+    ) -> Any:
+        """Backfill ``downstream_outcome`` for a persisted URE-2 approval record."""
+        from src.trace.escalation_state import update_downstream_outcome as _update_outcome
+
+        return _update_outcome(
+            self._approval_target(),
+            request_id,
+            downstream_outcome,
+            actor=actor,
+            note=note,
+            record_id=record_id,
+            escalation_id=escalation_id,
+            governance_level=governance_level,
+            updated_ts_utc=updated_ts_utc,
+        )
+
+    def query_approval_records(self, **filters: Any) -> list[Any]:
+        """Query persisted URE-2 approval records via this sink's canonical trace store."""
+        from src.trace.escalation_state import query_escalation_approvals
+
+        return query_escalation_approvals(self._approval_target(), **filters)
 
     # ── read path ────────────────────────────────────────────────────────
     def get(self, escalation_id: str) -> dict[str, Any] | None:
