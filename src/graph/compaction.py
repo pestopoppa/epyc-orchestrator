@@ -395,7 +395,7 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
 
         ctx_file_path = _context_externalization_path(state, repl=getattr(ctx.deps, "repl", None))
         try:
-            with open(ctx_file_path, "w") as f:
+            with open(ctx_file_path, "w", encoding="utf-8", newline="") as f:
                 f.write(old_context)
         except Exception as exc:
             log.warning("Context externalization file write failed: %s", exc)
@@ -444,6 +444,15 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
                 f"- Externalized chars: {len(to_externalize)}\n"
             )
 
+        flags = _get_features()
+        if repl is not None and getattr(state, "history_log_path", ""):
+            from src.repl_environment.history_search import install
+
+            try:
+                install(repl, state)
+            except Exception as install_exc:
+                log.debug("history_search.install failed during compaction: %s", install_exc)
+
         state.context = (
             f"[Context Index (compaction #{state.compaction_count + 1})]\n"
             f"{index}\n\n"
@@ -451,14 +460,25 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
             f"{keep_verbatim}\n\n"
             f'Full context available: read_file("{ctx_file_path}")'
         )
-        if _get_features().compaction_failed_action_ledger is True:
+        if getattr(flags, "session_log_verbatim", False) is True:
+            from src.repl_environment.history_search import (
+                compaction_recovery_note,
+                recovery_pointer,
+            )
+
+            recovery_line = compaction_recovery_note(state, repl=repl)
+            if not recovery_line:
+                ext_bytes = len(to_externalize.encode("utf-8"))
+                recovery_line = (
+                    f"Context recovery: {recovery_pointer(str(ctx_file_path), 0, ext_bytes)}"
+                )
+            state.context = f"{state.context}\n{recovery_line}"
+
+        if getattr(flags, "compaction_failed_action_ledger", False) is True:
             # HAR-COMPACT-LEDGER-1: failed actions + pinned pointers survive byte-exact.
             state.context = apply_integrity(old_context, state.context)
 
         state.compaction_count += 1
-        if repl is not None and getattr(state, "history_log_path", ""):
-            from src.repl_environment.history_search import install
-            install(repl, state)
         state.last_compaction_turn = state.turns
         new_tokens = _estimate_context_tokens(ctx, state.context)
         tokens_saved = max(0, old_tokens - new_tokens)

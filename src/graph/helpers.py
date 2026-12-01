@@ -558,16 +558,138 @@ def _maybe_compress_for_escalation(prompt: str, state: "TaskState") -> str:
         return prompt
 
 
+def _resolve_cleared_block_recovery(
+    state: TaskState,
+    text: str,
+    blocks_to_clear: list[re.Match[str]],
+    *,
+    repl: Any = None,
+) -> dict[int, tuple[str, int, int]]:
+    """Resolve ``(verbatim_log_path, byte_offset, byte_length)`` for cleared tool blocks.
+
+    Active only when ``session_log_verbatim`` is enabled. Prefers exact recorded byte offsets
+    from ``state.history_turns`` in ``session.verbatim.md``; falls back to appending unrecorded
+    cleared blocks to ``session.verbatim.md`` only when a valid session log path is present and
+    (if ``repl`` is provided) owned by that REPL.
+    """
+    from src.features import features as _get_features
+
+    if getattr(_get_features(), "session_log_verbatim", False) is not True:
+        return {}
+
+    verbatim_path = getattr(state, "history_log_path", "") or ""
+    if not verbatim_path:
+        session_path = getattr(state, "session_log_path", "") or ""
+        if session_path:
+            verbatim_path = str(Path(session_path).with_name("session.verbatim.md"))
+    if not verbatim_path:
+        return {}
+
+    if repl is not None:
+        if getattr(repl, "task_id", None) != state.task_id:
+            return {}
+        expected_dir = getattr(repl, "_session_artifact_dir", None)
+        if expected_dir is None or os.path.dirname(os.path.abspath(verbatim_path)) != os.path.abspath(expected_dir):
+            return {}
+
+    raw_bytes: bytes | None = None
+    try:
+        if os.path.isfile(verbatim_path):
+            raw_bytes = Path(verbatim_path).read_bytes()
+    except OSError:
+        raw_bytes = None
+
+    resolved: dict[int, tuple[str, int, int]] = {}
+    turns = getattr(state, "history_turns", None) or ()
+
+    # Strategy 1: exact match against a recorded turn output in session.verbatim.md.
+    if raw_bytes is not None:
+        for turn in reversed(turns):
+            if turn.get("output") == text and "output_byte_offset" in turn:
+                base_byte_off = int(turn["output_byte_offset"])
+                for idx, match in enumerate(blocks_to_clear):
+                    old_block = match.group(0)
+                    old_bytes = old_block.encode("utf-8")
+                    byte_off = base_byte_off + len(text[: match.start()].encode("utf-8"))
+                    if raw_bytes[byte_off : byte_off + len(old_bytes)] == old_bytes:
+                        resolved[idx] = (verbatim_path, byte_off, len(old_bytes))
+                break
+
+    # Strategy 2: per-block lookup across recorded turns when last_output differs from a single turn.
+    if raw_bytes is not None and len(resolved) < len(blocks_to_clear):
+        claimed: set[int] = {off for _, off, _ in resolved.values()}
+        for idx, match in enumerate(blocks_to_clear):
+            if idx in resolved:
+                continue
+            old_block = match.group(0)
+            old_bytes = old_block.encode("utf-8")
+            for turn in reversed(turns):
+                t_out = turn.get("output") or ""
+                if "output_byte_offset" not in turn or old_block not in t_out:
+                    continue
+                t_base = int(turn["output_byte_offset"])
+                search_from = 0
+                found_off: int | None = None
+                while True:
+                    pos = t_out.find(old_block, search_from)
+                    if pos < 0:
+                        break
+                    cand = t_base + len(t_out[:pos].encode("utf-8"))
+                    if raw_bytes[cand : cand + len(old_bytes)] == old_bytes:
+                        if cand not in claimed:
+                            found_off = cand
+                            break
+                        if found_off is None:
+                            found_off = cand
+                    search_from = pos + 1
+                if found_off is not None:
+                    claimed.add(found_off)
+                    resolved[idx] = (verbatim_path, found_off, len(old_bytes))
+                    break
+
+    # Strategy 3: append any still-unrecorded cleared block verbatim to session.verbatim.md.
+    if len(resolved) < len(blocks_to_clear):
+        try:
+            vpath = Path(verbatim_path)
+            vpath.parent.mkdir(parents=True, exist_ok=True)
+            for idx, match in enumerate(blocks_to_clear):
+                if idx in resolved:
+                    continue
+                old_block = match.group(0)
+                old_bytes = old_block.encode("utf-8")
+                prefix = f"\n[Cleared Tool Result turn={state.turns}]\nOutput:\n"
+                suffix = "\n"
+                existing_bytes = vpath.read_bytes() if vpath.exists() else b""
+                byte_off = len(existing_bytes) + len(prefix.encode("utf-8"))
+                chunk = prefix + old_block + suffix
+                with vpath.open("a", encoding="utf-8", newline="") as stream:
+                    stream.write(chunk)
+                state.history_log_path = verbatim_path
+                state.history_log_chars = len(existing_bytes.decode("utf-8", errors="replace")) + len(chunk)
+                resolved[idx] = (verbatim_path, byte_off, len(old_bytes))
+        except OSError as exc:
+            log.debug("Cleared tool result verbatim append failed: %s", exc)
+
+    if resolved and repl is not None:
+        register = getattr(repl, "_register_session_artifact", None)
+        if not (callable(register) and register(verbatim_path, state.task_id)):
+            return {}
+
+    return resolved
+
+
 def _clear_stale_tool_outputs(
     state: TaskState,
     keep_recent: int = 2,
     context_ratio_trigger: float = 0.4,
     max_context_tokens: int = 0,
+    repl: Any = None,
 ) -> int:
     """Strip old <<<TOOL_OUTPUT>>>...<<<END_TOOL_OUTPUT>>> blocks from last_output.
 
     Keeps the last ``keep_recent`` blocks verbatim, replaces older ones
-    with ``[Tool result cleared]`` placeholders.
+    with ``[Tool result cleared]`` placeholders (carrying a verbatim-log ``peek``
+    byte-offset recovery pointer when ``session_log_verbatim`` is enabled).
 
     Args:
         state: Current task state (modifies ``state.last_output`` in place).
@@ -576,6 +698,7 @@ def _clear_stale_tool_outputs(
             of ``max_context_tokens``.  Set to 0 to always clear.
         max_context_tokens: Model's max context size in tokens.  When 0,
             uses a char-count heuristic (12000 chars ≈ 3000 tokens).
+        repl: Optional owning REPLEnvironment for artifact capability registration.
 
     Returns:
         Estimated tokens freed by clearing.
@@ -609,14 +732,23 @@ def _clear_stale_tool_outputs(
 
     # Replace older blocks (all except last keep_recent)
     blocks_to_clear = matches[: -keep_recent] if keep_recent > 0 else matches
+    recovery = _resolve_cleared_block_recovery(state, text, blocks_to_clear, repl=repl)
+    if recovery:
+        from src.repl_environment.history_search import recovery_pointer
     tokens_freed = 0
 
     # Build replacement from end to start to preserve offsets
     new_text = text
-    for match in reversed(blocks_to_clear):
+    for idx in range(len(blocks_to_clear) - 1, -1, -1):
+        match = blocks_to_clear[idx]
         old_block = match.group(0)
         tokens_freed += len(old_block) // 4
-        new_text = new_text[: match.start()] + "[Tool result cleared]" + new_text[match.end() :]
+        if idx in recovery:
+            vpath, byte_off, byte_len = recovery[idx]
+            placeholder = f"[Tool result cleared; recover: {recovery_pointer(vpath, byte_off, byte_len)}]"
+        else:
+            placeholder = "[Tool result cleared]"
+        new_text = new_text[: match.start()] + placeholder + new_text[match.end() :]
 
     state.last_output = new_text
     return tokens_freed
@@ -1441,6 +1573,14 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     # Clear stale tool outputs before compaction (C3)
     tool_tokens_freed = _clear_stale_tool_outputs(state)
     if tool_tokens_freed > 0:
+        if (
+            deps.repl is not None
+            and getattr(_get_features(), "session_log_verbatim", False) is True
+            and state.history_log_path
+        ):
+            _reg = getattr(deps.repl, "_register_session_artifact", None)
+            if callable(_reg):
+                _reg(state.history_log_path, state.task_id)
         log.info("Cleared stale tool outputs: ~%d tokens freed", tool_tokens_freed)
 
     # UFH14-B1 F2: past the wall-time answer point, this turn demands FINAL now

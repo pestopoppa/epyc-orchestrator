@@ -108,10 +108,20 @@ def pinned_block(state: Any, turns: list[dict]) -> str:
     return 'Pinned pointers (always restored): ' + '; '.join(f'T{i}: {unfold_call(state, i)}' for i in ids)
 
 
-def render(state: Any, arm: str, tail_turns: list[dict], turn_text: Callable[[dict], str]) -> str:
+def render(
+    state: Any,
+    arm: str,
+    tail_turns: list[dict],
+    turn_text: Callable[[dict], str],
+    *,
+    recovery_note: str = '',
+) -> str:
     """The folded history: header, catalog of every turn before the tail, pinned pointers (compressor arm), tail."""
     older = state.history_turns[:state.history_tail_start]
-    parts = [CATALOG_HEADER, state.history_digest_catalog]
+    parts = [CATALOG_HEADER]
+    if recovery_note:
+        parts.append(recovery_note)
+    parts.append(state.history_digest_catalog)
     if arm == 'digest_unfold_compressor':
         pinned = pinned_block(state, older)
         if pinned:

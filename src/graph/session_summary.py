@@ -436,7 +436,9 @@ async def _refresh_two_level_summary(state: TaskState, deps: TaskDeps) -> None:
 def _session_log_prompt_block(state: TaskState, *, repl=None, count_tokens=None) -> str:
     """Return session log block for prompt injection. Empty if not available."""
     from src.features import features as _features
-    if _features().context_arm_ab is True:
+
+    flags = _features()
+    if getattr(flags, "context_arm_ab", False) is True:
         from src.graph.context_arm_ab import render
         return render(state, repl, count_tokens)
     if not state.session_summary_cache:
@@ -455,4 +457,10 @@ def _session_log_prompt_block(state: TaskState, *, repl=None, count_tokens=None)
               and os.path.abspath(state.session_log_path) == os.path.abspath(repl._session_artifact_dir / "session.md")
               and register(state.session_log_path, state.task_id)):
             parts.append(f'Full log: peek(99999, file_path="{state.session_log_path}")')
+    if getattr(flags, "session_log_verbatim", False) is True:
+        from src.repl_environment.history_search import compaction_recovery_note
+
+        note = compaction_recovery_note(state, repl=repl)
+        if note:
+            parts.append(note)
     return "\n".join(parts)

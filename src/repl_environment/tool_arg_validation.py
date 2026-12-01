@@ -110,11 +110,12 @@ class ToolSpec:
 
 
 _PEEK_N = I(-50_000_000, 50_000_000, coerce=True)
+_PEEK_N_OPT = I(-50_000_000, 50_000_000, optional=True, coerce=True)
 
 #: Tools that already validate through ``idempotent_write(types=...)`` (file_write_safe,
 #: log_append, prepare_patch, apply_approved_patch, reject_patch) are intentionally absent.
 TOOL_SPECS: dict[str, ToolSpec] = {
-    "peek": ToolSpec({"n": _PEEK_N, "file_path": P(True), "offset": _PEEK_N}),
+    "peek": ToolSpec({"n": _PEEK_N, "file_path": P(True), "offset": _PEEK_N, "length": _PEEK_N_OPT}),
     "read_file": ToolSpec({"path": P()}),
     "grep": ToolSpec({"pattern": S(QUERY_CAP), "file_path": P(True), "context_lines": I(0, 1000)}, ret="list"),
     "FINAL_VAR": ToolSpec({"var_name": ID()}),

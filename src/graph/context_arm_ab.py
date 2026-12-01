@@ -609,6 +609,15 @@ def _tail_start(turns: list[dict], budget: int, count_tokens) -> int:
     return start
 
 
+def _boundary_byte_length(state: Any) -> int | None:
+    """Return exact UTF-8 byte end through the last boundary turn (prefix-stable across post-boundary turns)."""
+    turns = getattr(state, 'history_turns', None) or ()
+    idx = int(getattr(state, 'history_boundary_index', 0) or 0)
+    if 0 < idx <= len(turns) and 'turn_byte_end' in turns[idx - 1]:
+        return int(turns[idx - 1]['turn_byte_end'])
+    return None
+
+
 def render(state: Any, repl: Any = None, count_tokens=None) -> str:
     arm, budget, fraction, _ = settings()
     if not arm:
@@ -628,8 +637,18 @@ def render(state: Any, repl: Any = None, count_tokens=None) -> str:
         full_text = _read_verbatim_log(state)
         cursor = int(getattr(state, 'history_frozen_cursor', 0) or 0)
         return frozen_prefix(state) + full_text[cursor:]
+    from src.repl_environment.history_search import compaction_recovery_note, is_registered
+
+    grep_registered = is_registered(repl)
+    recovery_note = (
+        compaction_recovery_note(state, repl=repl, byte_length=_boundary_byte_length(state))
+        if grep_registered
+        else ''
+    )
     if arm in DIGEST_ARMS:
-        return _digest_render(state, arm, turns[state.history_tail_start:], _turn_text)
+        return _digest_render(
+            state, arm, turns[state.history_tail_start:], _turn_text, recovery_note=recovery_note,
+        )
     if arm in {'summary_only', 'summary_pointer', 'pointer_only', 'persistence_floor'}:
         tail = state.history_tail_start
         parts = []
@@ -641,14 +660,21 @@ def render(state: Any, repl: Any = None, count_tokens=None) -> str:
             parts.append('Full log: ' + _pointer(state))
         if arm == 'pointer_only':
             parts.append(CONTINUATION)
+        if arm in {'summary_pointer', 'pointer_only'} and recovery_note:
+            parts.append(recovery_note)
         parts.extend(_turn_text(t) for t in turns[tail:])
         return '\n'.join(parts)
     # Pruning is frozen at the most recent boundary; later turns remain verbatim.
     outputs = state.history_pruned_outputs + [t['output'] for t in turns[len(state.history_pruned_outputs):]]
-    return '\n'.join(_turn_text(t, output=o) for t, o in zip(turns, outputs))
+    rendered_turns = '\n'.join(_turn_text(t, output=o) for t, o in zip(turns, outputs))
+    return f'{recovery_note}\n{rendered_turns}' if recovery_note else rendered_turns
 
 
 def _prune_at_boundary(state: Any, budget: int, fraction: float, count_tokens) -> list[str]:
+    from src.repl_environment.history_search import recovery_pointer
+    from src.repl_environment.trace_navigation_tools import enabled as _nav_enabled
+
+    include_byte_pointer = _nav_enabled() and bool(getattr(state, 'history_log_path', ''))
     turns = state.history_turns
     old = state.history_pruned_outputs
     outputs = [old[i] if i < len(old) else t['output'] for i, t in enumerate(turns)]
@@ -656,17 +682,26 @@ def _prune_at_boundary(state: Any, budget: int, fraction: float, count_tokens) -
         original = t['output']
         if outputs[i] == original and len(original) > 4000:
             omitted = len(original) - 3000
-            outputs[i] = (original[:1500] +
-                f'\n[... exact span: {_pointer(state, t["output_char_offset"] + 1500, omitted)}]\n' +
-                original[-1500:])
+            pointer_text = _pointer(state, t['output_char_offset'] + 1500, omitted)
+            if include_byte_pointer and 'output_byte_offset' in t:
+                mid_byte_offset = int(t['output_byte_offset']) + len(original[:1500].encode('utf-8'))
+                mid_byte_length = len(original[1500:-1500].encode('utf-8'))
+                pointer_text += (
+                    f' | bytes: {recovery_pointer(state.history_log_path, mid_byte_offset, mid_byte_length)}'
+                )
+            outputs[i] = original[:1500] + f'\n[... exact span: {pointer_text}]\n' + original[-1500:]
     def result() -> str:
         return '\n'.join(_turn_text(t, output=o) for t, o in zip(turns, outputs))
     for i, t in enumerate(turns[:-3]):
         if count_tokens(result()) < int(budget * fraction):
             break
         if t['output']:
-            outputs[i] = (f'[Old tool result content cleared; full text: '
-                          f'{_pointer(state, t["output_char_offset"], len(t["output"]))}]')
+            pointer_text = _pointer(state, t['output_char_offset'], len(t['output']))
+            if include_byte_pointer and 'output_byte_offset' in t and 'output_byte_length' in t:
+                pointer_text += (
+                    f' | bytes: {recovery_pointer(state.history_log_path, t["output_byte_offset"], t["output_byte_length"])}'
+                )
+            outputs[i] = f'[Old tool result content cleared; full text: {pointer_text}]'
     return outputs
 
 

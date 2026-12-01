@@ -177,25 +177,112 @@ class _FileExplorationMixin:
         except (OSError, ValueError):
             raise
 
-    def _peek(self, n: int = 500, file_path: str | None = None, offset: int = 0) -> str:
-        """Return n characters of context or file, starting at ``offset``.
+    def _read_registered_artifact_bytes(self, path: str, length: int, offset: int) -> str:
+        """Read an exact UTF-8 byte span from a registered inode, without following symlinks."""
+        import stat
+
+        from src.repl_environment.knowledge_fence import check_path
+
+        absolute = os.path.abspath(path)
+        parent, parent_dev, parent_ino, file_dev, file_ino = self._session_read_artifacts[absolute]
+        denial = check_path(absolute)
+        if denial is not None:
+            raise PermissionError(denial)
+        try:
+            parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                current_parent = os.fstat(parent_fd)
+                if (current_parent.st_dev, current_parent.st_ino) != (parent_dev, parent_ino):
+                    raise PermissionError("session artifact directory changed")
+                fd = os.open(os.path.basename(absolute), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+            with os.fdopen(fd, "rb") as handle:
+                current = os.fstat(handle.fileno())
+                if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (file_dev, file_ino):
+                    raise PermissionError("session artifact changed")
+                start = max(0, current.st_size + offset) if offset < 0 else offset
+                handle.seek(start)
+                raw = handle.read() if length < 0 else handle.read(length)
+                return raw.decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            raise
+
+    def _peek(
+        self,
+        n: int = 500,
+        file_path: str | None = None,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> str:
+        """Return n characters (or ``length`` UTF-8 bytes) of context or file, starting at ``offset``.
 
         Args:
-            n: Number of characters to return (default 500).
+            n: Number of characters to return (default 500) when ``length`` is None.
             file_path: Optional file path to read from instead of context.
-            offset: Character offset to start from (default 0 = the start; a
-                negative value counts back from the end). Together with ``n``
-                this pages through a file exactly, e.g. a spilled tool output.
+            offset: Character offset when ``length`` is None, or UTF-8 byte offset when
+                ``length`` is provided (default 0 = the start; a negative value counts
+                back from the end).
+            length: Optional UTF-8 byte length. When provided, ``offset`` and ``length``
+                address exact UTF-8 byte spans for lossless recovery pointers.
 
         Returns:
-            Up to n characters of the context or file from ``offset``.
+            Up to n characters (or ``length`` decoded UTF-8 bytes) from ``offset``.
         """
         self._increment_exploration()
         try:
             n = int(n)
             offset = int(offset)
+            byte_len = None if length is None else int(length)
         except (TypeError, ValueError):
-            return f"[ERROR: peek(n, file_path=None, offset=0) needs integer n/offset, got n={n!r}, offset={offset!r}]"
+            return (
+                f"[ERROR: peek(n, file_path=None, offset=0, length=None) needs integer n/offset/length, "
+                f"got n={n!r}, offset={offset!r}, length={length!r}]"
+            )
+
+        if byte_len is not None:
+            if file_path is not None:
+                if os.path.abspath(file_path) in getattr(self, "_session_read_artifacts", {}):
+                    try:
+                        result = self._read_registered_artifact_bytes(file_path, byte_len, offset)
+                    except (OSError, ValueError) as exc:
+                        return f"[ERROR: {type(exc).__name__}: {exc}]"
+                    event = {"file_path": file_path, "offset": offset, "length": byte_len}
+                    self._exploration_log.add_event("peek", event, result)
+                    self._track_research("peek", f"offset={offset}, length={byte_len}, file={file_path}", result)
+                    return result
+                is_valid, error = self._validate_file_path(file_path)
+                if not is_valid:
+                    return f"[ERROR: {error}]"
+                try:
+                    from src.repl_environment.exploration_core import read_file_page_bytes
+
+                    root, resolved = _explicit_exploration_root(self, file_path)
+                    result = read_file_page_bytes(root, resolved, byte_len, offset, max_bytes=None)
+                    event = {"file_path": file_path, "offset": offset, "length": byte_len}
+                    self._exploration_log.add_event("peek", event, result)
+                    self._track_research("peek", f"offset={offset}, length={byte_len}, file={file_path}", result)
+                    return result
+                except FileNotFoundError:
+                    return f"[ERROR: File not found: {file_path}]"
+                except Exception as e:
+                    logger.debug("peek failed", exc_info=True)
+                    return f"[ERROR: {type(e).__name__}: {e}]"
+            bundle = getattr(self, "_context_bundle", None)
+            if bundle is not None:
+                try:
+                    return bundle.page(byte_len, offset, op="peek")
+                except Exception as e:
+                    return f"[ERROR: {e}]"
+            raw_ctx = self.context.encode("utf-8")
+            start = max(0, len(raw_ctx) + offset) if offset < 0 else min(offset, len(raw_ctx))
+            sliced = raw_ctx[start:] if byte_len < 0 else raw_ctx[start:start + byte_len]
+            result = sliced.decode("utf-8", errors="replace")
+            event = {"offset": offset, "length": byte_len}
+            self._exploration_log.add_event("peek", event, result)
+            self._track_research("peek", f"offset={offset}, length={byte_len}", result)
+            return result
 
         if file_path is not None:
             if os.path.abspath(file_path) in getattr(self, "_session_read_artifacts", {}):

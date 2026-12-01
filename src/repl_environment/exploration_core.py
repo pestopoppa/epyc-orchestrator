@@ -135,6 +135,46 @@ def read_file_page(
     return text[start:] if n < 0 else text[start:start + n]
 
 
+def read_file_page_bytes(
+    root: str | os.PathLike[str],
+    path: str | os.PathLike[str],
+    length: int,
+    offset: int = 0,
+    *,
+    max_bytes: int | None = MAX_FILE_BYTES,
+) -> str:
+    """Read an exact UTF-8 byte span ``[offset : offset + length]`` from an explicit-root file."""
+    real = resolve_in_root(root, path)
+    if os.path.isdir(real):
+        raise IsADirectoryError(os.fspath(path))
+    length = int(length)
+    offset = int(offset)
+    if max_bytes is None:
+        with open(real, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            start = max(0, size + offset) if offset < 0 else offset
+            handle.seek(start)
+            raw = handle.read() if length < 0 else handle.read(length)
+        return raw.decode("utf-8", errors="replace")
+    fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ExplorationError("bounded exploration requires a regular file")
+        if before.st_size > max_bytes:
+            raise ExplorationError(f"file exceeds {max_bytes} byte exploration limit")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            start = max(0, before.st_size + offset) if offset < 0 else offset
+            handle.seek(start)
+            raw = handle.read(max_bytes + 1) if length < 0 else handle.read(min(length, max_bytes + 1))
+        after = os.fstat(fd)
+        if len(raw) > max_bytes or after.st_size > max_bytes or after.st_size != before.st_size:
+            raise ExplorationError(f"file exceeds or changed beyond {max_bytes} byte exploration limit")
+    finally:
+        os.close(fd)
+    return raw.decode("utf-8", errors="replace")
+
+
 def grep_file(
     root: str | os.PathLike[str], path: str | os.PathLike[str], pattern: str,
     *, context_lines: int = 2, max_hits: int | None = GREP_MAX_HITS,

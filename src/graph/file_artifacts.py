@@ -101,6 +101,31 @@ def _note_trajectory_spill(state: TaskState, spill_path: str, text: str, label: 
         pass
 
 
+def _verbatim_span_origin(
+    text: str, label: str, state: TaskState, *, repl=None,
+) -> tuple[str, int] | None:
+    """Return ``(history_log_path, output_byte_offset)`` if *text* matches a recorded verbatim turn."""
+    if label != "output":
+        return None
+    from src.repl_environment.history_search import can_advertise_verbatim_log
+
+    if not can_advertise_verbatim_log(state, repl):
+        return None
+    turns = getattr(state, "history_turns", None) or ()
+    text_bytes = text.encode("utf-8")
+    try:
+        with open(state.history_log_path, "rb") as handle:
+            raw_bytes = handle.read()
+    except OSError:
+        return None
+    for turn in reversed(turns):
+        if turn.get("output") == text and "output_byte_offset" in turn:
+            base_off = int(turn["output_byte_offset"])
+            if raw_bytes[base_off : base_off + len(text_bytes)] == text_bytes:
+                return state.history_log_path, base_off
+    return None
+
+
 def _spill_if_truncated(
     text: str, max_chars: int, label: str, state: TaskState, *, repl=None,
 ) -> str:
@@ -109,15 +134,18 @@ def _spill_if_truncated(
     The full text is spilled to a content-addressed file. The excerpt keeps the
     head AND the tail (failure evidence usually lives at the end of a log), and
     the marker between them is an executable ``peek(n, file_path=..., offset=k)``
-    call that returns exactly the omitted span. The whole result fits within
-    *max_chars* whenever *max_chars* leaves room for the marker, so a downstream
-    truncation cannot clip the pointer.
+    call (or byte-addressed ``peek(file_path=..., offset=b, length=l)`` into the
+    verbatim log / spill artifact when ``session_log_verbatim`` is enabled) that
+    returns exactly the omitted span. The whole result fits within *max_chars*
+    whenever *max_chars* leaves room for the marker, so a downstream truncation
+    cannot clip the pointer.
     """
     if len(text) <= max_chars:
         return text
     from src.features import features
 
-    if not features().output_spill_to_file:
+    flags = features()
+    if not flags.output_spill_to_file:
         return text
     spill_path = _spill_file_path(text, label, state, repl=repl)
     try:
@@ -126,6 +154,33 @@ def _spill_if_truncated(
         if callable(register):
             register(spill_path, state.task_id)
         _note_trajectory_spill(state, spill_path, text, label)
+
+        if getattr(flags, "session_log_verbatim", False) is True:
+            from src.repl_environment.history_search import recovery_pointer
+
+            origin = _verbatim_span_origin(text, label, state, repl=repl)
+            target_path, base_byte_offset = origin if origin is not None else (spill_path, 0)
+            total_text_bytes = len(text.encode("utf-8"))
+
+            def _byte_marker(omitted: int, byte_offset: int, byte_length: int) -> str:
+                return (
+                    f"\n[... {omitted} of {len(text)} chars truncated; exact {label} span: "
+                    f"{recovery_pointer(target_path, byte_offset, byte_length)}]\n"
+                )
+
+            reserve = len(
+                _byte_marker(len(text), base_byte_offset + total_text_bytes, total_text_bytes)
+            )
+            body = max(_SPILL_MIN_BODY, max_chars - reserve)
+            body = min(body, len(text) - 1)
+            tail_len = body // 4
+            head_len = body - tail_len
+            tail_start = len(text) - tail_len
+            omitted = tail_start - head_len
+            tail = text[tail_start:] if tail_len else ""
+            span_byte_offset = base_byte_offset + len(text[:head_len].encode("utf-8"))
+            span_byte_length = len(text[head_len:tail_start].encode("utf-8"))
+            return text[:head_len] + _byte_marker(omitted, span_byte_offset, span_byte_length) + tail
 
         def _marker(omitted: int, start: int) -> str:
             return (

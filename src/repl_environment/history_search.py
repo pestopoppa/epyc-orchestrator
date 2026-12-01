@@ -3,12 +3,84 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import time
 
 import regex
 
 LIMIT = 6000
 TIMEOUT = 10.0
+
+
+def is_registered(env) -> bool:
+    """Return True iff ``grep_history`` is registered on the active REPL/tool surface."""
+    if env is None:
+        return False
+    repl_globals = getattr(env, '_globals', None)
+    if isinstance(repl_globals, dict) and 'grep_history' in repl_globals:
+        return True
+    registry = getattr(env, 'tool_registry', None)
+    tools = getattr(registry, '_tools', None)
+    return isinstance(tools, dict) and 'grep_history' in tools
+
+
+def recovery_pointer(path: str, byte_offset: int, byte_length: int) -> str:
+    """Return an executable byte-addressed REPL ``peek()`` recovery pointer."""
+    return (
+        f'peek(file_path={json.dumps(str(path))}, '
+        f'offset={int(byte_offset)}, length={int(byte_length)})'
+    )
+
+
+def verbatim_log_byte_length(state) -> int | None:
+    """Return the exact UTF-8 byte length of ``state.history_log_path``, if available."""
+    path = getattr(state, 'history_log_path', '') or ''
+    if not path:
+        return None
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        pass
+    turns = getattr(state, 'history_turns', None) or ()
+    if turns and 'turn_byte_end' in turns[-1]:
+        return int(turns[-1]['turn_byte_end'])
+    return None
+
+
+def can_advertise_verbatim_log(state, repl=None) -> bool:
+    """Return True iff ``state.history_log_path`` exists and is owned by ``repl`` (if provided)."""
+    path = getattr(state, 'history_log_path', '') or ''
+    if not path:
+        return False
+    if repl is None:
+        try:
+            return os.path.isfile(path)
+        except OSError:
+            return False
+    if getattr(repl, 'task_id', None) != getattr(state, 'task_id', None):
+        return False
+    register = getattr(repl, '_register_session_artifact', None)
+    return callable(register) and bool(register(path, state.task_id))
+
+
+def compaction_recovery_note(
+    state,
+    repl=None,
+    *,
+    byte_offset: int = 0,
+    byte_length: int | None = None,
+) -> str:
+    """Format a verbatim recovery pointer line, mentioning ``grep_history`` only when registered."""
+    if not can_advertise_verbatim_log(state, repl):
+        return ''
+    length = verbatim_log_byte_length(state) if byte_length is None else int(byte_length)
+    if length is None:
+        return ''
+    pointer = recovery_pointer(state.history_log_path, byte_offset, length)
+    if is_registered(repl):
+        return f'Verbatim history recovery: {pointer} or search with grep_history(pattern)'
+    return f'Verbatim history recovery: {pointer}'
 
 
 def search(env, pattern, context_lines=0, offset=0, count=False, page_size=10):
