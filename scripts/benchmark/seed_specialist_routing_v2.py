@@ -101,7 +101,7 @@ from seeding_types import (  # noqa: E402, F401
     VISION_ROLES,
     state,
 )
-from seeding_types import (  # noqa: E402 (additional imports for 3-way routing)
+from seeding_types import (  # noqa: E402, F401 (re-exports for 3-way routing)
     ACTION_ARCHITECT,
     ACTION_SELF_DIRECT,
     ACTION_SELF_REPL,
@@ -279,6 +279,13 @@ def run_batch_3way(
         debugger: Optional ClaudeDebugger for pipeline monitoring.
     """
     import httpx as _httpx
+
+    # EV-24: Fail-closed GAIA web-egress guard BEFORE health check or sampling.
+    from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+    _effective_suites = list(DEFAULT_SUITES) if suites == ["all"] else list(suites)
+    for _suite_name in _effective_suites:
+        assert_gaia_web_egress_safe(_suite_name, "repl", "frontdoor")
 
     # Health check
     if not _check_server_health(url):

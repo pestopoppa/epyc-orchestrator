@@ -191,6 +191,9 @@ def evaluate_question(
     escalation_chains: bool = False,
     max_tokens: int | None = None,
     strict_modes: bool = False,
+    *,
+    network_egress_blocked: bool | None = None,
+    allow_unsafe_gaia_egress: bool | None = None,
 ) -> ComparativeResult | None:
     """Evaluate one question across all role x mode combos.
 
@@ -204,6 +207,16 @@ def evaluate_question(
     scoring_config = prompt_info.get("scoring_config", {})
     image_path = prompt_info.get("image_path", "")
     dataset_source = prompt_info.get("dataset_source", "yaml")
+    egress_blocked = (
+        bool(prompt_info.get("network_egress_blocked", False))
+        if network_egress_blocked is None
+        else bool(network_egress_blocked)
+    )
+    allow_unsafe = (
+        bool(prompt_info.get("allow_unsafe_gaia_egress", False))
+        if allow_unsafe_gaia_egress is None
+        else bool(allow_unsafe_gaia_egress)
+    )
 
     is_vl = bool(image_path)
     if is_vl:
@@ -216,6 +229,18 @@ def evaluate_question(
             (r, m) for r, m in combos
             if r not in VISION_ROLES
         ]
+
+    # EV-24: Fail-closed GAIA web-egress guard BEFORE running any combo.
+    from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+    for role, mode in active_combos:
+        assert_gaia_web_egress_safe(
+            suite,
+            mode,
+            role,
+            network_egress_blocked=egress_blocked,
+            allow_unsafe_override=allow_unsafe,
+        )
 
     role_results: dict[str, RoleResult] = {}
     cache_prompt_val = False if skip_cache else None
@@ -569,6 +594,15 @@ def run_batch(
 
     combos = _build_role_mode_combos(roles_to_test, modes, strict_modes=strict_modes)
     combo_keys = [f"{r}:{m}" for r, m in combos]
+
+    # EV-24: Fail-closed GAIA web-egress guard before health check or sampling.
+    from seeding_types import DEFAULT_SUITES
+    from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+    effective_suites = list(DEFAULT_SUITES) if suites == ["all"] else list(suites)
+    for suite_name in effective_suites:
+        for role, mode in combos:
+            assert_gaia_web_egress_safe(suite_name, mode, role)
 
     if not _check_server_health(url):
         raise HealthCheckError(f"API unreachable: {url}")

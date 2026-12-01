@@ -544,12 +544,27 @@ def _eval_single_config(
     log_label: str = "",
     format_fn=None,
     watcher: Any | None = None,
+    *,
+    suite: str = "",
+    network_egress_blocked: bool = False,
+    allow_unsafe_gaia_egress: bool = False,
 ) -> tuple[RoleResult, dict]:
     """Call the orchestrator, score, build RoleResult, and handle infra errors.
 
     Returns:
         (role_result, raw_response_dict) tuple.
     """
+    if suite:
+        from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+        assert_gaia_web_egress_safe(
+            suite,
+            mode,
+            role,
+            network_egress_blocked=network_egress_blocked,
+            allow_unsafe_override=allow_unsafe_gaia_egress,
+        )
+
     port = ROLE_PORT.get(role, 0)
     did_recover_precheck = False
 
@@ -871,6 +886,9 @@ def evaluate_question_3way(
     client: "httpx.Client",
     dry_run: bool = False,
     cooldown_s: float = 0.0,
+    *,
+    network_egress_blocked: bool | None = None,
+    allow_unsafe_gaia_egress: bool | None = None,
 ) -> tuple[dict[str, RoleResult], dict[str, float], dict[str, Any]]:
     """Evaluate one question across the 3-way routing matrix.
 
@@ -888,16 +906,18 @@ def evaluate_question_3way(
     suite = prompt_info["suite"]
     image_path = prompt_info.get("image_path", "")
     is_vl = bool(image_path)
+    egress_blocked = (
+        bool(prompt_info.get("network_egress_blocked", False))
+        if network_egress_blocked is None
+        else bool(network_egress_blocked)
+    )
+    allow_unsafe = (
+        bool(prompt_info.get("allow_unsafe_gaia_egress", False))
+        if allow_unsafe_gaia_egress is None
+        else bool(allow_unsafe_gaia_egress)
+    )
 
     role_results: dict[str, RoleResult] = {}
-
-    # Flush KV cache from ALL model servers between questions to prevent
-    # cross-question context contamination.  Without this, idle slots
-    # retain stale KV state from the previous question (e.g. USACO text
-    # leaking into GPQA organic chemistry answers).
-    for _port in set(ROLE_PORT.values()):
-        if _port > 0:
-            _erase_slots(_port, all_slots=True)
 
     from eval_log_format import (
         format_self_direct, format_self_repl, format_architect_result,
@@ -910,11 +930,40 @@ def evaluate_question_3way(
         self_direct_mode = "direct"
         self_repl_mode = "repl"
         arch_role = "vision_escalation"
+        arch_roles_to_eval = [arch_role]
+        arch_mode = "direct"
     else:
         self_role = "frontdoor"
         self_direct_mode = "direct"
         self_repl_mode = "repl"
         arch_role = None
+        arch_roles_to_eval = _non_vl_architect_roles_to_eval()
+        arch_mode = "delegated"
+
+    # EV-24: Fail-closed GAIA web-egress guard BEFORE flushing slots or
+    # invoking any model/API call across all planned configurations.
+    from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+    for planned_role, planned_mode in (
+        (self_role, self_direct_mode),
+        (self_role, self_repl_mode),
+        *((ar, arch_mode) for ar in arch_roles_to_eval),
+    ):
+        assert_gaia_web_egress_safe(
+            suite,
+            planned_mode,
+            planned_role,
+            network_egress_blocked=egress_blocked,
+            allow_unsafe_override=allow_unsafe,
+        )
+
+    # Flush KV cache from ALL model servers between questions to prevent
+    # cross-question context contamination.  Without this, idle slots
+    # retain stale KV state from the previous question (e.g. USACO text
+    # leaking into GPQA organic chemistry answers).
+    for _port in set(ROLE_PORT.values()):
+        if _port > 0:
+            _erase_slots(_port, all_slots=True)
 
     # ── Configuration 1: SELF:direct ──
     timeout_direct = _adaptive_timeout_s(
@@ -930,6 +979,9 @@ def evaluate_question_3way(
         url=url, timeout=timeout_direct, client=client,
         allow_delegation=False, image_path=image_path,
         log_label=ACTION_SELF_DIRECT, format_fn=format_self_direct,
+        suite=suite,
+        network_egress_blocked=egress_blocked,
+        allow_unsafe_gaia_egress=allow_unsafe,
     )
     role_results[f"{self_role}:{self_direct_mode}"] = rr_direct
     if cooldown_s > 0:
@@ -957,6 +1009,9 @@ def evaluate_question_3way(
                         allow_delegation=False, image_path=image_path,
                         log_label=f"{ACTION_SELF_DIRECT}:retry",
                         format_fn=format_self_direct,
+                        suite=suite,
+                        network_egress_blocked=egress_blocked,
+                        allow_unsafe_gaia_egress=allow_unsafe,
                     )
                     if rr_direct_retry.error_type != "infrastructure":
                         rr_direct = rr_direct_retry
@@ -986,19 +1041,16 @@ def evaluate_question_3way(
         url=url, timeout=timeout_repl, client=client,
         allow_delegation=False, image_path=image_path,
         log_label=ACTION_SELF_REPL, format_fn=format_self_repl,
+        suite=suite,
+        network_egress_blocked=egress_blocked,
+        allow_unsafe_gaia_egress=allow_unsafe,
     )
     role_results[f"{self_role}:{self_repl_mode}"] = rr_repl
     if cooldown_s > 0:
         time.sleep(cooldown_s)
 
     # ── Configuration 3: ARCHITECT (dual evaluation) ──
-    if is_vl:
-        arch_roles_to_eval = [arch_role]
-    else:
-        arch_roles_to_eval = _non_vl_architect_roles_to_eval()
-
     arch_results: dict[str, dict[str, Any]] = {}
-    arch_mode = "direct" if is_vl else "delegated"
 
     for ar in arch_roles_to_eval:
         timeout_arch = _adaptive_timeout_s(
@@ -1026,6 +1078,9 @@ def evaluate_question_3way(
             allow_delegation=not is_vl, image_path=image_path,
             log_label=ACTION_ARCHITECT,
             format_fn=lambda label, passed, error, elapsed, resp, infra=False: format_architect_result(label, passed, error, elapsed, resp),
+            suite=suite,
+            network_egress_blocked=egress_blocked,
+            allow_unsafe_gaia_egress=allow_unsafe,
         )
         role_results[f"{ar}:{arch_mode}"] = rr_arch
         if cooldown_s > 0:
@@ -1138,6 +1193,9 @@ def evaluate_question_per_role(
     client: "httpx.Client",
     dry_run: bool = False,
     watcher: Any | None = None,
+    *,
+    network_egress_blocked: bool | None = None,
+    allow_unsafe_gaia_egress: bool | None = None,
 ) -> tuple[dict[str, RoleResult], dict[str, float], dict[str, Any]]:
     """Evaluate one question across all active roles dynamically.
 
@@ -1159,6 +1217,16 @@ def evaluate_question_per_role(
     suite = prompt_info["suite"]
     image_path = prompt_info.get("image_path", "")
     is_vl = bool(image_path)
+    egress_blocked = (
+        bool(prompt_info.get("network_egress_blocked", False))
+        if network_egress_blocked is None
+        else bool(network_egress_blocked)
+    )
+    allow_unsafe = (
+        bool(prompt_info.get("allow_unsafe_gaia_egress", False))
+        if allow_unsafe_gaia_egress is None
+        else bool(allow_unsafe_gaia_egress)
+    )
 
     role_results: dict[str, RoleResult] = {}
     rewards: dict[str, float] = {}
@@ -1175,6 +1243,19 @@ def evaluate_question_per_role(
     if not eval_roles:
         logger.warning("No eligible roles for suite=%s is_vl=%s", suite, is_vl)
         return role_results, rewards, {"suite": suite, "all_infra": True}
+
+    # EV-24: Fail-closed GAIA web-egress guard BEFORE running any role in
+    # natural mode (mode="" permits REPL/web-tool execution).
+    from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
+
+    for role_info in eval_roles:
+        assert_gaia_web_egress_safe(
+            suite,
+            "",
+            role_info["name"],
+            network_egress_blocked=egress_blocked,
+            allow_unsafe_override=allow_unsafe,
+        )
 
     # Interleave heavy/light to reduce contention
     eval_roles = _interleave_roles(eval_roles)
@@ -1237,6 +1318,9 @@ def evaluate_question_per_role(
             image_path=image_path,
             log_label=role_name,
             watcher=watcher,
+            suite=suite,
+            network_egress_blocked=egress_blocked,
+            allow_unsafe_gaia_egress=allow_unsafe,
         )
 
         return role_name, rr, resp, role_timeout, request_timeout, telemetry_mode
