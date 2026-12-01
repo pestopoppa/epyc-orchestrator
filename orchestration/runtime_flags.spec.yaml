@@ -119,6 +119,7 @@ flags:
   output_spill_to_file: baseline
   parallel_execution: baseline
   parallel_tools: baseline
+  patch_pre_gate_dispatch: baseline
   pdf_route_lighton:
     expected: on
     reason: "STACKCHG-OCR-LIGHTON-20261117 (operator-approved 2026-11-17): scripts/server/orchestrator_stack.py env.setdefault ORCHESTRATOR_PDF_ROUTE_LIGHTON=1 routes needs_ocr PDFs to the LightOnOCR-2-1B aux server. The code default stays off; revert by relaunch/reload with the env =0 or POST /config."

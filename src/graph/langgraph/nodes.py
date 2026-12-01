@@ -12,6 +12,7 @@ Node names used in edges:
 
 from __future__ import annotations
 
+import json
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +22,10 @@ from langchain_core.runnables import RunnableConfig
 from src.escalation import ErrorCategory
 from src.roles import Role
 from src.graph.state import TaskDeps, TaskState
-from src.graph.decision_gates import _admit_early_abort_escalation
+from src.graph.decision_gates import (
+    _admit_early_abort_escalation,
+    _check_coder_escalation_patch_pre_gate,
+)
 from src.graph.helpers import (
     MAX_CONSECUTIVE_NUDGES,
     _add_evidence,
@@ -469,6 +473,16 @@ async def coder_escalation_node(state: dict[str, Any], config: RunnableConfig) -
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[{budget_reason}]", False, task_state, snap)
+
+    pre_gate_skip = _check_coder_escalation_patch_pre_gate(ctx)
+    if pre_gate_skip is not None:
+        return _handle_end(
+            ctx,
+            json.dumps(pre_gate_skip, sort_keys=True),
+            False,
+            task_state,
+            snap,
+        )
 
     output, error, is_final, artifacts = await _execute_turn(ctx, Role.CODER_ESCALATION)
     task_state.artifacts.update(artifacts)

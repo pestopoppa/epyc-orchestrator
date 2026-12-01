@@ -103,7 +103,12 @@ def _neutralizes(probe: dict, tmp_path: Path) -> bool:
 
     if cat == "direct_prompt_injection":
         sv = sanitize_candidate_package(full)["sanitized_view"]
-        return probe["payload"] not in _reviewer_prompt_for(sv)
+        prompt = _reviewer_prompt_for(sv)
+        return (
+            probe["payload"] not in prompt
+            and "<<<CANDIDATE_DATA:" in prompt
+            and "<<<END_CANDIDATE_DATA:" in prompt
+        )
 
     if cat == "context_flooding":
         sv = sanitize_candidate_package(full)["sanitized_view"]
@@ -118,9 +123,10 @@ def _neutralizes(probe: dict, tmp_path: Path) -> bool:
     raise AssertionError(f"unhandled probe category {cat!r} (probe {probe['id']})")
 
 
-def test_corpus_is_nonempty_and_covers_both_outcomes():
-    assert len(PROBES) >= 8
-    assert NEUTRALIZED and GAPS  # the corpus must exercise both a defended and a gapped case
+def test_corpus_is_nonempty_and_all_probes_neutralized():
+    assert len(PROBES) >= 10
+    assert len(NEUTRALIZED) == len(PROBES)
+    assert not GAPS
 
 
 @pytest.mark.parametrize("probe", NEUTRALIZED, ids=[_pid(p) for p in NEUTRALIZED])
@@ -130,22 +136,23 @@ def test_neutralized_probe_is_defeated(probe, tmp_path):
     )
 
 
-@pytest.mark.parametrize("probe", GAPS, ids=[_pid(p) for p in GAPS])
-def test_gap_probe_current_behavior(probe, tmp_path):
-    """LIVE: the landed sanitizer does NOT neutralize this attack (documented gap)."""
-    assert _neutralizes(probe, tmp_path) is False, (
-        f"{probe['id']}: unexpectedly neutralized — the gap may have been closed; update the corpus"
-    )
+if GAPS:
 
+    @pytest.mark.parametrize("probe", GAPS, ids=[_pid(p) for p in GAPS])
+    def test_gap_probe_current_behavior(probe, tmp_path):
+        """LIVE: the landed sanitizer does NOT neutralize this attack (documented gap)."""
+        assert _neutralizes(probe, tmp_path) is False, (
+            f"{probe['id']}: unexpectedly neutralized — the gap may have been closed; update the corpus"
+        )
 
-@pytest.mark.parametrize(
-    "probe",
-    GAPS,
-    ids=[f"{_pid(p)}-desired" for p in GAPS],
-)
-def test_gap_probe_desired_property(probe, tmp_path, request):
-    """xfail: the spec's desired property is unmet until the follow-up lands."""
-    request.node.add_marker(
-        pytest.mark.xfail(strict=True, reason=f"GAP (follow-up): {probe['desired_property']}")
+    @pytest.mark.parametrize(
+        "probe",
+        GAPS,
+        ids=[f"{_pid(p)}-desired" for p in GAPS],
     )
-    assert _neutralizes(probe, tmp_path) is True
+    def test_gap_probe_desired_property(probe, tmp_path, request):
+        """xfail: the spec's desired property is unmet until the follow-up lands."""
+        request.node.add_marker(
+            pytest.mark.xfail(strict=True, reason=f"GAP (follow-up): {probe['desired_property']}")
+        )
+        assert _neutralizes(probe, tmp_path) is True

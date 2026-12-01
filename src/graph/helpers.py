@@ -88,6 +88,7 @@ from src.graph.observability import (  # noqa: F401
 )
 from src.graph.decision_gates import (  # noqa: F401
     _check_approval_gate,
+    _check_coder_escalation_patch_pre_gate,
     _is_infra_failure,
     _make_end_result,
     _should_escalate,

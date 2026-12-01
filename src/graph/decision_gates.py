@@ -7,8 +7,12 @@ all callers continue to import from helpers via compatibility re-exports.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
 
 from pydantic_graph import End, GraphRunContext
 
@@ -193,6 +197,210 @@ def _check_approval_gate(
 
     decision = request_approval_for_escalation(ctx, from_role, to_role, reason)
     return decision == ApprovalDecision.APPROVE
+
+
+_FENCED_PATCH_RE = re.compile(r"```(?:diff|patch)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_HUNK_MARKER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+
+
+def _extract_candidate_patch_for_pre_gate(state: TaskState) -> tuple[str | None, bool]:
+    """Extract a candidate unified diff for EV-21 pre-gate evaluation.
+
+    Returns ``(patch_text, is_explicit)``. Explicit artifact keys or fenced
+    ````diff``/````patch`` blocks return ``is_explicit=True`` so malformed diffs
+    still fail closed; plain non-diff prose returns ``(None, False)`` so
+    non-patch escalations are never falsely gated.
+    """
+    artifacts = state.artifacts if isinstance(state.artifacts, dict) else {}
+    for key in ("candidate_patch", "patch", "diff"):
+        if key in artifacts and isinstance(artifacts[key], str):
+            return artifacts[key], True
+
+    for text in (state.last_output, state.last_code):
+        if not isinstance(text, str) or not text.strip():
+            continue
+        fenced = _FENCED_PATCH_RE.search(text)
+        if fenced is not None:
+            return fenced.group(1), True
+        lines = text.splitlines()
+        has_old = any(line.startswith("--- ") for line in lines)
+        has_new = any(line.startswith("+++ ") for line in lines)
+        for idx, line in enumerate(lines):
+            if (
+                line.startswith("diff --git ")
+                or (has_old and has_new and line.startswith("--- "))
+                or _HUNK_MARKER_RE.match(line)
+            ):
+                return "\n".join(lines[idx:]), False
+
+    return None, False
+
+
+def _resolve_patch_base_tree(ctx: Ctx) -> Any:
+    """Resolve the base tree mapping or directory path for EV-21 pre-gate checks."""
+    artifacts = ctx.state.artifacts if isinstance(ctx.state.artifacts, dict) else {}
+    for key in ("patch_base_tree", "base_tree", "repo_root", "worktree"):
+        if key in artifacts and artifacts[key] is not None:
+            return artifacts[key]
+
+    repl = getattr(ctx.deps, "repl", None)
+    if repl is not None:
+        for candidate in (
+            getattr(repl, "working_dir", None),
+            getattr(repl, "workspace_root", None),
+            getattr(getattr(repl, "config", None), "working_dir", None),
+        ):
+            if isinstance(candidate, (str, Path)) and str(candidate).strip():
+                p = Path(candidate)
+                if p.is_dir():
+                    return p
+    return None
+
+
+def _check_coder_escalation_patch_pre_gate(ctx: Ctx) -> dict[str, Any] | None:
+    """EV-21 (EV-12): execution-free static patch pre-gate before coder_escalation.
+
+    Gated behind ``features().patch_pre_gate_dispatch`` (default OFF in test and
+    prod). When OFF, returns ``None`` immediately with zero pre-gate calls and
+    byte-identical legacy dispatch.
+
+    When ON, evaluates any candidate patch via ``evaluate_patch_pre_gate``:
+      * provably-broken patch (``FAIL`` / ``should_escalate=False`` or fail-closed
+        gate error): logs a structured skip record (``skipped_inference=True``,
+        ``gate_reasons``, ``role="coder_escalation"``), stores it in
+        ``ctx.state.artifacts["patch_pre_gate"]``, and returns the skip dict so
+        the caller terminates WITHOUT invoking the ``coder_escalation`` LLM.
+      * clean or inconclusive patch (``should_escalate=True``): records pass
+        telemetry and returns ``None`` so dispatch proceeds normally.
+    """
+    from src.features import features as _get_features
+
+    if not _get_features().patch_pre_gate_dispatch:
+        return None
+
+    patch_text, _is_explicit = _extract_candidate_patch_for_pre_gate(ctx.state)
+    if patch_text is None:
+        return None
+
+    from src.verification.patch_pre_gate import PreGateSignal, evaluate_patch_pre_gate
+    from src.verification.patch_verifier import FAIL, INCONCLUSIVE, PatchParseError, parse_unified_diff
+
+    artifacts = ctx.state.artifacts if isinstance(ctx.state.artifacts, dict) else {}
+    base_tree = _resolve_patch_base_tree(ctx)
+    run_lint = bool(artifacts.get("patch_pre_gate_run_lint", False))
+    use_git = bool(artifacts.get("patch_pre_gate_use_git", True))
+
+    signal: PreGateSignal
+    try:
+        if base_tree is None:
+            if not patch_text.strip():
+                signal = evaluate_patch_pre_gate(
+                    patch_text,
+                    {},
+                    run_lint=run_lint,
+                    use_git=False,
+                    candidate_ref=ctx.state.task_id or None,
+                )
+            else:
+                try:
+                    file_patches = parse_unified_diff(patch_text)
+                except PatchParseError:
+                    # Malformed diff is provably non-viable regardless of base tree.
+                    signal = evaluate_patch_pre_gate(
+                        patch_text,
+                        {},
+                        run_lint=run_lint,
+                        use_git=False,
+                        candidate_ref=ctx.state.task_id or None,
+                    )
+                else:
+                    if file_patches and all(fp.is_new for fp in file_patches):
+                        signal = evaluate_patch_pre_gate(
+                            patch_text,
+                            {},
+                            run_lint=run_lint,
+                            use_git=False,
+                            candidate_ref=ctx.state.task_id or None,
+                        )
+                    else:
+                        signal = PreGateSignal(
+                            verdict=INCONCLUSIVE,
+                            certificate_type=None,
+                            reason=(
+                                "static verdict INCONCLUSIVE: base tree unresolved for "
+                                "modifying patch — proceeding to coder-escalation inference"
+                            ),
+                            should_escalate=True,
+                        )
+        else:
+            effective_use_git = use_git and not isinstance(base_tree, Mapping)
+            signal = evaluate_patch_pre_gate(
+                patch_text,
+                base_tree,
+                run_lint=run_lint,
+                use_git=effective_use_git,
+                candidate_ref=ctx.state.task_id or None,
+            )
+    except Exception as exc:
+        signal = PreGateSignal(
+            verdict=FAIL,
+            certificate_type="gate_error",
+            reason=f"patch_pre_gate fail-closed error: {type(exc).__name__}: {exc}",
+            should_escalate=False,
+        )
+
+    role_name = str(Role.CODER_ESCALATION)
+    gate_reasons: list[str] = []
+    if signal.certificate_type:
+        gate_reasons.append(f"certificate:{signal.certificate_type}")
+    if signal.reason:
+        gate_reasons.append(signal.reason)
+
+    if (not signal.should_escalate) or signal.verdict == FAIL:
+        skip_record: dict[str, Any] = {
+            "event": "patch_pre_gate_skip",
+            "role": role_name,
+            "task_id": ctx.state.task_id,
+            "turns": ctx.state.turns,
+            "skipped_inference": True,
+            "verdict": signal.verdict,
+            "certificate_type": signal.certificate_type,
+            "gate_reasons": gate_reasons,
+            "reason": signal.reason,
+            "should_escalate": False,
+            "report_id": signal.report_id,
+            "verdict_summary": signal.verdict_summary,
+        }
+        ctx.state.artifacts["patch_pre_gate"] = skip_record
+        ctx.state.artifacts["patch_pre_gate_skipped"] = True
+        log.warning(
+            "EV-21 patch_pre_gate skipped %s inference: %s",
+            role_name,
+            json.dumps(skip_record, sort_keys=True),
+            extra={
+                "patch_pre_gate": skip_record,
+                "skipped_inference": True,
+                "gate_reasons": gate_reasons,
+                "role": role_name,
+            },
+        )
+        return skip_record
+
+    ctx.state.artifacts["patch_pre_gate"] = {
+        "event": "patch_pre_gate_pass",
+        "role": role_name,
+        "task_id": ctx.state.task_id,
+        "turns": ctx.state.turns,
+        "skipped_inference": False,
+        "verdict": signal.verdict,
+        "certificate_type": signal.certificate_type,
+        "gate_reasons": gate_reasons,
+        "reason": signal.reason,
+        "should_escalate": True,
+        "report_id": signal.report_id,
+        "verdict_summary": signal.verdict_summary,
+    }
+    return None
 
 
 def _timeout_skip(ctx: Ctx, error_msg: str) -> bool:

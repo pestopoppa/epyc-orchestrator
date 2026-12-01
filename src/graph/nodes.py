@@ -13,6 +13,7 @@ Bug fixes included in this migration:
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Union
@@ -28,7 +29,10 @@ from src.graph.state import (
     TaskResult,
     TaskState,
 )
-from src.graph.decision_gates import _admit_early_abort_escalation
+from src.graph.decision_gates import (
+    _admit_early_abort_escalation,
+    _check_coder_escalation_patch_pre_gate,
+)
 from src.graph.langgraph.state import (
     APPEND_FIELDS,
     lg_to_task_state,
@@ -575,6 +579,10 @@ class CoderEscalationNode(BaseNode[TaskState, TaskDeps, TaskResult]):
                 log.info("Budget rescue (coder_escalation): %s — %r", budget_reason, rescued[:100])
                 return _make_end_result(ctx, rescued, True)
             return _make_end_result(ctx, f"[{budget_reason}]", False)
+
+        pre_gate_skip = _check_coder_escalation_patch_pre_gate(ctx)
+        if pre_gate_skip is not None:
+            return _make_end_result(ctx, json.dumps(pre_gate_skip, sort_keys=True), False)
 
         output, error, is_final, artifacts = await _execute_turn(ctx, Role.CODER_ESCALATION)
         state.artifacts.update(artifacts)

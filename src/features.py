@@ -525,6 +525,12 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # and caller follow-up/re-ask linkage) for scripts/analysis/ri25_delegation_replay.py.
     # Default OFF in test and prod; off = zero-overhead no-op, byte-identical delegate().
     FeatureSpec("ri25_delegation_record_capture", False, False, "RI25_DELEGATION_RECORD_CAPTURE", "RI-25a: persist replayable per-delegate() JSONL records (role, 4,000-char hand-off cap metrics, input/answer, and caller follow-up linkage) for RI-25 fold replay (default off)"),
+    # EV-21 / EV-12 (2026-12-01): wire execution-free static patch_pre_gate into
+    # coder_escalation dispatch (both pydantic_graph CoderEscalationNode and LangGraph
+    # coder_escalation_node). Default OFF in test and prod until one live served-stack
+    # coder_escalation dispatch logs a pre-gate skip on a provably-broken patch; off =
+    # 100% byte-identical legacy dispatch with zero pre-gate calls.
+    FeatureSpec("patch_pre_gate_dispatch", False, False, "PATCH_PRE_GATE_DISPATCH", "EV-21 (EV-12): run execution-free static patch_pre_gate before coder_escalation inference; skip escalation LLM call with structured rejection and log record on provably-broken patches (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1109,6 +1115,7 @@ class Features:
     toc_supersede_repl_log: bool = False  # TOC-SUPERSEDE-REPL-LOG: record per-turn REPL tool calls and tool-output text (sha256 + length) in trajectory sink (default off)
     broker_v6_kernel_floor: bool = False  # HARNESS-KERNEL-FLOOR-EBPF-1: broker-v6 Landlock+seccomp+exact-endpoint SCM_RIGHTS+cgroup v2 taint floor beneath tool_policy.py (default off)
     ri25_delegation_record_capture: bool = False  # RI-25a: persist replayable per-delegate() JSONL records for RI-25 fold replay (default off)
+    patch_pre_gate_dispatch: bool = False  # EV-21 (EV-12): execution-free patch pre-gate before coder_escalation inference (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
