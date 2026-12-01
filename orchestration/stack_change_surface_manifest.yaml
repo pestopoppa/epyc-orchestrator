@@ -220,6 +220,7 @@ surfaces:
 consumer_surfaces:
   - surface_id: q_scorer_priors
     classification: typed_consumer
+    migration_state: degraded_fallback
     owner: stack-change-governance
     consumer_scope: q_scorer throughput, quality, and memory priors for live roles
     source_of_truth: orchestration/derived/stack_priors.yaml q_scorer records
@@ -232,6 +233,7 @@ consumer_surfaces:
     drift_response: restore stack-prior provenance or mark fallback as explicit degraded mode
   - surface_id: seeding_reward_priors
     classification: typed_consumer
+    migration_state: degraded_fallback
     owner: stack-change-governance
     consumer_scope: seeding role discovery, reward throughput, and cost priors
     source_of_truth: orchestration/derived/stack_priors.yaml live role records
@@ -245,6 +247,7 @@ consumer_surfaces:
     drift_response: derive reward and preflight priors from generated stack priors
   - surface_id: routing_prior_consumers
     classification: typed_consumer
+    migration_state: degraded_fallback
     owner: routing-governance
     consumer_scope: routing priors, action spaces, classifiers, and replay role labels
     source_of_truth: generated stack priors plus explicit legacy-label remapping APIs
@@ -258,6 +261,7 @@ consumer_surfaces:
     drift_response: migrate static live-role lists to stack-prior helpers or explicit legacy replay remaps
   - surface_id: admission_policy
     classification: typed_consumer
+    migration_state: degraded_fallback
     owner: admission-governance
     consumer_scope: Pareto/archive admission and representative-selection policy
     source_of_truth: generated stack priors for live model facts plus archive evidence schemas
@@ -270,6 +274,7 @@ consumer_surfaces:
     drift_response: move model-specific thresholds to generated priors or typed policy inputs
   - surface_id: lock_tap_policy
     classification: typed_consumer
+    migration_state: migrated
     owner: runtime-governance
     consumer_scope: inference lock and tap policy keyed by role, model, or stack topology
     source_of_truth: generated stack priors and runtime feature flags
@@ -284,6 +289,7 @@ consumer_surfaces:
     drift_response: replace static role/model policy tables with stack-prior derived policy inputs
   - surface_id: config_model_catalog
     classification: typed_consumer
+    migration_state: degraded_fallback
     owner: config-governance
     consumer_scope: model catalog, URLs, timeouts, and compatibility aliases
     source_of_truth: generated stack priors, model descriptors, and lean registry compatibility APIs
@@ -297,6 +303,7 @@ consumer_surfaces:
     drift_response: regenerate model catalog facts or label fallback compatibility explicitly
   - surface_id: health_preflight_probes
     classification: generated
+    migration_state: degraded_fallback
     owner: stack-change-governance
     consumer_scope: health probes used by status, launch, and AutoPilot preflight
     source_of_truth: stack priors serving ports plus stack manifest auxiliary services
@@ -310,6 +317,7 @@ consumer_surfaces:
     drift_response: derive probe targets from generated serving records and manifest-owned auxiliaries
   - surface_id: launch_maps
     classification: generated
+    migration_state: degraded_fallback
     owner: stack-change-governance
     consumer_scope: production launch maps, port maps, aliases, runtime requirements, and command args
     source_of_truth: stack_manifest computed topology projected into stack priors
@@ -323,6 +331,7 @@ consumer_surfaces:
     drift_response: regenerate launch witnesses and remove static launch topology tables
   - surface_id: dashboard_status_system_cards
     classification: generated
+    migration_state: degraded_fallback
     owner: operator-surface-governance
     consumer_scope: dashboard/status views and AutoPilot system card live-stack rows
     source_of_truth: docs/generated/current_stack_summary.md and stack-prior serving records
@@ -336,6 +345,7 @@ consumer_surfaces:
     drift_response: regenerate live stack rows from stack priors or label output as historical
   - surface_id: planner_prompt_guidance
     classification: generated
+    migration_state: pending
     owner: autopilot-instrumentation
     consumer_scope: AutoPilot planner prompts, program guidance, and operator stack hints
     source_of_truth: generated stack summary and stack-prior endpoint/tier data
@@ -349,6 +359,7 @@ consumer_surfaces:
     drift_response: regenerate prompt-visible stack guidance from stack priors
   - surface_id: procedure_role_enums
     classification: generated
+    migration_state: migrated
     owner: procedure-governance
     consumer_scope: model/procedure role enums and procedure schema choices
     source_of_truth: generated stack priors live role set
@@ -362,6 +373,7 @@ consumer_surfaces:
     drift_response: resync procedure enums from generated live roles
   - surface_id: generated_stack_docs
     classification: generated
+    migration_state: degraded_fallback
     owner: documentation-governance
     consumer_scope: current operator stack summaries, runbooks, and planner-facing docs
     source_of_truth: docs/generated/current_stack_summary.md rendered from stack priors
@@ -375,6 +387,7 @@ consumer_surfaces:
     drift_response: regenerate current summaries or mark stale text as historical
   - surface_id: runtime_attestation
     classification: generated
+    migration_state: migrated
     owner: stack-change-governance
     consumer_scope: live process, port, model, projector, and runtime flag attestation
     source_of_truth: generated stack-prior launch requirements and runtime witness records

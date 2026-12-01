@@ -4307,3 +4307,25 @@ def test_task_detail_marks_base64_image_unavailable() -> None:
     assert metadata["available"] is False
     assert metadata["url"] is None
     assert "not retained" in metadata["reason"]
+
+
+def test_gpu_resident_roles_derives_from_live_stack_priors(monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "_GPU_RESIDENT_ROLES_CACHE", None)
+
+    gpu_roles = dashboard._gpu_resident_roles()
+
+    assert gpu_roles == frozenset(
+        {"architect_critic", "coder_escalation", "ingest_long_context"}
+    )
+    assert "worker_vision" not in gpu_roles
+    assert "vision_escalation" not in gpu_roles
+
+
+def test_gpu_resident_roles_uses_degraded_fallback_when_priors_missing(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(dashboard, "_GPU_RESIDENT_ROLES_CACHE", None)
+
+    gpu_roles = dashboard._gpu_resident_roles(tmp_path / "missing_stack_priors.yaml")
+
+    assert gpu_roles == dashboard._FALLBACK_GPU_RESIDENT_ROLES

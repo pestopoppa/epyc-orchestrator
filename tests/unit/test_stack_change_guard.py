@@ -27,6 +27,7 @@ import pytest
 
 import scripts.validate.stack_change_guard as stack_change_guard
 from scripts.validate.stack_change_guard import (
+    CONSUMER_SURFACE_MIGRATION_STATES,
     HARDCODED_SURFACE_RULES,
     RECOMPILE_PRIORS_COMMAND,
     REQUIRED_CONSUMER_SURFACE_IDS,
@@ -40,6 +41,7 @@ from scripts.validate.stack_change_guard import (
     hardcoded_surface_rule_inventory,
     hardcoded_surface_warning_counts,
     main as stack_change_guard_main,
+    pending_consumer_surfaces,
     scan_hardcoded_surfaces,
     scan_role_fact_surfaces,
     validate_surface_manifest,
@@ -113,10 +115,15 @@ def _synthetic_stack_manifest_inputs(
             sys.modules[module_name] = cached_module
 
 
-def _consumer_surface(surface_id: str = "unit_consumer") -> dict:
+def _consumer_surface(
+    surface_id: str = "unit_consumer",
+    *,
+    migration_state: str = "migrated",
+) -> dict:
     return {
         "surface_id": surface_id,
         "classification": "typed_consumer",
+        "migration_state": migration_state,
         "owner": "stack-change-governance",
         "consumer_scope": "unit consumer surface",
         "source_of_truth": "generated stack priors",
@@ -3676,3 +3683,147 @@ def test_w6_validate_stack_priors_fails_when_surface_scan_skips_a_file(
         e.startswith(stack_change_guard.COULD_NOT_CHECK) and "seeding_rewards.py" in e
         for e in result.errors
     ), result.errors
+
+
+def test_live_surface_manifest_consumer_surfaces_carry_valid_migration_state() -> None:
+    manifest, errors = stack_change_guard.load_surface_manifest()
+    assert errors == []
+    assert manifest is not None
+    assert validate_surface_manifest() == []
+
+    entries = manifest["consumer_surfaces"]
+    assert len(entries) == 13
+    assert {entry["surface_id"] for entry in entries} == REQUIRED_CONSUMER_SURFACE_IDS
+    for entry in entries:
+        state = entry.get("migration_state")
+        assert isinstance(state, str) and state in CONSUMER_SURFACE_MIGRATION_STATES, entry
+
+
+def test_validate_surface_manifest_rejects_missing_migration_state(tmp_path: Path) -> None:
+    rule = HardcodedSurfaceRule(
+        rule_id="unit_rule",
+        category="production_blocker",
+        pattern=r"\bunit\b",
+        path_globs=("src/**/*.py",),
+        remediation="derive from generated truth",
+    )
+    missing_state_surface = _consumer_surface()
+    del missing_state_surface["migration_state"]
+    manifest = _write_yaml(
+        tmp_path / "surface_manifest.yaml",
+        {
+            "version": 1,
+            "surfaces": [
+                {
+                    "rule_id": "unit_rule",
+                    "category": "production_blocker",
+                    "owner": "stack-change-governance",
+                    "consumer_scope": "unit scanner surface",
+                    "promotion_blocker": True,
+                    "review_cadence": "every stack change",
+                    "evidence_command": "guard",
+                    "drift_response": "remove stale hardcode",
+                }
+            ],
+            "consumer_surfaces": [missing_state_surface],
+        },
+    )
+
+    errors = validate_surface_manifest(
+        manifest,
+        rules=(rule,),
+        required_consumer_surface_ids=frozenset({"unit_consumer"}),
+    )
+
+    assert any("missing non-empty 'migration_state'" in error for error in errors), errors
+
+
+def test_validate_surface_manifest_rejects_invalid_migration_state(tmp_path: Path) -> None:
+    rule = HardcodedSurfaceRule(
+        rule_id="unit_rule",
+        category="production_blocker",
+        pattern=r"\bunit\b",
+        path_globs=("src/**/*.py",),
+        remediation="derive from generated truth",
+    )
+    manifest = _write_yaml(
+        tmp_path / "surface_manifest.yaml",
+        {
+            "version": 1,
+            "surfaces": [
+                {
+                    "rule_id": "unit_rule",
+                    "category": "production_blocker",
+                    "owner": "stack-change-governance",
+                    "consumer_scope": "unit scanner surface",
+                    "promotion_blocker": True,
+                    "review_cadence": "every stack change",
+                    "evidence_command": "guard",
+                    "drift_response": "remove stale hardcode",
+                }
+            ],
+            "consumer_surfaces": [_consumer_surface(migration_state="partially_done")],
+        },
+    )
+
+    errors = validate_surface_manifest(
+        manifest,
+        rules=(rule,),
+        required_consumer_surface_ids=frozenset({"unit_consumer"}),
+    )
+
+    assert any("migration_state 'partially_done' is not one of" in error for error in errors), errors
+
+
+def test_pending_consumer_surfaces_filters_and_sorts_deterministically() -> None:
+    pending = pending_consumer_surfaces(
+        {
+            "consumer_surfaces": [
+                _consumer_surface("zeta", migration_state="pending"),
+                _consumer_surface("beta", migration_state="migrated"),
+                _consumer_surface("alpha", migration_state="pending"),
+                _consumer_surface("gamma", migration_state="degraded_fallback"),
+            ]
+        }
+    )
+
+    assert [entry["surface_id"] for entry in pending] == ["alpha", "zeta"]
+
+
+def test_stack_change_guard_list_pending_prints_exact_pending_set(capsys) -> None:
+    manifest, errors = stack_change_guard.load_surface_manifest()
+    assert errors == []
+    expected_ids = [
+        entry["surface_id"]
+        for entry in sorted(manifest["consumer_surfaces"], key=lambda s: s["surface_id"])
+        if entry["migration_state"] == "pending"
+    ]
+
+    rc_text = stack_change_guard_main(["--list-pending"])
+    assert rc_text == 0
+    text_out = capsys.readouterr().out
+    assert f"pending_consumer_surfaces: {len(expected_ids)}" in text_out
+    for sid in expected_ids:
+        assert sid in text_out
+
+    rc_json = stack_change_guard_main(
+        ["--list-pending", "--surface-inventory-format", "json"]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pending_count"] == len(expected_ids)
+    assert [entry["surface_id"] for entry in payload["pending_consumer_surfaces"]] == expected_ids
+
+
+def test_stack_change_guard_list_pending_fails_when_migration_state_invalid(
+    tmp_path: Path, capsys
+) -> None:
+    manifest, errors = stack_change_guard.load_surface_manifest()
+    assert errors == []
+    broken = copy.deepcopy(manifest)
+    broken["consumer_surfaces"][0]["migration_state"] = "bogus"
+    broken_path = _write_yaml(tmp_path / "broken_manifest.yaml", broken)
+
+    rc = stack_change_guard_main(["--list-pending", "--surface-manifest", str(broken_path)])
+    assert rc == 1
+    assert "migration_state 'bogus'" in capsys.readouterr().out

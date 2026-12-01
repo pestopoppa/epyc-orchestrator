@@ -1541,19 +1541,69 @@ def _filter_instance_regions_for_mode(
     return out
 
 
-# 2026-09-27 ARCHITECT SWAP (operator-decided): the MI210 27B (:8083) now serves
-# architect_critic (host of coder_escalation + ingest_long_context); architect_general
-# is Flash-Next on the full CPU instance (:8074) and DOES hold CPU region locks.
-# ingest_long_context added: it has ridden the :8083 GPU process since 2026-09-22.
-_GPU_RESIDENT_ROLES = frozenset(
+# Degraded fallback only when orchestration/derived/stack_priors.yaml is unavailable.
+# Live GPU residency is derived from generated stack priors (serving.launch.runtime.flags.device
+# / gpu_host_lane) via `_gpu_resident_roles()`.
+_FALLBACK_GPU_RESIDENT_ROLES = frozenset(
     {
         "architect_critic",
         "coder_escalation",
         "ingest_long_context",
-        "worker_vision",
-        "vision_escalation",
     }
 )
+_GPU_RESIDENT_ROLES_CACHE: tuple[str, int | None, frozenset[str]] | None = None
+
+
+def _gpu_resident_roles(stack_priors_path: Path | None = None) -> frozenset[str]:
+    """Derive GPU-resident serving roles from generated stack priors.
+
+    Falls back to ``_FALLBACK_GPU_RESIDENT_ROLES`` only when the generated
+    stack-priors artifact is unavailable or yields no live role records.
+    """
+    global _GPU_RESIDENT_ROLES_CACHE
+    from src.registry.stack_priors import (
+        DEFAULT_OUTPUT as DEFAULT_STACK_PRIORS_PATH,
+        live_stack_role_records,
+        stack_prior_launch_entries,
+        stack_prior_serving,
+    )
+
+    path = stack_priors_path or DEFAULT_STACK_PRIORS_PATH
+    try:
+        mtime_ns: int | None = path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = None
+
+    cache = _GPU_RESIDENT_ROLES_CACHE
+    if cache is not None and cache[0] == str(path) and cache[1] == mtime_ns:
+        return cache[2]
+
+    roles = live_stack_role_records(path)
+    if not roles:
+        result = _FALLBACK_GPU_RESIDENT_ROLES
+    else:
+        gpu_roles: set[str] = set()
+        for role, record in roles.items():
+            serving = stack_prior_serving(record)
+            launch = serving.get("launch")
+            runtime = launch.get("runtime") if isinstance(launch, dict) else None
+            flags = runtime.get("flags") if isinstance(runtime, dict) else None
+            device = flags.get("device") if isinstance(flags, dict) else None
+            if isinstance(device, str) and device.strip().lower() not in {"", "none", "cpu"}:
+                gpu_roles.add(role)
+                continue
+            if any(
+                entry.get("cpu_shape_class") == "gpu_host_lane"
+                for entry in stack_prior_launch_entries(record)
+            ):
+                gpu_roles.add(role)
+        result = frozenset(gpu_roles)
+
+    _GPU_RESIDENT_ROLES_CACHE = (str(path), mtime_ns, result)
+    return result
+
+
+_GPU_RESIDENT_ROLES = _gpu_resident_roles()
 _SPEECH_ROLES = frozenset({"whisper", "tts"})
 
 
@@ -2206,7 +2256,8 @@ def _region_locks_payload(
                 # dispatchable, they simply hold no CPU region. Say what they
                 # are and that they are up, which is the question this panel is
                 # being read to answer.
-                if role in _GPU_RESIDENT_ROLES:
+                gpu_resident_roles = _gpu_resident_roles()
+                if role in gpu_resident_roles:
                     where, mark = "GPU (MI210)", "▣"
                 elif role in _SPEECH_ROLES:
                     where, mark = "GPU (MI210) · speech", "▣"

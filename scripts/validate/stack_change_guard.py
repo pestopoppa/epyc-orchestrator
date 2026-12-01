@@ -656,6 +656,14 @@ CONSUMER_SURFACE_CLASSIFICATIONS = frozenset(
     }
 )
 
+CONSUMER_SURFACE_MIGRATION_STATES = frozenset(
+    {
+        "migrated",
+        "degraded_fallback",
+        "pending",
+    }
+)
+
 REQUIRED_CONSUMER_SURFACE_IDS = frozenset(
     {
         "admission_policy",
@@ -677,6 +685,7 @@ REQUIRED_CONSUMER_SURFACE_IDS = frozenset(
 CONSUMER_SURFACE_TEXT_FIELDS = (
     "surface_id",
     "classification",
+    "migration_state",
     "owner",
     "consumer_scope",
     "source_of_truth",
@@ -780,6 +789,7 @@ def _surface_manifest_consumer_surfaces(
                 for key in (
                     "surface_id",
                     "classification",
+                    "migration_state",
                     "owner",
                     "consumer_scope",
                     "source_of_truth",
@@ -793,6 +803,17 @@ def _surface_manifest_consumer_surfaces(
             }
         )
     return sorted(surfaces, key=lambda surface: str(surface.get("surface_id", "")))
+
+
+def pending_consumer_surfaces(
+    manifest: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Return consumer_surfaces entries with migration_state == 'pending', sorted by surface_id."""
+    return [
+        surface
+        for surface in _surface_manifest_consumer_surfaces(manifest)
+        if str(surface.get("migration_state", "")).strip() == "pending"
+    ]
 
 
 def load_surface_manifest(path: Path = DEFAULT_SURFACE_MANIFEST) -> tuple[dict[str, Any] | None, list[str]]:
@@ -953,6 +974,16 @@ def _validate_consumer_surface_manifest(
                 f"consumer surface manifest entry {surface_id!r} classification "
                 f"{classification!r} is not one of "
                 f"{sorted(CONSUMER_SURFACE_CLASSIFICATIONS)}"
+            )
+        migration_state = raw_surface.get("migration_state")
+        if (
+            isinstance(migration_state, str)
+            and migration_state.strip() not in CONSUMER_SURFACE_MIGRATION_STATES
+        ):
+            errors.append(
+                f"consumer surface manifest entry {surface_id!r} migration_state "
+                f"{migration_state!r} is not one of "
+                f"{sorted(CONSUMER_SURFACE_MIGRATION_STATES)}"
             )
         promotion_blocker = raw_surface.get("promotion_blocker")
         if not isinstance(promotion_blocker, bool):
@@ -3204,6 +3235,18 @@ def validate_stack_priors(
     return GuardResult(errors=errors, warnings=warnings)
 
 
+def _load_and_validate_surface_manifest(
+    path: Path,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    manifest, manifest_errors = load_surface_manifest(path)
+    if manifest_errors:
+        return None, manifest_errors
+    validation_errors = validate_surface_manifest(path)
+    if validation_errors:
+        return None, validation_errors
+    return manifest, []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate generated stack priors")
     parser.add_argument("--priors", type=Path, default=DEFAULT_PRIORS)
@@ -3276,10 +3319,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Print the curated hardcoded-surface rule inventory and exit",
     )
     parser.add_argument(
+        "--list-pending",
+        action="store_true",
+        help="Print consumer_surfaces entries with migration_state='pending' and exit",
+    )
+    parser.add_argument(
         "--surface-inventory-format",
         choices=("yaml", "json"),
         default="yaml",
-        help="Format for --list-hardcoded-surface-rules",
+        help="Format for --list-hardcoded-surface-rules and --list-pending",
     )
     parser.add_argument(
         "--surface-summary-only",
@@ -3335,16 +3383,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.list_hardcoded_surface_rules:
-        manifest, manifest_errors = load_surface_manifest(args.surface_manifest)
+        manifest, manifest_errors = _load_and_validate_surface_manifest(args.surface_manifest)
         if manifest_errors:
             print(f"FAIL: {len(manifest_errors)} surface manifest error(s)")
             for error in manifest_errors:
-                print(f"  - {error}")
-            return 1
-        manifest_validation_errors = validate_surface_manifest(args.surface_manifest)
-        if manifest_validation_errors:
-            print(f"FAIL: {len(manifest_validation_errors)} surface manifest error(s)")
-            for error in manifest_validation_errors:
                 print(f"  - {error}")
             return 1
         inventory = hardcoded_surface_rule_inventory(ownership_manifest=manifest)
@@ -3352,6 +3394,37 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(inventory, indent=2, sort_keys=True))
         else:
             print(yaml.safe_dump(inventory, sort_keys=False))
+        return 0
+
+    if args.list_pending:
+        manifest, manifest_errors = _load_and_validate_surface_manifest(args.surface_manifest)
+        if manifest_errors:
+            print(f"FAIL: {len(manifest_errors)} surface manifest error(s)")
+            for error in manifest_errors:
+                print(f"  - {error}")
+            return 1
+        pending = pending_consumer_surfaces(manifest)
+        if args.surface_inventory_format == "json":
+            print(
+                json.dumps(
+                    {
+                        "pending_count": len(pending),
+                        "pending_consumer_surfaces": pending,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"pending_consumer_surfaces: {len(pending)}")
+            for surface in pending:
+                refs = ", ".join(surface.get("implementation_refs") or [])
+                print(
+                    f"  - {surface['surface_id']} "
+                    f"(owner={surface.get('owner', '')}, "
+                    f"classification={surface.get('classification', '')}, "
+                    f"refs={refs})"
+                )
         return 0
 
     launch_numa_mode, numa_mode_error = _standalone_numa_mode(args.numa_mode)
