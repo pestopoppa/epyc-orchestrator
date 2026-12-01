@@ -17,9 +17,13 @@ default: gates
 # ── Main Targets ──────────────────────────────────────────────────────────────
 
 # Run all verification gates
-gates: schema shellcheck lint
+gates: schema shellcheck lint pylint-scripts
     @echo ""
     @echo "✅ All gates passed"
+
+# Lint scripts/autopilot (B1-M3)
+pylint-scripts:
+    ruff check scripts/autopilot
 
 # Show available recipes
 help:

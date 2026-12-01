@@ -36,3 +36,47 @@ def test_make_just_contributing_agree():
     assert "-m pytest tests -q" in mk
     assert "make test" in (ROOT / "Justfile").read_text()
     assert "make test" in (ROOT / "CONTRIBUTING.md").read_text()
+
+
+def _pyproject():
+    import tomllib
+
+    return tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+
+def test_gates_lint_autopilot_scripts():
+    """B1-M3: make/just gates must run ruff over scripts/autopilot."""
+    import re
+
+    mk = (ROOT / "Makefile").read_text()
+    assert re.search(r"^GATES_DEPS := .*\bpylint-scripts\b", mk, re.M)
+    assert "ruff check scripts/autopilot" in mk
+    jf = (ROOT / "Justfile").read_text()
+    assert re.search(r"^gates:.*\bpylint-scripts\b", jf, re.M)
+    assert "ruff check scripts/autopilot" in jf
+
+
+def test_coverage_measures_autopilot_with_branches():
+    """B5-10."""
+    run = _pyproject()["tool"]["coverage"]["run"]
+    assert {"scripts/autopilot", "scripts/analysis"} <= set(run["source"])
+    assert run["branch"] is True
+
+
+def test_pytest_pythonpath_set():
+    """B5-17: one pythonpath setting instead of per-file sys.path inserts."""
+    ini = _pyproject()["tool"]["pytest"]["ini_options"]
+    assert {".", "scripts/autopilot"} <= set(ini["pythonpath"])
+
+
+def test_pytest_config_strict_and_timeout():
+    """A6-13: strict markers, timeout, registered markers, single dev group."""
+    ini = _pyproject()["tool"]["pytest"]["ini_options"]
+    assert "--strict-markers" in ini["addopts"]
+    assert "-v" not in ini["addopts"].split()
+    assert ini["timeout"] > 0
+    names = {m.split(":")[0] for m in ini["markers"]}
+    assert {"slow", "host_paths", "requires_server", "real_kv_slot_io"} <= names
+    groups = _pyproject()["dependency-groups"]["dev"]
+    assert any(d.startswith("pytest>=") for d in groups)
+    assert any(d.startswith("pytest-timeout") for d in groups)

@@ -91,7 +91,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "ruff>=0.8.0",
+    "ruff>=0.15.10",
     "mypy>=1.8.0",
     "pytest>=7.4.0",
     "pytest-asyncio>=0.23.0",
@@ -180,11 +180,31 @@ known-first-party = ["src", "orchestration"]
 testpaths = ["tests", "scripts/autopilot/evals/dtap/tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short"
+addopts = "-q -ra --tb=short --strict-markers"
 asyncio_mode = "auto"
+timeout = 120
+pythonpath = [".", "scripts/autopilot"]
+markers = [
+    "heavy: loads models (may need more memory)",
+    "integration: integration tests",
+    "requires_server: needs a running server (--run-server)",
+    "requires_live_models: needs live models (--run-live-models)",
+    "slow: slow test",
+    "host_paths: touches real host paths",
+    "real_inference_lock_state: uses real inference lock state",
+    "real_kv_slot_io: uses real KV slot I/O",
+    "real_inference_tap: uses real inference tap",
+    "repl_in_process: runs the REPL in-process",
+    "perf_benchmark: performance benchmark",
+    "requires_materialized_trace: reads host trace data",
+    "real_mode: requires real inference servers",
+    "asyncio: async test (pytest-asyncio)",
+    "anyio: async test (anyio)",
+]
 
 [tool.coverage.run]
-source = ["src", "scripts/benchmark"]
+source = ["src", "scripts/benchmark", "scripts/autopilot", "scripts/analysis"]
+branch = true
 omit = [
     "src/gradio_ui.py",        # UI module, not testable in CI
     "src/cli_*.py",            # CLI entrypoints
@@ -219,6 +239,14 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "ruff>=0.15.10",
+    "mypy>=1.8.0",
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-timeout>=2.2.0",
+    "pytest-cov>=4.1.0",
+    "pytest-xdist>=3.5.0",
+    "hypothesis>=6.0.0",
+    "pandas>=2.0.0",
 ]
 
 [tool.hatch.metadata]

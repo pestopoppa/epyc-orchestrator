@@ -19,7 +19,6 @@ can be scored.
 from __future__ import annotations
 
 import json
-import os
 from collections import deque
 from pathlib import Path
 from typing import Any

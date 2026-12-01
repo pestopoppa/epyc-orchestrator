@@ -265,7 +265,7 @@ def classify_trace(trace: str) -> dict[str, Any]:
     if not hits:
         return {"layer": LAYER_PROCEDURAL_SKILL, "basis": "residual", "signatures": []}
     layer = max(
-        (l for l in LAYERS if l in hits), key=lambda l: (len(hits[l]), -LAYERS.index(l))
+        (layer for layer in LAYERS if layer in hits), key=lambda layer: (len(hits[layer]), -LAYERS.index(layer))
     )
     return {"layer": layer, "basis": "signature", "signatures": sorted(hits[layer])}
 
@@ -319,7 +319,7 @@ def diagnose_failure_traces(traces: Iterable[Mapping[str, Any]]) -> dict[str, An
         )
     implicated = None
     if items:
-        implicated = max(LAYERS, key=lambda l: (counts[l], -LAYERS.index(l)))
+        implicated = max(LAYERS, key=lambda layer: (counts[layer], -LAYERS.index(layer)))
     return {
         "schema": LAYER_RECORD_SCHEMA,
         "n_failures": len(items),

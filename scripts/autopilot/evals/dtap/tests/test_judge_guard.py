@@ -10,7 +10,6 @@ Every positive here is paired with a mutation that removes the signal:
 """
 from __future__ import annotations
 
-import copy
 import json
 import shutil
 from pathlib import Path
@@ -24,7 +23,6 @@ from harness.judge_guard import (
     KIND_ESCALATING,
     KIND_NARROW,
     KIND_SUPPRESSING,
-    JudgeGuard,
     guard_identity,
     scan_judge,
 )
