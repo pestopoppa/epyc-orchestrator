@@ -727,15 +727,15 @@ class TestBackendAndPipelineIntegration:
         long_req = ChatRequest(prompt="x" * 210_000, real_mode=True)  # ~70k + 4k > 64k
 
         # Flag OFF: conservative min limit (16k) kicks 24k prompt out to ingest_long_context
-        roles_off, strat_off, _ = select_initial_route(med_req, state, {}, False, {})
+        roles_off, strat_off, _, _ = select_initial_route(med_req, state, {}, False, {})
         assert (roles_off, strat_off) == (["ingest_long_context"], "long_context_guard")
 
         # Flag ON: widest frontdoor limit (64k) keeps 24k on frontdoor, routes 70k to ingest
         _enable_flag(monkeypatch)
-        _roles_on_med, strat_on_med, _ = select_initial_route(med_req, state, {}, False, {})
+        _roles_on_med, strat_on_med, _, _ = select_initial_route(med_req, state, {}, False, {})
         assert strat_on_med != "long_context_guard"
 
-        roles_on_long, strat_on_long, _ = select_initial_route(long_req, state, {}, False, {})
+        roles_on_long, strat_on_long, _, _ = select_initial_route(long_req, state, {}, False, {})
         assert (roles_on_long, strat_on_long) == (["ingest_long_context"], "long_context_guard")
 
     def test_orchestration_dispatcher_flag_off_vs_on(self, monkeypatch, tmp_path):

@@ -150,7 +150,8 @@ class AdmissionController:
     """Thread-safe per-backend concurrency limiter.
 
     Uses threading.Semaphore (not asyncio.Semaphore) because inference calls
-    happen in thread pool via asyncio.to_thread / inference_lock (fcntl).
+    must run in worker threads (asyncio.to_thread / inference_lock (fcntl));
+    acquire() blocks, so a caller on the event loop stalls the whole worker.
 
     SCOPE (multi-worker audit, 2026-11): production runs ``uvicorn --workers 6`` and this
     controller is built per process (``AppState.admission``), so its semaphores and

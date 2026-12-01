@@ -48,21 +48,24 @@ ACCOUNTED_ELSEWHERE = {
     "api/routes/chat.py::_try_cheap_first": "request.prompt/context neutralised by ChatRequest",
     "api/routes/chat.py::chat_stream": "request.prompt neutralised by ChatRequest / builder",
     "api/routes/chat.py::generate": "request.prompt neutralised by ChatRequest / builder",
-    "api/routes/chat_pipeline/stages.py::_quality_escalate": "request.prompt neutralised by ChatRequest",
     "api/routes/chat_pipeline/stages.py::_execute_react": "build_root_lm_prompt neutralises its inputs",
     "api/routes/chat_pipeline/stream_adapter.py::_stream_repl": "build_root_lm_prompt/build_escalation_prompt neutralise",
     "api/routes/chat_pipeline/proactive_stage.py::_request_plan_steps": "plan_prompt comes from build_task_decomposition_prompt (called in _execute_proactive), which neutralises",
-    "api/routes/openai_compat.py::openai_chat_completions": "OpenAIChatRequest messages neutralised (CT-12.3a)",
+    "api/routes/openai_compat.py::_llm_call_with_reasoning": "pass-through for openai_chat_completions prompts (CT-12.3a)",
+    "api/routes/openai_compat.py::_direct_stream_call": "closure inside openai_chat_completions streaming direct branch: sends direct_prompt derived from OpenAIChatRequest (CT-12.3a)",
     "api/routes/openai_compat.py::_run_client_tool_completion": "messages come from OpenAIChatRequest (content + tool_calls neutralised, CT-12.3a)",
     "api/routes/openai_compat.py::_call": "closure inside _run_client_tool_completion (picker re-call): sends the same already-neutralised OpenAIChatRequest messages, plus server-executed list_tools/search_tools/describe_tool results rendered from the CLIENT's own tool definitions (names/descriptions the same client already supplied in this request; no tool-output text)",
     "api/routes/openai_compat.py::generate_stream": "OpenAIChatRequest messages neutralised (CT-12.3a)",
     "api/routes/chat_utils.py::_formalize_output": "build_formalizer_prompt neutralises",
     "api/routes/voice.py::response_events": "prompt neutralised in voice_turn before templating",
+    "api/routes/voice.py::invoke_turn": "closure inside response_events: prompt neutralised in voice_turn before templating",
     "api/routes/chat_delegation.py::_run_specialist_loop": "_build_compact_specialist_prompt / build_root_lm_prompt / corpus ctx neutralise",
     "api/routes/chat_summarization.py::_worker_digest_with_fallback": "prompts neutralised by _run_two_stage_summarization",
-    # session-log prompt builders neutralise the records they embed
+    # session-log prompt builders and compactor neutralise the records they embed
+    "graph/context_arm_ab.py::_call_compactor": "closure inside irc_calibrate_summary, which neutralises segment_text and prev_summary before building messages",
     "graph/session_log.py::consolidate_segment": "build_consolidation_prompt neutralises",
     "graph/session_log.py::summarize_session_with_worker": "build_session_summary_prompt / build_scratchpad_extraction_prompt neutralise",
+    "trace/approval_live.py::call_escalation": "re-answers with request.prompt neutralised by ChatRequest",
     # worker pool: the single sink (_http_call) neutralises; these are pass-throughs
     "services/worker_pool.py::call": "pass-through to _http_call, which neutralises",
     "services/worker_pool.py::batch": "pass-through to _http_call, which neutralises",
@@ -72,6 +75,8 @@ ACCOUNTED_ELSEWHERE = {
     "typed_decisions/native.py::_score_native_batch": "build_native_prompt neutralises STATE",
     "typed_decisions/native.py::run_typed_decisions_native_parallel": "build_native_prompt neutralises STATE",
     "typed_decisions/native.py::worker": "build_native_prompt neutralises STATE",
+    "parallel_step_executor.py::_execute_step": "_build_step_prompt neutralises prior step outputs",
+    "trace/replay/record.py::_wrap_llm_call": "recording pass-through around llm_call; sends nothing itself",
     # offline measurement fixtures authored in-repo; not request-derived
     "typed_decisions/judge_redundancy.py::_run_llm_case": "repo-authored judge fixtures (hashed prompts)",
     "typed_decisions/tool_args_pilot.py::_run_free_case": "repo-authored pilot cases (hashed prompts)",
@@ -91,10 +96,11 @@ def _function_sink_sites() -> dict[str, bool]:
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            # A loaded sink attribute: a call, or a callable handed to asyncio.to_thread.
             calls_sink = any(
-                isinstance(c, ast.Call)
-                and isinstance(c.func, ast.Attribute)
-                and c.func.attr in SINK_CALLS
+                isinstance(c, ast.Attribute)
+                and isinstance(c.ctx, ast.Load)
+                and c.attr in SINK_CALLS
                 for c in ast.walk(node)
             )
             if not calls_sink:
@@ -281,6 +287,15 @@ def test_step_prompt_is_clean_in_both_forms():
     assert not has_control_tokens(structured.to_string())
 
 
+def test_parallel_step_prompt_neutralises_prior_step_outputs():
+    from src.parallel_step_executor import StepExecutor
+
+    ex = StepExecutor(primitives=MagicMock())
+    ex.step_outputs = {"a": INJ}
+    prompt = ex._build_step_prompt({"objective": "o"}, {"action": "x", "inputs": ["a"]})
+    assert "### Output from a" in prompt and not has_control_tokens(prompt)
+
+
 def test_delegation_prompts_are_clean():
     from src.api.routes.chat_delegation_reports import _build_compact_specialist_prompt
 
@@ -357,9 +372,12 @@ def test_repl_data_functions_return_raw_text(tmp_path):
 
 
 def test_data_plane_modules_do_not_neutralise():
-    """Source/data modules stay raw; only model-bound boundaries neutralise."""
+    """Source/data modules do not unconditionally neutralise via control_tokens (CT-12.3c);
+    opt-in CT-12.3(a) apply_boundary_neutraliser hooks remain raw by default."""
     for rel in ("repl_document.py", "tools/web/fetch.py", "tools/web/search.py", "retrieval/kb_rag.py"):
-        assert "neutralis" not in (SRC / rel).read_text(), rel
+        text = (SRC / rel).read_text()
+        for tok in ("neutralise_control_tokens", "neutralise_result", "neutralise_llm_args"):
+            assert tok not in text, (rel, tok)
 
 
 def test_same_text_is_neutralised_when_it_reaches_the_model(tmp_path):

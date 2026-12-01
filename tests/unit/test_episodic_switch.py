@@ -70,7 +70,7 @@ def test_default_and_unset_request_field_run_lookups():
 
 def test_initial_route_default_uses_router(no_long_context):
     router = _router()
-    route, strategy, _ = _route(ChatRequest(prompt="hello", real_mode=True, mock_mode=False), router)
+    route, strategy, _, _ = _route(ChatRequest(prompt="hello", real_mode=True, mock_mode=False), router)
     assert (route, strategy) == (["worker_general"], "learned")
     router.route.assert_called_once()
 
@@ -78,7 +78,7 @@ def test_initial_route_default_uses_router(no_long_context):
 def test_initial_route_request_off_skips_router(no_long_context):
     router = _router()
     req = ChatRequest(prompt="hello", real_mode=True, mock_mode=False, episodic_lookups=False)
-    route, strategy, _ = _route(req, router)
+    route, strategy, _, _ = _route(req, router)
     assert strategy == "rules"
     router.route.assert_not_called()
     router.route_with_skills.assert_not_called()

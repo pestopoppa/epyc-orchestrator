@@ -268,6 +268,7 @@ def local_sidecar_judge_transport(
     """
     import json
 
+    from src.security.control_tokens import neutralise_control_tokens
     from src.typed_decisions.runner import _extract_json_object
     from src.typed_decisions.sidecar_profiles import (
         QuestionFamily,
@@ -287,7 +288,7 @@ def local_sidecar_judge_transport(
         try:
             raw = str(
                 primitives.llm_call(
-                    prompt,
+                    neutralise_control_tokens(prompt),
                     role=eff_role,
                     n_tokens=n_tokens,
                     json_schema=dict(schema),

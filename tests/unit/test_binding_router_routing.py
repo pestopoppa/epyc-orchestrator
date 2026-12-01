@@ -86,7 +86,7 @@ async def test_flag_off_keeps_heuristic_route_and_leaves_router_unset(
     )
 
     async with _isolated_lifespan(monkeypatch, tmp_path, enabled=False) as state:
-        route, strategy, _ = routing_decision.select_initial_route(
+        route, strategy, _, _ = routing_decision.select_initial_route(
             _request(), state, {}, False, {}, _classify_and_route
         )
 
@@ -115,7 +115,7 @@ async def test_flag_on_lifespan_router_applies_declared_binding_through_real_rou
                 source="test-declared-override",
             )
         )
-        route, strategy, _ = routing_decision.select_initial_route(
+        route, strategy, _, _ = routing_decision.select_initial_route(
             _request(), state, {}, False, {}, _classify_and_route
         )
 
@@ -140,7 +140,7 @@ async def test_flag_on_preserves_forced_and_explicit_role_targets(
         state.binding_router.add(
             RoutingBinding("reasoning", "worker_general", BindingPriority.SESSION)
         )
-        route, strategy, _ = routing_decision.select_initial_route(
+        route, strategy, _, _ = routing_decision.select_initial_route(
             _request(**request_kwargs), state, {}, False, {}, _classify_and_route
         )
 
