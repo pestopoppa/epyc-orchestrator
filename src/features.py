@@ -520,6 +520,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # and atomic reaping) beneath userspace src/tool_policy.py for live REPL and worker tool
     # execution. Default OFF in test and prod; off = byte-identical legacy execution path.
     FeatureSpec("broker_v6_kernel_floor", False, False, "BROKER_V6_KERNEL_FLOOR", "HARNESS-KERNEL-FLOOR-EBPF-1: broker-v6 kernel floor (Landlock writable-root/read-deny + extended seccomp + exact-endpoint SCM_RIGHTS broker + cgroup v2 child-process/setsid taint & reaping) beneath userspace src/tool_policy.py (default off)"),
+    # RI-25a (2026-12-01): persist replayable per-delegate() JSONL records (role,
+    # pre/post-truncation input around the 4,000-char hand-off cap, answer, outcome,
+    # and caller follow-up/re-ask linkage) for scripts/analysis/ri25_delegation_replay.py.
+    # Default OFF in test and prod; off = zero-overhead no-op, byte-identical delegate().
+    FeatureSpec("ri25_delegation_record_capture", False, False, "RI25_DELEGATION_RECORD_CAPTURE", "RI-25a: persist replayable per-delegate() JSONL records (role, 4,000-char hand-off cap metrics, input/answer, and caller follow-up linkage) for RI-25 fold replay (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1103,6 +1108,7 @@ class Features:
     rtg_ask_telemetry: bool = False  # RTG-ASK-TELEMETRY: log ask-point entropy, model-initiated escalate() hand-offs, and consult events into progress log (default off)
     toc_supersede_repl_log: bool = False  # TOC-SUPERSEDE-REPL-LOG: record per-turn REPL tool calls and tool-output text (sha256 + length) in trajectory sink (default off)
     broker_v6_kernel_floor: bool = False  # HARNESS-KERNEL-FLOOR-EBPF-1: broker-v6 Landlock+seccomp+exact-endpoint SCM_RIGHTS+cgroup v2 taint floor beneath tool_policy.py (default off)
+    ri25_delegation_record_capture: bool = False  # RI-25a: persist replayable per-delegate() JSONL records for RI-25 fold replay (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

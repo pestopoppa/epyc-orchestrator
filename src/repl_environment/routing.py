@@ -11,6 +11,13 @@ import logging
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.delegation_reports import load_report
 from src.graph.helpers import _validate_final_answer
+from src.orchestration.delegation_records import (
+    HANDOFF_CONTEXT_CAP_CHARS,
+    delegation_record_capture_enabled,
+    new_parallel_group_id,
+    record_caller_followup,
+    record_delegation_call,
+)
 from src.structured_output.repair import parse_with_repair, primitives_completer
 from src.task_ir import canonicalize_task_ir
 from src.roles import Role
@@ -334,6 +341,15 @@ class _RoutingMixin:
             ):
                 self.artifacts["_escalation_handoff_logged"] = True
 
+        if delegation_record_capture_enabled():
+            record_caller_followup(
+                repl=self,
+                kind="caller_escalated_after_delegate",
+                is_reask=True,
+                detail_text=str(reason or ""),
+                escalation_target=target_role,
+            )
+
         target_desc = target_role or "next-tier"
         return f"[ESCALATION REQUESTED -> {target_desc}]: {reason}"
 
@@ -614,7 +630,13 @@ class _RoutingMixin:
         if parallel:
             if schema is not None:
                 return "[ERROR: schema validation is only supported for single delegation]"
-            return self._delegate_parallel(brief, target_role, reason, persona)
+            return self._delegate_parallel(
+                brief,
+                target_role,
+                reason,
+                persona,
+                target_role_raw=to,
+            )
 
         return self._delegate_single(
             brief,
@@ -623,6 +645,7 @@ class _RoutingMixin:
             persona,
             schema=schema,
             max_retries=max_retries,
+            target_role_raw=to,
         )
 
     def _delegate_single(
@@ -633,6 +656,7 @@ class _RoutingMixin:
         persona: str = "",
         schema: dict | None = None,
         max_retries: int = 1,
+        target_role_raw: str | None = None,
     ) -> str:
         """Execute a single delegation to one worker."""
         import time
@@ -660,8 +684,8 @@ class _RoutingMixin:
         delegate_prompt = brief
         if hasattr(self, "context") and self.context:
             # Truncate context to avoid overwhelming small workers
-            ctx_preview = self.context[:4000]
-            if len(self.context) > 4000:
+            ctx_preview = self.context[:HANDOFF_CONTEXT_CAP_CHARS]
+            if len(self.context) > HANDOFF_CONTEXT_CAP_CHARS:
                 ctx_preview += "\n... [truncated]"
             delegate_prompt = (
                 f"{ctx_preview}\n\n"
@@ -673,6 +697,7 @@ class _RoutingMixin:
             if schema is not None
             else delegate_prompt
         )
+        delivered_prompt = neutralise_control_tokens(query_prompt)  # CT-12.3c
         retry_budget = max(0, min(max_retries, _MAX_SCHEMA_RETRIES))
         attempts = 1
         retry_count = 0
@@ -683,7 +708,7 @@ class _RoutingMixin:
             # /completion and /v1 lanes), instead of relying only on the
             # prose preamble above to get the model to comply.
             result = self.llm_primitives.llm_call(
-                neutralise_control_tokens(query_prompt),  # CT-12.3c
+                delivered_prompt,
                 role=target_role,
                 persona=persona or None,
                 json_schema=schema,
@@ -744,6 +769,42 @@ class _RoutingMixin:
                 delegation_record["schema_retry_count"] = retry_count
             self.artifacts["_delegations"].append(delegation_record)
 
+            if delegation_record_capture_enabled():
+                raw_ctx = (
+                    self.context
+                    if (hasattr(self, "context") and isinstance(self.context, str))
+                    else ""
+                )
+                full_delegate_prompt = (
+                    f"{raw_ctx}\n\n## Task\n{brief}" if raw_ctx else brief
+                )
+                full_query_prompt = (
+                    f"{_render_delegate_schema_preamble(schema)}\n\n{full_delegate_prompt}"
+                    if schema is not None
+                    else full_delegate_prompt
+                )
+                record_delegation_call(
+                    repl=self,
+                    target_role=target_role,
+                    target_role_raw=target_role_raw,
+                    brief=brief,
+                    reason=reason,
+                    persona=persona,
+                    raw_context=raw_ctx,
+                    handoff_cap_chars=HANDOFF_CONTEXT_CAP_CHARS,
+                    input_full_text=neutralise_control_tokens(full_query_prompt),
+                    input_delivered_text=delivered_prompt,
+                    answer_text=result,
+                    outcome="ok" if (schema is None or ok) else "schema_invalid",
+                    error=None if (schema is None or ok) else err,
+                    elapsed_sec=elapsed,
+                    parallel=False,
+                    schema_validation=schema is not None,
+                    schema_valid=ok if schema is not None else None,
+                    schema_attempts=attempts if schema is not None else None,
+                    schema_retry_count=retry_count if schema is not None else None,
+                )
+
             self._exploration_log.add_event(
                 "delegate",
                 {
@@ -783,6 +844,42 @@ class _RoutingMixin:
             delegation_record["elapsed_sec"] = round(elapsed, 3)
             self.artifacts["_delegations"].append(delegation_record)
 
+            if delegation_record_capture_enabled():
+                raw_ctx = (
+                    self.context
+                    if (hasattr(self, "context") and isinstance(self.context, str))
+                    else ""
+                )
+                full_delegate_prompt = (
+                    f"{raw_ctx}\n\n## Task\n{brief}" if raw_ctx else brief
+                )
+                full_query_prompt = (
+                    f"{_render_delegate_schema_preamble(schema)}\n\n{full_delegate_prompt}"
+                    if schema is not None
+                    else full_delegate_prompt
+                )
+                record_delegation_call(
+                    repl=self,
+                    target_role=target_role,
+                    target_role_raw=target_role_raw,
+                    brief=brief,
+                    reason=reason,
+                    persona=persona,
+                    raw_context=raw_ctx,
+                    handoff_cap_chars=HANDOFF_CONTEXT_CAP_CHARS,
+                    input_full_text=neutralise_control_tokens(full_query_prompt),
+                    input_delivered_text=delivered_prompt,
+                    answer_text="",
+                    outcome="error",
+                    error=str(e),
+                    elapsed_sec=elapsed,
+                    parallel=False,
+                    schema_validation=schema is not None,
+                    schema_valid=False if schema is not None else None,
+                    schema_attempts=attempts if schema is not None else None,
+                    schema_retry_count=retry_count if schema is not None else None,
+                )
+
             return f"[DELEGATION FAILED: {target_role} -> {e}]"
 
     def _delegate_parallel(
@@ -791,6 +888,7 @@ class _RoutingMixin:
         target_role: str,
         reason: str = "",
         persona: str = "",
+        target_role_raw: str | None = None,
     ) -> list[str]:
         """Execute parallel delegation to multiple workers.
 
@@ -812,7 +910,15 @@ class _RoutingMixin:
 
         if not is_small_worker_role(target_role):
             # Large roles must never run concurrently; fall back to single.
-            return [self._delegate_single(brief, target_role, reason, persona)]
+            return [
+                self._delegate_single(
+                    brief,
+                    target_role,
+                    reason,
+                    persona,
+                    target_role_raw=target_role_raw,
+                )
+            ]
 
         # Parse work items from brief
         # Look for: [a, b, c], numbered lists, file paths, etc.
@@ -820,7 +926,15 @@ class _RoutingMixin:
 
         if len(work_items) <= 1:
             # Not enough items for parallel, fall back to single
-            return [self._delegate_single(brief, target_role, reason, persona)]
+            return [
+                self._delegate_single(
+                    brief,
+                    target_role,
+                    reason,
+                    persona,
+                    target_role_raw=target_role_raw,
+                )
+            ]
 
         start = time.perf_counter()
 
@@ -831,6 +945,9 @@ class _RoutingMixin:
         results: list[str] = []
         # Limit concurrent workers to prevent resource exhaustion
         max_workers = min(4, len(work_items))
+        parallel_group_id = (
+            new_parallel_group_id() if delegation_record_capture_enabled() else None
+        )
 
         from src.repl_environment.knowledge_fence import run_in_context
 
@@ -842,8 +959,12 @@ class _RoutingMixin:
                     item,
                     target_role,
                     persona,
+                    reason,
+                    parallel_group_id,
+                    idx,
+                    target_role_raw,
                 ): item
-                for item in work_items
+                for idx, item in enumerate(work_items)
             }
 
             # Collect results as they complete
@@ -887,22 +1008,83 @@ class _RoutingMixin:
         item: str,
         target_role: str,
         persona: str = "",
+        reason: str = "",
+        parallel_group_id: str | None = None,
+        parallel_item_index: int | None = None,
+        target_role_raw: str | None = None,
     ) -> str:
         """Execute a single parallel work item (called from thread pool)."""
+        import time
+
+        item_start = time.perf_counter()
         # Include original task context (same as _delegate_single)
         delegate_prompt = item
         if hasattr(self, "context") and self.context:
-            ctx_preview = self.context[:4000]
-            if len(self.context) > 4000:
+            ctx_preview = self.context[:HANDOFF_CONTEXT_CAP_CHARS]
+            if len(self.context) > HANDOFF_CONTEXT_CAP_CHARS:
                 ctx_preview += "\n... [truncated]"
             delegate_prompt = f"{ctx_preview}\n\n## Task\n{item}"
+        delivered_prompt = neutralise_control_tokens(delegate_prompt)  # CT-12.3c
         try:
-            return self.llm_primitives.llm_call(
-                neutralise_control_tokens(delegate_prompt),  # CT-12.3c
+            result = self.llm_primitives.llm_call(
+                delivered_prompt,
                 role=target_role,
                 persona=persona or None,
             )
+            if delegation_record_capture_enabled():
+                raw_ctx = (
+                    self.context
+                    if (hasattr(self, "context") and isinstance(self.context, str))
+                    else ""
+                )
+                full_delegate_prompt = f"{raw_ctx}\n\n## Task\n{item}" if raw_ctx else item
+                record_delegation_call(
+                    repl=self,
+                    target_role=target_role,
+                    target_role_raw=target_role_raw,
+                    brief=item,
+                    reason=reason,
+                    persona=persona,
+                    raw_context=raw_ctx,
+                    handoff_cap_chars=HANDOFF_CONTEXT_CAP_CHARS,
+                    input_full_text=neutralise_control_tokens(full_delegate_prompt),
+                    input_delivered_text=delivered_prompt,
+                    answer_text=result,
+                    outcome="ok",
+                    error=None,
+                    elapsed_sec=time.perf_counter() - item_start,
+                    parallel=True,
+                    parallel_group_id=parallel_group_id,
+                    parallel_item_index=parallel_item_index,
+                )
+            return result
         except Exception as e:
+            if delegation_record_capture_enabled():
+                raw_ctx = (
+                    self.context
+                    if (hasattr(self, "context") and isinstance(self.context, str))
+                    else ""
+                )
+                full_delegate_prompt = f"{raw_ctx}\n\n## Task\n{item}" if raw_ctx else item
+                record_delegation_call(
+                    repl=self,
+                    target_role=target_role,
+                    target_role_raw=target_role_raw,
+                    brief=item,
+                    reason=reason,
+                    persona=persona,
+                    raw_context=raw_ctx,
+                    handoff_cap_chars=HANDOFF_CONTEXT_CAP_CHARS,
+                    input_full_text=neutralise_control_tokens(full_delegate_prompt),
+                    input_delivered_text=delivered_prompt,
+                    answer_text="",
+                    outcome="error",
+                    error=str(e),
+                    elapsed_sec=time.perf_counter() - item_start,
+                    parallel=True,
+                    parallel_group_id=parallel_group_id,
+                    parallel_item_index=parallel_item_index,
+                )
             return f"[ERROR: {e}]"
 
     def _parse_parallel_work_items(self, brief: str) -> list[str]:

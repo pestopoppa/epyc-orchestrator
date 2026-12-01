@@ -239,6 +239,15 @@ class _ContextMixin:
                 "FINAL() was called with an empty answer, so it was not accepted. "
                 "Call FINAL() again with the actual answer text."
             )
+        if getattr(_get_features(), "ri25_delegation_record_capture", False):
+            from src.orchestration.delegation_records import record_caller_followup
+
+            record_caller_followup(
+                repl=self,
+                kind="caller_final_after_delegate",
+                is_reask=False,
+                detail_text=str(answer),
+            )
         raise FinalSignal(str(answer))
 
     def _final_var(self, var_name: str) -> None:
@@ -263,6 +272,17 @@ class _ContextMixin:
                 )
         if var_name not in self.artifacts:
             raise KeyError(f"Variable '{var_name}' not found in artifacts")
+        from src.features import features as _get_features
+
+        if getattr(_get_features(), "ri25_delegation_record_capture", False):
+            from src.orchestration.delegation_records import record_caller_followup
+
+            record_caller_followup(
+                repl=self,
+                kind="caller_final_after_delegate",
+                is_reask=False,
+                detail_text=str(self.artifacts[var_name]),
+            )
         raise FinalSignal(str(self.artifacts[var_name]))
 
     # ------------------------------------------------------------------
