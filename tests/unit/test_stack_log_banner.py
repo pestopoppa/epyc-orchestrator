@@ -69,6 +69,33 @@ def test_banner_failure_never_raises(tmp_path):
     banner.write_launch_pid(_Broken(), rec, 1)  # must not raise
 
 
+
+def test_failed_sidecar_rewrite_warns_and_drops_the_stale_identity(tmp_path, monkeypatch, capsys):
+    """A5-12: a stale <port>.json would attribute this launch's requests to the previous one."""
+    from src.backends import serving_calls
+
+    def _enospc(*_a):
+        raise OSError(28, "No space left on device")
+
+    log_path = tmp_path / "llama-server-8070.log"
+    with open(log_path, "a") as log:
+        banner.write_launch_pid(log, banner.write_launch_banner(log, port=8070, roles=["r"], argv=ARGV), 1)
+        monkeypatch.setattr(banner.os, "replace", _enospc)
+        banner.write_launch_pid(log, banner.write_launch_banner(log, port=8070, roles=["r"], argv=ARGV), 2)
+
+    assert "[launch-banner] sidecar write failed" in capsys.readouterr().err
+    assert "[launch-banner] sidecar write failed" in log_path.read_text()
+    assert [p.name for p in (tmp_path / "server_launches").iterdir()] == ["launches.jsonl"]
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_LOG_DIR", str(tmp_path))
+    serving_calls._SIDECAR_CACHE.clear()
+    identity = serving_calls.server_identity(8070)
+    assert identity["identity_source"] != "stack_sidecar"
+    assert "launch_id" not in identity
+    assert identity["argv_sha256"] is None
+    monkeypatch.setattr(serving_calls, "_declared_identity", lambda _port: {})
+    assert serving_calls.server_identity(8070)["identity_source"] == "absent"
+
+
 # ── every start_server branch writes the banner (fake Popen) ─────────────────
 
 
@@ -119,7 +146,7 @@ def test_every_launch_branch_writes_banner_before_output(harness, branch):
     assert lines[0].startswith("=== launch ") and "port=8070" in lines[0]
     assert lines[1].startswith("=== launch-detail ")
     assert lines.index("fake server output") > 1
-    assert any(l.startswith("=== launched ") and "pid=4242" in l for l in lines)
+    assert any(line.startswith("=== launched ") and "pid=4242" in line for line in lines)
     sidecar = json.loads((Path(harness.log_dir) / "server_launches" / "8070.json").read_text())
     assert sidecar["pid"] == 4242 and sidecar["binary"] == "/k/bin/llama-server"
     assert sidecar["argv"][-4:] == ["-m", "/m/fake.gguf", "--port", "1"]
