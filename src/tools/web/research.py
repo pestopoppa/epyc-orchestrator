@@ -776,15 +776,24 @@ def _synthesize_page(
     # <start_of_turn>...<end_of_turn>) — every synthesis call returned
     # 0 tokens because gemma didn't recognize the Qwen markers.
     from src.api.routes.chat_utils import apply_chat_template_for_model
+    from src.security.control_token_neutraliser import apply_boundary_neutraliser
     from src.security.control_tokens import neutralise_control_tokens
 
     # CT-12.3a: page text, title, URL and query are untrusted (also the cache /
     # crawl4ai / urllib routes that bypass fetch._fetch_url). Neutralise BEFORE
     # the orchestrator wraps its own turn markers around the body.
-    content = neutralise_control_tokens(content)
-    title = neutralise_control_tokens(title)
-    url_for_prompt = neutralise_control_tokens(url)
-    query = neutralise_control_tokens(query)
+    content = neutralise_control_tokens(
+        apply_boundary_neutraliser(content, boundary="web_fetch")
+    )
+    title = neutralise_control_tokens(
+        apply_boundary_neutraliser(title, boundary="web_fetch")
+    )
+    url_for_prompt = neutralise_control_tokens(
+        apply_boundary_neutraliser(url, boundary="web_fetch")
+    )
+    query = neutralise_control_tokens(
+        apply_boundary_neutraliser(query, boundary="user_input")
+    )
 
     body = (
         f"You are a research assistant. Extract and synthesize the most relevant "

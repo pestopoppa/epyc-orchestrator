@@ -605,6 +605,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("consult_integration_metrics", False, False, "CONSULT_INTEGRATION_METRICS", "P4-1: emit consult integration-quality metrics (advice_adopted_correctly, issue_catch_rate, false_block_rate, downstream_answer_quality_delta, contention_impact_tax) via harness_schema; zero writes when off (default off)", env_on="1", env_off="0"),
     # EV-16 / S3-EV-02 (eval-tower-program.md:208): fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default OFF).
     FeatureSpec("autopilot_rubric_judge_validity_gate", False, False, "RUBRIC_JUDGE_VALIDITY_GATE", "EV-16 (S3-EV-02): fail-closed gate requiring a passing fine-grained/swapped-pairwise controlled-perturbation validity receipt before AUTOPILOT_RUBRIC_JUDGE_ROLES scores quality-axis items (default off)", env_name="AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", env_on="1", env_off="0"),
+    # CT-12.3(a) & CT-21 (2026-12-01): orchestrator control-token neutraliser (off/warn/neutralise;
+    # defaults to warn when enabled via ORCHESTRATOR_CONTROL_TOKEN_MODE) and architect-only
+    # boundary-only "data, not instructions" sentence. Both default OFF in test and prod.
+    FeatureSpec("control_token_neutraliser", False, False, "CONTROL_TOKEN_NEUTRALISER", "CT-12.3(a): orchestrator-side control-token neutraliser at untrusted content boundaries with off/warn/neutralise modes (defaults to warn when enabled; default off)"),
+    FeatureSpec("architect_boundary_sentence", False, False, "ARCHITECT_BOUNDARY_SENTENCE", "CT-21: inject architect-only boundary-only 'data, not instructions' sentence for architect roles (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1218,6 +1223,8 @@ class Features:
     dc1_resume_preamble_telemetry: bool = False  # D-c1: paired resume-preamble sizing & post-resume re-derivation telemetry (default off)
     consult_integration_metrics: bool = False  # P4-1: emit consult integration-quality metrics via harness_schema (default off)
     autopilot_rubric_judge_validity_gate: bool = False  # EV-16: fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default off)
+    control_token_neutraliser: bool = False  # CT-12.3(a): orchestrator control-token neutraliser with off/warn/neutralise modes (default off)
+    architect_boundary_sentence: bool = False  # CT-21: architect-only boundary-only 'data, not instructions' sentence (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

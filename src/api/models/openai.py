@@ -362,13 +362,24 @@ class OpenAIChatRequest(BaseModel):
         """CT-12.3a: every client-supplied message (user, tool result, replayed
         assistant turn, tool-call arguments) is untrusted content; break chat
         control-token spellings so llama-server cannot parse them as specials."""
+        from src.security.control_token_neutraliser import apply_boundary_neutraliser_value
         from src.security.control_tokens import neutralise_value
 
         return [
             m.model_copy(
                 update={
-                    "content": neutralise_value(m.content),
-                    "tool_calls": neutralise_value(m.tool_calls),
+                    "content": neutralise_value(
+                        apply_boundary_neutraliser_value(
+                            m.content,
+                            boundary="tool_output" if m.role == "tool" else "user_input",
+                        )
+                    ),
+                    "tool_calls": neutralise_value(
+                        apply_boundary_neutraliser_value(
+                            m.tool_calls,
+                            boundary="tool_output" if m.role == "tool" else "user_input",
+                        )
+                    ),
                 }
             )
             for m in messages

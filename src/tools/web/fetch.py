@@ -239,7 +239,9 @@ def _fetch_url(url: str, max_length: int = 8000, timeout: int = _WEB_FETCH_TIMEO
         content, cached_at = _fetch_cache[cache_key]
         if time.time() - cached_at < _CACHE_TTL_SECONDS:
             logger.debug(f"Cache hit for {url}")
-            return content
+            from src.security.control_token_neutraliser import apply_boundary_neutraliser
+
+            return apply_boundary_neutraliser(content, boundary="web_fetch")
 
     from src.repl_environment.exec_containment import flag_enabled
 
@@ -270,7 +272,9 @@ def _fetch_url(url: str, max_length: int = 8000, timeout: int = _WEB_FETCH_TIMEO
     # Cache result
     _fetch_cache[cache_key] = (content, time.time())
 
-    return content
+    from src.security.control_token_neutraliser import apply_boundary_neutraliser
+
+    return apply_boundary_neutraliser(content, boundary="web_fetch")
 
 
 def _audit_fetch(url: str, started: float, result: Any) -> None:

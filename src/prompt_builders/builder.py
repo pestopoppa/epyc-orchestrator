@@ -24,9 +24,13 @@ from src.prompt_builders.types import (
     StepPrompt,
 )
 from src.prompt_builders.constants import (
+    ARCHITECT_BOUNDARY_SENTENCE,
     COMPACT_ROOT_LM_TOOLS,
     DEFAULT_ROOT_LM_RULES,
     DEFAULT_ROOT_LM_TOOLS,
+    architect_boundary_sentence_enabled,
+    inject_architect_boundary_sentence,
+    is_architect_role,
 )
 from src.prompt_builders.resolver import resolve_prompt
 from src.prompt_builders.agent_file import with_agent_file
@@ -34,6 +38,7 @@ from src.roles import Role, chain_name_to_role, get_tier
 from src.runtime import routing_stage_timing
 from src.task_ir import canonicalize_task_ir
 from src.features import features as _get_features
+from src.security.control_token_neutraliser import apply_boundary_neutraliser as _ct_boundary
 from src.security.control_tokens import neutralise_control_tokens as _ct_neutralise
 from src.security.untrusted_text import (
     UNTRUSTED_NOTICE as _UT_NOTICE,
@@ -315,11 +320,11 @@ class PromptBuilder:
         _last_in_history = bool(_history_block)
         # CT-12.3a: user task, REPL output/error, state previews and retrieved
         # corpus context are untrusted; the system/tools/rules text is ours.
-        state = _ct_neutralise(state)
-        original_prompt = _ct_neutralise(original_prompt)
-        last_output = _ct_neutralise(last_output)
-        last_error = _ct_neutralise(last_error)
-        corpus_context = _ct_neutralise(corpus_context)
+        state = _ct_neutralise(_ct_boundary(state, boundary="tool_output"))
+        original_prompt = _ct_neutralise(_ct_boundary(original_prompt, boundary="user_input"))
+        last_output = _ct_neutralise(_ct_boundary(last_output, boundary="tool_output"))
+        last_error = _ct_neutralise(_ct_boundary(last_error, boundary="tool_output"))
+        corpus_context = _ct_neutralise(_ct_boundary(corpus_context, boundary="rag_snippet"))
 
         # RTE-PFX-3: with repl_turn_counter_tail the per-turn counter leaves the head of the
         # state block (the first divergence between consecutive turns) for the prompt tail.
@@ -758,7 +763,7 @@ class PromptBuilder:
         # CT-12.3a: draft summary, document excerpts and figure text are untrusted.
         return _ct_neutralise("\n".join(parts))
 
-    def get_system_prompt(self, role: Role) -> str:
+    def get_system_prompt(self, role: Role | str) -> str:
         """Get the system prompt for a specific role.
 
         Hot-swappable: reads from orchestration/prompts/roles/{role.value}.md
@@ -770,11 +775,13 @@ class PromptBuilder:
         Returns:
             System prompt string.
         """
-        tier = get_tier(role)
-        role_name = role.value
+        role_name = role.value if isinstance(role, Role) else str(role).strip()
+        resolved_role = role if isinstance(role, Role) else Role.from_string(role_name)
+        tier = get_tier(resolved_role if resolved_role is not None else role_name)
 
+        fallback_key = resolved_role if resolved_role is not None else role
         fallback = _ROLE_PROMPT_FALLBACKS.get(
-            role,
+            fallback_key,
             f"You are a {tier.name.lower()}-tier {role_name} assistant. "
             f"Complete tasks efficiently and accurately.",
         )
@@ -794,6 +801,10 @@ class PromptBuilder:
                     prompt = f"{prompt}\n\n## User Profile\n{_snapshot}"
             except Exception:
                 pass  # fail-silent: profile unavailable should not break prompting
+
+        # CT-21: boundary-only sentence for architect roles only (default off).
+        if architect_boundary_sentence_enabled() and is_architect_role(role):
+            prompt = f"{prompt}\n\n{ARCHITECT_BOUNDARY_SENTENCE}"
 
         return prompt
 
@@ -1475,9 +1486,12 @@ def build_task_decomposition_prompt(objective: str, context: str = "") -> str:
     Returns:
         Prompt string for the architect model.
     """
-    context_note = f"\nContext ({len(context)} chars): {context[:200]}..." if context else ""
-    return _ct_neutralise(resolve_prompt(  # CT-12.3c: objective/context are untrusted
+    objective_clean = _ct_boundary(objective, boundary="user_input")
+    context_clean = _ct_boundary(context, boundary="rag_snippet") if context else context
+    context_note = f"\nContext ({len(context_clean)} chars): {context_clean[:200]}..." if context_clean else ""
+    rendered = _ct_neutralise(resolve_prompt(  # CT-12.3c: objective/context are untrusted
         "task_decomposition", _TASK_DECOMPOSITION_FALLBACK,
-        objective=objective[:500],
+        objective=objective_clean[:500],
         context_note=context_note,
     ))
+    return inject_architect_boundary_sentence(rendered, anchor="\nTask: ")

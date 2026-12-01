@@ -193,8 +193,10 @@ class ChatRequest(BaseModel):
     @classmethod
     def _neutralise_control_tokens(cls, value: str) -> str:
         """CT-12.3a: API content is untrusted; break chat control-token spellings."""
+        from src.security.control_token_neutraliser import apply_boundary_neutraliser
         from src.security.control_tokens import neutralise_control_tokens
 
+        value = apply_boundary_neutraliser(value, boundary="user_input")
         return neutralise_control_tokens(value)
 
     @field_validator("role", "force_role")

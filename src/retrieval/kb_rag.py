@@ -1058,7 +1058,15 @@ def query(
         )
 
     conn.close()
-    return results[:top_k]
+    top_results = results[:top_k]
+    from src.security.control_token_neutraliser import apply_boundary_neutraliser
+
+    for item in top_results:
+        if isinstance(item.get("snippet"), str):
+            item["snippet"] = apply_boundary_neutraliser(
+                item["snippet"], boundary="rag_snippet"
+            )
+    return top_results
 
 
 def stats(index_dir: Path | str = DEFAULT_INDEX_DIR) -> dict[str, Any]:

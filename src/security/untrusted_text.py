@@ -71,6 +71,9 @@ def sanitize_tool_text(text: str, cap: int | None = None) -> str:
 
     # Shadow-only DataFilter-8B inspection (default off; zero mutation of text).
     shadow_inspect_tool_output(text)
+    from src.security.control_token_neutraliser import apply_boundary_neutraliser
+
+    text = apply_boundary_neutraliser(text, boundary="tool_output")
     text = text.replace("```", "`" + ZWSP + "`" + ZWSP + "`")
     text = text.replace(UNTRUSTED_OPEN, "<<" + ZWSP + "<UNTRUSTED_TOOL_DATA")
     text = text.replace(UNTRUSTED_CLOSE, "UNTRUSTED_TOOL_DATA>" + ZWSP + ">>")

@@ -24,6 +24,7 @@ from src.prompt_builders.types import (
 
 # Constants and ReAct
 from src.prompt_builders.constants import (
+    ARCHITECT_BOUNDARY_SENTENCE,
     COMPACT_ROOT_LM_TOOLS,
     DEFAULT_ROOT_LM_RULES,
     DEFAULT_ROOT_LM_TOOLS,
@@ -33,7 +34,9 @@ from src.prompt_builders.constants import (
     VISION_REACT_EXECUTABLE_TOOLS,
     VISION_REACT_TOOL_WHITELIST,
     VISION_TOOL_DESCRIPTIONS,
+    architect_boundary_sentence_enabled,
     build_react_prompt,
+    is_architect_role,
 )
 
 # Builder class and module-level functions
@@ -81,6 +84,9 @@ __all__ = [
     "EscalationPrompt",
     "StepPrompt",
     # Constants
+    "ARCHITECT_BOUNDARY_SENTENCE",
+    "architect_boundary_sentence_enabled",
+    "is_architect_role",
     "COMPACT_ROOT_LM_TOOLS",
     "DEFAULT_ROOT_LM_TOOLS",
     "VERBOSE_ROOT_LM_TOOLS",
