@@ -101,6 +101,7 @@ class GpuServingSurface:
     cpu_fallback_role: str = ""
     aliases: tuple[str, ...] = ()
     draft_p_min: float | None = None
+    kv_dtype: str | None = None
 
     def __post_init__(self) -> None:
         if not str(self.model_id or "").strip():
@@ -404,6 +405,7 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
             "qwen36_35b_a3b_mtp_q8_local",
         ),
         draft_p_min=0.0,
+        kv_dtype="q8_0",
     )
 
     return {
@@ -428,9 +430,15 @@ def _positive_int(value: Any) -> int | None:
     return None
 
 
-def _extract_kv_bytes_from_block(block: Any) -> int | None:
+def _extract_kv_bytes_from_block(block: Any, *, kv_dtype: str | None = None) -> int | None:
     if not isinstance(block, Mapping):
         return None
+    if kv_dtype:
+        by_dtype = block.get("kv_bytes_per_token_by_dtype")
+        if isinstance(by_dtype, Mapping):
+            matched = _positive_int(by_dtype.get(kv_dtype))
+            if matched is not None:
+                return matched
     direct = _positive_int(block.get("kv_bytes_per_token"))
     if direct is not None:
         return direct
@@ -504,7 +512,7 @@ def resolve_registry_kv_bytes_per_token(
         else gpu_candidates + shape_candidates
     )
     for block in ordered:
-        val = _extract_kv_bytes_from_block(block)
+        val = _extract_kv_bytes_from_block(block, kv_dtype=surface.kv_dtype)
         if val is not None:
             return val
     return None
