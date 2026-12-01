@@ -420,11 +420,11 @@ class TestProductionRegistry:
         """Test loading the actual production registry."""
         loader = RegistryLoader(validate_paths=True)
 
-        # Should have all expected tiers
+        # Should have all active serving tiers (standalone tier-D draft_role entries
+        # were retired from the lean lineup under DRAFT-SEL-2)
         assert len(loader.get_roles_by_tier("A")) >= 1
         assert len(loader.get_roles_by_tier("B")) >= 1
         assert len(loader.get_roles_by_tier("C")) >= 1
-        assert len(loader.get_roles_by_tier("D")) >= 1
 
         # Key roles should exist
         assert "frontdoor" in loader.roles

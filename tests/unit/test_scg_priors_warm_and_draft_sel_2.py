@@ -483,6 +483,8 @@ def test_draft_sel_2_zero_legacy_warnings_and_topology_selection(tmp_path: Path)
     master_path = _write_yaml(tmp_path / "master.yaml", master)
     compiled = compile_lean(master_path, active, LIVE_TOPOLOGY_PATH)
     assert compiled["server_mode"] == lean["server_mode"]
+    assert compiled["roles"] == lean["roles"]
+    assert compiled == lean
 
 
 def test_draft_sel_2_launch_argv_parity_for_migrated_servers(
