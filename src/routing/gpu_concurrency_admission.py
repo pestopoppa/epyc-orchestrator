@@ -1,0 +1,818 @@
+"""GPU concurrency admission control and np x reasoning_budget surface (TB-6-ROUTER).
+
+Implements the non-inference GPU admission & concurrency-policy layer specified in
+``handoffs/active/context-and-token-economy.md:251-283``:
+
+1. Frozen ``GpuServingSurface`` catalog carrying verified MI210 ``C27-r5`` serving
+   numbers alongside ``TB-6-exec`` surfaces for:
+   - ``architect_critic`` (``Qwen3.8-27B-Q8_0``, ``:8083``, dense)
+   - ``inkling2_mini`` (``Inkling-2-Mini-GSQ-RCO-IQ3_S``, MoE, ``forbidden_nps=(2,)``)
+   - ``q38fn_hybrid`` (``Qwen3.8-Flash-Next-UD-IQ4_XS``, ``:8074``, MoE, ``forbidden_nps=(2,)``)
+2. Pure lookup ``lookup_np_policy(model_id, reasoning_budget_tokens)`` returning
+   ``(optimal_np, expected_agg_tps, expected_per_req_tps, np_ceiling)``.
+3. Thread-safe ``GpuConcurrencyAdmissionController`` tracking active slot KV load
+   ``Sigma(budget_i * kv_bytes_per_token)`` against BOTH ``vram_cap_gib`` AND
+   ``bw_collapse_budget_gib``, enforcing ``np_ceiling(budget)`` and MoE ``np=2``
+   exclusions, and emitting typed ``AdmissionDecision`` (``ADMIT`` | ``QUEUE`` |
+   ``SHED_BUDGET`` | ``ROUTE_CPU``).
+4. Strictly gated behind ``features().gpu_np_budget_admission`` (default ``False``):
+   when OFF, admission returns unconditional ``ADMIT`` pass-through with zero live
+   behavior change.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
+
+_GIB_BYTES = 1024 * 1024 * 1024
+
+ACTION_ADMIT = "ADMIT"
+ACTION_QUEUE = "QUEUE"
+ACTION_SHED_BUDGET = "SHED_BUDGET"
+ACTION_ROUTE_CPU = "ROUTE_CPU"
+VALID_ADMISSION_ACTIONS: frozenset[str] = frozenset(
+    {ACTION_ADMIT, ACTION_QUEUE, ACTION_SHED_BUDGET, ACTION_ROUTE_CPU}
+)
+
+
+def gpu_np_budget_admission_enabled() -> bool:
+    """Return True iff ``features().gpu_np_budget_admission`` is enabled."""
+    try:
+        from src.features import features as _get_features
+
+        return bool(_get_features().gpu_np_budget_admission)
+    except Exception:  # noqa: BLE001 - fail closed when features unavailable
+        return False
+
+
+@dataclass(frozen=True)
+class SurfacePoint:
+    """Single measured ``(budget_tokens, np)`` operating point on a GPU surface."""
+
+    budget_tokens: int
+    np: int
+    agg_tps: float
+    per_req_tps: float
+    vram_gib: float | None = None
+    source: str = ""
+
+    def __post_init__(self) -> None:
+        if int(self.budget_tokens) <= 0:
+            raise ValueError(f"budget_tokens must be > 0, got {self.budget_tokens!r}")
+        if int(self.np) <= 0:
+            raise ValueError(f"np must be > 0, got {self.np!r}")
+        if float(self.agg_tps) <= 0.0 or float(self.per_req_tps) <= 0.0:
+            raise ValueError("agg_tps and per_req_tps must be positive")
+
+
+@dataclass(frozen=True)
+class GpuServingSurface:
+    """Frozen ``optimal_gpu_serving`` surface for one GPU-resident model."""
+
+    model_id: str
+    role: str
+    port: int
+    is_moe: bool
+    kv_bytes_per_token: int
+    vram_cap_gib: float
+    bw_collapse_budget_gib: float
+    np_ceiling_by_budget: Mapping[int, int]
+    surface_points: tuple[SurfacePoint, ...]
+    forbidden_nps: tuple[int, ...] = ()
+    cpu_fallback_role: str = ""
+    aliases: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not str(self.model_id or "").strip():
+            raise ValueError("model_id must be non-empty")
+        if int(self.kv_bytes_per_token) <= 0:
+            raise ValueError("kv_bytes_per_token must be > 0")
+        if float(self.vram_cap_gib) <= 0.0:
+            raise ValueError("vram_cap_gib must be > 0")
+        if float(self.bw_collapse_budget_gib) <= 0.0:
+            raise ValueError("bw_collapse_budget_gib must be > 0")
+        if not self.np_ceiling_by_budget:
+            raise ValueError("np_ceiling_by_budget must be non-empty")
+        if not self.surface_points:
+            raise ValueError("surface_points must be non-empty")
+        sorted_ceilings = {
+            int(k): int(v)
+            for k, v in sorted(self.np_ceiling_by_budget.items(), key=lambda kv: int(kv[0]))
+        }
+        for k, v in sorted_ceilings.items():
+            if k <= 0 or v <= 0:
+                raise ValueError(f"np_ceiling_by_budget entries must be positive, got {k}: {v}")
+        object.__setattr__(self, "np_ceiling_by_budget", MappingProxyType(sorted_ceilings))
+        object.__setattr__(self, "surface_points", tuple(self.surface_points))
+        object.__setattr__(self, "forbidden_nps", tuple(int(x) for x in self.forbidden_nps))
+        object.__setattr__(self, "aliases", tuple(str(a) for a in self.aliases))
+
+    def np_ceiling(self, reasoning_budget_tokens: int) -> int:
+        """Return concurrency ceiling ``np_ceiling(budget)`` for the given budget."""
+        budget = int(reasoning_budget_tokens)
+        if budget < 0:
+            raise ValueError(f"reasoning_budget_tokens must be >= 0, got {budget}")
+        buckets = sorted(self.np_ceiling_by_budget.keys())
+        for bucket in buckets:
+            if budget <= bucket:
+                return self.np_ceiling_by_budget[bucket]
+        return self.np_ceiling_by_budget[buckets[-1]]
+
+
+def _build_default_catalog() -> dict[str, GpuServingSurface]:
+    """Build the verified C27-r5 + TB-6-exec GPU serving surface catalog."""
+    # 1. architect_critic: Qwen3.8-27B-Q8_0 on MI210 (:8083)
+    # KV geometry (qwen35 27B): 16 full-attn layers * 2(K+V) * 4 kv_heads * 256 dim * (34/32) B = 34,816 B/tok (q8_0 KV)
+    # Dynamic KV VRAM cap: 24.0 GiB (64 GiB MI210 minus ~27.05 GiB weights + DFlash2 + compute reserve).
+    # Bandwidth-collapse knee: 4.25 GiB (131,072 active KV tokens * 34,816 B/tok), well below VRAM cap.
+    # C27-r5 verified points: np1 63.89, np2 77.67 (38.48 GiB), np4 93.19 (46.78 GiB), np8 112.89 (46.07 GiB).
+    # TB-6-exec A3 dense surface: L2k np16 152.9, L8k np16 104.0, L16k np8 100.4; np_ceiling: 16 @<=8k, 8 @16k, 1 @>=32k.
+    architect_critic = GpuServingSurface(
+        model_id="Qwen3.8-27B-Q8_0",
+        role="architect_critic",
+        port=8083,
+        is_moe=False,
+        kv_bytes_per_token=34816,
+        vram_cap_gib=24.0,
+        bw_collapse_budget_gib=4.25,
+        np_ceiling_by_budget={2048: 16, 8192: 16, 16384: 8, 32768: 1},
+        surface_points=(
+            SurfacePoint(2048, 1, 63.89, 63.89, source="C27-r5:stage3_27b_served.np1_df2"),
+            SurfacePoint(2048, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"),
+            SurfacePoint(2048, 4, 93.19, 23.2975, 46.78, "C27-r5:stage3_27b_served.np4_kvq8_262k"),
+            SurfacePoint(2048, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"),
+            SurfacePoint(2048, 16, 152.9, 9.55625, source="TB-6-exec:A3_L2k"),
+            SurfacePoint(8192, 1, 63.89, 63.89, source="C27-r5:stage3_27b_served.np1_df2"),
+            SurfacePoint(8192, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"),
+            SurfacePoint(8192, 4, 93.19, 23.2975, 46.78, "C27-r5:stage3_27b_served.np4_kvq8_262k"),
+            SurfacePoint(8192, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"),
+            SurfacePoint(8192, 16, 104.0, 6.5, source="TB-6-exec:A3_L8k"),
+            SurfacePoint(16384, 1, 41.4, 41.4, source="TB-6-exec:A3_L16k"),
+            SurfacePoint(16384, 2, 64.0, 32.0, source="TB-6-exec:A3_L16k"),
+            SurfacePoint(16384, 4, 90.8, 22.7, source="TB-6-exec:A3_L16k"),
+            SurfacePoint(16384, 8, 100.4, 12.55, source="TB-6-exec:A3_L16k"),
+            SurfacePoint(32768, 1, 63.89, 63.89, source="C27-r5:stage3_27b_served.np1_df2"),
+        ),
+        forbidden_nps=(),
+        cpu_fallback_role="architect_general",
+        aliases=(
+            "architect_critic",
+            "coder_escalation",
+            "ingest_long_context",
+            "qwen3.8-27b-q8_0",
+            "qwen38_27b_q8_local",
+            ":8083",
+        ),
+    )
+
+    # 2. inkling2_mini: Inkling-2-Mini-GSQ-RCO-IQ3_S on MI210 (MoE, forbidden np=2)
+    # Architecture: 8 full-attn visit caches (f16 KV ~16,384 B/tok), 10.91 GiB weights.
+    # C27-r5 verified points: np1 88.75 (17.61 GiB), np4 113.12 (19.39 GiB),
+    # np8 217.79 (13.05 GiB), np16 252.57 (13.93 GiB), np32 316.74 (15.55 GiB),
+    # np64 379.33 (18.83 GiB), d32768 np1 44.83.
+    inkling2_mini = GpuServingSurface(
+        model_id="Inkling-2-Mini-GSQ-RCO-IQ3_S",
+        role="inkling2_mini",
+        port=0,
+        is_moe=True,
+        kv_bytes_per_token=16384,
+        vram_cap_gib=48.0,
+        bw_collapse_budget_gib=8.0,
+        np_ceiling_by_budget={2048: 64, 8192: 32, 16384: 16, 32768: 4},
+        surface_points=(
+            SurfacePoint(2048, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
+            SurfacePoint(2048, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
+            SurfacePoint(2048, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
+            SurfacePoint(2048, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
+            SurfacePoint(2048, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"),
+            SurfacePoint(2048, 64, 379.33, 5.927031, 18.83, "C27-r5:stage4_ink2_served.np64_plain_wpr1"),
+            SurfacePoint(8192, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
+            SurfacePoint(8192, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
+            SurfacePoint(8192, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
+            SurfacePoint(8192, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
+            SurfacePoint(8192, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"),
+            SurfacePoint(16384, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
+            SurfacePoint(16384, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
+            SurfacePoint(16384, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
+            SurfacePoint(16384, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
+            SurfacePoint(32768, 1, 44.83, 44.83, source="C27-r5:stage3_ink2_32k_summary.n_gen16"),
+            SurfacePoint(32768, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
+        ),
+        forbidden_nps=(2,),
+        cpu_fallback_role="worker_general",
+        aliases=(
+            "inkling2_mini",
+            "inkling-2-mini",
+            "inkling-2-mini-gsq-rco-iq3_s",
+            "ink2_iq3s",
+        ),
+    )
+
+    # 3. q38fn_hybrid: Qwen3.8-Flash-Next-UD-IQ4_XS hybrid MI210+16T (:8074, MoE, forbidden np=2)
+    # C27-r5 MTP verified points: d1k 52.48, d16k 45.14, d32k 45.45, d45k 38.76 (61.05-61.06 GiB VRAM).
+    # Concurrent np2/np4 (Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4.json):
+    #   np2 d1k 46.78 (dip below np1 52.48 -> forbidden), np4 d1k 55.01 (61.73 GiB),
+    #   np2 d4k 25.13, np4 d4k 26.79 (collapses below np1 -> np_ceiling=1 at >=8k).
+    q38fn_hybrid = GpuServingSurface(
+        model_id="Qwen3.8-Flash-Next-UD-IQ4_XS",
+        role="architect_general",
+        port=8074,
+        is_moe=True,
+        kv_bytes_per_token=17408,
+        vram_cap_gib=2.8,
+        bw_collapse_budget_gib=1.5,
+        np_ceiling_by_budget={2048: 4, 8192: 1, 16384: 1, 32768: 1},
+        surface_points=(
+            SurfacePoint(2048, 1, 52.48, 52.48, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d1k"),
+            SurfacePoint(2048, 2, 46.78, 23.39, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d1k"),
+            SurfacePoint(2048, 4, 55.01, 13.7525, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d1k"),
+            SurfacePoint(8192, 1, 52.48, 52.48, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d1k"),
+            SurfacePoint(8192, 2, 25.13, 12.565, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d4k"),
+            SurfacePoint(8192, 4, 26.79, 6.6975, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d4k"),
+            SurfacePoint(16384, 1, 45.14, 45.14, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d16k"),
+            SurfacePoint(32768, 1, 45.45, 45.45, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d32k"),
+            SurfacePoint(45000, 1, 38.76, 38.76, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d45k"),
+        ),
+        forbidden_nps=(2,),
+        cpu_fallback_role="architect_general_cpu_48t",
+        aliases=(
+            "q38fn_hybrid",
+            "architect_general",
+            "architect_general_hybrid",
+            "qwen3.8-flash-next-ud-iq4_xs",
+            "qwen3.8-flash-next",
+            "qwen38_flash_next_ud_iq4xs_local",
+            ":8074",
+        ),
+    )
+
+    return {
+        "architect_critic": architect_critic,
+        "inkling2_mini": inkling2_mini,
+        "q38fn_hybrid": q38fn_hybrid,
+    }
+
+
+OPTIMAL_GPU_SERVING_CATALOG: Mapping[str, GpuServingSurface] = MappingProxyType(
+    _build_default_catalog()
+)
+
+
+def _normalize_key(identifier: str) -> str:
+    return str(identifier or "").strip().lower()
+
+
+def find_gpu_serving_surface(
+    model_or_role: str,
+    *,
+    catalog: Mapping[str, GpuServingSurface] | None = None,
+) -> GpuServingSurface | None:
+    """Resolve a model ID, catalog key, role, or port alias to a ``GpuServingSurface``."""
+    needle = _normalize_key(model_or_role)
+    if not needle:
+        return None
+    cat = catalog if catalog is not None else OPTIMAL_GPU_SERVING_CATALOG
+
+    # Direct key match (case-insensitive)
+    for key, surface in cat.items():
+        if _normalize_key(key) == needle:
+            return surface
+
+    # Model ID, role, port, or alias match
+    for surface in cat.values():
+        if needle == _normalize_key(surface.model_id) or needle == _normalize_key(surface.role):
+            return surface
+        if surface.port and (needle == str(surface.port) or needle == f":{surface.port}"):
+            return surface
+        if any(needle == _normalize_key(alias) for alias in surface.aliases):
+            return surface
+    return None
+
+
+def get_gpu_serving_surface(
+    model_or_role: str,
+    *,
+    catalog: Mapping[str, GpuServingSurface] | None = None,
+) -> GpuServingSurface:
+    """Resolve ``model_or_role`` or raise ``KeyError`` if absent from the GPU catalog."""
+    surface = find_gpu_serving_surface(model_or_role, catalog=catalog)
+    if surface is None:
+        raise KeyError(f"Unknown GPU serving surface: {model_or_role!r}")
+    return surface
+
+
+def lookup_np_policy(
+    model_id: str,
+    reasoning_budget_tokens: int,
+    *,
+    catalog: Mapping[str, GpuServingSurface] | None = None,
+) -> tuple[int, float, float, int]:
+    """Pure lookup ``(model_id, reasoning_budget_tokens) -> (optimal_np, expected_agg_tps, expected_per_req_tps, np_ceiling)``."""
+    budget = int(reasoning_budget_tokens)
+    if budget < 0:
+        raise ValueError(f"reasoning_budget_tokens must be >= 0, got {budget}")
+
+    surface = get_gpu_serving_surface(model_id, catalog=catalog)
+    np_ceiling = surface.np_ceiling(budget)
+    forbidden = set(surface.forbidden_nps)
+
+    # Pick the smallest measured budget bucket >= requested budget (or largest available).
+    available_buckets = sorted({sp.budget_tokens for sp in surface.surface_points})
+    target_bucket = available_buckets[-1]
+    for b in available_buckets:
+        if budget <= b:
+            target_bucket = b
+            break
+
+    bucket_candidates = [
+        sp
+        for sp in surface.surface_points
+        if sp.budget_tokens == target_bucket and sp.np <= np_ceiling and sp.np not in forbidden
+    ]
+    if not bucket_candidates:
+        bucket_candidates = [
+            sp
+            for sp in surface.surface_points
+            if sp.np <= np_ceiling and sp.np not in forbidden
+        ]
+    if not bucket_candidates:
+        raise ValueError(
+            f"No valid non-forbidden operating point <= np_ceiling={np_ceiling} "
+            f"for {surface.model_id!r} at budget={budget}"
+        )
+
+    best = max(bucket_candidates, key=lambda sp: (sp.agg_tps, sp.per_req_tps, -sp.np))
+    return (best.np, best.agg_tps, best.per_req_tps, np_ceiling)
+
+
+@dataclass(frozen=True)
+class ActiveGpuSlot:
+    """One active request reservation counted against GPU VRAM and HBM bandwidth."""
+
+    slot_id: str
+    model_id: str
+    budget_tokens: int
+    kv_bytes: int
+    np_ceiling: int
+
+
+@dataclass(frozen=True)
+class AdmissionDecision:
+    """Typed decision emitted by ``GpuConcurrencyAdmissionController``."""
+
+    action: str
+    admitted: bool
+    model_id: str
+    role: str
+    requested_budget_tokens: int
+    granted_budget_tokens: int
+    optimal_np: int
+    expected_agg_tps: float
+    expected_per_req_tps: float
+    np_ceiling: int
+    active_slots: int
+    active_kv_gib: float
+    projected_kv_gib: float
+    vram_cap_gib: float
+    bw_collapse_budget_gib: float
+    binding_constraint: str
+    reason: str
+    fallback_target: str | None = None
+    slot_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in VALID_ADMISSION_ACTIONS:
+            raise ValueError(f"Unsupported admission action {self.action!r}")
+
+
+class GpuConcurrencyAdmissionController:
+    """Tracks active ``Sigma(budget_i * kv_bytes_per_token)`` against VRAM and BW ceilings."""
+
+    def __init__(
+        self,
+        catalog: Mapping[str, GpuServingSurface] | None = None,
+    ) -> None:
+        base = dict(catalog) if catalog is not None else dict(OPTIMAL_GPU_SERVING_CATALOG)
+        self._catalog: dict[str, GpuServingSurface] = base
+        self._lock = threading.RLock()
+        self._slots: dict[str, dict[str, ActiveGpuSlot]] = {}
+
+    def active_slots(self, model_id: str) -> tuple[ActiveGpuSlot, ...]:
+        surface = get_gpu_serving_surface(model_id, catalog=self._catalog)
+        with self._lock:
+            return tuple(self._slots.get(surface.model_id, {}).values())
+
+    def active_kv_gib(self, model_id: str) -> float:
+        surface = get_gpu_serving_surface(model_id, catalog=self._catalog)
+        with self._lock:
+            slots = self._slots.get(surface.model_id, {}).values()
+            total_bytes = sum(s.kv_bytes for s in slots)
+        return round(total_bytes / _GIB_BYTES, 6)
+
+    def release_slot(self, model_id: str, slot_id: str) -> bool:
+        surface = find_gpu_serving_surface(model_id, catalog=self._catalog)
+        key = surface.model_id if surface is not None else str(model_id)
+        with self._lock:
+            bucket = self._slots.get(key)
+            if not bucket:
+                return False
+            removed = bucket.pop(slot_id, None)
+            if not bucket:
+                self._slots.pop(key, None)
+            return removed is not None
+
+    def clear(self, model_id: str | None = None) -> None:
+        with self._lock:
+            if model_id is None:
+                self._slots.clear()
+                return
+            surface = find_gpu_serving_surface(model_id, catalog=self._catalog)
+            key = surface.model_id if surface is not None else str(model_id)
+            self._slots.pop(key, None)
+
+    def status_snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            snap: dict[str, dict[str, Any]] = {}
+            for key, surface in self._catalog.items():
+                slots = self._slots.get(surface.model_id, {}).values()
+                active_bytes = sum(s.kv_bytes for s in slots)
+                snap[key] = {
+                    "model_id": surface.model_id,
+                    "role": surface.role,
+                    "port": surface.port,
+                    "active_slots": len(slots),
+                    "active_kv_gib": round(active_bytes / _GIB_BYTES, 6),
+                    "vram_cap_gib": surface.vram_cap_gib,
+                    "bw_collapse_budget_gib": surface.bw_collapse_budget_gib,
+                }
+            return snap
+
+    def _reject_or_fallback_action(
+        self,
+        surface: GpuServingSurface,
+        *,
+        prefer_cpu_fallback: bool,
+    ) -> tuple[str, str | None]:
+        if prefer_cpu_fallback and surface.cpu_fallback_role:
+            return ACTION_ROUTE_CPU, surface.cpu_fallback_role
+        return ACTION_QUEUE, None
+
+    def evaluate_admission(
+        self,
+        model_id: str,
+        reasoning_budget_tokens: int,
+        *,
+        target_np: int | None = None,
+        allow_budget_shed: bool = True,
+        min_budget_tokens: int = 1024,
+        prefer_cpu_fallback: bool = True,
+        acquire: bool = False,
+        slot_id: str | None = None,
+        enabled: bool | None = None,
+    ) -> AdmissionDecision:
+        """Evaluate GPU admission for a request with ``reasoning_budget_tokens``."""
+        budget = max(0, int(reasoning_budget_tokens))
+        active = gpu_np_budget_admission_enabled() if enabled is None else bool(enabled)
+
+        surface = find_gpu_serving_surface(model_id, catalog=self._catalog)
+        if not active:
+            resolved_id = surface.model_id if surface is not None else str(model_id)
+            resolved_role = surface.role if surface is not None else str(model_id)
+            return AdmissionDecision(
+                action=ACTION_ADMIT,
+                admitted=True,
+                model_id=resolved_id,
+                role=resolved_role,
+                requested_budget_tokens=budget,
+                granted_budget_tokens=budget,
+                optimal_np=0,
+                expected_agg_tps=0.0,
+                expected_per_req_tps=0.0,
+                np_ceiling=0,
+                active_slots=0,
+                active_kv_gib=0.0,
+                projected_kv_gib=0.0,
+                vram_cap_gib=surface.vram_cap_gib if surface is not None else 0.0,
+                bw_collapse_budget_gib=(
+                    surface.bw_collapse_budget_gib if surface is not None else 0.0
+                ),
+                binding_constraint="flag_off",
+                reason="flag_off",
+            )
+
+        if surface is None:
+            return AdmissionDecision(
+                action=ACTION_ADMIT,
+                admitted=True,
+                model_id=str(model_id),
+                role=str(model_id),
+                requested_budget_tokens=budget,
+                granted_budget_tokens=budget,
+                optimal_np=0,
+                expected_agg_tps=0.0,
+                expected_per_req_tps=0.0,
+                np_ceiling=0,
+                active_slots=0,
+                active_kv_gib=0.0,
+                projected_kv_gib=0.0,
+                vram_cap_gib=0.0,
+                bw_collapse_budget_gib=0.0,
+                binding_constraint="non_gpu_surface",
+                reason="model_not_in_gpu_catalog",
+            )
+
+        optimal_np, agg_tps, per_req_tps, np_ceiling = lookup_np_policy(
+            surface.model_id, budget, catalog=self._catalog
+        )
+
+        with self._lock:
+            slots_map = self._slots.setdefault(surface.model_id, {})
+            live_slots = list(slots_map.values())
+            active_count = len(live_slots)
+            active_kv_bytes = sum(s.kv_bytes for s in live_slots)
+            active_kv_gib = round(active_kv_bytes / _GIB_BYTES, 6)
+            req_kv_bytes = budget * surface.kv_bytes_per_token
+            projected_kv_bytes = active_kv_bytes + req_kv_bytes
+            projected_kv_gib = round(projected_kv_bytes / _GIB_BYTES, 6)
+
+            effective_np_ceiling = min(
+                [np_ceiling, *(s.np_ceiling for s in live_slots)]
+            )
+            projected_slots = active_count + 1
+
+            # 1. Forbidden operating point guard (e.g. MoE np=2 universal dip).
+            if target_np is not None and int(target_np) in surface.forbidden_nps:
+                action, fallback = self._reject_or_fallback_action(
+                    surface, prefer_cpu_fallback=prefer_cpu_fallback
+                )
+                return AdmissionDecision(
+                    action=action,
+                    admitted=False,
+                    model_id=surface.model_id,
+                    role=surface.role,
+                    requested_budget_tokens=budget,
+                    granted_budget_tokens=0,
+                    optimal_np=optimal_np,
+                    expected_agg_tps=agg_tps,
+                    expected_per_req_tps=per_req_tps,
+                    np_ceiling=np_ceiling,
+                    active_slots=active_count,
+                    active_kv_gib=active_kv_gib,
+                    projected_kv_gib=projected_kv_gib,
+                    vram_cap_gib=surface.vram_cap_gib,
+                    bw_collapse_budget_gib=surface.bw_collapse_budget_gib,
+                    binding_constraint="forbidden_np",
+                    reason=f"forbidden_np={int(target_np)} for {surface.model_id}",
+                    fallback_target=fallback,
+                )
+
+            # 2. Per-budget concurrency ceiling enforcement.
+            if projected_slots > effective_np_ceiling or (
+                target_np is not None and int(target_np) > np_ceiling
+            ):
+                action, fallback = self._reject_or_fallback_action(
+                    surface, prefer_cpu_fallback=prefer_cpu_fallback
+                )
+                return AdmissionDecision(
+                    action=action,
+                    admitted=False,
+                    model_id=surface.model_id,
+                    role=surface.role,
+                    requested_budget_tokens=budget,
+                    granted_budget_tokens=0,
+                    optimal_np=optimal_np,
+                    expected_agg_tps=agg_tps,
+                    expected_per_req_tps=per_req_tps,
+                    np_ceiling=effective_np_ceiling,
+                    active_slots=active_count,
+                    active_kv_gib=active_kv_gib,
+                    projected_kv_gib=projected_kv_gib,
+                    vram_cap_gib=surface.vram_cap_gib,
+                    bw_collapse_budget_gib=surface.bw_collapse_budget_gib,
+                    binding_constraint="np_ceiling",
+                    reason=(
+                        f"projected_slots={projected_slots} exceeds "
+                        f"np_ceiling={effective_np_ceiling} at budget={budget}"
+                    ),
+                    fallback_target=fallback,
+                )
+
+            # 3. Dual capacity check: BOTH VRAM cap AND bandwidth-collapse ceiling.
+            vram_exceeded = projected_kv_gib > surface.vram_cap_gib
+            bw_exceeded = projected_kv_gib > surface.bw_collapse_budget_gib
+            if vram_exceeded or bw_exceeded:
+                constraint = "vram_cap" if vram_exceeded else "bw_collapse"
+                effective_cap_gib = min(
+                    surface.vram_cap_gib, surface.bw_collapse_budget_gib
+                )
+                remaining_bytes = max(
+                    0, int(effective_cap_gib * _GIB_BYTES) - active_kv_bytes
+                )
+                shed_tokens = remaining_bytes // surface.kv_bytes_per_token
+                min_floor = max(1, int(min_budget_tokens))
+                if (
+                    allow_budget_shed
+                    and shed_tokens >= min_floor
+                    and shed_tokens < budget
+                    and projected_slots <= surface.np_ceiling(shed_tokens)
+                ):
+                    shed_kv_bytes = shed_tokens * surface.kv_bytes_per_token
+                    shed_proj_gib = round((active_kv_bytes + shed_kv_bytes) / _GIB_BYTES, 6)
+                    reserved_id: str | None = None
+                    if acquire:
+                        reserved_id = slot_id or f"gpu-{uuid.uuid4().hex[:12]}"
+                        slots_map[reserved_id] = ActiveGpuSlot(
+                            slot_id=reserved_id,
+                            model_id=surface.model_id,
+                            budget_tokens=shed_tokens,
+                            kv_bytes=shed_kv_bytes,
+                            np_ceiling=surface.np_ceiling(shed_tokens),
+                        )
+                    s_opt_np, s_agg, s_per_req, s_ceil = lookup_np_policy(
+                        surface.model_id, shed_tokens, catalog=self._catalog
+                    )
+                    return AdmissionDecision(
+                        action=ACTION_SHED_BUDGET,
+                        admitted=True,
+                        model_id=surface.model_id,
+                        role=surface.role,
+                        requested_budget_tokens=budget,
+                        granted_budget_tokens=shed_tokens,
+                        optimal_np=s_opt_np,
+                        expected_agg_tps=s_agg,
+                        expected_per_req_tps=s_per_req,
+                        np_ceiling=s_ceil,
+                        active_slots=active_count + (1 if acquire else 0),
+                        active_kv_gib=active_kv_gib,
+                        projected_kv_gib=shed_proj_gib,
+                        vram_cap_gib=surface.vram_cap_gib,
+                        bw_collapse_budget_gib=surface.bw_collapse_budget_gib,
+                        binding_constraint=constraint,
+                        reason=(
+                            f"shed_budget {budget}->{shed_tokens} under {constraint} "
+                            f"(projected={projected_kv_gib:.4f} GiB)"
+                        ),
+                        slot_id=reserved_id,
+                    )
+
+                action, fallback = self._reject_or_fallback_action(
+                    surface, prefer_cpu_fallback=prefer_cpu_fallback
+                )
+                return AdmissionDecision(
+                    action=action,
+                    admitted=False,
+                    model_id=surface.model_id,
+                    role=surface.role,
+                    requested_budget_tokens=budget,
+                    granted_budget_tokens=0,
+                    optimal_np=optimal_np,
+                    expected_agg_tps=agg_tps,
+                    expected_per_req_tps=per_req_tps,
+                    np_ceiling=np_ceiling,
+                    active_slots=active_count,
+                    active_kv_gib=active_kv_gib,
+                    projected_kv_gib=projected_kv_gib,
+                    vram_cap_gib=surface.vram_cap_gib,
+                    bw_collapse_budget_gib=surface.bw_collapse_budget_gib,
+                    binding_constraint=constraint,
+                    reason=(
+                        f"{constraint} exceeded: projected={projected_kv_gib:.4f} GiB "
+                        f"(vram_cap={surface.vram_cap_gib}, "
+                        f"bw_collapse={surface.bw_collapse_budget_gib})"
+                    ),
+                    fallback_target=fallback,
+                )
+
+            reserved_id = None
+            if acquire:
+                reserved_id = slot_id or f"gpu-{uuid.uuid4().hex[:12]}"
+                slots_map[reserved_id] = ActiveGpuSlot(
+                    slot_id=reserved_id,
+                    model_id=surface.model_id,
+                    budget_tokens=budget,
+                    kv_bytes=req_kv_bytes,
+                    np_ceiling=np_ceiling,
+                )
+            return AdmissionDecision(
+                action=ACTION_ADMIT,
+                admitted=True,
+                model_id=surface.model_id,
+                role=surface.role,
+                requested_budget_tokens=budget,
+                granted_budget_tokens=budget,
+                optimal_np=optimal_np,
+                expected_agg_tps=agg_tps,
+                expected_per_req_tps=per_req_tps,
+                np_ceiling=np_ceiling,
+                active_slots=active_count + (1 if acquire else 0),
+                active_kv_gib=active_kv_gib,
+                projected_kv_gib=projected_kv_gib,
+                vram_cap_gib=surface.vram_cap_gib,
+                bw_collapse_budget_gib=surface.bw_collapse_budget_gib,
+                binding_constraint="",
+                reason="admitted",
+                slot_id=reserved_id,
+            )
+
+    def acquire_slot(
+        self,
+        model_id: str,
+        reasoning_budget_tokens: int,
+        *,
+        slot_id: str | None = None,
+        target_np: int | None = None,
+        allow_budget_shed: bool = True,
+        min_budget_tokens: int = 1024,
+        prefer_cpu_fallback: bool = True,
+        enabled: bool | None = None,
+    ) -> AdmissionDecision:
+        """Evaluate and, if admitted, reserve an active slot until ``release_slot``."""
+        return self.evaluate_admission(
+            model_id,
+            reasoning_budget_tokens,
+            target_np=target_np,
+            allow_budget_shed=allow_budget_shed,
+            min_budget_tokens=min_budget_tokens,
+            prefer_cpu_fallback=prefer_cpu_fallback,
+            acquire=True,
+            slot_id=slot_id,
+            enabled=enabled,
+        )
+
+
+_controller_lock = threading.Lock()
+_default_controller: GpuConcurrencyAdmissionController | None = None
+
+
+def get_gpu_admission_controller() -> GpuConcurrencyAdmissionController:
+    """Return the process-wide ``GpuConcurrencyAdmissionController`` singleton."""
+    global _default_controller
+    with _controller_lock:
+        if _default_controller is None:
+            _default_controller = GpuConcurrencyAdmissionController()
+        return _default_controller
+
+
+def reset_gpu_admission_controller() -> None:
+    """Reset the singleton controller (primarily for unit tests)."""
+    global _default_controller
+    with _controller_lock:
+        _default_controller = None
+
+
+def evaluate_gpu_concurrency_admission(
+    role_or_model: str,
+    reasoning_budget_tokens: int | None = None,
+    *,
+    target_np: int | None = None,
+    allow_budget_shed: bool = True,
+    min_budget_tokens: int = 1024,
+    prefer_cpu_fallback: bool = True,
+    acquire: bool = False,
+    slot_id: str | None = None,
+    controller: GpuConcurrencyAdmissionController | None = None,
+    enabled: bool | None = None,
+) -> AdmissionDecision:
+    """Thin routing/admission hook; unconditional ADMIT pass-through when flag is off."""
+    budget = 8192 if reasoning_budget_tokens is None else max(0, int(reasoning_budget_tokens))
+    ctrl = controller or get_gpu_admission_controller()
+    return ctrl.evaluate_admission(
+        role_or_model,
+        budget,
+        target_np=target_np,
+        allow_budget_shed=allow_budget_shed,
+        min_budget_tokens=min_budget_tokens,
+        prefer_cpu_fallback=prefer_cpu_fallback,
+        acquire=acquire,
+        slot_id=slot_id,
+        enabled=enabled,
+    )
+
+
+__all__ = [
+    "ACTION_ADMIT",
+    "ACTION_QUEUE",
+    "ACTION_ROUTE_CPU",
+    "ACTION_SHED_BUDGET",
+    "ActiveGpuSlot",
+    "AdmissionDecision",
+    "GpuConcurrencyAdmissionController",
+    "GpuServingSurface",
+    "OPTIMAL_GPU_SERVING_CATALOG",
+    "SurfacePoint",
+    "VALID_ADMISSION_ACTIONS",
+    "evaluate_gpu_concurrency_admission",
+    "find_gpu_serving_surface",
+    "get_gpu_admission_controller",
+    "get_gpu_serving_surface",
+    "gpu_np_budget_admission_enabled",
+    "lookup_np_policy",
+    "reset_gpu_admission_controller",
+]

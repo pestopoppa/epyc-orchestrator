@@ -639,6 +639,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # prefix-stable post-prefix renderer, and bounded shell=False acceptance check runner.
     # Default OFF in test and prod; off = byte-identical worker dispatch prompts.
     FeatureSpec("worker_task_brief", False, False, "WORKER_TASK_BRIEF", "WORKER-TASK-BRIEF: carry typed WorkerTaskBrief (where, <=5-line approach, bare acceptance, non_goals, tier) after stable prefix in worker dispatch with bounded shell=False acceptance runner (default off)"),
+    # TB-6-ROUTER (context-and-token-economy.md:251): GPU concurrency admission &
+    # np x reasoning_budget lookup surface (VRAM + bandwidth-collapse guard, MoE np=2
+    # refusal). Default OFF in test and prod; off = unconditional ADMIT pass-through.
+    FeatureSpec("gpu_np_budget_admission", False, False, "GPU_NP_BUDGET_ADMISSION", "TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget lookup surface enforcing VRAM cap, bandwidth-collapse ceiling, np_ceiling(budget), and MoE np=2 exclusion (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1264,6 +1268,7 @@ class Features:
     ev_depth_escalation_gate: bool = False  # TOC-CMP-9: expected-value depth escalation gate (default off)
     reasoning_level_routing_action: bool = False  # TD-34: first-class (model, effort) reasoning-level routing action space (default off)
     worker_task_brief: bool = False  # WORKER-TASK-BRIEF: typed task brief after stable prefix + bounded acceptance runner (default off)
+    gpu_np_budget_admission: bool = False  # TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget surface (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

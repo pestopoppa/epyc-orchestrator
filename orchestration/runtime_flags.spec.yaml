@@ -109,6 +109,7 @@ flags:
   final_schema_validation: baseline
   generalized_interrupts: baseline
   generation_monitor: baseline
+  gpu_np_budget_admission: baseline
   gpu_shadow_lane: baseline
   graph_router: baseline
   harness_failure_ratio_guard: baseline
