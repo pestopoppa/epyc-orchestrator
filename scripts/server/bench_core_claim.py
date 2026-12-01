@@ -33,7 +33,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Literal, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,29 @@ _BENCH_PROCESS_MARKERS = (
     "v7_quality_gate_runner.py",
     "llama-bench",
     "run_e8_quality_baseline_reseed.py",
+)
+
+# Distinct from `_BENCH_PROCESS_MARKERS` (which governs CPU placement): this
+# table defines the quiet-window process patterns shared by live A/B gates and
+# autopilot guards (A5-15).
+QUIET_WINDOW_PROCESS_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("AutoPilot", "scripts/autopilot/autopilot.py start"),
+    ("AutoPilot", "autopilot.py start"),
+    ("X-MAS cheap-kill", "xmas_cheap_kill.py"),
+    ("X-MAS function-axis sweep", "xmas_function_axis_sweep.py"),
+    ("BEP A/B", "bep_ab.py"),
+    ("DCP J7 A/B", "dcp_j7_ab.py"),
+    ("DS-E1 KV measurement", "ds_e1_kv_measurements.sh"),
+    ("benchmark runner", "run_benchmark.py"),
+    ("seeding runner", "seed_specialist_routing.py"),
+    ("seeding runner v2", "seed_specialist_routing_v2.py"),
+    ("migration probe", "migration_probe.py"),
+    ("placement fanout probe", "placement_fanout_probe.py"),
+)
+
+_AUTOPILOT_PROCESS_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("AutoPilot", "scripts/autopilot/autopilot.py start"),
+    ("AutoPilot", "autopilot.py start"),
 )
 
 _CPU_ITEM_RE = re.compile(r"\d+(?:-\d+)?")
@@ -131,6 +154,97 @@ def detect_running_cpu_bench() -> list[tuple[int, str]]:
         except ValueError:
             continue
     return found
+
+
+def _script_token_has_runner_context(argv: list[str], idx: int) -> bool:
+    token = argv[idx]
+    if idx <= 1 or token.endswith(".sh"):
+        return True
+    prior = {Path(item).name for item in argv[max(0, idx - 3) : idx]}
+    return bool(prior & {"python", "python3", "uv", "bash", "sh"})
+
+
+def process_line_matches_pattern(line: str, pattern: str) -> bool:
+    """Return True when a ``pid args...`` process line is an actual script invocation.
+
+    Unlike ``pgrep -f``, this checks argv runner context so a planner or shell
+    whose free-text prompt quotes a benchmark or autopilot command does not
+    false-positive (A5-15).
+    """
+    parts = line.split()
+    if len(parts) < 2:
+        return False
+    argv = parts[1:]
+    pattern_parts = pattern.split()
+    script_idx = next(
+        (
+            idx
+            for idx, token in enumerate(pattern_parts)
+            if re.search(r"\.(py|sh)$", Path(token).name)
+        ),
+        None,
+    )
+    if script_idx is None:
+        return pattern in " ".join(argv)
+
+    script_name = Path(pattern_parts[script_idx]).name
+    trailing = pattern_parts[script_idx + 1 :]
+    for idx, token in enumerate(argv):
+        if Path(token).name != script_name:
+            continue
+        if not _script_token_has_runner_context(argv, idx):
+            continue
+        if trailing and any(part not in argv[idx + 1 :] for part in trailing):
+            continue
+        return True
+    return False
+
+
+def running_processes(
+    kind: Literal["autopilot", "bench", "quiet_window"],
+    *,
+    exclude_pid: int | None = None,
+) -> list[tuple[int, str]]:
+    """Return ``[(pid, cmdline)]`` matching ``kind`` via argv-aware ``ps`` scanning.
+
+    ``kind="bench"`` delegates to :func:`detect_running_cpu_bench`.
+    ``kind="autopilot"`` matches live ``autopilot.py start`` invocations only.
+    ``kind="quiet_window"`` matches :data:`QUIET_WINDOW_PROCESS_PATTERNS`.
+    """
+    if kind == "bench":
+        return detect_running_cpu_bench()
+    patterns = (
+        _AUTOPILOT_PROCESS_PATTERNS
+        if kind == "autopilot"
+        else QUIET_WINDOW_PROCESS_PATTERNS
+    )
+    skip_pid = os.getpid() if exclude_pid is None else exclude_pid
+    found: list[tuple[int, str]] = []
+    try:
+        out = subprocess.run(
+            ["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=10
+        ).stdout
+    except Exception:
+        return found
+    for raw_line in out.splitlines()[1:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        pid_str, _, cmd = line.partition(" ")
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if pid == skip_pid or "ps -eo" in cmd:
+            continue
+        if any(process_line_matches_pattern(line, pat) for _, pat in patterns):
+            found.append((pid, cmd.strip()))
+    return found
+
+
+def is_autopilot_running() -> bool:
+    """Return True when a live AutoPilot controller process is running."""
+    return bool(running_processes("autopilot"))
 
 
 def parse_cpu_list(value: str) -> set[int]:

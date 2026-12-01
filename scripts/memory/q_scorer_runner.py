@@ -9,19 +9,19 @@ and update Q-values in the episodic store.
 
 Usage:
     # Run once
-    python3 scripts/q_scorer_runner.py
+    python3 -m scripts.memory.q_scorer_runner
 
     # Run with verbose output
-    python3 scripts/q_scorer_runner.py --verbose
+    python3 -m scripts.memory.q_scorer_runner --verbose
 
     # Force scoring (ignore min interval)
-    python3 scripts/q_scorer_runner.py --force
+    python3 -m scripts.memory.q_scorer_runner --force
 
     # Dry run (no writes)
-    python3 scripts/q_scorer_runner.py --dry-run
+    python3 -m scripts.memory.q_scorer_runner --dry-run
 
 Cron example (run every 5 minutes):
-    */5 * * * * /home/daniele/miniforge3/bin/python3 /mnt/raid0/llm/epyc-orchestrator/scripts/q_scorer_runner.py >> /mnt/raid0/llm/epyc-orchestrator/logs/q_scorer.log 2>&1
+    */5 * * * * /home/daniele/miniforge3/bin/python3 /mnt/raid0/llm/epyc-orchestrator/scripts/memory/q_scorer_runner.py >> /mnt/raid0/llm/epyc-orchestrator/logs/q_scorer.log 2>&1
 
 Systemd timer setup:
     See scripts/systemd/q-scorer.timer and q-scorer.service

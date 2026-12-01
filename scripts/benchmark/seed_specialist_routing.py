@@ -59,9 +59,8 @@ if TYPE_CHECKING:
 
 # Bootstrap: needed before seeding_types can be imported. Same value as seeding_types.PROJECT_ROOT.
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
-sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "benchmark"))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -78,7 +77,7 @@ logging.getLogger("urllib3").setLevel(logging.WARNING)
 # ── Re-exports from extracted modules (test backwards compatibility) ──
 # Tests import these symbols from this file; keep them accessible here.
 
-from seeding_types import (  # noqa: E402, F401
+from scripts.benchmark.seeding_types import (  # noqa: E402, F401
     ARCHITECT_MODES,
     ARCHITECT_ROLES,
     ComparativeResult,
@@ -101,14 +100,14 @@ from seeding_types import (  # noqa: E402, F401
     VISION_ROLES,
     state,
 )
-from seeding_types import (  # noqa: E402, F401 (re-exports for 3-way routing)
+from scripts.benchmark.seeding_types import (  # noqa: E402, F401 (re-exports for 3-way routing)
     ACTION_ARCHITECT,
     ACTION_SELF_DIRECT,
     ACTION_SELF_REPL,
     ACTION_WORKER,
     THREE_WAY_ACTIONS,
 )
-from seeding_rewards import (  # noqa: E402, F401
+from scripts.benchmark.seeding_rewards import (  # noqa: E402, F401
     _inject_escalation_chains_http,
     _inject_rewards_http,
     compute_comparative_rewards,
@@ -118,14 +117,14 @@ from seeding_rewards import (  # noqa: E402, F401
     score_delegation_chain,
     compute_tool_value,
 )
-from seeding_infra import (  # noqa: E402, F401
+from scripts.benchmark.seeding_infra import (  # noqa: E402, F401
     MAX_RECOVERY_ATTEMPTS,
     _attempt_recovery,
     _check_server_health,
     _wait_for_heavy_models_idle,
     run_preflight,
 )
-from seeding_checkpoint import (  # noqa: E402, F401
+from scripts.benchmark.seeding_checkpoint import (  # noqa: E402, F401
     _atomic_append,
     _prompt_hash,
     append_checkpoint,
@@ -135,7 +134,7 @@ from seeding_checkpoint import (  # noqa: E402, F401
     load_seen_questions,
     record_seen,
 )
-from seeding_scoring import (  # noqa: E402, F401
+from scripts.benchmark.seeding_scoring import (  # noqa: E402, F401
     INFRA_PATTERNS,
     _adaptive_timeout_s,
     _bump_timeout_from_observed,
@@ -143,7 +142,7 @@ from seeding_scoring import (  # noqa: E402, F401
     _is_coding_task,
     score_answer_deterministic,
 )
-from seeding_orchestrator import (  # noqa: E402, F401
+from scripts.benchmark.seeding_orchestrator import (  # noqa: E402, F401
     _SLOT_ERASE_CAPABILITY,
     _busy_heavy_ports,
     _call_orchestrator_with_slot_poll,
@@ -154,21 +153,21 @@ from seeding_orchestrator import (  # noqa: E402, F401
     _recover_heavy_ports_if_stuck,
     call_orchestrator_forced,
 )
-from seeding_injection import (  # noqa: E402, F401
+from scripts.benchmark.seeding_injection import (  # noqa: E402, F401
     EMBEDDER_PORTS,
     _get_reward_executor,
     _inject_3way_rewards_http,
     _inject_single_reward,
     _precompute_embedding,
 )
-from seeding_eval import (  # noqa: E402, F401
+from scripts.benchmark.seeding_eval import (  # noqa: E402, F401
     ThreeWayResult,
     _build_role_result,
     _compute_3way_metadata,
     _eval_single_config,
     evaluate_question_3way,
 )
-from seeding_legacy import (  # noqa: E402, F401
+from scripts.benchmark.seeding_legacy import (  # noqa: E402, F401
     _build_role_mode_combos,
     _deduplicate_roles,
     _modes_for_role,
@@ -202,7 +201,7 @@ signal.signal(signal.SIGTERM, _handle_sigterm)
 # ── Question sampling ─────────────────────────────────────────────────
 
 
-import seeding_sampling as _seeding_sampling
+from scripts.benchmark import seeding_sampling as _seeding_sampling
 
 
 def _load_from_dataset_adapter(
@@ -683,7 +682,7 @@ def print_3way_summary(results: list[ThreeWayResult]) -> None:
 # ── CLI ───────────────────────────────────────────────────────────────
 
 
-import seeding_cli_config as _seeding_cli_config
+from scripts.benchmark import seeding_cli_config as _seeding_cli_config
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -1154,7 +1153,7 @@ Examples (legacy mode - DEPRECATED):
         from contextlib import nullcontext
 
         if args.tui:
-            from seeding_tui import SeedingTUI
+            from scripts.benchmark.seeding_tui import SeedingTUI
             tui = SeedingTUI(session_id=session_id)
             tui_ctx = tui
         else:

@@ -372,6 +372,128 @@ def fold_frontier_entry(
     history.append([trial_id, hv])
 
 
+_REPLAY_OBJECTIVE_POLICIES = frozenset({
+    LEGACY_OBJECTIVE_POLICY,
+    TASK_RATE_OBJECTIVE_POLICY,
+    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
+    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
+    RATE_4D_OBJECTIVE_POLICY,
+})
+
+# B5-11: exclusion slot names as they appear in the payload's ``exclusions``.
+_EXCLUSION_BUG = "bug_corrupted"
+_EXCLUSION_BEFORE_TS = "before_ts"
+_EXCLUSION_CAP = "truncated_above_cap"
+_EXCLUSION_UNMEASURED = "unmeasured_objectives"
+
+
+def _bump_slot(slot: dict[str, Any], tid: int) -> None:
+    slot["count"] += 1
+    if slot["max_trial_id"] is None or tid > slot["max_trial_id"]:
+        slot["max_trial_id"] = tid
+
+
+def _row_tier(row: dict[str, Any]) -> int:
+    try:
+        return int(row.get("tier", DEFAULT_FRONTIER_TIER))
+    except (TypeError, ValueError):
+        return DEFAULT_FRONTIER_TIER
+
+
+def _deinflated_objectives(
+    objectives: list[float],
+    *,
+    tier: int,
+    ts: float | None,
+    objective_policy: str,
+    deinflate_before_ts: float | None,
+    deinflate_factor: float,
+) -> tuple[list[float], bool]:
+    """Legacy speed de-inflation of a pre-cutoff row (W3e: RATE axis by name)."""
+    if (
+        objective_policy == LEGACY_OBJECTIVE_POLICY
+        and deinflate_before_ts is not None
+        and deinflate_factor != 1.0
+        and ts is not None
+        and ts < deinflate_before_ts
+        and objectives_match_axes(objectives, tier)
+    ):
+        objectives = list(objectives)
+        rate_index = objective_axis_index(OBJECTIVE_AXIS_RATE, tier)
+        objectives[rate_index] = objectives[rate_index] * deinflate_factor
+        return objectives, True
+    return objectives, False
+
+
+def _shape_journal_row(
+    row: dict[str, Any],
+    *,
+    session_start_ts: float | None,
+    max_trial_id: int | None,
+    deinflate_before_ts: float | None,
+    deinflate_factor: float,
+    exclude_before_ts: float | None,
+    objective_policy: str,
+) -> tuple[str | None, int | None, dict[str, Any] | None]:
+    """Filter and shape one journal row for the archive fold.
+
+    Returns ``(exclusion, trial_id, shaped)``: ``exclusion`` names the counted
+    exclusion slot to bump (``trial_id`` set, ``shaped`` None); an uncounted drop
+    is ``(None, None, None)``; an admitted row is ``(None, trial_id, shaped)``.
+    """
+    bug = row.get("bug_corrupted_by") or ""
+    if bug and bug != "mad_noise":
+        return _EXCLUSION_BUG, _trial_id_from_row(row), None
+    tier = _row_tier(row)
+    ts = parse_journal_ts(row.get("timestamp"))
+    if session_start_ts is not None and (ts is None or ts < session_start_ts):
+        return None, None, None
+    trial_id = _trial_id_from_row(row)
+    if trial_id is None:
+        return None, None, None
+    if exclude_before_ts is not None and (ts is None or ts < exclude_before_ts):
+        return _EXCLUSION_BEFORE_TS, trial_id, None
+    if max_trial_id is not None and trial_id > max_trial_id:
+        return _EXCLUSION_CAP, trial_id, None
+    objectives = objectives_from_journal_row(row, objective_policy=objective_policy)
+    if objectives is None:
+        return _EXCLUSION_UNMEASURED, trial_id, None
+    objectives, deinflated = _deinflated_objectives(
+        objectives,
+        tier=tier,
+        ts=ts,
+        objective_policy=objective_policy,
+        deinflate_before_ts=deinflate_before_ts,
+        deinflate_factor=deinflate_factor,
+    )
+    return None, trial_id, {
+        "trial_id": row.get("trial_id"),
+        "objectives": list(objectives),
+        "git_tag": row.get("git_tag", ""),
+        "species": row.get("species", ""),
+        "is_production_best": False,
+        "timestamp": row.get("timestamp", ""),
+        "reasoning": row.get("reasoning", ""),
+        "eval_tier": tier,
+        "speed_deinflated": deinflated,
+    }
+
+
+def _representative_entries(
+    repr_clusters: dict[tuple[int, str], dict[str, Any]],
+) -> list[tuple[int, dict[str, Any]]]:
+    """One median representative per (tier, served-config) within-noise cluster."""
+    out: list[tuple[int, dict[str, Any]]] = []
+    for (_rep_tier, fingerprint), cluster in repr_clusters.items():
+        representative = dict(cluster["shaped"])
+        representative["objectives"] = list(median_objectives(cluster["objs"]))
+        representative["config_fingerprint"] = fingerprint
+        representative["n_reproductions"] = len(cluster["objs"])
+        representative["is_representative"] = True
+        out.append((cluster["last_tid"], representative))
+    return out
+
+
 def reconstruct_archive_from_journal_rows(
     rows: Iterable[dict[str, Any]],
     session_start_ts: float | None,
@@ -383,14 +505,13 @@ def reconstruct_archive_from_journal_rows(
     exclude_before_ts: float | None = None,
     objective_policy: str = LEGACY_OBJECTIVE_POLICY,
 ) -> dict[str, Any] | None:
-    """Replay journal rows into the dashboard/offline Pareto archive shape."""
-    if objective_policy not in {
-        LEGACY_OBJECTIVE_POLICY,
-        TASK_RATE_OBJECTIVE_POLICY,
-        PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-        RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-        RATE_4D_OBJECTIVE_POLICY,
-    }:
+    """Replay journal rows into the dashboard/offline Pareto archive shape.
+
+    B5-11 pipeline: segment selection -> supersession / restart-boundary folds ->
+    :func:`_shape_journal_row` (filter + shape, or a counted exclusion) ->
+    representative clustering -> :func:`fold_frontier_entry` -> payload.
+    """
+    if objective_policy not in _REPLAY_OBJECTIVE_POLICIES:
         raise ValueError(f"unknown objective_policy: {objective_policy}")
 
     selected_rows = list(rows)
@@ -402,9 +523,6 @@ def reconstruct_archive_from_journal_rows(
         selected_rows
     )
 
-    all_entries: list[dict[str, Any]] = []
-    frontiers_by_tier: dict[int, list[dict[str, Any]]] = {}
-    hv_history_by_tier: dict[int, list[list[float]]] = {}
     t0_audit: list[dict[str, Any]] = []
     processed: list[tuple[int, dict[str, Any]]] = []
     repr_clusters: dict[tuple[int, str], dict[str, Any]] = {}
@@ -415,111 +533,54 @@ def reconstruct_archive_from_journal_rows(
     # unmeasured objective axis. `journal_max_trial_id` is the highest trial id present
     # in the segment regardless of any filter, so callers can detect a stale
     # state counter that lags the journal.
-    excluded_bug = {"count": 0, "max_trial_id": None}
-    truncated_cap = {"count": 0, "max_trial_id": None}
-    excluded_before_ts = {"count": 0, "max_trial_id": None}
-    excluded_unmeasured = {"count": 0, "max_trial_id": None}
+    slots = {
+        name: {"count": 0, "max_trial_id": None}
+        for name in (_EXCLUSION_BUG, _EXCLUSION_BEFORE_TS, _EXCLUSION_CAP, _EXCLUSION_UNMEASURED)
+    }
     journal_max_trial_id: int | None = None
 
-    def _bump(slot: dict[str, Any], tid: int) -> None:
-        slot["count"] += 1
-        if slot["max_trial_id"] is None or tid > slot["max_trial_id"]:
-            slot["max_trial_id"] = tid
-
     for row in selected_rows:
-        try:
-            _row_tid = int(row.get("trial_id"))
-        except (TypeError, ValueError):
-            _row_tid = None
-        if _row_tid is not None and (
-            journal_max_trial_id is None or _row_tid > journal_max_trial_id
-        ):
-            journal_max_trial_id = _row_tid
+        row_tid = _trial_id_from_row(row)
+        if row_tid is not None and (journal_max_trial_id is None or row_tid > journal_max_trial_id):
+            journal_max_trial_id = row_tid
 
-        bug = row.get("bug_corrupted_by") or ""
-        if bug and bug != "mad_noise":
-            if _row_tid is not None:
-                _bump(excluded_bug, _row_tid)
+        exclusion, trial_id, shaped = _shape_journal_row(
+            row,
+            session_start_ts=session_start_ts,
+            max_trial_id=max_trial_id,
+            deinflate_before_ts=deinflate_before_ts,
+            deinflate_factor=deinflate_factor,
+            exclude_before_ts=exclude_before_ts,
+            objective_policy=objective_policy,
+        )
+        if exclusion is not None:
+            if trial_id is not None:
+                _bump_slot(slots[exclusion], trial_id)
             continue
-        # Trusted within-noise rows AND stamped clean representatives (decision (c)).
-        trusted_within_noise = row_is_representative_member(row)
-
-        try:
-            tier = int(row.get("tier", DEFAULT_FRONTIER_TIER))
-        except (TypeError, ValueError):
-            tier = DEFAULT_FRONTIER_TIER
-        audit_only = tier < MIN_FRONTIER_EVAL_TIER
-
-        ts = parse_journal_ts(row.get("timestamp"))
-        if session_start_ts is not None and (ts is None or ts < session_start_ts):
+        if shaped is None or trial_id is None:
             continue
-        try:
-            trial_id = int(row.get("trial_id"))
-        except (TypeError, ValueError):
-            continue
-        if exclude_before_ts is not None and (ts is None or ts < exclude_before_ts):
-            _bump(excluded_before_ts, trial_id)
-            continue
-        if max_trial_id is not None and trial_id > max_trial_id:
-            _bump(truncated_cap, trial_id)
-            continue
-
-        objectives = objectives_from_journal_row(row, objective_policy=objective_policy)
-        if objectives is None:
-            _bump(excluded_unmeasured, trial_id)
-            continue
-
-        deinflated = False
-        if (
-            objective_policy == LEGACY_OBJECTIVE_POLICY
-            and
-            deinflate_before_ts is not None
-            and deinflate_factor != 1.0
-            and ts is not None
-            and ts < deinflate_before_ts
-            and objectives_match_axes(objectives, tier)
-        ):
-            # W3e: write the RATE axis by name, never by position.
-            objectives = list(objectives)
-            rate_index = objective_axis_index(OBJECTIVE_AXIS_RATE, tier)
-            objectives[rate_index] = objectives[rate_index] * deinflate_factor
-            deinflated = True
-
-        shaped = {
-            "trial_id": row.get("trial_id"),
-            "objectives": list(objectives),
-            "git_tag": row.get("git_tag", ""),
-            "species": row.get("species", ""),
-            "is_production_best": False,
-            "timestamp": row.get("timestamp", ""),
-            "reasoning": row.get("reasoning", ""),
-            "eval_tier": tier,
-            "speed_deinflated": deinflated,
-        }
-        if audit_only:
+        if shaped["eval_tier"] < MIN_FRONTIER_EVAL_TIER:
             t0_audit.append(shaped)
             continue
-        if trusted_within_noise:
-            key = (tier, representative_cluster_key(row))
+        # Trusted within-noise rows AND stamped clean representatives (decision (c)).
+        if row_is_representative_member(row):
+            key = (shaped["eval_tier"], representative_cluster_key(row))
             cluster = repr_clusters.setdefault(
                 key,
                 {"objs": [], "last_tid": -1, "shaped": shaped},
             )
-            cluster["objs"].append(objectives)
+            cluster["objs"].append(shaped["objectives"])
             if trial_id >= cluster["last_tid"]:
                 cluster["last_tid"], cluster["shaped"] = trial_id, shaped
             continue
         processed.append((trial_id, shaped))
 
-    for (_rep_tier, fingerprint), cluster in repr_clusters.items():
-        representative = dict(cluster["shaped"])
-        representative["objectives"] = list(median_objectives(cluster["objs"]))
-        representative["config_fingerprint"] = fingerprint
-        representative["n_reproductions"] = len(cluster["objs"])
-        representative["is_representative"] = True
-        processed.append((cluster["last_tid"], representative))
-
+    processed.extend(_representative_entries(repr_clusters))
     processed.sort(key=lambda item: item[0])
+
+    all_entries: list[dict[str, Any]] = []
+    frontiers_by_tier: dict[int, list[dict[str, Any]]] = {}
+    hv_history_by_tier: dict[int, list[list[float]]] = {}
     reference_point = _reference_point_for_policy(objective_policy)
     for trial_id, shaped in processed:
         all_entries.append(shaped)
@@ -531,16 +592,14 @@ def reconstruct_archive_from_journal_rows(
     if not all_entries and not t0_audit:
         return None
 
-    canonical_frontier = frontiers_by_tier.get(DEFAULT_FRONTIER_TIER, [])
-    canonical_hv_history = hv_history_by_tier.get(DEFAULT_FRONTIER_TIER, [])
     archive = {
-        "frontier": canonical_frontier,
+        "frontier": frontiers_by_tier.get(DEFAULT_FRONTIER_TIER, []),
         "frontiers_by_tier": {
             str(tier): frontier for tier, frontier in sorted(frontiers_by_tier.items())
         },
         "all_entries": all_entries,
         "t0_audit": t0_audit,
-        "hypervolume_history": canonical_hv_history,
+        "hypervolume_history": hv_history_by_tier.get(DEFAULT_FRONTIER_TIER, []),
         "hv_history_by_tier": {
             str(tier): hist for tier, hist in sorted(hv_history_by_tier.items())
         },
@@ -549,13 +608,13 @@ def reconstruct_archive_from_journal_rows(
         "objective_policy": objective_policy,
         "journal_max_trial_id": journal_max_trial_id,
         "exclusions": {
-            "bug_corrupted": excluded_bug,
-            "before_ts": excluded_before_ts,
+            "bug_corrupted": slots[_EXCLUSION_BUG],
+            "before_ts": slots[_EXCLUSION_BEFORE_TS],
             "exclude_before_ts": exclude_before_ts,
-            "truncated_above_cap": truncated_cap,
+            "truncated_above_cap": slots[_EXCLUSION_CAP],
             "max_trial_id_cap": max_trial_id,
             "role_restart_boundary": role_restart_boundary_meta,
-            "unmeasured_objectives": excluded_unmeasured,
+            "unmeasured_objectives": slots[_EXCLUSION_UNMEASURED],
         },
         "supersessions": supersession_meta,
     }

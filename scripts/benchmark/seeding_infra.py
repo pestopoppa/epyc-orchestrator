@@ -11,7 +11,7 @@ import sys
 import time
 from typing import Any
 
-from seeding_types import (
+from scripts.benchmark.seeding_types import (
     DEFAULT_ORCHESTRATOR_URL,
     HEAVY_PORTS,
     MODEL_PORTS,

@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping
 
-from seeding_types import DEFAULT_TIMEOUT
+from scripts.benchmark.seeding_types import DEFAULT_TIMEOUT
 
 __all__ = [
     "INFRA_PATTERNS",

@@ -15,7 +15,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
-from seeding_types import ComparativeResult, EVAL_DIR, RoleResult, SEEN_FILE
+from scripts.benchmark.seeding_types import ComparativeResult, EVAL_DIR, RoleResult, SEEN_FILE
 
 __all__ = [
     "_atomic_append",

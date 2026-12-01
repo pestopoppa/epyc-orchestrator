@@ -16,7 +16,6 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 from typing import Any
@@ -55,14 +54,7 @@ def default_output_dir(stamp: str | None = None) -> Path:
     return DEFAULT_OUTPUT_ROOT / f"eval_batch_serving_probe_{stamp or utc_stamp()}"
 
 
-def _active_autopilot() -> bool:
-    result = subprocess.run(
-        ["pgrep", "-f", "scripts/autopilot/autopilot.py start"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return result.returncode == 0
+from scripts.server.bench_core_claim import is_autopilot_running as _active_autopilot
 
 
 def _request_json(

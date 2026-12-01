@@ -88,14 +88,7 @@ def _python() -> str:
     return sys.executable
 
 
-def _active_autopilot() -> bool:
-    result = subprocess.run(
-        ["pgrep", "-f", "scripts/autopilot/autopilot.py start"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return result.returncode == 0
+from scripts.server.bench_core_claim import is_autopilot_running as _active_autopilot
 
 
 def _request_json(method: str, url: str, *, timeout_s: float) -> HttpResult:

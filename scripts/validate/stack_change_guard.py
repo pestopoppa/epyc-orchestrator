@@ -1040,7 +1040,7 @@ def hardcoded_surface_warning_counts(warnings: Iterable[str]) -> dict[str, int]:
     return dict(counts)
 
 
-def _hardcoded_surface_warning_bucket(warning: str) -> str | None:
+def hardcoded_surface_warning_bucket(warning: str) -> str | None:
     prefix = "hardcoded_surface."
     if not warning.startswith(prefix):
         return None
@@ -1051,6 +1051,9 @@ def _hardcoded_surface_warning_bucket(warning: str) -> str | None:
     if parts[0] == "waived" and len(parts) >= 2:
         return f"waived_{parts[1]}"
     return parts[0]
+
+
+_hardcoded_surface_warning_bucket = hardcoded_surface_warning_bucket
 
 
 def _warning_summary_lines(warnings: list[str]) -> list[str]:

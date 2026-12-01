@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from orchestration.repl_memory.reward_provenance import native_reward_provenance
 
-from seeding_types import (
+from scripts.benchmark.seeding_types import (
     ACTION_ARCHITECT,
     ACTION_SELF_DIRECT,
     ACTION_SELF_REPL,
@@ -27,7 +27,7 @@ from seeding_types import (
     VISION_ROLES,
     state,
 )
-from seeding_scoring import (
+from scripts.benchmark.seeding_scoring import (
     _adaptive_timeout_s,
     _bump_timeout_from_observed,
     _classify_error,
@@ -37,15 +37,15 @@ from seeding_scoring import (
     infra_failure_reason,
     score_answer_or_error,
 )
-from seeding_orchestrator import (
+from scripts.benchmark.seeding_orchestrator import (
     _busy_heavy_ports,
     _call_orchestrator_with_slot_poll,
     _erase_slots,
     _force_erase_and_verify,
     _recover_heavy_ports_if_stuck,
 )
-from seeding_infra import _wait_for_heavy_models_idle
-from seeding_rewards import (
+from scripts.benchmark.seeding_infra import _wait_for_heavy_models_idle
+from scripts.benchmark.seeding_rewards import (
     compute_tool_value,
     extract_web_research_telemetry,
     compute_web_research_rewards,
@@ -55,7 +55,7 @@ from seeding_rewards import (
     stack_prior_architect_reward_roles,
     success_reward,
 )
-from seeding_telemetry import (
+from scripts.benchmark.seeding_telemetry import (
     lock_pressure_too_high as _telemetry_lock_pressure,
     recommended_timeout as _telemetry_timeout,
     record_outcome as _telemetry_record,

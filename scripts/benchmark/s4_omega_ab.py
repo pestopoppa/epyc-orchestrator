@@ -47,9 +47,8 @@ MANIFEST_SCHEMA = "epyc.s4_omega_ab.manifest.v1"
 SUITE_SCHEMA = "epyc.s4_omega_question_suite.v1"
 TURNS_UNIT = "orchestrator_repl_turn"
 
-sys.path.insert(0, str(HERE))
-from seeding_orchestrator import call_orchestrator_forced  # noqa: E402
-from seeding_scoring import score_answer_or_error  # noqa: E402
+from scripts.benchmark.seeding_orchestrator import call_orchestrator_forced  # noqa: E402
+from scripts.benchmark.seeding_scoring import score_answer_or_error  # noqa: E402
 
 
 class RunnerNotReady(RuntimeError):

@@ -11,7 +11,7 @@ This script:
 4. Links Q-value outlier memories from EpisodicStore to the graphs
 
 Usage:
-    uv run python scripts/seed_graphs.py [--dry-run] [--verbose]
+    uv run python -m scripts.memory.seed_graphs [--dry-run] [--verbose]
 """
 
 import argparse

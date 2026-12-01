@@ -38,7 +38,6 @@ the live process carries none of the diagnostic keys (the restore proof). Both a
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -186,10 +185,9 @@ def readback(pids: Mapping[int, int | None], keys: Iterable[str]) -> dict[str, A
 
 
 def write_json_atomic(path: Path, record: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-    os.replace(tmp, path)
+    from scripts._io import atomic_write_json
+
+    atomic_write_json(path, record, fsync=False)
 
 
 def archive_and_remove(path: Path, history: Path, *, reason: str,

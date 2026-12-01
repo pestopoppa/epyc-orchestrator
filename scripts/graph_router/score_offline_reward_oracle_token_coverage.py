@@ -25,19 +25,9 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            raw = json.loads(stripped)
-            if not isinstance(raw, dict):
-                raise ValueError(f"{path}:{line_number}: row must be an object")
-            rows.append(raw)
-    if not rows:
-        raise ValueError(f"{path}: no rows")
-    return rows
+    from scripts._io import read_jsonl
+
+    return read_jsonl(path, allow_empty=False)
 
 
 def _text(row: dict[str, Any], field: str) -> str:

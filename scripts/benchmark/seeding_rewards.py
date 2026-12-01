@@ -19,7 +19,7 @@ from orchestration.repl_memory.reward_provenance import (
     native_reward_provenance, reward_context_provenance,
 )
 
-from seeding_types import (
+from scripts.benchmark.seeding_types import (
     ACTION_ARCHITECT,
     ACTION_SELF_DIRECT,
     ACTION_SELF_REPL,

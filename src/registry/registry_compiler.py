@@ -258,6 +258,7 @@ def active_roles_from_launch_meta(
     launch_meta: dict[str, Any],
     *,
     include_launcher_only_keys: bool = False,
+    include_aliases: bool = True,
     include_tenants: bool = True,
 ) -> set[str]:
     """Return compile input roles from launcher metadata, including aliases.
@@ -273,7 +274,12 @@ def active_roles_from_launch_meta(
     may name a registry TENANT role via the optional ``tenant_role`` key
     (``launcher_tenant_roles``); when ``include_tenants=True`` (default), the
     tenant compiles through like an active role WITHOUT joining the live stack
-    start-set.
+    start-set. ``include_aliases=False`` keeps only the launch keys (callers whose
+    consumer expands ``shared_with_first_n`` aliases itself).
+
+    A5-20: this is the ONE active-roles derivation. Call sites that need a
+    different set pass explicit flags instead of re-deriving it, so each
+    difference is a visible decision (pinned in test_registry_compiler).
     """
     active: set[str] = set()
     for role, meta in launch_meta.items():
@@ -284,7 +290,7 @@ def active_roles_from_launch_meta(
             continue
         active.add(str(role))
         aliases = meta.get("shared_with_first_n")
-        if isinstance(aliases, list):
+        if include_aliases and isinstance(aliases, list):
             active.update(str(alias) for alias in aliases)
     if include_tenants:
         active.update(launcher_tenant_roles(launch_meta))

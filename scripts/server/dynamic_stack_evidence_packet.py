@@ -67,8 +67,8 @@ KV_MEASUREMENT_COLUMNS = [
     "notes",
 ]
 
-sys.path.insert(0, str(ORCH_ROOT))
-sys.path.insert(0, str(ORCH_ROOT / "scripts" / "server"))
+if str(ORCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(ORCH_ROOT))
 
 from scripts.analysis.ri10_canary_sample_report import (  # noqa: E402
     build_report as build_ri10_canary_report,
@@ -243,7 +243,7 @@ def ds5_manifest_section(
 
 def contention_section(matrix_path: Path = DEFAULT_CONTENTION_MATRIX) -> EvidenceSection:
     try:
-        from stack_numa import NUMA_CONFIG
+        from scripts.server.stack_numa import NUMA_CONFIG
         from src.scheduling.contention import (
             MatrixStatus,
             load_contention_matrix,

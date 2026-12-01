@@ -67,7 +67,7 @@ def _shape_table(stack_numa) -> dict[str, str]:
 
 def build_artifact(stack_numa=None) -> dict:
     if stack_numa is None:
-        import stack_numa  # type: ignore
+        from scripts.server import stack_numa
     shapes = _shape_table(stack_numa)
     classes = {n: stack_numa._SHAPE_CLASSES[n] for n in shapes}
     pairs = []

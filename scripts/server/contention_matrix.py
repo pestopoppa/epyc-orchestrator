@@ -55,8 +55,8 @@ from typing import Any
 # Resolve repo paths regardless of cwd
 _THIS = Path(__file__).resolve()
 REPO_ROOT = _THIS.parents[2]
-sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "server"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 # Device axis for the feasibility model (rider §2). Imported after the sys.path
 # setup above, which is what makes `src.` resolvable when this file is run as a
@@ -71,7 +71,6 @@ from src.scheduling.device_model import (  # noqa: E402
     vram_fit,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [matrix] %(levelname)s %(message)s")
 log = logging.getLogger("contention_matrix")
 
 PROMPT = (
@@ -500,8 +499,8 @@ def _expected_lineup_ports() -> frozenset[int]:
     lane) is deliberately NOT in the lineup: it is exactly the kind of extra
     tenant a contention measurement must not absorb silently.
     """
-    import stack_manifest  # noqa: PLC0415
-    from stack_numa import NUMA_CONFIG  # noqa: PLC0415
+    from scripts.server import stack_manifest  # noqa: PLC0415
+    from scripts.server.stack_numa import NUMA_CONFIG  # noqa: PLC0415
 
     ports = {int(p) for p in stack_manifest.PORT_MAP.values()}
     ports |= {
@@ -1631,7 +1630,7 @@ def enumerate_feasible(
 
 
 def cmd_enumerate(args: argparse.Namespace) -> int:
-    from stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG
     from src.scheduling.contention import (
         load_contention_matrix,
         matrix_status,
@@ -1843,7 +1842,7 @@ def _bench_nway(role_ports: list[tuple[str, int]], samples: int = 3, *, safe_sam
 
 
 def cmd_bench_nway(args: argparse.Namespace) -> int:
-    from stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG
     from src.scheduling.contention import (
         load_contention_matrix,
         matrix_status,
@@ -1959,7 +1958,7 @@ def cmd_bench_nway(args: argparse.Namespace) -> int:
 
 
 def cmd_bench_within_role(args: argparse.Namespace) -> int:
-    from stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG
     from src.scheduling.contention import (
         load_contention_matrix,
         matrix_status,
@@ -2083,7 +2082,7 @@ def cmd_bench_within_role(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    from stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG
     from src.scheduling.contention import topology_fingerprint
 
     role_filter = set(args.roles) if args.roles else None
@@ -2276,7 +2275,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_validate(args: argparse.Namespace) -> int:
     """Validate the existing matrix against live NUMA_CONFIG."""
-    from stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG
     from src.scheduling.contention import (
         load_contention_matrix,
         matrix_status,
@@ -2326,6 +2325,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s [matrix] %(levelname)s %(message)s"
+    )
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd")
 

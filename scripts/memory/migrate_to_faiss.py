@@ -6,7 +6,7 @@ This script converts legacy NumPy mmap-based embedding storage to FAISS IndexFla
 while preserving the SQLite metadata unchanged.
 
 Usage:
-    python scripts/migrate_to_faiss.py [--db-path PATH] [--dry-run] [--batch-size N]
+    python3 -m scripts.memory.migrate_to_faiss [--db-path PATH] [--dry-run] [--batch-size N]
 
 The migration is non-destructive: original embeddings.npy is preserved until
 you explicitly delete it after validating the FAISS index.

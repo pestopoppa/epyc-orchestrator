@@ -36,8 +36,10 @@ from rich.panel import Panel
 from rich.text import Text
 
 # Import reusable components from the in-process TUI
-sys.path.insert(0, str(Path(__file__).parent))
-from seeding_tui import (
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from scripts.benchmark.seeding_tui import (
     TapTailer,
     _sanitize_display,
     _style_repl_lines,

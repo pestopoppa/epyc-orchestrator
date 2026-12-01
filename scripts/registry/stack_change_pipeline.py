@@ -39,6 +39,7 @@ from scripts.validate.stack_change_guard import (  # noqa: E402
     DEFAULT_ACCEPTED_GAPS,
     DEFAULT_SURFACE_EXCEPTIONS,
     DEFAULT_SURFACE_MANIFEST,
+    hardcoded_surface_warning_bucket as _hardcoded_surface_warning_bucket,
     validate_stack_priors,
 )
 from scripts.validate.reasoning_effort_certifications import (  # noqa: E402
@@ -381,19 +382,6 @@ class PipelineReport:
         ]
 
 
-def _hardcoded_surface_warning_bucket(warning: str) -> str | None:
-    prefix = "hardcoded_surface."
-    if not warning.startswith(prefix):
-        return None
-    suffix = warning[len(prefix):]
-    parts = suffix.split(".", 3)
-    if not parts:
-        return None
-    if parts[0] == "waived" and len(parts) >= 2:
-        return f"waived_{parts[1]}"
-    return parts[0]
-
-
 def _load_yaml(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as fh:
         loaded = yaml.safe_load(fh)
@@ -595,18 +583,19 @@ def _descriptor_policy_errors(generated: dict[str, Any]) -> list[str]:
 
 def _roles_from_stack_manifest() -> set[str]:
     from scripts.server.stack_manifest import ROLE_LAUNCH_META
-    from src.registry.registry_compiler import launcher_tenant_roles
+    from src.registry.registry_compiler import active_roles_from_launch_meta
 
-    roles = set(ROLE_LAUNCH_META.keys())
-    for meta in ROLE_LAUNCH_META.values():
-        aliases = meta.get("shared_with_first_n") if isinstance(meta, dict) else None
-        if isinstance(aliases, list):
-            roles.update(str(alias) for alias in aliases)
-    # gpu-serving-tie-in P2-6 (P0-1): registry TENANT roles named by
-    # launcher-only entries (tenant_role meta key) must flow through the
-    # descriptor/priors pipeline too (empty today — no entry carries the key).
-    roles.update(launcher_tenant_roles(ROLE_LAUNCH_META))
-    return roles
+    # A5-20: the compiler's single derivation, with the pipeline's one documented
+    # difference made explicit: launcher_only keys (eval_batch_frontdoor) stay IN,
+    # because descriptors and priors need them (see _lean_registry_step, which
+    # deliberately uses the compiler default instead). Aliases and gpu-serving-tie-in
+    # P2-6 tenant roles flow through as before.
+    return active_roles_from_launch_meta(
+        ROLE_LAUNCH_META,
+        include_launcher_only_keys=True,
+        include_aliases=True,
+        include_tenants=True,
+    )
 
 
 def _active_roles(config: StackChangePipelineConfig) -> set[str]:

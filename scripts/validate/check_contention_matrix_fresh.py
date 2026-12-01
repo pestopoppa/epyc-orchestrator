@@ -33,8 +33,8 @@ from pathlib import Path
 
 _THIS = Path(__file__).resolve()
 REPO_ROOT = _THIS.parents[2]
-sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "server"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def main() -> int:
@@ -61,7 +61,8 @@ def main() -> int:
 
     if not args.benchmarked:
         try:
-            import placement_feasibility
+            from scripts.server import placement_feasibility
+
             rc, msg = placement_feasibility.check()
         except Exception as exc:
             print(f"ERROR: placement feasibility check failed: {exc}", file=sys.stderr)
@@ -70,7 +71,7 @@ def main() -> int:
         return rc
 
     try:
-        from stack_numa import NUMA_CONFIG
+        from scripts.server.stack_numa import NUMA_CONFIG
         from src.scheduling.contention import (
             load_contention_matrix,
             matrix_status,

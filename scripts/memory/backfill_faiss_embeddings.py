@@ -5,7 +5,7 @@ This fixes the mismatch between SQLite memory count and FAISS embedding count
 that occurs when old seeding scripts add memories without proper FAISS integration.
 
 Usage:
-    python scripts/backfill_faiss_embeddings.py [--servers URL1,URL2,...] [--batch-size N]
+    python3 -m scripts.memory.backfill_faiss_embeddings [--servers URL1,URL2,...] [--batch-size N]
 """
 
 from __future__ import annotations

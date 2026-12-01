@@ -25,21 +25,9 @@ def file_sha256(path: Path) -> str:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    if not path.exists():
-        return rows
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path}:{lineno}: invalid JSONL row: {exc}") from exc
-        if not isinstance(row, dict):
-            raise ValueError(f"{path}:{lineno}: JSONL row must be an object")
-        row["_source_line"] = lineno
-        rows.append(row)
-    return rows
+    from scripts._io import read_jsonl
+
+    return read_jsonl(path, missing_ok=True, annotate_line=True)
 
 
 def write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> int:

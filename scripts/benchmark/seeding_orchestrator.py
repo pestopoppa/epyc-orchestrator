@@ -16,15 +16,15 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
-from seeding_types import (
+from scripts.benchmark.seeding_types import (
     DEFAULT_ORCHESTRATOR_URL,
     DEFAULT_TIMEOUT,
     HEAVY_PORTS,
     PROJECT_ROOT,
     STACK_SCRIPT,
 )
-from seeding_infra import _wait_for_heavy_models_idle
-from seeding_scoring import _inband_error_text
+from scripts.benchmark.seeding_infra import _wait_for_heavy_models_idle
+from scripts.benchmark.seeding_scoring import _inband_error_text
 
 __all__ = [
     "_SLOT_ERASE_CAPABILITY",

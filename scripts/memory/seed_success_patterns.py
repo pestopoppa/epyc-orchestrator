@@ -5,7 +5,7 @@ Generates ~3,100 high-quality success memories from model_registry and tool_regi
 Uses parallel embedding across multiple servers for speed.
 
 Usage:
-    python scripts/seed_success_patterns.py [--servers PORT1,PORT2,...] [--dry-run]
+    python3 -m scripts.memory.seed_success_patterns [--servers PORT1,PORT2,...] [--dry-run]
 """
 
 from __future__ import annotations

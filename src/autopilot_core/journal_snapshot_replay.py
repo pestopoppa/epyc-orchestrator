@@ -624,6 +624,28 @@ def _merge_supersession_meta(
     }
 
 
+# Keys every snapshot rebuild / tail fold recomputes from the fold itself.
+_FOLD_OWNED_ARCHIVE_KEYS = frozenset({
+    "all_entries",
+    "t0_audit",
+    "frontiers_by_tier",
+    "hv_history_by_tier",
+    "frontier",
+    "hypervolume_history",
+})
+
+
+def _copy_archive_except(archive: dict[str, Any], skip: frozenset[str]) -> dict[str, Any]:
+    """Deep copy of ``archive`` with ``skip`` keys left as ``None`` placeholders.
+
+    The placeholders preserve key order; callers must overwrite every skipped key.
+    """
+    return {
+        key: (None if key in skip else copy.deepcopy(value))
+        for key, value in archive.items()
+    }
+
+
 def _rebuild_archive_from_entries(
     snapshot_archive: dict[str, Any],
     entries: list[dict[str, Any]],
@@ -648,7 +670,9 @@ def _rebuild_archive_from_entries(
         )
 
     canonical_tier = int(snapshot_archive.get("canonical_tier") or DEFAULT_FRONTIER_TIER)
-    rebuilt = copy.deepcopy(snapshot_archive)
+    # B5-11: deep-copy only the keys that survive; the fold-owned keys are replaced
+    # below (placeholders keep the snapshot's key order).
+    rebuilt = _copy_archive_except(snapshot_archive, _FOLD_OWNED_ARCHIVE_KEYS)
     rebuilt["all_entries"] = sorted_entries
     rebuilt["t0_audit"] = copy.deepcopy(t0_audit)
     rebuilt["frontiers_by_tier"] = {
@@ -670,23 +694,25 @@ def _fold_tail_archive_into_snapshot(
 ) -> dict[str, Any] | None:
     policy = str(snapshot_archive.get("objective_policy") or LEGACY_OBJECTIVE_POLICY)
     ref = _reference_point_for_archive_policy(policy)
-    merged = copy.deepcopy(snapshot_archive)
     tail_entries = copy.deepcopy(tail_archive.get("all_entries") or [])
     if not all(isinstance(entry, dict) for entry in tail_entries):
         return None
+    # B5-11: one deep copy per snapshot value. The fold-owned keys used to be copied
+    # twice (whole-archive deepcopy, then again per key below).
+    merged = _copy_archive_except(snapshot_archive, _FOLD_OWNED_ARCHIVE_KEYS)
 
     frontiers_by_tier = {
         str(tier): copy.deepcopy(frontier)
-        for tier, frontier in (merged.get("frontiers_by_tier") or {}).items()
+        for tier, frontier in (snapshot_archive.get("frontiers_by_tier") or {}).items()
         if isinstance(frontier, list)
     }
     hv_history_by_tier = {
         str(tier): copy.deepcopy(history)
-        for tier, history in (merged.get("hv_history_by_tier") or {}).items()
+        for tier, history in (snapshot_archive.get("hv_history_by_tier") or {}).items()
         if isinstance(history, list)
     }
 
-    all_entries = copy.deepcopy(merged.get("all_entries") or [])
+    all_entries = copy.deepcopy(snapshot_archive.get("all_entries") or [])
     all_entries.extend(tail_entries)
     for entry in tail_entries:
         try:
@@ -710,7 +736,7 @@ def _fold_tail_archive_into_snapshot(
         hv_history_by_tier.get(canonical_key, [])
     )
     merged["all_entries"] = all_entries
-    merged["t0_audit"] = copy.deepcopy(merged.get("t0_audit") or [])
+    merged["t0_audit"] = copy.deepcopy(snapshot_archive.get("t0_audit") or [])
     merged["t0_audit"].extend(copy.deepcopy(tail_archive.get("t0_audit") or []))
     merged["journal_max_trial_id"] = _max_trial_id(
         merged.get("journal_max_trial_id"),

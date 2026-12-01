@@ -32,16 +32,9 @@ def utc_now() -> str:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            raw = raw.strip()
-            if not raw:
-                continue
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                rows.append(obj)
-    return rows
+    from scripts._io import read_jsonl
+
+    return read_jsonl(path, non_object="skip", errors="replace")
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:

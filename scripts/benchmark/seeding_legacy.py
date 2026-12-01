@@ -16,7 +16,7 @@ import warnings
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from seeding_types import (
+from scripts.benchmark.seeding_types import (
     ARCHITECT_MODES,
     ARCHITECT_ROLES,
     ComparativeResult,
@@ -28,24 +28,24 @@ from seeding_types import (
     VISION_ROLES,
     state,
 )
-from seeding_scoring import (
+from scripts.benchmark.seeding_scoring import (
     _classify_error,
     _inband_error_text,
     score_answer_or_error,
 )
-from seeding_orchestrator import _erase_slots, call_orchestrator_forced
-from seeding_checkpoint import (
+from scripts.benchmark.seeding_orchestrator import _erase_slots, call_orchestrator_forced
+from scripts.benchmark.seeding_checkpoint import (
     _prompt_hash,
     append_checkpoint,
     load_checkpoint,
     load_seen_questions,
     record_seen,
 )
-from seeding_infra import (
+from scripts.benchmark.seeding_infra import (
     _check_server_health,
     _wait_for_heavy_models_idle,
 )
-from seeding_rewards import (
+from scripts.benchmark.seeding_rewards import (
     _inject_escalation_chains_http,
     _inject_rewards_http,
     compute_comparative_rewards,
@@ -252,7 +252,7 @@ def evaluate_question(
     # timeout-rate skip + per-question wall-clock budget. Cuts wasted time
     # on combos that have been failing recently and avoids pre-empting
     # combos that consistently run just over the default timeout.
-    from seeding_telemetry import (
+    from scripts.benchmark.seeding_telemetry import (
         record_outcome as _telemetry_record,
         recommended_timeout as _telemetry_timeout,
         should_skip as _telemetry_should_skip,
@@ -596,7 +596,7 @@ def run_batch(
     combo_keys = [f"{r}:{m}" for r, m in combos]
 
     # EV-24: Fail-closed GAIA web-egress guard before health check or sampling.
-    from seeding_types import DEFAULT_SUITES
+    from scripts.benchmark.seeding_types import DEFAULT_SUITES
     from src.security.gaia_egress_guard import assert_gaia_web_egress_safe
 
     effective_suites = list(DEFAULT_SUITES) if suites == ["all"] else list(suites)
@@ -765,7 +765,7 @@ def print_batch_summary(
 
 def print_stats():
     """Aggregate stats across all seeding sessions."""
-    from seeding_types import EVAL_DIR
+    from scripts.benchmark.seeding_types import EVAL_DIR
 
     if not EVAL_DIR.exists():
         print("No evaluation data found.")

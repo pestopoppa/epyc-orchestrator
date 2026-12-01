@@ -14,8 +14,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .journal_reconstruction import parse_journal_ts
-from .measurement_guards import is_quality_admissible
 from .planner_evidence import DEFAULT_EVIDENCE_CORE_ID
+from .sequential_inputs import question_outcome_map, seq_trial_is_incumbent_representative
 from .sequential_verdict import (
     DEFAULT_POLICY,
     SequentialPolicy,
@@ -56,18 +56,11 @@ def _quarter_label(ts: float | None) -> str | None:
 
 # --------------------------------------------------------------------------- helpers
 def outcome_map(question_results: Any) -> dict[str, bool]:
-    """Same normalization as autopilot._question_outcome_map (CJ-8 disposition filter)."""
-    if not isinstance(question_results, list):
-        return {}
-    out: dict[str, bool] = {}
-    for item in question_results:
-        if not isinstance(item, Mapping):
-            continue
-        qid = str(item.get("qid") or item.get("question_id") or "").strip()
-        if not qid or not is_quality_admissible(item.get("disposition")):
-            continue
-        out[qid] = bool(item.get("correct"))
-    return out
+    """Same normalization as autopilot._question_outcome_map (CJ-8 disposition filter).
+
+    B5-05: one implementation, in :mod:`sequential_inputs`.
+    """
+    return question_outcome_map(question_results)
 
 
 def _details(row: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -88,10 +81,7 @@ def _tier(row: Mapping[str, Any]) -> int | None:
 
 
 def incumbent_representative(row: Mapping[str, Any]) -> bool:
-    return (
-        str(row.get("pareto_status") or "") == "frontier"
-        or str(row.get("keep_revert_decision") or "") == "keep"
-    )
+    return seq_trial_is_incumbent_representative(row)
 
 
 def _usable(

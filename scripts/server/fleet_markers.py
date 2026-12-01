@@ -31,7 +31,6 @@ See handoffs/active/autopilot-exogenous-restart-resilience.md sections
 
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 
@@ -75,13 +74,9 @@ def _atomic_write(path: Path, content: str) -> None:
     write. Tested: workers without atomic writes can read 0-byte or
     half-written files and crash at import or carry inconsistent state.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
-    with open(tmp, "w") as fh:
-        fh.write(content)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    from scripts._io import atomic_write_text
+
+    atomic_write_text(path, content, fsync=True)
 
 
 def write_orchestrator_marker(

@@ -33,19 +33,9 @@ DEFAULT_MAX_DOMAIN_REGRESSION = 0.0
 DEFAULT_MAX_LATENCY_RATIO = 1.10
 XMAS_EVIDENCE_POLICY_ID = "incumbent_constrained_cheapfirst_v2"
 XMAS_EVIDENCE_POLICY_MIN_COMMIT = "b108f865"
-QUIET_WINDOW_PROCESS_PATTERNS: tuple[tuple[str, str], ...] = (
-    ("AutoPilot", "scripts/autopilot/autopilot.py start"),
-    ("AutoPilot", "autopilot.py start"),
-    ("X-MAS cheap-kill", "xmas_cheap_kill.py"),
-    ("X-MAS function-axis sweep", "xmas_function_axis_sweep.py"),
-    ("BEP A/B", "bep_ab.py"),
-    ("DCP J7 A/B", "dcp_j7_ab.py"),
-    ("DS-E1 KV measurement", "ds_e1_kv_measurements.sh"),
-    ("benchmark runner", "run_benchmark.py"),
-    ("seeding runner", "seed_specialist_routing.py"),
-    ("seeding runner v2", "seed_specialist_routing_v2.py"),
-    ("migration probe", "migration_probe.py"),
-    ("placement fanout probe", "placement_fanout_probe.py"),
+from scripts.server.bench_core_claim import (
+    QUIET_WINDOW_PROCESS_PATTERNS,
+    process_line_matches_pattern as _process_line_matches_pattern,
 )
 
 DEFAULT_PROMPTS: list[dict[str, Any]] = [
@@ -386,45 +376,6 @@ def _pgrep_lines(pattern: str) -> list[str]:
         and line.split(maxsplit=1)[0] != current_pid
         and _process_line_matches_pattern(line, pattern)
     ]
-
-
-def _process_line_matches_pattern(line: str, pattern: str) -> bool:
-    """Return True when a pgrep row is an actual script invocation."""
-    parts = line.split()
-    if len(parts) < 2:
-        return False
-    argv = parts[1:]
-    pattern_parts = pattern.split()
-    script_idx = next(
-        (
-            idx
-            for idx, token in enumerate(pattern_parts)
-            if re.search(r"\.(py|sh)$", Path(token).name)
-        ),
-        None,
-    )
-    if script_idx is None:
-        return pattern in " ".join(argv)
-
-    script_name = Path(pattern_parts[script_idx]).name
-    trailing = pattern_parts[script_idx + 1 :]
-    for idx, token in enumerate(argv):
-        if Path(token).name != script_name:
-            continue
-        if not _script_token_has_runner_context(argv, idx):
-            continue
-        if trailing and any(part not in argv[idx + 1 :] for part in trailing):
-            continue
-        return True
-    return False
-
-
-def _script_token_has_runner_context(argv: list[str], idx: int) -> bool:
-    token = argv[idx]
-    if idx <= 1 or token.endswith(".sh"):
-        return True
-    prior = {Path(item).name for item in argv[max(0, idx - 3) : idx]}
-    return bool(prior & {"python", "python3", "uv", "bash", "sh"})
 
 
 def restart_orchestrator(env: dict[str, str]) -> str:

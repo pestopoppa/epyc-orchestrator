@@ -109,19 +109,9 @@ def proxy_label(features: dict[str, Any], *, f1_threshold: float) -> int:
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, start=1):
-            raw = raw.strip()
-            if not raw:
-                continue
-            obj = json.loads(raw)
-            if not isinstance(obj, dict):
-                raise SystemExit(f"{path}:{line_number}: row must be an object")
-            rows.append(obj)
-    if not rows:
-        raise SystemExit(f"{path}: no rows")
-    return rows
+    from scripts._io import read_jsonl
+
+    return read_jsonl(path, allow_empty=False, error_cls=SystemExit)
 
 
 def _safe_row(row: dict[str, Any], *, truth: int | None, proxy: int, features: dict[str, Any]) -> dict[str, Any]:

@@ -88,14 +88,25 @@ LOG_DIR = _PATHS["log_dir"]
 SLOT_SAVE_DIR = _PATHS["cache_dir"] / "kv_slots"
 
 
-# Importing ``src.config`` initializes ServerURLsConfig. Keep this below every
-# path/binary attribute consumed by runtime_facts_manifest so a config bootstrap
-# that imports runtime facts sees a complete stack_paths module, not a partially
-# initialized one.
-from src.config import _registry_timeout  # noqa: E402
+_HEALTH_TIMEOUT_SPECS: dict[str, tuple[str, str, int]] = {
+    "_HEALTH_SERVER_STARTUP": ("health", "server_startup", 120),
+    "_HEALTH_VISION_SERVER": ("health", "vision_server", 120),
+    "_HEALTH_WORKER_SERVER": ("health", "worker_server", 90),
+}
 
 
-# Health check timeouts from registry (single source of truth)
-_HEALTH_SERVER_STARTUP = int(_registry_timeout("health", "server_startup", 120))
-_HEALTH_VISION_SERVER = int(_registry_timeout("health", "vision_server", 120))
-_HEALTH_WORKER_SERVER = int(_registry_timeout("health", "worker_server", 90))
+def __getattr__(name: str):
+    """Lazily resolve registry-backed health timeouts (A5-03).
+
+    Avoids importing ``src.config`` at module import time, breaking the
+    ``src.config -> runtime_facts_manifest -> stack_manifest -> stack_paths -> src.config``
+    import cycle.
+    """
+    spec = _HEALTH_TIMEOUT_SPECS.get(name)
+    if spec is not None:
+        from src.config import _registry_timeout
+
+        value = int(_registry_timeout(*spec))
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
