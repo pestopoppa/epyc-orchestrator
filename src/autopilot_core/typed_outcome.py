@@ -184,6 +184,7 @@ ERROR_CLASS_BUCKET: dict[str, str] = {
 # Total map over measurement_guards.INFRA_FAILURE_REASONS.
 INFRA_REASON_TO_ERROR_CLASS: dict[str, str] = {
     "connect_error": "infra",
+    "connection_error": "infra",
     "connect_timeout": "timeout",
     "read_timeout": "timeout",
     "write_timeout": "timeout",
@@ -199,6 +200,20 @@ INFRA_REASON_TO_ERROR_CLASS: dict[str, str] = {
     "inband_error": "infra",
     "empty_response": "infra",
     "answer_without_generation": "infra",
+    "eval_backend_drain_unproven": "infra",
+    "eval_orphan_contamination": "infra",
+    "eval_batch_failure": "infra",
+    "eval_no_progress_timeout": "timeout",
+    "eval_cancelled_after_no_progress_timeout": "cancelled",
+    "eval_cancelled_after_backend_drain_failure": "cancelled",
+    "context_overflow": "infra",
+    "server_error": "infra",
+    "lock_unavailable": "infra",
+    "admission_denied": "infra",
+    "contention_denied": "infra",
+    "role_parked": "infra",
+    "vision_unavailable": "infra",
+    "oom": "environment",
     "legacy_error_text_match": "infra",
 }
 
@@ -214,6 +229,12 @@ PROVENANCE_CLASS_TO_ERROR_CLASS: dict[str, str] = {
     "circuit_open": "infra",
     "inband_error": "infra",
     "slot_erase_timeout": "timeout",
+    "lock_unavailable": "infra",
+    "region_lock_timeout": "timeout",
+    "context_overflow": "infra",
+    "role_parked": "infra",
+    "eval_harness_failure": "infra",
+    "vision_unavailable": "infra",
 }
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")

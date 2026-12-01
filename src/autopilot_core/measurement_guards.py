@@ -181,11 +181,13 @@ FAILURE_REASON_KEY = "failure_reason"
 
 # Structural failure reasons that mean "no measurement was produced". The
 # transport-level names are the vocabulary of `src.observability
-# .classify_exception`; the rest are stamped by the eval/seeding callers.
+# .classify_exception`; the rest are stamped by the eval/seeding callers and
+# backend/admission/region-lock subsystems (expanded per NIB2-83 histogram).
 INFRA_FAILURE_REASONS = frozenset(
     {
         # src.observability.classify_exception
         "connect_error",
+        "connection_error",
         "connect_timeout",
         "read_timeout",
         "write_timeout",
@@ -204,6 +206,24 @@ INFRA_FAILURE_REASONS = frozenset(
         # ETR-3: text present, decode counter at zero — the answer did not come
         # from a generation, so there is nothing about the model to score.
         "answer_without_generation",
+        # NIB2-83: eval harness lifecycle / drain / orphan / cancellation
+        # reasons emitted by eval_tower._eval_batch / _failed_question_result.
+        "eval_backend_drain_unproven",
+        "eval_orphan_contamination",
+        "eval_batch_failure",
+        "eval_no_progress_timeout",
+        "eval_cancelled_after_no_progress_timeout",
+        "eval_cancelled_after_backend_drain_failure",
+        # NIB2-83: backend capacity, admission/contention, region lock, GPU
+        # window parking, vision subsystem unavailability, and OOM reasons.
+        "context_overflow",
+        "server_error",
+        "lock_unavailable",
+        "admission_denied",
+        "contention_denied",
+        "role_parked",
+        "vision_unavailable",
+        "oom",
     }
 )
 
@@ -221,12 +241,21 @@ INFRA_PROVENANCE_CLASSES = frozenset(
         "circuit_open",
         "inband_error",
         "slot_erase_timeout",
+        # NIB2-83 additions
+        "lock_unavailable",
+        "region_lock_timeout",
+        "context_overflow",
+        "role_parked",
+        "eval_harness_failure",
+        "vision_unavailable",
     }
 )
 
 # Legacy substring fallback. Kept ONLY for responses that carry no structural
 # signal at all (old journal rows, third-party callers). Never the primary
 # test — see the module comment above for why a substring list fails open.
+# Expanded per NIB2-83 residual-error histogram to close platform-caused shapes
+# without sweeping in genuine model/agent failures.
 INFRA_ERROR_PATTERNS = (
     "timed out",
     "timeout",
@@ -250,6 +279,57 @@ INFRA_ERROR_PATTERNS = (
     "backend unavailable",
     "deadline_starved",
     "forced_role_fallback",
+    # NIB2-83: eval harness lifecycle / drain / orphan / cancellation markers
+    # (also catches `; `-suffixed messages emitted by eval_tower._eval_batch).
+    "eval_backend_drain_unproven",
+    "eval_orphan_contamination",
+    "eval_cancelled_after_backend_drain_failure",
+    "eval_cancelled_after_no_progress_timeout",
+    "eval_no_progress_timeout",
+    # NIB2-83: CPU-region lock, contention gate, admission, GPU parking, and
+    # backend wiring / vision subsystem unavailability (observed post-E17 in
+    # serving_calls.jsonl, harness-run-filings, and eval journals).
+    "region admission deadline exceeded",
+    "region admission cancelled",
+    "region lock deadline exceeded",
+    "region lock cancelled",
+    "region lock not acquired",
+    "lock_unavailable",
+    "contention gate denied",
+    "contentiondenied",
+    "backend queue full",
+    "admission_denied",
+    "role_parked",
+    "no backend configured for role",
+    "vision_unavailable",
+    # NIB2-83: HTTP 4xx/5xx refusal, rate-limit, capacity overflow, and empty
+    # JSON transport bodies when structured http_status/failure_reason is absent.
+    "429 too many requests",
+    "422 unprocessable entity",
+    "400 bad request",
+    "413 payload too large",
+    "413 request entity too large",
+    "httpstatuserror",
+    "llama-server http ",
+    "chat_completions http ",
+    "context overflow",
+    "exceeds the available context size",
+    "prompt exceeds n_ctx",
+    "expecting value: line 1 column 1",
+    # NIB2-83: additional transport EOF / protocol / hardware OOM / ROCm faults.
+    "remotedisconnected",
+    "unexpected eof",
+    "readerror:",
+    "writeerror:",
+    "localprotocolerror",
+    "out of memory",
+    "oom_kill",
+    "hip error",
+    "hipoutofmemory",
+    "ggml_backend_hip",
+    "amdkfd",
+    "kfd_ioctl",
+    "no space left on device",
 )
 
 # Numeric HTTP codes are retained as a legacy compatibility signal, but they
@@ -259,6 +339,13 @@ INFRA_ERROR_PATTERNS = (
 # embedded identifiers from becoming status codes.
 _LEGACY_HTTP_STATUS_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:502|503|504)(?![A-Za-z0-9_.])")
 _LEGACY_HTTP_STATUS_TEXT = frozenset({"502", "503", "504"})
+# Explicit HTTP transport refusal/status templates (e.g. httpx
+# `Client error '422 Unprocessable Entity'` / `HTTP 400`) without matching bare
+# numbers or durations.
+_LEGACY_HTTP_CLIENT_SERVER_PATTERN = re.compile(
+    r"\b(?:client|server)\s+error\s+'[45]\d\d\b"
+    r"|\bhttp\s+(?:400|408|413|422|429|500|502|503|504)\b"
+)
 
 _LEGACY_ERROR_TYPE = {
     DISPOSITION_SCORED: "none",
@@ -407,10 +494,14 @@ def _infra_failure_reason_base(
         tail = lowered.split(":", 1)[1].strip() if ":" in lowered else ""
         return tail.split()[0] if tail else "infra_failed"
 
-    if _LEGACY_HTTP_STATUS_PATTERN.search(lowered) or any(
-        pattern in lowered
-        for pattern in INFRA_ERROR_PATTERNS
-        if pattern not in _LEGACY_HTTP_STATUS_TEXT
+    if (
+        _LEGACY_HTTP_STATUS_PATTERN.search(lowered)
+        or _LEGACY_HTTP_CLIENT_SERVER_PATTERN.search(lowered)
+        or any(
+            pattern in lowered
+            for pattern in INFRA_ERROR_PATTERNS
+            if pattern not in _LEGACY_HTTP_STATUS_TEXT
+        )
     ):
         return "legacy_error_text_match"
     return None
