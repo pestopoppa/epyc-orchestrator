@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -202,6 +203,133 @@ def _constraints(trial: Any) -> tuple[float]:
     return (float(trial.user_attrs["constraint_violation"]),)
 
 
+def _env_name_for_param(dotted_name: str) -> str | None:
+    if "." not in dotted_name:
+        return None
+    section, param = dotted_name.split(".", 1)
+    try:
+        from config_applicator import ENV_PARAMS
+    except ImportError:  # pragma: no cover - package-path invocation
+        try:
+            from scripts.autopilot.config_applicator import ENV_PARAMS
+        except ImportError:
+            return None
+    return ENV_PARAMS.get(section, {}).get(param)
+
+
+def _parse_preimage_numeric_value(raw: Any, spec: ParamSpec) -> int | float | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            return None
+        if spec.param_type == "int":
+            return int(raw) if float(raw) == int(raw) else None
+        return float(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            fval = float(text)
+        except ValueError:
+            return None
+        if not math.isfinite(fval):
+            return None
+        if spec.param_type == "int":
+            try:
+                return int(text)
+            except ValueError:
+                return int(fval) if fval == int(fval) else None
+        return fval
+    return None
+
+
+def _fill_planner_params_from_preimage(
+    surface: str,
+    params: Mapping[str, Any],
+    specs: Mapping[str, ParamSpec],
+    *,
+    preimage: Mapping[str, Any] | None = None,
+    baseline_params: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[str], str | None]:
+    """Complete a partial planner vector from a live preimage without substituting 0.0."""
+    foreign = sorted(set(params) - set(specs))
+    if foreign:
+        return None, [], f"partial_or_foreign_params: have {sorted(params)}, need {sorted(specs)}"
+    missing = [name for name in specs if name not in params]
+    if not missing:
+        return dict(params), [], None
+    if not params:
+        return None, [], f"partial_or_foreign_params: have {sorted(params)}, need {sorted(specs)}"
+    if preimage is None and baseline_params is None:
+        return None, [], f"partial_or_foreign_params: have {sorted(params)}, need {sorted(specs)}"
+    if preimage is not None:
+        if not isinstance(preimage, Mapping):
+            return None, [], "preimage_unavailable: preimage must be a mapping"
+        if preimage.get("schema_version") == "autopilot-param-preimage.v1" or "status" in preimage:
+            if preimage.get("status") != "ok":
+                detail = preimage.get("error") or preimage.get("status") or "unavailable"
+                return None, [], f"preimage_unavailable: {detail}"
+
+    param_values = (
+        preimage.get("param_values")
+        if isinstance(preimage, Mapping) and isinstance(preimage.get("param_values"), Mapping)
+        else {}
+    )
+    env_map = (
+        preimage.get("env")
+        if isinstance(preimage, Mapping) and isinstance(preimage.get("env"), Mapping)
+        else {}
+    )
+    filled = dict(params)
+    filled_names: list[str] = []
+    still_missing: list[str] = []
+    unparseable: list[str] = []
+
+    for name in missing:
+        found = False
+        raw_val: Any = None
+        if isinstance(baseline_params, Mapping) and name in baseline_params:
+            raw_val = baseline_params[name]
+            found = True
+        elif name in param_values:
+            raw_val = param_values[name]
+            found = True
+        elif isinstance(preimage, Mapping) and name in preimage:
+            raw_val = preimage[name]
+            found = True
+        else:
+            env_name = _env_name_for_param(name)
+            if env_name and env_name in env_map:
+                rec = env_map[env_name]
+                if (
+                    isinstance(rec, Mapping)
+                    and rec.get("present") is True
+                    and rec.get("value") is not None
+                ):
+                    raw_val = rec["value"]
+                    found = True
+        if not found:
+            still_missing.append(name)
+            continue
+        parsed = _parse_preimage_numeric_value(raw_val, specs[name])
+        if parsed is None:
+            unparseable.append(name)
+            continue
+        filled[name] = parsed
+        filled_names.append(name)
+
+    if still_missing or unparseable:
+        parts = []
+        if still_missing:
+            parts.append(f"missing={sorted(still_missing)}")
+        if unparseable:
+            parts.append(f"invalid={sorted(unparseable)}")
+        return None, [], f"incomplete_preimage_missing_params: {surface} ({', '.join(parts)})"
+    return filled, sorted(filled_names), None
+
+
 class NumericSwarm:
     """Species 1: Optuna-based multi-objective parameter optimization."""
 
@@ -361,20 +489,23 @@ class NumericSwarm:
                              overage_cap_pairs: list[tuple[float, float]] | None = None,
                              outcome_class: str | None = None,
                              cost_tier_observed_count: int,
-                             reliability_observed_count: int) -> dict[str, Any]:
+                             reliability_observed_count: int,
+                             preimage: Mapping[str, Any] | None = None,
+                             baseline_params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """AP-67: tell the surface study about a COMPLETED planner-authored trial.
 
         The explicit-params branch applies and evaluates without ``study.ask``/``tell``, so NSGA-II
         never saw LLM trials. A finished one is added as a COMPLETE trial tagged ``source=planner``
         with the same native-qualified provenance and constraint attributes ``report_result``
-        writes. Only a FULL-vector, in-bounds, correctly typed trial is added: a partial vector
-        would shrink the sampler's intersection search space, and an out-of-bounds value is not
-        representable in the study. Anything else returns ``{"status": "skipped", ...}`` and the
-        study is untouched. Failures are never injected here (infeasible/failed planner trials
-        stay out until separately decided).
+        writes. A partial vector on a multi-param surface is filled fail-closed from a provided
+        live ``preimage`` / ``baseline_params`` (failing closed if any surface param is missing
+        rather than substituting 0.0). Anything unrepresentable returns ``{"status": "skipped", ...}``
+        and the study is untouched. Failures are never injected here.
         """
         if surface not in SURFACES:
             return {"status": "skipped", "reason": f"unknown surface: {surface}"}
+        if outcome_class is not None and outcome_class not in {"ok", "slo_miss"}:
+            return {"status": "skipped", "reason": f"planner_failure_not_told: outcome_class={outcome_class}"}
         if len(objectives) != 4 or not all(math.isfinite(v) for v in objectives):
             return {"status": "skipped", "reason": "objectives must contain four finite values"}
         if (type(cost_tier_observed_count) is not int or cost_tier_observed_count <= 0
@@ -385,13 +516,15 @@ class NumericSwarm:
         if any(not math.isfinite(x) or x < 0 for x in overages):
             return {"status": "skipped", "reason": "normalized overages must be finite and nonnegative"}
         specs = {spec.name: spec for spec in SURFACES[surface]}
-        if set(params) != set(specs):
-            return {"status": "skipped",
-                    "reason": f"partial_or_foreign_params: have {sorted(params)}, need {sorted(specs)}"}
+        resolved_params, filled_names, fill_err = _fill_planner_params_from_preimage(
+            surface, params, specs, preimage=preimage, baseline_params=baseline_params
+        )
+        if fill_err is not None or resolved_params is None:
+            return {"status": "skipped", "reason": fill_err or "incomplete_preimage"}
         distributions: dict[str, Any] = {}
         values: dict[str, Any] = {}
         for name, spec in specs.items():
-            raw = params[name]
+            raw = resolved_params[name]
             if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
                 return {"status": "skipped", "reason": f"non-numeric value for {name}"}
             if spec.param_type == "int":
@@ -412,19 +545,27 @@ class NumericSwarm:
             violation = math.nextafter(0.0, 1.0)
         violation = min(violation, math.nextafter(1.0, 0.0))
         study = self._get_study(surface)
+        user_attrs: dict[str, Any] = {
+            "source": "planner", "objective_source": "native_qualified",
+            "constraint_violation": violation, "normalized_overages": overages,
+            "overage_cap_pairs": overage_cap_pairs or [],
+            "cost_tier_observed_count": cost_tier_observed_count,
+            "reliability_observed_count": reliability_observed_count,
+            "cost_source": "reported_cost_tier_estimate",
+            "outcome_class": outcome_class or ("slo_miss" if total else "ok"),
+        }
+        if filled_names:
+            user_attrs["planner_explicit_params"] = sorted(params)
+            user_attrs["preimage_filled_params"] = filled_names
         trial = self._optuna.trial.create_trial(
             params=values, distributions=distributions, values=list(objectives),
-            user_attrs={
-                "source": "planner", "objective_source": "native_qualified",
-                "constraint_violation": violation, "normalized_overages": overages,
-                "overage_cap_pairs": overage_cap_pairs or [],
-                "cost_tier_observed_count": cost_tier_observed_count,
-                "reliability_observed_count": reliability_observed_count,
-                "cost_source": "reported_cost_tier_estimate",
-                "outcome_class": outcome_class or ("slo_miss" if total else "ok")},
+            user_attrs=user_attrs,
         )
         study.add_trial(trial)
-        return {"status": "recorded", "surface": surface, "trial_number": len(study.trials) - 1}
+        out: dict[str, Any] = {"status": "recorded", "surface": surface, "trial_number": len(study.trials) - 1}
+        if filled_names:
+            out["filled_from_preimage"] = filled_names
+        return out
 
     def mark_failed(self, surface: str, trial_number: int, reason: str = "") -> None:
         """Terminate a non-answer without presenting it as optimizer evidence."""

@@ -5885,6 +5885,7 @@ def _record_skip_trial(
     bug_corrupted_by: str = "",
     bug_corrupted_reason: str = "",
     run_manifest: dict[str, Any] | None = None,
+    parent_id: int | None = None,
     lh_annotations: dict[str, Any] | None = None,
 ) -> None:
     """Journal a non-executing trial so it leaves durable residue (audit + planner).
@@ -5920,6 +5921,7 @@ def _record_skip_trial(
         bug_corrupted_by=bug_corrupted_by,
         bug_corrupted_reason=bug_corrupted_reason,
         run_manifest=dict(run_manifest or {}),  # AP-63(a)
+        parent_id=parent_id,  # AP-63(a)
         # AP-LH-DISTILL: harness_layer / trace_replay_precheck records (absent with both flags off).
         # Under "details" so a skipped row uses the same eval_details.details.<record> path as an executed trial.
         eval_details={"details": dict(lh_annotations)} if lh_annotations else {},
@@ -7508,6 +7510,67 @@ def _in_flight_run_manifest(state: dict[str, Any], trial_id: int) -> dict[str, A
         return {}
     manifest = in_flight.get("run_manifest")
     return copy.deepcopy(manifest) if isinstance(manifest, dict) else {}
+
+
+def _explicit_parent_id_enabled() -> bool:
+    """AP-63(a): default-off gate for stamping/preferring explicit stored ``parent_id``."""
+    try:
+        from src.flag_env import flag_env
+
+        raw = flag_env().get("AUTOPILOT_EXPLICIT_PARENT_ID", "")
+    except Exception:
+        raw = os.environ.get("AUTOPILOT_EXPLICIT_PARENT_ID", "")
+    return str(raw or "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def resolve_explicit_trial_parent(
+    journal: ExperimentJournal,
+    species_name: str,
+    trial_lineage: dict[str, Any] | None,
+    effective_action: dict[str, Any] | None,
+    *,
+    explicit_enabled: bool | None = None,
+) -> tuple[int | None, int | None, Any | None]:
+    """Resolve ``(explicit_parent_id, parent_trial_id, parent_entry)`` for a trial (AP-63(a)).
+
+    When ``explicit_enabled`` is False (default), returns ``(None, heuristic_id, heuristic_entry)``
+    preserving byte-identical legacy ``parent_trial`` behavior. When True, an explicit
+    ``action.parent_id`` or ``trial_lineage["parent_trial_id"]`` is stored in ``parent_id`` and
+    takes precedence over the same-species heuristic for ``parent_trial_id`` and ``config_diff``.
+    """
+    use_explicit = _explicit_parent_id_enabled() if explicit_enabled is None else bool(explicit_enabled)
+    explicit_parent_id: int | None = None
+    if use_explicit:
+        raw_action_pid = (
+            effective_action.get("parent_id")
+            if isinstance(effective_action, dict)
+            else None
+        )
+        if raw_action_pid is not None and not isinstance(raw_action_pid, bool):
+            try:
+                explicit_parent_id = int(raw_action_pid)
+            except (TypeError, ValueError):
+                explicit_parent_id = None
+        if explicit_parent_id is None and isinstance(trial_lineage, dict):
+            raw_lineage_pid = trial_lineage.get("parent_trial_id")
+            if raw_lineage_pid is not None and not isinstance(raw_lineage_pid, bool):
+                try:
+                    explicit_parent_id = int(raw_lineage_pid)
+                except (TypeError, ValueError):
+                    explicit_parent_id = None
+
+    if explicit_parent_id is not None:
+        parent_entry = next(
+            (e for e in journal.entries_with_supersessions() if e.trial_id == explicit_parent_id),
+            None,
+        )
+        return explicit_parent_id, explicit_parent_id, parent_entry
+
+    species_history = journal.by_species(species_name)
+    if species_history:
+        parent = species_history[-1]
+        return None, parent.trial_id, parent
+    return None, None, None
 
 
 def _reject_in_flight_manifest_drift(state: dict[str, Any]) -> None:
@@ -11550,10 +11613,10 @@ def _run_loop_inner(
             )
         except Exception as exc:  # noqa: BLE001
             trial_lineage = {"selection_error": f"{type(exc).__name__}: {exc}"[:200]}
-        species_history = journal.by_species(species_name)
-        if species_history:
-            parent = species_history[-1]
-            parent_trial_id = parent.trial_id
+        explicit_parent_id, parent_trial_id, parent = resolve_explicit_trial_parent(
+            journal, species_name, trial_lineage, effective_action
+        )
+        if parent is not None:
             # Compute config diff: keys that changed between parent and current
             prev_cfg = parent.config_snapshot
             for key in set(list(prev_cfg.keys()) + list(effective_action.keys())):
@@ -11961,6 +12024,7 @@ def _run_loop_inner(
             infra_fingerprint=trial_infra_fingerprint,  # AP-55
             comparability=trial_comparability,  # AP-55
             run_manifest=_in_flight_run_manifest(state, trial_counter),  # AP-63(a)
+            parent_id=explicit_parent_id,  # AP-63(a)
             lineage=trial_lineage,  # AP-63(a)
         )
         # AP-ME-3 native prospective diagnostics, independent of BSV enforcement flags.

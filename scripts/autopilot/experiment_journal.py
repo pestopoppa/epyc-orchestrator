@@ -592,6 +592,11 @@ class JournalEntry:
     # and on rows that never dispatched; never back-filled on load (a manifest built at
     # read time would attest to sources the trial never ran).
     run_manifest: dict[str, Any] = field(default_factory=dict)
+    # 2026-12-01 (AP-63(a)): explicit run_manifest SHA-256 summary and explicit stored
+    # parent_id (replacing the implicit same-species heuristic when present; legacy rows
+    # without these fields load with empty/None and seamlessly fall back to `parent_trial`).
+    run_manifest_sha256: str = ""
+    parent_id: int | None = None
     # 2026-09-17 (AP-63(a)): explicit, stored parent selection — see
     # select_lineage_parent(). `parent_trial` above keeps its legacy same-species
     # heuristic meaning (config_diff, PEAF, BSV, Pareto consume it); `lineage` records the
@@ -603,6 +608,44 @@ class JournalEntry:
     # every earlier row and never back-filled (a regime invented at read time would claim a
     # scope the trial never recorded).
     belief_scope: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.run_manifest_sha256 and isinstance(self.run_manifest, dict):
+            digest = self.run_manifest.get("manifest_sha256")
+            if digest:
+                self.run_manifest_sha256 = str(digest)
+
+    def effective_parent_id(self) -> int | None:
+        """Return explicit ``parent_id`` when present, else fall back to legacy ``parent_trial``."""
+        return resolve_parent_id(self)
+
+
+def resolve_parent_id(entry: JournalEntry) -> int | None:
+    """Resolve a journal entry's parent trial ID with explicit-first precedence (AP-63(a)).
+
+    Precedence:
+    1. Explicit ``entry.parent_id`` when stored on the row.
+    2. Explicit ``entry.lineage["parent_trial_id"]`` when recorded by ``select_lineage_parent``.
+    3. Legacy ``entry.parent_trial`` same-species heuristic fallback for pre-AP-63 rows.
+    """
+    if entry.parent_id is not None and not isinstance(entry.parent_id, bool):
+        try:
+            return int(entry.parent_id)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(entry.lineage, dict):
+        lin_pid = entry.lineage.get("parent_trial_id")
+        if lin_pid is not None and not isinstance(lin_pid, bool):
+            try:
+                return int(lin_pid)
+            except (TypeError, ValueError):
+                pass
+    if entry.parent_trial is not None and not isinstance(entry.parent_trial, bool):
+        try:
+            return int(entry.parent_trial)
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 LINEAGE_SCHEMA_VERSION = 1
@@ -940,8 +983,9 @@ def measurement_tuple(entry: "JournalEntry", *, locator: str = "") -> dict[str, 
     # AP-63(a): bind the claim to the run manifest that dispatched it. Absent on
     # legacy/undispatched rows; nothing is inferred for those.
     manifest = entry.run_manifest if isinstance(entry.run_manifest, dict) else {}
-    if manifest.get("manifest_sha256"):
-        out["run_manifest"] = str(manifest["manifest_sha256"])
+    manifest_sha = str(manifest.get("manifest_sha256") or entry.run_manifest_sha256 or "")
+    if manifest_sha:
+        out["run_manifest"] = manifest_sha
     # AP-54: whether the rollouts ran behind the eval knowledge fence, as the
     # EvalTower recorded it from the API's echo. Absent on rows written before
     # the fence existed (never back-filled).
@@ -1335,6 +1379,8 @@ class ExperimentJournal:
                     comparability=data.get("comparability", {}) or {},
                     # AP-63(a): absent on rows written before 2026-09-17; never back-filled.
                     run_manifest=data.get("run_manifest", {}) or {},
+                    run_manifest_sha256=str(data.get("run_manifest_sha256") or ""),
+                    parent_id=data.get("parent_id"),
                     lineage=data.get("lineage", {}) or {},
                     belief_scope=data.get("belief_scope", {}) or {},
                 )

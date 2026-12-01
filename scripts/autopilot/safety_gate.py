@@ -2270,23 +2270,61 @@ def throughput_leg(
     return GateLeg(tuple(violations), tuple(warnings), tuple(categories))
 
 
-def proxy_check_warnings(per_suite_quality: Any, baseline_per_suite_quality: Any) -> list[str]:
-    """6. Proxy-only improvement: gains in at most one suite while others declined."""
-    warnings: list[str] = []
-    if not per_suite_quality or not baseline_per_suite_quality:
-        return warnings
+PROXY_CHECK_ENFORCE_FLAG_ENV = "AUTOPILOT_PROXY_CHECK_ENFORCE"
+PROXY_CHECK_ENFORCE_MIN_SINGLE_GAIN = 0.30
+PROXY_CHECK_ENFORCE_MIN_DECLINED_SUITES = 2
+PROXY_CHECK_ENFORCE_MIN_TOTAL_DECLINE = 0.50
 
+
+def _proxy_check_enforce_flag_on() -> bool:
+    """AP-65: opt-in binding gate for ``_proxy_check`` (default OFF = warning-only).
+
+    Read via ``src.flag_env`` so runtime overrides toggle it without restart; falls back to
+    ``os.environ`` when the runtime overlay is unavailable.
+    """
+    try:
+        from src.flag_env import flag_env
+
+        raw = flag_env().get(PROXY_CHECK_ENFORCE_FLAG_ENV, "")
+    except Exception:
+        raw = os.environ.get(PROXY_CHECK_ENFORCE_FLAG_ENV, "")
+    return str(raw or "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _proxy_check_deltas(
+    per_suite_quality: Any, baseline_per_suite_quality: Any
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]], list[float], list[float]]:
     improved: list[tuple[str, float]] = []
     declined: list[tuple[str, float]] = []
+    common_cand: list[float] = []
+    common_base: list[float] = []
+    if not per_suite_quality or not baseline_per_suite_quality:
+        return improved, declined, common_cand, common_base
     for suite, q in per_suite_quality.items():
         bq = baseline_per_suite_quality.get(suite)
-        if bq is None:
+        if q is None or bq is None:
             continue
-        delta = q - bq
+        try:
+            qf = float(q)
+            bqf = float(bq)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(qf) and math.isfinite(bqf)):
+            continue
+        common_cand.append(qf)
+        common_base.append(bqf)
+        delta = qf - bqf
         if delta > 0.05:
             improved.append((suite, delta))
         elif delta < -0.02:
             declined.append((suite, delta))
+    return improved, declined, common_cand, common_base
+
+
+def proxy_check_warnings(per_suite_quality: Any, baseline_per_suite_quality: Any) -> list[str]:
+    """6. Proxy-only improvement: gains in at most one suite while others declined."""
+    warnings: list[str] = []
+    improved, declined, _, _ = _proxy_check_deltas(per_suite_quality, baseline_per_suite_quality)
 
     # Flag if gains concentrated in ≤1 suite while others declined
     if improved and declined and len(improved) <= 1:
@@ -2294,6 +2332,73 @@ def proxy_check_warnings(per_suite_quality: Any, baseline_per_suite_quality: Any
         dec_str = ", ".join(f"{s} {d:+.2f}" for s, d in declined)
         warnings.append(f"Proxy-only improvement: gains in [{imp_str}] but declines in [{dec_str}]")
     return warnings
+
+
+def proxy_check_leg(
+    per_suite_quality: Any,
+    baseline_per_suite_quality: Any,
+    *,
+    result_quality: float | None = None,
+    baseline_quality: float | None = None,
+    enforce: bool | None = None,
+    observer: Any = None,
+) -> GateLeg:
+    """AP-65: proxy-only improvement leg (warning-only by default; threshold-binding when opt-in enabled).
+
+    When ``enforce`` (``AUTOPILOT_PROXY_CHECK_ENFORCE`` / ``autopilot_proxy_check_enforce``) is
+    False, behavior is byte-identical to :func:`proxy_check_warnings`. When True, promotes to a
+    ``proxy_only_improvement`` violation only when overall quality rose, a single suite drove
+    ``>= 0.30`` gain, and ``>= 2`` suites declined by ``<= -0.50`` aggregate (filtering out
+    negative-quality speed/cost Pareto tradeoffs and single-question noise flips).
+    """
+    is_enforced = _proxy_check_enforce_flag_on() if enforce is None else bool(enforce)
+    if not is_enforced:
+        return GateLeg(warnings=tuple(proxy_check_warnings(per_suite_quality, baseline_per_suite_quality)))
+
+    improved, declined, common_cand, common_base = _proxy_check_deltas(
+        per_suite_quality, baseline_per_suite_quality
+    )
+    if not (improved and declined and len(improved) <= 1):
+        return GateLeg()
+
+    imp_str = ", ".join(f"{s} +{d:.2f}" for s, d in improved)
+    dec_str = ", ".join(f"{s} {d:+.2f}" for s, d in declined)
+    if (
+        result_quality is not None
+        and baseline_quality is not None
+        and math.isfinite(float(result_quality))
+        and math.isfinite(float(baseline_quality))
+    ):
+        overall_delta = float(result_quality) - float(baseline_quality)
+    elif common_cand:
+        overall_delta = (sum(common_cand) / len(common_cand)) - (sum(common_base) / len(common_base))
+    else:
+        overall_delta = 0.0
+
+    sum_declined = sum(d for _, d in declined)
+    if (
+        overall_delta > 0.0
+        and improved[0][1] >= PROXY_CHECK_ENFORCE_MIN_SINGLE_GAIN
+        and len(declined) >= PROXY_CHECK_ENFORCE_MIN_DECLINED_SUITES
+        and sum_declined <= -PROXY_CHECK_ENFORCE_MIN_TOTAL_DECLINE
+    ):
+        _observe_overage(
+            observer,
+            "proxy_only_improvement",
+            lambda: (abs(sum_declined), PROXY_CHECK_ENFORCE_MIN_TOTAL_DECLINE),
+        )
+        return GateLeg(
+            violations=(
+                f"Proxy-only improvement (enforced): overall {overall_delta:+.3f}, "
+                f"gains in [{imp_str}] but {len(declined)} suites declined [{dec_str}] "
+                f"(total {sum_declined:+.2f} <= -{PROXY_CHECK_ENFORCE_MIN_TOTAL_DECLINE:.2f})",
+            ),
+            categories=("proxy_only_improvement",),
+        )
+
+    return GateLeg(
+        warnings=(f"Proxy-only improvement: gains in [{imp_str}] but declines in [{dec_str}]",),
+    )
 
 
 @dataclass(frozen=True)
@@ -2422,7 +2527,17 @@ def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
         warnings,
         categories,
     )
-    warnings.extend(proxy_check_warnings(result.per_suite_quality, evidence.proxy_per_suite))
+    _add(
+        proxy_check_leg(
+            result.per_suite_quality,
+            evidence.proxy_per_suite,
+            result_quality=getattr(result, "quality", None),
+            baseline_quality=evidence.baseline_quality,
+        ),
+        violations,
+        warnings,
+        categories,
+    )
     return SafetyVerdict(
         passed=len(violations) == 0,
         violations=violations,
@@ -3272,7 +3387,19 @@ class SafetyGate:
             self._log_speed_rebaseline_hold_once(result)
 
         # 6. Proxy-only improvement detection (skeptical re-questioning)
-        warnings.extend(self._proxy_check(result))
+        proxy_baseline_q = self.baseline.quality_for_tier(result.tier, strict=True)
+        _add(
+            proxy_check_leg(
+                result.per_suite_quality,
+                self.baseline.per_suite_quality,
+                result_quality=getattr(result, "quality", None),
+                baseline_quality=proxy_baseline_q,
+                observer=_constraint_observer,
+            ),
+            violations,
+            warnings,
+            categories,
+        )
 
         record_seq_shadow()
 

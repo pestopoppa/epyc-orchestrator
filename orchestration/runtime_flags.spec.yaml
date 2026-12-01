@@ -45,10 +45,13 @@ flags:
   autopilot_alfworld_suite: baseline
   autopilot_bsv2_accept_gate: baseline
   autopilot_bsv2_accept_rigor: baseline
+  autopilot_explicit_parent_id: baseline
   autopilot_lh_layer_taxonomy: baseline
   autopilot_lh_trace_replay_precheck: baseline
   autopilot_lh_whole_trajectory_capture: baseline
   autopilot_per_operator_context_budgets: baseline
+  autopilot_planner_numeric_tell: baseline
+  autopilot_proxy_check_enforce: baseline
   autopilot_rlvr_verifiers: baseline
   autopilot_speed_physical_bound: baseline
   barter_slot_valuation: baseline

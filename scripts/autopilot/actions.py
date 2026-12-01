@@ -1146,6 +1146,27 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
                 ),
                 "numeric_swarm",
             )
+        tell_preimage = None
+        tell_baseline_params = None
+        if planner_numeric_tell_enabled():
+            tell_baseline_params = action.get("baseline_params")
+            tell_preimage = action.get("preimage")
+            if tell_preimage is None and tell_baseline_params is None:
+                try:
+                    from species.numeric_swarm import SURFACES
+                except ImportError:  # pragma: no cover
+                    from scripts.autopilot.species.numeric_swarm import SURFACES
+                surface_specs = SURFACES.get(surface, [])
+                if len(surface_specs) > len(explicit_params):
+                    try:
+                        tell_preimage = _capture_param_preimage(
+                            {spec.name: 0 for spec in surface_specs}
+                        )
+                    except Exception as exc:  # noqa: BLE001 - fail closed at tell time, never break eval
+                        tell_preimage = {
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
         # Apply explicit params
         apply_result = _apply_params(explicit_params)
         if _numeric_apply_no_changes(apply_result):
@@ -1171,8 +1192,15 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
             action["_multitier_restore_preimage"] = preimage
         if planner_numeric_tell_enabled():
             # AP-67: remember this applied planner trial so its outcome can reach the sampler.
-            ctx.state[PLANNER_NUMERIC_STATE_KEY] = {
-                "surface": surface, "params": dict(explicit_params)}
+            marker_payload: dict[str, Any] = {
+                "surface": surface,
+                "params": dict(explicit_params),
+            }
+            if tell_preimage is not None:
+                marker_payload["preimage"] = tell_preimage
+            if tell_baseline_params is not None:
+                marker_payload["baseline_params"] = dict(tell_baseline_params)
+            ctx.state[PLANNER_NUMERIC_STATE_KEY] = marker_payload
     else:
         # Let Optuna suggest
         trial = ctx.swarm.suggest_trial(surface)
@@ -1268,7 +1296,13 @@ PLANNER_NUMERIC_STATE_KEY = "_current_planner_numeric_trial"
 
 def planner_numeric_tell_enabled() -> bool:
     """AP-67: feed completed planner-authored numeric trials to the sampler (default off)."""
-    return os.environ.get(PLANNER_NUMERIC_TELL_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    try:
+        from src.flag_env import flag_env
+
+        raw = flag_env().get(PLANNER_NUMERIC_TELL_ENV, "")
+    except Exception:
+        raw = os.environ.get(PLANNER_NUMERIC_TELL_ENV, "")
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def run_numeric_gate_check(state: dict[str, Any], gate: Any, result: Any, **kwargs: Any) -> tuple[Any, Any]:
@@ -1381,8 +1415,13 @@ def _finalize_planner_numeric_trial(state: dict[str, Any], swarm: Any, result: A
                 return
             kwargs.update(normalized_overages=normalized, overage_cap_pairs=overages,
                           outcome_class="slo_miss")
+        if marker.get("preimage") is not None:
+            kwargs["preimage"] = marker["preimage"]
+        if marker.get("baseline_params") is not None:
+            kwargs["baseline_params"] = marker["baseline_params"]
         outcome = swarm.record_planner_trial(marker["surface"], dict(marker["params"]),
                                              objectives, **kwargs)
+        details["planner_numeric_tell"] = dict(outcome)
         if outcome.get("status") != "recorded":
             log.info("Planner numeric trial not told to the sampler: %s", outcome.get("reason"))
     except Exception as exc:  # noqa: BLE001 - sampler feedback must never lose the trial
