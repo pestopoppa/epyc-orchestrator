@@ -24,6 +24,60 @@ class RetainCancelChoice(str, Enum):
     CANCEL = "cancel"
 
 
+class VoiceRoutingReason(str, Enum):
+    """Structured reason for voice backend selection or degraded fallback."""
+
+    PRIMARY_HEALTHY = "primary_healthy"
+    INTERLOCUTOR_UNCONFIGURED = "interlocutor_unconfigured"
+    POLICY_REQUIRES_CASCADE = "policy_requires_cascade"
+    LANGUAGE_UNSPECIFIED = "language_unspecified"
+    UNSUPPORTED_INTERLOCUTOR_LANGUAGE = "unsupported_interlocutor_language"
+    UNSUPPORTED_LANGUAGE = "unsupported_language"
+    INTERLOCUTOR_HEALTH_FAILED = "interlocutor_health_failed"
+    INTERLOCUTOR_HEALTH_TIMEOUT = "interlocutor_health_timeout"
+    INTERLOCUTOR_HEALTH_ERROR = "interlocutor_health_error"
+    INTERLOCUTOR_CIRCUIT_OPEN = "interlocutor_circuit_open"
+    INTERLOCUTOR_TIMEOUT = "interlocutor_timeout"
+    INTERLOCUTOR_BACKEND_ERROR = "interlocutor_backend_error"
+    CASCADE_UNAVAILABLE = "cascade_unavailable"
+
+
+@dataclass(frozen=True)
+class VoiceRoutingDecision:
+    """Structured per-turn routing and degraded-mode telemetry record."""
+
+    turn_id: str
+    session_id: str
+    selected_backend: Literal["interlocutor", "cascade", "none"]
+    reason: VoiceRoutingReason
+    degraded: bool
+    language: str | None = None
+    normalized_language: str | None = None
+    primary_language: str | None = None
+    circuit_state: Literal["closed", "open", "half-open", "unconfigured"] = "closed"
+    recovered: bool = False
+    fallback_from: Literal["interlocutor"] | None = None
+    error_detail: str | None = None
+    timestamp: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "turn_id": self.turn_id,
+            "session_id": self.session_id,
+            "selected_backend": self.selected_backend,
+            "reason": self.reason.value,
+            "degraded": self.degraded,
+            "language": self.language,
+            "normalized_language": self.normalized_language,
+            "primary_language": self.primary_language,
+            "circuit_state": self.circuit_state,
+            "recovered": self.recovered,
+            "fallback_from": self.fallback_from,
+            "error_detail": self.error_detail,
+            "timestamp": self.timestamp,
+        }
+
+
 @dataclass(frozen=True)
 class VoiceTurn:
     turn_id: str

@@ -108,6 +108,8 @@ class CascadeBackend:
         }
         if turn.include_display:
             route_kwargs["include_display"] = True
+        if turn.language is not None and getattr(self._voice_turn, "supports_language_param", False):
+            route_kwargs["language"] = turn.language
         for index, event in enumerate(self._voice_turn.stream_turn(transcript, **route_kwargs)):
             if index >= MAX_ROUTE_EVENTS:
                 yield VoiceEvent("error", "voice-turn stream exceeded event limit")
@@ -196,7 +198,12 @@ class CascadeBackend:
                 return
         if validate_before_emit:
             yield from buffered_events
-        for index, chunk in enumerate(self._synthesizer.stream_pcm(speech_text, language=turn.language)):
+        pcm_stream = (
+            self._synthesizer.stream_pcm(speech_text, language=turn.language)
+            if getattr(self._synthesizer, "supports_language_param", True)
+            else self._synthesizer.stream_pcm(speech_text)
+        )
+        for index, chunk in enumerate(pcm_stream):
             if index >= MAX_ROUTE_EVENTS:
                 yield VoiceEvent("error", "speech backend exceeded chunk limit")
                 return
@@ -219,5 +226,10 @@ class CascadeBackend:
         self._voice_turn.cancel_orchestrator()
 
     def health(self) -> bool:
-        return all((self._transcriber.health(), self._voice_turn.health(),
-                    self._synthesizer.health()))
+        for component in (self._transcriber, self._voice_turn, self._synthesizer):
+            try:
+                if not component.health():
+                    return False
+            except Exception:
+                return False
+        return True

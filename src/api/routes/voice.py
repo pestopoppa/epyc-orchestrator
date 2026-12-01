@@ -227,6 +227,8 @@ async def voice_turn(
         raise HTTPException(status_code=422, detail="max_spoken_seconds must be finite and positive")
     if any(not value.strip() for value in body.must_preserve):
         raise HTTPException(status_code=422, detail="must_preserve values must be non-empty strings")
+    if body.language is not None and not body.language.strip():
+        raise HTTPException(status_code=422, detail="language must not be blank")
     if store.get_session(session_id) is None:
         raise HTTPException(status_code=404, detail="session not found")
     if state.registry is None:
@@ -285,7 +287,7 @@ async def voice_turn(
         if body.conversation_context:
             context_lines.append("Caller context:\n" + body.conversation_context)
         if body.language:
-            context_lines.append(f"Answer language: {body.language}")
+            context_lines.append(f"Answer language: {body.language.strip()}")
         if body.response_goal == "spoken":
             if body.response_mode == "normal":
                 context_lines.append(

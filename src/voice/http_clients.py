@@ -23,6 +23,7 @@ import httpx
 
 from src.voice.contracts import VoiceBackend, VoiceEvent, VoiceTurn
 from src.voice.controller import VoiceController
+from src.voice.language import primary_language_tag
 
 
 WHISPER_BASE_URL = "http://127.0.0.1:9000"
@@ -139,7 +140,7 @@ class WhisperHttpTranscriber:
             raise ValueError("language must be None or a non-empty string")
         form = {"response_format": "json"}
         if language is not None:
-            form["language"] = language
+            form["language"] = primary_language_tag(language)
         try:
             with self._client.stream(
                 "POST", self._url,
@@ -172,6 +173,8 @@ class WhisperHttpTranscriber:
 
 class QwenTtsHttpSynthesizer:
     """Stream Qwen TTS's documented mono 24 kHz signed-16 PCM response."""
+
+    supports_language_param: bool = False
 
     def __init__(
         self,
@@ -303,6 +306,8 @@ class _ReservedPcmStream:
 
 class VoiceTurnSseClient:
     """Adapt the first-party ``/v1/voice/turn`` SSE events to VoiceEvent values."""
+
+    supports_language_param: bool = True
 
     _EVENT_MAP = {
         "answer.delta": "text_delta",

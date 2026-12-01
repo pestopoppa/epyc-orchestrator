@@ -1,10 +1,14 @@
-"""Transport-neutral voice controller with fail-closed cascade fallback."""
+"""Transport-neutral voice controller with fail-closed cascade and language fallback."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+import logging
 import threading
+import time
+from typing import Any, Protocol
 
 from src.voice.contracts import (
     AudioQueue,
@@ -12,14 +16,32 @@ from src.voice.contracts import (
     RetainCancelChoice,
     VoiceBackend,
     VoiceEvent,
+    VoiceRoutingDecision,
+    VoiceRoutingReason,
     VoiceTurn,
+)
+from src.voice.language import (
+    DEFAULT_CASCADE_LANGUAGES,
+    language_supported,
+    normalize_language_tag,
+    normalize_supported_languages,
+    primary_language_tag,
 )
 
 
+logger = logging.getLogger(__name__)
+
 MAX_CONTROLLER_EVENTS = 4096
+MAX_ROUTING_HISTORY = 256
 _EVENT_KINDS = frozenset(
     {"text_delta", "display", "preserve", "audio_chunk", "tool_call", "end", "error"}
 )
+
+
+class _HealthTrackerLike(Protocol):
+    def is_available(self, backend_url: str) -> bool: ...
+    def record_success(self, backend_url: str) -> None: ...
+    def record_failure(self, backend_url: str) -> None: ...
 
 
 @dataclass
@@ -33,6 +55,75 @@ class _ActiveTurn:
     cleanup_started: bool = False
     cleanup_done: bool = True
     operations_in_flight: int = 0
+
+
+class _InterlocutorCircuit:
+    """Thread-safe circuit breaker for the primary speech interlocutor."""
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 3,
+        cooldown_s: float = 30.0,
+        max_cooldown_s: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if isinstance(failure_threshold, bool) or not isinstance(failure_threshold, int) or failure_threshold < 1:
+            raise ValueError("interlocutor_failure_threshold must be an integer >= 1")
+        if isinstance(cooldown_s, bool) or not isinstance(cooldown_s, (int, float)) or cooldown_s < 0:
+            raise ValueError("interlocutor_cooldown_s must be >= 0")
+        if isinstance(max_cooldown_s, bool) or not isinstance(max_cooldown_s, (int, float)) or max_cooldown_s < cooldown_s:
+            raise ValueError("interlocutor_max_cooldown_s must be >= interlocutor_cooldown_s")
+        self._failure_threshold = failure_threshold
+        self._base_cooldown_s = float(cooldown_s)
+        self._max_cooldown_s = float(max_cooldown_s)
+        self._clock = clock
+        self._state = "closed"
+        self._failure_count = 0
+        self._last_failure = 0.0
+        self._cooldown_s = float(cooldown_s)
+
+    def check_available(self) -> tuple[bool, str]:
+        if self._state == "closed":
+            return True, "closed"
+        if self._state == "half-open":
+            return True, "half-open"
+        elapsed = self._clock() - self._last_failure
+        if elapsed >= self._cooldown_s:
+            self._state = "half-open"
+            return True, "half-open"
+        return False, "open"
+
+    def record_success(self) -> str:
+        self._state = "closed"
+        self._failure_count = 0
+        self._cooldown_s = self._base_cooldown_s
+        return self._state
+
+    def record_failure(self) -> str:
+        self._failure_count += 1
+        self._last_failure = self._clock()
+        if self._state == "half-open":
+            self._state = "open"
+            self._cooldown_s = min(self._cooldown_s * 2.0, self._max_cooldown_s)
+        elif self._state == "closed" and self._failure_count >= self._failure_threshold:
+            self._state = "open"
+        return self._state
+
+    def current_state(self) -> str:
+        if self._state == "open" and (self._clock() - self._last_failure) >= self._cooldown_s:
+            return "half-open"
+        return self._state
+
+    @property
+    def failure_count(self) -> int:
+        return self._failure_count
+
+    def reset(self) -> None:
+        self._state = "closed"
+        self._failure_count = 0
+        self._last_failure = 0.0
+        self._cooldown_s = self._base_cooldown_s
 
 
 class VoiceController:
@@ -49,16 +140,59 @@ class VoiceController:
         audio_queue: AudioQueue,
         interlocutor: InterlocutorBackend | None = None,
         *,
-        interlocutor_languages: frozenset[str] = frozenset(),
+        interlocutor_languages: Iterable[str] = frozenset(),
+        cascade_languages: Iterable[str] = DEFAULT_CASCADE_LANGUAGES,
+        interlocutor_failure_threshold: int = 3,
+        interlocutor_cooldown_s: float = 30.0,
+        interlocutor_max_cooldown_s: float = 300.0,
+        health_tracker: _HealthTrackerLike | None = None,
+        interlocutor_key: str = "voice:interlocutor",
+        clock: Callable[[], float] = time.monotonic,
+        on_routing_decision: Callable[[VoiceRoutingDecision], None] | None = None,
     ) -> None:
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
-        self._interlocutor_languages = frozenset(
-            language.casefold() for language in interlocutor_languages
+        self._interlocutor_languages = normalize_supported_languages(interlocutor_languages)
+        self._cascade_languages = normalize_supported_languages(cascade_languages)
+        self._health_tracker = health_tracker
+        self._interlocutor_key = interlocutor_key
+        self._clock = clock
+        self._on_routing_decision = on_routing_decision
+        self._circuit = _InterlocutorCircuit(
+            failure_threshold=interlocutor_failure_threshold,
+            cooldown_s=interlocutor_cooldown_s,
+            max_cooldown_s=interlocutor_max_cooldown_s,
+            clock=clock,
         )
         self._state_lock = threading.Lock()
         self._active: _ActiveTurn | None = None
+        self._degraded_active = False
+        self._last_decision: VoiceRoutingDecision | None = None
+        self._routing_history: deque[VoiceRoutingDecision] = deque(maxlen=MAX_ROUTING_HISTORY)
+        self._total_turns = 0
+        self._interlocutor_turns = 0
+        self._cascade_turns = 0
+        self._degraded_turns = 0
+        self._language_fallback_turns = 0
+        self._rejected_turns = 0
+        self._recoveries = 0
+        self._reason_counts: dict[str, int] = {}
+
+    @property
+    def last_routing_decision(self) -> VoiceRoutingDecision | None:
+        with self._state_lock:
+            return self._last_decision
+
+    @property
+    def routing_history(self) -> tuple[VoiceRoutingDecision, ...]:
+        with self._state_lock:
+            return tuple(self._routing_history)
+
+    def reset_interlocutor_circuit(self) -> None:
+        with self._state_lock:
+            self._circuit.reset()
+            self._degraded_active = False
 
     def ingest(self, audio_chunk: bytes) -> str:
         if not isinstance(audio_chunk, bytes):
@@ -66,26 +200,58 @@ class VoiceController:
         return self._cascade.ingest(audio_chunk)
 
     def health(self) -> dict[str, bool]:
+        cascade_ok = self._safe_health(self._cascade)[0]
+        interlocutor_ok = False
+        if self._interlocutor is not None and self._is_circuit_not_open():
+            interlocutor_ok = self._safe_health(self._interlocutor)[0]
         return {
-            "cascade": bool(self._cascade.health()),
-            "interlocutor": bool(self._interlocutor and self._interlocutor.health()),
+            "cascade": cascade_ok,
+            "interlocutor": interlocutor_ok,
         }
+
+    def health_status(self) -> dict[str, Any]:
+        probes = self.health()
+        with self._state_lock:
+            circuit_state = self._effective_circuit_state_locked()
+            failure_count = self._circuit.failure_count
+            degraded = self._degraded_active
+        return {
+            "cascade": probes["cascade"],
+            "interlocutor": probes["interlocutor"],
+            "interlocutor_configured": self._interlocutor is not None,
+            "degraded": degraded,
+            "circuit_state": circuit_state,
+            "circuit_failure_count": failure_count,
+            "interlocutor_languages": sorted(self._interlocutor_languages),
+            "cascade_languages": sorted(self._cascade_languages),
+        }
+
+    def telemetry(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "total_turns": self._total_turns,
+                "interlocutor_turns": self._interlocutor_turns,
+                "cascade_turns": self._cascade_turns,
+                "degraded_turns": self._degraded_turns,
+                "language_fallback_turns": self._language_fallback_turns,
+                "rejected_turns": self._rejected_turns,
+                "recoveries": self._recoveries,
+                "degraded_active": self._degraded_active,
+                "circuit_state": self._effective_circuit_state_locked(),
+                "circuit_failure_count": self._circuit.failure_count,
+                "reason_counts": dict(self._reason_counts),
+                "interlocutor_languages": sorted(self._interlocutor_languages),
+                "cascade_languages": sorted(self._cascade_languages),
+                "last_decision": self._last_decision.to_dict() if self._last_decision is not None else None,
+            }
 
     def respond(self, turn: VoiceTurn) -> Iterator[VoiceEvent]:
         self._validate_turn(turn)
-        use_interlocutor = self._can_use_interlocutor(turn)
-        if not use_interlocutor and not self._cascade.health():
-            yield VoiceEvent("error", "cascade backend unavailable")
-            return
-        backend: InterlocutorBackend | VoiceBackend = (
-            self._interlocutor if use_interlocutor else self._cascade
-        )
-        assert backend is not None
         owner = _ActiveTurn(
             session_id=turn.session_id,
             turn_id=turn.turn_id,
-            backend_name="interlocutor" if use_interlocutor else "cascade",
-            backend=backend,
+            backend_name="pending",
+            backend=self._cascade,
         )
         with self._state_lock:
             busy = self._active is not None
@@ -94,9 +260,294 @@ class VoiceController:
         if busy:
             yield VoiceEvent("error", "another voice turn is already active")
             return
-        terminal_seen = False
+
         try:
-            for index, event in enumerate(backend.respond(turn)):
+            normalized_lang: str | None = None
+            primary_lang: str | None = None
+            if turn.language is not None:
+                normalized_lang = normalize_language_tag(turn.language)
+                primary_lang = primary_language_tag(turn.language)
+
+            interlocutor_lang_ok = (
+                turn.language is not None
+                and language_supported(turn.language, self._interlocutor_languages)
+            )
+            cascade_lang_ok = (
+                turn.language is None
+                or language_supported(turn.language, self._cascade_languages)
+            )
+
+            selection = self._select_initial_backend(
+                turn,
+                normalized_lang=normalized_lang,
+                primary_lang=primary_lang,
+                interlocutor_lang_ok=interlocutor_lang_ok,
+                cascade_lang_ok=cascade_lang_ok,
+            )
+            action, reason, degraded, error_detail = selection
+
+            if action == "reject_unsupported_language":
+                decision = self._record_decision(
+                    turn=turn,
+                    selected_backend="none",
+                    reason=VoiceRoutingReason.UNSUPPORTED_LANGUAGE,
+                    degraded=degraded,
+                    normalized_lang=normalized_lang,
+                    primary_lang=primary_lang,
+                    fallback_from="interlocutor" if self._interlocutor is not None else None,
+                    error_detail=error_detail,
+                )
+                yield VoiceEvent("error", f"unsupported_language: {decision.error_detail}")
+                return
+
+            if action == "interlocutor":
+                assert self._interlocutor is not None
+                with self._state_lock:
+                    owner.backend = self._interlocutor
+                    owner.backend_name = "interlocutor"
+                fallback_info: tuple[VoiceRoutingReason, str] | None = None
+                interlocutor_result = yield from self._run_interlocutor_turn(
+                    turn=turn,
+                    owner=owner,
+                    normalized_lang=normalized_lang,
+                    primary_lang=primary_lang,
+                )
+                if interlocutor_result is None:
+                    return
+                fallback_info = interlocutor_result
+                reason, error_detail = fallback_info
+                degraded = True
+                if not cascade_lang_ok:
+                    detail = self._unsupported_language_detail(turn.language)
+                    decision = self._record_decision(
+                        turn=turn,
+                        selected_backend="none",
+                        reason=VoiceRoutingReason.UNSUPPORTED_LANGUAGE,
+                        degraded=True,
+                        normalized_lang=normalized_lang,
+                        primary_lang=primary_lang,
+                        fallback_from="interlocutor",
+                        error_detail=detail,
+                    )
+                    yield VoiceEvent("error", f"unsupported_language: {decision.error_detail}")
+                    return
+
+            if not cascade_lang_ok:
+                detail = self._unsupported_language_detail(turn.language)
+                decision = self._record_decision(
+                    turn=turn,
+                    selected_backend="none",
+                    reason=VoiceRoutingReason.UNSUPPORTED_LANGUAGE,
+                    degraded=degraded,
+                    normalized_lang=normalized_lang,
+                    primary_lang=primary_lang,
+                    fallback_from="interlocutor" if self._interlocutor is not None else None,
+                    error_detail=detail,
+                )
+                yield VoiceEvent("error", f"unsupported_language: {decision.error_detail}")
+                return
+
+            cascade_ok, cascade_err = self._safe_health(self._cascade)
+            if not cascade_ok:
+                self._record_decision(
+                    turn=turn,
+                    selected_backend="none",
+                    reason=VoiceRoutingReason.CASCADE_UNAVAILABLE,
+                    degraded=True,
+                    normalized_lang=normalized_lang,
+                    primary_lang=primary_lang,
+                    fallback_from="interlocutor" if self._interlocutor is not None else None,
+                    error_detail=cascade_err or error_detail,
+                )
+                yield VoiceEvent("error", "cascade backend unavailable")
+                return
+
+            with self._state_lock:
+                owner.backend = self._cascade
+                owner.backend_name = "cascade"
+            self._record_decision(
+                turn=turn,
+                selected_backend="cascade",
+                reason=reason,
+                degraded=degraded,
+                normalized_lang=normalized_lang,
+                primary_lang=primary_lang,
+                fallback_from="interlocutor" if self._interlocutor is not None else None,
+                error_detail=error_detail,
+            )
+            yield from self._stream_cascade(self._cascade, turn, owner)
+        finally:
+            with self._state_lock:
+                owner.stream_done = True
+                self._retire_if_finished(owner)
+
+    def _select_initial_backend(
+        self,
+        turn: VoiceTurn,
+        *,
+        normalized_lang: str | None,
+        primary_lang: str | None,
+        interlocutor_lang_ok: bool,
+        cascade_lang_ok: bool,
+    ) -> tuple[str, VoiceRoutingReason, bool, str | None]:
+        if turn.response_mode == "verbatim" or turn.must_preserve or turn.include_display:
+            return ("cascade", VoiceRoutingReason.POLICY_REQUIRES_CASCADE, False, None)
+        if self._interlocutor is None:
+            return ("cascade", VoiceRoutingReason.INTERLOCUTOR_UNCONFIGURED, False, None)
+        if turn.language is None:
+            return ("cascade", VoiceRoutingReason.LANGUAGE_UNSPECIFIED, False, None)
+        if not interlocutor_lang_ok:
+            if cascade_lang_ok:
+                return ("cascade", VoiceRoutingReason.UNSUPPORTED_INTERLOCUTOR_LANGUAGE, False, None)
+            return (
+                "reject_unsupported_language",
+                VoiceRoutingReason.UNSUPPORTED_LANGUAGE,
+                False,
+                self._unsupported_language_detail(turn.language),
+            )
+        if not self._is_circuit_allowing_probe() or self._backend_reports_circuit_open(self._interlocutor):
+            self._mark_interlocutor_degraded()
+            return (
+                "cascade",
+                VoiceRoutingReason.INTERLOCUTOR_CIRCUIT_OPEN,
+                True,
+                "interlocutor circuit is open",
+            )
+
+        healthy, probe_error = self._safe_health(self._interlocutor)
+        if not healthy:
+            if probe_error is not None:
+                reason, detail = self._classify_failure(probe_error, during_health=True)
+            else:
+                reason = VoiceRoutingReason.INTERLOCUTOR_HEALTH_FAILED
+                detail = "interlocutor health probe returned false"
+            self._record_interlocutor_failure()
+            return ("cascade", reason, True, detail)
+
+        return ("interlocutor", VoiceRoutingReason.PRIMARY_HEALTHY, False, None)
+
+    def _run_interlocutor_turn(
+        self,
+        *,
+        turn: VoiceTurn,
+        owner: _ActiveTurn,
+        normalized_lang: str | None,
+        primary_lang: str | None,
+    ) -> Iterator[VoiceEvent]:
+        """Stream from the primary interlocutor; return fallback info on pre-output failure."""
+        assert self._interlocutor is not None
+        emitted_content = False
+        decision_recorded = False
+        iterator = None
+        try:
+            iterator = iter(self._interlocutor.respond(turn))
+            for index, event in enumerate(iterator):
+                with self._state_lock:
+                    if owner.cancelled:
+                        return None
+                if index >= MAX_CONTROLLER_EVENTS:
+                    self._record_interlocutor_failure()
+                    if not decision_recorded:
+                        self._record_decision(
+                            turn=turn,
+                            selected_backend="interlocutor",
+                            reason=VoiceRoutingReason.INTERLOCUTOR_BACKEND_ERROR,
+                            degraded=True,
+                            normalized_lang=normalized_lang,
+                            primary_lang=primary_lang,
+                            error_detail="voice backend exceeded event limit",
+                        )
+                    yield VoiceEvent("error", "voice backend exceeded event limit")
+                    return None
+                if not self._valid_event(event):
+                    if not decision_recorded:
+                        self._record_decision(
+                            turn=turn,
+                            selected_backend="interlocutor",
+                            reason=VoiceRoutingReason.INTERLOCUTOR_BACKEND_ERROR,
+                            degraded=True,
+                            normalized_lang=normalized_lang,
+                            primary_lang=primary_lang,
+                            error_detail="voice backend emitted malformed event",
+                        )
+                    yield VoiceEvent("error", "voice backend emitted malformed event")
+                    return None
+                if event.kind == "error":
+                    reason, detail = self._classify_failure(
+                        event.payload or "interlocutor returned error", during_health=False
+                    )
+                    self._record_interlocutor_failure()
+                    if not emitted_content:
+                        return (reason, detail)
+                    yield event
+                    return None
+                if event.kind == "end":
+                    recovered = self._record_interlocutor_success()
+                    if not decision_recorded:
+                        self._record_decision(
+                            turn=turn,
+                            selected_backend="interlocutor",
+                            reason=VoiceRoutingReason.PRIMARY_HEALTHY,
+                            degraded=False,
+                            normalized_lang=normalized_lang,
+                            primary_lang=primary_lang,
+                            recovered=recovered,
+                        )
+                        decision_recorded = True
+                    yield event
+                    return None
+                if not decision_recorded:
+                    recovered = self._record_interlocutor_success()
+                    self._record_decision(
+                        turn=turn,
+                        selected_backend="interlocutor",
+                        reason=VoiceRoutingReason.PRIMARY_HEALTHY,
+                        degraded=False,
+                        normalized_lang=normalized_lang,
+                        primary_lang=primary_lang,
+                        recovered=recovered,
+                    )
+                    decision_recorded = True
+                emitted_content = True
+                yield event
+
+            with self._state_lock:
+                if owner.cancelled:
+                    return None
+            self._record_interlocutor_failure()
+            if not emitted_content:
+                return (
+                    VoiceRoutingReason.INTERLOCUTOR_BACKEND_ERROR,
+                    "interlocutor stream ended without terminal event",
+                )
+            yield VoiceEvent("error", "voice backend ended without terminal event")
+            return None
+        except Exception as exc:
+            with self._state_lock:
+                if owner.cancelled:
+                    return None
+            reason, detail = self._classify_failure(exc, during_health=False)
+            self._record_interlocutor_failure()
+            if not emitted_content:
+                return (reason, detail)
+            yield VoiceEvent("error", f"voice backend failed: {type(exc).__name__}")
+            return None
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _stream_cascade(
+        self, backend: VoiceBackend, turn: VoiceTurn, owner: _ActiveTurn
+    ) -> Iterator[VoiceEvent]:
+        terminal_seen = False
+        iterator = None
+        try:
+            iterator = iter(backend.respond(turn))
+            for index, event in enumerate(iterator):
                 with self._state_lock:
                     if owner.cancelled:
                         return
@@ -115,10 +566,208 @@ class VoiceController:
                     if owner.cancelled:
                         return
                 yield VoiceEvent("error", "voice backend ended without terminal event")
-        finally:
+        except Exception as exc:
             with self._state_lock:
-                owner.stream_done = True
-                self._retire_if_finished(owner)
+                if owner.cancelled:
+                    return
+            yield VoiceEvent("error", f"voice backend failed: {type(exc).__name__}")
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _is_circuit_not_open(self) -> bool:
+        with self._state_lock:
+            if self._circuit.current_state() == "open":
+                return False
+        if self._health_tracker is not None:
+            try:
+                if not self._health_tracker.is_available(self._interlocutor_key):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _is_circuit_allowing_probe(self) -> bool:
+        with self._state_lock:
+            internal_ok, _ = self._circuit.check_available()
+        if not internal_ok:
+            return False
+        if self._health_tracker is not None:
+            try:
+                if not self._health_tracker.is_available(self._interlocutor_key):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _effective_circuit_state_locked(self) -> str:
+        if self._interlocutor is None:
+            return "unconfigured"
+        state = self._circuit.current_state()
+        if state == "open":
+            return "open"
+        if self._health_tracker is not None:
+            try:
+                if not self._health_tracker.is_available(self._interlocutor_key):
+                    return "open"
+            except Exception:
+                return "open"
+        if self._backend_reports_circuit_open(self._interlocutor):
+            return "open"
+        return state
+
+    @staticmethod
+    def _backend_reports_circuit_open(backend: InterlocutorBackend | None) -> bool:
+        if backend is None:
+            return False
+        if getattr(backend, "circuit_open", False):
+            return True
+        if getattr(backend, "circuit_state", None) == "open":
+            return True
+        return False
+
+    @staticmethod
+    def _safe_health(backend: InterlocutorBackend | VoiceBackend) -> tuple[bool, Exception | None]:
+        try:
+            return bool(backend.health()), None
+        except Exception as exc:
+            return False, exc
+
+    @staticmethod
+    def _classify_failure(
+        error: Exception | str, *, during_health: bool
+    ) -> tuple[VoiceRoutingReason, str]:
+        if isinstance(error, Exception):
+            detail = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        else:
+            detail = str(error)
+        detail = detail[:240]
+        lowered = detail.casefold()
+        if "circuit_open" in lowered or "circuit open" in lowered or "circuit-open" in lowered:
+            return VoiceRoutingReason.INTERLOCUTOR_CIRCUIT_OPEN, detail
+        if isinstance(error, TimeoutError) or any(
+            marker in lowered
+            for marker in ("timeout", "timed out", "deadline", "timeouterror")
+        ):
+            return (
+                VoiceRoutingReason.INTERLOCUTOR_HEALTH_TIMEOUT
+                if during_health
+                else VoiceRoutingReason.INTERLOCUTOR_TIMEOUT,
+                detail,
+            )
+        return (
+            VoiceRoutingReason.INTERLOCUTOR_HEALTH_ERROR
+            if during_health
+            else VoiceRoutingReason.INTERLOCUTOR_BACKEND_ERROR,
+            detail,
+        )
+
+    def _mark_interlocutor_degraded(self) -> None:
+        with self._state_lock:
+            self._degraded_active = True
+
+    def _record_interlocutor_failure(self) -> None:
+        with self._state_lock:
+            self._circuit.record_failure()
+            self._degraded_active = True
+        if self._health_tracker is not None:
+            try:
+                self._health_tracker.record_failure(self._interlocutor_key)
+            except Exception:
+                pass
+
+    def _record_interlocutor_success(self) -> bool:
+        with self._state_lock:
+            was_degraded = self._degraded_active or self._circuit.current_state() == "half-open"
+            self._circuit.record_success()
+            self._degraded_active = False
+        if self._health_tracker is not None:
+            try:
+                self._health_tracker.record_success(self._interlocutor_key)
+            except Exception:
+                pass
+        return was_degraded
+
+    def _unsupported_language_detail(self, raw_language: str | None) -> str:
+        interlocutor_list = sorted(self._interlocutor_languages)
+        cascade_list = sorted(self._cascade_languages)
+        return (
+            f"language {raw_language!r} is not supported by primary interlocutor "
+            f"({interlocutor_list}) or cascade ({cascade_list})"
+        )
+
+    def _record_decision(
+        self,
+        *,
+        turn: VoiceTurn,
+        selected_backend: str,
+        reason: VoiceRoutingReason,
+        degraded: bool,
+        normalized_lang: str | None,
+        primary_lang: str | None,
+        recovered: bool = False,
+        fallback_from: str | None = None,
+        error_detail: str | None = None,
+    ) -> VoiceRoutingDecision:
+        with self._state_lock:
+            circuit_state = self._effective_circuit_state_locked()
+            decision = VoiceRoutingDecision(
+                turn_id=turn.turn_id,
+                session_id=turn.session_id,
+                selected_backend=selected_backend,  # type: ignore[arg-type]
+                reason=reason,
+                degraded=degraded,
+                language=turn.language,
+                normalized_language=normalized_lang,
+                primary_language=primary_lang,
+                circuit_state=circuit_state,  # type: ignore[arg-type]
+                recovered=recovered,
+                fallback_from=fallback_from,  # type: ignore[arg-type]
+                error_detail=error_detail,
+                timestamp=self._clock(),
+            )
+            self._total_turns += 1
+            if selected_backend == "interlocutor":
+                self._interlocutor_turns += 1
+            elif selected_backend == "cascade":
+                self._cascade_turns += 1
+            else:
+                self._rejected_turns += 1
+            if degraded:
+                self._degraded_turns += 1
+            if reason == VoiceRoutingReason.UNSUPPORTED_INTERLOCUTOR_LANGUAGE:
+                self._language_fallback_turns += 1
+            if recovered:
+                self._recoveries += 1
+            self._reason_counts[reason.value] = self._reason_counts.get(reason.value, 0) + 1
+            self._last_decision = decision
+            self._routing_history.append(decision)
+            callback = self._on_routing_decision
+
+        if degraded:
+            logger.warning(
+                "voice controller degraded routing turn=%s session=%s backend=%s reason=%s circuit=%s detail=%s",
+                turn.turn_id,
+                turn.session_id,
+                selected_backend,
+                reason.value,
+                circuit_state,
+                error_detail or "",
+            )
+        elif recovered:
+            logger.info(
+                "voice controller recovered primary interlocutor turn=%s session=%s",
+                turn.turn_id,
+                turn.session_id,
+            )
+
+        if callback is not None:
+            callback(decision)
+        return decision
 
     def inject(self, session_id: str, turn_id: str, text: str) -> None:
         if not isinstance(text, str):
@@ -228,8 +877,8 @@ class VoiceController:
             raise ValueError("turn.turn_id must be a non-empty string")
         if not isinstance(turn.audio_chunk, bytes):
             raise TypeError("turn.audio_chunk must be bytes")
-        if turn.language is not None and not isinstance(turn.language, str):
-            raise TypeError("turn.language must be str or None")
+        if turn.language is not None:
+            normalize_language_tag(turn.language)
         if turn.transcript is not None and not isinstance(turn.transcript, str):
             raise TypeError("turn.transcript must be str or None")
         if (not isinstance(turn.conversation_context, tuple)
@@ -272,13 +921,3 @@ class VoiceController:
         if owner is None or owner.session_id != session_id or owner.turn_id != turn_id:
             return None
         return owner
-
-    def _can_use_interlocutor(self, turn: VoiceTurn) -> bool:
-        backend = self._interlocutor
-        if turn.response_mode == "verbatim" or turn.must_preserve or turn.include_display:
-            return False
-        if backend is None or not backend.health():
-            return False
-        if turn.language is None:
-            return False
-        return turn.language.casefold() in self._interlocutor_languages
