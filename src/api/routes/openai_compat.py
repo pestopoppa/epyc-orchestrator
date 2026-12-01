@@ -7,8 +7,7 @@ clients to use our orchestrator backend for inference.
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
-from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import aclosing, nullcontext
 import json
 import logging
 import math
@@ -24,6 +23,7 @@ from typing import Any, AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from src.api.dependencies import dep_app_state, dep_session_store
 from src.env_parsing import env_bool
@@ -87,24 +87,44 @@ _compression_fallback_lock = threading.Lock()
 CONTEXT_COMPRESSION_FALLBACK_COUNTS: dict[str, int] = {"total": 0}
 
 
-async def _iter_thread_call_chunks(call, *, cancel_event: threading.Event):
+async def _iter_thread_call_chunks(
+    call,
+    *,
+    cancel_event: threading.Event,
+    maxsize: int = 16,
+):
     """Bridge a sync inference callback to an async consumer with backpressure."""
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=16)
+    loop_thread_id = threading.get_ident()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
     stopped = threading.Event()
+    cond = threading.Condition()
+    in_flight = 0
 
     def enqueue(item: tuple[str, Any]) -> bool:
-        if stopped.is_set():
+        nonlocal in_flight
+        if threading.get_ident() == loop_thread_id:
+            if stopped.is_set() or loop.is_closed():
+                return False
+            with cond:
+                in_flight += 1
+            queue.put_nowait(item)
+            return True
+
+        with cond:
+            while in_flight >= maxsize and not stopped.is_set():
+                cond.wait(timeout=0.05)
+            if stopped.is_set() or loop.is_closed():
+                return False
+            in_flight += 1
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError:
+            with cond:
+                in_flight = max(0, in_flight - 1)
+                cond.notify_all()
             return False
-        pending = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
-        while not stopped.is_set():
-            try:
-                pending.result(timeout=0.1)
-                return True
-            except FutureTimeoutError:
-                continue
-        pending.cancel()
-        return False
+        return True
 
     def on_chunk(content: str) -> None:
         if not isinstance(content, str):
@@ -125,11 +145,16 @@ async def _iter_thread_call_chunks(call, *, cancel_event: threading.Event):
     try:
         while True:
             kind, value = await queue.get()
+            with cond:
+                in_flight = max(0, in_flight - 1)
+                cond.notify()
             yield kind, value
             if kind != "chunk":
                 return
     finally:
-        stopped.set()
+        with cond:
+            stopped.set()
+            cond.notify_all()
         cancel_event.set()
         await _drain_thread_task(task, cancel_event)
 
@@ -1639,14 +1664,27 @@ async def openai_chat_completions(
     v1_lease_guard: Any = None
     v1_fencing_token: int | None = None
     v1_lease_released = False
+    v1_lease_release_task: asyncio.Task[Any] | None = None
     v1_ret_turns: int | None = None
     v1_ret_age: float | None = None
 
     async def _release_v1_lease() -> None:
-        nonlocal v1_lease_released
-        if v1_lease_guard is not None and not v1_lease_released:
-            v1_lease_released = True
-            await v1_lease_guard.__aexit__(None, None, None)
+        nonlocal v1_lease_released, v1_lease_release_task
+        if v1_lease_guard is None or v1_lease_released:
+            return
+        if v1_lease_release_task is None:
+            v1_lease_release_task = asyncio.create_task(
+                v1_lease_guard.__aexit__(None, None, None)
+            )
+        interrupted = False
+        while not v1_lease_release_task.done():
+            try:
+                await asyncio.shield(v1_lease_release_task)
+            except asyncio.CancelledError:
+                interrupted = True
+        v1_lease_released = True
+        if interrupted:
+            raise asyncio.CancelledError
 
     def _persist_v1_assistant_turn(text: str, *, finish: str) -> None:
         if v1_store is None or v1_session_id is None:
@@ -1792,10 +1830,15 @@ async def openai_chat_completions(
                 cancel_event = threading.Event()
 
                 def invoke(sink):
+                    chunk_ctx = (
+                        primitives.chunk_sink(sink)
+                        if callable(getattr(primitives, "chunk_sink", None))
+                        else nullcontext()
+                    )
                     with primitives.request_context(
                         cancel_check=cancel_event.is_set,
                         session_id=request.x_session_id or v1_session_id,
-                    ):
+                    ), chunk_ctx:
                         return call(sink)
 
                 async with aclosing(_iter_thread_call_chunks(
@@ -1885,6 +1928,13 @@ async def openai_chat_completions(
                                     )
                                 )
                             _raise_admission_denied_text(response_text)
+                            if can_stream_model_text:
+                                split_reasoning, split_answer = _split_leading_reasoning(
+                                    response_text
+                                )
+                                if split_reasoning is not None:
+                                    response_reasoning = split_reasoning
+                                    response_text = split_answer
                         except (AdmissionDenied, ContentionDenied) as e:
                             yield _sse_error_event(
                                 chat_id=chat_id, created=created, model=request.model,
@@ -2341,13 +2391,25 @@ async def openai_chat_completions(
                     finally:
                         await _release_v1_lease()
 
+        replay = replay_stream()
+
+        async def _cleanup_replay() -> None:
+            try:
+                await replay.aclose()
+            finally:
+                try:
+                    _clear_request_trace_keys(primitives, request_keys)
+                finally:
+                    await _release_v1_lease()
+
         return StreamingResponse(
-            replay_stream(),
+            replay,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
             },
+            background=BackgroundTask(_cleanup_replay),
         )
     else:
         # Non-streaming mode with real orchestration

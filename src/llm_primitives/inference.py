@@ -647,6 +647,15 @@ class InferenceMixin:
         self._last_inference_meta = meta
         self._last_inference_meta_ctx.set(meta)
 
+    def _resolve_chunk_sink(
+        self, on_chunk: Callable[[str], None] | None
+    ) -> Callable[[str], None] | None:
+        """Resolve an explicit per-call chunk sink or fall back to the request ContextVar."""
+        if on_chunk is not None:
+            return on_chunk
+        getter = getattr(self, "get_chunk_sink", None)
+        return getter() if callable(getter) else None
+
     def _real_call(
         self,
         prompt: str,
@@ -688,6 +697,7 @@ class InferenceMixin:
         """
         from src.backends.repl_thinking_budget import cap_generation_tokens
 
+        on_chunk = self._resolve_chunk_sink(on_chunk)
         n_tokens = cap_generation_tokens(n_tokens)
         # Parked role (GPU lent to AutoKernel, src/runtime/gpu_window.py): refuse
         # FIRST — before the contention gate, role semaphore and region locks — so
@@ -818,6 +828,7 @@ class InferenceMixin:
         on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Internal real call implementation (no concurrency gating)."""
+        on_chunk = self._resolve_chunk_sink(on_chunk)
         # Content-addressable cache check
         from src.features import features as _get_features
 
@@ -1151,6 +1162,7 @@ class InferenceMixin:
         on_chunk: Callable[[str], None] | None = None,
     ) -> str:
         """Execute a single inference call against one role's backend."""
+        on_chunk = self._resolve_chunk_sink(on_chunk)
         # Try CachingBackend first (RadixAttention)
         backend = self._backends.get(role)
         if backend is not None:
@@ -1378,6 +1390,7 @@ class InferenceMixin:
         """
         from src.model_server import InferenceRequest
 
+        on_chunk = self._resolve_chunk_sink(on_chunk)
         role_config = _role_config_for_backend(getattr(self, "registry", None), role)
 
         from src.config import get_config

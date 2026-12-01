@@ -7,13 +7,12 @@ delivery remain injected voice-controller responsibilities.
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 import json
 import math
 import threading
 import time
 import uuid
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -71,25 +70,45 @@ def _resolve_voice_session_id(
     return provided[0]
 
 
-async def _thread_chunks(call, *, cancel_event: threading.Event, request: Request,
-                         deadline_s: float):
+async def _thread_chunks(
+    call,
+    *,
+    cancel_event: threading.Event,
+    request: Request,
+    deadline_s: float,
+    maxsize: int = 16,
+):
     """Deliver sync inference chunks to the async response with bounded backpressure."""
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=16)
+    loop_thread_id = threading.get_ident()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
     stopped = threading.Event()
+    cond = threading.Condition()
+    in_flight = 0
 
     def put(item: tuple[str, Any]) -> None:
-        if stopped.is_set():
-            raise StopIteration
-        future = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
-        while not stopped.is_set():
-            try:
-                future.result(timeout=0.1)
-                return
-            except FutureTimeoutError:
-                continue
-        future.cancel()
-        raise StopIteration
+        nonlocal in_flight
+        if threading.get_ident() == loop_thread_id:
+            if stopped.is_set() or loop.is_closed():
+                raise StopIteration
+            with cond:
+                in_flight += 1
+            queue.put_nowait(item)
+            return
+
+        with cond:
+            while in_flight >= maxsize and not stopped.is_set():
+                cond.wait(timeout=0.05)
+            if stopped.is_set() or loop.is_closed():
+                raise StopIteration
+            in_flight += 1
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+        except RuntimeError as exc:
+            with cond:
+                in_flight = max(0, in_flight - 1)
+                cond.notify_all()
+            raise StopIteration from exc
 
     def on_chunk(text: str) -> None:
         if not isinstance(text, str):
@@ -129,18 +148,28 @@ async def _thread_chunks(call, *, cancel_event: threading.Event, request: Reques
                 cancel_event.set()
                 yield "timeout", None
                 return
-            try:
-                kind, value = await asyncio.wait_for(queue.get(), timeout=min(0.1, remaining))
-            except asyncio.TimeoutError:
-                if await request.is_disconnected():
-                    cancel_event.set()
-                    raise asyncio.CancelledError
-                continue
+            if not queue.empty():
+                kind, value = queue.get_nowait()
+            else:
+                try:
+                    kind, value = await asyncio.wait_for(
+                        queue.get(), timeout=min(0.1, remaining)
+                    )
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        raise asyncio.CancelledError
+                    continue
+            with cond:
+                in_flight = max(0, in_flight - 1)
+                cond.notify()
             yield kind, value
             if kind != "chunk":
                 return
     finally:
-        stopped.set()
+        with cond:
+            stopped.set()
+            cond.notify_all()
         cancel_event.set()
         await _drain_thread_task(task, cancel_event)
 
@@ -312,37 +341,59 @@ async def voice_turn(
         raise
     cancel_event = threading.Event()
     lease_released = False
+    lease_release_task: asyncio.Task[Any] | None = None
     buffer_response = (body.response_goal == "display" or body.include_display or body.response_mode == "verbatim"
                        or bool(body.must_preserve))
 
     async def release_lease() -> None:
-        nonlocal lease_released
-        if not lease_released:
-            lease_released = True
-            await lease_guard.__aexit__(None, None, None)
+        nonlocal lease_released, lease_release_task
+        if lease_released:
+            return
+        if lease_release_task is None:
+            lease_release_task = asyncio.create_task(lease_guard.__aexit__(None, None, None))
+        interrupted = False
+        while not lease_release_task.done():
+            try:
+                await asyncio.shield(lease_release_task)
+            except asyncio.CancelledError:
+                interrupted = True
+        lease_released = True
+        if interrupted:
+            raise asyncio.CancelledError
 
     async def response_events():
         sequence = 0
         answer: list[str] = []
+        full_answer: Any = None
         from src.api.routes.openai_compat import (
             _LeadingReasoningChunkFilter,
             _raise_admission_denied_text,
             _split_leading_reasoning,
         )
+        from src.autopilot_core.measurement_guards import inband_error_text
 
         reasoning_filter = _LeadingReasoningChunkFilter()
 
         def cancel_check() -> bool:
             return cancel_event.is_set()
 
+        def invoke_turn(sink):
+            chunk_ctx = (
+                primitives.chunk_sink(sink)
+                if callable(getattr(primitives, "chunk_sink", None))
+                else nullcontext()
+            )
+            with chunk_ctx:
+                return primitives.llm_call(
+                    prompt, role=Role.FRONTDOOR, n_tokens=2048,
+                    skip_suffix=True, on_chunk=sink,
+                )
+
         try:
             with primitives.request_context(cancel_check=cancel_check, deadline_s=deadline_s,
                                             session_id=session_id):
                 async with aclosing(_thread_chunks(
-                    lambda sink: primitives.llm_call(
-                        prompt, role=Role.FRONTDOOR, n_tokens=2048,
-                        skip_suffix=True, on_chunk=sink,
-                    ),
+                    invoke_turn,
                     cancel_event=cancel_event,
                     request=request,
                     deadline_s=asyncio.get_running_loop().time() + max(
@@ -366,6 +417,15 @@ async def voice_turn(
             if not isinstance(full_answer, str):
                 raise RuntimeError("inference completed without text")
             _raise_admission_denied_text(full_answer)
+            inband_error = inband_error_text(full_answer)
+            if inband_error is not None:
+                lower_error = inband_error.lower()
+                if any(
+                    marker in lower_error
+                    for marker in ("timed out", "read timeout", "lock timeout", "deadline exceeded", "timeouterror")
+                ):
+                    raise TimeoutError(inband_error)
+                raise RuntimeError(f"Backend failed: {inband_error}")
             _, public_answer = _split_leading_reasoning(full_answer)
             streamed = "".join(answer)
             if not public_answer.startswith(streamed):
@@ -438,10 +498,18 @@ async def voice_turn(
     if time.perf_counter() >= deadline_s:
         await release_lease()
         raise HTTPException(status_code=504, detail="voice turn exceeded the request deadline")
+    events = response_events()
+
+    async def close_and_release() -> None:
+        try:
+            await events.aclose()
+        finally:
+            await release_lease()
+
     return StreamingResponse(
-        response_events(), media_type="text/event-stream",
+        events, media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        background=BackgroundTask(release_lease),
+        background=BackgroundTask(close_and_release),
     )
 
 

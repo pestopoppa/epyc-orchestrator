@@ -44,6 +44,7 @@ def _truncation_notice(cap: int) -> str:
 
 _NO_PROMPT_USAGE_ATTEMPT = object()
 _NO_OUTPUT_USAGE_ATTEMPT = object()
+_CHUNK_SINK_UNSET = object()
 
 
 _usage_collectors: weakref.WeakSet = weakref.WeakSet()
@@ -335,6 +336,10 @@ class LLMPrimitives(
         self._chat_payload_ctx: contextvars.ContextVar[dict[str, Any] | None] = (
             contextvars.ContextVar("llm_primitives_chat_payload", default=None)
         )
+        # CS-14: request-local streaming chunk sink (ContextVar + explicit forwarding).
+        self._chunk_sink_ctx: contextvars.ContextVar[Callable[[str], None] | None] = (
+            contextvars.ContextVar("llm_primitives_chunk_sink", default=None)
+        )
         # TD-21.21 concurrency fix (coordinator review of 56e33d49): `_last_inference_meta`
         # below is a PLAIN instance attribute, reassigned by every `llm_call`/`chat_completion_call`
         # against this (often SHARED -- see `_init_primitives` reuse of `state._real_primitives`)
@@ -508,6 +513,19 @@ class LLMPrimitives(
         from src.scheduling.placement_policy import coerce_batch_placement_mode
 
         return coerce_batch_placement_mode(self._batch_placement_mode_ctx.get()).value
+
+    def get_chunk_sink(self) -> Callable[[str], None] | None:
+        """Get request-local streaming chunk sink bound via ContextVar, if any."""
+        return self._chunk_sink_ctx.get()
+
+    @contextlib.contextmanager
+    def chunk_sink(self, sink: Callable[[str], None] | None):
+        """Bind a request-local streaming chunk sink in the current ContextVar scope."""
+        token = self._chunk_sink_ctx.set(sink)
+        try:
+            yield
+        finally:
+            self._chunk_sink_ctx.reset(token)
 
     def get_last_inference_meta(self) -> dict[str, Any] | None:
         """Per-call-safe counterpart of the plain `_last_inference_meta` attribute (TD-21.21).
@@ -698,6 +716,7 @@ class LLMPrimitives(
         workload_class: str | None = None,
         batch_placement_mode: str | None = None,
         max_queue_wait_ms: int | None = None,
+        on_chunk: Any = _CHUNK_SINK_UNSET,
     ):
         """Bind cancellation/deadline metadata to the current request context.
 
@@ -753,6 +772,9 @@ class LLMPrimitives(
         token_workload_class = self._request_workload_class_ctx.set(normalized_workload_class)
         token_batch_placement = self._batch_placement_mode_ctx.set(batch_placement_mode)
         token_queue_wait = self._max_queue_wait_ms_ctx.set(max_queue_wait_ms)
+        token_chunk_sink = (
+            self._chunk_sink_ctx.set(on_chunk) if on_chunk is not _CHUNK_SINK_UNSET else None
+        )
         token_prompt_usage = None
         if self._request_prompt_usage_ctx.get() is None:
             token_prompt_usage = self._request_prompt_usage_ctx.set(_RequestPromptUsage())
@@ -782,6 +804,8 @@ class LLMPrimitives(
             self._request_workload_class_ctx.reset(token_workload_class)
             self._batch_placement_mode_ctx.reset(token_batch_placement)
             self._max_queue_wait_ms_ctx.reset(token_queue_wait)
+            if token_chunk_sink is not None:
+                self._chunk_sink_ctx.reset(token_chunk_sink)
             if token_prompt_usage is not None:
                 self._request_prompt_usage_ctx.reset(token_prompt_usage)
             if token_output_usage is not None:
@@ -1146,9 +1170,10 @@ class LLMPrimitives(
         token_usage_parent = self._usage_parent_ctx.set(log_entry.call_id)
         try:
             role_for_call = self._resolve_depth_override_role(role)
+            effective_on_chunk = on_chunk if on_chunk is not None else self.get_chunk_sink()
             content = self._real_call(
                 trace_prompt, role_for_call, n_tokens, None,
-                on_chunk=on_chunk, **sampling_kwargs,
+                on_chunk=effective_on_chunk, **sampling_kwargs,
             )
         except Exception as exc:
             log_entry.error = str(exc)
@@ -1249,16 +1274,17 @@ class LLMPrimitives(
         _usage_before = {c["call_id"] for c in self._get_usage_ledger().records()}
         token_usage_parent = self._usage_parent_ctx.set(log_entry.call_id)
         streamed_characters = 0
+        effective_on_chunk = on_chunk if on_chunk is not None else self.get_chunk_sink()
 
         def _capped_chunk(content: str) -> None:
             nonlocal streamed_characters
-            if on_chunk is None or not isinstance(content, str):
+            if effective_on_chunk is None or not isinstance(content, str):
                 return
             remaining = max(0, self.config.output_cap - streamed_characters)
             if remaining:
                 clipped = content[:remaining]
                 streamed_characters += len(clipped)
-                on_chunk(clipped)
+                effective_on_chunk(clipped)
 
         try:
             if self.mock_mode:
@@ -1282,7 +1308,7 @@ class LLMPrimitives(
                 result = self._real_call(
                     full_prompt, role_for_call, n_tokens, stop_sequences,
                     json_schema=json_schema, grammar=grammar,
-                    on_chunk=_capped_chunk if on_chunk is not None else None,
+                    on_chunk=_capped_chunk if effective_on_chunk is not None else None,
                     **sampling_kwargs,
                 )
 
