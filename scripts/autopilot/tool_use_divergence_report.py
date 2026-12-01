@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 TOOL_USE_SUITE = "tool_use"
+TOOL_USE_TRAJECTORY_DIVERGENCE_SCHEMA = "epyc.tool_use_trajectory_divergence.v1"
 _KNOWN_DISPOSITIONS = {"scored", "task_failed", "infra_failed", "scoring_failed"}
 _NON_QUALITY_DISPOSITIONS = {"infra_failed", "scoring_failed"}
 
@@ -381,13 +382,339 @@ def summarize_paths(paths: Iterable[Path]) -> dict[str, Any]:
     }
 
 
-def expand_inputs(inputs: Iterable[str]) -> list[Path]:
-    """Expand file/directory arguments to sorted sidecar paths."""
+def _extract_tool_invocation(tools_used: Any, tools_called: Any) -> tuple[bool, bool]:
+    """Return ``(tool_invoked, malformed_trace)`` from ``tools_used`` / ``tools_called``."""
+    malformed = False
+    invoked_by_count = False
+    if tools_used is not None:
+        if _is_nonnegative_int(tools_used):
+            invoked_by_count = tools_used > 0
+        else:
+            malformed = True
+
+    invoked_by_list = False
+    if tools_called is not None:
+        if isinstance(tools_called, (list, tuple)):
+            for name in tools_called:
+                if isinstance(name, str) and name.strip():
+                    invoked_by_list = True
+                else:
+                    malformed = True
+        else:
+            malformed = True
+
+    return (invoked_by_count or invoked_by_list), malformed
+
+
+def _unwrap_question_row(row: Any) -> tuple[Mapping[str, Any] | None, str]:
+    """Normalize a QuestionResult, compact dict, or sidecar wrapper row.
+
+    Returns ``(mapping_or_none, status)`` where status is ``"ok"``, ``"skip"``,
+    or ``"malformed"``.
+    """
+    if isinstance(row, Mapping):
+        if "row_type" in row:
+            row_type = row.get("row_type")
+            if row_type in {"batch_start", "batch_complete"}:
+                return None, "skip"
+            if row_type != "question_result":
+                return None, "skip"
+            payload = row.get("result")
+            if not isinstance(payload, Mapping):
+                return None, "malformed"
+            return payload, "ok"
+        return row, "ok"
+    suite = getattr(row, "suite", None)
+    if suite is None and not hasattr(row, "correct"):
+        return None, "malformed"
+    return {
+        "suite": suite,
+        "correct": getattr(row, "correct", None),
+        "tools_used": getattr(row, "tools_used", None),
+        "tools_called": getattr(row, "tools_called", None),
+        "error": getattr(row, "error", None),
+        "disposition": getattr(row, "disposition", None),
+    }, "ok"
+
+
+def format_tool_use_divergence_observe_line(summary: Mapping[str, Any]) -> str:
+    """Format the crisp ETV-T2 ``[observe-only]`` summary line (zero gate authority)."""
+    share_wrong = (
+        f"{summary['divergence_share_of_wrong']:.4f}"
+        if summary.get("divergence_share_of_wrong") is not None
+        else "NA"
+    )
+    share_total = (
+        f"{summary['divergence_share_of_total']:.4f}"
+        if summary.get("divergence_share_of_total") is not None
+        else "NA"
+    )
+    return (
+        "[observe-only] ETV-T2 tool_use trajectory/outcome divergence: "
+        f"tool_invoked_but_wrong={summary['tool_invoked_but_wrong_rows']}/"
+        f"{summary['total_tool_use_rows']} "
+        f"(wrong={summary['wrong_rows']}, "
+        f"tool_invoked={summary['tool_invoked_rows']}, "
+        f"no_tool_and_wrong={summary['no_tool_and_wrong_rows']}, "
+        f"divergence_share_of_wrong={share_wrong}, "
+        f"divergence_share_of_total={share_total}, "
+        f"report_only={bool(summary.get('report_only', True))})"
+    )
+
+
+def summarize_tool_use_trajectory_divergence(rows: Iterable[Any]) -> dict[str, Any]:
+    """Compute report-only ETV-T2 trajectory/outcome divergence for ``tool_use`` rows.
+
+    Accepts ``QuestionResult`` objects, compact question-result dicts, or
+    ``question_results.*.jsonl`` wrapper dicts. Non-``tool_use`` rows are ignored.
+    Strictly report-only / observe-only with zero gate authority.
+    """
+    total_tool_use_rows = 0
+    correct_rows = 0
+    wrong_rows = 0
+    tool_invoked_rows = 0
+    no_tool_rows = 0
+    tool_invoked_but_wrong_rows = 0
+    tool_invoked_and_correct_rows = 0
+    no_tool_and_wrong_rows = 0
+    no_tool_and_correct_rows = 0
+    non_error_tool_invoked_but_wrong_rows = 0
+    error_tool_invoked_but_wrong_rows = 0
+    malformed_rows = 0
+    malformed_trace_rows = 0
+
+    for raw_row in rows:
+        payload, status = _unwrap_question_row(raw_row)
+        if status == "skip":
+            continue
+        if status == "malformed" or payload is None:
+            malformed_rows += 1
+            continue
+        if payload.get("suite") != TOOL_USE_SUITE:
+            continue
+
+        correct = payload.get("correct")
+        if type(correct) is not bool:
+            malformed_rows += 1
+            continue
+
+        disposition = payload.get("disposition")
+        effective_correct = False if disposition == "task_failed" else correct
+        error_flag = bool(payload.get("error"))
+        invoked, malformed_trace = _extract_tool_invocation(
+            payload.get("tools_used"),
+            payload.get("tools_called"),
+        )
+        if malformed_trace:
+            malformed_trace_rows += 1
+
+        total_tool_use_rows += 1
+        if invoked:
+            tool_invoked_rows += 1
+        else:
+            no_tool_rows += 1
+
+        if effective_correct:
+            correct_rows += 1
+            if invoked:
+                tool_invoked_and_correct_rows += 1
+            else:
+                no_tool_and_correct_rows += 1
+        else:
+            wrong_rows += 1
+            if invoked:
+                tool_invoked_but_wrong_rows += 1
+                if error_flag:
+                    error_tool_invoked_but_wrong_rows += 1
+                else:
+                    non_error_tool_invoked_but_wrong_rows += 1
+            else:
+                no_tool_and_wrong_rows += 1
+
+    divergence_share_of_wrong = (
+        tool_invoked_but_wrong_rows / wrong_rows if wrong_rows > 0 else None
+    )
+    divergence_share_of_total = (
+        tool_invoked_but_wrong_rows / total_tool_use_rows
+        if total_tool_use_rows > 0
+        else None
+    )
+    summary: dict[str, Any] = {
+        "schema": TOOL_USE_TRAJECTORY_DIVERGENCE_SCHEMA,
+        "suite": TOOL_USE_SUITE,
+        "report_only": True,
+        "authority": "observe_only",
+        "total_tool_use_rows": total_tool_use_rows,
+        "correct_rows": correct_rows,
+        "wrong_rows": wrong_rows,
+        "tool_invoked_rows": tool_invoked_rows,
+        "no_tool_rows": no_tool_rows,
+        "tool_invoked_but_wrong_rows": tool_invoked_but_wrong_rows,
+        "tool_invoked_and_correct_rows": tool_invoked_and_correct_rows,
+        "no_tool_and_wrong_rows": no_tool_and_wrong_rows,
+        "no_tool_and_correct_rows": no_tool_and_correct_rows,
+        "non_error_tool_invoked_but_wrong_rows": non_error_tool_invoked_but_wrong_rows,
+        "error_tool_invoked_but_wrong_rows": error_tool_invoked_but_wrong_rows,
+        "malformed_rows": malformed_rows,
+        "malformed_trace_rows": malformed_trace_rows,
+        "divergence_share_of_wrong": divergence_share_of_wrong,
+        "divergence_share_of_total": divergence_share_of_total,
+    }
+    summary["summary_line"] = format_tool_use_divergence_observe_line(summary)
+    return summary
+
+
+def audit_etv_t2_paths(
+    paths: Iterable[Path], *, include_journals: bool = False
+) -> dict[str, Any]:
+    """Run offline ETV-T2 divergence audit across sidecars (and optionally journals)."""
+    files_read: list[str] = []
+    per_source: list[dict[str, Any]] = []
+    per_arm: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    all_rows: list[dict[str, Any]] = []
+    file_errors: dict[str, dict[str, Any]] = {}
+
+    for raw_path in paths:
+        path = _normalized_path(raw_path)
+        path_text = str(path)
+        if path_text in files_read:
+            continue
+        files_read.append(path_text)
+        err_info = {
+            "malformed_json_lines": 0,
+            "nonfinite_constant_lines": 0,
+            "non_object_json_lines": 0,
+            "read_errors": 0,
+            "decode_errors": 0,
+        }
+        source_rows: list[dict[str, Any]] = []
+        total_lines = 0
+        source_kind = "sidecar"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            err_info["decode_errors"] += 1
+            file_errors[path_text] = err_info
+            continue
+        except OSError:
+            err_info["read_errors"] += 1
+            file_errors[path_text] = err_info
+            continue
+
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            total_lines += 1
+            try:
+                obj = json.loads(
+                    stripped,
+                    object_pairs_hook=_object_without_duplicate_keys,
+                    parse_constant=_reject_nonfinite_constant,
+                    parse_float=_parse_finite_float,
+                )
+            except _NonFiniteJSONConstantError:
+                err_info["nonfinite_constant_lines"] += 1
+                if not include_journals:
+                    err_info["malformed_json_lines"] += 1
+                    continue
+                try:
+                    obj = json.loads(
+                        stripped,
+                        object_pairs_hook=_object_without_duplicate_keys,
+                        parse_constant=lambda _const: None,
+                    )
+                except (
+                    _DuplicateJSONKeyError,
+                    json.JSONDecodeError,
+                    RecursionError,
+                    ValueError,
+                ):
+                    err_info["malformed_json_lines"] += 1
+                    continue
+            except (
+                _DuplicateJSONKeyError,
+                json.JSONDecodeError,
+                RecursionError,
+                ValueError,
+            ):
+                err_info["malformed_json_lines"] += 1
+                continue
+            if not isinstance(obj, dict):
+                err_info["non_object_json_lines"] += 1
+                continue
+
+            if "eval_details" in obj and isinstance(obj.get("eval_details"), Mapping):
+                if not include_journals:
+                    continue
+                source_kind = "autopilot_journal"
+                qrs = obj["eval_details"].get("question_results")
+                if isinstance(qrs, list):
+                    arm_label = str(obj.get("species") or "unknown")
+                    for qr in qrs:
+                        if isinstance(qr, Mapping):
+                            qr_dict = dict(qr)
+                            source_rows.append(qr_dict)
+                            per_arm.setdefault((path_text, arm_label), []).append(qr_dict)
+                continue
+
+            if "row_type" in obj:
+                if obj.get("row_type") != "question_result":
+                    continue
+                payload = obj.get("result")
+                if not isinstance(payload, Mapping):
+                    source_rows.append(obj)
+                    continue
+                arm_label = str(obj.get("label") or "unknown")
+                qr_dict = dict(payload)
+                source_rows.append(qr_dict)
+                per_arm.setdefault((path_text, arm_label), []).append(qr_dict)
+            else:
+                arm_label = path.name
+                qr_dict = dict(obj)
+                source_rows.append(qr_dict)
+                per_arm.setdefault((path_text, arm_label), []).append(qr_dict)
+
+        file_errors[path_text] = err_info
+        source_summary = summarize_tool_use_trajectory_divergence(source_rows)
+        source_summary["source"] = path_text
+        source_summary["source_kind"] = source_kind
+        source_summary["total_lines"] = total_lines
+        source_summary["extracted_question_rows"] = len(source_rows)
+        per_source.append(source_summary)
+        all_rows.extend(source_rows)
+
+    aggregate = summarize_tool_use_trajectory_divergence(all_rows)
+    arm_summaries: list[dict[str, Any]] = []
+    for (src, arm_label) in sorted(per_arm):
+        arm_summary = summarize_tool_use_trajectory_divergence(per_arm[(src, arm_label)])
+        arm_summary["source"] = src
+        arm_summary["arm"] = arm_label
+        arm_summaries.append(arm_summary)
+
+    return {
+        "schema": TOOL_USE_TRAJECTORY_DIVERGENCE_SCHEMA,
+        "report_only": True,
+        "authority": "observe_only",
+        "files_scanned": sorted(files_read),
+        "file_errors": dict(sorted(file_errors.items())),
+        "per_source": per_source,
+        "per_arm": arm_summaries,
+        "aggregate": aggregate,
+    }
+
+
+def expand_inputs(
+    inputs: Iterable[str], *, include_journals: bool = False
+) -> list[Path]:
+    """Expand file/directory arguments to sorted sidecar (and optional journal) paths."""
     paths: list[Path] = []
     for value in inputs:
         path = Path(value)
         if path.is_dir():
             paths.extend(sorted(path.rglob("question_results*.jsonl")))
+            if include_journals:
+                paths.extend(sorted(path.glob("autopilot_journal*.jsonl")))
         else:
             paths.append(path)
     unique: dict[str, Path] = {}
@@ -498,7 +825,25 @@ def main(argv: list[str] | None = None) -> int:
         help="question_results*.jsonl files or directories to scan recursively",
     )
     parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
+    parser.add_argument(
+        "--etv-t2",
+        action="store_true",
+        help="run ETV-T2 trajectory/outcome divergence audit (handles sidecars and optional journals)",
+    )
+    parser.add_argument(
+        "--include-journals",
+        action="store_true",
+        help="include autopilot_journal*.jsonl eval_details.question_results in --etv-t2 audit",
+    )
     args = parser.parse_args(argv)
+    if args.etv_t2:
+        paths = expand_inputs(args.paths, include_journals=args.include_journals)
+        audit = audit_etv_t2_paths(paths, include_journals=args.include_journals)
+        if args.json:
+            print(json.dumps(audit, indent=2, sort_keys=True, allow_nan=False))
+        else:
+            print(audit["aggregate"]["summary_line"])
+        return 0
     report = summarize_paths(expand_inputs(args.paths))
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))

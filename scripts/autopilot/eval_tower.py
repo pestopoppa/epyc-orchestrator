@@ -63,6 +63,16 @@ import yaml
 
 import eval_tower_trace_feedback
 from safety_gate import EvalResult
+try:
+    from tool_use_divergence_report import (
+        format_tool_use_divergence_observe_line,
+        summarize_tool_use_trajectory_divergence,
+    )
+except ImportError:  # pragma: no cover - package-qualified fallback
+    from scripts.autopilot.tool_use_divergence_report import (
+        format_tool_use_divergence_observe_line,
+        summarize_tool_use_trajectory_divergence,
+    )
 
 log = logging.getLogger("autopilot.eval")
 
@@ -6444,11 +6454,11 @@ class EvalTower:
         """Aggregate individual question results into an EvalResult."""
         if not results:
             sidecar_status = _question_sidecar_status(results)
-            details = (
-                {"question_sidecar_persistence": sidecar_status}
-                if sidecar_status is not None
-                else {}
-            )
+            details: dict[str, Any] = {
+                "tool_use_trajectory_divergence": summarize_tool_use_trajectory_divergence(results),
+            }
+            if sidecar_status is not None:
+                details["question_sidecar_persistence"] = sidecar_status
             # No rows at all: `quality=0` is a placeholder, not a measurement.
             # Say so, rather than emitting a number that reads as "scored 0%".
             return EvalResult(
@@ -6950,6 +6960,11 @@ class EvalTower:
             for r in results
             if r.retrieval_compaction.get("applied")
         ]
+        # ETV-T2: report-only trajectory/outcome divergence for tool_use sentinels.
+        # Observe-only: never modifies quality, per_suite_quality, SafetyGate, or Pareto.
+        tool_use_divergence = summarize_tool_use_trajectory_divergence(results)
+        if tool_use_divergence["total_tool_use_rows"] > 0:
+            log.info("%s", format_tool_use_divergence_observe_line(tool_use_divergence))
 
         result = EvalResult(
             tier=tier,
@@ -7078,6 +7093,7 @@ class EvalTower:
                 "tool_helpfulness_n_with": len(with_tools),
                 "tool_helpfulness_n_without": len(without_tools),
                 "per_suite_tool_helpfulness": per_suite_tool_helpfulness,
+                "tool_use_trajectory_divergence": tool_use_divergence,
                 "rubric_dimension_means": rubric_dimension_means,
                 "rubric_n_questions": sum(1 for r in results if r.rubric_scores),
                 "rubric_source_counts": dict(sorted(rubric_source_counts.items())),
@@ -7181,6 +7197,7 @@ class EvalTower:
             "partition_total_counts",
             "partition_suite_quality",
             "question_sidecar_persistence",
+            "tool_use_trajectory_divergence",
         ):
             result.details[key] = full_result.details.get(key, {})
 
