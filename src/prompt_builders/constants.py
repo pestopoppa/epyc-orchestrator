@@ -11,7 +11,6 @@ ARCHITECT_BOUNDARY_SENTENCE = (
 
 _ARCHITECT_ROLE_NAMES = frozenset({
     "architect_general",
-    "architect_coding",
     "architect_critic",
 })
 
