@@ -2033,6 +2033,7 @@ def start_server(
     bench_force: bool = False,
     env_override: dict[str, str] | None = None,
     diag_env_override: dict[str, str] | None = None,
+    skip_memory_preflight: bool = False,
 ) -> ProcessInfo | None:
     """Start a llama-server for the given roles.
 
@@ -2048,6 +2049,21 @@ def start_server(
     launch without an override always runs the declared env (the restore).
     """
     validate_serving_shape_capacity()
+
+    def _memory_preflight_ok(cmd_argv: list[str]) -> bool:
+        if skip_memory_preflight:
+            return True
+        from scripts.server.host_memory_preflight import evaluate_cmdline_memory_preflight
+
+        decision = evaluate_cmdline_memory_preflight(cmd_argv)
+        if not decision.allowed:
+            print(
+                f"  [REFUSED] [host-memory-preflight] {'/'.join(roles) or '?'}: "
+                f"{decision.format_diagnostic()}"
+            )
+            return False
+        return True
+
     if env_override and not embedding_mode:
         raise ValueError("env_override is only honoured for embedders (embedding_mode=True)")
     if diag_env_override:
@@ -2099,6 +2115,8 @@ def start_server(
             eval_batch_frontdoor_mode=True,
             numa_instance=numa_instance,
         )
+        if not _memory_preflight_ok(cmd):
+            return None
         requirements, _runtime = _stack_prior_launch(source_role)
         model_path = _runtime_string(requirements, "model_path", "")
         model_name = Path(model_path).name if model_path else "frontdoor model"
@@ -2173,6 +2191,8 @@ def start_server(
             gpu_shadow_lane_mode=True,
             numa_instance=numa_instance,
         )
+        if not _memory_preflight_ok(cmd):
+            return None
         requirements, _runtime = _stack_prior_launch(source_role)
         model_path = _runtime_string(requirements, "model_path", "")
         model_name = Path(model_path).name if model_path else "gpu shadow lane tenant"
@@ -2256,6 +2276,8 @@ def start_server(
             vision_type=vision_type,
             numa_instance=numa_instance,  # fix: forward so quarters get NUMA_CONFIG -t (was always -t 96)
         )
+        if not _memory_preflight_ok(cmd):
+            return None
 
         print(f"  Starting vision server [{vision_type or 'worker'}] on port {port}: {model_name}")
         print(f"    Roles: {', '.join(roles)}")
@@ -2325,6 +2347,8 @@ def start_server(
         LOG_DIR.mkdir(parents=True, exist_ok=True)
 
         cmd = build_server_command(None, port, dev_mode=False, embedding_mode=True)
+        if not _memory_preflight_ok(cmd):
+            return None
         recipe = EMBEDDING_SERVER_RECIPES.get(port, {})
         model_name = str(recipe.get("model_name", "embedding model"))
         instance_idx = port - 8090 if port in EMBEDDER_PORTS else port
@@ -2413,6 +2437,8 @@ def start_server(
             binary_override=binary_override,
             numa_instance=numa_instance,  # fix: forward so gemma4 quarters get NUMA_CONFIG -t 48 (was always -t 96)
         )
+        if not _memory_preflight_ok(cmd):
+            return None
         model_name = Path(model_path).stem
 
         print(f"  Starting worker pool [{worker_type}] on port {port}: {model_name}")
@@ -2508,6 +2534,8 @@ def start_server(
     # come from the role's NUMA_CONFIG entry rather than always defaulting to
     # the first instance's count.
     cmd = build_server_command(role_config, port, dev_mode, numa_instance=numa_instance)
+    if not _memory_preflight_ok(cmd):
+        return None
 
     model_name = DEV_MODEL if dev_mode else role_config.model.name
     numa_cfg = NUMA_CONFIG.get(primary_role)
@@ -3665,6 +3693,14 @@ def main() -> int:
         help="Skip host_prereq audit/apply (numa_balancing, THP, governor). NOT recommended for benchmarks.",
     )
     start_parser.add_argument(
+        "--skip-memory-preflight",
+        action="store_true",
+        help=(
+            "Skip the RATIFY-HOST-MEMORY-RULES-20261021 host memory / DS41 single-server "
+            "preflight gate (fail-closed by default; NOT recommended)."
+        ),
+    )
+    start_parser.add_argument(
         "--skip-stack-change-gate",
         action="store_true",
         help=(
@@ -3822,6 +3858,14 @@ def main() -> int:
         action="store_true",
         help="with deploy_ancestry_guard on, allow reloading a code ref that is not a descendant "
         "of the last-deployed ref",
+    )
+    reload_parser.add_argument(
+        "--skip-memory-preflight",
+        action="store_true",
+        help=(
+            "Skip the RATIFY-HOST-MEMORY-RULES-20261021 host memory / DS41 single-server "
+            "preflight gate (fail-closed by default; NOT recommended)."
+        ),
     )
 
     # Status command

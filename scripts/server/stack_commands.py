@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 # Helper modules (extracted earlier in the refactor)
@@ -1585,6 +1585,118 @@ def _start_registry_prelude_body(
     return 0
 
 
+def _evaluate_host_memory_preflight(
+    model: str | None = None,
+    *,
+    expected_gib: float | None = None,
+    device: str | None = None,
+    no_mmap: bool = False,
+    mlock: bool = False,
+    exclude_pids: Iterable[int] = (),
+):
+    """Delegate to host_memory_preflight.evaluate_memory_preflight (fail-closed)."""
+    from scripts.server.host_memory_preflight import evaluate_memory_preflight
+
+    return evaluate_memory_preflight(
+        model,
+        expected_gib=expected_gib,
+        device=device,
+        no_mmap=no_mmap,
+        mlock=mlock,
+        exclude_pids=exclude_pids,
+    )
+
+
+def _resolve_server_preflight_inputs(
+    server: Mapping[str, Any],
+    registry: Any,
+    *,
+    dev_mode: bool = False,
+) -> dict[str, Any]:
+    """Resolve model path, device, and memory flags for a server spec."""
+    roles = list(server.get("roles") or [])
+    primary_role = roles[0] if roles else ""
+    if dev_mode:
+        from scripts.server.stack_manifest import DEV_MODEL_PATH
+
+        return {"model": DEV_MODEL_PATH, "device": "none", "no_mmap": False, "mlock": False}
+    if server.get("embedding"):
+        from scripts.server.stack_manifest import EMBEDDING_MODEL_PATH, EMBEDDING_SERVER_RECIPES
+
+        recipe = EMBEDDING_SERVER_RECIPES.get(server.get("port"), {})
+        return {
+            "model": str(recipe.get("model_path", EMBEDDING_MODEL_PATH)),
+            "device": "none",
+            "no_mmap": False,
+            "mlock": False,
+        }
+    if server.get("worker_pool") and server.get("worker_type"):
+        from scripts.server.stack_manifest import WORKER_POOL_MODELS
+
+        return {
+            "model": WORKER_POOL_MODELS.get(server["worker_type"]) or primary_role,
+            "device": "none",
+            "no_mmap": False,
+            "mlock": False,
+        }
+    if server.get("vision"):
+        from scripts.server.stack_manifest import VISION_ESCALATION_MODEL, VISION_WORKER_MODEL
+
+        v_model = (
+            VISION_ESCALATION_MODEL
+            if server.get("vision_type") == "escalation"
+            else VISION_WORKER_MODEL
+        )
+        return {"model": v_model, "device": None, "no_mmap": False, "mlock": False}
+
+    model_path: str | None = None
+    get_role = getattr(registry, "get_role", None)
+    if callable(get_role) and primary_role:
+        try:
+            role_cfg = get_role(primary_role)
+            model_obj = getattr(role_cfg, "model", None)
+            model_path = getattr(model_obj, "full_path", None)
+        except Exception:
+            model_path = None
+
+    contract = _stack_prior_launch_contracts().get(primary_role, {}) if primary_role else {}
+    requirements = contract.get("requirements") if isinstance(contract, Mapping) else {}
+    runtime = contract.get("runtime") if isinstance(contract, Mapping) else {}
+    if not model_path and isinstance(requirements, Mapping):
+        raw_mp = requirements.get("model_path")
+        if isinstance(raw_mp, str) and raw_mp:
+            model_path = raw_mp
+    flags = runtime.get("flags") if isinstance(runtime, Mapping) else {}
+    cache = runtime.get("cache") if isinstance(runtime, Mapping) else {}
+    device = flags.get("device") if isinstance(flags, Mapping) else None
+    no_mmap = bool(cache.get("no_mmap", False)) if isinstance(cache, Mapping) else False
+    mlock = bool(cache.get("mlock", False)) if isinstance(cache, Mapping) else False
+    return {
+        "model": model_path or primary_role or None,
+        "device": device if isinstance(device, str) else None,
+        "no_mmap": no_mmap,
+        "mlock": mlock,
+    }
+
+
+def _preflight_server_host_memory(
+    server: Mapping[str, Any],
+    registry: Any,
+    *,
+    dev_mode: bool = False,
+    exclude_pids: Iterable[int] = (),
+):
+    """Run host memory preflight for a single server specification."""
+    inputs = _resolve_server_preflight_inputs(server, registry, dev_mode=dev_mode)
+    return _evaluate_host_memory_preflight(
+        inputs["model"],
+        device=inputs["device"],
+        no_mmap=inputs["no_mmap"],
+        mlock=inputs["mlock"],
+        exclude_pids=exclude_pids,
+    )
+
+
 def _capacity_launch_gate() -> bool:
     """Refuse serving mutations while leaving status/repair commands usable."""
     try:
@@ -1704,13 +1816,20 @@ def cmd_start(args: argparse.Namespace) -> int:
             return 1
     print()
 
-    # Check memory
+    # Check memory (RATIFY-HOST-MEMORY-RULES-20261021)
     free_gb = check_free_memory()
     print(f"[i] Free memory: {free_gb} GB")
-    if free_gb < 100 and not args.dev:
-        print("[!] WARNING: Less than 100GB free. Consider --dev mode.")
-        if input("Continue? (y/N) ").lower() != "y":
-            return 1
+    skip_memory_preflight = bool(getattr(args, "skip_memory_preflight", False))
+    if skip_memory_preflight:
+        print(
+            "[host-memory-preflight] SKIPPED (--skip-memory-preflight). "
+            "RATIFY-HOST-MEMORY-RULES-20261021 NOT enforced."
+        )
+    else:
+        base_decision = _evaluate_host_memory_preflight(expected_gib=0.0)
+        if not base_decision.allowed:
+            print(f"[REFUSED] [host-memory-preflight] {base_decision.format_diagnostic()}")
+            return 2
     print()
 
     # Load registry
@@ -1952,6 +2071,33 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     print()
 
+    if not skip_memory_preflight:
+        planned_ds41 = 0
+        for server in servers_to_start:
+            if server["port"] in already_healthy_ports:
+                continue
+            decision = _preflight_server_host_memory(
+                server,
+                registry,
+                dev_mode=bool(args.dev),
+            )
+            if not decision.allowed:
+                print(
+                    f"[REFUSED] [host-memory-preflight] port {server['port']} "
+                    f"({', '.join(server['roles'])}): {decision.format_diagnostic()}"
+                )
+                return 2
+            if decision.is_ds41_class:
+                planned_ds41 += 1
+                if planned_ds41 > 1:
+                    print(
+                        f"[REFUSED] [host-memory-preflight] port {server['port']} "
+                        f"({', '.join(server['roles'])}): "
+                        f"[REFUSED] [{decision.ratification_id}] DS41_CONCURRENT_SERVER_ACTIVE: "
+                        "launch plan attempts >1 DS41-class CPU server in one stack start."
+                    )
+                    return 2
+
     # Start servers sequentially (skip already-healthy ports)
     print("[3] Starting llama-servers...")
     for i, server in enumerate(servers_to_start):
@@ -2000,6 +2146,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             gpu_shadow_lane_mode=gpu_shadow_lane_mode,
             numa_instance=numa_instance,
             bench_force=bench_force,
+            **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
         )
         if info:
             state[f"server_{port}"] = info
@@ -2366,6 +2513,12 @@ def cmd_reload(args: argparse.Namespace) -> int:
     # SS-BENCH-GATE-b: same force plumbing as cmd_start — the reload that
     # spawned the incident's sidecar must honor --allow-during-bench per-spawn.
     bench_force = bool(getattr(args, "allow_during_bench", False))
+    skip_memory_preflight = bool(getattr(args, "skip_memory_preflight", False))
+    if skip_memory_preflight:
+        print(
+            "[host-memory-preflight] SKIPPED (--skip-memory-preflight). "
+            "RATIFY-HOST-MEMORY-RULES-20261021 NOT enforced."
+        )
     code_ref = _current_code_ref()
     from src.features import features as _features
 
@@ -2500,6 +2653,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
                     embedding_mode=True,
                     bench_force=bench_force,
                     **({"env_override": env_override} if env_override else {}),
+                    **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
                 )
                 if info:
                     state[f"server_{port}"] = info
@@ -2623,10 +2777,36 @@ def cmd_reload(args: argparse.Namespace) -> int:
                     )  # fix: reload must preserve per-quarter -t
                     break
 
+            existing_pids = _pids_on_port(port)
+            if not skip_memory_preflight:
+                reload_spec = {
+                    "port": port,
+                    "roles": roles,
+                    "embedding": embedding_mode,
+                    "worker_pool": worker_pool_mode,
+                    "worker_type": worker_type,
+                    "vision": vision_mode,
+                    "vision_type": vision_type,
+                    "eval_batch_frontdoor": eval_batch_frontdoor_mode,
+                    "gpu_shadow_lane": gpu_shadow_lane_mode,
+                    "numa_instance": numa_instance,
+                }
+                decision = _preflight_server_host_memory(
+                    reload_spec,
+                    get_registry(),
+                    exclude_pids=existing_pids,
+                )
+                if not decision.allowed:
+                    print(
+                        f"[REFUSED] [host-memory-preflight] reload {component} (port {port}): "
+                        f"{decision.format_diagnostic()}"
+                    )
+                    return 2
+
             # Stop existing
             # Stop by authoritative listener port only.
             # State-file PIDs can go stale and be reused by unrelated processes.
-            for pid in _pids_on_port(port):
+            for pid in existing_pids:
                 kill_process(pid)
             time.sleep(1)
 
@@ -2646,6 +2826,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
                 numa_instance=numa_instance,
                 bench_force=bench_force,
                 **({"diag_env_override": diag_env} if diag_env else {}),
+                **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
             )
             # Every managed llama-server port has at most one diagnostic override record,
             # keyed by the port's canonical component (see _diag_record_key).

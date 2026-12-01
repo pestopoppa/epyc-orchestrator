@@ -416,6 +416,38 @@ def check_contention_matrix_fresh(max_age_days: int = 30,
     }
 
 
+def check_host_memory(
+    *,
+    model: str | None = None,
+    expected_gib: float | None = None,
+    floor_gib: float = 100.0,
+    meminfo_path: Path | str = "/proc/meminfo",
+    proc_root: Path | str = "/proc",
+    mem_available_gib: float | None = None,
+    active_ds41_processes: list | None = None,
+) -> dict:
+    """Enforce RATIFY-HOST-MEMORY-RULES-20261021 (100 GiB floor + DS41 exclusivity)."""
+    from scripts.server.host_memory_preflight import evaluate_memory_preflight
+
+    decision = evaluate_memory_preflight(
+        model,
+        expected_gib=expected_gib,
+        floor_gib=floor_gib,
+        meminfo_path=meminfo_path,
+        proc_root=proc_root,
+        mem_available_gib=mem_available_gib,
+        active_ds41_processes=active_ds41_processes,
+    )
+    return {
+        "ok": decision.allowed,
+        "host_memory_ok": decision.allowed,
+        "probe": "host_memory_preflight.py",
+        "method": "procfs",
+        "error": None if decision.allowed else decision.format_diagnostic(),
+        **decision.to_dict(),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Aggregation
 # --------------------------------------------------------------------------- #
@@ -435,8 +467,12 @@ def attest(*, expected_topology_hash: str | None = None,
            affinity_live_only: bool = False,
            server_health_only: bool = False,
            health_profile: str | None = "batch",
+           model: str | None = None,
+           expected_gib: float | None = None,
+           floor_gib: float = 100.0,
+           require_host_memory: bool = False,
            checks: dict | None = None) -> dict:
-    """Compose the four probes into a single attestation dict (no file write).
+    """Compose the host/stack probes into a single attestation dict (no file write).
 
     Pass `checks` to inject pre-computed check dicts (tests); otherwise the real
     read-only probes run. overall is PASS iff every check's "ok" is truthy.
@@ -460,6 +496,11 @@ def attest(*, expected_topology_hash: str | None = None,
             "contention_matrix": check_contention_matrix_fresh(
                 max_age_days=max_age_days,
             ),
+            "host_memory": check_host_memory(
+                model=model,
+                expected_gib=expected_gib,
+                floor_gib=floor_gib,
+            ),
         }
 
     fail_reasons: list[str] = []
@@ -468,7 +509,23 @@ def attest(*, expected_topology_hash: str | None = None,
         if not check.get("ok"):
             fail_reasons.append(f"{key}: {check.get('error') or default_msg}")
 
+    gate_host_memory = (
+        "host_memory" in checks
+        or require_host_memory
+        or model is not None
+        or expected_gib is not None
+    )
+    if gate_host_memory:
+        hm_check = checks.get("host_memory", {})
+        if not hm_check.get("ok"):
+            fail_reasons.append(
+                f"host_memory: {hm_check.get('error') or 'host_memory_ok is false'}"
+            )
+
     topology = checks.get("topology", {})
+    host_memory_ok = (
+        bool(checks["host_memory"].get("ok")) if "host_memory" in checks else None
+    )
     return {
         "ts": ts,
         "topology_hash": topology.get("topology_hash"),
@@ -477,6 +534,7 @@ def attest(*, expected_topology_hash: str | None = None,
         "live_affinity_verified": bool(checks.get("live_affinity", {}).get("live_affinity_verified")),
         "contention_matrix_fresh": bool(checks.get("contention_matrix", {}).get("contention_matrix_fresh")),
         "health_ok": bool(checks.get("health", {}).get("health_ok")),
+        "host_memory_ok": host_memory_ok,
         "checks": checks,
         "overall": "PASS" if not fail_reasons else "FAIL",
         "fail_reasons": fail_reasons,
@@ -515,6 +573,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="health_check.sh profile to use for structural health (default: batch)")
     ap.add_argument("--max-age-days", type=int, default=30,
                     help="contention-matrix staleness window (default 30)")
+    ap.add_argument("--model", default=None,
+                    help="target GGUF path/name for RATIFY-HOST-MEMORY-RULES-20261021 check")
+    ap.add_argument("--expected-gib", type=float, default=None,
+                    help="explicit expected private-RAM footprint in GiB")
+    ap.add_argument("--floor-gib", type=float, default=100.0,
+                    help="minimum MemAvailable headroom floor in GiB (default 100.0)")
     ap.add_argument("--output-dir", default=str(ATTEST_DIR))
     ap.add_argument("--no-write", action="store_true", help="do not persist the attestation")
     ap.add_argument("--json", action="store_true", help="print the full attestation JSON")
@@ -528,6 +592,9 @@ def main(argv: list[str] | None = None) -> int:
         affinity_live_only=args.affinity_live_only,
         server_health_only=args.server_health_only,
         health_profile=args.health_profile,
+        model=args.model,
+        expected_gib=args.expected_gib,
+        floor_gib=args.floor_gib,
     )
 
     path = None
@@ -544,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  live_affinity_verified = {att['live_affinity_verified']}")
         print(f"  contention_matrix_fresh= {att['contention_matrix_fresh']}")
         print(f"  health_ok              = {att['health_ok']}")
+        print(f"  host_memory_ok         = {att['host_memory_ok']}")
         for reason in att["fail_reasons"]:
             print(f"  FAIL: {reason}")
         if path:
