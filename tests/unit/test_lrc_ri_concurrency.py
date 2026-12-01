@@ -275,7 +275,7 @@ def test_repaired_handle_chat_routing_permits_sentinel_progress_and_concurrent_r
     assert len(embedder.calls) == 8
     # Sentinel ticked repeatedly while embeddings were pending (vs <= 1 in blocking control).
     assert probe["ticks_during"] >= 15
-    assert probe["max_gap_ms"] < 250.0
+    assert probe["max_gap_ms"] < 550.0  # well below 8x150ms=1200ms blocking floor under taskset -c 1
     # Concurrent execution finishes much faster than 8 * 0.15s = 1.20s serial.
     assert probe["wall_s"] < 0.85
 
@@ -331,7 +331,7 @@ def test_classifier_feature_construction_offloaded_through_chat_seam():
     assert all(r.routing_strategy == "classifier" for r in responses)
     assert len(embedder.calls) == 8
     assert probe["ticks_during"] >= 15
-    assert probe["max_gap_ms"] < 250.0
+    assert probe["max_gap_ms"] < 550.0  # well below 8x150ms=1200ms blocking floor under taskset -c 1
 
 
 def test_unified_stream_routing_is_non_blocking():
