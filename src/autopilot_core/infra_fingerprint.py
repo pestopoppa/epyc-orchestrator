@@ -15,7 +15,12 @@ WHAT
 any process, six components:
 
 * ``orchestrator`` — git HEAD of the orchestrator tree plus a tracked-files dirty flag.
-* ``evaluator``    — SHA-256 over the evaluator/scoring sources and eval registry.
+* ``evaluator``    — SHA-256 over the NORMALIZED evaluator/scoring sources and
+  eval registry (B5-03): each ``.py`` is hashed as ``ast.dump`` of its module
+  with docstrings stripped and ``include_attributes=False``, each ``.yaml`` as
+  canonical JSON of ``yaml.safe_load``. Comments, formatting and docstrings no
+  longer split the regime; any semantic change still does. The method is
+  stamped as ``evaluator_digest_method``; rows without it used raw file bytes.
 * ``kernel``       — the llama-server executable and the ggml/llama shared
   libraries actually MAPPED by the running servers (``/proc/<pid>/exe`` and
   ``/proc/<pid>/maps`` for the PIDs recorded in the stack state file — never a
@@ -49,6 +54,7 @@ The collector never raises: provenance must not fail a trial.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -59,7 +65,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-INFRA_FINGERPRINT_SCHEMA_VERSION = 1
+# v2 (B5-03): evaluator component hashed over normalized sources, see
+# EVALUATOR_DIGEST_METHOD. v1 rows hashed raw bytes (EVALUATOR_DIGEST_METHOD_LEGACY).
+INFRA_FINGERPRINT_SCHEMA_VERSION = 2
+
+#: Evaluator digest methods. A fingerprint without ``evaluator_digest_method`` was
+#: written before B5-03 and hashed raw file bytes.
+EVALUATOR_DIGEST_METHOD = "normalized_v1"
+EVALUATOR_DIGEST_METHOD_LEGACY = "raw_sha256"
 
 COMPARABLE = "COMPARABLE"
 NON_COMPARABLE = "NON_COMPARABLE"
@@ -81,10 +94,16 @@ _HEADER_BYTES = 1 << 20
 _KERNEL_LIB_MARKERS = ("libggml", "libllama", "libmtmd")
 _PID_START_TOLERANCE_S = 300.0
 
+#: Every module that defines a scoring entry point must be listed here, or a scorer
+#: change escapes the fingerprint (guarded by tests/unit/test_infra_fingerprint_normalized.py).
+#: seeding_scoring/debug_scorer were added with B5-03: eval_tower scores
+#: deterministic answers through them (same era event as the normalization).
 DEFAULT_EVALUATOR_PATHS: tuple[str, ...] = (
     "scripts/autopilot/eval_tower.py",
     "scripts/autopilot/rubric_scoring.py",
     "src/autopilot_core/tier_specs.py",
+    "scripts/benchmark/seeding_scoring.py",
+    "scripts/benchmark/debug_scorer.py",
     "orchestration/eval_registry.yaml",
 )
 DEFAULT_RECIPE_PATHS: tuple[str, ...] = (
@@ -96,6 +115,8 @@ DEFAULT_RECIPE_PATHS: tuple[str, ...] = (
 # (path, size, mtime_ns) -> sha256; binaries/libraries are tens of MB and a
 # trial re-reads them every time, so hash each file version once per process.
 _FILE_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
+# Same keying for the normalized (AST / canonical-YAML) evaluator digests.
+_NORMALIZED_DIGEST_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def _canonical(value: Any) -> str:
@@ -176,6 +197,98 @@ def _files_component(root: Path, rel_paths: Iterable[str]) -> dict[str, Any]:
     if not any(files.values()):
         return _unavailable("no listed file readable")
     return _sealed({"files": files})
+
+
+_DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _strip_docstrings(tree: ast.AST) -> ast.AST:
+    """Drop the leading string-literal statement of every module/class/function body."""
+    for node in ast.walk(tree):
+        if not isinstance(node, _DOCSTRING_OWNERS):
+            continue
+        body = node.body
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            node.body = body[1:]
+    return tree
+
+
+def normalized_python_digest(source: str | bytes) -> str:
+    """SHA-256 of the module AST: docstrings stripped, no line/column attributes.
+
+    Comments, whitespace, formatting and docstrings do not change it; any change
+    to code (names, literals, control flow, signatures) does. Raises
+    ``SyntaxError``/``ValueError`` on unparsable source (the caller falls back).
+    """
+    tree = _strip_docstrings(ast.parse(source))
+    dumped = ast.dump(tree, annotate_fields=True, include_attributes=False)
+    return hashlib.sha256(("py-ast-v1\0" + dumped).encode("utf-8")).hexdigest()
+
+
+def normalized_yaml_digest(text: str | bytes) -> str:
+    """SHA-256 of canonical JSON of ``yaml.safe_load`` (comments/layout/key order ignored)."""
+    import yaml  # local: keep module import cheap and optional for non-evaluator callers
+
+    data = yaml.safe_load(text)
+    return hashlib.sha256(("yaml-json-v1\0" + _canonical(data)).encode("utf-8")).hexdigest()
+
+
+def _normalized_file_digest(path: Path) -> tuple[str | None, bool]:
+    """(digest, normalized) for one evaluator file; never raises.
+
+    ``.py`` -> AST digest, ``.yaml``/``.yml`` -> canonical-YAML digest, other
+    suffixes -> raw SHA-256. A file that fails to parse falls back to its raw
+    SHA-256 and reports ``normalized=False`` so the fallback is visible.
+    """
+    suffix = path.suffix.lower()
+    if suffix not in {".py", ".yaml", ".yml"}:
+        return _file_sha256(path), False
+    try:
+        st = path.stat()
+    except OSError:
+        return None, False
+    key = (str(path), int(st.st_size), int(st.st_mtime_ns))
+    if key in _NORMALIZED_DIGEST_CACHE:
+        return _NORMALIZED_DIGEST_CACHE[key], True
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, False
+    try:
+        if suffix == ".py":
+            out = normalized_python_digest(raw)
+        else:
+            out = normalized_yaml_digest(raw)
+    except Exception:  # noqa: BLE001 - unparsable file: raw bytes, flagged
+        return hashlib.sha256(raw).hexdigest(), False
+    _NORMALIZED_DIGEST_CACHE[key] = out
+    return out, True
+
+
+def _evaluator_component(root: Path, rel_paths: Iterable[str]) -> dict[str, Any]:
+    """Evaluator files hashed with :data:`EVALUATOR_DIGEST_METHOD` (B5-03)."""
+    files: dict[str, str | None] = {}
+    raw_fallback: list[str] = []
+    for rel in rel_paths:
+        path = root / rel
+        if not path.exists():
+            files[rel] = None
+            continue
+        digest, normalized = _normalized_file_digest(path)
+        files[rel] = digest
+        if digest and not normalized and path.suffix.lower() in {".py", ".yaml", ".yml"}:
+            raw_fallback.append(rel)
+    if not any(files.values()):
+        return _unavailable("no listed file readable")
+    component: dict[str, Any] = {"digest_method": EVALUATOR_DIGEST_METHOD, "files": files}
+    if raw_fallback:
+        component["raw_fallback"] = sorted(raw_fallback)
+    return _sealed(component)
 
 
 def _load_stack_state(path: Path | None) -> dict[str, Any] | None:
@@ -310,6 +423,12 @@ def _kernel_component(
     })
 
 
+def _component(fingerprint: Mapping[str, Any], name: str) -> Any:
+    """``fingerprint["components"][name]``, or None when either level is malformed."""
+    components = fingerprint.get("components")
+    return components.get(name) if isinstance(components, Mapping) else None
+
+
 KERNEL_EVIDENCE_LIVE = "live"
 KERNEL_EVIDENCE_DECLARED_ONLY = "declared_only"
 KERNEL_EVIDENCE_UNKNOWN = "unknown"
@@ -328,7 +447,7 @@ def kernel_evidence(fingerprint: Mapping[str, Any] | None) -> str:
     explicit = fingerprint.get("kernel_evidence")
     if explicit in (KERNEL_EVIDENCE_LIVE, KERNEL_EVIDENCE_DECLARED_ONLY):
         return str(explicit)
-    comp = (fingerprint.get("components") or {}).get("kernel")
+    comp = _component(fingerprint, "kernel")
     if not isinstance(comp, Mapping) or comp.get("status") == "unavailable":
         return KERNEL_EVIDENCE_UNKNOWN
     if comp.get("live_binaries"):
@@ -339,7 +458,7 @@ def kernel_evidence(fingerprint: Mapping[str, Any] | None) -> str:
 
 
 def _declared_kernel_digest(fingerprint: Mapping[str, Any]) -> str | None:
-    comp = (fingerprint.get("components") or {}).get("kernel")
+    comp = _component(fingerprint, "kernel")
     if not isinstance(comp, Mapping):
         return None
     declared = comp.get("declared_binaries")
@@ -452,7 +571,7 @@ def collect_infra_fingerprint(
         components: dict[str, Any] = {}
         builders = {
             "orchestrator": lambda: _orchestrator_component(root),
-            "evaluator": lambda: _files_component(root, evaluator_paths),
+            "evaluator": lambda: _evaluator_component(root, evaluator_paths),
             "kernel": lambda: _kernel_component(
                 stack_state, fallback_binary=binary, proc_root=proc_root
             ),
@@ -482,6 +601,7 @@ def collect_infra_fingerprint(
         }
         # Outside every digest: it describes the evidence, not the regime.
         fingerprint["kernel_evidence"] = kernel_evidence(fingerprint)
+        fingerprint["evaluator_digest_method"] = EVALUATOR_DIGEST_METHOD
         return fingerprint
     except Exception as exc:  # noqa: BLE001 - provenance must never fail a trial
         return {
@@ -525,6 +645,27 @@ def fingerprint_digest(fingerprint: Mapping[str, Any] | None) -> str:
     return str(value) if value else ""
 
 
+def evaluator_digest_method(fingerprint: Mapping[str, Any] | None) -> str:
+    """How the evaluator digest was computed; ``""`` when there is no fingerprint.
+
+    Uses the explicit ``evaluator_digest_method`` stamp, else the evaluator
+    component's own ``digest_method``; a fingerprint carrying neither predates
+    B5-03 and hashed raw bytes (:data:`EVALUATOR_DIGEST_METHOD_LEGACY`). Read,
+    never back-filled.
+    """
+    if not isinstance(fingerprint, Mapping) or not fingerprint_digest(fingerprint):
+        return ""
+    explicit = fingerprint.get("evaluator_digest_method")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    evaluator = _component(fingerprint, "evaluator")
+    if isinstance(evaluator, Mapping):
+        method = evaluator.get("digest_method")
+        if isinstance(method, str) and method:
+            return method
+    return EVALUATOR_DIGEST_METHOD_LEGACY
+
+
 def compare_infra_fingerprints(
     candidate: Mapping[str, Any] | None,
     reference: Mapping[str, Any] | None,
@@ -542,6 +683,11 @@ def compare_infra_fingerprints(
     found but some component could not be read on at least one side — absence
     of evidence is not comparability. ``COMPARABLE`` only when every component
     was read on both sides and all digests match.
+
+    An evaluator digest computed by a different method on each side (a pre-B5-03
+    raw-bytes row against a normalized row) cannot say whether the scorer moved,
+    so the evaluator is reported UNVERIFIED (never NON_COMPARABLE or COMPARABLE)
+    and ``evaluator_digest_methods`` names both methods.
     """
     out: dict[str, Any] = {
         "schema_version": INFRA_FINGERPRINT_SCHEMA_VERSION,
@@ -551,6 +697,11 @@ def compare_infra_fingerprints(
         "differing_components": [],
         "unverified_components": [],
         "kernel_basis": "",
+        "evaluator_digest_methods": {
+            "candidate": evaluator_digest_method(candidate),
+            "reference": evaluator_digest_method(reference),
+        },
+        "evaluator_method_mismatch": False,
     }
     if not out["candidate_digest"] or not out["reference_digest"]:
         missing = []
@@ -563,9 +714,19 @@ def compare_infra_fingerprints(
         return out
     cand = candidate.get("component_digests") or {}
     ref = reference.get("component_digests") or {}
+    if not isinstance(cand, Mapping):
+        cand = {}
+    if not isinstance(ref, Mapping):
+        ref = {}
+    methods = out["evaluator_digest_methods"]
+    evaluator_method_mismatch = methods["candidate"] != methods["reference"]
+    out["evaluator_method_mismatch"] = evaluator_method_mismatch
     evidence = (kernel_evidence(candidate), kernel_evidence(reference))
     for name in COMPONENTS:
         a, b = cand.get(name), ref.get(name)
+        if name == "evaluator" and evaluator_method_mismatch:
+            out["unverified_components"].append(name)
+            continue
         if name == "kernel" and evidence != (KERNEL_EVIDENCE_LIVE, KERNEL_EVIDENCE_LIVE):
             da, db = _declared_kernel_digest(candidate), _declared_kernel_digest(reference)
             out["kernel_basis"] = "declared_only"
@@ -586,6 +747,10 @@ def compare_infra_fingerprints(
     elif out["unverified_components"]:
         out["status"] = UNVERIFIED
         out["reason"] = "unreadable components: " + ",".join(out["unverified_components"])
+        if evaluator_method_mismatch:
+            out["reason"] += (
+                f" (evaluator digest method {methods['candidate']} vs {methods['reference']})"
+            )
     else:
         out["status"] = COMPARABLE
         out["reason"] = "all components match"

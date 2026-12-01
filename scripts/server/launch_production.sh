@@ -22,6 +22,9 @@ unset _EPYC_ENV_PROJECT_ROOT_DEFAULT
 
 STACK_PY="$SCRIPT_DIR/orchestrator_stack.py"
 
+# RTE-LOG-1: label traffic originating from this launcher (explicit caller value wins).
+export ORCHESTRATOR_REQUEST_SOURCE="${ORCHESTRATOR_REQUEST_SOURCE:-interactive}"
+
 print_manifest_summary() {
   local tier="${1:-hot}"
   PYTHONPATH="$REPO_ROOT" python3 - "$tier" <<'PY'

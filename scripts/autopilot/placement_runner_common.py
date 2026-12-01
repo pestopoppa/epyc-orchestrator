@@ -15,6 +15,9 @@ import os
 from pathlib import Path
 from typing import Any
 
+# RTE-LOG-1: autopilot-launched runners label their requests (explicit caller value wins).
+os.environ.setdefault("ORCHESTRATOR_REQUEST_SOURCE", "autopilot")
+
 # Placement-queue transport constants (RM-3 plan discipline).
 PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
 PLACEMENT_REQUEST_PRIORITY = "background"
