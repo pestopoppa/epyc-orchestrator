@@ -9,27 +9,43 @@ from __future__ import annotations
 
 import json
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
 import importlib
 import io
+import math
 import os
 import stat
 import struct
 import threading
 import wave
 from pathlib import Path
-from typing import Iterable, Iterator, TextIO
+from typing import Any, Iterable, Iterator, TextIO
 
 import httpx
 
-from src.voice.contracts import VoiceBackend, VoiceEvent, VoiceTurn
+from src.voice.cascade import CascadeBackend, CascadeTurnMetrics
+from src.voice.contracts import (
+    AudioQueue,
+    InterlocutorBackend,
+    VoiceBackend,
+    VoiceEvent,
+    VoiceTurn,
+)
 from src.voice.controller import VoiceController
-from src.voice.language import primary_language_tag
+from src.voice.language import (
+    DEFAULT_CASCADE_LANGUAGES,
+    normalize_supported_languages,
+    primary_language_tag,
+)
 
 
 WHISPER_BASE_URL = "http://127.0.0.1:9000"
+VOICE_TURN_BASE_URL = "http://127.0.0.1:8000"
 QWEN_TTS_BASE_URL = "http://127.0.0.1:9002"
 WHISPER_PATH = "/inference"
 QWEN_TTS_PATH = "/v1/audio/speech"
+DEFAULT_PCM_CHUNK_BYTES = 4096
 MAX_WAV_BYTES = 25 * 1024 * 1024
 MAX_TRANSCRIPT_CHARS = 1_000_000
 MAX_SPEECH_TEXT_CHARS = 262_144
@@ -183,16 +199,25 @@ class QwenTtsHttpSynthesizer:
         base_url: str = QWEN_TTS_BASE_URL,
         voice: str | None = None,
         timeout_s: float = 120.0,
+        pcm_chunk_bytes: int | None = None,
     ) -> None:
         if not isinstance(client, httpx.Client):
             raise TypeError("client must be an httpx.Client")
         if voice is not None and (not isinstance(voice, str) or not voice.strip()):
             raise ValueError("voice must be None or a non-empty string")
+        if pcm_chunk_bytes is not None and (
+            isinstance(pcm_chunk_bytes, bool)
+            or not isinstance(pcm_chunk_bytes, int)
+            or pcm_chunk_bytes < 2
+            or pcm_chunk_bytes % 2 != 0
+        ):
+            raise ValueError("pcm_chunk_bytes must be None or an even integer >= 2")
         self._client = client
         self._url = base_url.rstrip("/") + QWEN_TTS_PATH
         self._health_url = base_url.rstrip("/") + "/health"
         self._voice = voice
         self._timeout = httpx.Timeout(timeout_s)
+        self._pcm_chunk_bytes = pcm_chunk_bytes
         self._lock = threading.Lock()
         self._active_response: httpx.Response | None = None
         self._stream_active = False
@@ -215,6 +240,7 @@ class QwenTtsHttpSynthesizer:
 
     def _stream(self, payload: dict[str, str]) -> Iterable[bytes]:
         total = 0
+        chunk_count = 0
         try:
             if self._cancel_requested.is_set():
                 return
@@ -230,17 +256,29 @@ class QwenTtsHttpSynthesizer:
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type != "audio/pcm":
                     raise VoiceServiceError("Qwen TTS returned a non-PCM response")
-                for index, chunk in enumerate(response.iter_bytes()):
+                for raw_chunk in response.iter_bytes():
                     if self._cancel_requested.is_set():
                         return
-                    if index >= MAX_PCM_CHUNKS:
-                        raise VoiceServiceError("Qwen TTS exceeded the PCM chunk limit")
-                    if not isinstance(chunk, bytes) or not chunk:
+                    if not isinstance(raw_chunk, bytes) or not raw_chunk:
                         continue
-                    total += len(chunk)
-                    if total > MAX_PCM_BYTES:
-                        raise VoiceServiceError("Qwen TTS exceeded the PCM byte limit")
-                    yield chunk
+                    if self._pcm_chunk_bytes is None or len(raw_chunk) <= self._pcm_chunk_bytes:
+                        slices = (raw_chunk,)
+                    else:
+                        step = self._pcm_chunk_bytes
+                        slices = tuple(
+                            raw_chunk[offset : offset + step]
+                            for offset in range(0, len(raw_chunk), step)
+                        )
+                    for chunk in slices:
+                        if self._cancel_requested.is_set():
+                            return
+                        if chunk_count >= MAX_PCM_CHUNKS:
+                            raise VoiceServiceError("Qwen TTS exceeded the PCM chunk limit")
+                        total += len(chunk)
+                        if total > MAX_PCM_BYTES:
+                            raise VoiceServiceError("Qwen TTS exceeded the PCM byte limit")
+                        chunk_count += 1
+                        yield chunk
         except httpx.HTTPError as exc:
             if not self._cancel_requested.is_set():
                 raise VoiceServiceError("Qwen TTS request failed") from exc
@@ -321,7 +359,7 @@ class VoiceTurnSseClient:
         self,
         client: httpx.Client,
         *,
-        base_url: str = "http://127.0.0.1:8000",
+        base_url: str = VOICE_TURN_BASE_URL,
         timeout_s: float = 120.0,
     ) -> None:
         if not isinstance(client, httpx.Client):
@@ -772,6 +810,248 @@ def wav_harness_main(argv: list[str] | None = None) -> int:
     _write_new_file(args.output, wav_output)
     _write_new_file(args.pcm_output, pcm_output)
     return 0
+
+
+def _validate_http_base_url(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty HTTP URL")
+    cleaned = value.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise ValueError(f"{name} must start with http:// or https://")
+    return cleaned
+
+
+def _validate_positive_timeout(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0")
+    return numeric
+
+
+@dataclass(frozen=True)
+class CascadeBackendConfig:
+    """Configuration for wiring the Whisper -> /v1/voice/turn -> QwenTTS cascade."""
+
+    whisper_url: str = WHISPER_BASE_URL
+    voice_turn_url: str = VOICE_TURN_BASE_URL
+    qwentts_url: str = QWEN_TTS_BASE_URL
+    whisper_timeout_s: float = 90.0
+    voice_turn_timeout_s: float = 120.0
+    qwentts_timeout_s: float = 120.0
+    qwentts_voice: str | None = None
+    pcm_chunk_bytes: int | None = DEFAULT_PCM_CHUNK_BYTES
+    incremental_tts: bool = True
+    tts_text_normalization: bool | None = None
+    tts_respell: bool | None = None
+    tts_language: str | None = None
+    cascade_languages: tuple[str, ...] = tuple(sorted(DEFAULT_CASCADE_LANGUAGES))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "whisper_url", _validate_http_base_url(self.whisper_url, "whisper_url")
+        )
+        object.__setattr__(
+            self,
+            "voice_turn_url",
+            _validate_http_base_url(self.voice_turn_url, "voice_turn_url"),
+        )
+        object.__setattr__(
+            self, "qwentts_url", _validate_http_base_url(self.qwentts_url, "qwentts_url")
+        )
+        object.__setattr__(
+            self,
+            "whisper_timeout_s",
+            _validate_positive_timeout(self.whisper_timeout_s, "whisper_timeout_s"),
+        )
+        object.__setattr__(
+            self,
+            "voice_turn_timeout_s",
+            _validate_positive_timeout(self.voice_turn_timeout_s, "voice_turn_timeout_s"),
+        )
+        object.__setattr__(
+            self,
+            "qwentts_timeout_s",
+            _validate_positive_timeout(self.qwentts_timeout_s, "qwentts_timeout_s"),
+        )
+        if self.qwentts_voice is not None and (
+            not isinstance(self.qwentts_voice, str) or not self.qwentts_voice.strip()
+        ):
+            raise ValueError("qwentts_voice must be None or a non-empty string")
+        if self.pcm_chunk_bytes is not None and (
+            isinstance(self.pcm_chunk_bytes, bool)
+            or not isinstance(self.pcm_chunk_bytes, int)
+            or self.pcm_chunk_bytes < 2
+            or self.pcm_chunk_bytes % 2 != 0
+        ):
+            raise ValueError("pcm_chunk_bytes must be None or an even integer >= 2")
+        if not isinstance(self.incremental_tts, bool):
+            raise TypeError("incremental_tts must be a bool")
+        if self.tts_text_normalization is not None and not isinstance(
+            self.tts_text_normalization, bool
+        ):
+            raise TypeError("tts_text_normalization must be None or a bool")
+        if self.tts_respell is not None and not isinstance(self.tts_respell, bool):
+            raise TypeError("tts_respell must be None or a bool")
+        if self.tts_language is not None and (
+            not isinstance(self.tts_language, str) or not self.tts_language.strip()
+        ):
+            raise ValueError("tts_language must be None or a non-empty string")
+        normalized = tuple(sorted(normalize_supported_languages(self.cascade_languages)))
+        if not normalized:
+            raise ValueError("cascade_languages must contain at least one language")
+        object.__setattr__(self, "cascade_languages", normalized)
+
+
+class InMemoryAudioQueue:
+    """Thread-safe bounded audio playback queue for cascade/controller wiring."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queued: dict[tuple[str, str], list[bytes]] = {}
+        self._stopped_turns: list[tuple[str, str]] = []
+
+    def enqueue(self, session_id: str, turn_id: str, frame: bytes) -> None:
+        with self._lock:
+            self._queued.setdefault((session_id, turn_id), []).append(frame)
+
+    def pending_frames(self, session_id: str, turn_id: str) -> int:
+        with self._lock:
+            return len(self._queued.get((session_id, turn_id), ()))
+
+    def stopped_turns(self) -> tuple[tuple[str, str], ...]:
+        with self._lock:
+            return tuple(self._stopped_turns)
+
+    def stop_queued_audio(self, session_id: str, turn_id: str) -> None:
+        with self._lock:
+            self._queued.pop((session_id, turn_id), None)
+            self._stopped_turns.append((session_id, turn_id))
+
+
+def build_cascade_backend(
+    config: CascadeBackendConfig | None = None,
+    *,
+    whisper_client: httpx.Client | None = None,
+    voice_turn_client: httpx.Client | None = None,
+    qwentts_client: httpx.Client | None = None,
+    whisper_transport: httpx.BaseTransport | None = None,
+    voice_turn_transport: httpx.BaseTransport | None = None,
+    qwentts_transport: httpx.BaseTransport | None = None,
+    on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
+) -> CascadeBackend:
+    """Wire Whisper :9000 -> /v1/voice/turn -> QwenTTS :9002 into ``CascadeBackend``."""
+    cfg = config if config is not None else CascadeBackendConfig()
+    if not isinstance(cfg, CascadeBackendConfig):
+        raise TypeError("config must be a CascadeBackendConfig or None")
+    owned_clients: list[httpx.Client] = []
+    try:
+        if whisper_client is None:
+            whisper_kwargs: dict[str, Any] = {"timeout": cfg.whisper_timeout_s}
+            if whisper_transport is not None:
+                whisper_kwargs["transport"] = whisper_transport
+            whisper_client = httpx.Client(**whisper_kwargs)
+            owned_clients.append(whisper_client)
+        if voice_turn_client is None:
+            route_kwargs: dict[str, Any] = {"timeout": cfg.voice_turn_timeout_s}
+            if voice_turn_transport is not None:
+                route_kwargs["transport"] = voice_turn_transport
+            voice_turn_client = httpx.Client(**route_kwargs)
+            owned_clients.append(voice_turn_client)
+        if qwentts_client is None:
+            tts_kwargs: dict[str, Any] = {"timeout": cfg.qwentts_timeout_s}
+            if qwentts_transport is not None:
+                tts_kwargs["transport"] = qwentts_transport
+            qwentts_client = httpx.Client(**tts_kwargs)
+            owned_clients.append(qwentts_client)
+
+        transcriber = WhisperHttpTranscriber(
+            whisper_client,
+            base_url=cfg.whisper_url,
+            timeout_s=cfg.whisper_timeout_s,
+        )
+        voice_turn = VoiceTurnSseClient(
+            voice_turn_client,
+            base_url=cfg.voice_turn_url,
+            timeout_s=cfg.voice_turn_timeout_s,
+        )
+        synthesizer = QwenTtsHttpSynthesizer(
+            qwentts_client,
+            base_url=cfg.qwentts_url,
+            voice=cfg.qwentts_voice,
+            timeout_s=cfg.qwentts_timeout_s,
+            pcm_chunk_bytes=cfg.pcm_chunk_bytes,
+        )
+        return CascadeBackend(
+            transcriber,
+            voice_turn,
+            synthesizer,
+            tts_text_normalization=cfg.tts_text_normalization,
+            tts_respell=cfg.tts_respell,
+            tts_language=cfg.tts_language,
+            incremental_tts=cfg.incremental_tts,
+            on_turn_metrics=on_turn_metrics,
+            owned_resources=owned_clients,
+        )
+    except Exception:
+        for client in owned_clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+        raise
+
+
+def build_cascade_controller(
+    config: CascadeBackendConfig | None = None,
+    *,
+    audio_queue: AudioQueue | None = None,
+    interlocutor: InterlocutorBackend | None = None,
+    interlocutor_languages: Iterable[str] = frozenset(),
+    cascade_backend: CascadeBackend | None = None,
+    whisper_client: httpx.Client | None = None,
+    voice_turn_client: httpx.Client | None = None,
+    qwentts_client: httpx.Client | None = None,
+    whisper_transport: httpx.BaseTransport | None = None,
+    voice_turn_transport: httpx.BaseTransport | None = None,
+    qwentts_transport: httpx.BaseTransport | None = None,
+    on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
+    **controller_kwargs: Any,
+) -> VoiceController:
+    """Build a ``VoiceController`` wired to the HTTP cascade (permanent D8 fallback)."""
+    cfg = config if config is not None else CascadeBackendConfig()
+    owns_cascade = cascade_backend is None
+    cascade = (
+        cascade_backend
+        if cascade_backend is not None
+        else build_cascade_backend(
+            cfg,
+            whisper_client=whisper_client,
+            voice_turn_client=voice_turn_client,
+            qwentts_client=qwentts_client,
+            whisper_transport=whisper_transport,
+            voice_turn_transport=voice_turn_transport,
+            qwentts_transport=qwentts_transport,
+            on_turn_metrics=on_turn_metrics,
+        )
+    )
+    queue = audio_queue if audio_queue is not None else InMemoryAudioQueue()
+    if "cascade_languages" not in controller_kwargs:
+        controller_kwargs["cascade_languages"] = cfg.cascade_languages
+    try:
+        return VoiceController(
+            cascade,
+            queue,
+            interlocutor,
+            interlocutor_languages=interlocutor_languages,
+            owns_cascade=owns_cascade,
+            **controller_kwargs,
+        )
+    except Exception:
+        if owns_cascade:
+            cascade.close()
+        raise
 
 
 if __name__ == "__main__":

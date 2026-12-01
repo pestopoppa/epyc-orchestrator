@@ -161,6 +161,7 @@ class VoiceController:
         context_manager: InterlocutorContextManager | None = None,
         barge_in_chain: BargeInCancellationChain | None = None,
         on_barge_in: Callable[[BargeInResult], None] | None = None,
+        owns_cascade: bool = False,
     ) -> None:
         if context_manager is not None and not isinstance(
             context_manager, InterlocutorContextManager
@@ -173,6 +174,7 @@ class VoiceController:
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
+        self._owns_cascade = bool(owns_cascade)
         self._interlocutor_languages = normalize_supported_languages(interlocutor_languages)
         self._cascade_languages = normalize_supported_languages(cascade_languages)
         self._health_tracker = health_tracker
@@ -330,7 +332,25 @@ class VoiceController:
                     if self._last_barge_in is not None
                     else None
                 ),
+                "cascade_telemetry": (
+                    self._cascade.telemetry()
+                    if callable(getattr(self._cascade, "telemetry", None))
+                    else None
+                ),
             }
+
+    def close(self) -> None:
+        """Close owned cascade backend resources idempotently."""
+        if self._owns_cascade:
+            close_fn = getattr(self._cascade, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> VoiceController:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def respond(self, turn: VoiceTurn) -> Iterator[VoiceEvent]:
         self._validate_turn(turn)
