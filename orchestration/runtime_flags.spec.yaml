@@ -267,6 +267,7 @@ flags:
   ure_uncertainty_shadow_log: baseline
   usage_root_capture: baseline
   user_modeling: baseline
+  v1_chat_routing_parity: baseline
   v1_client_session_guard: baseline
   v1_escalation: baseline
   v1_subagent_link: baseline

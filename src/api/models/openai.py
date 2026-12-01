@@ -173,11 +173,11 @@ class OpenAIChatRequest(BaseModel):
     x_max_escalation: str | None = Field(
         default=None,
         description="Requested escalation-tier cap. Values: 'A' (frontdoor only), 'B1' (coder), "
-        "'B2' (architect), 'C' (worker). METADATA ONLY on /v1 today: the value is recorded "
-        "in routing metadata and NOT enforced -- role/override resolution applies no "
-        "escalation cap. Escalation itself is governed by x_escalation (flag v1_escalation), "
-        "never by this field. Enforcement is HS-4 P4 work; until then this field does not "
-        "prevent anything.",
+        "'B2' (architect), 'C' (worker). METADATA ONLY on /v1 when v1_chat_routing_parity is "
+        "False (default): the value is recorded in routing metadata and NOT enforced -- "
+        "role/override resolution applies no escalation cap. Escalation itself is governed by "
+        "x_escalation (flag v1_escalation). When v1_chat_routing_parity (HS-4 P4) is enabled, "
+        "auto-routed roles and v1_escalation targets above the requested tier are capped.",
     )
     x_force_role: str | None = Field(
         default=None,

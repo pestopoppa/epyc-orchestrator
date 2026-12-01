@@ -23,6 +23,107 @@ from src.parallel_step_executor import compute_waves
 
 router = APIRouter()
 
+_FORBIDDEN_DELEGATION_ACTORS = frozenset({"task", "shell", "opencode_task", "bash"})
+_FORBIDDEN_DELEGATION_TOOLS = frozenset(
+    {
+        "task",
+        "bash",
+        "run_shell",
+        "shell",
+        "edit",
+        "edit_file",
+        "write",
+        "write_file",
+        "apply_patch",
+        "patch",
+        "delete_file",
+        "remove_file",
+        "rm",
+        "mkdir",
+    }
+)
+_READ_ONLY_EDIT_MODES = frozenset({"", "none", "read_only"})
+
+
+def _extract_tool_names(raw_tools: Any) -> list[str]:
+    if not isinstance(raw_tools, (list, tuple, set)):
+        return []
+    names: list[str] = []
+    for item in raw_tools:
+        if isinstance(item, str):
+            name = item.strip().lower()
+            if name:
+                names.append(name)
+        elif isinstance(item, dict):
+            fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+            raw_name = fn.get("name") or item.get("name") or ""
+            if isinstance(raw_name, str) and raw_name.strip():
+                names.append(raw_name.strip().lower())
+    return names
+
+
+def validate_delegation_boundary(task_ir: dict[str, Any]) -> None:
+    """Enforce HS-4 P4 delegation boundary: text/artifacts only, shell task denied, max_depth=1."""
+    if not isinstance(task_ir, dict):
+        raise ValueError("task_ir must be a JSON object")
+
+    if task_ir.get("shell_task") or task_ir.get("allow_shell_task"):
+        raise ValueError("shell 'task' tool is denied in orchestrator delegation")
+    if task_ir.get("workspace_writes") or task_ir.get("allow_workspace_writes"):
+        raise ValueError("delegated workers return text/artifacts only; workspace writes are denied")
+    if task_ir.get("task_root"):
+        raise ValueError("delegated workers return text/artifacts only; task_root workspace access is denied")
+    if str(task_ir.get("tool_mode") or "").strip().lower() == "client":
+        raise ValueError("delegated workers return text/artifacts only; client tool execution is denied")
+    edit_mode = task_ir.get("edit_mode")
+    if edit_mode is not None and str(edit_mode).strip().lower() not in _READ_ONLY_EDIT_MODES:
+        raise ValueError("delegated workers return text/artifacts only; mutating edit_mode is denied")
+
+    if task_ir.get("allow_subagent_recursion"):
+        raise ValueError("delegation max_depth must be 1 (nested delegation recursion is denied)")
+    max_depth = task_ir.get("max_depth", 1)
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth != 1:
+        raise ValueError("delegation max_depth must be 1 (nested delegation recursion is denied)")
+
+    for key in ("tools", "allowed_tools", "requested_tools", "tool_names"):
+        for tool_name in _extract_tool_names(task_ir.get(key)):
+            if tool_name in _FORBIDDEN_DELEGATION_TOOLS:
+                raise ValueError(
+                    f"tool {tool_name!r} is denied in orchestrator delegation "
+                    "(text/artifacts only; shell 'task' denied)"
+                )
+
+    plan = task_ir.get("plan")
+    steps = plan.get("steps", []) if isinstance(plan, dict) else []
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            actor = str(step.get("actor") or "").strip().lower()
+            if actor in _FORBIDDEN_DELEGATION_ACTORS:
+                raise ValueError(
+                    f"step actor {actor!r} is denied in orchestrator delegation "
+                    "(shell 'task' denied)"
+                )
+            if step.get("workspace_writes") or step.get("allow_workspace_writes"):
+                raise ValueError("step workspace writes are denied; delegated workers return text/artifacts only")
+            for key in ("tools", "allowed_tools", "requested_tools", "tool_names"):
+                for tool_name in _extract_tool_names(step.get(key)):
+                    if tool_name in _FORBIDDEN_DELEGATION_TOOLS:
+                        raise ValueError(
+                            f"step tool {tool_name!r} is denied in orchestrator delegation "
+                            "(text/artifacts only; shell 'task' denied)"
+                        )
+
+
+def _default_execution_contract() -> dict[str, Any]:
+    return {
+        "text_and_artifacts_only": True,
+        "workspace_writes_allowed": False,
+        "shell_task_denied": True,
+        "max_depth": 1,
+    }
+
 
 class DelegateRequest(BaseModel):
     """Request body for the delegate endpoint."""
@@ -48,6 +149,8 @@ class DelegateResponse(BaseModel):
     all_approved: bool
     elapsed_seconds: float
     delegation_events: list[dict[str, Any]] = Field(default_factory=list)
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    execution_contract: dict[str, Any] = Field(default_factory=_default_execution_contract)
 
 
 @router.post("/api/delegate", response_model=DelegateResponse)
@@ -67,6 +170,11 @@ async def delegate(
         )
 
     task_ir = request.task_ir
+    try:
+        validate_delegation_boundary(task_ir)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
     plan = task_ir.get("plan", {})
     steps = plan.get("steps", [])
 
@@ -117,6 +225,24 @@ async def delegate(
     result = await delegator.delegate(task_ir)
     elapsed = time.monotonic() - start
 
+    step_outputs_by_id = {
+        str(step.get("id", "")): list(step.get("outputs", []))
+        for step in steps
+        if isinstance(step, dict) and step.get("id")
+    }
+    artifacts = [
+        {
+            "subtask_id": sr.subtask_id,
+            "role": sr.role,
+            "kind": "text_artifact",
+            "declared_outputs": step_outputs_by_id.get(sr.subtask_id, []),
+            "content": sr.output[:2000],
+            "success": sr.success,
+        }
+        for sr in result.subtask_results
+        if sr.output
+    ]
+
     return DelegateResponse(
         task_id=result.task_id,
         objective=result.objective,
@@ -135,4 +261,5 @@ async def delegate(
         all_approved=result.all_approved,
         elapsed_seconds=round(elapsed, 2),
         delegation_events=result.delegation_events,
+        artifacts=artifacts,
     )

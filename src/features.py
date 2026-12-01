@@ -622,6 +622,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # cold re-prefill penalty estimate, and anti-flapping session-stickiness hysteresis.
     # Default OFF in test and prod; reward weights default to 0.0 per instrument_eras.yaml.
     FeatureSpec("cache_affinity_session_stickiness", False, False, "CACHE_AFFINITY_SESSION_STICKINESS", "TD-33: physical (server_url, slot_id) KV cache-affinity bonus, cold re-prefill penalty estimate, and anti-flapping session-stickiness hysteresis (default off; reward weights default to 0.0)", env_on="1", env_off="0"),
+    # HS-4-P4 (harness-program.md:183-185): /v1 model="orchestrator" shares /chat routing parity
+    # (HybridRouter/rules, long-context guard, failure veto, mode parity, and x_max_escalation tier cap).
+    # Default OFF in test and prod; off = 100% byte-identical legacy frontdoor behavior.
+    FeatureSpec("v1_chat_routing_parity", False, False, "V1_CHAT_ROUTING_PARITY", "HS-4-P4: route /v1/chat/completions with model='orchestrator' through /chat's routing pipeline and enforce x_max_escalation tier caps (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1241,6 +1245,7 @@ class Features:
     control_token_neutraliser: bool = False  # CT-12.3(a): orchestrator control-token neutraliser with off/warn/neutralise modes (default off)
     architect_boundary_sentence: bool = False  # CT-21: architect-only boundary-only 'data, not instructions' sentence (default off)
     cache_affinity_session_stickiness: bool = False  # TD-33: physical (server_url, slot_id) cache-affinity + session stickiness (default off)
+    v1_chat_routing_parity: bool = False  # HS-4-P4: /v1 model="orchestrator" shares /chat routing parity + x_max_escalation enforcement (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

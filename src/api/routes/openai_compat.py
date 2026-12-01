@@ -1361,6 +1361,7 @@ def _plan_escalation(
     flag_on: bool,
     image_input: bool,
     request_keys: dict[str, Any],
+    max_escalation: str | None = None,
 ) -> V1EscalationPlan | None:
     """TE-1 / HG-5: None unless escalation or H3 override/safety context was sent."""
     override_requested = normalize_escalation_override(
@@ -1386,6 +1387,15 @@ def _plan_escalation(
     )
     if plan is not None:
         plan.base_trace_keys = dict(request_keys)
+        if max_escalation is not None and plan.enabled and plan.mandatory_escalation_reason is None:
+            from src.api.routes.v1_routing_parity import escalation_target_exceeds_max_escalation
+
+            if escalation_target_exceeds_max_escalation(plan.quality_escalation_role, max_escalation):
+                plan.enabled = False
+                plan.disabled_reason = f"max_escalation_cap:{max_escalation}"
+                if plan.override_requested == "force":
+                    plan.override_applied = False
+                    plan.override_refused_reason = plan.disabled_reason
     return plan
 
 
@@ -1795,34 +1805,12 @@ async def openai_chat_completions(
     )
     context = "\n\n".join(context_parts) if context_parts else None
 
-    # Map model to role — x_force_role > x_force_model (deprecated alias) >
-    # x_orchestrator_role > model field. Overrides are validated (422) in
-    # _resolve_role_override; the `model` field keeps its own alias handling.
-    role = _resolve_role_override(request)
-    if role is None:
-        if request.model in FRONTDOOR_MODEL_ALIASES:
-            role = Role.FRONTDOOR
-        else:
-            role = normalize_ingress_role(request.model)
-
-    # Parked role (GPU lent to AutoKernel, src/runtime/gpu_window.py): an explicit
-    # 503 role_parked (app-level handler) before any work, and a preempt request
-    # so this real request starts the drain. Not parked = one cached stat.
-    from src.runtime import gpu_window
-
-    gpu_window.refuse_if_parked(
-        _role_name(role),
-        request_id=http_request.headers.get("x-request-id"),
-        caller={"source": "v1_chat_completions", "role": _role_name(role)},
-    )
-
     # Escalation cap and REPL disable flags — pass through to metadata
     max_escalation = request.x_max_escalation
     disable_repl = request.x_disable_repl
     sampling_kwargs = _sampling_kwargs(request)
 
-    # HS-4 P0.2 typed keys; HS-4 P0.1 client-executed tool mode. Routing above
-    # is shared: client mode changes WHO executes tools, never which role runs.
+    # HS-4 P0.2 typed keys; HS-4 P0.1 client-executed tool mode.
     request_keys: dict[str, Any] = _request_keys(request)
     client_mode = request.x_tool_mode == "client"
     # HS-19a stage 1: record-only parent link (None while the flag is off).
@@ -1844,13 +1832,6 @@ async def openai_chat_completions(
 
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
     created = int(time.time())
-    if subagent_link is not None:
-        log_subagent_link(
-            getattr(state, "progress_logger", None),
-            subagent_link,
-            chat_id=chat_id,
-            user_id=request.x_user_id,
-        )
 
     # Determine if we should use real inference
     # Real mode requires: registry loaded AND mock_mode disabled via env
@@ -1861,6 +1842,71 @@ async def openai_chat_completions(
     use_real_mode = (
         state.registry is not None and not f.mock_mode  # Respect mock_mode feature flag
     )
+    parity_on = bool(getattr(f, "v1_chat_routing_parity", False))
+    parity_decision = None
+
+    # Map model to role — x_force_role > x_force_model (deprecated alias) >
+    # x_orchestrator_role > model field. Overrides are validated (422) in
+    # _resolve_role_override; the `model` field keeps its own alias handling.
+    role = _resolve_role_override(request)
+    if parity_on and request.x_max_escalation is not None:
+        from src.api.routes.v1_routing_parity import validate_max_escalation
+
+        validate_max_escalation(request.x_max_escalation)
+
+    if role is None:
+        if parity_on and request.model == "orchestrator":
+            from src.api.routes.v1_routing_parity import resolve_v1_chat_parity_route
+            from src.backends.prompt_layout import normalize_source
+
+            history_only_parts = _context_parts_from_history(
+                history_messages_dicts,
+                None,
+                None,
+            )
+            history_context = "\n\n".join(history_only_parts)
+            has_repl_tools = bool(
+                _format_native_tools_for_repl(request.tools, request.tool_choice)
+            )
+            parity_decision = await resolve_v1_chat_parity_route(
+                request=request,
+                prompt=prompt,
+                history_context=history_context,
+                image_base64=prompt_parts.image_base64,
+                use_real_mode=use_real_mode,
+                client_mode=client_mode,
+                has_repl_tools=has_repl_tools,
+                chat_id=chat_id,
+                state=state,
+                x_request_source=normalize_source(
+                    http_request.headers.get("x-request-source")
+                ),
+            )
+            role = parity_decision.role
+            disable_repl = parity_decision.disable_repl
+        elif request.model in FRONTDOOR_MODEL_ALIASES:
+            role = Role.FRONTDOOR
+        else:
+            role = normalize_ingress_role(request.model)
+
+    # Parked role (GPU lent to AutoKernel, src/runtime/gpu_window.py): an explicit
+    # 503 role_parked (app-level handler) before any work, and a preempt request
+    # so this real request starts the drain. Not parked = one cached stat.
+    from src.runtime import gpu_window
+
+    gpu_window.refuse_if_parked(
+        _role_name(role),
+        request_id=http_request.headers.get("x-request-id"),
+        caller={"source": "v1_chat_completions", "role": _role_name(role)},
+    )
+
+    if subagent_link is not None:
+        log_subagent_link(
+            getattr(state, "progress_logger", None),
+            subagent_link,
+            chat_id=chat_id,
+            user_id=request.x_user_id,
+        )
     # HS-TD-1: Pre-dispatch closed-set risk/intent classification (non-gating, default off).
     predispatch_telemetry: dict[str, Any] | None = None
     if bool(getattr(f, "predispatch_risk_classifier", False)):
@@ -2003,6 +2049,7 @@ async def openai_chat_completions(
         flag_on=bool(getattr(f, "v1_escalation", False)),
         image_input=bool(prompt_parts.image_base64),
         request_keys=request_keys,
+        max_escalation=max_escalation if parity_on else None,
     )
 
     # Build real primitives with server_urls (matching /chat endpoint pattern)
@@ -2741,6 +2788,8 @@ async def openai_chat_completions(
                     meta["predispatch_classification"] = predispatch_telemetry
                 if stream_self_check is not None:
                     meta["self_check"] = stream_self_check
+                if parity_decision is not None:
+                    meta.update(parity_decision.metadata())
                 _apply_request_key_metadata(meta, request_keys)
                 final_chunk["x_orchestrator_metadata"] = meta
             yield f"data: {json.dumps(final_chunk)}\n\n"
@@ -3159,6 +3208,8 @@ async def openai_chat_completions(
                 response_meta["predispatch_classification"] = predispatch_telemetry
             if nonstream_self_check is not None:
                 response_meta["self_check"] = nonstream_self_check
+            if parity_decision is not None:
+                response_meta.update(parity_decision.metadata())
             _apply_request_key_metadata(response_meta, request_keys)
         else:
             response_meta = None

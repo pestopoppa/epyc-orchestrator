@@ -29,6 +29,7 @@ import logging
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp import Context
@@ -420,12 +421,11 @@ def _post_chat(payload: dict) -> dict:
         return {"error": f"Invalid JSON response: {exc}"}
 
 
-async def _post_chat_async(payload: dict) -> dict:
-    """POST asynchronously so cancellation closes the request and its socket."""
+async def _post_json_async(endpoint: str, payload: dict, *, timeout_s: int = 120) -> dict:
+    """POST JSON asynchronously so cancellation closes the request and its socket."""
     import httpx
 
-    url = f"{_get_api_url()}/chat"
-    timeout_s = payload.get("timeout_s", 120)
+    url = f"{_get_api_url()}{endpoint}"
     try:
         async with httpx.AsyncClient(timeout=timeout_s + 5) as client:
             response = await client.post(url, json=payload)
@@ -434,18 +434,42 @@ async def _post_chat_async(payload: dict) -> dict:
     except httpx.TimeoutException:
         return {"error": f"Request timed out after {timeout_s}s"}
     except httpx.HTTPStatusError as exc:
-        return {"error": f"Orchestrator returned HTTP {exc.response.status_code}"}
+        detail = ""
+        try:
+            body = exc.response.json()
+            if isinstance(body, dict) and body.get("detail"):
+                detail = f": {body['detail']}"
+        except Exception:
+            pass
+        return {"error": f"Orchestrator returned HTTP {exc.response.status_code}{detail}"}
     except httpx.RequestError as exc:
         return {"error": f"Orchestrator not reachable at {url}: {exc}"}
     except json.JSONDecodeError as exc:
         return {"error": f"Invalid JSON response: {exc}"}
 
 
-async def _await_chat_request(payload: dict, ctx: Context | None) -> dict:
+async def _post_chat_async(payload: dict) -> dict:
+    """POST asynchronously so cancellation closes the request and its socket."""
+    return await _post_json_async(
+        "/chat", payload, timeout_s=int(payload.get("timeout_s", 120))
+    )
+
+
+async def _post_delegate_async(payload: dict, *, timeout_s: int = 120) -> dict:
+    """POST a TaskIR delegation request to /api/delegate."""
+    return await _post_json_async("/api/delegate", payload, timeout_s=timeout_s)
+
+
+async def _await_async_request(
+    coro,
+    *,
+    timeout_s: int,
+    ctx: Context | None,
+    progress_message: str,
+) -> dict:
     """Keep a single cancellable HTTP task and report progress while it runs."""
-    request_task = asyncio.create_task(_post_chat_async(payload))
+    request_task = asyncio.create_task(coro)
     started = time.monotonic()
-    timeout_s = payload.get("timeout_s", 120)
     progress_total = timeout_s + 5
     try:
         while True:
@@ -456,9 +480,7 @@ async def _await_chat_request(payload: dict, ctx: Context | None) -> dict:
                 return request_task.result()
             if ctx is not None:
                 elapsed = min(time.monotonic() - started, progress_total)
-                await ctx.report_progress(
-                    elapsed, progress_total, "Orchestrator request is running"
-                )
+                await ctx.report_progress(elapsed, progress_total, progress_message)
     finally:
         if not request_task.done():
             request_task.cancel()
@@ -466,6 +488,29 @@ async def _await_chat_request(payload: dict, ctx: Context | None) -> dict:
                 await request_task
             except asyncio.CancelledError:
                 pass
+
+
+async def _await_chat_request(payload: dict, ctx: Context | None) -> dict:
+    """Keep a single cancellable /chat HTTP task and report progress while it runs."""
+    timeout_s = payload.get("timeout_s", 120)
+    return await _await_async_request(
+        _post_chat_async(payload),
+        timeout_s=timeout_s,
+        ctx=ctx,
+        progress_message="Orchestrator request is running",
+    )
+
+
+async def _await_delegate_request(
+    payload: dict, *, timeout_s: int, ctx: Context | None
+) -> dict:
+    """Keep a single cancellable /api/delegate HTTP task and report progress."""
+    return await _await_async_request(
+        _post_delegate_async(payload, timeout_s=timeout_s),
+        timeout_s=timeout_s,
+        ctx=ctx,
+        progress_message="Orchestrator delegation is running",
+    )
 
 
 def _format_chat_response(resp: dict) -> str:
@@ -628,6 +673,162 @@ def orchestrator_route_explain(
         lines.append(f"  Delegation: {'success' if delegation else 'no'}")
 
     return "\n".join(lines)
+
+
+def _format_delegate_response(resp: dict) -> str:
+    """Format a DelegateResponse dict into a text/artifacts-only MCP tool result."""
+    if "error" in resp:
+        return f"Error: {resp['error']}"
+
+    lines = []
+    aggregated = str(resp.get("aggregated_output") or "").strip()
+    if aggregated:
+        lines.append(aggregated)
+
+    artifacts = resp.get("artifacts") or []
+    subtask_results = resp.get("subtask_results") or []
+    if artifacts:
+        lines.append("\n[Artifacts]")
+        for art in artifacts:
+            sid = art.get("subtask_id", "?")
+            role = art.get("role", "?")
+            kind = art.get("kind", "text_artifact")
+            content = str(art.get("content") or "").strip()
+            lines.append(f"- {sid} ({role}, {kind}): {content}")
+    elif subtask_results:
+        lines.append("\n[Subtasks]")
+        for sr in subtask_results:
+            sid = sr.get("subtask_id", "?")
+            role = sr.get("role", "?")
+            status = "ok" if sr.get("success") else f"err={sr.get('error') or 'failed'}"
+            output = str(sr.get("output") or "").strip()
+            lines.append(f"- {sid} ({role}, {status}): {output}")
+
+    waves = resp.get("waves") or []
+    task_id = resp.get("task_id", "")
+    all_approved = resp.get("all_approved")
+    elapsed = resp.get("elapsed_seconds")
+    meta_parts = []
+    if task_id:
+        meta_parts.append(f"task_id={task_id}")
+    if waves:
+        meta_parts.append(f"waves={len(waves)}")
+    if all_approved is not None:
+        meta_parts.append(f"all_approved={bool(all_approved)}")
+    if elapsed is not None:
+        meta_parts.append(f"elapsed={elapsed}s")
+    meta_parts.append("contract=text_artifacts_only")
+    meta_parts.append("shell_task=denied")
+    meta_parts.append("max_depth=1")
+    lines.append(f"\n[Delegation: {', '.join(meta_parts)}]")
+    return "\n".join(lines) if lines else "(empty delegation response)"
+
+
+@mcp.tool()
+async def orchestrator_delegate(
+    objective: str,
+    steps: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
+    max_depth: int = 1,
+    timeout_s: int = 120,
+    session_id: str = "",
+    ctx: Context | None = None,
+) -> str:
+    """Delegate a structured task to /api/delegate returning text and artifacts only.
+
+    Workspace writes and the shell ``task`` tool remain denied; nested delegation
+    is bounded to ``max_depth=1``.
+
+    Args:
+        objective: High-level task objective to delegate.
+        steps: Optional TaskIR plan steps (defaults to a single worker step).
+        dry_run: When True, return the computed wave plan without running inference.
+        max_depth: Maximum delegation recursion depth (must be 1).
+        timeout_s: Request timeout in seconds (1..120).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+        ctx: MCP request context used for progress notifications.
+
+    Returns:
+        Delegated text and artifact results with delegation metadata.
+    """
+    if not _is_mcp_chat_enabled():
+        return "CC Local integration disabled. Set ORCHESTRATOR_CLAUDE_CODE_MCP_CHAT=1 to enable."
+
+    if not isinstance(objective, str) or not objective.strip():
+        return "Error: objective must be a non-empty string"
+
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, int)
+        or not 1 <= timeout_s <= _MAX_MCP_CHAT_TIMEOUT_S
+    ):
+        return f"Error: timeout_s must be an integer from 1 to {_MAX_MCP_CHAT_TIMEOUT_S} seconds"
+
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth != 1:
+        return "Error: max_depth must be 1 (nested delegation recursion is denied)"
+
+    clean_objective = objective.strip()
+    if steps is None:
+        normalized_steps = [
+            {
+                "id": "S1",
+                "action": clean_objective,
+                "actor": "worker",
+                "outputs": ["result"],
+            }
+        ]
+    else:
+        if not isinstance(steps, list) or len(steps) == 0:
+            return "Error: steps must be a non-empty list when provided"
+        normalized_steps = []
+        for idx, raw_step in enumerate(steps, start=1):
+            if not isinstance(raw_step, dict):
+                return f"Error: step #{idx} must be an object"
+            step = dict(raw_step)
+            if not str(step.get("id") or "").strip():
+                step["id"] = f"S{idx}"
+            if not str(step.get("action") or "").strip():
+                desc = str(step.get("description") or "").strip()
+                if not desc:
+                    return f"Error: step {step['id']} requires a non-empty 'action'"
+                step["action"] = desc
+            if not str(step.get("actor") or "").strip():
+                step["actor"] = "worker"
+            normalized_steps.append(step)
+
+    task_ir: dict[str, Any] = {
+        "objective": clean_objective,
+        "plan": {"steps": normalized_steps},
+        "constraints": [
+            "text_and_artifacts_only",
+            "no_workspace_writes",
+            "shell_task_denied",
+            f"max_depth={max_depth}",
+        ],
+        "max_depth": max_depth,
+    }
+    if session_id:
+        task_ir["session_id"] = session_id
+
+    from src.api.routes.delegate import validate_delegation_boundary
+
+    try:
+        validate_delegation_boundary(task_ir)
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    payload = {"task_ir": task_ir, "dry_run": bool(dry_run)}
+    if ctx is not None:
+        progress_total = timeout_s + 5
+        await ctx.report_progress(0, progress_total, "Submitting delegation to the orchestrator")
+    try:
+        async with asyncio.timeout(timeout_s + 5):
+            resp = await _await_delegate_request(payload, timeout_s=timeout_s, ctx=ctx)
+    except TimeoutError:
+        resp = {"error": f"Request timed out after {timeout_s}s"}
+    if ctx is not None:
+        await ctx.report_progress(progress_total, progress_total, "Orchestrator delegation finished")
+    return _format_delegate_response(resp)
 
 
 if __name__ == "__main__":
