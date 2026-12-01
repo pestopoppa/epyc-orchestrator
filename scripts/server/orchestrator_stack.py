@@ -2081,6 +2081,16 @@ def thinkprm_owned_t2_verifier(
     return OwnedT2Verifier(generation_proc, config=config, receipt_path=receipt_path)
 
 
+def _rotate_log_before_launch(log_file: Path) -> None:
+    """Archive a non-empty prior server log before reopening it (W-32, fail-open)."""
+    try:
+        from scripts.server.llama_log_retention import rotate_before_launch
+
+        rotate_before_launch(log_file)
+    except Exception as exc:
+        print(f"    [WARN] Failed to rotate log {log_file}: {exc}")
+
+
 @_refuse_on_artifact_integrity_error
 def start_server(
     port: int,
@@ -2195,6 +2205,7 @@ def start_server(
         except Exception as exc:
             print(f"    [WARN] Failed to write llama fleet marker for port {port}: {exc}")
 
+        _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
             env = build_launch_env(source_role, os.environ.copy())
             # No binary override on this branch either; strip ambient GGML_* like every
@@ -2272,6 +2283,7 @@ def start_server(
         except Exception as exc:
             print(f"    [WARN] Failed to write llama fleet marker for port {port}: {exc}")
 
+        _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
             env = build_launch_env(source_role, os.environ.copy())
             # HIP tree binary + LD paths come from the tenant's compiled priors
@@ -2357,6 +2369,7 @@ def start_server(
         except Exception as exc:
             print(f"    [WARN] Failed to write llama fleet marker for port {port}: {exc}")
 
+        _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
             env = build_launch_env(roles[0], os.environ.copy())
             _apply_runtime_requirements_env(
@@ -2429,6 +2442,7 @@ def start_server(
         except Exception as exc:
             print(f"    [WARN] Failed to write llama fleet marker for port {port}: {exc}")
 
+        _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
             env = build_launch_env(roles[0], os.environ.copy())
             # The embedding branch has no binary override, so it used to pass ambient GGML_*
@@ -2512,6 +2526,7 @@ def start_server(
             print(f"    Binary override: {binary_override}")
         print(f"    Command: {' '.join(cmd[:6])}...")
 
+        _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
             # Worker pool roles map their worker_type to the canonical "worker" role for env.
             env = build_launch_env("worker", os.environ.copy())
@@ -2629,6 +2644,7 @@ def start_server(
         print(f"    [numa-pre-evict] {'[OK]' if _ok else '[WARN]'} {_msg}")
 
     # Start process — taskset CPU-pinned per NUMA config + canonical OMP env + per-role GGML
+    _rotate_log_before_launch(log_file)
     with open(log_file, "a") as log:
         env = build_launch_env(primary_role, os.environ.copy())
         binary_override, ld_paths = _stack_prior_runtime_overrides(primary_role)
