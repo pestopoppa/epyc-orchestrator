@@ -20,13 +20,19 @@ from src import cli_orch
 from src.api.routes import health as health_route
 from src.registry import registry_validator as rv
 from src.registry.drafter_selection import (
+    DRAFTER_FIELDS,
     audit_legacy_drafter_fields,
+    check_lean,
     check_legacy_drafter_conflicts,
+    load_drafter_selection,
+    resolve,
 )
+from src.registry.registry_compiler import active_roles_from_launch_meta, compile_lean
 from src.registry.registry_loader import RegistryLoader
 from src.registry.stack_priors import (
     _serving_record,
     _stack_manifest_info,
+    compile_stack_priors,
     live_stack_default_launch_role_records,
     live_stack_role_records,
     live_stack_slot_query_ports,
@@ -394,14 +400,197 @@ def test_live_lean_registry_passes_validation_and_audit_has_zero_conflicts() -> 
     report_b = audit_legacy_drafter_fields(lean, topology_path=LIVE_TOPOLOGY_PATH)
     assert report_a == report_b
     assert report_a["summary"]["conflicts_count"] == 0
-    assert report_a["roles"]["qwen38_27b_q8_local"]["classification"] == "modern_drafters_owner"
-    assert report_a["server_mode"]["architect_critic"]["classification"] == "modern_projected"
+    assert report_a["summary"]["legacy_hand_carried_servers"] == 0
+    assert report_a["summary"]["legacy_hand_carried_roles"] == 0
+    assert report_a["summary"]["deprecated_legacy_roles"] == 0
+    assert report_a["summary"]["modern_drafters_models"] == 3
+    assert report_a["summary"]["projected_servers"] == 6
+    for owner in (
+        "qwen38_27b_q8_local",
+        "qwen38_flash_next_ud_iq4xs_local",
+        "qwen36_35b_a3b_mtp_q8_local",
+    ):
+        assert report_a["roles"][owner]["classification"] == "modern_drafters_owner"
+    for projected_server in (
+        "architect_critic",
+        "architect_general",
+        "coder_escalation",
+        "frontdoor",
+        "ingest_long_context",
+        "worker",
+    ):
+        assert report_a["server_mode"][projected_server]["classification"] == "modern_projected"
     # Frontdoor aliases must no longer carry stale draft_qwen25 / draft_qwen3_coder_0_75b fields
-    for alias in ("worker_math", "toolrunner", "worker_general"):
+    for alias in ("worker_math", "toolrunner", "worker_general", "worker_summarize"):
         acc = lean["roles"][alias]["acceleration"]
         assert "draft_role" not in acc
         assert acc["inherits_spec_from"] == "frontdoor"
         assert acc["draft_max"] == 4 and acc["k"] == 4
+        assert acc["drafter_selection"]["drafter"] == "mtp"
+        assert acc["drafter_selection"]["inherited_by"] == alias
+
+
+def test_draft_sel_2_zero_legacy_warnings_and_topology_selection(tmp_path: Path) -> None:
+    """Master view extracted from live lean compiles with 0 LEGACY drafter warnings."""
+    from scripts.server.stack_manifest import ROLE_LAUNCH_META
+
+    lean = yaml.safe_load(LIVE_REGISTRY_PATH.read_text(encoding="utf-8"))
+    topology = yaml.safe_load(LIVE_TOPOLOGY_PATH.read_text(encoding="utf-8"))
+    selection = load_drafter_selection(LIVE_TOPOLOGY_PATH)
+    assert selection == {
+        "architect_critic": "dflash2",
+        "architect_general": "mtp",
+        "frontdoor": "mtp",
+    }
+    assert "spec_overrides" not in (topology.get("numa_config") or {}).get("architect_general", {})
+    assert check_lean(lean, selection) == []
+
+    # Reconstruct pre-projection master view (same stripping contract as autokernel_enrollment).
+    master = copy.deepcopy(lean)
+    for section in ("server_mode", "roles"):
+        for row in (master.get(section) or {}).values():
+            accel = row.get("acceleration") if isinstance(row, dict) else None
+            if not isinstance(accel, dict) or "drafter_selection" not in accel:
+                continue
+            launching = "inherited_by" not in accel["drafter_selection"]
+            for key in (*DRAFTER_FIELDS, "drafter_selection", "inherits_spec_from"):
+                accel.pop(key, None)
+            if section == "server_mode" and launching:
+                row.pop("draft_model", None)
+
+    active = active_roles_from_launch_meta(ROLE_LAUNCH_META)
+    res = resolve(master, active, selection)
+    assert res.errors == []
+    assert res.warnings == []
+    assert [w for w in res.warnings if "LEGACY drafter" in w] == []
+    assert res.selected == {
+        "architect_critic": {
+            "model_role": "qwen38_27b_q8_local",
+            "drafter": "dflash2",
+            "source": "stack_topology.drafter_selection",
+        },
+        "architect_general": {
+            "model_role": "qwen38_flash_next_ud_iq4xs_local",
+            "drafter": "mtp",
+            "source": "stack_topology.drafter_selection",
+        },
+        "frontdoor": {
+            "model_role": "qwen36_35b_a3b_mtp_q8_local",
+            "drafter": "mtp",
+            "source": "stack_topology.drafter_selection",
+        },
+    }
+    master_path = _write_yaml(tmp_path / "master.yaml", master)
+    compiled = compile_lean(master_path, active, LIVE_TOPOLOGY_PATH)
+    assert compiled["server_mode"] == lean["server_mode"]
+
+
+def test_draft_sel_2_launch_argv_parity_for_migrated_servers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Migrated drafters: declarations produce exact launch-argv parity for
+    architect_general, frontdoor, and worker/worker_general without mutating stack_priors.yaml.
+    """
+    from scripts.server import orchestrator_stack as oss
+
+    live_priors_path = REPO_ROOT / "orchestration" / "derived" / "stack_priors.yaml"
+    live_priors = yaml.safe_load(live_priors_path.read_text(encoding="utf-8"))
+    reg = RegistryLoader(LIVE_REGISTRY_PATH, validate_paths=False)
+
+    def _spec_flags(cmd: list[str]) -> dict[str, str | None]:
+        def _val(flag: str) -> str | None:
+            if flag not in cmd:
+                return None
+            idx = cmd.index(flag)
+            return cmd[idx + 1] if idx + 1 < len(cmd) else None
+
+        return {
+            "spec_type": _val("--spec-type"),
+            "draft_model": _val("-md"),
+            "draft_n_max": _val("--spec-draft-n-max"),
+            "draft_p_min": _val("--draft-p-min"),
+        }
+
+    baseline_cmds = {
+        "architect_general": oss.build_server_command(
+            reg.get_role("architect_general"), 8074, numa_instance=0, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8070": oss.build_server_command(
+            reg.get_role("frontdoor"), 8070, numa_instance=0, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8080": oss.build_server_command(
+            reg.get_role("frontdoor"), 8080, numa_instance=1, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8180": oss.build_server_command(
+            reg.get_role("frontdoor"), 8180, numa_instance=2, prepare_runtime_dirs=False
+        ),
+        "worker_general": oss.build_server_command(
+            reg.get_role("worker_general"), 8070, numa_instance=0, prepare_runtime_dirs=False
+        ),
+    }
+
+    assert _spec_flags(baseline_cmds["architect_general"]) == {
+        "spec_type": "draft-mtp",
+        "draft_model": "/mnt/raid0/llm/models/unsloth/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        "draft_n_max": "4",
+        "draft_p_min": "0.5",
+    }
+    for fd_key in ("frontdoor_8070", "frontdoor_8080", "frontdoor_8180"):
+        assert _spec_flags(baseline_cmds[fd_key]) == {
+            "spec_type": "draft-mtp",
+            "draft_model": None,  # self-draft MTP shares -m path; -md suppressed
+            "draft_n_max": "4",
+            "draft_p_min": "0.75",
+        }
+    assert _spec_flags(baseline_cmds["worker_general"]) == {
+        "spec_type": None,
+        "draft_model": None,
+        "draft_n_max": None,
+        "draft_p_min": None,
+    }
+
+    # Recompile stack_priors into tmp_path from migrated registry + descriptors and verify parity.
+    compiled_priors = compile_stack_priors(
+        registry_path=LIVE_REGISTRY_PATH,
+        descriptor_path=REPO_ROOT / "orchestration" / "model_descriptors.yaml",
+        allow_incomplete=True,
+        check_duration_baselines=False,
+    )
+    for role in (
+        "architect_general",
+        "frontdoor",
+        "worker",
+        "worker_general",
+        "worker_math",
+        "toolrunner",
+        "worker_summarize",
+    ):
+        assert (
+            compiled_priors["roles"][role]["serving"]["launch"]["runtime"]["flags"]["spec"]
+            == live_priors["roles"][role]["serving"]["launch"]["runtime"]["flags"]["spec"]
+        ), role
+    assert compiled_priors["roles"]["worker"]["serving"]["launch"]["primary_roles"] == ["frontdoor"]
+
+    temp_priors_path = _write_yaml(tmp_path / "stack_priors.yaml", compiled_priors)
+    monkeypatch.setattr(oss, "STACK_PRIORS_PATH", temp_priors_path)
+    migrated_cmds = {
+        "architect_general": oss.build_server_command(
+            reg.get_role("architect_general"), 8074, numa_instance=0, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8070": oss.build_server_command(
+            reg.get_role("frontdoor"), 8070, numa_instance=0, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8080": oss.build_server_command(
+            reg.get_role("frontdoor"), 8080, numa_instance=1, prepare_runtime_dirs=False
+        ),
+        "frontdoor_8180": oss.build_server_command(
+            reg.get_role("frontdoor"), 8180, numa_instance=2, prepare_runtime_dirs=False
+        ),
+        "worker_general": oss.build_server_command(
+            reg.get_role("worker_general"), 8070, numa_instance=0, prepare_runtime_dirs=False
+        ),
+    }
+    assert migrated_cmds == baseline_cmds
 
 
 def _base_legacy_registry() -> dict:

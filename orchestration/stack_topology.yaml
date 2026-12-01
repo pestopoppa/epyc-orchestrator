@@ -74,6 +74,13 @@ drafter_selection:
   # (2026-11-24; the AutoKernel identity recipe ...-dflash2-np4.json is NOT the served shape):
   # epyc-inference-research/artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
   architect_critic: dflash2
+  # Qwen3.8-Flash-Next UD-IQ4_XS on :8074 (CPU). Shared-Q8_0 MTP sidecar head
+  # (roles.qwen38_flash_next_ud_iq4xs_local.drafters.mtp).
+  architect_general: mtp
+  # Qwen3.6-35B-A3B-MTP-Q8_0 on :8070/:8080/:8180 (CPU). Self-drafting MTP
+  # (roles.qwen36_35b_a3b_mtp_q8_local.drafters.mtp). Never list `worker` here
+  # because `worker` is an alias on `frontdoor`.
+  frontdoor: mtp
 
 # =============================================================================
 # PER-ROLE NUMA WIRING — "which CPUs and how many threads each role gets"
@@ -262,10 +269,9 @@ numa_config:
     mlock: true
     numa_pre_evict_gib: 40   # INF-70/C7 CPU role: force even interleave (see header)
     numactl_policy: interleave=all   # wraps launch with `numactl --interleave=all --`
-    # 2026-06-26 v6 cutover: draft_max 24->4. The 24 was sweep-verified for the OLD Qwen3.5-0.8B
-    # EXTERNAL draft; the critic uses NEXTN self-draft (draft-mtp), whose bench-optimal
-    # n-max is 4 (the +58-89% session bench). 24 over-drafts the NEXTN head (~25% accept, wasteful).
-    spec_overrides: {draft_max: 4, p_split: 0}
+    # spec_overrides {draft_max: 4, p_split: 0} retired (DRAFT-SEL-2): folded into
+    # roles.qwen38_flash_next_ud_iq4xs_local.drafters.mtp.draft_max (4) and selected via
+    # drafter_selection.architect_general: mtp above.
     # ⚠ This single full instance spans ALL FOUR CPU regions, so while it runs it
     # serializes the whole CPU NUMA topology (see the region-lock note above).
     # That is a ROUTING-FREQUENCY cost, not a residency cost — which is why the

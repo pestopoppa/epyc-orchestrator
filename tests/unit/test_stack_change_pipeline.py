@@ -1023,7 +1023,8 @@ def test_lean_check_judges_committed_content_not_the_gitignored_cache_key(tmp_pa
     master = _registry(tmp_path / "master" / "model_registry.yaml")
     lean = tmp_path / "orchestration" / "model_registry.yaml"
     roles = {"frontdoor"}
-    _write_yaml(lean, compile_lean(master, roles))
+    topology = tmp_path / "orchestration" / "stack_topology.yaml"
+    _write_yaml(lean, compile_lean(master, roles, topology_path=topology))
     config = StackChangePipelineConfig(
         mode="check", repo_root=tmp_path, lean_registry=lean, research_registry=master, roles=roles
     )

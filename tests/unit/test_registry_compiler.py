@@ -87,6 +87,8 @@ def test_compile_lean_keeps_alias_records_when_active_roles_include_aliases(
     }
     master_path = tmp_path / "model_registry.yaml"
     master_path.write_text(yaml.safe_dump(master), encoding="utf-8")
+    topology_path = tmp_path / "stack_topology.yaml"
+    topology_path.write_text("{}\n", encoding="utf-8")
 
     active = active_roles_from_launch_meta(
         {
@@ -95,7 +97,7 @@ def test_compile_lean_keeps_alias_records_when_active_roles_include_aliases(
             }
         }
     )
-    lean = compile_lean(master_path, active)
+    lean = compile_lean(master_path, active, topology_path=topology_path)
 
     assert set(lean["server_mode"]) == {
         "frontdoor",

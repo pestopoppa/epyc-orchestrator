@@ -114,27 +114,33 @@ class TestLaunchMetaContract:
 # Stage 2: lean registry projection
 # ---------------------------------------------------------------------------
 class TestLeanCompile:
-    def _write_master(self, tmp_path: Path) -> Path:
+    def _write_master(self, tmp_path: Path) -> tuple[Path, Path]:
         master = tmp_path / "master.yaml"
         master.write_text(yaml.safe_dump(FIXTURE_MASTER), encoding="utf-8")
-        return master
+        topology = tmp_path / "stack_topology.yaml"
+        topology.write_text("{}\n", encoding="utf-8")
+        return master, topology
 
     def test_key_absent_lean_is_byte_identical_to_pre_contract(self, tmp_path):
-        master = self._write_master(tmp_path)
+        master, topology = self._write_master(tmp_path)
         active = active_roles_from_launch_meta(LANE_META_WITHOUT_KEY)
-        lean = compile_lean(master, active)
+        lean = compile_lean(master, active, topology_path=topology)
         # Pre-contract semantics reproduced inline: launcher_only skipped,
         # aliases included — no tenant additions.
         legacy_active = {"frontdoor"}
-        legacy = compile_lean(master, legacy_active)
+        legacy = compile_lean(master, legacy_active, topology_path=topology)
         assert yaml.safe_dump(lean, sort_keys=True) == yaml.safe_dump(
             legacy, sort_keys=True
         )
         assert TENANT not in lean["roles"]
 
     def test_key_present_projects_tenant_role(self, tmp_path):
-        master = self._write_master(tmp_path)
-        lean = compile_lean(master, active_roles_from_launch_meta(LANE_META_WITH_KEY))
+        master, topology = self._write_master(tmp_path)
+        lean = compile_lean(
+            master,
+            active_roles_from_launch_meta(LANE_META_WITH_KEY),
+            topology_path=topology,
+        )
         assert TENANT in lean["roles"]
         assert lean["roles"][TENANT]["model"]["kv_cache"] == {
             "type_k": "f16",
