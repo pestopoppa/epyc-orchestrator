@@ -120,6 +120,17 @@ _PROCESS_GUARD_MARKERS = (
 _AUDIT_DETECTOR_MARKERS = (
     "_legacy_kernel_patterns",
     "audit_journal_staleness",
+    "legacy_invalid_kernel_path_markers",
+    "legacy_binary_path_markers",
+    "bep2_dcp6_gates",
+    "stack_lifecycle_audit",
+)
+_AUDIT_DETECTOR_FILES = frozenset(
+    {
+        "scripts/autopilot/audit_journal_staleness.py",
+        "scripts/autopilot/bep2_dcp6_gates.py",
+        "scripts/server/stack_lifecycle_audit.py",
+    }
 )
 
 
@@ -372,6 +383,11 @@ def _classify_llama_build_bin_match(
             return "comment_or_doc", False
         if _line_is_in_ranges(lineno, py_ctx["fixture_ranges"]):
             return "test_or_benchmark_fixture", False
+        lowered = line.lower()
+        if any(marker in lowered for marker in _AUDIT_DETECTOR_MARKERS) or (
+            rel_path in _AUDIT_DETECTOR_FILES
+        ):
+            return "audit_or_staleness_detector", False
         return "active_runtime", True
 
     if suffix == ".sh":
@@ -427,7 +443,7 @@ def _classify_ik_llama_match(
         if _line_is_in_ranges(lineno, py_ctx["fixture_ranges"]):
             return "test_or_benchmark_fixture", False
         if any(marker in lowered for marker in _AUDIT_DETECTOR_MARKERS) or (
-            rel_path == "scripts/autopilot/audit_journal_staleness.py"
+            rel_path in _AUDIT_DETECTOR_FILES
         ):
             return "audit_or_staleness_detector", False
         if any(marker in lowered for marker in _PROCESS_GUARD_MARKERS) or _line_is_in_ranges(

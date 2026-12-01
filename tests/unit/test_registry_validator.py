@@ -417,3 +417,40 @@ def test_missing_registry_file_still_reported(tmp_path: Path) -> None:
     assert validate_all(tmp_path / "nope.yaml") == [
         f"registry not found: {tmp_path / 'nope.yaml'}"
     ]
+
+
+def test_live_registry_passes_gpu_only_check(live_registry: dict) -> None:
+    assert rv._check_gpu_only_roles(copy.deepcopy(live_registry)) == []
+
+
+def test_gpu_only_role_rejects_cpu_device_and_zero_ngl(
+    tmp_path: Path, live_registry: dict
+) -> None:
+    doc_cpu = copy.deepcopy(live_registry)
+    doc_cpu["server_mode"]["architect_critic"]["device"] = "cpu"
+    errors_cpu = validate_all(_write(tmp_path, doc_cpu, "gpu_cpu.yaml"))
+    assert any("architect_critic" in e and "ROCm device" in e for e in errors_cpu), errors_cpu
+
+    doc_ngl0 = copy.deepcopy(live_registry)
+    doc_ngl0["server_mode"]["architect_critic"]["ngl"] = 0
+    errors_ngl0 = validate_all(_write(tmp_path, doc_ngl0, "gpu_ngl0.yaml"))
+    assert any("architect_critic" in e and "ngl=0" in e for e in errors_ngl0), errors_ngl0
+
+    doc_alias = copy.deepcopy(live_registry)
+    doc_alias["server_mode"]["coder_escalation"]["alias_of"] = "frontdoor"
+    errors_alias = validate_all(_write(tmp_path, doc_alias, "gpu_alias.yaml"))
+    assert any("coder_escalation" in e and "ROCm device" in e for e in errors_alias), errors_alias
+
+
+def test_explicit_gpu_only_flag_rejects_cpu_only_surface(tmp_path: Path) -> None:
+    doc = {
+        "server_mode": {
+            "custom_gpu_role": {
+                "port": 8099,
+                "gpu_only": True,
+                "model": "/models/custom.gguf",
+            }
+        }
+    }
+    errors = validate_all(_write(tmp_path, doc, "explicit_gpu_only.yaml"))
+    assert any("custom_gpu_role" in e and "ROCm device" in e for e in errors), errors

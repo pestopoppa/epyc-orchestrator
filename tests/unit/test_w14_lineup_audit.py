@@ -340,16 +340,13 @@ def test_real_checkout_read_only_smoke() -> None:
 
     # ik_llama has zero active launchers on HEAD (only comments, docs, process guards, detectors)
     assert report["summary"]["ik_llama"]["active_launcher_count"] == 0
+    assert report["summary"]["ik_llama"]["blocking_count"] == 0
     assert report["summary"]["ik_llama"]["process_guard_count"] >= 1
     assert report["summary"]["ik_llama"]["comment_or_doc_count"] >= 1
 
-    # Active literal llama.cpp/build/bin paths and W-24 lineup items are accurately surfaced
-    blocking_locs = {
-        item["location"]
-        for item in report["checks"]["llama_build_bin_paths"]["blocking_findings"]
-    }
-    assert "orchestration/model_registry.yaml:32" in blocking_locs
-    assert "orchestration/procedures/check_draft_compatibility.yaml:54" in blocking_locs
+    # Legacy llama.cpp/build/bin active runtime paths are cleared (0 blocking hits)
+    assert report["summary"]["llama_build_bin"]["blocking_count"] == 0
+    assert report["checks"]["llama_build_bin_paths"]["blocking_findings"] == []
 
     lineup = report["summary"]["lineup_resolution"]
     assert lineup["worker_fast_status"] in {

@@ -442,6 +442,183 @@ def _check_drafter_selection(
     return errors
 
 
+def _collect_model_strings(cfg: dict[str, Any], role_cfg: dict[str, Any]) -> list[str]:
+    """Extract model name/path strings from a server_mode or roles entry."""
+    values: list[str] = []
+    for raw in (cfg.get("model"), cfg.get("model_path")):
+        if isinstance(raw, str):
+            values.append(raw)
+        elif isinstance(raw, dict):
+            for key in ("name", "path", "full_path"):
+                if isinstance(raw.get(key), str):
+                    values.append(raw[key])
+    role_model = role_cfg.get("model") if isinstance(role_cfg, dict) else None
+    if isinstance(role_model, str):
+        values.append(role_model)
+    elif isinstance(role_model, dict):
+        for key in ("name", "path", "full_path"):
+            if isinstance(role_model.get(key), str):
+                values.append(role_model[key])
+    return values
+
+
+def _is_rocm_device(device: Any) -> bool:
+    return isinstance(device, str) and device.strip().lower().startswith("rocm")
+
+
+def _is_zero_ngl(ngl: Any) -> bool:
+    return ngl == 0 and not isinstance(ngl, bool) or (
+        isinstance(ngl, str) and ngl.strip() == "0"
+    )
+
+
+def _check_gpu_only_roles(
+    registry: dict[str, Any], numa_config: dict[str, Any] | None = None
+) -> list[str]:
+    """Verify GPU-only roles (``gpu_only: true`` or Qwen3.8-27B) never use a CPU-only surface."""
+    errors: list[str] = []
+    server_mode = registry.get("server_mode") or {}
+    top_roles = registry.get("roles") or {}
+    server_roles = {k: v for k, v in server_mode.items() if isinstance(v, dict)}
+
+    profile_gpu_only_roles: set[str] = set()
+    ckp = registry.get("champion_kernel_profiles") or {}
+    profiles = ckp.get("profiles") if isinstance(ckp, dict) else None
+    if isinstance(profiles, dict):
+        for prof_name, prof_cfg in sorted(profiles.items()):
+            if not isinstance(prof_cfg, dict):
+                continue
+            prof_roles = prof_cfg.get("roles")
+            if not isinstance(prof_roles, dict):
+                continue
+            for r_name, r_cfg in sorted(prof_roles.items()):
+                if not isinstance(r_cfg, dict):
+                    continue
+                r_models = [
+                    str(v)
+                    for v in (r_cfg.get("model"), r_cfg.get("model_path"))
+                    if isinstance(v, str)
+                ]
+                is_27b = any("qwen3.8-27b" in m.lower() for m in r_models)
+                if r_cfg.get("gpu_only") is True or is_27b:
+                    profile_gpu_only_roles.add(r_name)
+                    r_dev = r_cfg.get("device")
+                    r_surface = r_cfg.get("surface")
+                    r_flags = r_cfg.get("flags") if isinstance(r_cfg.get("flags"), dict) else {}
+                    r_ngl = r_flags.get("ngl")
+                    if not _is_rocm_device(r_dev):
+                        errors.append(
+                            f"champion_kernel_profiles.profiles.{prof_name}.roles.{r_name}: "
+                            f"GPU-only role must declare a ROCm device (got {r_dev!r})."
+                        )
+                    if r_surface is not None and "cpu_" in str(r_surface).lower():
+                        errors.append(
+                            f"champion_kernel_profiles.profiles.{prof_name}.roles.{r_name}: "
+                            f"GPU-only role cannot target CPU surface {r_surface!r}."
+                        )
+                    if r_ngl is not None and _is_zero_ngl(r_ngl):
+                        errors.append(
+                            f"champion_kernel_profiles.profiles.{prof_name}.roles.{r_name}: "
+                            f"GPU-only role cannot set flags.ngl={r_ngl!r}."
+                        )
+
+    if numa_config is None:
+        try:
+            numa_config = _load_numa_config()
+        except Exception:  # noqa: BLE001 — _check_numa_ports_vs_topology reports unloadable topology
+            numa_config = {}
+
+    for role, cfg in sorted(server_roles.items()):
+        model_role = cfg.get("model_role")
+        role_cfg: dict[str, Any] = {}
+        if isinstance(model_role, str) and isinstance(top_roles.get(model_role), dict):
+            role_cfg = top_roles[model_role]
+        elif isinstance(top_roles.get(role), dict):
+            role_cfg = top_roles[role]
+
+        mem = role_cfg.get("memory") if isinstance(role_cfg.get("memory"), dict) else {}
+        strict_gpu_mem = (
+            mem.get("gpu_only_candidate") is True and mem.get("cpu_only_candidate") is False
+        )
+        explicit_gpu_only = (
+            cfg.get("gpu_only") is True
+            or role_cfg.get("gpu_only") is True
+            or role in profile_gpu_only_roles
+        )
+        model_strings = _collect_model_strings(cfg, role_cfg)
+        is_27b = any("qwen3.8-27b" in m.lower() for m in model_strings)
+
+        if not (explicit_gpu_only or strict_gpu_mem or is_27b):
+            continue
+
+        raw_dev = cfg.get("device")
+        raw_ngl = cfg.get("ngl")
+        raw_surface = cfg.get("surface")
+        if raw_dev is not None and not _is_rocm_device(raw_dev):
+            errors.append(
+                f"server_mode.{role}: GPU-only role cannot set device={raw_dev!r}; "
+                "must use a ROCm device."
+            )
+            continue
+        if raw_ngl is not None and _is_zero_ngl(raw_ngl):
+            errors.append(
+                f"server_mode.{role}: GPU-only role cannot set ngl={raw_ngl!r} "
+                "(CPU-only launch surface is forbidden)."
+            )
+            continue
+        if raw_surface is not None and "cpu_" in str(raw_surface).lower():
+            errors.append(
+                f"server_mode.{role}: GPU-only role cannot target CPU surface {raw_surface!r}."
+            )
+            continue
+
+        alias_of = cfg.get("alias_of")
+        if isinstance(alias_of, str) and alias_of:
+            if alias_of not in server_roles:
+                errors.append(
+                    f"server_mode.{role}: GPU-only role alias_of={alias_of!r} is missing "
+                    "from server_mode; cannot verify GPU launch surface."
+                )
+                continue
+            effective_role = alias_of
+            effective_cfg = server_roles[alias_of]
+            where = f"server_mode.{role} (alias_of {alias_of!r})"
+        else:
+            effective_role = role
+            effective_cfg = cfg
+            where = f"server_mode.{role}"
+
+        eff_dev = effective_cfg.get("device")
+        eff_ngl = effective_cfg.get("ngl")
+        eff_surface = effective_cfg.get("surface")
+        if not _is_rocm_device(eff_dev):
+            errors.append(
+                f"{where}: GPU-only role (model_role={model_role!r}) must declare a "
+                f"ROCm device (got device={eff_dev!r}); CPU-only launch surfaces are forbidden."
+            )
+        if eff_ngl is not None and _is_zero_ngl(eff_ngl):
+            errors.append(
+                f"{where}: GPU-only role cannot set ngl={eff_ngl!r} "
+                "(CPU-only launch surface is forbidden)."
+            )
+        if eff_surface is not None and "cpu_" in str(eff_surface).lower():
+            errors.append(
+                f"{where}: GPU-only role cannot target CPU surface {eff_surface!r}."
+            )
+
+        if numa_config:
+            topo_role = _bind_role_to_topology(effective_role, effective_cfg, numa_config)
+            if topo_role is not None:
+                topo_cfg = numa_config[topo_role]
+                if not topo_cfg.get("gpu_host_lane"):
+                    errors.append(
+                        f"{where}: GPU-only role binds to CPU-only NUMA topology entry "
+                        f"{topo_role!r} (gpu_host_lane is not true)."
+                    )
+
+    return errors
+
+
 def artifact_pins_strict_from_env() -> bool:
     return os.environ.get(ARTIFACT_PINS_STRICT_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
@@ -603,6 +780,7 @@ def validate_all(
     errors += _check_gguf_port_consistency(registry)
     errors += _check_numa_ports_vs_topology(registry)
     errors += _check_drafter_selection(registry)
+    errors += _check_gpu_only_roles(registry)
     from src.registry import artifact_integrity as _ai
     from src.registry.artifact_review import check_uploader_review
 

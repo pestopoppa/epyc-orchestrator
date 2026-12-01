@@ -29,7 +29,8 @@ runtime_defaults:
     pins_strict: false
     template_pins_strict: false
   binaries:
-    base_dir: /mnt/raid0/llm/llama.cpp/build/bin
+    base_dir: /mnt/raid0/llm/kernels/production/cpu
+    gpu_base_dir: /mnt/raid0/llm/kernels/production/gpu
     completion: llama-completion
     speculative: llama-speculative
     lookup: llama-lookup
@@ -498,15 +499,15 @@ routing_hints:
   use:
   - architect_general
 command_templates:
-  speculative_decoding: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-speculative \\\n  -m {model_path} \\\n  -md {draft_path} \\\n  --draft-max {k} \\\n  -t {threads} \\\n  -n\
+  speculative_decoding: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-speculative \\\n  -m {model_path} \\\n  -md {draft_path} \\\n  --draft-max {k} \\\n  -t {threads} \\\n  -n\
     \ 100 \\\n  --temp {temperature}\n"
-  moe_expert_reduction: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-completion \\\n  -m {model_path} \\\n  --override-kv {override_key}=int:{experts} \\\n  -t {threads} \\\n\
+  moe_expert_reduction: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-completion \\\n  -m {model_path} \\\n  --override-kv {override_key}=int:{experts} \\\n  -t {threads} \\\n\
     \  -n 100 \\\n  --temp {temperature}\n"
-  prompt_lookup: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-lookup \\\n  -m {model_path} \\\n  --draft-max {k} \\\n  -t {threads} \\\n  -n 100 \\\n  --temp {temperature}\n"
-  baseline: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-completion \\\n  -m {model_path} \\\n  -t {threads} \\\n  -n 100 \\\n  --temp {temperature}\n"
-  vision: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-mtmd-cli \\\n  -m {model_path} \\\n  --mmproj {mmproj_path} \\\n  -t {threads}\n"
-  server_start: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\n"
-  server_start_moe: "numactl --interleave=all \\\n  /mnt/raid0/llm/llama.cpp/build/bin/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\
+  prompt_lookup: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-lookup \\\n  -m {model_path} \\\n  --draft-max {k} \\\n  -t {threads} \\\n  -n 100 \\\n  --temp {temperature}\n"
+  baseline: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-completion \\\n  -m {model_path} \\\n  -t {threads} \\\n  -n 100 \\\n  --temp {temperature}\n"
+  vision: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-mtmd-cli \\\n  -m {model_path} \\\n  --mmproj {mmproj_path} \\\n  -t {threads}\n"
+  server_start: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\n"
+  server_start_moe: "numactl --interleave=all \\\n  {llama_bin_dir}/llama-server \\\n  -m {model_path} \\\n  -t {threads} \\\n  --host 127.0.0.1 \\\n  --port {port} \\\n  -c {context_length}\
     \ \\\n  --override-kv {override_key}=int:{experts}\n"
 deprecated_models:
 - model: DeepSeek-V4.1-Flash-DSpark (Sept DSpark drafter)

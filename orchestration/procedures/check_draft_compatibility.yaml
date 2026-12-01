@@ -51,7 +51,7 @@ steps:
     description: Get vocab size and token IDs from draft model
     action:
       type: shell
-      command: "/mnt/raid0/llm/llama.cpp/build/bin/llama-gguf-info ${input.draft_path} 2>&1 | grep -E 'vocab_size|bos_token|eos_token|tokenizer' || echo 'No metadata found'"
+      command: "${ORCHESTRATOR_PATHS_LLAMA_CPP_BIN:-/mnt/raid0/llm/kernels/production/cpu}/llama-gguf ${input.draft_path} 2>&1 | grep -E 'vocab_size|bos_token|eos_token|tokenizer' || echo 'No metadata found'"
       timeout_seconds: 30
       capture_output: draft_metadata
     on_failure: abort
@@ -61,7 +61,7 @@ steps:
     description: Get vocab size and token IDs from target model
     action:
       type: shell
-      command: "/mnt/raid0/llm/llama.cpp/build/bin/llama-gguf-info ${input.target_path} 2>&1 | grep -E 'vocab_size|bos_token|eos_token|tokenizer' || echo 'No metadata found'"
+      command: "${ORCHESTRATOR_PATHS_LLAMA_CPP_BIN:-/mnt/raid0/llm/kernels/production/cpu}/llama-gguf ${input.target_path} 2>&1 | grep -E 'vocab_size|bos_token|eos_token|tokenizer' || echo 'No metadata found'"
       timeout_seconds: 30
       capture_output: target_metadata
     on_failure: abort
@@ -84,7 +84,7 @@ steps:
     condition: "${input.run_generation_test} == True"
     action:
       type: shell
-      command: "timeout 60 /mnt/raid0/llm/llama.cpp/build/bin/llama-speculative -m ${input.target_path} -md ${input.draft_path} --draft-max 8 -t 96 -p 'Hello, world!' -n 20 --no-display-prompt 2>&1 || echo 'Generation test failed or timed out'"
+      command: "timeout 60 ${ORCHESTRATOR_PATHS_LLAMA_CPP_BIN:-/mnt/raid0/llm/kernels/production/cpu}/llama-speculative -m ${input.target_path} -md ${input.draft_path} --draft-max 8 -t 96 -p 'Hello, world!' -n 20 --no-display-prompt 2>&1 || echo 'Generation test failed or timed out'"
       timeout_seconds: 90
       capture_output: generation_test
     on_failure: continue
