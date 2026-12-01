@@ -249,6 +249,9 @@ def _execute_direct_with_budget(
         primitives,
         initial_role,
         allow_escalation=not bool(request.force_role),
+        request_id=request.request_id or routing.task_id,
+        progress_logger=getattr(state, "progress_logger", None),
+        task_id=routing.task_id,
     )
 
     elapsed = time.perf_counter() - start_time

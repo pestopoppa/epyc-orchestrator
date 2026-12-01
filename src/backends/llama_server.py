@@ -1005,6 +1005,18 @@ class LlamaServerBackend(ModelBackend):
         if not _n_probs:
             _req_probs = getattr(request, "n_probs", None)
             _n_probs = int(_req_probs) if _req_probs else None
+        if not _n_probs:
+            from src.features import features as _ask_chat_features
+
+            if (
+                _ask_chat_features().rtg_ask_telemetry
+                and not str(role_config.name).startswith("architect")
+            ):
+                from src.orchestration.ask_telemetry import ask_telemetry_n_probs
+
+                _ask_n_probs = ask_telemetry_n_probs()
+                if _ask_n_probs > 0:
+                    _n_probs = _ask_n_probs
         if _n_probs and _n_probs > 0:
             payload["logprobs"] = True
             # TD-15a: match the native lane's bounded top-k capture. llama-server
@@ -1944,6 +1956,17 @@ class LlamaServerBackend(ModelBackend):
         from src.features import features
         if "n_probs" not in payload and features().logit_probe and role_config.name == "frontdoor":
             payload["n_probs"] = 64
+        # RTG-ASK-TELEMETRY: request top-k token probabilities on non-architect roles when flag is ON.
+        if (
+            "n_probs" not in payload
+            and features().rtg_ask_telemetry
+            and not str(role_config.name).startswith("architect")
+        ):
+            from src.orchestration.ask_telemetry import ask_telemetry_n_probs
+
+            _ask_n_probs = ask_telemetry_n_probs()
+            if _ask_n_probs > 0:
+                payload["n_probs"] = _ask_n_probs
 
         # Q38-T10: per-request speculation cap; no-op unless set (request field or context).
         spec_policy.apply_to_payload(payload, getattr(request, "speculative_n_max", None))

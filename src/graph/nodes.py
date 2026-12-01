@@ -446,11 +446,28 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
             artifacts.pop("_escalation_target", None)
             reason = artifacts.pop("_escalation_reason", "Model requested")
             artifacts.pop("_escalation_requested", None)
+            already_logged = bool(artifacts.pop("_escalation_handoff_logged", False))
 
             state.escalation_count += 1
             state.consecutive_failures = 0
             from_role = str(state.current_role)
             _record_escalation_role(state, Role.ARCHITECT_GENERAL)
+            if not already_logged:
+                from src.orchestration.ask_telemetry import (
+                    ask_telemetry_enabled,
+                    emit_escalate_handoff,
+                )
+
+                if ask_telemetry_enabled():
+                    emit_escalate_handoff(
+                        progress_logger=getattr(ctx.deps, "progress_logger", None),
+                        task_id=state.task_id,
+                        from_role=from_role,
+                        target_role=str(Role.ARCHITECT_GENERAL),
+                        reason=str(reason),
+                        source="graph_handoff",
+                        primitives=getattr(ctx.deps, "primitives", None),
+                    )
             _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Model-initiated: {reason}")
             return ArchitectNode()
 

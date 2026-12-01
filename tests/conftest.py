@@ -40,6 +40,13 @@ _PROGRESS_LOG_DIR_ENV = "ORCHESTRATOR_PROGRESS_LOG_DIR"
 _PREVIOUS_PROGRESS_LOG_DIR = os.environ.get(_PROGRESS_LOG_DIR_ENV)
 _TEST_PROGRESS_LOG_TEMP = tempfile.TemporaryDirectory(prefix="orchestrator-pytest-progress-")
 os.environ[_PROGRESS_LOG_DIR_ENV] = _TEST_PROGRESS_LOG_TEMP.name
+# Isolate URE-2 live escalation SQLite writes from data/trace/events.sqlite during pytest.
+_TRACE_DB_PATH_ENV = "ORCHESTRATOR_TRACE_DB_PATH"
+_TEST_TRACE_DB_TEMP = tempfile.TemporaryDirectory(prefix="orchestrator-pytest-trace-")
+os.environ.setdefault(
+    _TRACE_DB_PATH_ENV,
+    os.path.join(_TEST_TRACE_DB_TEMP.name, "events.sqlite"),
+)
 
 from src.config import reset_config
 from src.config.validation import reset_validation_caches

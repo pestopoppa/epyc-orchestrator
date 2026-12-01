@@ -350,6 +350,11 @@ class LLMPrimitives(
         self._last_inference_meta_ctx: contextvars.ContextVar[dict[str, Any] | None] = (
             contextvars.ContextVar("llm_primitives_last_inference_meta", default=None)
         )
+        # RTG-ASK-TELEMETRY: request-local entropy snapshot populated by monitored calls
+        # when rtg_ask_telemetry is enabled (zero overhead / stays None when off).
+        self._last_entropy_snapshot_ctx: contextvars.ContextVar[Any | None] = (
+            contextvars.ContextVar("llm_primitives_last_entropy_snapshot", default=None)
+        )
         # A request sums the backend-reported prompt count for every inference call it
         # makes. The ContextVar separates concurrent requests, while the shared collector
         # is locked because asyncio.to_thread and copied executor contexts inherit the same
@@ -515,6 +520,14 @@ class LLMPrimitives(
         finish reason should treat as unknown (fail-closed), never as a stale value.
         """
         return self._last_inference_meta_ctx.get()
+
+    def get_last_entropy_snapshot(self) -> Any | None:
+        """Return the request-local RTG-ASK-TELEMETRY entropy snapshot, if recorded."""
+        return self._last_entropy_snapshot_ctx.get()
+
+    def record_last_entropy_snapshot(self, snapshot: Any | None) -> None:
+        """Record the request-local RTG-ASK-TELEMETRY entropy snapshot."""
+        self._last_entropy_snapshot_ctx.set(snapshot)
 
     def get_request_prompt_tokens(self) -> int | None:
         """Return complete server-reported generation prompt usage for this request.
@@ -1570,6 +1583,9 @@ class LLMPrimitives(
         role: str = "worker",
         monitor: Any = None,
         expected_length: int | None = None,
+        *,
+        progress_logger: Any = None,
+        task_id: str | None = None,
     ) -> LLMResult:
         """Call a sub-LM with generation monitoring for early abort.
 
@@ -1627,6 +1643,24 @@ class LLMPrimitives(
             self.call_log.append(log_entry)
 
             result.elapsed_seconds = log_entry.elapsed_seconds
+            from src.orchestration.ask_telemetry import (
+                ask_telemetry_enabled,
+                emit_ask_entropy,
+                entropy_from_monitor,
+            )
+
+            if ask_telemetry_enabled():
+                snap = entropy_from_monitor(monitor)
+                if snap is not None:
+                    self.record_last_entropy_snapshot(snap)
+                    emit_ask_entropy(
+                        progress_logger=progress_logger,
+                        task_id=task_id,
+                        role=role,
+                        ask_point="monitored_generation",
+                        snapshot=snap,
+                        primitives=self,
+                    )
             return result
 
         except Exception as e:

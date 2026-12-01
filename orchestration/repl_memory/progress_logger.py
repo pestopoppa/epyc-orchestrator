@@ -139,6 +139,11 @@ class EventType(str, Enum):
     # KPF-26.1h: parsed planner delegate steps (one event per plan)
     PLAN_STEPS_PARSED = "plan_steps_parsed"
 
+    # Ask-calibration telemetry events (RTG-ASK-TELEMETRY, default off)
+    ASK_ENTROPY = "ask_entropy"
+    ESCALATE_HANDOFF = "escalate_handoff"
+    CONSULT_EVENT = "consult_event"
+
     # Q-scoring events (from Q-scorer agent)
     Q_VALUE_UPDATED = "q_value_updated"
     MEMORY_STORED = "memory_stored"
@@ -603,6 +608,142 @@ class ProgressLogger:
                     "outcome": outcome,
                     "reason": reason,
                 },
+            )
+        )
+        try:
+            from src.orchestration.ask_telemetry import ask_telemetry_enabled
+
+            if ask_telemetry_enabled():
+                self.log_consult_event(
+                    task_id=task_id,
+                    skill=skill,
+                    consultant_role=consultant_role,
+                    requester_role=requester_role,
+                    outcome=outcome,
+                    reason=reason,
+                    confidence=confidence,
+                )
+        except Exception:
+            pass
+
+    def log_ask_entropy(
+        self,
+        task_id: str,
+        role: str,
+        ask_point: str,
+        avg_token_entropy: float,
+        current_entropy: float,
+        *,
+        max_entropy_spike: Optional[float] = None,
+        tokens_generated: int = 0,
+        source: str = "generation_monitor",
+        aborted: bool = False,
+        abort_reason: Optional[str] = None,
+        failure_probability: Optional[float] = None,
+        turn: Optional[int] = None,
+    ) -> None:
+        """Log generation_monitor / token-distribution entropy at an ask point (RTG-ASK-TELEMETRY)."""
+        data: Dict[str, Any] = {
+            "role": role,
+            "ask_point": ask_point,
+            "avg_token_entropy": round(float(avg_token_entropy), 6),
+            "current_entropy": round(float(current_entropy), 6),
+            "tokens_generated": int(tokens_generated),
+            "source": source,
+            "aborted": bool(aborted),
+        }
+        if max_entropy_spike is not None:
+            data["max_entropy_spike"] = round(float(max_entropy_spike), 6)
+        if abort_reason:
+            data["abort_reason"] = str(abort_reason)
+        if failure_probability is not None:
+            data["failure_probability"] = round(float(failure_probability), 6)
+        if turn is not None:
+            data["turn"] = int(turn)
+        self.log(
+            ProgressEntry(
+                event_type=EventType.ASK_ENTROPY,
+                task_id=task_id,
+                agent_role=role,
+                data=data,
+            )
+        )
+
+    def log_escalate_handoff(
+        self,
+        task_id: str,
+        from_role: str,
+        target_role: Optional[str],
+        reason: str,
+        *,
+        source: str = "repl_escalate_tool",
+        avg_token_entropy: Optional[float] = None,
+        current_entropy: Optional[float] = None,
+    ) -> None:
+        """Log a model-initiated escalate() hand-off as its own event type (RTG-ASK-TELEMETRY)."""
+        data: Dict[str, Any] = {
+            "from_role": from_role,
+            "target_role": target_role,
+            "reason": (reason or "")[:500],
+            "source": source,
+        }
+        if avg_token_entropy is not None:
+            data["avg_token_entropy"] = round(float(avg_token_entropy), 6)
+        if current_entropy is not None:
+            data["current_entropy"] = round(float(current_entropy), 6)
+        self.log(
+            ProgressEntry(
+                event_type=EventType.ESCALATE_HANDOFF,
+                task_id=task_id,
+                agent_role=from_role,
+                data=data,
+            )
+        )
+
+    def log_consult_event(
+        self,
+        task_id: str,
+        skill: str,
+        consultant_role: str,
+        requester_role: str,
+        *,
+        outcome: str = "advisory",
+        reason: str = "",
+        skipped: bool = False,
+        rerun_requested: Optional[bool] = None,
+        confidence: Optional[float] = None,
+        gate_reasons: Optional[List[str]] = None,
+        avg_token_entropy: Optional[float] = None,
+        current_entropy: Optional[float] = None,
+    ) -> None:
+        """Log a consult event as its own event type (RTG-ASK-TELEMETRY)."""
+        data: Dict[str, Any] = {
+            "interaction_type": "consult",
+            "interaction_policy_version": self.INTERACTION_POLICY_VERSION,
+            "skill": skill,
+            "consultant_role": consultant_role,
+            "requester_role": requester_role,
+            "outcome": outcome,
+            "reason": (reason or "")[:500],
+            "skipped": bool(skipped),
+        }
+        if rerun_requested is not None:
+            data["rerun_requested"] = bool(rerun_requested)
+        if confidence is not None:
+            data["confidence"] = float(confidence)
+        if gate_reasons is not None:
+            data["gate_reasons"] = list(gate_reasons)
+        if avg_token_entropy is not None:
+            data["avg_token_entropy"] = round(float(avg_token_entropy), 6)
+        if current_entropy is not None:
+            data["current_entropy"] = round(float(current_entropy), 6)
+        self.log(
+            ProgressEntry(
+                event_type=EventType.CONSULT_EVENT,
+                task_id=task_id,
+                agent_role=requester_role,
+                data=data,
+                outcome=outcome,
             )
         )
 

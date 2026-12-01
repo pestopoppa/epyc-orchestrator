@@ -98,6 +98,8 @@ class MockMixin:
                     tokens_generated=i + 1,
                     tokens_saved=max_tokens - i - 1,
                     failure_probability=health.estimated_failure_prob,
+                    avg_token_entropy=health.avg_token_entropy,
+                    current_entropy=health.current_entropy,
                 )
 
         # Completed without abort
@@ -108,4 +110,6 @@ class MockMixin:
             aborted=False,
             tokens_generated=max_tokens,
             failure_probability=health.estimated_failure_prob,
+            avg_token_entropy=health.avg_token_entropy,
+            current_entropy=health.current_entropy,
         )

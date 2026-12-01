@@ -45,6 +45,8 @@ class LLMResult:
     tokens_saved: int = 0
     failure_probability: float = 0.0
     elapsed_seconds: float = 0.0
+    avg_token_entropy: float | None = None
+    current_entropy: float | None = None
 
 
 @dataclass

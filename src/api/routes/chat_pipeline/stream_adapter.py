@@ -274,6 +274,7 @@ async def _stream_repl(
             target = repl.artifacts.pop("_escalation_target", None)
             reason = repl.artifacts.pop("_escalation_reason", "Model requested")
             repl.artifacts.pop("_escalation_requested", None)
+            already_logged = bool(repl.artifacts.pop("_escalation_handoff_logged", False))
 
             new_role = None
             if target:
@@ -319,6 +320,32 @@ async def _stream_repl(
                         )
                     ),
                 )
+                from src.trace.approval_live import record_live_escalation
+
+                record_live_escalation(
+                    request_id=request.request_id or task_id,
+                    prompt=request.prompt,
+                    from_role=str(role_history[-2]),
+                    to_role=str(current_role),
+                    reason=f"Model-initiated: {reason}",
+                    primitives=primitives,
+                )
+                if not already_logged:
+                    from src.orchestration.ask_telemetry import (
+                        ask_telemetry_enabled,
+                        emit_escalate_handoff,
+                    )
+
+                    if ask_telemetry_enabled():
+                        emit_escalate_handoff(
+                            progress_logger=state.progress_logger,
+                            task_id=task_id,
+                            from_role=str(role_history[-2]),
+                            target_role=str(current_role),
+                            reason=str(reason),
+                            source="stream_handoff",
+                            primitives=primitives,
+                        )
                 if state.progress_logger:
                     state.progress_logger.log_escalation(
                         task_id=task_id,
@@ -382,6 +409,16 @@ async def _stream_repl(
                     state=repl_state,
                     failure_context=esc_ctx,
                     decision=decision,
+                )
+                from src.trace.approval_live import record_live_escalation
+
+                record_live_escalation(
+                    request_id=request.request_id or task_id,
+                    prompt=request.prompt,
+                    from_role=str(role_history[-2]),
+                    to_role=str(current_role),
+                    reason=f"{decision.reason} (failures: {consecutive_failures})",
+                    primitives=primitives,
                 )
                 if state.progress_logger:
                     state.progress_logger.log_escalation(

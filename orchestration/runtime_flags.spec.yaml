@@ -159,6 +159,7 @@ flags:
   review_decision_shadow: baseline
   role_aware_compaction: baseline
   routing_classifier: baseline
+  rtg_ask_telemetry: baseline
   sag_citation_and_fts_expand: baseline
   script_interception: baseline
   scripts: baseline

@@ -465,8 +465,11 @@ def _escalate_answer(
                     primitives,
                     role,
                     allow_escalation=True,
+                    request_id=task_id,
                     escalation_role=Role(quality_role),
                     skipped_roles_out=skipped_roles,
+                    progress_logger=getattr(state, "progress_logger", None),
+                    task_id=task_id,
                     **force_kwargs,
                 )
         except RoleParkedError as exc:
@@ -515,8 +518,41 @@ def _escalate_answer(
             if plan.strict_capture is not None:
                 plan.strict_capture["failure_type"] = type(exc).__name__[:80]
                 plan.strict_capture["failure_status"] = "request_failed"
+            from src.orchestration.ask_telemetry import (
+                ask_telemetry_enabled,
+                emit_consult_event,
+            )
+
+            if ask_telemetry_enabled():
+                emit_consult_event(
+                    progress_logger=getattr(state, "progress_logger", None),
+                    task_id=task_id,
+                    skill="v1_forced_consultant",
+                    consultant_role=str(quality_role),
+                    requester_role=str(role),
+                    outcome="error",
+                    reason=plan.error,
+                    primitives=primitives,
+                )
             return answer
         adopted = _role_name(new_role) != role
+        if plan.force:
+            from src.orchestration.ask_telemetry import (
+                ask_telemetry_enabled,
+                emit_consult_event,
+            )
+
+            if ask_telemetry_enabled():
+                emit_consult_event(
+                    progress_logger=getattr(state, "progress_logger", None),
+                    task_id=task_id,
+                    skill="v1_forced_consultant",
+                    consultant_role=_role_name(new_role) if adopted else str(quality_role),
+                    requester_role=str(role),
+                    outcome="forced" if adopted else "not_adopted",
+                    reason="forced_consultant",
+                    primitives=primitives,
+                )
         _record_step(
             plan,
             primitives,

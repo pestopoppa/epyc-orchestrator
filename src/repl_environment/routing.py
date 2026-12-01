@@ -317,6 +317,23 @@ class _RoutingMixin:
             target_role = self._resolve_role_alias(target_role)
             self.artifacts["_escalation_target"] = target_role
 
+        from src.orchestration.ask_telemetry import (
+            ask_telemetry_enabled,
+            emit_escalate_handoff,
+        )
+
+        if ask_telemetry_enabled():
+            if emit_escalate_handoff(
+                progress_logger=getattr(self, "progress_logger", None),
+                task_id=getattr(self, "task_id", None),
+                from_role=str(getattr(self, "role", "") or "unknown"),
+                target_role=target_role,
+                reason=str(reason or ""),
+                source="repl_escalate_tool",
+                primitives=getattr(self, "llm_primitives", None),
+            ):
+                self.artifacts["_escalation_handoff_logged"] = True
+
         target_desc = target_role or "next-tier"
         return f"[ESCALATION REQUESTED -> {target_desc}]: {reason}"
 

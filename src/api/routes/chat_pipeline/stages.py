@@ -55,8 +55,11 @@ def _quality_escalate(
     *,
     allow_escalation: bool = True,
     escalation_role: Role = Role.CODER_ESCALATION,
+    request_id: str | None = None,
     force: bool = False,
     skipped_roles_out: list[str] | None = None,
+    progress_logger=None,
+    task_id: str | None = None,
 ) -> tuple[str, "Role"]:
     """Run the existing quality re-answer, or explicit v1 force mode, when eligible.
 
@@ -69,6 +72,16 @@ def _quality_escalate(
         return answer, initial_role
     if not (answer and not answer.startswith("[ERROR")):
         return answer, initial_role
+    from src.orchestration.ask_telemetry import ask_telemetry_enabled, emit_ask_entropy
+
+    if ask_telemetry_enabled():
+        emit_ask_entropy(
+            progress_logger=progress_logger,
+            task_id=task_id or request_id,
+            role=str(initial_role),
+            ask_point="quality_check",
+            primitives=primitives,
+        )
     if not force and not features().generation_monitor:
         return answer, initial_role
     quality_issue = force or _detect_output_quality_issue(answer)
@@ -101,11 +114,17 @@ def _quality_escalate(
                 })
             try:
                 from src.backends.repl_thinking_budget import fixed_cap_budget_scope
+                from src.trace.approval_live import call_escalation
 
                 with fixed_cap_budget_scope(2048):
-                    escalated = primitives.llm_call(
+                    escalated = call_escalation(
+                        primitives,
                         prompt,
-                        role=candidate_name,
+                        from_role=initial_name,
+                        to_role=candidate_name,
+                        request_id=request_id,
+                        reason="forced_consultant" if force else str(quality_issue),
+                        alternatives=[str(role) for role in unique_candidates],
                         n_tokens=2048,
                         skip_suffix=True,
                         raise_parked_errors=True,
@@ -344,6 +363,9 @@ def _execute_react(
         primitives,
         initial_role,
         allow_escalation=not bool(request.force_role),
+        request_id=request.request_id or routing.task_id,
+        progress_logger=getattr(state, "progress_logger", None),
+        task_id=routing.task_id,
     )
 
     elapsed = time.perf_counter() - start_time

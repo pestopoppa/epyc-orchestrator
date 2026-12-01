@@ -505,6 +505,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # ingest_long_context) plus SMG/SGLang-Router deterministic prefix-hash cache-affinity scoring.
     # Default OFF in test and prod; off = byte-identical legacy dispatch.
     FeatureSpec("prefix_len_router", False, False, "PREFIX_LEN_ROUTER", "RTG-W27-PREFIX-LEN-ROUTER: pre-call prompt-length fit checks + ordered fallback across heterogeneous instances/roles and SMG-style prefix-hash cache-affinity tie-breaking (default off)"),
+    # RTG-ASK-TELEMETRY (2026-12-01): Log per-episode ask-point telemetry into the progress log:
+    # generation_monitor avg/current entropy at the ask point, model-initiated escalate()
+    # hand-offs (src/repl_environment/routing.py:303-319), and consult events as their own
+    # EventTypes. Default OFF in test and prod; off = zero-overhead no-op.
+    FeatureSpec("rtg_ask_telemetry", False, False, "RTG_ASK_TELEMETRY", "RTG-ASK-TELEMETRY: log per-episode generation_monitor avg/current entropy at the ask point, model-initiated escalate() hand-offs, and consult events as their own progress-log event types (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1085,6 +1090,7 @@ class Features:
     cro_suffix_replay: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix/guard counterfactual suffix replay & Tree-GRPO fork-point credit assignment (default off)
     special_token_defang: bool = False  # ORCH-SPECIAL-TOKEN-DEFANG-1: dynamic llama-server /props + /tokenize control-token defanger for untrusted tool outputs (default off)
     prefix_len_router: bool = False  # RTG-W27-PREFIX-LEN-ROUTER: pre-call fit check + ordered fallback + SMG prefix-hash cache-affinity routing (default off)
+    rtg_ask_telemetry: bool = False  # RTG-ASK-TELEMETRY: log ask-point entropy, model-initiated escalate() hand-offs, and consult events into progress log (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

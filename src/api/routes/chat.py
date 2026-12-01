@@ -1327,6 +1327,41 @@ async def _handle_chat(
                 edit_res.summary + (": " + ", ".join(edit_res.written) if edit_res.written else "")
                 if edit_res.ok else f"[edit-transaction failed] {edit_res.error}"
             ) + (f"  (rejected unsafe paths: {edit_res.rejected})" if edit_res.rejected else "")
+            if edit_res.consult_events:
+                from src.orchestration.ask_telemetry import (
+                    ask_telemetry_enabled,
+                    emit_consult_event,
+                )
+
+                if ask_telemetry_enabled() and state.progress_logger is not None:
+                    from src.roles import resolve_reviewer_role
+
+                    _default_consultant = str(resolve_reviewer_role())
+                    for _ev in edit_res.consult_events:
+                        _skipped = bool(_ev.get("skipped", False))
+                        _rerun = _ev.get("rerun_requested")
+                        _outcome = (
+                            "skipped"
+                            if _skipped
+                            else "rerun_requested"
+                            if _rerun
+                            else "advisory"
+                            if _ev.get("success", False)
+                            else "denied"
+                        )
+                        emit_consult_event(
+                            progress_logger=state.progress_logger,
+                            task_id=routing.task_id,
+                            skill=str(_ev.get("skill") or "review_before_commit"),
+                            consultant_role=str(_ev.get("consultant_role") or _default_consultant),
+                            requester_role=str(_ev.get("requester_role") or initial_role),
+                            outcome=_outcome,
+                            reason=str(_ev.get("reason") or ""),
+                            skipped=_skipped,
+                            rerun_requested=_rerun if isinstance(_rerun, bool) else None,
+                            gate_reasons=_ev.get("gate_reasons"),
+                            primitives=primitives,
+                        )
             base = _captured.get("resp")
             if base is not None:
                 diagnostics = dict(getattr(base, "delegation_diagnostics", {}) or {})
@@ -1688,6 +1723,7 @@ async def chat_stream(
                 target = repl.artifacts.pop("_escalation_target", None)
                 reason = repl.artifacts.pop("_escalation_reason", "Model requested")
                 repl.artifacts.pop("_escalation_requested", None)
+                already_logged = bool(repl.artifacts.pop("_escalation_handoff_logged", False))
 
                 new_role = None
                 if target:
@@ -1732,6 +1768,32 @@ async def chat_stream(
                             )
                         ),
                     )
+                    from src.trace.approval_live import record_live_escalation
+
+                    record_live_escalation(
+                        request_id=request.request_id or task_id,
+                        prompt=request.prompt,
+                        from_role=str(role_history[-2]),
+                        to_role=str(current_role),
+                        reason=f"Model-initiated: {reason}",
+                        primitives=primitives,
+                    )
+                    if not already_logged:
+                        from src.orchestration.ask_telemetry import (
+                            ask_telemetry_enabled,
+                            emit_escalate_handoff,
+                        )
+
+                        if ask_telemetry_enabled():
+                            emit_escalate_handoff(
+                                progress_logger=state.progress_logger,
+                                task_id=task_id,
+                                from_role=str(role_history[-2]),
+                                target_role=str(current_role),
+                                reason=str(reason),
+                                source="stream_handoff",
+                                primitives=primitives,
+                            )
                     if state.progress_logger:
                         state.progress_logger.log_escalation(
                             task_id=task_id,
@@ -1796,6 +1858,16 @@ async def chat_stream(
                         state=repl_state,
                         failure_context=esc_ctx,
                         decision=decision,
+                    )
+                    from src.trace.approval_live import record_live_escalation
+
+                    record_live_escalation(
+                        request_id=request.request_id or task_id,
+                        prompt=request.prompt,
+                        from_role=str(role_history[-2]),
+                        to_role=str(current_role),
+                        reason=f"{decision.reason} (failures: {consecutive_failures})",
+                        primitives=primitives,
                     )
                     if state.progress_logger:
                         state.progress_logger.log_escalation(

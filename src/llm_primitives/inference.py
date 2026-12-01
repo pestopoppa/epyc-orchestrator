@@ -2405,6 +2405,8 @@ class InferenceMixin:
                         tokens_generated=len(output_tokens),
                         tokens_saved=0,  # Unknown for real inference
                         failure_probability=health.estimated_failure_prob,
+                        avg_token_entropy=health.avg_token_entropy,
+                        current_entropy=health.current_entropy,
                     )
 
         # Completed without abort
@@ -2422,4 +2424,6 @@ class InferenceMixin:
             aborted=False,
             tokens_generated=len(output_tokens),
             failure_probability=health.estimated_failure_prob,
+            avg_token_entropy=health.avg_token_entropy,
+            current_entropy=health.current_entropy,
         )

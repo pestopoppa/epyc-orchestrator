@@ -225,13 +225,37 @@ def consult(
     skills_path: Path = DEFAULT_SKILLS_PATH,
     code_search_fn: Callable[[str], list[Any]] | None = None,
     dcp_budget: int = 2000,
+    progress_logger: Any = None,
+    task_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one bounded advisory consult and return ``(advisory, stats)``.
 
     ``ConsultationDenied`` is non-fatal by design; callers should log the reason
     and continue without advisory unless they explicitly choose otherwise.
     """
-    spec = load_interaction_skill(consultant_role, skill, path=skills_path)
+    from src.orchestration.ask_telemetry import (
+        ask_telemetry_enabled,
+        emit_consult_event,
+    )
+
+    _emit_consult = ask_telemetry_enabled() and progress_logger is not None
+
+    try:
+        spec = load_interaction_skill(consultant_role, skill, path=skills_path)
+    except ConsultationDenied as exc:
+        if _emit_consult:
+            emit_consult_event(
+                progress_logger=progress_logger,
+                task_id=task_id,
+                skill=skill,
+                consultant_role=consultant_role,
+                requester_role=requester_role,
+                outcome="denied",
+                reason=exc.reason,
+                primitives=primitives,
+            )
+        raise
+
     context = _maybe_dcp_consult_context(
         context,
         code_search_fn=code_search_fn,
@@ -259,6 +283,17 @@ def consult(
                 json_schema=spec.output_schema,
             )
     except ContentionDenied as exc:  # type: ignore[misc]
+        if _emit_consult:
+            emit_consult_event(
+                progress_logger=progress_logger,
+                task_id=task_id,
+                skill=skill,
+                consultant_role=consultant_role,
+                requester_role=requester_role,
+                outcome="denied",
+                reason="contention_skip",
+                primitives=primitives,
+            )
         raise ConsultationDenied("contention_skip", str(exc)) from exc
 
     advisory = _parse_json_object(str(raw or ""))
@@ -273,4 +308,15 @@ def consult(
         "max_output_tokens": n_tokens,
         "cache_ttl_seconds": spec.cache_ttl_seconds,
     }
+    if _emit_consult:
+        emit_consult_event(
+            progress_logger=progress_logger,
+            task_id=task_id,
+            skill=skill,
+            consultant_role=consultant_role,
+            requester_role=requester_role,
+            outcome="advisory",
+            reason="",
+            primitives=primitives,
+        )
     return advisory, stats

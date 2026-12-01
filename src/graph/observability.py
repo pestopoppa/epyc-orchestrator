@@ -70,6 +70,16 @@ def _add_evidence(ctx: Any, outcome: str, delta: float | None = None) -> None:
 
 def _log_escalation(ctx: Any, from_role: str, to_role: str, reason: str) -> None:
     """Log an escalation event via progress logger and state telemetry."""
+    from src.trace.approval_live import record_live_escalation
+
+    record_live_escalation(
+        request_id=ctx.state.task_id,
+        prompt=getattr(ctx.state, "prompt", None),
+        from_role=from_role,
+        to_role=to_role,
+        reason=reason,
+        primitives=getattr(ctx.deps, "primitives", None),
+    )
     pl = ctx.deps.progress_logger
     if pl is None:
         return

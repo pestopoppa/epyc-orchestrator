@@ -1813,6 +1813,20 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         if deps.primitives is not None:
             deps.primitives._early_stop_check = None
 
+    # RTG-ASK-TELEMETRY (default off): log ask-point entropy for this REPL turn.
+    from src.orchestration.ask_telemetry import ask_telemetry_enabled, emit_ask_entropy
+
+    if ask_telemetry_enabled():
+        emit_ask_entropy(
+            progress_logger=deps.progress_logger,
+            task_id=state.task_id,
+            role=str(role),
+            ask_point="repl_turn",
+            primitives=deps.primitives,
+            inference_meta=_turn_call_meta,
+            turn=state.turns,
+        )
+
     # UFH14-LB11.1: the fence stop sequence can cut a thinking role's raw /completion turn
     # inside an unclosed <think>. Count it always (before/after "Max nudges" measurement);
     # continue it once only behind ``repl_think_fence_continue`` (default off).
