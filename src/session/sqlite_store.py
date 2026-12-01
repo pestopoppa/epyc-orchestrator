@@ -687,9 +687,25 @@ class SQLiteSessionStore(BaseSessionStore):
 
     def _get_connection(self) -> sqlite3.Connection:
         """Get a database connection with row factory."""
-        conn = sqlite3.connect(self.db_path, factory=_ClosingSQLiteConnection)
+        conn = sqlite3.connect(
+            self.db_path, timeout=30.0, factory=_ClosingSQLiteConnection
+        )
         conn.row_factory = sqlite3.Row
         return conn
+
+    @staticmethod
+    def _require_fenced_existing_session(
+        conn: sqlite3.Connection,
+        session_id: str,
+        fencing_token: int | None,
+    ) -> None:
+        """Enforce active lease fence and verify parent session row exists inside a tx."""
+        check_fence(conn, session_id, fencing_token)
+        existing = conn.execute(
+            "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if existing is None:
+            raise ValueError(f"Session {session_id} does not exist")
 
     def _apply_where_filter(
         self, query: str, where: WhereFilter | None, params: list[Any]
@@ -903,8 +919,12 @@ class SQLiteSessionStore(BaseSessionStore):
             if not existing:
                 return False
 
-            # Remove transcript rows explicitly. Existing SQLite connections do
+            # Remove child rows explicitly. Existing SQLite connections do
             # not globally enable foreign-key enforcement.
+            conn.execute("DELETE FROM session_documents WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM findings WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM session_tags WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM session_messages WHERE session_id = ?", (session_id,))
             conn.execute(
                 "DELETE FROM session_conversation_summaries WHERE session_id = ?",
@@ -1859,9 +1879,13 @@ class SQLiteSessionStore(BaseSessionStore):
     # Documents
     # =========================================================================
 
-    def add_document(self, document: SessionDocument) -> SessionDocument:
-        """Add a document to a session."""
+    def add_document(
+        self, document: SessionDocument, *, fencing_token: int | None = None
+    ) -> SessionDocument:
+        """Add a document to a session, honoring any active session lease."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_fenced_existing_session(conn, document.session_id, fencing_token)
             conn.execute(
                 """
                 INSERT INTO session_documents (
@@ -1927,9 +1951,13 @@ class SQLiteSessionStore(BaseSessionStore):
     # Findings
     # =========================================================================
 
-    def add_finding(self, finding: Finding) -> Finding:
-        """Add a key finding to a session."""
+    def add_finding(
+        self, finding: Finding, *, fencing_token: int | None = None
+    ) -> Finding:
+        """Add a key finding to a session, honoring any active session lease."""
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_fenced_existing_session(conn, finding.session_id, fencing_token)
             conn.execute(
                 """
                 INSERT INTO findings (
@@ -2416,18 +2444,19 @@ class SQLiteSessionStore(BaseSessionStore):
     # Tags
     # =========================================================================
 
-    def add_tag(self, session_id: str, tag: str) -> bool:
-        """Add a tag to a session."""
+    def add_tag(
+        self, session_id: str, tag: str, *, fencing_token: int | None = None
+    ) -> bool:
+        """Add a tag to a session, honoring any active session lease."""
         with self._get_connection() as conn:
-            try:
-                conn.execute(
-                    "INSERT INTO session_tags (session_id, tag) VALUES (?, ?)",
-                    (session_id, tag),
-                )
-                conn.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False  # Already exists
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_fenced_existing_session(conn, session_id, fencing_token)
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO session_tags (session_id, tag) VALUES (?, ?)",
+                (session_id, tag),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
 
     def remove_tag(self, session_id: str, tag: str) -> bool:
         """Remove a tag from a session."""

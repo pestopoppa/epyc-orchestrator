@@ -142,6 +142,8 @@ class SessionPersister:
         self,
         repl_env: REPLEnvironment,
         trigger: str = "explicit",
+        *,
+        fencing_token: int | None = None,
     ) -> Checkpoint:
         """Save a checkpoint of the current REPL state.
 
@@ -234,10 +236,13 @@ class SessionPersister:
         )
 
         # Save to store
-        self.session_store.save_checkpoint(checkpoint)
+        if fencing_token is not None:
+            self.session_store.save_checkpoint(checkpoint, fencing_token=fencing_token)
+        else:
+            self.session_store.save_checkpoint(checkpoint)
 
         # Sync findings from REPL to store
-        synced_findings = self.sync_findings(repl_env)
+        synced_findings = self.sync_findings(repl_env, fencing_token=fencing_token)
 
         # Update tracking state
         self._last_checkpoint_turn = self._turn_count
@@ -261,7 +266,9 @@ class SessionPersister:
 
         return checkpoint
 
-    def sync_findings(self, repl_env: REPLEnvironment) -> int:
+    def sync_findings(
+        self, repl_env: REPLEnvironment, *, fencing_token: int | None = None
+    ) -> int:
         """Sync findings from REPL buffer to SessionStore.
 
         Converts REPL findings to Finding models and stores them.
@@ -294,7 +301,10 @@ class SessionPersister:
                 source_section_id=source_ctx.get("section"),
                 source_turn=f.get("turn"),
             )
-            self.session_store.add_finding(finding)
+            if fencing_token is not None:
+                self.session_store.add_finding(finding, fencing_token=fencing_token)
+            else:
+                self.session_store.add_finding(finding)
             synced += 1
 
             # Emit finding event to ProgressLogger
@@ -375,6 +385,8 @@ class SessionPersister:
         text: str,
         source_context: dict[str, Any] | None = None,
         min_confidence: float = 0.5,
+        *,
+        fencing_token: int | None = None,
     ) -> int:
         """Extract and store heuristic findings from text.
 
@@ -410,7 +422,10 @@ class SessionPersister:
                 source_page=source_ctx.get("page"),
                 source_section_id=source_ctx.get("section"),
             )
-            self.session_store.add_finding(finding)
+            if fencing_token is not None:
+                self.session_store.add_finding(finding, fencing_token=fencing_token)
+            else:
+                self.session_store.add_finding(finding)
             added += 1
 
         if added > 0:

@@ -297,7 +297,13 @@ async def add_finding(
         tags=request.tags,
     )
 
-    store.add_finding(finding)
+    with _lease_conflict_as_409():
+        try:
+            store.add_finding(finding)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found"
+            ) from exc
     logger.info(f"Added finding to session {session_id[:8]}: {request.content[:50]}")
 
     return FindingInfo(
@@ -375,7 +381,13 @@ async def add_tag(
     if not store.get_session(session_id):
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
 
-    added = store.add_tag(session_id, tag)
+    with _lease_conflict_as_409():
+        try:
+            added = store.add_tag(session_id, tag)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found"
+            ) from exc
     return {"status": "added" if added else "exists", "session_id": session_id, "tag": tag}
 
 

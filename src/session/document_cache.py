@@ -119,6 +119,8 @@ class DocumentCache:
         file_path: str | Path,
         result: DocumentPreprocessResult,
         track_in_session: bool = True,
+        *,
+        fencing_token: int | None = None,
     ) -> str:
         """Cache a preprocessing result.
 
@@ -166,7 +168,10 @@ class DocumentCache:
                 total_pages=result.total_pages,
                 cache_path=str(self.cache_db_path.relative_to(SESSION_STATE_DIR.parent)),
             )
-            self.session_store.add_document(doc)
+            if fencing_token is not None:
+                self.session_store.add_document(doc, fencing_token=fencing_token)
+            else:
+                self.session_store.add_document(doc)
 
         return file_hash
 
