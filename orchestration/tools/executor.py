@@ -147,16 +147,25 @@ def list_tools(category: str | None = None) -> list[dict]:
 
 
 class ToolRegistry:
-    """Tool registry adapter for REPLEnvironment integration.
+    """Legacy tool registry adapter for offline REPLEnvironment integration.
 
     Wraps ToolExecutor to provide role-based access control.
+
+    Note:
+        This class is off the production serving path. Production chat and REPL
+        enforcement loads ``orchestration/model_registry.yaml``
+        (``roles.*.tool_permissions``) via ``src/registry/production.py`` and
+        ``src/registry/tool_registry.py``. Registry-governed roles here mirror
+        ``orchestration/model_registry.yaml`` so legacy callers and audits see
+        zero permission drift.
     """
 
-    # Role permissions: which roles can use which tool categories
+    # Legacy category allowlist; registry-governed roles mirror
+    # orchestration/model_registry.yaml -> roles.<role>.tool_permissions.
     ROLE_PERMISSIONS: dict[str, set[str]] = {
-        "frontdoor": {"web", "data", "llm"},  # High-level tools only
+        "frontdoor": {"web", "file", "data"},
         "coder_escalation": {"web", "data", "code", "math", "system", "llm"},
-        "worker_general": {"web", "data", "math", "llm"},
+        "worker_general": {"file", "data"},  # web_access: false; write_file forbidden
         "worker_math": {"math", "data"},
         "worker_summarize": {"web", "data", "llm"},
         "architect_general": {"web", "data", "llm"},
