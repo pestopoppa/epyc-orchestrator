@@ -43,6 +43,12 @@ from src.autopilot_core.progress_retry import (
     qids_of as _retry_qids_of,
 )
 from src.autopilot_core.rlvr_tiers import rlvr_reward_from_result
+from src.autopilot_core.rlvr_verifiers import (
+    EvalTowerRLVRVerifier,
+    RLVRRewardSignal,
+    RLVRVerifierConfig,
+    rlvr_verifiers_enabled,
+)
 from src.autopilot_core.authority_consent import (
     SEQ_P0_2_BRIDGE_MODE,
     seq_p0_2_bridge_status,
@@ -953,6 +959,9 @@ class SafetyVerdict:
     # cause — reliability below the floor) so a consumer can tell the two apart; both mean
     # RETRY, not revert, which `retry_not_revert` folds for consumers that only need that.
     quality_unmeasured: bool = False
+    # W-23 (AP-27): deterministic RLVR reward signal attached ONLY when
+    # `autopilot_rlvr_verifiers` is enabled (observe-only; None when flag is off).
+    rlvr: dict[str, Any] | None = None
 
     @property
     def retry_not_revert(self) -> bool:
@@ -3267,6 +3276,16 @@ class SafetyGate:
 
         record_seq_shadow()
 
+        rlvr_payload: dict[str, Any] | None = None
+        if rlvr_verifiers_enabled():
+            try:
+                rlvr_payload = self.verify_rlvr(
+                    result,
+                    question_results=question_results,
+                ).as_dict()
+            except Exception as exc:  # pragma: no cover - defensive fail-open
+                log.warning("AP-27 RLVR verifier telemetry failed (%s)", type(exc).__name__)
+
         passed = len(violations) == 0
         verdict = SafetyVerdict(
             passed=passed,
@@ -3276,6 +3295,7 @@ class SafetyGate:
             seq=seq_block,
             reliability_blocked=reliability_blocked,
             quality_unmeasured=quality_unmeasured,
+            rlvr=rlvr_payload,
         )
 
         # Track consecutive failures only for the first gate pass over this
@@ -3332,6 +3352,21 @@ class SafetyGate:
 
         result.gate_verdict = verdict
         return verdict
+
+    def verify_rlvr(
+        self,
+        result: EvalResult,
+        *,
+        question_results: Any = None,
+        config: RLVRVerifierConfig | None = None,
+    ) -> RLVRRewardSignal:
+        """Compute deterministic AP-27 RLVR verification signal against this gate's baseline."""
+        verifier = EvalTowerRLVRVerifier(config=config)
+        return verifier.verify(
+            result,
+            question_results=question_results,
+            baseline=self.baseline,
+        )
 
     def _proxy_check(self, result: EvalResult) -> list[str]:
         """Detect proxy-only improvements: quality up but concentrated in easy suites.

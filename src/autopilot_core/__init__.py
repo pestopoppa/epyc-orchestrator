@@ -111,8 +111,13 @@ __all__ = [
     "ProtectedActionSpec",
     "REQUIRED_VALIDATION_TIERS",
     "RLVR_REWARD_POLICY",
+    "RLVR_VERIFIER_SCHEMA_VERSION",
     "RLVRReward",
+    "RLVRRewardComponents",
+    "RLVRRewardSignal",
     "RLVRTierSpec",
+    "RLVRVerifierConfig",
+    "EvalTowerRLVRVerifier",
     "SEQ_REFUTATION_SCHEMA",
     "STATE_ACCUMULATING",
     "STATE_CONFIRMED",
@@ -152,7 +157,12 @@ __all__ = [
     "reconstruct_archive_from_journal_rows",
     "refutation_record",
     "rlvr_reward_from_result",
+    "rlvr_verifiers_enabled",
     "spec_for_rlvr_tier",
+    "verify_eval_result",
+    "verify_t0_result",
+    "verify_t1_result",
+    "verify_t2_result",
     "task_rate_objectives_from",
     "task_rate_objectives_from_row",
     "SEQ_RATE_MIN_SECONDS_PER_QUESTION",
@@ -177,6 +187,21 @@ _LAZY_RLVR_EXPORTS: frozenset[str] = frozenset(
     }
 )
 
+_LAZY_RLVR_VERIFIER_EXPORTS: frozenset[str] = frozenset(
+    {
+        "EvalTowerRLVRVerifier",
+        "RLVR_VERIFIER_SCHEMA_VERSION",
+        "RLVRRewardComponents",
+        "RLVRRewardSignal",
+        "RLVRVerifierConfig",
+        "rlvr_verifiers_enabled",
+        "verify_eval_result",
+        "verify_t0_result",
+        "verify_t1_result",
+        "verify_t2_result",
+    }
+)
+
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_RLVR_EXPORTS:
@@ -184,9 +209,14 @@ def __getattr__(name: str) -> Any:
         value = getattr(module, name)
         globals()[name] = value
         return value
+    if name in _LAZY_RLVR_VERIFIER_EXPORTS:
+        module = import_module("src.autopilot_core.rlvr_verifiers")
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _LAZY_RLVR_EXPORTS)
+    return sorted(set(globals()) | _LAZY_RLVR_EXPORTS | _LAZY_RLVR_VERIFIER_EXPORTS)
 

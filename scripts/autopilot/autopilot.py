@@ -75,6 +75,10 @@ from src.autopilot_core.infra_fingerprint import (
 )
 from src.autopilot_core import ap55_promotion_gate
 from src.autopilot_core.rlvr_tiers import rlvr_reward_from_result
+from src.autopilot_core.rlvr_verifiers import (
+    EvalTowerRLVRVerifier,
+    rlvr_verifiers_enabled,
+)
 from src.autopilot_core.live_reproductions import live_reproductions
 from src.autopilot_core.measurement_guards import (
     is_quality_admissible as _is_quality_admissible,
@@ -11748,6 +11752,15 @@ def _run_loop_inner(
             "question_results": list(getattr(eval_result, "question_results", []) or []),
             "details": eval_result.details,
             "rlvr_reward": rlvr_reward_from_result(eval_result).as_dict(),
+            **(
+                {
+                    "rlvr_verifier": EvalTowerRLVRVerifier()
+                    .verify(eval_result, baseline=gate.baseline)
+                    .as_dict()
+                }
+                if rlvr_verifiers_enabled()
+                else {}
+            ),
             "metric_schema_version": metric_schema_version,
             # AP-29b(b): per-role tokens/elapsed + baseline_tps, from metric_schema_version 2.
             # Older-version results (recovered/replayed rows) keep their v1 shape. A capture
