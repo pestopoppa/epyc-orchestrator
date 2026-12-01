@@ -1,0 +1,66 @@
+{
+  "protocol_id": "RTG09-DURATION-BASELINE-v2",
+  "generated_at_utc": "2026-12-01T09:11:17.380472+00:00",
+  "model_keying": "descriptor_v3.model_id",
+  "descriptor_version": 3,
+  "method": "wall_clock_s = task_completed.timestamp - task_started.timestamp, matched by task_id; role = producer_role or final_answer_role; p50/p90 over matched, positive-duration, valid-role pairs.",
+  "source_window": {
+    "log_dir": "/mnt/raid0/llm/epyc-orchestrator/logs/progress",
+    "first_file": "2026-02-27.jsonl",
+    "last_file": "2026-11-19.jsonl",
+    "n_files": 126,
+    "since_utc": "2026-09-24T10:02:39+00:00",
+    "era_floor_utc": "2026-11-29T20:00:00+00:00",
+    "era_floor_id": "E22-cpu-membw-ddr5-5600-20261129"
+  },
+  "n_pairs_excluded_before_window": 135093,
+  "n_pairs_total": 137314,
+  "n_pairs_unmatched_no_start": 44,
+  "n_pairs_excluded_nonpositive_duration": 0,
+  "n_pairs_excluded_invalid_role": 2165,
+  "n_malformed_lines_skipped": 0,
+  "min_n_per_role": 30,
+  "roles": {
+    "frontdoor": {
+      "n": 47,
+      "p50_s": 2.017,
+      "p90_s": 13.28,
+      "mean_s": 19.452,
+      "first_ts": "2026-09-24T11:24:29.631133+00:00",
+      "last_ts": "2026-10-01T03:08:08.425885+00:00",
+      "bound_model_id": "qwen3.6-35b-a3b-mtp-q8_0"
+    }
+  },
+  "models": {
+    "qwen3.6-35b-a3b-mtp-q8_0": {
+      "model_id": "qwen3.6-35b-a3b-mtp-q8_0",
+      "n": 47,
+      "p50_s": 2.017,
+      "p90_s": 13.28,
+      "mean_s": 19.452,
+      "first_ts": "2026-09-24T11:24:29.631133+00:00",
+      "last_ts": "2026-10-01T03:08:08.425885+00:00",
+      "bound_roles": [
+        "frontdoor"
+      ],
+      "role_windows": {
+        "frontdoor": {
+          "n": 47,
+          "first_ts": "2026-09-24T11:24:29.631133+00:00",
+          "last_ts": "2026-10-01T03:08:08.425885+00:00"
+        }
+      }
+    }
+  },
+  "excluded_low_n_roles": {
+    "architect_critic": 3,
+    "coder_escalation": 6
+  },
+  "excluded_low_n_models": {
+    "qwen3.8-27b-q8_0": 9
+  },
+  "excluded_unbound_roles": {},
+  "lineup_dates": {
+    "architect_general": "2026-09-27T00:00:00+00:00"
+  }
+}

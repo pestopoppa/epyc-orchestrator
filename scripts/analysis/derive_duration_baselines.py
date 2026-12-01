@@ -100,7 +100,12 @@ if str(REPO_ROOT) not in sys.path:
 
 DEFAULT_LOG_DIR = REPO_ROOT / "logs" / "progress"
 DEFAULT_OUT_PATH = REPO_ROOT / "orchestration" / "derived" / "duration_baselines_by_role.json"
+DEFAULT_CANDIDATE_PATH = (
+    REPO_ROOT / "orchestration" / "derived" / "duration_baselines_by_model.candidate.json"
+)
 DEFAULT_STACK_PRIORS = REPO_ROOT / "orchestration" / "derived" / "stack_priors.yaml"
+DEFAULT_DESCRIPTORS = REPO_ROOT / "orchestration" / "model_descriptors.yaml"
+DEFAULT_REGISTRY = REPO_ROOT / "orchestration" / "model_registry.yaml"
 DEFAULT_ERAS = REPO_ROOT / "orchestration" / "instrument_eras.yaml"
 
 # Versioned analysis id for this derivation. Bump the trailing integer (v2, v3,
@@ -149,14 +154,20 @@ def derive(
     bindings: Optional[Mapping[str, str]] = None,
     era_floor_utc: Optional[datetime] = None,
     era_floor_id: Optional[str] = None,
+    lineup_dates: Optional[Mapping[str, datetime]] = None,
+    min_n: int = MIN_N_PER_ROLE,
+    descriptor_version: Optional[int] = None,
 ) -> dict:
-    """Derive per-role duration baselines.
+    """Derive per-role and per-model-identity duration baselines.
 
     `since`: completions before it are ignored. `role_since[role]`: same, for one role
-    (a swapped model). `bindings`: {role: model_id} of the live stack; when given, each
-    role entry is stamped with its model and unbound roles are not baselined.
+    (a swapped model). `lineup_dates`: per-role or per-model lineup start timestamps
+    (never earlier than `since`). `bindings`: {role: model_id} of the live stack; when
+    given, each role entry is stamped with its model, unbound roles are excluded, and
+    `models` aggregates observations per physical descriptor v3 `model_id`.
     """
     role_since = dict(role_since or {})
+    lineup_dates = dict(lineup_dates or {})
     files = sorted(log_dir.glob("*.jsonl"))
     if not files:
         raise SystemExit(f"no progress logs under {log_dir}")
@@ -215,7 +226,13 @@ def derive(
                     n_excluded_role += 1
                     continue
 
-                floor = role_since.get(role, since)
+                candidates = [since, role_since.get(role), lineup_dates.get(role)]
+                if bindings and role in bindings:
+                    candidates.append(lineup_dates.get(bindings[role]))
+                floors = [dt for dt in candidates if dt is not None]
+                floor = max(floors) if floors else None
+                if role in role_since and since is None and role not in lineup_dates:
+                    floor = role_since[role]
                 if floor is not None and completed < floor:
                     n_before_window += 1
                     continue
@@ -230,18 +247,42 @@ def derive(
     roles_out: Dict[str, dict] = {}
     excluded_low_n: Dict[str, int] = {}
     excluded_unbound: Dict[str, int] = {}
+    durations_by_model: Dict[str, List[float]] = {}
+    model_obs_range: Dict[str, List[datetime]] = {}
+    model_roles: Dict[str, List[str]] = {}
+    model_role_windows: Dict[str, Dict[str, dict]] = {}
+
     for role, vals in sorted(durations_by_role.items()):
         n = len(vals)
         if bindings is not None and role not in bindings:
             excluded_unbound[role] = n
             continue
-        if n < MIN_N_PER_ROLE:
+        if bindings is not None and role in bindings:
+            model_id = bindings[role]
+            durations_by_model.setdefault(model_id, []).extend(vals)
+            model_roles.setdefault(model_id, []).append(role)
+            r0, r1 = obs_range[role]
+            mrng = model_obs_range.setdefault(model_id, [r0, r1])
+            if r0 < mrng[0]:
+                mrng[0] = r0
+            if r1 > mrng[1]:
+                mrng[1] = r1
+            model_role_windows.setdefault(model_id, {})[role] = {
+                "n": n,
+                "first_ts": r0.isoformat(),
+                "last_ts": r1.isoformat(),
+            }
+        if n < min_n:
             excluded_low_n[role] = n
             continue
         vals_sorted = sorted(vals)
         p50 = statistics.median(vals_sorted)
-        # statistics.quantiles needs n>=2; MIN_N_PER_ROLE guards that.
-        p90 = statistics.quantiles(vals_sorted, n=100, method="inclusive")[89]
+        # statistics.quantiles needs n>=2; min_n guards that when >=2.
+        p90 = (
+            statistics.quantiles(vals_sorted, n=100, method="inclusive")[89]
+            if len(vals_sorted) >= 2
+            else vals_sorted[0]
+        )
         roles_out[role] = {
             "n": n,
             "p50_s": round(p50, 3),
@@ -255,9 +296,37 @@ def derive(
         if role in role_since:
             roles_out[role]["role_since_utc"] = role_since[role].isoformat()
 
+    models_out: Dict[str, dict] = {}
+    excluded_low_n_models: Dict[str, int] = {}
+    for model_id, mvals in sorted(durations_by_model.items()):
+        mn = len(mvals)
+        if mn < min_n:
+            excluded_low_n_models[model_id] = mn
+            continue
+        mvals_sorted = sorted(mvals)
+        mp50 = statistics.median(mvals_sorted)
+        mp90 = (
+            statistics.quantiles(mvals_sorted, n=100, method="inclusive")[89]
+            if len(mvals_sorted) >= 2
+            else mvals_sorted[0]
+        )
+        models_out[model_id] = {
+            "model_id": model_id,
+            "n": mn,
+            "p50_s": round(mp50, 3),
+            "p90_s": round(mp90, 3),
+            "mean_s": round(statistics.mean(mvals_sorted), 3),
+            "first_ts": model_obs_range[model_id][0].isoformat(),
+            "last_ts": model_obs_range[model_id][1].isoformat(),
+            "bound_roles": sorted(model_roles[model_id]),
+            "role_windows": model_role_windows[model_id],
+        }
+
     result = {
         "protocol_id": PROTOCOL_ID,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "model_keying": "descriptor_v3.model_id" if bindings is not None else "role_only",
+        "descriptor_version": descriptor_version,
         "method": (
             "wall_clock_s = task_completed.timestamp - task_started.timestamp, "
             "matched by task_id; role = producer_role or final_answer_role; "
@@ -278,11 +347,15 @@ def derive(
         "n_pairs_excluded_nonpositive_duration": n_negative_or_zero,
         "n_pairs_excluded_invalid_role": n_excluded_role,
         "n_malformed_lines_skipped": malformed,
-        "min_n_per_role": MIN_N_PER_ROLE,
+        "min_n_per_role": min_n,
         "roles": roles_out,
+        "models": models_out,
         "excluded_low_n_roles": excluded_low_n,
+        "excluded_low_n_models": excluded_low_n_models,
         "excluded_unbound_roles": excluded_unbound,
     }
+    if lineup_dates:
+        result["lineup_dates"] = {k: v.isoformat() for k, v in sorted(lineup_dates.items())}
     return result
 
 
@@ -303,14 +376,24 @@ def _report(result: dict) -> None:
     for role, stats in sorted(result["roles"].items(), key=lambda kv: -kv[1]["n"]):
         print(f"  {role:<22} {stats['n']:>8,} {stats['p50_s']:>10.2f} "
               f"{stats['p90_s']:>10.2f} {stats['mean_s']:>10.2f}")
+    if result.get("models"):
+        print(f"\nper-model wall-clock duration (n >= {result['min_n_per_role']}):")
+        print(f"  {'model_id':<34} {'n':>8} {'p50_s':>10} {'p90_s':>10} {'mean_s':>10}")
+        for model_id, mstats in sorted(result["models"].items(), key=lambda kv: -kv[1]["n"]):
+            print(f"  {model_id:<34} {mstats['n']:>8,} {mstats['p50_s']:>10.2f} "
+                  f"{mstats['p90_s']:>10.2f} {mstats['mean_s']:>10.2f}")
     if result.get("excluded_unbound_roles"):
         print("\nroles not bound in the live stack (not baselined):")
         for role, n in sorted(result["excluded_unbound_roles"].items()):
             print(f"  {role:<22} n={n}")
     if result["excluded_low_n_roles"]:
-        print("\nroles below MIN_N_PER_ROLE (excluded from baseline):")
+        print("\nroles below min_n (excluded from baseline):")
         for role, n in sorted(result["excluded_low_n_roles"].items()):
             print(f"  {role:<22} n={n}")
+    if result.get("excluded_low_n_models"):
+        print("\nmodels below min_n (excluded from baseline):")
+        for model_id, n in sorted(result["excluded_low_n_models"].items()):
+            print(f"  {model_id:<34} n={n}")
     print(
         "\nMEASUREMENT: this is a replay-derived OBSERVATION (dar_common.py / "
         "rescore_rewards_from_progress.py convention), not a MEASUREMENT.md "
@@ -338,38 +421,84 @@ def _role_since_args(values: List[str]) -> Dict[str, datetime]:
     return out
 
 
+def _lineup_date_args(values: List[str]) -> Dict[str, datetime]:
+    out: Dict[str, datetime] = {}
+    for item in values:
+        key, sep, ts = item.partition("=")
+        if not sep or not key.strip():
+            raise SystemExit(f"--lineup-date {item!r}: expected ROLE_OR_MODEL=ISO_TIMESTAMP")
+        out[key.strip()] = _parse_iso(ts, f"--lineup-date {key.strip()}")
+    return out
+
+
+def _descriptor_version(descriptors_path: Path) -> Optional[int]:
+    if not descriptors_path.exists():
+        return None
+    try:
+        import yaml
+
+        doc = yaml.safe_load(descriptors_path.read_text(encoding="utf-8")) or {}
+        ver = doc.get("descriptor_version")
+        return int(ver) if isinstance(ver, int) else None
+    except Exception:
+        return None
+
+
 def main() -> None:
     from src.registry import duration_baseline_freshness as fresh
 
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_PATH)
+    ap.add_argument("--candidate", action="store_true",
+                    help="write candidate artifact to duration_baselines_by_model.candidate.json instead of --out")
     ap.add_argument("--stack-priors", type=Path, default=DEFAULT_STACK_PRIORS)
+    ap.add_argument("--descriptors", type=Path, default=DEFAULT_DESCRIPTORS)
+    ap.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     ap.add_argument("--eras", type=Path, default=DEFAULT_ERAS)
     ap.add_argument("--since", help="ignore completions before this UTC time (default: era floor)")
     ap.add_argument("--role-since", action="append", default=[], metavar="ROLE=ISO",
                     help="start one role's window at its model-swap time (repeatable)")
+    ap.add_argument("--lineup-date", action="append", default=[], metavar="KEY=ISO",
+                    help="lineup change timestamp for role or model_id (repeatable)")
     ap.add_argument("--allow-cross-era", action="store_true",
                     help="permit --since earlier than the era floor (the baseline then spans a boundary)")
     ap.add_argument("--check", action="store_true",
                     help="evaluate the existing --out against the live stack; write nothing; exit 1 if stale")
+    ap.add_argument("--min-n", type=int, default=MIN_N_PER_ROLE)
     ap.add_argument("--max-age-days", type=float, default=fresh.DEFAULT_MAX_AGE_DAYS)
     args = ap.parse_args()
 
+    out_path = DEFAULT_CANDIDATE_PATH if args.candidate and args.out == DEFAULT_OUT_PATH else args.out
+    lineup_dates = _lineup_date_args(args.lineup_date)
+
     if args.check:
         report = fresh.check_files(
-            args.out, args.stack_priors, args.eras,
-            max_age_days=args.max_age_days, min_n=MIN_N_PER_ROLE,
+            out_path,
+            args.stack_priors,
+            args.eras,
+            max_age_days=args.max_age_days,
+            min_n=args.min_n,
+            descriptors_path=args.descriptors if args.descriptors.exists() else None,
+            registry_path=args.registry if args.registry.exists() else None,
+            lineup_dates=lineup_dates or None,
         )
         for line in report.lines():
             print(line)
         print(
             f"era floor: {report.era_floor_id} {report.era_floor_utc}; "
-            f"usable roles: {sorted(report.usable_roles)}"
+            f"usable roles: {sorted(report.usable_roles)}; "
+            f"usable models: {sorted(report.usable_models)}"
         )
         raise SystemExit(0 if report.ok else 1)
 
-    bindings = fresh.current_role_bindings(args.stack_priors)
+    bindings, mismatches = fresh.resolve_role_bindings(
+        args.stack_priors,
+        descriptors_path=args.descriptors if args.descriptors.exists() else None,
+        registry_path=args.registry if args.registry.exists() else None,
+    )
+    if mismatches:
+        print(f"WARNING: cross-registry binding mismatches detected: {mismatches}", file=sys.stderr)
     floor_dt, floor_id = fresh.era_floor(args.eras)
     since = _parse_iso(args.since, "--since") if args.since else floor_dt
     if floor_dt and since and since < floor_dt and not args.allow_cross_era:
@@ -384,16 +513,23 @@ def main() -> None:
             raise SystemExit(f"REFUSING: --role-since {role} precedes the era floor {floor_id}.")
 
     result = derive(
-        args.log_dir, since=since, role_since=role_since, bindings=bindings,
-        era_floor_utc=floor_dt, era_floor_id=floor_id,
+        args.log_dir,
+        since=since,
+        role_since=role_since,
+        bindings=bindings,
+        era_floor_utc=floor_dt,
+        era_floor_id=floor_id,
+        lineup_dates=lineup_dates or None,
+        min_n=args.min_n,
+        descriptor_version=_descriptor_version(args.descriptors),
     )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("w") as fh:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w") as fh:
         json.dump(result, fh, indent=2, sort_keys=False)
         fh.write("\n")
 
     _report(result)
-    print(f"\nartifact: {args.out}")
+    print(f"\nartifact: {out_path}")
 
 
 if __name__ == "__main__":

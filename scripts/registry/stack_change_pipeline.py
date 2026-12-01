@@ -1410,6 +1410,8 @@ def _duration_baselines_step(config: StackChangePipelineConfig) -> PipelineStep:
         root / "orchestration" / "derived" / "duration_baselines_by_role.json",
         config.stack_priors,
         root / "orchestration" / "instrument_eras.yaml",
+        descriptors_path=config.descriptors if config.descriptors.exists() else None,
+        registry_path=config.lean_registry if config.lean_registry.exists() else None,
     )
     if report.ok:
         return PipelineStep(

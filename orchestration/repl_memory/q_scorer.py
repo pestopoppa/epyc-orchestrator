@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -98,8 +98,160 @@ DEFAULT_DURATION_BASELINES_PATH = (
 )
 
 
+def _emit_structured_baseline_warnings(
+    warnings_list: List[Dict[str, Any]],
+    *,
+    mode: str,
+) -> None:
+    """Emit structured logger warnings for stale or model-mismatched duration baselines."""
+    for entry in warnings_list:
+        scope = entry.get("scope", "role")
+        if scope == "role":
+            reasons = entry.get("reasons") or []
+            if not any(
+                r in ("model_changed", "window_before_lineup", "window_before_era", "no_model_stamp", "role_not_bound")
+                for r in reasons
+            ) and entry.get("event") != "duration_baseline_missing":
+                continue
+        logger.warning(
+            "duration_baseline_staleness event=%s mode=%s role=%s stamped_model=%s "
+            "current_model=%s first_ts=%s era_floor=%s lineup_date=%s reasons=%s msg=%s",
+            entry.get("event"),
+            mode,
+            entry.get("role") or entry.get("model_id"),
+            entry.get("stamped_model_id"),
+            entry.get("current_model_id"),
+            entry.get("first_ts"),
+            entry.get("era_floor_id"),
+            entry.get("lineup_date"),
+            ",".join(entry.get("reasons") or []),
+            entry.get("message", ""),
+            extra={"duration_baseline_warning": entry, "freshness_mode": mode},
+        )
+
+
+def _load_duration_baselines(
+    path: Path = DEFAULT_DURATION_BASELINES_PATH,
+    *,
+    stack_priors_path: Optional[Path] = None,
+    eras_path: Optional[Path] = None,
+    descriptors_path: Optional[Path] = None,
+    registry_path: Optional[Path] = None,
+    lineup_dates: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, float]], Optional[str]]:
+    """Shared loader returning (by_role, by_model, degraded_reason)."""
+    import json
+
+    if not path.exists():
+        return {}, {}, f"duration baselines artifact missing: {path}"
+    try:
+        doc = json.loads(path.read_text())
+    except Exception as exc:  # noqa: BLE001
+        return {}, {}, f"duration baselines artifact unreadable: {exc}"
+    if not isinstance(doc, dict):
+        return {}, {}, "duration baselines artifact malformed: root must be object"
+    roles = doc.get("roles")
+    models = doc.get("models")
+    if not isinstance(roles, dict) and not isinstance(models, dict):
+        return {}, {}, "duration baselines artifact malformed: no 'roles' object"
+
+    root = Path(__file__).resolve().parents[2]
+    priors_p = stack_priors_path or (root / "orchestration" / "derived" / "stack_priors.yaml")
+    eras_p = eras_path or (root / "orchestration" / "instrument_eras.yaml")
+    desc_p = descriptors_path if descriptors_path is not None else (
+        root / "orchestration" / "model_descriptors.yaml"
+        if not priors_p.exists()
+        else None
+    )
+
+    # RTG-DUR-1 freshness rule, DEFAULT OFF (ORCHESTRATOR_DURATION_BASELINE_FRESHNESS).
+    # Always emits structured staleness warnings when a baseline predates lineup/era or
+    # model_id changed; `off`/`warn` keep legacy entries for backward compatibility while
+    # `enforce` drops stale roles/models so the duration dimension is skipped honestly.
+    mode = os.environ.get("ORCHESTRATOR_DURATION_BASELINE_FRESHNESS", "off").strip().lower()
+    report = None
+    bindings: Dict[str, str] = {}
+    try:
+        from src.registry.duration_baseline_freshness import (
+            check_files,
+            resolve_baselines_for_loader,
+            resolve_role_bindings,
+        )
+
+        bindings, _ = resolve_role_bindings(
+            priors_p if priors_p.exists() else None,
+            descriptors_path=desc_p,
+            registry_path=registry_path,
+        )
+        if priors_p.exists() or desc_p is not None or registry_path is not None:
+            report = check_files(
+                path,
+                priors_p,
+                eras_p,
+                now=now,
+                descriptors_path=desc_p,
+                registry_path=registry_path,
+                lineup_dates=lineup_dates,
+            )
+    except Exception as exc:  # noqa: BLE001
+        if mode == "enforce":
+            return {}, {}, f"duration baseline freshness could not be evaluated: {exc}"
+        logger.warning("duration baseline freshness could not be evaluated: %s", exc)
+        report = None
+
+    if report is not None:
+        structured = report.structured_warnings()
+        if structured:
+            _emit_structured_baseline_warnings(structured, mode=mode)
+        stale = report.stale_roles
+        stale_models = report.stale_models
+        if (stale or stale_models) and mode == "enforce":
+            by_role, by_model = resolve_baselines_for_loader(
+                doc, bindings, report=report, enforce=True
+            )
+            parts = [f"{r}: {','.join(why)}" for r, why in sorted(stale.items())]
+            parts.extend(
+                f"model:{m}: {','.join(why)}" for m, why in sorted(stale_models.items())
+            )
+            summary = "; ".join(parts)
+            return by_role, by_model, f"duration baselines stale, dropped ({summary})"
+
+    if report is not None:
+        by_role, by_model = resolve_baselines_for_loader(
+            doc, bindings, report=report, enforce=False
+        )
+    else:
+        by_role = {}
+        if isinstance(roles, dict):
+            for role, stats in roles.items():
+                if not isinstance(stats, dict):
+                    continue
+                p50 = stats.get("p50_s")
+                p90 = stats.get("p90_s")
+                if isinstance(p50, (int, float)) and isinstance(p90, (int, float)):
+                    by_role[str(role)] = {"p50_s": float(p50), "p90_s": float(p90)}
+        by_model = {}
+        if isinstance(models, dict):
+            for model_id, mstats in models.items():
+                if not isinstance(mstats, dict):
+                    continue
+                p50 = mstats.get("p50_s")
+                p90 = mstats.get("p90_s")
+                if isinstance(p50, (int, float)) and isinstance(p90, (int, float)):
+                    by_model[str(model_id)] = {"p50_s": float(p50), "p90_s": float(p90)}
+    return by_role, by_model, None
+
+
 def load_duration_baselines_by_role(
     path: Path = DEFAULT_DURATION_BASELINES_PATH,
+    *,
+    stack_priors_path: Optional[Path] = None,
+    eras_path: Optional[Path] = None,
+    descriptors_path: Optional[Path] = None,
+    registry_path: Optional[Path] = None,
+    lineup_dates: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
 ) -> Tuple[Dict[str, Dict[str, float]], Optional[str]]:
     """Load per-role wall-clock duration baselines for the reward's speed axis.
 
@@ -111,55 +263,39 @@ def load_duration_baselines_by_role(
     surfaced via ScoringConfig.duration_baseline_degraded_reason" rather than
     silently pricing every role at some default duration.
     """
-    import json
+    by_role, _, reason = _load_duration_baselines(
+        path,
+        stack_priors_path=stack_priors_path,
+        eras_path=eras_path,
+        descriptors_path=descriptors_path,
+        registry_path=registry_path,
+        lineup_dates=lineup_dates,
+        now=now,
+    )
+    return by_role, reason
 
-    if not path.exists():
-        return {}, f"duration baselines artifact missing: {path}"
-    try:
-        doc = json.loads(path.read_text())
-    except Exception as exc:  # noqa: BLE001
-        return {}, f"duration baselines artifact unreadable: {exc}"
-    roles = doc.get("roles") if isinstance(doc, dict) else None
-    if not isinstance(roles, dict):
-        return {}, "duration baselines artifact malformed: no 'roles' object"
-    out: Dict[str, Dict[str, float]] = {}
-    for role, stats in roles.items():
-        if not isinstance(stats, dict):
-            continue
-        p50 = stats.get("p50_s")
-        p90 = stats.get("p90_s")
-        if isinstance(p50, (int, float)) and isinstance(p90, (int, float)):
-            out[str(role)] = {"p50_s": float(p50), "p90_s": float(p90)}
 
-    # RTG-DUR-1 freshness rule, DEFAULT OFF (ORCHESTRATOR_DURATION_BASELINE_FRESHNESS).
-    # `warn` logs stale roles and changes nothing; `enforce` drops them so the duration
-    # dimension is SKIPPED for that role (the existing absent-role guard) rather than
-    # priced against a distribution measured on another model, kernel or reward era.
-    # Enforcing fails closed: if freshness cannot be evaluated, no baseline is used.
-    mode = os.environ.get("ORCHESTRATOR_DURATION_BASELINE_FRESHNESS", "off").strip().lower()
-    if mode in ("warn", "enforce"):
-        try:
-            from src.registry.duration_baseline_freshness import check_files
-
-            root = Path(__file__).resolve().parents[2]
-            report = check_files(
-                path,
-                root / "orchestration" / "derived" / "stack_priors.yaml",
-                root / "orchestration" / "instrument_eras.yaml",
-            )
-        except Exception as exc:  # noqa: BLE001
-            if mode == "enforce":
-                return {}, f"duration baseline freshness could not be evaluated: {exc}"
-            logger.warning("duration baseline freshness could not be evaluated: %s", exc)
-            return out, None
-        stale = report.stale_roles
-        if stale:
-            summary = "; ".join(f"{r}: {','.join(why)}" for r, why in sorted(stale.items()))
-            if mode == "enforce":
-                out = {r: v for r, v in out.items() if r not in stale}
-                return out, f"duration baselines stale, dropped ({summary})"
-            logger.warning("duration baselines stale (warn only): %s", summary)
-    return out, None
+def load_duration_baselines_by_model(
+    path: Path = DEFAULT_DURATION_BASELINES_PATH,
+    *,
+    stack_priors_path: Optional[Path] = None,
+    eras_path: Optional[Path] = None,
+    descriptors_path: Optional[Path] = None,
+    registry_path: Optional[Path] = None,
+    lineup_dates: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Tuple[Dict[str, Dict[str, float]], Optional[str]]:
+    """Load per-model-identity (`model_id`) wall-clock duration baselines."""
+    _, by_model, reason = _load_duration_baselines(
+        path,
+        stack_priors_path=stack_priors_path,
+        eras_path=eras_path,
+        descriptors_path=descriptors_path,
+        registry_path=registry_path,
+        lineup_dates=lineup_dates,
+        now=now,
+    )
+    return by_model, reason
 
 FALLBACK_BASELINE_TPS_BY_ROLE: Dict[str, float] = {
     "frontdoor": 12.7,

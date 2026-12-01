@@ -32,6 +32,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REGISTRY = REPO_ROOT / "orchestration" / "model_registry.yaml"
 DEFAULT_DESCRIPTORS = REPO_ROOT / "orchestration" / "model_descriptors.yaml"
 DEFAULT_OUTPUT = REPO_ROOT / "orchestration" / "derived" / "stack_priors.yaml"
+DEFAULT_DURATION_BASELINES = (
+    REPO_ROOT / "orchestration" / "derived" / "duration_baselines_by_role.json"
+)
+DEFAULT_INSTRUMENT_ERAS = REPO_ROOT / "orchestration" / "instrument_eras.yaml"
 DEFAULT_STACK_MANIFEST = REPO_ROOT / "scripts" / "server" / "stack_manifest.py"
 DEFAULT_STACK_NUMA = REPO_ROOT / "scripts" / "server" / "stack_numa.py"
 # 2026-08-01: the launcher's configuration moved OUT of the two .py files above
@@ -3055,6 +3059,102 @@ def _default_roles_from_descriptors(descriptors: dict[str, Any]) -> set[str]:
     return roles
 
 
+def _live_bindings_from_priors_mapping(priors: Mapping[str, Any]) -> dict[str, str]:
+    roles = priors.get("roles") or {}
+    if not isinstance(roles, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for name, rec in roles.items():
+        if not isinstance(rec, Mapping):
+            continue
+        if rec.get("deployment_status") != "live_stack":
+            continue
+        model_id = rec.get("model_id")
+        if isinstance(model_id, str) and model_id:
+            out[str(rec.get("role") or name)] = model_id
+    return out
+
+
+def check_duration_baselines_against_priors(
+    priors: Mapping[str, Any] | Path = DEFAULT_OUTPUT,
+    *,
+    baselines_path: Path = DEFAULT_DURATION_BASELINES,
+    eras_path: Path = DEFAULT_INSTRUMENT_ERAS,
+    descriptors_path: Path | None = None,
+    registry_path: Path | None = None,
+    lineup_dates: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+    max_age_days: float = 60.0,
+    min_n: int = 30,
+) -> Any:
+    """Evaluate duration-baseline freshness against compiled stack priors.
+
+    Surfaces stale, model-mismatched, or pre-lineup duration baselines with
+    structured warnings during registry/priors compilation without mutating
+    `instrument_eras.yaml` or the live baseline artifact.
+    """
+    import json
+
+    from src.registry import duration_baseline_freshness as fresh
+
+    now = now or datetime.now(timezone.utc)
+    if isinstance(priors, Path):
+        bindings = fresh.current_role_bindings(priors)
+    else:
+        bindings = _live_bindings_from_priors_mapping(priors)
+
+    mismatches: dict[str, dict[str, str]] = {}
+    if descriptors_path is not None and descriptors_path.exists():
+        desc_bindings = fresh.descriptor_role_bindings(descriptors_path)
+        for role, model_id in bindings.items():
+            other = desc_bindings.get(role)
+            if other is not None and other != model_id:
+                mismatches.setdefault(role, {"stack_priors": model_id})["model_descriptors"] = other
+    if registry_path is not None and registry_path.exists():
+        reg_bindings = fresh.registry_role_bindings(registry_path)
+        for role, model_id in bindings.items():
+            other = reg_bindings.get(role)
+            if other is not None and other != model_id:
+                mismatches.setdefault(role, {"stack_priors": model_id})["model_registry"] = other
+
+    floor, floor_id = (
+        fresh.era_floor(eras_path, now=now) if eras_path.exists() else (None, None)
+    )
+    try:
+        doc = json.loads(Path(baselines_path).read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError):
+        doc = {}
+
+    report = fresh.evaluate(
+        doc,
+        bindings,
+        floor=floor,
+        floor_id=floor_id,
+        now=now,
+        max_age_days=max_age_days,
+        min_n=min_n,
+        lineup_dates=lineup_dates,
+        binding_mismatches=mismatches,
+    )
+    for entry in report.structured_warnings():
+        _LOGGER.warning(
+            "stack_priors duration_baseline check: event=%s role=%s stamped_model=%s "
+            "current_model=%s first_ts=%s era_floor=%s lineup_date=%s reasons=%s",
+            entry.get("event"),
+            entry.get("role") or entry.get("model_id"),
+            entry.get("stamped_model_id"),
+            entry.get("current_model_id"),
+            entry.get("first_ts"),
+            entry.get("era_floor_id"),
+            entry.get("lineup_date"),
+            ",".join(entry.get("reasons") or []),
+            extra={"duration_baseline_warning": entry},
+        )
+    return report
+
+
 def compile_stack_priors(
     *,
     registry_path: Path = DEFAULT_REGISTRY,
@@ -3064,6 +3164,11 @@ def compile_stack_priors(
     numa_mode: str | None = None,
     require_realized_mode: bool = False,
     connect: Callable[[str, int], bool] | None = None,
+    check_duration_baselines: bool = True,
+    duration_baselines_path: Path = DEFAULT_DURATION_BASELINES,
+    eras_path: Path = DEFAULT_INSTRUMENT_ERAS,
+    duration_lineup_dates: Mapping[str, Any] | None = None,
+    strict_duration_baselines: bool = False,
 ) -> dict[str, Any]:
     registry = _load_yaml(registry_path)
     descriptors = _load_yaml(descriptor_path)
@@ -3104,7 +3209,7 @@ def compile_stack_priors(
     if gaps_by_role and not allow_incomplete:
         raise StackPriorsCompileError(gaps_by_role)
 
-    return {
+    priors = {
         "stack_priors_version": STACK_PRIORS_VERSION,
         "contract": stack_priors_contract(),
         "compiled_at": _timestamp(),
@@ -3130,6 +3235,31 @@ def compile_stack_priors(
         },
     }
 
+    if check_duration_baselines and (
+        duration_baselines_path.exists() or strict_duration_baselines
+    ):
+        report = check_duration_baselines_against_priors(
+            priors,
+            baselines_path=duration_baselines_path,
+            eras_path=eras_path,
+            descriptors_path=descriptor_path,
+            registry_path=registry_path,
+            lineup_dates=duration_lineup_dates,
+        )
+        if strict_duration_baselines and not report.ok:
+            stale_gaps: dict[str, list[str]] = {}
+            for role, reasons in report.stale_roles.items():
+                stale_gaps[role] = [f"duration baseline stale: {', '.join(reasons)}"]
+            for role in report.unbaselined_live_roles:
+                stale_gaps.setdefault(role, []).append("duration baseline missing for live role")
+            for model_id, reasons in report.stale_models.items():
+                stale_gaps[f"model:{model_id}"] = [
+                    f"duration baseline stale: {', '.join(reasons)}"
+                ]
+            raise StackPriorsCompileError(stale_gaps)
+
+    return priors
+
 
 def write_stack_priors(
     output_path: Path,
@@ -3141,6 +3271,11 @@ def write_stack_priors(
     numa_mode: str | None = None,
     require_realized_mode: bool = False,
     connect: Callable[[str, int], bool] | None = None,
+    check_duration_baselines: bool = True,
+    duration_baselines_path: Path = DEFAULT_DURATION_BASELINES,
+    eras_path: Path = DEFAULT_INSTRUMENT_ERAS,
+    duration_lineup_dates: Mapping[str, Any] | None = None,
+    strict_duration_baselines: bool = False,
 ) -> dict[str, Any]:
     priors = compile_stack_priors(
         registry_path=registry_path,
@@ -3150,6 +3285,11 @@ def write_stack_priors(
         numa_mode=numa_mode,
         require_realized_mode=require_realized_mode,
         connect=connect,
+        check_duration_baselines=check_duration_baselines,
+        duration_baselines_path=duration_baselines_path,
+        eras_path=eras_path,
+        duration_lineup_dates=duration_lineup_dates,
+        strict_duration_baselines=strict_duration_baselines,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as fh:
@@ -3176,15 +3316,52 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit priors with known_gaps instead of refusing incomplete records",
     )
+    parser.add_argument(
+        "--duration-baselines",
+        type=Path,
+        default=DEFAULT_DURATION_BASELINES,
+        help="Duration baselines JSON to check for staleness/model mismatches during compilation",
+    )
+    parser.add_argument(
+        "--eras",
+        type=Path,
+        default=DEFAULT_INSTRUMENT_ERAS,
+        help="Instrument eras YAML used as the duration-baseline era floor",
+    )
+    parser.add_argument(
+        "--no-check-duration-baselines",
+        action="store_true",
+        help="Skip duration-baseline freshness surfacing during stack-priors compilation",
+    )
+    parser.add_argument(
+        "--strict-duration-baselines",
+        action="store_true",
+        help="Fail stack-priors compilation if any duration baseline is stale or mismatched",
+    )
     args = parser.parse_args(argv)
 
     roles = set(args.roles) if args.roles else None
+    check_dur = not args.no_check_duration_baselines
     priors = compile_stack_priors(
         registry_path=args.registry,
         descriptor_path=args.descriptors,
         active_roles=roles,
         allow_incomplete=args.allow_incomplete,
+        check_duration_baselines=check_dur,
+        duration_baselines_path=args.duration_baselines,
+        eras_path=args.eras,
+        strict_duration_baselines=args.strict_duration_baselines,
     )
+    if check_dur and args.duration_baselines.exists():
+        report = check_duration_baselines_against_priors(
+            priors,
+            baselines_path=args.duration_baselines,
+            eras_path=args.eras,
+            descriptors_path=args.descriptors,
+            registry_path=args.registry,
+        )
+        for line in report.lines():
+            print(f"WARN: {line}", file=sys.stderr)
     if args.dry_run:
         yaml.safe_dump(
             priors,
@@ -3201,6 +3378,10 @@ def main(argv: list[str] | None = None) -> int:
             descriptor_path=args.descriptors,
             active_roles=roles,
             allow_incomplete=args.allow_incomplete,
+            check_duration_baselines=check_dur,
+            duration_baselines_path=args.duration_baselines,
+            eras_path=args.eras,
+            strict_duration_baselines=args.strict_duration_baselines,
         )
         print(f"OK: wrote {len(priors.get('roles', {}))} role priors to {args.output}")
     return 0
