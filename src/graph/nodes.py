@@ -16,11 +16,10 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from typing import Union
+from typing import Any, Union
 
 from pydantic_graph import BaseNode, End
 
-from src.escalation import ErrorCategory
 from src.features import features as _get_features
 from src.roles import Role
 
@@ -40,6 +39,7 @@ from src.graph.langgraph.state import (
 )
 
 # Import all helpers from the extracted module
+from src.graph.decision_gates import TurnAction, decide_after_turn
 from src.graph.helpers import (  # noqa: F401 — re-exported for backward compat
     Ctx,
     MAX_CONSECUTIVE_NUDGES,
@@ -182,7 +182,87 @@ def _record_escalation_role(state: TaskState, role: Role) -> None:
 
 
 
-# ── Node classes ───────────────────────────────────────────────────────
+# ── Node classes (unified via decision_gates.decide_after_turn — A2-10) ─
+
+
+def _pg_hooks(*, use_escalation_role_helper: bool = False) -> dict[str, Any]:
+    hooks: dict[str, Any] = {
+        "_resolve_answer": _resolve_answer,
+        "_classify_error": _classify_error,
+        "_record_failure": _record_failure,
+        "_record_mitigation": _record_mitigation,
+        "_log_escalation": _log_escalation,
+        "_admit_early_abort_escalation": _admit_early_abort_escalation,
+        "_should_think_harder": _should_think_harder,
+        "_build_think_harder_config": _build_think_harder_config,
+        "_should_escalate": _should_escalate,
+        "_should_retry": _should_retry,
+        "_add_evidence": _add_evidence,
+        "_repeated_nudge_failure": _repeated_nudge_failure,
+        "MAX_CONSECUTIVE_NUDGES": MAX_CONSECUTIVE_NUDGES,
+    }
+    if use_escalation_role_helper:
+        hooks["_record_escalation_role"] = _record_escalation_role
+    return hooks
+
+
+def _check_pg_pre_turn_limits(ctx: Ctx, label: str) -> End[TaskResult] | None:
+    state = ctx.state
+    if state.turns >= state.max_turns:
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(state)
+            else _rescue_from_last_output(state.last_output)
+        )
+        if rescued:
+            log.info("Max-turns rescue (%s): %r", label, rescued[:100])
+            return _make_end_result(ctx, rescued, True)
+        return _make_end_result(ctx, f"[Max turns ({state.max_turns}) reached]", False)
+
+    budget_reason = _check_budget_exceeded(ctx)
+    if budget_reason:
+        rescued = _rescue_from_last_output(state.last_output)
+        if rescued:
+            log.info("Budget rescue (%s): %s — %r", label, budget_reason, rescued[:100])
+            return _make_end_result(ctx, rescued, True)
+        return _make_end_result(ctx, f"[{budget_reason}]", False)
+    return None
+
+
+def _apply_pg_transition(
+    ctx: Ctx,
+    output: str,
+    error: str | None,
+    is_final: bool,
+    artifacts: dict[str, Any],
+    *,
+    self_cls: type,
+    escalate_to: Role | None,
+    escalate_cls: type | None,
+    allow_nudge_escalation: bool = False,
+    record_mitigation: bool = False,
+    terminal: bool = False,
+    use_escalation_role_helper: bool = False,
+):
+    decision = decide_after_turn(
+        ctx,
+        output,
+        error,
+        is_final,
+        artifacts,
+        escalate_to=escalate_to,
+        allow_nudge_escalation=allow_nudge_escalation,
+        record_mitigation=record_mitigation,
+        terminal=terminal,
+        hooks=_pg_hooks(use_escalation_role_helper=use_escalation_role_helper),
+    )
+    if decision.action == TurnAction.END_OK:
+        return _make_end_result(ctx, decision.answer, True)
+    if decision.action == TurnAction.END_FAIL:
+        return _make_end_result(ctx, decision.answer, False)
+    if decision.action == TurnAction.ESCALATE and escalate_cls is not None:
+        return escalate_cls()
+    return self_cls()
 
 
 @dataclass
@@ -197,119 +277,18 @@ class FrontdoorNode(BaseNode[TaskState, TaskDeps, TaskResult]):
     ) -> Union["FrontdoorNode", "CoderEscalationNode", "WorkerNode", End[TaskResult]]:
         if _get_features().langgraph_frontdoor:
             return await _run_via_langgraph(ctx, "frontdoor")
-        state = ctx.state
-
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (frontdoor): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (frontdoor): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
+        limited = _check_pg_pre_turn_limits(ctx, "frontdoor")
+        if limited is not None:
+            return limited
 
         output, error, is_final, artifacts = await _execute_turn(ctx, Role.FRONTDOOR)
-        state.artifacts.update(artifacts)
-
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if error_cat == ErrorCategory.EARLY_ABORT and _admit_early_abort_escalation(ctx):
-                # NIB2-80: budget-gated. Immediate escalation (skipping the retry
-                # precondition _should_escalate enforces for other categories) is
-                # deliberate; the max_escalations bound still applies. When the
-                # budget is exhausted, fall through to the same
-                # think-harder / _should_escalate / _should_retry / fail chain
-                # every sibling site uses when its own gate refuses.
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                from_role = str(state.current_role)
-                state.record_role(Role.CODER_ESCALATION)
-                _log_escalation(ctx, from_role, str(Role.CODER_ESCALATION), f"Early abort: {error[:100]}")
-                return CoderEscalationNode()
-
-            # Think-harder: same model with CoT + 2x tokens before escalating
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s (attempt before escalation)", state.current_role)
-                return FrontdoorNode()
-
-            if _should_escalate(ctx, error_cat, Role.CODER_ESCALATION):
-                # If think-harder was attempted and we still escalate, it failed
-                if state.think_harder_attempted:
-                    state.think_harder_succeeded = False
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                state.think_harder_attempted = False  # Reset for next role
-                from_role = str(state.current_role)
-                state.record_role(Role.CODER_ESCALATION)
-                _log_escalation(
-                    ctx, from_role, str(Role.CODER_ESCALATION),
-                    f"Escalating after {state.consecutive_failures} failures",
-                )
-                return CoderEscalationNode()
-
-            if _should_retry(ctx, error_cat):
-                return FrontdoorNode()
-
-            return _make_end_result(ctx, f"[FAILED: {error}]", False)
-
-        state.last_output = output
-        # If think-harder was attempted and we got a successful turn, it worked
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                # Treat promoted nudge like a regular error — check escalation
-                error_cat = _classify_error(nudge)
-                if _should_escalate(ctx, error_cat, Role.CODER_ESCALATION):
-                    state.escalation_count += 1
-                    state.consecutive_failures = 0
-                    from_role = str(state.current_role)
-                    state.record_role(Role.CODER_ESCALATION)
-                    _log_escalation(
-                        ctx, from_role, str(Role.CODER_ESCALATION),
-                        f"Escalating after {MAX_CONSECUTIVE_NUDGES} repeated nudges",
-                    )
-                    return CoderEscalationNode()
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return FrontdoorNode()
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=FrontdoorNode,
+            escalate_to=Role.CODER_ESCALATION,
+            escalate_cls=CoderEscalationNode,
+            allow_nudge_escalation=True,
+        )
 
 
 @dataclass
@@ -324,107 +303,24 @@ class WorkerNode(BaseNode[TaskState, TaskDeps, TaskResult]):
     ) -> Union["WorkerNode", "CoderEscalationNode", End[TaskResult]]:
         if _get_features().langgraph_worker:
             return await _run_via_langgraph(ctx, "worker")
-        state = ctx.state
+        limited = _check_pg_pre_turn_limits(ctx, "worker")
+        if limited is not None:
+            return limited
 
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (worker): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (worker): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
-
-        output, error, is_final, artifacts = await _execute_turn(ctx, state.current_role)
-        state.artifacts.update(artifacts)
-
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if error_cat == ErrorCategory.EARLY_ABORT and _admit_early_abort_escalation(ctx):
-                # NIB2-80: budget-gated — see FrontdoorNode for rationale.
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                from_role = str(state.current_role)
-                state.record_role(Role.CODER_ESCALATION)
-                _log_escalation(ctx, from_role, str(Role.CODER_ESCALATION), f"Early abort: {error[:100]}")
-                return CoderEscalationNode()
-
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s", state.current_role)
-                return WorkerNode()
-
-            if _should_escalate(ctx, error_cat, Role.CODER_ESCALATION):
-                if state.think_harder_attempted:
-                    state.think_harder_succeeded = False
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                state.think_harder_attempted = False
-                from_role = str(state.current_role)
-                state.record_role(Role.CODER_ESCALATION)
-                _log_escalation(
-                    ctx, from_role, str(Role.CODER_ESCALATION),
-                    f"Escalating after {state.consecutive_failures} failures",
-                )
-                return CoderEscalationNode()
-
-            if _should_retry(ctx, error_cat):
-                return WorkerNode()
-
-            return _make_end_result(ctx, f"[FAILED: {error}]", False)
-
-        state.consecutive_failures = 0
-        state.last_output = output
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return WorkerNode()
+        output, error, is_final, artifacts = await _execute_turn(ctx, ctx.state.current_role)
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=WorkerNode,
+            escalate_to=Role.CODER_ESCALATION,
+            escalate_cls=CoderEscalationNode,
+        )
 
 
 @dataclass
 class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
-    """Coder node for THINKING_REASONING role.
+    """Coder node for THINKING_REASONING.
 
-    Escalates to ArchitectNode on failure.
+    Escalates to ArchitectNode on failure (or model-initiated escalation).
     """
 
     async def run(
@@ -432,39 +328,19 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
     ) -> Union["CoderNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_coder:
             return await _run_via_langgraph(ctx, "coder")
+        limited = _check_pg_pre_turn_limits(ctx, "coder")
+        if limited is not None:
+            return limited
+
         state = ctx.state
-
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (coder): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (coder): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
-
         output, error, is_final, artifacts = await _execute_turn(ctx, state.current_role)
         state.artifacts.update(artifacts)
 
-        # Check model-initiated escalation
         if artifacts.get("_escalation_requested"):
             artifacts.pop("_escalation_target", None)
             reason = artifacts.pop("_escalation_reason", "Model requested")
             artifacts.pop("_escalation_requested", None)
             already_logged = bool(artifacts.pop("_escalation_handoff_logged", False))
-
             state.escalation_count += 1
             state.consecutive_failures = 0
             from_role = str(state.current_role)
@@ -488,397 +364,90 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
             _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Model-initiated: {reason}")
             return ArchitectNode()
 
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            # Record mitigation if we got here via escalation
-            if state.escalation_count > 0:
-                _record_mitigation(ctx, state.role_history[-2] if len(state.role_history) > 1 else "unknown", str(state.current_role))
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if error_cat == ErrorCategory.EARLY_ABORT and _admit_early_abort_escalation(ctx):
-                # NIB2-80: budget-gated — see FrontdoorNode for rationale.
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Early abort: {error[:100]}")
-                return ArchitectNode()
-
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s", state.current_role)
-                return CoderNode()
-
-            if _should_escalate(ctx, error_cat, Role.ARCHITECT_GENERAL):
-                if state.think_harder_attempted:
-                    state.think_harder_succeeded = False
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                state.think_harder_attempted = False
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(
-                    ctx, from_role, str(Role.ARCHITECT_GENERAL),
-                    f"Escalating after {state.consecutive_failures} failures",
-                )
-                return ArchitectNode()
-
-            if _should_retry(ctx, error_cat):
-                return CoderNode()
-
-            return _make_end_result(ctx, f"[FAILED: {error}]", False)
-
-        state.consecutive_failures = 0
-        state.last_output = output
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return CoderNode()
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=CoderNode,
+            escalate_to=Role.ARCHITECT_GENERAL,
+            escalate_cls=ArchitectNode,
+            record_mitigation=True,
+            use_escalation_role_helper=True,
+        )
 
 
 @dataclass
 class CoderEscalationNode(BaseNode[TaskState, TaskDeps, TaskResult]):
-    """Escalation coder node for CODER_ESCALATION role.
-
-    Escalates to ArchitectNode. The retired architect-coding role is
-    retained as a compatibility alias, but its servers are intentionally dead.
-    """
+    """Coder escalation node. Escalates to live architect_general."""
 
     async def run(
         self, ctx: Ctx
     ) -> Union["CoderEscalationNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_coder_escalation:
             return await _run_via_langgraph(ctx, "coder_escalation")
-        state = ctx.state
-
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (coder_escalation): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (coder_escalation): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
+        limited = _check_pg_pre_turn_limits(ctx, "coder_escalation")
+        if limited is not None:
+            return limited
 
         pre_gate_skip = _check_coder_escalation_patch_pre_gate(ctx)
         if pre_gate_skip is not None:
             return _make_end_result(ctx, json.dumps(pre_gate_skip, sort_keys=True), False)
 
         output, error, is_final, artifacts = await _execute_turn(ctx, Role.CODER_ESCALATION)
-        state.artifacts.update(artifacts)
-
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            if state.escalation_count > 0:
-                _record_mitigation(ctx, state.role_history[-2] if len(state.role_history) > 1 else "unknown", str(state.current_role))
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if error_cat == ErrorCategory.EARLY_ABORT and _admit_early_abort_escalation(ctx):
-                # NIB2-80: budget-gated — see FrontdoorNode for rationale.
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Early abort: {error[:100]}")
-                return ArchitectNode()
-
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s", state.current_role)
-                return CoderEscalationNode()
-
-            if _should_escalate(ctx, error_cat, Role.ARCHITECT_GENERAL):
-                if state.think_harder_attempted:
-                    state.think_harder_succeeded = False
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                state.think_harder_attempted = False
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(
-                    ctx, from_role, str(Role.ARCHITECT_GENERAL),
-                    f"Escalating after {state.consecutive_failures} failures",
-                )
-                return ArchitectNode()
-
-            if _should_retry(ctx, error_cat):
-                return CoderEscalationNode()
-
-            return _make_end_result(ctx, f"[FAILED: {error}]", False)
-
-        state.consecutive_failures = 0
-        state.last_output = output
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return CoderEscalationNode()
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=CoderEscalationNode,
+            escalate_to=Role.ARCHITECT_GENERAL,
+            escalate_cls=ArchitectNode,
+            record_mitigation=True,
+            use_escalation_role_helper=True,
+        )
 
 
 @dataclass
 class IngestNode(BaseNode[TaskState, TaskDeps, TaskResult]):
-    """Ingest node for INGEST_LONG_CONTEXT role (SSM path, no spec).
-
-    Escalates to ArchitectNode on failure.
-    """
+    """Ingest node for INGEST_LONG_CONTEXT. Escalates to ArchitectNode."""
 
     async def run(
         self, ctx: Ctx
     ) -> Union["IngestNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_ingest:
             return await _run_via_langgraph(ctx, "ingest")
-        state = ctx.state
+        limited = _check_pg_pre_turn_limits(ctx, "ingest")
+        if limited is not None:
+            return limited
 
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (ingest): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (ingest): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
-
-        output, error, is_final, artifacts = await _execute_turn(
-            ctx, Role.INGEST_LONG_CONTEXT
+        output, error, is_final, artifacts = await _execute_turn(ctx, Role.INGEST_LONG_CONTEXT)
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=IngestNode,
+            escalate_to=Role.ARCHITECT_GENERAL,
+            escalate_cls=ArchitectNode,
+            use_escalation_role_helper=True,
         )
-        state.artifacts.update(artifacts)
-
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if error_cat == ErrorCategory.EARLY_ABORT and _admit_early_abort_escalation(ctx):
-                # NIB2-80: budget-gated — see FrontdoorNode for rationale.
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Early abort: {error[:100]}")
-                return ArchitectNode()
-
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s", state.current_role)
-                return IngestNode()
-
-            if _should_escalate(ctx, error_cat, Role.ARCHITECT_GENERAL):
-                if state.think_harder_attempted:
-                    state.think_harder_succeeded = False
-                state.escalation_count += 1
-                state.consecutive_failures = 0
-                state.think_harder_attempted = False
-                from_role = str(state.current_role)
-                _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-                _log_escalation(
-                    ctx, from_role, str(Role.ARCHITECT_GENERAL),
-                    f"Escalating after {state.consecutive_failures} failures",
-                )
-                return ArchitectNode()
-
-            if _should_retry(ctx, error_cat):
-                return IngestNode()
-
-            return _make_end_result(ctx, f"[FAILED: {error}]", False)
-
-        state.consecutive_failures = 0
-        state.last_output = output
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return IngestNode()
 
 
 @dataclass
 class ArchitectNode(BaseNode[TaskState, TaskDeps, TaskResult]):
-    """Architect node for ARCHITECT_GENERAL role.
-
-    Terminal — no further escalation. Falls back to EXPLORE on repeated failure.
-    """
+    """Architect node — terminal. No further escalation."""
 
     async def run(
         self, ctx: Ctx
     ) -> Union["ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_architect:
             return await _run_via_langgraph(ctx, "architect")
-        state = ctx.state
+        limited = _check_pg_pre_turn_limits(ctx, "architect")
+        if limited is not None:
+            return limited
 
-        if state.turns >= state.max_turns:
-            rescued = (
-                None
-                if _should_skip_last_output_rescue_at_max_turns(state)
-                else _rescue_from_last_output(state.last_output)
-            )
-            if rescued:
-                log.info("Max-turns rescue (architect): %r", rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(
-                ctx, f"[Max turns ({state.max_turns}) reached]", False
-            )
-
-        budget_reason = _check_budget_exceeded(ctx)
-        if budget_reason:
-            rescued = _rescue_from_last_output(state.last_output)
-            if rescued:
-                log.info("Budget rescue (architect): %s — %r", budget_reason, rescued[:100])
-                return _make_end_result(ctx, rescued, True)
-            return _make_end_result(ctx, f"[{budget_reason}]", False)
-
-        output, error, is_final, artifacts = await _execute_turn(
-            ctx, Role.ARCHITECT_GENERAL
+        output, error, is_final, artifacts = await _execute_turn(ctx, Role.ARCHITECT_GENERAL)
+        return _apply_pg_transition(
+            ctx, output, error, is_final, artifacts,
+            self_cls=ArchitectNode,
+            escalate_to=None,
+            escalate_cls=None,
+            record_mitigation=True,
+            terminal=True,
         )
-        state.artifacts.update(artifacts)
 
-        if is_final:
-            tool_outputs = artifacts.get("_tool_outputs", [])
-            answer = _resolve_answer(output, tool_outputs)
-            if state.escalation_count > 0:
-                _record_mitigation(ctx, state.role_history[-2] if len(state.role_history) > 1 else "unknown", str(state.current_role))
-            return _make_end_result(ctx, answer, True)
-
-        if error:
-            if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
-                return _make_end_result(ctx, error, False)
-            state.consecutive_failures += 1
-            state.last_error = error
-            state.last_output = output
-            error_cat = _classify_error(error)
-            _record_failure(ctx, error_cat, error)
-
-            if _should_think_harder(ctx, error_cat):
-                state.think_harder_attempted = True
-                state.think_harder_config = _build_think_harder_config(state)
-                log.info("Think-harder triggered at %s (terminal role)", state.current_role)
-                return ArchitectNode()
-
-            if _should_retry(ctx, error_cat):
-                return ArchitectNode()
-
-            # Terminal — EXPLORE fallback
-            _add_evidence(ctx, "explore_fallback", -0.3)
-            return _make_end_result(
-                ctx,
-                f"[FAILED: Terminal role {state.current_role}: {error}]",
-                False,
-            )
-
-        state.consecutive_failures = 0
-        state.last_output = output
-        if state.think_harder_attempted and state.think_harder_succeeded is None:
-            state.think_harder_succeeded = True
-        nudge = artifacts.get("_nudge")
-        if nudge:
-            state.consecutive_nudges += 1
-            state.last_error = nudge
-            if state.consecutive_nudges >= MAX_CONSECUTIVE_NUDGES:
-                log.warning("Max nudges (%d) reached at %s, promoting to error", state.consecutive_nudges, state.current_role)
-                state.consecutive_failures += 1
-                state.consecutive_nudges = 0
-                return _make_end_result(
-                    ctx, _repeated_nudge_failure(state.current_role, nudge), False
-                )
-        else:
-            state.consecutive_failures = 0
-            state.consecutive_nudges = 0
-            state.last_error = ""
-        return ArchitectNode()
 
 # ── LangGraph Phase 3: populate next_node → pydantic_graph class mapping ──
 

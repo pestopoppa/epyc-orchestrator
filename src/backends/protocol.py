@@ -23,7 +23,7 @@ Usage:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterator, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from src.config import _registry_timeout
 
@@ -183,34 +183,6 @@ class LLMBackend(Protocol):
 
 
 @runtime_checkable
-class StreamingBackend(Protocol):
-    """Protocol for streaming inference backends.
-
-    Extends LLMBackend with streaming support. Backends implementing
-    this protocol can yield tokens as they're generated.
-    """
-
-    def infer(self, request: InferenceRequest) -> InferenceResult:
-        """Run inference (non-streaming)."""
-        ...
-
-    def health_check(self) -> bool:
-        """Check if backend is healthy."""
-        ...
-
-    def infer_stream(self, request: InferenceRequest) -> Iterator[StreamToken]:
-        """Run streaming inference.
-
-        Args:
-            request: Inference request (request.stream should be True).
-
-        Yields:
-            StreamToken for each generated token.
-        """
-        ...
-
-
-@runtime_checkable
 class CachingBackend(Protocol):
     """Protocol for backends with prefix caching support.
 
@@ -232,10 +204,6 @@ class CachingBackend(Protocol):
         Returns:
             Dict with cache hit rate, tokens saved, etc.
         """
-        ...
-
-    def reset_cache_stats(self) -> None:
-        """Reset cache statistics."""
         ...
 
 
@@ -299,28 +267,4 @@ class MockBackend:
 
 
 # Type aliases for convenience
-BackendType = LLMBackend | StreamingBackend | CachingBackend
-
-
-def is_streaming_backend(backend: Any) -> bool:
-    """Check if a backend supports streaming.
-
-    Args:
-        backend: Backend instance to check.
-
-    Returns:
-        True if backend implements StreamingBackend.
-    """
-    return isinstance(backend, StreamingBackend)
-
-
-def is_caching_backend(backend: Any) -> bool:
-    """Check if a backend supports caching.
-
-    Args:
-        backend: Backend instance to check.
-
-    Returns:
-        True if backend implements CachingBackend.
-    """
-    return isinstance(backend, CachingBackend)
+BackendType = LLMBackend | CachingBackend

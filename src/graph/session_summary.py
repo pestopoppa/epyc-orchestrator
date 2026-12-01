@@ -7,14 +7,11 @@ import os
 
 from src.graph.state import TaskDeps, TaskState
 
+from src.graph.turn.blocking import use_inline_calls_in_tests as _use_inline_calls_in_tests
+
 log = logging.getLogger(__name__)
 
 _SESSION_LOG_REGEN_INTERVAL = 2
-
-
-def _use_inline_calls_in_tests() -> bool:
-    """Return True when running under pytest to avoid threadpool teardown hangs."""
-    return bool(os.getenv("PYTEST_CURRENT_TEST"))
 
 
 def _init_session_log(state: TaskState, *, repl=None) -> None:

@@ -1,6 +1,5 @@
 """Real inference methods using backends."""
 
-import asyncio
 import contextlib
 import contextvars
 import json
@@ -16,7 +15,7 @@ from src.backends import serving_calls
 from src.exceptions import AdmissionDenied, ContextOverflowError
 from src.scheduling import gate_observation
 
-from .types import LLMResult
+from .call_helpers import AdmissionLease, ChunkObserver
 
 log = logging.getLogger(__name__)
 
@@ -50,9 +49,13 @@ def _prefix_index_kwargs(request: Any) -> dict[str, Any]:
     return {}
 
 
-def _frontdoor_trace_enabled() -> bool:
-    raw = os.environ.get("ORCHESTRATOR_FRONTDOOR_TRACE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+from src.backends.topology_helpers import (
+    frontdoor_trace_enabled as _frontdoor_trace_enabled,
+    per_region_locks_enabled as _per_region_locks_enabled,
+    port_of as _port_of,
+    primary_url as _primary_url,
+    shape_for_regions as _shape_for_regions,
+)
 
 
 def _is_frontdoor_role(role: str) -> bool:
@@ -105,27 +108,9 @@ def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: in
     return False
 
 
-def _primary_url(url_str: str) -> str:
-    """Extract the first concrete HTTP URL from a config URL list."""
-    if not url_str:
-        return ""
-    url = url_str.split(",")[0].strip()
-    if url.startswith("full:"):
-        url = url[len("full:") :]
-    return url
-
-
 def _extract_port(url: str) -> int | None:
-    """Extract port number from a backend URL like 'http://localhost:8080'."""
-    if not url:
-        return None
-    try:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(_primary_url(url))
-        return parsed.port
-    except Exception:
-        return None
+    """Extract port number from a backend URL (resolving comma/'full:' lists)."""
+    return _port_of(url, primary=True)
 
 
 def _raise_if_context_overflow(result: Any, role: str, backend_url: str) -> None:
@@ -306,15 +291,6 @@ def _role_config_for_backend(registry: Any | None, role: str):
     )
 
 
-def _per_region_locks_enabled() -> bool:
-    return os.environ.get("ORCHESTRATOR_PER_REGION_LOCKS", "0").strip() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
 def _backend_manages_region_locks(backend: Any) -> bool:
     """True for backends that acquire cpu_region_lock internally."""
     return hasattr(backend, "_dispatch") and hasattr(backend, "_tap_dispatch_metadata")
@@ -372,19 +348,6 @@ def _direct_native_batch_lock_spec(
     except Exception:
         return None
     return None
-
-
-def _shape_for_regions(regions: frozenset[str] | set[str] | list[str]) -> str:
-    rs = set(regions or [])
-    if rs == {"q0", "q1", "q2", "q3"}:
-        return "full"
-    if rs == {"q0", "q1"}:
-        return "half0"
-    if rs == {"q2", "q3"}:
-        return "half1"
-    if len(rs) == 1:
-        return next(iter(rs))
-    return "+".join(sorted(rs)) if rs else "unknown"
 
 
 def _direct_region_lock_metadata(
@@ -1183,180 +1146,7 @@ class InferenceMixin:
                 on_chunk=on_chunk,
             )
 
-        # Fall back to legacy ModelServer
-        if self.model_server is None:
-            raise RuntimeError(
-                f"No backend configured for role '{role}'. Provide server_urls or model_server."
-            )
-        if _request_chat_payload(self) is not None:
-            raise RuntimeError(
-                f"Client tool mode needs a llama-server chat-completions backend; "
-                f"role '{role}' is served by the legacy ModelServer path."
-            )
-
-        from src.model_server import InferenceRequest
-        from src.config import get_config
-
-        role_timeout = (
-            get_config().timeouts.role_timeouts_dict().get(role, self.config.call_timeout)
-        )
-        role_timeout = self._clamp_timeout_to_request_budget(role_timeout)
-
-        request = InferenceRequest(
-            role=role,
-            prompt=prompt,
-            n_tokens=n_tokens,
-            timeout=role_timeout,
-            stop_sequences=stop_sequences,
-            cache_prompt=self.cache_prompt,
-            temperature=temperature,
-            seed=seed,
-            top_p=top_p,
-            top_k=top_k,
-            json_schema=json_schema,
-            grammar=grammar,
-            n_probs=n_probs,
-            post_sampling_probs=post_sampling_probs,
-        )
-        req_started = time.perf_counter()
-        from src.inference_lock import inference_lock
-
-        _ms_port = _extract_port(
-            (self.server_urls or {}).get(role, "") if hasattr(self, "server_urls") else ""
-        )
-        self._stage_serving_caller(
-            role,
-            request,
-            (self.server_urls or {}).get(role, "") if hasattr(self, "server_urls") else "",
-            _ms_port,
-        )
-        prompt_usage_attempt = self._begin_request_prompt_tokens()
-        output_usage_attempt = self._begin_request_output_tokens(role)
-        try:
-            with inference_lock(
-                role,
-                cancel_check=self.get_request_cancel_check(),
-                deadline_s=self.get_request_deadline_s(),
-                request_tag=self.get_request_task_id(),
-                port=_ms_port,
-            ):
-                request.timeout = self._clamp_timeout_to_request_budget(request.timeout)
-                result = self.model_server.infer(role, request)
-        except Exception as exc:
-            serving_calls.abandon_staged(exc)
-            req_elapsed_ms = (time.perf_counter() - req_started) * 1000
-            self._set_last_inference_meta({
-                "role": role,
-                "transport": "model_server",
-                "elapsed_ms": req_elapsed_ms,
-                "completion_reason": "exception",
-                "error": str(exc),
-            })
-            self._record_request_prompt_tokens(None, prompt_usage_attempt)
-            self._record_request_output_tokens(None, None, output_usage_attempt)
-            if "lock timeout" in str(exc).lower() or "cancelled" in str(exc).lower():
-                log.warning(
-                    "Inference aborted before model call (role=%s, transport=model_server, elapsed_ms=%.1f): %s",
-                    role,
-                    req_elapsed_ms,
-                    exc,
-                )
-            raise
-
-        serving_calls.clear_staged()
-        req_elapsed_ms = (time.perf_counter() - req_started) * 1000
-        try:
-            _raise_if_context_overflow(
-                result,
-                role,
-                (self.server_urls or {}).get(role, "") if hasattr(self, "server_urls") else "",
-            )
-        except Exception as exc:
-            # The backend answered, but this path does not expose a finalized per-call
-            # usage record when context validation raises. Keep the request total unknown.
-            self._set_last_inference_meta({
-                "role": role, "completion_reason": "context_overflow",
-                "error": str(exc), "usage_censored": True,
-            })
-            self._record_request_prompt_tokens(None, prompt_usage_attempt)
-            self._record_request_output_tokens(None, None, output_usage_attempt)
-            raise
-        call_meta: dict[str, Any] = {
-            "role": role,
-            "transport": "model_server",
-            "elapsed_ms": req_elapsed_ms,
-            "first_token_ms": getattr(result, "first_token_ms", 0.0),
-            "stream_chunks": getattr(result, "stream_chunks", 0),
-            "completion_reason": getattr(result, "completion_reason", "") or "unknown",
-            "tokens": result.tokens_generated,
-            "output_tokens_reported": getattr(result, "output_tokens_reported", None),
-            "output_tokens_source": getattr(result, "output_tokens_source", None),
-            "prompt_tokens": getattr(result, "prompt_tokens", None),
-            "usage_censored": not result.success or result.partial,
-            "error": getattr(result, "error_message", None),
-            "prompt_ms": result.prompt_eval_ms,
-            "gen_ms": result.generation_ms,
-            "overhead_ms": result.http_overhead_ms,
-            "completion_probabilities": list(getattr(result, "completion_probabilities", []) or []),
-            # The server's own prompt accounting (None = not reported; never estimated).
-            "server_prompt_tokens": getattr(result, "prompt_tokens", None),
-            "server_cache_n": getattr(result, "cached_prompt_tokens", None),
-        }
-        server_timings = getattr(result, "timings", None)
-        if isinstance(server_timings, dict):
-            # Preserve validated raw /completion counts for the call recorder;
-            # missing or malformed values remain unknown, never estimated.
-            prompt_n = _server_count(server_timings.get("prompt_n"))
-            cache_n = _server_count(server_timings.get("cache_n"))
-            call_meta.update(
-                {
-                    "prompt_n": prompt_n,
-                    "cache_n": cache_n,
-                    "prompt_ms": _server_duration(server_timings.get("prompt_ms")),
-                    "prompt_tokens": call_meta.get("prompt_tokens") if _server_count(call_meta.get("prompt_tokens")) is not None else (
-                        prompt_n + cache_n if prompt_n is not None and cache_n is not None else None
-                    ),
-                    "cached_prompt_tokens": cache_n,
-                }
-            )
-        self._set_last_inference_meta(call_meta)
-        self._record_request_prompt_tokens(
-            call_meta.get("prompt_tokens"), prompt_usage_attempt
-        )
-        self._record_request_output_tokens(
-            getattr(result, "output_tokens_reported", None)
-            if result.success
-            and not result.partial
-            and getattr(result, "completion_reason", "") != "read_timeout"
-            else None,
-            getattr(result, "output_tokens_source", None),
-            output_usage_attempt,
-        )
-        if _is_frontdoor_role(role) and _frontdoor_trace_enabled():
-            log.warning(
-                "Frontdoor inference telemetry: transport=model_server elapsed_ms=%.1f "
-                "first_token_ms=%.1f chunks=%d completion_reason=%s "
-                "tokens=%d prompt_ms=%.1f gen_ms=%.1f overhead_ms=%.1f",
-                req_elapsed_ms,
-                getattr(result, "first_token_ms", 0.0),
-                getattr(result, "stream_chunks", 0),
-                getattr(result, "completion_reason", "") or "unknown",
-                result.tokens_generated,
-                result.prompt_eval_ms,
-                result.generation_ms,
-                result.http_overhead_ms,
-            )
-
-        scope = self._request_scope()
-        with scope.lock:
-            scope.total_tokens_generated += (
-                _server_count(getattr(result, "output_tokens_reported", None)) or 0
-            )
-            scope.total_prompt_eval_ms += result.prompt_eval_ms
-            scope.total_generation_ms += result.generation_ms
-            if result.predicted_per_second > 0:
-                scope.last_predicted_tps = result.predicted_per_second
-        return result.output
+        raise RuntimeError(f"No backend configured for role '{role}'")
 
     def _call_caching_backend(
         self,
@@ -1510,7 +1300,6 @@ class InferenceMixin:
         # Use primary URL for admission/health tracking (round-robin handled by backend layer)
         backend_url = _primary_url(self.server_urls.get(role, "")) if self.server_urls else ""
         admission = getattr(self, "admission_controller", None)
-        admitted = False
         cancel_check = self.get_request_cancel_check()
         deadline_s = self.get_request_deadline_s()
         request_priority = self.get_request_priority()
@@ -1538,137 +1327,43 @@ class InferenceMixin:
         # HSF-3: the native backend-admission boundary. This is not frontend
         # arrival, and is recorded only on records produced after this hook.
         enqueue_ts_epoch = time.time()
-        if backend_url and admission:
-            # Bounded wait at admission gate to smooth burst contention while
-            # honoring request cancellation/deadlines.
-            wait_budget_s = 2.0 if deadline_s is None else None
-            if not admission.acquire(
-                backend_url,
-                priority=request_priority,
-                wait=True,
-                timeout_s=wait_budget_s,
-                deadline_s=deadline_s,
-                cancel_check=cancel_check,
-            ):
-                raise AdmissionDenied(f"[ERROR: admission] Backend queue full for {backend_url}")
-            admitted = True
-
-        # Shared (unified) KV pool — the PRIMARY overflow defence: never
-        # oversubscribe it. Request slots are not the binding limit there,
-        # tokens are, and llama-server fails EVERY in-flight request when the
-        # pool runs dry. A request whose reservation (prompt + generation
-        # budget) cannot fit alongside the in-flight ones is QUEUED (FCFS,
-        # bounded by its own deadline/cancellation) and never dispatched until
-        # it fits. Server-side exhaustion retry is only the fallback.
-        # Single-URL roles only (a fleet dispatches below, to an endpoint this
-        # layer does not know yet). Inert unless the server is known unified.
-        pool_admission = None
-        pool_ticket = None
-        pool_success = False
-        if backend_url and "," not in (self.server_urls.get(role, "") or ""):
-            try:
-                from src.backends.context_limits import get_context_limit_resolver
-
-                pool_limit = get_context_limit_resolver().limit_for_url(backend_url)
-            except Exception:
-                pool_limit = None
-            if pool_limit is not None and pool_limit.shared_pool:
-                from src.scheduling.kv_pool_admission import get_shared_pool_admission
-
-                from src.backends.context_limits import estimate_tokens_conservative
-                from src.scheduling.kv_pool_admission import KVPoolQueueFull
-
-                pool_admission = get_shared_pool_admission()
-                pool_prompt_tokens = estimate_tokens_conservative(prompt)
-                pool_new_tokens = n_tokens if n_tokens and n_tokens > 0 else DEFAULT_GENERATION_BUDGET_TOKENS
-                pool_tokens_needed = pool_admission.reservation_tokens(
-                    backend_url, pool_prompt_tokens, pool_new_tokens
-                )
-                try:
-                    pool_ticket = pool_admission.acquire(
-                        backend_url,
-                        pool_prompt_tokens,
-                        pool_limit.pool_tokens,
-                        max_new_tokens=pool_new_tokens,
-                        deadline_s=deadline_s,
-                        cancel_check=cancel_check,
-                        # KVU-15a: lets admission size the long-prefill rule on
-                        # NEW tokens (an idle slot's cached prefix is credited).
-                        # A chat payload is templated server-side, so its text
-                        # is not what the slot caches: whole-prompt sizing.
-                        prompt_text=(
-                            prompt if getattr(request, "chat_payload", None) is None else None
-                        ),
-                        # KVU-15c: the primary credit source — the prefix this
-                        # server already served (orchestrator-side history),
-                        # fingerprinted exactly as the serving record does, so a
-                        # chat payload is covered too.
-                        prefix_ladder=serving_calls.prefix_ladder(request),
-                        # RTG-58 P2: the prefix-index key, only with the flag on.
-                        **_prefix_index_kwargs(request),
-                    )
-                except KVPoolQueueFull as queue_full:
-                    if admitted and admission:
-                        admission.release(backend_url)
-                    raise ContextOverflowError(
-                        f"context overflow (shared KV pool admission queue full) on role {role} "
-                        f"({backend_url}): {queue_full.queued} requests already queued "
-                        f"(limit {queue_full.limit}); retry later — never dispatched",
-                        kind=ContextOverflowError.POOL_EXHAUSTED,
-                        role=role,
-                        backend_url=backend_url,
-                        n_ctx=pool_limit.per_request_n_ctx,
-                        source="admission",
-                    ) from queue_full
-                if pool_ticket is None:
-                    if admitted and admission:
-                        admission.release(backend_url)
-                    raise ContextOverflowError(
-                        f"context overflow (shared KV pool busy) on role {role} ({backend_url}): "
-                        f"queued {pool_tokens_needed} tokens behind "
-                        f"{pool_admission.in_flight_tokens(backend_url)} reserved "
-                        f"(pool {pool_limit.pool_tokens}"
-                        + (
-                            ", waiting for the in-flight long prefill"
-                            if pool_admission.is_long_prefill(pool_prompt_tokens)
-                            and pool_admission.long_prefill_lease_busy(backend_url)
-                            else ""
-                        )
-                        + ") and the request's wait budget ended before it fit; "
-                        "it was never dispatched",
-                        kind=ContextOverflowError.POOL_EXHAUSTED,
-                        role=role,
-                        backend_url=backend_url,
-                        n_ctx=pool_limit.per_request_n_ctx,
-                        source="admission",
-                    )
-
-        # WP-12 fleet layer: a fleet-shared backend records health per
-        # DISPATCHED endpoint itself (one circuit per fleet port). The
-        # legacy primary-URL proxy bookkeeping below is skipped for it —
-        # fast-fail instead asks whether ANY fleet endpoint is available
-        # (fleet circuit open == all endpoints open). Legacy backends
-        # (attribute absent) keep the existing behavior byte-identical.
-        fleet_managed = bool(getattr(backend, "fleet_health_managed", False))
+        lease = AdmissionLease()
+        lifecycle_token = None
         from src.runtime.live_telemetry import (
             bind_lifecycle_context,
             emit_lifecycle_transition,
             reset_lifecycle_context,
         )
 
-        lifecycle_identity = {
-            "request_id": request.inference_request_id,
-            "task_id": request.task_id,
-            "batch_id": request.batch_id,
-            "role": role,
-            "model": getattr(getattr(role_config, "model", None), "name", None),
-            "port": _extract_port(backend_url),
-        }
-        lifecycle_token = bind_lifecycle_context(**lifecycle_identity)
-
         prompt_usage_attempt = None
         output_usage_attempt = None
         try:
+            self._acquire_admissions(
+                lease,
+                role=role,
+                prompt=prompt,
+                n_tokens=n_tokens,
+                request=request,
+                backend_url=backend_url,
+                admission=admission,
+                request_priority=request_priority,
+                deadline_s=deadline_s,
+                cancel_check=cancel_check,
+            )
+
+            # WP-12 fleet layer: a fleet-shared backend records health per
+            # DISPATCHED endpoint itself (one circuit per fleet port).
+            fleet_managed = bool(getattr(backend, "fleet_health_managed", False))
+            lifecycle_identity = {
+                "request_id": request.inference_request_id,
+                "task_id": request.task_id,
+                "batch_id": request.batch_id,
+                "role": role,
+                "model": getattr(getattr(role_config, "model", None), "name", None),
+                "port": _extract_port(backend_url),
+            }
+            lifecycle_token = bind_lifecycle_context(**lifecycle_identity)
+
             # Circuit breaker: fast-fail if backend is known to be down
             if backend_url and self.health_tracker:
                 if fleet_managed:
@@ -1737,24 +1432,19 @@ class InferenceMixin:
 
             self._stage_serving_caller(role, request, backend_url, _cb_port)
             serving_calls.annotate_staged(enqueue_ts_epoch=enqueue_ts_epoch)
-            if pool_admission is not None and pool_ticket is not None:
+            _kv_record = lease.admission_record()
+            if _kv_record is not None:
                 # KVU-15c: the admission decision (credit, its source) rides
                 # the serving record as ``kv_admission``, so KVU-15b can compare
                 # the credited prefix with the server's ``cache_n``.
-                serving_calls.annotate_staged(
-                    kv_admission=pool_admission.admission_record(pool_ticket)
-                )
+                serving_calls.annotate_staged(kv_admission=_kv_record)
             prompt_usage_attempt = self._begin_request_prompt_tokens()
             output_usage_attempt = self._begin_request_output_tokens(role)
             try:
                 with lock_ctx:
                     request.timeout = self._clamp_timeout_to_request_budget(request.timeout)
                     if prefill_allowance:
-                        _kv_info = (
-                            pool_admission.admission_record(pool_ticket)
-                            if pool_admission is not None and pool_ticket is not None
-                            else None
-                        ) or {}
+                        _kv_info = lease.admission_record() or {}
                         _note_prefill_budget(
                             prefill_allowance,
                             request.timeout,
@@ -1779,9 +1469,7 @@ class InferenceMixin:
                         if first_output_emitted:
                             return
                         first_output_emitted = True
-                        if pool_admission is not None:
-                            # Prefill is over: hand on the long-prefill lease.
-                            pool_admission.prefill_done(backend_url, pool_ticket)
+                        lease.prefill_done()
                         emit_lifecycle_transition(
                             "first_output",
                             details={"content_chars": len(content)},
@@ -1837,67 +1525,33 @@ class InferenceMixin:
                             tap_metadata["request_keys"] = trace_keys
                         with tap_section(role, prompt, metadata=tap_metadata) as tap:
                             if can_stream:
-                                # Early-stop: if _early_stop_check is set, wrap the
-                                # tap callback to also check accumulated output and
-                                # raise StopIteration to abort streaming.
-                                _stop_check = getattr(self, "_early_stop_check", None)
-                                # Always accumulate for repetition detection,
-                                # even when no _early_stop_check is set.
-                                _acc: list[str] = []
-                                _chunk_count = 0
-                                _REP_CHECK_INTERVAL = 50  # check every ~50 chunks
-                                # Schema/grammar-constrained requests bound
-                                # their own output shape; structural repeats
-                                # (one near-identical object per question)
-                                # are expected, not a degenerate loop. See
-                                # _request_is_grammar_constrained docstring.
-                                _rep_guard_active = not _request_is_grammar_constrained(request)
-
-                                _cancel = self.get_request_cancel_check()
-
-                                def _on_chunk_guarded(content: str) -> None:
-                                    nonlocal _chunk_count
-                                    _emit_first_output(content)
-                                    tap.write_chunk(content)
-                                    _acc.append(content)
-                                    _chunk_count += 1
-                                    if on_chunk is not None:
-                                        on_chunk(content)
-                                    # Client disconnect → abort streaming to release lock sooner.
-                                    if _cancel is not None and _cancel():
-                                        raise StopIteration
-                                    # Caller-provided early-stop (FINAL, TOON, etc.)
-                                    if _stop_check is not None and _stop_check("".join(_acc)):
-                                        raise StopIteration
-                                    # Repetition guard: check periodically
-                                    if _rep_guard_active and _chunk_count % _REP_CHECK_INTERVAL == 0:
-                                        if _detect_streaming_repetition("".join(_acc)):
-                                            log.warning(
-                                                "Repetition loop detected after %d chunks, "
-                                                "aborting generation",
-                                                _chunk_count,
-                                            )
-                                            raise StopIteration
-
+                                observer = ChunkObserver(
+                                    first_output_cb=_emit_first_output,
+                                    on_chunk=on_chunk,
+                                    cancel_check=self.get_request_cancel_check(),
+                                    tap=tap,
+                                    early_stop=getattr(self, "_early_stop_check", None),
+                                    rep_guard=(
+                                        None
+                                        if _request_is_grammar_constrained(request)
+                                        else _detect_streaming_repetition
+                                    ),
+                                )
                                 result = backend.infer_stream_text(
-                                    role_config, request, on_chunk=_on_chunk_guarded
+                                    role_config, request, on_chunk=observer
                                 )
                             else:
                                 # Prefer streaming for cancellation support
                                 if not batch_only and hasattr(
                                     backend, "infer_stream_text"
                                 ):
-                                    _cancel_tap = self.get_request_cancel_check()
-
-                                    def _on_chunk_tap(content: str) -> None:
-                                        _emit_first_output(content)
-                                        if on_chunk is not None:
-                                            on_chunk(content)
-                                        if _cancel_tap is not None and _cancel_tap():
-                                            raise StopIteration
-
+                                    observer = ChunkObserver(
+                                        first_output_cb=_emit_first_output,
+                                        on_chunk=on_chunk,
+                                        cancel_check=self.get_request_cancel_check(),
+                                    )
                                     result = backend.infer_stream_text(
-                                        role_config, request, on_chunk=_on_chunk_tap
+                                        role_config, request, on_chunk=observer
                                     )
                                 else:
                                     result = backend.infer(role_config, request)
@@ -1928,17 +1582,13 @@ class InferenceMixin:
                         # cancellation checkpoint, preventing indefinite lock
                         # hold when the httpx batch read hangs.
                         if not batch_only and hasattr(backend, "infer_stream_text"):
-                            _cancel_nt = self.get_request_cancel_check()
-
-                            def _cancel_only(content: str) -> None:
-                                _emit_first_output(content)
-                                if on_chunk is not None:
-                                    on_chunk(content)
-                                if _cancel_nt is not None and _cancel_nt():
-                                    raise StopIteration
-
+                            observer = ChunkObserver(
+                                first_output_cb=_emit_first_output,
+                                on_chunk=on_chunk,
+                                cancel_check=self.get_request_cancel_check(),
+                            )
                             result = backend.infer_stream_text(
-                                role_config, request, on_chunk=_cancel_only
+                                role_config, request, on_chunk=observer
                             )
                         else:
                             result = backend.infer(role_config, request)
@@ -2092,7 +1742,7 @@ class InferenceMixin:
                 ):
                     result.completion_reason = "context_limit"
                     call_meta["completion_reason"] = "context_limit"
-            pool_success = True
+            lease.pool_success = True
 
             # Record success/failure for circuit breaker.
             # Partial results (read_timeout with salvaged output) count as
@@ -2134,11 +1784,106 @@ class InferenceMixin:
                     scope.last_predicted_tps = result.predicted_per_second
             return result.output
         finally:
-            reset_lifecycle_context(lifecycle_token)
-            if pool_admission is not None:
-                pool_admission.release(backend_url, pool_ticket, success=pool_success)
-            if admitted and admission:
-                admission.release(backend_url)
+            if lifecycle_token is not None:
+                reset_lifecycle_context(lifecycle_token)
+            lease.__exit__(None, None, None)
+
+    def _acquire_admissions(
+        self,
+        lease: AdmissionLease,
+        *,
+        role: str,
+        prompt: str,
+        n_tokens: int,
+        request: Any,
+        backend_url: str,
+        admission: Any,
+        request_priority: Any,
+        deadline_s: float | None,
+        cancel_check: Callable[[], bool] | None,
+    ) -> None:
+        """Acquire HTTP admission and optional unified KV-pool ticket into ``lease``."""
+        if backend_url and admission:
+            wait_budget_s = 2.0 if deadline_s is None else None
+            if not lease.acquire_http(
+                admission,
+                backend_url,
+                priority=request_priority,
+                wait=True,
+                timeout_s=wait_budget_s,
+                deadline_s=deadline_s,
+                cancel_check=cancel_check,
+            ):
+                raise AdmissionDenied(f"[ERROR: admission] Backend queue full for {backend_url}")
+
+        if backend_url and "," not in (self.server_urls.get(role, "") or ""):
+            try:
+                from src.backends.context_limits import get_context_limit_resolver
+
+                pool_limit = get_context_limit_resolver().limit_for_url(backend_url)
+            except Exception:
+                pool_limit = None
+            if pool_limit is not None and pool_limit.shared_pool:
+                from src.backends.context_limits import estimate_tokens_conservative
+                from src.scheduling.kv_pool_admission import (
+                    KVPoolQueueFull,
+                    get_shared_pool_admission,
+                )
+
+                pool_admission = get_shared_pool_admission()
+                pool_prompt_tokens = estimate_tokens_conservative(prompt)
+                pool_new_tokens = (
+                    n_tokens if n_tokens and n_tokens > 0 else DEFAULT_GENERATION_BUDGET_TOKENS
+                )
+                pool_tokens_needed = pool_admission.reservation_tokens(
+                    backend_url, pool_prompt_tokens, pool_new_tokens
+                )
+                try:
+                    pool_ticket = pool_admission.acquire(
+                        backend_url,
+                        pool_prompt_tokens,
+                        pool_limit.pool_tokens,
+                        max_new_tokens=pool_new_tokens,
+                        deadline_s=deadline_s,
+                        cancel_check=cancel_check,
+                        prompt_text=(
+                            prompt if getattr(request, "chat_payload", None) is None else None
+                        ),
+                        prefix_ladder=serving_calls.prefix_ladder(request),
+                        **_prefix_index_kwargs(request),
+                    )
+                except KVPoolQueueFull as queue_full:
+                    raise ContextOverflowError(
+                        f"context overflow (shared KV pool admission queue full) on role {role} "
+                        f"({backend_url}): {queue_full.queued} requests already queued "
+                        f"(limit {queue_full.limit}); retry later — never dispatched",
+                        kind=ContextOverflowError.POOL_EXHAUSTED,
+                        role=role,
+                        backend_url=backend_url,
+                        n_ctx=pool_limit.per_request_n_ctx,
+                        source="admission",
+                    ) from queue_full
+                if pool_ticket is None:
+                    raise ContextOverflowError(
+                        f"context overflow (shared KV pool busy) on role {role} ({backend_url}): "
+                        f"queued {pool_tokens_needed} tokens behind "
+                        f"{pool_admission.in_flight_tokens(backend_url)} reserved "
+                        f"(pool {pool_limit.pool_tokens}"
+                        + (
+                            ", waiting for the in-flight long prefill"
+                            if pool_admission.is_long_prefill(pool_prompt_tokens)
+                            and pool_admission.long_prefill_lease_busy(backend_url)
+                            else ""
+                        )
+                        + ") and the request's wait budget ended before it fit; "
+                        "it was never dispatched",
+                        kind=ContextOverflowError.POOL_EXHAUSTED,
+                        role=role,
+                        backend_url=backend_url,
+                        n_ctx=pool_limit.per_request_n_ctx,
+                        source="admission",
+                    )
+                lease.attach_pool_ticket(pool_admission, backend_url, pool_ticket)
 
     def _real_batch(
         self,
@@ -2167,18 +1912,10 @@ class InferenceMixin:
         Returns:
             List of model responses in order.
         """
-        # Use worker pool for worker roles if configured
-        if self.use_worker_pool and role.startswith("worker"):
-            return self._worker_pool_batch(
-                prompts, role, json_schema=json_schema, grammar=grammar, n_tokens=n_tokens,
-            )
-
         # Check if we have a backend for this role
         backend = self._backends.get(role)
-        if backend is None and self.model_server is None:
-            raise RuntimeError(
-                f"No backend configured for role '{role}'. Provide server_urls or model_server."
-            )
+        if backend is None:
+            raise RuntimeError(f"No backend configured for role '{role}'")
 
         role_limit = getattr(self, "_get_role_limit", lambda _r: self.config.batch_parallelism)(
             role
@@ -2222,227 +1959,3 @@ class InferenceMixin:
                     results[idx] = f"[ERROR: {e}]"
 
         return [r if r is not None else "" for r in results]
-
-    def _worker_pool_batch(
-        self,
-        prompts: list[str],
-        role: str,
-        json_schema: dict | None = None,
-        grammar: str | None = None,
-        n_tokens: int | None = None,
-    ) -> list[str]:
-        """Execute batch using the heterogeneous worker pool.
-
-        Routes to appropriate worker type based on role.
-
-        Args:
-            prompts: List of prompts.
-            role: Worker role (determines task type routing).
-            json_schema: Optional JSON schema constraining the whole batch
-                (forwarded to ``WorkerPoolManager.batch``'s ``/completion``
-                payload). Omitted reproduces the prior call byte-for-byte.
-            grammar: Optional GBNF grammar for the whole batch.
-            n_tokens: Optional max-tokens cap for the whole batch. Forwarded
-                to ``WorkerPoolManager.batch`` as ``max_tokens`` (its own
-                parameter name); the ``_fallback_batch``/``_real_call`` side
-                keeps the ``n_tokens`` name throughout. Omitted reproduces
-                the prior call byte-for-byte.
-
-        Returns:
-            List of model responses in order.
-        """
-        # Determine task type from role.
-        # Canonical worker aliases collapse to their live task families
-        # (e.g. worker_general -> explore, worker_coder -> coder, etc.).
-        task_type = "explore"  # default
-        if "_" in role:
-            suffix = role.split("_", 1)[1]
-            task_type = self.WORKER_TASK_ROUTING.get(suffix, suffix)
-
-        # extra: kwargs for the _fallback_batch/_real_call side (n_tokens).
-        # worker_pool_extra: kwargs for WorkerPoolManager.batch, which names
-        # its token cap max_tokens, not n_tokens.
-        extra: dict[str, Any] = {}
-        if json_schema is not None:
-            extra["json_schema"] = json_schema
-        if grammar is not None:
-            extra["grammar"] = grammar
-        if n_tokens is not None:
-            extra["n_tokens"] = n_tokens
-
-        worker_pool_extra: dict[str, Any] = {}
-        if json_schema is not None:
-            worker_pool_extra["json_schema"] = json_schema
-        if grammar is not None:
-            worker_pool_extra["grammar"] = grammar
-        if n_tokens is not None:
-            worker_pool_extra["max_tokens"] = n_tokens
-
-        try:
-            # Run async batch in sync context
-            # WorkerPoolManager returns text only and has no native output-usage
-            # carrier; its generation (including a failed attempt before fallback)
-            # makes the whole request aggregate unknown.
-            self.mark_request_prompt_usage_unknown()
-            self.mark_request_output_usage_unknown()
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
-            timeout_s = self._remaining_deadline_s()
-            batch_coro = self.worker_pool.batch(prompts, task_type=task_type, **worker_pool_extra)
-            if timeout_s is not None:
-                timeout_s = max(1.0, timeout_s)
-                batch_coro = asyncio.wait_for(batch_coro, timeout=timeout_s)
-                self._budget_diagnostics["budget_applied"] = True
-                self._budget_diagnostics["timeout_clamp_events"] += 1
-            if loop is not None and loop.is_running():
-                # If we're already in an async context, create a new task
-                import nest_asyncio
-
-                nest_asyncio.apply()
-                results = loop.run_until_complete(batch_coro)
-            else:
-                results = asyncio.run(batch_coro)
-            return results
-        except Exception as e:
-            # Fall back to standard batch if worker pool fails
-            logging.getLogger(__name__).warning(
-                f"Worker pool batch failed, falling back to standard: {e}"
-            )
-            return self._fallback_batch(prompts, role, **extra)
-
-    def _fallback_batch(
-        self,
-        prompts: list[str],
-        role: str,
-        json_schema: dict | None = None,
-        grammar: str | None = None,
-        n_tokens: int | None = None,
-    ) -> list[str]:
-        """Fallback batch implementation using ThreadPoolExecutor.
-
-        Used when worker pool is unavailable or fails.
-        """
-        extra: dict[str, Any] = {}
-        if json_schema is not None:
-            extra["json_schema"] = json_schema
-        if grammar is not None:
-            extra["grammar"] = grammar
-        if n_tokens is not None:
-            extra["n_tokens"] = n_tokens
-
-        results: list[str | None] = [None] * len(prompts)
-
-        with ThreadPoolExecutor(max_workers=self.config.batch_parallelism) as executor:
-            future_to_idx = {
-                executor.submit(
-                    contextvars.copy_context().run, self._real_call, prompt, role, **extra
-                ): i
-                for i, prompt in enumerate(prompts)
-            }
-
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    results[idx] = f"[ERROR: {e}]"
-
-        return [r if r is not None else "" for r in results]
-
-    def _real_call_monitored(
-        self,
-        prompt: str,
-        role: str,
-        monitor: Any,
-    ) -> LLMResult:
-        """Make real inference call with monitoring.
-
-        Args:
-            prompt: The full prompt.
-            role: The role determining which model to use.
-            monitor: GenerationMonitor instance.
-
-        Returns:
-            LLMResult with text and abort status.
-
-        Raises:
-            RuntimeError: If model server not configured.
-        """
-        if self.model_server is None:
-            raise RuntimeError("ModelServer not configured for real inference")
-
-        # Reset monitor for this generation
-        monitor.reset()
-
-        # Use the model server's streaming infer method
-        from src.model_server import InferenceRequest
-
-        request = InferenceRequest(
-            role=role,
-            prompt=prompt,
-            timeout=self.config.call_timeout,
-            stream=True,  # Enable streaming for per-token monitoring
-        )
-        request.timeout = self._clamp_timeout_to_request_budget(request.timeout)
-        output_usage_attempt = self._begin_request_output_tokens(role)
-
-        output_tokens = []
-        from src.inference_lock import inference_lock
-
-        _mon_port = _extract_port(
-            (self.server_urls or {}).get(role, "") if hasattr(self, "server_urls") else ""
-        )
-        with inference_lock(
-            role,
-            cancel_check=self.get_request_cancel_check(),
-            deadline_s=self.get_request_deadline_s(),
-            request_tag=self.get_request_task_id(),
-            port=_mon_port,
-        ):
-            request.timeout = self._clamp_timeout_to_request_budget(request.timeout)
-            for token_id, logits in self.model_server.infer_stream(role, request):
-                output_tokens.append(token_id)
-
-                # Update monitor with real logits
-                monitor.update(token_id, logits)
-
-                # Check if we should abort
-                should_abort, abort_reason = monitor.should_abort()
-                if should_abort:
-                    health = monitor.get_health()
-                    # Decode partial output
-                    partial_text = self.model_server.decode_tokens(output_tokens)
-                    self._record_request_output_tokens(
-                        None, None, output_usage_attempt
-                    )
-                    return LLMResult(
-                        text=partial_text,
-                        aborted=True,
-                        abort_reason=abort_reason.value,
-                        tokens_generated=len(output_tokens),
-                        tokens_saved=0,  # Unknown for real inference
-                        failure_probability=health.estimated_failure_prob,
-                        avg_token_entropy=health.avg_token_entropy,
-                        current_entropy=health.current_entropy,
-                    )
-
-        # Completed without abort
-        health = monitor.get_health()
-        full_text = self.model_server.decode_tokens(output_tokens)
-        self._record_request_output_tokens(
-            getattr(request, "stream_output_tokens_reported", None),
-            getattr(request, "stream_output_tokens_source", None),
-            output_usage_attempt,
-        )
-        self.total_tokens_generated += len(output_tokens)
-
-        return LLMResult(
-            text=full_text,
-            aborted=False,
-            tokens_generated=len(output_tokens),
-            failure_probability=health.estimated_failure_prob,
-            avg_token_entropy=health.avg_token_entropy,
-            current_entropy=health.current_entropy,
-        )

@@ -199,19 +199,6 @@ class RoundRobinBackend:
         finally:
             self._release(idx)
 
-    def infer_streaming(self, role_config: Any, request: Any) -> Any:
-        backend, idx = self._next_for_request(request)
-        _t0 = time.time()
-        _err: BaseException | None = None
-        try:
-            return backend.infer_streaming(role_config, request)
-        except BaseException as exc:
-            _err = exc
-            raise
-        finally:
-            self._release(idx)
-            _record_streaming_handoff(backend, role_config, request, _t0, _err)
-
     def infer_stream_text(self, role_config: Any, request: Any, on_chunk: Any = None) -> Any:
         backend, idx = self._next_for_request(request)
         try:

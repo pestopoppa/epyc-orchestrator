@@ -95,28 +95,12 @@ def _get_base_url(backend: Any) -> str | None:
     return None
 
 
-def _extract_port(url: str | None) -> int | None:
-    if not url:
-        return None
-    try:
-        from urllib.parse import urlparse
-
-        return urlparse(url).port
-    except Exception:
-        return None
-
-
-def _shape_for_regions(regions: frozenset[str] | set[str] | list[str]) -> str:
-    rs = set(regions or [])
-    if rs == {"q0", "q1", "q2", "q3"}:
-        return "full"
-    if rs == {"q0", "q1"}:
-        return "half0"
-    if rs == {"q2", "q3"}:
-        return "half1"
-    if len(rs) == 1:
-        return next(iter(rs))
-    return "+".join(sorted(rs)) if rs else "unknown"
+from src.backends.topology_helpers import (
+    per_region_locks_enabled as _per_region_locks_enabled_flag,
+    port_of as _extract_port,
+    shape_for_regions as _shape_for_regions,
+)
+from src.env_parsing import env_bool
 
 
 def _slot_filename(role: str, session_id: str, txn_id: str) -> str:
@@ -1304,36 +1288,17 @@ class ConcurrencyAwareBackend:
 
     @staticmethod
     def _per_region_locks_enabled() -> bool:
-        import os as _os
-        return _os.environ.get("ORCHESTRATOR_PER_REGION_LOCKS", "0").strip() in {
-            "1", "true", "yes", "on",
-        }
+        return _per_region_locks_enabled_flag()
 
     @staticmethod
     def _placement_state_machine_enabled() -> bool:
-        """WP-2: gate the topology-safe placement filter + poll-on-queue
-        fallback. Default off — operators flip to 1 after the WP-2 gate
-        (4-way frontdoor shows 3 active + 1 queued, never overlap).
-
-        When off, falls back to the prior greedy try-loop + blocking-on-full
-        fallback so existing deployments are unaffected by this code landing.
-        """
-        import os as _os
-        return _os.environ.get("ORCHESTRATOR_PLACEMENT_STATE_MACHINE", "0").strip() in {
-            "1", "true", "yes", "on",
-        }
+        """WP-2: gate the topology-safe placement filter + poll-on-queue fallback."""
+        return env_bool("ORCHESTRATOR_PLACEMENT_STATE_MACHINE", False)
 
     @staticmethod
     def _cross_role_disjoint_placement_enabled() -> bool:
-        """Part A (shape-keyed-contention-gating): when on, placement excludes
-        regions held by OTHER roles too, so a light role can backfill the free
-        quarters beside a heavy role's node-half. Default off — flips behavior
-        only after the live region-lock observation gate is met. Effective only
-        when ORCHESTRATOR_PLACEMENT_STATE_MACHINE=1 (which gates the call site)."""
-        import os as _os
-        return _os.environ.get("ORCHESTRATOR_CROSS_ROLE_DISJOINT_PLACEMENT", "0").strip() in {
-            "1", "true", "yes", "on",
-        }
+        """Part A (shape-keyed-contention-gating): exclude regions held by OTHER roles too."""
+        return env_bool("ORCHESTRATOR_CROSS_ROLE_DISJOINT_PLACEMENT", False)
 
     @staticmethod
     def _shape_aware_contention_enabled() -> bool:
@@ -1349,11 +1314,7 @@ class ConcurrencyAwareBackend:
     def _contention_backfill_enabled() -> bool:
         """W-38 (C backfill): default-off ORCHESTRATOR_CONTENTION_BACKFILL (also
         requires the dual shape-aware gate)."""
-        import os as _os
-
-        if _os.environ.get("ORCHESTRATOR_CONTENTION_BACKFILL", "0").strip().lower() not in {
-            "1", "true", "yes", "on",
-        }:
+        if not env_bool("ORCHESTRATOR_CONTENTION_BACKFILL", False):
             return False
         return ConcurrencyAwareBackend._shape_aware_contention_enabled()
 
@@ -2296,20 +2257,6 @@ class ConcurrencyAwareBackend:
             _dl.result = result
             self._record_endpoint_result(_idx, result)
             return result
-
-    def infer_streaming(self, role_config: Any, request: Any) -> Any:
-        sid = self._extract_session_id(request)
-        mb = self._extract_migration_budget_ms(request)
-        logical_role = getattr(request, "role", None)
-        with self._dispatch_log_scope(request, "infer_streaming", logical_role) as _dl, self._dispatch(session_id=sid, migration_budget_ms=mb, request=request) as (backend, _idx, _is_full):
-            _dl.dispatched(_idx, backend)
-            _dl.observed = False  # a streaming handle: completion is the consumer's
-            self._annotate_current_tap_dispatch(
-                _idx, backend, logical_role=logical_role, request=request
-            )
-            # Streaming handle: outcome is not observable here — endpoint
-            # health for this path stays with the consumer (as today).
-            return backend.infer_streaming(role_config, request)
 
     def infer_stream_text(self, role_config: Any, request: Any, on_chunk: Any = None) -> Any:
         sid = self._extract_session_id(request)

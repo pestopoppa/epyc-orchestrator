@@ -160,25 +160,8 @@ class LLMPrimitives(
     """LLM primitives for sub-LM spawning.
 
     Provides llm_call() for single calls and llm_batch() for parallel calls.
-    Can operate in mock mode for testing, with CachingBackend (RadixAttention),
-    or with a legacy ModelServer.
+    Operates in mock mode for testing or with CachingBackend (RadixAttention).
     """
-
-    # Task type to worker role mapping (for pool routing)
-    WORKER_TASK_ROUTING = {
-        "explore": str(Role.WORKER_GENERAL),
-        "summarize": str(Role.WORKER_GENERAL),
-        "understand": str(Role.WORKER_GENERAL),
-        # coding bursts map to worker_coder semantic role (fast worker backend)
-        "code": "worker_coder",
-        "coder": "worker_coder",
-        "code_impl": "worker_coder",
-        "refactor": "worker_coder",
-        "test_gen": "worker_coder",
-        "fast": "worker_coder",
-        "boilerplate": "worker_coder",
-        "transform": "worker_coder",
-    }
 
     _DEFAULT_DEPTH_ROLE_OVERRIDES = {1: str(Role.WORKER_GENERAL)}
     _DEFAULT_DEPTH_OVERRIDE_MAX_DEPTH = 3
@@ -1680,8 +1663,9 @@ class LLMPrimitives(
                 result = self._mock_call_monitored(full_prompt, role, monitor)
                 self._record_estimated_usage(full_prompt, result.text, role)
             else:
-                with self._acquire_role(role):
-                    result = self._real_call_monitored(full_prompt, role, monitor)
+                raise NotImplementedError(
+                    "Real monitored streaming is not implemented; use mock_mode=True"
+                )
 
             log_entry.result = result.text[:500] if result.text else None
             log_entry.elapsed_seconds = time.perf_counter() - start_time

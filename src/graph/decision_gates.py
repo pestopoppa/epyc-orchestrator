@@ -11,8 +11,10 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from pydantic_graph import End, GraphRunContext
 
@@ -502,3 +504,175 @@ def _make_end_result(ctx: Ctx, answer: str, success: bool) -> End[TaskResult]:
             delegation_events=list(ctx.state.delegation_events),
         )
     )
+
+
+class TurnAction(str, Enum):
+    """Outcome of post-turn escalation/retry evaluation (A2-10)."""
+
+    END_OK = "end_ok"
+    END_FAIL = "end_fail"
+    RETRY = "retry"
+    THINK_HARDER = "think_harder"
+    ESCALATE = "escalate"
+
+
+@dataclass(frozen=True)
+class TurnTransition:
+    """Single-source-of-truth decision returned by ``decide_after_turn``."""
+
+    action: TurnAction
+    answer: str = ""
+    escalate_role: Role | None = None
+
+
+def decide_after_turn(
+    ctx: Ctx,
+    output: str,
+    error: str | None,
+    is_final: bool,
+    artifacts: dict[str, Any],
+    *,
+    escalate_to: Role | None,
+    allow_nudge_escalation: bool = False,
+    record_mitigation: bool = False,
+    terminal: bool = False,
+    hooks: Mapping[str, Callable[..., Any]] | None = None,
+) -> TurnTransition:
+    """Unified post-turn decision chain shared by all 6 LangGraph and pydantic_graph nodes (A2-10).
+
+    Fixes the pre-A2-10 log bug where ``state.consecutive_failures = 0`` ran before
+    logging ``Escalating after {n} failures`` (previously always logged 0).
+    """
+    from src.graph.answer_resolution import _resolve_answer
+    from src.graph.error_classifier import classify_error as _classify_error
+    from src.graph.observability import _log_escalation, _record_failure, _record_mitigation
+    from src.graph.think_harder import _build_think_harder_config, _should_think_harder
+
+    h = hooks or {}
+    resolve_answer = h.get("_resolve_answer", _resolve_answer)
+    classify_error = h.get("_classify_error", _classify_error)
+    record_failure = h.get("_record_failure", _record_failure)
+    record_mitigation_fn = h.get("_record_mitigation", _record_mitigation)
+    log_escalation = h.get("_log_escalation", _log_escalation)
+    admit_early_abort = h.get("_admit_early_abort_escalation", _admit_early_abort_escalation)
+    should_think_harder = h.get("_should_think_harder", _should_think_harder)
+    build_think_harder_config = h.get("_build_think_harder_config", _build_think_harder_config)
+    should_escalate = h.get("_should_escalate", _should_escalate)
+    should_retry = h.get("_should_retry", _should_retry)
+    add_evidence = h.get("_add_evidence", _add_evidence)
+    repeated_nudge_failure = h.get("_repeated_nudge_failure")
+    record_role_fn = h.get("_record_escalation_role")
+    max_nudges = int(h.get("MAX_CONSECUTIVE_NUDGES", 3))
+
+    def _record_target_role(target: Role) -> None:
+        if record_role_fn is not None:
+            record_role_fn(state, target)
+        else:
+            state.record_role(target)
+
+    state = ctx.state
+    state.artifacts.update(artifacts)
+
+    if is_final:
+        tool_outputs = artifacts.get("_tool_outputs", [])
+        answer = resolve_answer(output, tool_outputs)
+        if record_mitigation and state.escalation_count > 0:
+            prev_role = state.role_history[-2] if len(state.role_history) > 1 else "unknown"
+            record_mitigation_fn(ctx, prev_role, str(state.current_role))
+        return TurnTransition(action=TurnAction.END_OK, answer=answer)
+
+    if error:
+        if artifacts.get("_context_budget_exhausted") or _is_infra_failure(artifacts):
+            return TurnTransition(action=TurnAction.END_FAIL, answer=error)
+
+        state.consecutive_failures += 1
+        state.last_error = error
+        state.last_output = output
+        error_cat = classify_error(error)
+        record_failure(ctx, error_cat, error)
+
+        if (
+            not terminal
+            and escalate_to is not None
+            and error_cat == ErrorCategory.EARLY_ABORT
+            and admit_early_abort(ctx)
+        ):
+            state.escalation_count += 1
+            state.consecutive_failures = 0
+            from_role = str(state.current_role)
+            _record_target_role(escalate_to)
+            log_escalation(ctx, from_role, str(escalate_to), f"Early abort: {error[:100]}")
+            return TurnTransition(action=TurnAction.ESCALATE, escalate_role=escalate_to)
+
+        if should_think_harder(ctx, error_cat):
+            state.think_harder_attempted = True
+            state.think_harder_config = build_think_harder_config(state)
+            log.info("Think-harder triggered at %s", state.current_role)
+            return TurnTransition(action=TurnAction.THINK_HARDER)
+
+        if not terminal and escalate_to is not None and should_escalate(ctx, error_cat, escalate_to):
+            if state.think_harder_attempted:
+                state.think_harder_succeeded = False
+            n_failures = state.consecutive_failures
+            state.escalation_count += 1
+            state.consecutive_failures = 0
+            state.think_harder_attempted = False
+            from_role = str(state.current_role)
+            _record_target_role(escalate_to)
+            log_escalation(
+                ctx,
+                from_role,
+                str(escalate_to),
+                f"Escalating after {n_failures} failures",
+            )
+            return TurnTransition(action=TurnAction.ESCALATE, escalate_role=escalate_to)
+
+        if should_retry(ctx, error_cat):
+            return TurnTransition(action=TurnAction.RETRY)
+
+        if terminal:
+            add_evidence(ctx, "explore_fallback", -0.3)
+            return TurnTransition(
+                action=TurnAction.END_FAIL,
+                answer=f"[FAILED: Terminal role {state.current_role}: {error}]",
+            )
+        return TurnTransition(action=TurnAction.END_FAIL, answer=f"[FAILED: {error}]")
+
+    if not allow_nudge_escalation:
+        state.consecutive_failures = 0
+    state.last_output = output
+    if state.think_harder_attempted and state.think_harder_succeeded is None:
+        state.think_harder_succeeded = True
+
+    nudge = artifacts.get("_nudge")
+    if nudge:
+        state.consecutive_nudges += 1
+        state.last_error = nudge
+        if state.consecutive_nudges >= max_nudges:
+            state.consecutive_failures += 1
+            state.consecutive_nudges = 0
+            if allow_nudge_escalation and escalate_to is not None:
+                error_cat = classify_error(nudge)
+                if should_escalate(ctx, error_cat, escalate_to):
+                    state.escalation_count += 1
+                    state.consecutive_failures = 0
+                    from_role = str(state.current_role)
+                    _record_target_role(escalate_to)
+                    log_escalation(
+                        ctx,
+                        from_role,
+                        str(escalate_to),
+                        f"Escalating after {max_nudges} repeated nudges",
+                    )
+                    return TurnTransition(action=TurnAction.ESCALATE, escalate_role=escalate_to)
+            msg = (
+                repeated_nudge_failure(state.current_role, nudge)
+                if repeated_nudge_failure is not None
+                else f"[FAILED: {state.current_role} repeated nudge: {nudge}]"
+            )
+            return TurnTransition(action=TurnAction.END_FAIL, answer=msg)
+    else:
+        state.consecutive_failures = 0
+        state.consecutive_nudges = 0
+        state.last_error = ""
+    return TurnTransition(action=TurnAction.RETRY)

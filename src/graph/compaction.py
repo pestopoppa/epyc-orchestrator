@@ -13,13 +13,9 @@ from typing import Any
 from src.roles import Role
 from src.security.control_tokens import neutralise_control_tokens
 from src.graph.state import TaskState
+from src.graph.turn.blocking import use_inline_calls_in_tests as _use_inline_calls_in_tests
 
 log = logging.getLogger(__name__)
-
-
-def _use_inline_calls_in_tests() -> bool:
-    """Return True when running under pytest to avoid threadpool teardown hangs."""
-    return bool(os.getenv("PYTEST_CURRENT_TEST"))
 
 
 def _resolve_compaction_prompt() -> str:

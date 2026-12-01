@@ -7,7 +7,7 @@ Tests InferenceMixin methods through LLMPrimitives integration:
 - Error handling (connection errors, timeouts)
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -222,14 +222,6 @@ def mock_backend():
 
 
 @pytest.fixture
-def mock_model_server():
-    """Create a mock ModelServer (batch-only, no streaming)."""
-    server = Mock(spec=[])  # empty spec prevents auto-creating attributes
-    server.infer = Mock()
-    return server
-
-
-@pytest.fixture
 def mock_health_tracker():
     """Create a mock BackendHealthTracker."""
     tracker = Mock()
@@ -255,10 +247,11 @@ class TestInferenceMixinRealCall:
     """Tests for _real_call() method."""
 
     def test_request_output_usage_uses_only_reported_successful_backend_counts(
-        self, mock_model_server
+        self, mock_backend
     ):
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-        mock_model_server.infer.side_effect = [
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
+        mock_backend.infer.side_effect = [
             InferenceResult(
                 role="coder_escalation", output="first", tokens_generated=12,
                 generation_speed=1.0, elapsed_time=0.1, success=True,
@@ -293,9 +286,10 @@ class TestInferenceMixinRealCall:
             prims._real_call("partial", "coder_escalation", n_tokens=8)
             assert prims.get_request_output_usage() == (None, "unknown", [])
 
-    def test_failed_backend_attempt_makes_request_output_usage_unknown(self, mock_model_server):
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-        mock_model_server.infer.side_effect = RuntimeError("transport failed")
+    def test_failed_backend_attempt_makes_request_output_usage_unknown(self, mock_backend):
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
+        mock_backend.infer.side_effect = RuntimeError("transport failed")
 
         with prims.request_context(request_id="failed-output"):
             with pytest.raises(RuntimeError, match="transport failed"):
@@ -303,10 +297,11 @@ class TestInferenceMixinRealCall:
             assert prims.get_request_output_usage() == (None, "unknown", [])
 
     def test_request_prompt_usage_sums_exact_backend_counts_and_propagates_unknown(
-        self, mock_model_server
+        self, mock_backend
     ):
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-        mock_model_server.infer.side_effect = [
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
+        mock_backend.infer.side_effect = [
             InferenceResult(
                 role="coder_escalation", output="first", tokens_generated=1,
                 generation_speed=1.0, elapsed_time=0.1, success=True,
@@ -325,8 +320,8 @@ class TestInferenceMixinRealCall:
             assert prims.get_request_prompt_tokens() == 10
         assert prims.get_request_prompt_tokens() is None
 
-        mock_model_server.infer.side_effect = None
-        mock_model_server.infer.return_value = InferenceResult(
+        mock_backend.infer.side_effect = None
+        mock_backend.infer.return_value = InferenceResult(
             role="coder_escalation", output="unknown", tokens_generated=1,
             generation_speed=1.0, elapsed_time=0.1, success=True,
         )
@@ -334,17 +329,18 @@ class TestInferenceMixinRealCall:
             prims._real_call("unknown", "coder_escalation", n_tokens=8)
             assert prims.get_request_prompt_tokens() is None
 
-    def test_failed_backend_attempt_makes_request_prompt_usage_unknown(self, mock_model_server):
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-        mock_model_server.infer.side_effect = RuntimeError("transport failed")
+    def test_failed_backend_attempt_makes_request_prompt_usage_unknown(self, mock_backend):
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
+        mock_backend.infer.side_effect = RuntimeError("transport failed")
 
         with prims.request_context(request_id="failed-usage"):
             with pytest.raises(RuntimeError, match="transport failed"):
                 prims._real_call("request", "coder_escalation", n_tokens=8)
             assert prims.get_request_prompt_tokens() is None
 
-        mock_model_server.infer.side_effect = None
-        mock_model_server.infer.return_value = InferenceResult(
+        mock_backend.infer.side_effect = None
+        mock_backend.infer.return_value = InferenceResult(
             role="coder_escalation", output="ok", tokens_generated=1,
             generation_speed=1.0, elapsed_time=0.1, success=True,
             timings={"prompt_n": 3, "cache_n": 0},
@@ -354,25 +350,26 @@ class TestInferenceMixinRealCall:
             assert prims.get_request_prompt_tokens() == 3
 
     def test_prompt_usage_is_null_while_a_copied_request_call_is_in_flight(
-        self, mock_model_server
+        self, mock_backend
     ):
         import threading
 
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
         started = threading.Event()
         release = threading.Event()
 
-        def _infer(role, request):
+        def _infer(role_config, request):
             if request.prompt == "blocked":
                 started.set()
                 assert release.wait(timeout=5), "blocked fake inference was never released"
             return InferenceResult(
-                role=role, output="ok", tokens_generated=1,
+                role=role_config.name, output="ok", tokens_generated=1,
                 generation_speed=1.0, elapsed_time=0.1, success=True,
                 timings={"prompt_n": 5, "cache_n": 0},
             )
 
-        mock_model_server.infer.side_effect = _infer
+        mock_backend.infer.side_effect = _infer
         with prims.request_context(request_id="in-flight"):
             prims._real_call("finished", "coder_escalation", n_tokens=8)
             worker = threading.Thread(
@@ -497,81 +494,18 @@ class TestInferenceMixinRealCall:
         assert provenance["workload_class"] == "eval_batch"
         assert provenance["max_queue_wait_ms"] == 321
 
-    def test_real_call_fallback_to_model_server(self, mock_model_server):
-        """Test _real_call falls back to ModelServer when no backend."""
-        prims = LLMPrimitives(
-            mock_mode=False,
-            model_server=mock_model_server,
-        )
-
-        # Mock successful inference
-        mock_model_server.infer.return_value = InferenceResult(
-            role="test_role",
-            output="Server response",
-            tokens_generated=15,
-            generation_speed=30.0,
-            elapsed_time=0.5,
-            success=True,
-        )
-
-        result = prims._real_call(
-            "Test prompt",
-            "test_role",
-            n_tokens=256,
-            temperature=0.2,
-            seed=1234,
-            top_p=0.8,
-            top_k=64,
-        )
-
-        assert result == "Server response"
-        mock_model_server.infer.assert_called_once()
-        # Check request structure
-        call_args = mock_model_server.infer.call_args
-        assert call_args[0][0] == "test_role"  # First positional arg is role
-        request = call_args[0][1]
-        assert isinstance(request, InferenceRequest)
-        assert request.n_tokens == 256
-        assert request.temperature == 0.2
-        assert request.seed == 1234
-        assert request.top_p == 0.8
-        assert request.top_k == 64
-
-    def test_real_call_records_inference_meta_for_non_frontdoor_model_server(
-        self, mock_model_server
-    ):
-        """Specialist roles should also publish timing metadata."""
-        prims = LLMPrimitives(
-            mock_mode=False,
-            model_server=mock_model_server,
-        )
-
-        mock_model_server.infer.return_value = InferenceResult(
-            role="coder_escalation",
-            output="ok",
-            tokens_generated=7,
-            generation_speed=20.0,
-            elapsed_time=0.2,
-            success=True,
-            prompt_eval_ms=11.0,
-            generation_ms=22.0,
-            http_overhead_ms=3.0,
-        )
-
-        prims._real_call("Test prompt", "coder_escalation", n_tokens=64)
-
-        meta = getattr(prims, "_last_inference_meta", {})
-        assert meta["role"] == "coder_escalation"
-        assert meta["transport"] == "model_server"
-        assert meta["prompt_ms"] == 11.0
-        assert meta["gen_ms"] == 22.0
-        assert meta["completion_reason"] == "unknown"
+    def test_real_call_raises_when_no_backend_configured(self):
+        """A2-09: missing role backend raises RuntimeError directly (legacy ModelServer removed)."""
+        prims = LLMPrimitives(mock_mode=False)
+        with pytest.raises(RuntimeError, match="No backend configured for role 'test_role'"):
+            prims._real_call("Test prompt", "test_role", n_tokens=64)
 
     def test_raw_prefill_timings_reach_call_recorder_through_primitives(
-        self, mock_model_server
+        self, mock_backend
     ):
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-        mock_model_server.infer.side_effect = [
+        prims = LLMPrimitives(mock_mode=False)
+        prims._backends["coder_escalation"] = mock_backend
+        mock_backend.infer.side_effect = [
             InferenceResult(
                 role="coder_escalation", output="ok", tokens_generated=1,
                 generation_speed=1.0, elapsed_time=0.1, success=True,
@@ -1263,19 +1197,6 @@ class TestRealBatch:
         with pytest.raises(RuntimeError, match="No backend configured"):
             prims._real_batch(["Prompt 1", "Prompt 2"], "unknown_role")
 
-    def test_real_batch_with_model_server(self, mock_model_server):
-        """Test _real_batch uses ModelServer when no backends."""
-        prims = LLMPrimitives(mock_mode=False, model_server=mock_model_server)
-
-        # Mock _real_call to verify it's used
-        with patch.object(prims, "_real_call", return_value="Mocked response") as mock_call:
-            prompts = ["P1", "P2"]
-            results = prims._real_batch(prompts, "worker")
-
-        assert len(results) == 2
-        assert all(r == "Mocked response" for r in results)
-        assert mock_call.call_count == 2
-
     def test_real_batch_forwards_json_schema_and_grammar(self, mock_backend):
         """TD-21.22a: json_schema/grammar reach the same InferenceRequest
         fields llm_call uses, for every prompt in the batch (ThreadPoolExecutor
@@ -1415,279 +1336,6 @@ class TestRealBatch:
         prims._real_batch(["p1"], "worker")
 
         assert captured[0].n_tokens == -1
-
-
-class TestFallbackBatch:
-    """Tests for _fallback_batch() forwarding (TD-21.22a)."""
-
-    def test_fallback_batch_forwards_json_schema(self, mock_backend):
-        prims = LLMPrimitives(mock_mode=False)
-        prims._backends["worker"] = mock_backend
-
-        captured = []
-
-        def mock_infer(role_config, request):
-            captured.append(request)
-            return InferenceResult(
-                role="worker",
-                output="ok",
-                tokens_generated=1,
-                generation_speed=10.0,
-                elapsed_time=0.01,
-                success=True,
-            )
-
-        mock_backend.infer.side_effect = mock_infer
-
-        schema = {"type": "object"}
-        results = prims._fallback_batch(["p1", "p2"], "worker", json_schema=schema)
-
-        assert results == ["ok", "ok"]
-        assert all(r.json_schema == schema for r in captured)
-
-    def test_fallback_batch_omits_schema_when_not_provided(self, mock_backend):
-        prims = LLMPrimitives(mock_mode=False)
-        prims._backends["worker"] = mock_backend
-
-        captured = []
-
-        def mock_infer(role_config, request):
-            captured.append(request)
-            return InferenceResult(
-                role="worker",
-                output="ok",
-                tokens_generated=1,
-                generation_speed=10.0,
-                elapsed_time=0.01,
-                success=True,
-            )
-
-        mock_backend.infer.side_effect = mock_infer
-
-        prims._fallback_batch(["p1"], "worker")
-
-        assert captured[0].json_schema is None
-        assert captured[0].grammar is None
-
-    def test_fallback_batch_forwards_n_tokens(self, mock_backend):
-        prims = LLMPrimitives(mock_mode=False)
-        prims._backends["worker"] = mock_backend
-
-        captured = []
-
-        def mock_infer(role_config, request):
-            captured.append(request)
-            return InferenceResult(
-                role="worker",
-                output="ok",
-                tokens_generated=1,
-                generation_speed=10.0,
-                elapsed_time=0.01,
-                success=True,
-            )
-
-        mock_backend.infer.side_effect = mock_infer
-
-        prims._fallback_batch(["p1"], "worker", n_tokens=500)
-
-        assert captured[0].n_tokens == 500
-
-
-class TestWorkerPoolBatch:
-    """Tests for _worker_pool_batch() method."""
-
-    def test_text_only_worker_pool_invalidates_both_usage_aggregates(self):
-        mock_pool = Mock()
-        mock_pool.batch = Mock(return_value=object())
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-        )
-        mock_loop = Mock()
-        mock_loop.is_running.return_value = False
-
-        with prims.request_context(request_id="worker-pool-unmetered"):
-            prims._record_request_prompt_tokens(19)
-            prims._record_request_output_tokens(
-                7, "llama_server:/v1/chat/completions.usage.completion_tokens"
-            )
-            with (
-                patch("asyncio.get_event_loop", return_value=mock_loop),
-                patch("asyncio.run", return_value=["text only"]),
-            ):
-                prims._worker_pool_batch(["prompt"], "worker_code")
-
-            assert prims.get_request_prompt_tokens() is None
-            assert prims.get_request_output_usage() == (
-                None,
-                "unknown",
-                ["llama_server:/v1/chat/completions.usage.completion_tokens"],
-            )
-
-    def test_worker_pool_batch_routes_correctly(self):
-        """Test worker pool batch routes to correct task type."""
-        mock_pool = Mock()
-        mock_batch = object()
-        mock_pool.batch = Mock(return_value=mock_batch)
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-        )
-
-        prompts = ["Explore this", "Analyze that"]
-
-        # Patch get_event_loop to return a non-running loop so we always
-        # hit the asyncio.run() branch (event loop state varies in full suite).
-        mock_loop = Mock()
-        mock_loop.is_running.return_value = False
-
-        with (
-            patch("asyncio.get_event_loop", return_value=mock_loop),
-            patch("asyncio.run") as mock_run,
-        ):
-            mock_run.return_value = ["Result 1", "Result 2"]
-            results = prims._worker_pool_batch(prompts, "worker_explore")
-
-        assert len(results) == 2
-        mock_pool.batch.assert_called_once_with(prompts, task_type="worker_general")
-        mock_run.assert_called_once_with(mock_batch)
-
-    def test_worker_pool_batch_fallback_on_error(self, mock_model_server):
-        """Test worker pool batch falls back on error."""
-        mock_pool = Mock()
-        mock_pool.batch.side_effect = RuntimeError("Pool unavailable")
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-            model_server=mock_model_server,
-        )
-
-        # Mock fallback
-        with patch.object(
-            prims, "_fallback_batch", return_value=["Fallback 1", "Fallback 2"]
-        ) as mock_fallback:
-            results = prims._worker_pool_batch(["P1", "P2"], "worker_code")
-
-        assert results == ["Fallback 1", "Fallback 2"]
-        mock_fallback.assert_called_once_with(["P1", "P2"], "worker_code")
-
-    def test_worker_pool_batch_forwards_json_schema(self):
-        """TD-21.22a: json_schema/grammar reach WorkerPoolManager.batch when set."""
-        mock_pool = Mock()
-        mock_batch = object()
-        mock_pool.batch = Mock(return_value=mock_batch)
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-        )
-
-        mock_loop = Mock()
-        mock_loop.is_running.return_value = False
-
-        schema = {"type": "object"}
-        with (
-            patch("asyncio.get_event_loop", return_value=mock_loop),
-            patch("asyncio.run") as mock_run,
-        ):
-            mock_run.return_value = ["Result 1", "Result 2"]
-            results = prims._worker_pool_batch(
-                ["Explore this", "Analyze that"],
-                "worker_explore",
-                json_schema=schema,
-                grammar="g",
-            )
-
-        assert len(results) == 2
-        mock_pool.batch.assert_called_once_with(
-            ["Explore this", "Analyze that"],
-            task_type="worker_general",
-            json_schema=schema,
-            grammar="g",
-        )
-
-    def test_worker_pool_batch_fallback_forwards_json_schema(self, mock_model_server):
-        """The worker-pool-unavailable fallback also carries the constraint."""
-        mock_pool = Mock()
-        mock_pool.batch.side_effect = RuntimeError("Pool unavailable")
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-            model_server=mock_model_server,
-        )
-
-        schema = {"type": "object"}
-        with patch.object(
-            prims, "_fallback_batch", return_value=["Fallback 1", "Fallback 2"]
-        ) as mock_fallback:
-            results = prims._worker_pool_batch(
-                ["P1", "P2"], "worker_code", json_schema=schema,
-            )
-
-        assert results == ["Fallback 1", "Fallback 2"]
-        mock_fallback.assert_called_once_with(["P1", "P2"], "worker_code", json_schema=schema)
-
-    def test_worker_pool_batch_forwards_n_tokens_as_max_tokens(self):
-        """n_tokens reaches WorkerPoolManager.batch as its own max_tokens
-        parameter (batch/n_tokens follow-up to TD-21.22a)."""
-        mock_pool = Mock()
-        mock_batch = object()
-        mock_pool.batch = Mock(return_value=mock_batch)
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-        )
-
-        mock_loop = Mock()
-        mock_loop.is_running.return_value = False
-
-        with (
-            patch("asyncio.get_event_loop", return_value=mock_loop),
-            patch("asyncio.run") as mock_run,
-        ):
-            mock_run.return_value = ["Result 1", "Result 2"]
-            results = prims._worker_pool_batch(
-                ["Explore this", "Analyze that"], "worker_explore", n_tokens=500,
-            )
-
-        assert len(results) == 2
-        mock_pool.batch.assert_called_once_with(
-            ["Explore this", "Analyze that"],
-            task_type="worker_general",
-            max_tokens=500,
-        )
-
-    def test_worker_pool_batch_fallback_forwards_n_tokens(self, mock_model_server):
-        """The worker-pool-unavailable fallback carries n_tokens under ITS
-        own parameter name (n_tokens, not max_tokens) since it goes to
-        _real_call, not WorkerPoolManager.batch."""
-        mock_pool = Mock()
-        mock_pool.batch.side_effect = RuntimeError("Pool unavailable")
-
-        prims = LLMPrimitives(
-            mock_mode=False,
-            worker_pool=mock_pool,
-            use_worker_pool=True,
-            model_server=mock_model_server,
-        )
-
-        with patch.object(
-            prims, "_fallback_batch", return_value=["Fallback 1", "Fallback 2"]
-        ) as mock_fallback:
-            results = prims._worker_pool_batch(["P1", "P2"], "worker_code", n_tokens=500)
-
-        assert results == ["Fallback 1", "Fallback 2"]
-        mock_fallback.assert_called_once_with(["P1", "P2"], "worker_code", n_tokens=500)
 
 
 class TestRequestIsGrammarConstrained:
@@ -1832,3 +1480,44 @@ def test_native_enqueue_stamp_precedes_backend_admission(mock_backend, monkeypat
     assert len(captured) == len(admitted_at) == 1
     assert captured[0] <= admitted_at[0]
     serving_calls.clear_staged()
+
+
+def test_admission_lease_releases_http_slot_on_pool_reservation_error(mock_backend, monkeypatch):
+    """A2-08: an exception in pool_admission.reservation_tokens must never leak admission slot."""
+    from types import SimpleNamespace
+
+    prims = LLMPrimitives(
+        mock_mode=False,
+        server_urls={"test_role": "http://localhost:8080"},
+    )
+    prims._backends["test_role"] = mock_backend
+
+    admission = Mock()
+    admission.acquire.return_value = True
+    admission.release = Mock()
+    prims.admission_controller = admission
+
+    fake_limit = SimpleNamespace(
+        shared_pool=True,
+        pool_tokens=8192,
+        per_request_n_ctx=4096,
+        slot_n_ctx=4096,
+        url="http://localhost:8080",
+    )
+    fake_resolver = SimpleNamespace(limit_for_url=lambda _u: fake_limit)
+    monkeypatch.setattr(
+        "src.backends.context_limits.get_context_limit_resolver", lambda: fake_resolver
+    )
+
+    fake_pool = SimpleNamespace(
+        reservation_tokens=Mock(side_effect=RuntimeError("boom in reservation_tokens"))
+    )
+    monkeypatch.setattr(
+        "src.scheduling.kv_pool_admission.get_shared_pool_admission", lambda: fake_pool
+    )
+
+    with pytest.raises(RuntimeError, match="boom in reservation_tokens"):
+        prims._real_call("hello", "test_role", n_tokens=32)
+
+    admission.acquire.assert_called_once()
+    admission.release.assert_called_once_with("http://localhost:8080")

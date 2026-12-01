@@ -7,7 +7,11 @@ import threading
 
 _REPL_TAP_PATH: str | None = None
 _repl_tap_lock = threading.Lock()
-_IN_PYTEST = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _in_pytest() -> bool:
+    """Check PYTEST_CURRENT_TEST dynamically at call time (A2-14)."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 def _get_repl_tap_path() -> str:
@@ -36,7 +40,7 @@ def tap_write_repl_exec(
     Optional ``role``/``request_id``/``task_id`` ride on the header line after the turn number
     (``REPL turn N | role=.. request_id=.. task_id=..``); the body, markers and result lines are unchanged.
     """
-    if _IN_PYTEST:
+    if _in_pytest():
         return
     try:
         preview = code[:4000]
@@ -73,7 +77,7 @@ def tap_write_repl_result(
     tasks cannot be attributed; the length lets a reader delimit the block without trusting its content. Absent
     (the default) the written text is byte-identical to the legacy format.
     """
-    if _IN_PYTEST:
+    if _in_pytest():
         return
     try:
         parts: list[str] = []

@@ -14,7 +14,6 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Any
 
 from src.roles import Role
@@ -23,7 +22,11 @@ from src.security.control_tokens import neutralise_control_tokens
 log = logging.getLogger(__name__)
 
 _session_log_lock = threading.Lock()
-_IN_PYTEST = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+def _in_pytest() -> bool:
+    """Check PYTEST_CURRENT_TEST dynamically at call time (A2-14)."""
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +698,6 @@ async def consolidate_segment(
 
     Falls back to concatenated granular blocks if LLM call fails.
     """
-    import time
 
     prompt = build_consolidation_prompt(granular_blocks)
     consolidated_text = ""
@@ -939,7 +941,7 @@ def build_turn_record(
 
 def append_turn_record(path: str, record: TurnRecord) -> None:
     """Thread-safe append of a TurnRecord to the session log file."""
-    if _IN_PYTEST:
+    if _in_pytest():
         return
     try:
         block = record.to_markdown_block() + "\n\n"

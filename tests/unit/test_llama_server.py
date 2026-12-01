@@ -311,7 +311,7 @@ class TestLlamaServerBackend:
         request = InferenceRequest(role="frontdoor", prompt="Hello")
         role_config.name = "frontdoor"
 
-        with patch("src.features.features", return_value=Mock(logit_probe=True)):
+        with patch("src.features.features", return_value=Mock(logit_probe=True, rtg_ask_telemetry=False)):
             frontdoor_payload = backend._build_payload(role_config, request)
             role_config.name = "worker_general"
             worker_payload = backend._build_payload(role_config, request)
@@ -325,7 +325,7 @@ class TestLlamaServerBackend:
         request = InferenceRequest(role="frontdoor", prompt="Hello")
         role_config.name = "frontdoor"
 
-        with patch("src.features.features", return_value=Mock(logit_probe=False)):
+        with patch("src.features.features", return_value=Mock(logit_probe=False, rtg_ask_telemetry=False)):
             payload = backend._build_payload(role_config, request)
 
         assert "n_probs" not in payload
@@ -863,69 +863,6 @@ class TestLlamaServerBackend:
         mock_get.assert_not_called()
         assert healthy is True
 
-    def test_get_slots(self):
-        """Test fetching slot information."""
-        backend = LlamaServerBackend(base_url="http://test:8080")
-
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = [
-            # llama.cpp v9 field names (n_prompt_tokens / n_prompt_tokens_cache)
-            {"id": 0, "state": "idle", "n_prompt_tokens": 100, "n_prompt_tokens_cache": 50},
-            {"id": 1, "state": "processing", "n_prompt_tokens": 200, "n_prompt_tokens_cache": 0},
-        ]
-
-        with patch.object(backend.client, "get", return_value=mock_response):
-            slots = backend.get_slots()
-
-        assert len(slots) == 2
-        assert slots[0].slot_id == 0
-        assert slots[0].state == "idle"
-        assert slots[0].prompt_tokens == 100
-        assert slots[0].cache_tokens == 50
-        assert slots[1].slot_id == 1
-        assert slots[1].state == "processing"
-        assert slots[1].prompt_tokens == 200
-        assert slots[1].cache_tokens == 0
-
-    def test_get_slots_legacy_field_fallback(self):
-        """Legacy n_past/n_cache fields fall back to zero (no crash) on v9."""
-        backend = LlamaServerBackend(base_url="http://test:8080")
-
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = [
-            {"id": 0, "state": "idle", "n_past": 100, "n_cache": 50},
-        ]
-
-        with patch.object(backend.client, "get", return_value=mock_response):
-            slots = backend.get_slots()
-
-        assert len(slots) == 1
-        assert slots[0].prompt_tokens == 0
-        assert slots[0].cache_tokens == 0
-
-    def test_save_slot_success(self):
-        """Test saving slot state."""
-        backend = LlamaServerBackend(base_url="http://test:8080")
-
-        mock_response = Mock()
-        mock_response.status_code = 200
-
-        with patch.object(backend.client, "post", return_value=mock_response):
-            success = backend.save_slot(0, "/tmp/slot_0.cache")
-
-        assert success is True
-
-    def test_save_slot_failure(self):
-        """Test saving slot with HTTP error."""
-        backend = LlamaServerBackend(base_url="http://test:8080")
-
-        with patch.object(backend.client, "post", side_effect=httpx.RequestError("Network error")):
-            success = backend.save_slot(0, "/tmp/slot_0.cache")
-
-        assert success is False
-
     def test_load_raises_error_on_unhealthy_server(self, role_config):
         """Test load() raises error if server not reachable."""
         backend = LlamaServerBackend(base_url="http://test:8080")
@@ -1005,42 +942,6 @@ class TestEarlyStopTiming:
 
 
 class TestCompletionStreamPrefillTimings:
-    def test_token_id_stream_reports_native_terminal_count_and_early_close_is_unknown(
-        self, role_config
-    ):
-        backend = LlamaServerBackend(base_url="http://test:8080")
-
-        class FakeResponse:
-            status_code = 200
-
-            def raise_for_status(self):
-                return None
-
-            def iter_lines(self):
-                yield 'data: {"tokens":[1,2]}'
-                yield 'data: {"tokens":[],"stop":true,"tokens_predicted":2}'
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        with patch.object(backend.client, "stream", return_value=FakeResponse()):
-            request = InferenceRequest(role="test_role", prompt="test", n_tokens=8)
-            assert [token for token, _ in backend.infer_stream(role_config, request)] == [1, 2]
-            assert request.stream_output_tokens_reported == 2
-            assert request.stream_output_tokens_source == (
-                "llama_server:/completion.stream.tokens_predicted"
-            )
-
-        with patch.object(backend.client, "stream", return_value=FakeResponse()):
-            request = InferenceRequest(role="test_role", prompt="test", n_tokens=8)
-            stream = backend.infer_stream(role_config, request)
-            next(stream)
-            stream.close()
-            assert request.stream_output_tokens_reported is None
-
     def test_stream_carries_server_prefill_counts_including_zero_cache(self, role_config):
         backend = LlamaServerBackend(base_url="http://test:8080")
         request = InferenceRequest(role="test_role", prompt="test", n_tokens=8, timeout=30)

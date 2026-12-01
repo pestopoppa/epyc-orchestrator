@@ -25,20 +25,6 @@ Usage:
         }
     )
     result = primitives.llm_call("Summarize this:", "Some text", role="worker")
-
-    # Legacy mode (with model server - per-inference subprocess)
-    from src.model_server import ModelServer
-    server = ModelServer()
-    primitives = LLMPrimitives(model_server=server, mock_mode=False)
-    result = primitives.llm_call("Summarize this:", "Some text", role="worker")
-
-    # With generation monitoring for early abort
-    from src.generation_monitor import GenerationMonitor, MonitorConfig
-    monitor = GenerationMonitor(config=MonitorConfig.for_tier("worker"))
-    result = primitives.llm_call_monitored("Solve this:", "", role="worker", monitor=monitor)
-    if result.aborted:
-        # Handle early abort - escalate to higher tier
-        pass
 """
 
 from .config import LLMPrimitivesConfig

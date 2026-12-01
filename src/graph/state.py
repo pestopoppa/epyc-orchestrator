@@ -352,3 +352,4 @@ class TaskDeps:
     session_fencing_token: int | None = None
     approval_callback: Any = None  # ApprovalCallback protocol (Phase 4A)
     interrupt_conditions: list[Any] = field(default_factory=list)  # InterruptCondition protocol instances
+    run_blocking: Any = None  # Optional async callable(fn, *args, **kwargs) overriding asyncio.to_thread (A2-14)

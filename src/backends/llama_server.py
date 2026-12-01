@@ -12,8 +12,6 @@ Usage:
 
     backend = LlamaServerBackend(base_url="http://localhost:8080")
     result = backend.infer(role_config, request)
-
-See research/radix_attention_handoff.md for implementation plan.
 """
 
 from __future__ import annotations
@@ -21,14 +19,25 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import httpx
 
 from src.backends import serving_calls
+from src.backends.llama_wire import (
+    build_chat_payload,
+    extract_spec_decode_telemetry,
+    http_status_failure,
+    in_band_stream_error_result,
+    length_stop_is_context_limit,
+    record_cache_stats,
+    request_timeout,
+    stream_read_timeout_result,
+)
 from src.backends.native_tool_parse import NativeToolParseLoss, detect_loss
 from src.backends.grammar_guard import reject_unsafe_grammar
 from src.backends.context_overflow import (
@@ -45,23 +54,6 @@ from src.registry_loader import RoleConfig
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 logger = logging.getLogger(__name__)
-
-
-def _slot_token_suffix(response: Any, key: str) -> str:
-    """`` (N tokens)`` from a /slots save|restore body, or '' if unreadable.
-
-    The count is the only thing in that response that distinguishes a real
-    save/restore from a zero-token one, and this method previously discarded the
-    body entirely. Deliberately total: a body that will not parse (or a test
-    double that is not real JSON) yields an empty suffix and NEVER changes the
-    caller's success verdict -- surfacing the number must not be able to fail a
-    request that actually succeeded.
-    """
-    try:
-        value = response.json().get(key)
-        return f" ({int(value)} tokens)" if isinstance(value, (int, float)) else ""
-    except Exception:
-        return ""
 
 
 # Logit probe output file (append-only JSONL)
@@ -106,7 +98,6 @@ def _write_logit_probe(prompt: str, first_token_probs: dict) -> None:
         first_token_probs: First token probability data from llama.cpp completion_probabilities.
     """
     import hashlib
-    import json
     from pathlib import Path
 
     try:
@@ -352,18 +343,6 @@ class ServerConfig:
 
 
 @dataclass
-class SlotInfo:
-    """Information about a server slot."""
-
-    slot_id: int
-    state: str  # "idle", "processing"
-    prompt_tokens: int = 0
-    cache_tokens: int = 0  # Tokens served from cache
-    last_prompt_hash: str = ""
-    last_access: float = 0.0
-
-
-@dataclass
 class CacheStats:
     """Statistics for cache performance."""
 
@@ -446,11 +425,9 @@ class LlamaServerBackend(ModelBackend):
             transport=httpx.HTTPTransport(retries=self.config.retry_count),
         )
 
-        # Slot tracking
-        self.slots: dict[int, SlotInfo] = {}
-
-        # Cache statistics
+        # Cache statistics (guarded by lock for concurrent dispatches)
         self.cache_stats = CacheStats()
+        self._cache_stats_lock = threading.Lock()
 
         # Server health
         self._healthy = False
@@ -576,19 +553,7 @@ class LlamaServerBackend(ModelBackend):
 
         try:
             http_start = time.perf_counter()
-            _overall = request.timeout or self.config.timeout
-            _batch_timeout = httpx.Timeout(
-                connect=self.config.connect_timeout,
-                # Non-streaming: zero bytes arrive until generation completes,
-                # so the read timeout MUST cover the whole request budget — a
-                # 120s cap killed every >120s generation (EV-BASELINE-E7:
-                # 11/12 timeouts at 119-120s on reasoning/long-context suites)
-                # while the eval budget was 420s. Interactive stays safe: its
-                # OVERALL budget is short (60s SLA), and read <= overall.
-                read=_overall,
-                write=_overall,
-                pool=30,
-            )
+            _batch_timeout, _overall = request_timeout(request, self.config, stream=False)
             _prompt_len = len(request.prompt or "")
             logger.warning(
                 "llama POST /completion start role=%s prompt_chars=%d n_predict=%d timeout=%.0f",
@@ -614,9 +579,9 @@ class LlamaServerBackend(ModelBackend):
 
             # Extract metrics
             output = result_data.get("content", "")
-            tokens_generated = result_data.get("tokens_predicted", 0)
             output_tokens_reported = _server_count(result_data.get("tokens_predicted"))
-            prompt_tokens = result_data.get("tokens_evaluated", 0)
+            tokens_generated = output_tokens_reported or 0
+            prompt_tokens = _server_count(result_data.get("tokens_evaluated")) or 0
             completion_reason = str(
                 result_data.get("stop_type")
                 or result_data.get("finish_reason")
@@ -666,12 +631,9 @@ class LlamaServerBackend(ModelBackend):
                 )
 
             # Update cache stats
-            self.cache_stats.total_prompt_tokens += prompt_tokens
-            self.cache_stats.cached_prompt_tokens += cached_tokens
-            if cached_tokens > 0:
-                self.cache_stats.cache_hits += 1
-            else:
-                self.cache_stats.cache_misses += 1
+            record_cache_stats(
+                self.cache_stats, self._cache_stats_lock, prompt_tokens, cached_tokens
+            )
 
             # Use clean predicted_per_second if available, else fall back to elapsed
             speed = (
@@ -688,14 +650,9 @@ class LlamaServerBackend(ModelBackend):
                 )
 
             # Extract speculative decoding acceptance telemetry
-            n_drafted = timings.get("draft_n", 0)
-            n_accepted = timings.get("draft_n_accepted", 0)
-            accept_rate = (n_accepted / n_drafted) if n_drafted > 0 else 0.0
-            if n_drafted > 0:
-                logger.info(
-                    "Spec accept: %d/%d (%.1f%%) for %s",
-                    n_accepted, n_drafted, accept_rate * 100, role_config.name,
-                )
+            n_drafted, n_accepted, accept_rate = extract_spec_decode_telemetry(
+                timings, role_config.name
+            )
 
             # Logit probe: capture first-token probabilities for routing classifier
             from src.features import features
@@ -945,135 +902,22 @@ class LlamaServerBackend(ModelBackend):
         knows to skip pre-templating when this backend mode is in use
         (see _per_region_locks_enabled + chat_completion_roles env).
         """
-        # Strip any prior chat-template wrapping the orchestrator might
-        # have applied — we want the model to see only the user's actual
-        # question. This is defensive; chat.py should already be passing
-        # raw prompts for chat_completion roles.
-        user_content = request.prompt or ""
-        for marker in ("<|im_start|>user\n", "<|im_start|>user "):
-            if user_content.startswith(marker):
-                user_content = user_content[len(marker):]
-                # also strip the closing markers
-                for closer in ("<|im_end|>\n<|im_start|>assistant\n", "<|im_end|>"):
-                    idx = user_content.rfind(closer)
-                    if idx > 0:
-                        user_content = user_content[:idx]
-                break
-        if user_content.startswith("<start_of_turn>user\n"):
-            user_content = user_content[len("<start_of_turn>user\n"):]
-            for closer in ("<end_of_turn>\n<start_of_turn>model\n", "<end_of_turn>"):
-                idx = user_content.rfind(closer)
-                if idx > 0:
-                    user_content = user_content[:idx]
-        user_content = user_content.strip()
-
-        chat_payload = _chat_payload(request)
-        if chat_payload is not None:
-            # HS-4 P0.1 client-executed tool mode: forward the caller's
-            # structured history (assistant tool_calls + tool results) and its
-            # tool definitions verbatim; llama-server --jinja templates them
-            # and parses the model's tool calls back out.
-            messages = [dict(m) for m in chat_payload.get("messages") or []]
-            user_content = json.dumps(messages, sort_keys=True)
-        else:
-            messages = [{"role": "user", "content": user_content}]
-
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": request.n_tokens if request.n_tokens > 0 else 4096,
-            "stream": False,
-            # UFH14-B4: explicit, and the per-request override honoured on this lane too.
-            "cache_prompt": _cache_prompt(request),
-        }
-        _apply_pinned_slot(payload, request)
-        if chat_payload is not None:
-            if chat_payload.get("tools"):
-                # v10 exposes raw generated text only in this transient field.
-                payload["verbose"] = True
-            if chat_payload.get("tools") is not None:
-                payload["tools"] = chat_payload["tools"]
-            if chat_payload.get("tool_choice") is not None:
-                payload["tool_choice"] = chat_payload["tool_choice"]
-        self._apply_deterministic_sampling(payload, role_config, request)
-        # Chat-path Option A (2026-07-22): llama's OpenAI-compat endpoint
-        # IGNORES the native n_probs param the sampling applier just injected —
-        # translate to logprobs/top_logprobs, else every chat_completions role
-        # (frontdoor Qwen, gemma4 worker fleet) returns empty
-        # completion_probabilities and calibration silently falls back to the
-        # binary proxy (EV-4b/EV-11c confidence-void root cause).
-        _n_probs = payload.pop("n_probs", None)
-        if not _n_probs:
-            _req_probs = getattr(request, "n_probs", None)
-            _n_probs = int(_req_probs) if _req_probs else None
-        if not _n_probs:
-            from src.features import features as _ask_chat_features
-
-            if (
-                _ask_chat_features().rtg_ask_telemetry
-                and not str(role_config.name).startswith("architect")
-            ):
-                from src.orchestration.ask_telemetry import ask_telemetry_n_probs
-
-                _ask_n_probs = ask_telemetry_n_probs()
-                if _ask_n_probs > 0:
-                    _n_probs = _ask_n_probs
-        if _n_probs and _n_probs > 0:
-            payload["logprobs"] = True
-            # TD-15a: match the native lane's bounded top-k capture. llama-server
-            # maps top_logprobs directly to n_probs; 20 is its default, not a limit.
-            payload["top_logprobs"] = max(1, min(int(_n_probs), 128))
-            # TD-1d.2: post_sampling_probs=false (server default) reports the
-            # PRE-sampling raw-vocab top-k (tools/server/server-context.cpp
-            # populate_token_probs, post_sampling=false branch reads
-            # get_token_probabilities BEFORE the grammar mask is applied),
-            # so a grammar-narrowed position's declared candidates are often
-            # absent from it even though the grammar-forced sampled token IS
-            # one of them. post_sampling_probs=true switches to
-            # common_sampler_get_candidates(..., post_sampling=true) — the
-            # candidates AFTER the full sampler chain (grammar included) —
-            # guaranteeing every still-legal candidate is what populates the
-            # top-k. Same server-side field name on both endpoints; the
-            # v9 /completion payload sets it below in _build_payload.
-            if getattr(request, "post_sampling_probs", False):
-                payload["post_sampling_probs"] = True
-        if request.stop_sequences:
-            payload["stop"] = request.stop_sequences
-        self._apply_schema_constraint(payload, request)
-        spec_policy.apply_to_payload(payload, getattr(request, "speculative_n_max", None))
-
-        # J12: per-role chat-template kwargs (e.g. enable_thinking=False for
-        # Qwen3.6 frontdoor / Qwen3.5 architect — load-bearing per
-        # feedback_qwen3x_enable_thinking_false). Explicit request override wins;
-        # otherwise fall back to the role's registry default. Only meaningful on
-        # this /v1/chat/completions path (the GGUF jinja template applies the kwarg).
-        ctk = _chat_template_kwargs(role_config, request)
-        if ctk:
-            payload["chat_template_kwargs"] = ctk
-
-        from src.backends.repl_thinking_budget import clamp_payload_thinking_budget, request_fields
-
-        payload.update(request_fields(request, ctk))
-        clamp_payload_thinking_budget(payload)
-
-        from src.security.special_token_defang import defang_chat_payload
-
-        defang_chat_payload(payload, self.config.base_url)
+        payload, user_content, chat_payload = build_chat_payload(
+            role_config,
+            request,
+            base_url=self.config.base_url,
+            stream=False,
+            apply_sampling=self._apply_deterministic_sampling,
+            apply_schema=self._apply_schema_constraint,
+            chat_payload_fn=_chat_payload,
+            cache_prompt_fn=_cache_prompt,
+            apply_pinned_slot_fn=_apply_pinned_slot,
+            chat_template_kwargs_fn=_chat_template_kwargs,
+        )
 
         try:
             http_start = time.perf_counter()
-            _overall = request.timeout or self.config.timeout
-            _batch_timeout = httpx.Timeout(
-                connect=self.config.connect_timeout,
-                # Non-streaming: zero bytes arrive until generation completes,
-                # so the read timeout MUST cover the whole request budget — a
-                # 120s cap killed every >120s generation (EV-BASELINE-E7:
-                # 11/12 timeouts at 119-120s on reasoning/long-context suites)
-                # while the eval budget was 420s. Interactive stays safe: its
-                # OVERALL budget is short (60s SLA), and read <= overall.
-                read=_overall,
-                write=_overall,
-                pool=30,
-            )
+            _batch_timeout, _overall = request_timeout(request, self.config, stream=False)
             logger.warning(
                 "llama POST /v1/chat/completions start role=%s prompt_chars=%d max_tokens=%d timeout=%.0f",
                 role_config.name, len(user_content), payload["max_tokens"], _overall,
@@ -1140,11 +984,7 @@ class LlamaServerBackend(ModelBackend):
             if _cached_raw is None:
                 _cached_raw = (data.get("timings") or {}).get("cache_n")
             cached_prompt_tokens = _server_count(_cached_raw)
-            if completion_reason == "length" and 0 < tokens_generated < int(payload["max_tokens"]):
-                # The OpenAI shim has no `truncated` field, but a length stop
-                # BELOW max_tokens can only be the slot's n_ctx running out
-                # (ctx shift off → stop at n_ctx - 1, server-context.cpp:1929-1936).
-                # Measured: split KV -np 2 -c 4096 → 271 + 1777 = 2048 = n_ctx/np.
+            if length_stop_is_context_limit(completion_reason, tokens_generated, payload["max_tokens"]):
                 logger.warning(
                     "chat_completions truncated by context limit role=%s prompt=%s completion=%d max_tokens=%s",
                     role_config.name, prompt_tokens, tokens_generated, payload["max_tokens"],
@@ -1273,17 +1113,8 @@ class LlamaServerBackend(ModelBackend):
                     failure_stage="generation", failure_reason=_tpr.FAILURE_REASON,
                     completion_reason="http_error",
                 )
-            return InferenceResult(
-                role=role_config.name, output="", tokens_generated=0,
-                generation_speed=0.0, elapsed_time=elapsed, success=False,
-                # Keep the server's reason (e.g. llama-server without --jinja
-                # rejecting `tools`), not just the bare status code.
-                error_message=(
-                    f"chat_completions HTTP {e.response.status_code}"
-                    + (f": {_response_text(e.response)[:200]}" if _response_text(e.response) else "")
-                ),
-                failure_stage="transport", failure_reason="http_status",
-                completion_reason="http_error",
+            return http_status_failure(
+                role_config.name, "chat_completions", e.response, elapsed, _response_text
             )
         except Exception as e:
             elapsed = time.time() - start_time
@@ -1294,147 +1125,6 @@ class LlamaServerBackend(ModelBackend):
                 failure_stage="transport", failure_reason="request_error",
                 completion_reason="request_error",
             )
-
-    def infer_stream(
-        self,
-        role_config: RoleConfig,
-        request: InferenceRequest,
-    ) -> Iterator[tuple[int, list[float] | None]]:
-        """Stream inference tokens for monitoring support.
-
-        Yields token IDs and optional logits for each generated token.
-        Enables integration with GenerationMonitor for early abort.
-
-        Args:
-            role_config: Configuration for the role/model.
-            request: Inference request parameters (must have stream=True).
-
-        Yields:
-            Tuple of (token_id, logits) for each token.
-            logits may be None if not requested.
-        """
-        payload = self._build_payload(role_config, request)
-        payload["stream"] = True
-        request.stream_output_tokens_reported = None
-        request.stream_output_tokens_source = None
-
-        # UFH14-LB6.2: this generator is not wrapped by ``recorded_call`` (a generator
-        # cannot be), so it writes its own ``serving_call.v1`` record from ``finally``.
-        _rec: dict[str, Any] = {
-            "ts0": time.time(), "status": None, "finish": None, "timings": None,
-            "usage": None, "n_tokens": 0, "exc": None, "gaps": [], "last": None,
-        }
-        try:
-            _overall = request.timeout or self.config.timeout
-            _stream_timeout = httpx.Timeout(
-                connect=self.config.connect_timeout,
-                # Non-streaming: zero bytes arrive until generation completes,
-                # so the read timeout MUST cover the whole request budget — a
-                # 120s cap killed every >120s generation (EV-BASELINE-E7:
-                # 11/12 timeouts at 119-120s on reasoning/long-context suites)
-                # while the eval budget was 420s. Interactive stays safe: its
-                # OVERALL budget is short (60s SLA), and read <= overall.
-                read=_overall,
-                write=_overall,
-                pool=30,
-            )
-            with self.client.stream(
-                "POST",
-                "/completion",
-                json=payload,
-                timeout=_stream_timeout,
-            ) as response:
-                _rec["status"] = getattr(response, "status_code", None)
-                response.raise_for_status()
-
-                # Parse streaming response (SSE format)
-                for line in response.iter_lines():
-                    if not line:
-                        continue
-
-                    line_str = line if isinstance(line, str) else line.decode("utf-8")
-                    if not line_str.startswith("data: "):
-                        continue
-
-                    import json
-
-                    _now = time.monotonic()
-                    if _rec["last"] is not None:
-                        _rec["gaps"].append((_now - _rec["last"]) * 1000.0)
-                    _rec["last"] = _now
-
-                    try:
-                        data = json.loads(line_str[6:])
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(data, dict):
-                        if isinstance(data.get("timings"), dict):
-                            _rec["timings"] = data["timings"]
-                        if data.get("stop_type"):
-                            _rec["finish"] = data["stop_type"]
-
-                    # Extract token info
-                    if "tokens" in data:
-                        for token_id in data["tokens"]:
-                            _rec["n_tokens"] += 1
-                            yield (token_id, None)
-                    elif "content" in data:
-                        # Single token mode - no direct ID available
-                        # This is a limitation - ideally server returns token IDs
-                        _rec["n_tokens"] += 1
-                        yield (0, None)
-
-                    # Check for completion
-                    if data.get("stop", False):
-                        request.stream_output_tokens_reported = _server_count(
-                            data.get("tokens_predicted")
-                        )
-                        if request.stream_output_tokens_reported is not None:
-                            request.stream_output_tokens_source = (
-                                "llama_server:/completion.stream.tokens_predicted"
-                            )
-                        break
-
-        except httpx.RequestError as e:
-            _rec["exc"] = e
-            logger.error(f"Stream error: {e}")
-            return
-        except BaseException as e:  # incl. GeneratorExit/HTTPStatusError: record, re-raise unchanged
-            _rec["exc"] = e
-            raise
-        finally:
-            self._record_infer_stream(request, role_config, _rec)
-
-    def _record_infer_stream(self, request: InferenceRequest, role_config: RoleConfig,
-                             rec: dict[str, Any]) -> None:
-        """UFH14-LB6.2: ``serving_call.v1`` record for one ``infer_stream`` generator
-        (``/completion`` stream). Never raises, never alters the stream."""
-        try:
-            exc = rec.get("exc")
-            if isinstance(exc, GeneratorExit):
-                exc = None  # consumer closed the stream early: an early stop, not a failure
-                notes: dict[str, Any] = {"early_stop": True}
-            else:
-                notes = {}
-            gaps = rec.get("gaps")
-            if gaps:
-                notes["stream_gaps"] = serving_calls.stream_gap_stats(gaps)
-            timings = rec.get("timings")
-            finish = rec.get("finish")
-            if finish is None and exc is None and rec.get("status") == 200:
-                finish = "stream_ended"
-            serving_calls.record_http_call(
-                method="llama_server_infer_stream", role=getattr(role_config, "name", None),
-                base_url=getattr(self.config, "base_url", None), endpoint="/completion",
-                ts_start=rec["ts0"], ts_end=time.time(),
-                prompt=getattr(request, "prompt", None), n_tokens=getattr(request, "n_tokens", None),
-                status=rec.get("status"), finish_reason=finish, timings=timings,
-                tokens_generated=(timings or {}).get("predicted_n") if isinstance(timings, dict)
-                and timings.get("predicted_n") is not None else rec.get("n_tokens"),
-                exc=exc, notes=notes,
-            )
-        except Exception:  # noqa: BLE001 -- recording never fails the stream
-            pass
 
     @serving_calls.recorded_call("infer_stream_text")
     def infer_stream_text(
@@ -1495,25 +1185,8 @@ class LlamaServerBackend(ModelBackend):
         try:
             http_start = time.perf_counter()
 
-            _overall_timeout = request.timeout or self.config.timeout
-            # Read timeout MUST cover the whole request budget. This is the 5th
-            # sibling of the four /completion + /v1/chat/completions read caps
-            # lifted in c12484fb; it was missed there. A min(_overall, 120) cap
-            # killed every >120s generation on /completion-streaming roles
-            # (e.g. worker_vision, worker_explore) while the eval budget was
-            # 420s — the same EV-BASELINE-E7 119-120s timeout signature. Under
-            # 4-wide shared-bandwidth eval fan-out the server can withhold the
-            # first SSE byte past 120s (slot busy / prompt eval), so a 120s read
-            # cap fires even though the request legitimately has a longer budget.
-            # Interactive stays safe: its OVERALL budget is the short role SLA,
-            # and read <= overall by construction.
+            _stream_timeout, _overall_timeout = request_timeout(request, self.config, stream=True)
             _read_timeout = _overall_timeout
-            _stream_timeout = httpx.Timeout(
-                connect=self.config.connect_timeout,
-                read=_read_timeout,
-                write=_overall_timeout,
-                pool=_overall_timeout,
-            )
             chunks: list[str] = []  # outside with-block so ReadTimeout handler can access
             _prompt_len = len(request.prompt or "")
             logger.info(
@@ -1567,20 +1240,8 @@ class LlamaServerBackend(ModelBackend):
                                 role_config, overflow, time.time() - start_time,
                                 partial_output="".join(chunks),
                             )
-                        err = data.get("error")
-                        err_msg = err.get("message") if isinstance(err, dict) else str(err)
-                        return InferenceResult(
-                            role=role_config.name,
-                            output="",
-                            tokens_generated=0,
-                            generation_speed=0.0,
-                            elapsed_time=time.time() - start_time,
-                            success=False,
-                            error_message=f"llama-server stream error: {err_msg}",
-                            degraded=True,
-                            failure_stage="stream",
-                            failure_reason="server_error",
-                            completion_reason="server_error",
+                        return in_band_stream_error_result(
+                            role_config.name, "llama-server", data.get("error"), time.time() - start_time
                         )
 
                     content = data.get("content", "")
@@ -1611,11 +1272,11 @@ class LlamaServerBackend(ModelBackend):
                     if data.get("stop", False):
                         timings = data.get("timings", {})
                         serving_calls.note_server_slot(data.get("id_slot"))
-                        tokens_generated = data.get("tokens_predicted", 0)
                         output_tokens_reported = _server_count(
                             data.get("tokens_predicted")
                         )
-                        prompt_tokens = data.get("tokens_evaluated", 0)
+                        tokens_generated = output_tokens_reported or 0
+                        prompt_tokens = _server_count(data.get("tokens_evaluated")) or 0
                         # cache_n = true KV-reuse hit count (see non-streaming
                         # path for the tokens_cached-vs-cache_n defect history).
                         cached_tokens = timings.get("cache_n", 0)
@@ -1653,12 +1314,9 @@ class LlamaServerBackend(ModelBackend):
             http_overhead_ms = max(0.0, http_elapsed_ms - inference_ms)
 
             # Update cache stats
-            self.cache_stats.total_prompt_tokens += prompt_tokens
-            self.cache_stats.cached_prompt_tokens += cached_tokens
-            if cached_tokens > 0:
-                self.cache_stats.cache_hits += 1
-            else:
-                self.cache_stats.cache_misses += 1
+            record_cache_stats(
+                self.cache_stats, self._cache_stats_lock, prompt_tokens, cached_tokens
+            )
 
             speed = (
                 predicted_per_second
@@ -1667,14 +1325,9 @@ class LlamaServerBackend(ModelBackend):
             )
 
             # Extract speculative decoding acceptance telemetry (streaming)
-            n_drafted = timings.get("draft_n", 0)
-            n_accepted = timings.get("draft_n_accepted", 0)
-            accept_rate = (n_accepted / n_drafted) if n_drafted > 0 else 0.0
-            if n_drafted > 0:
-                logger.info(
-                    "Spec accept (stream): %d/%d (%.1f%%) for %s",
-                    n_accepted, n_drafted, accept_rate * 100, role_config.name,
-                )
+            n_drafted, n_accepted, accept_rate = extract_spec_decode_telemetry(
+                timings, role_config.name
+            )
 
             output = "".join(chunks)
             empty_generation = _is_empty_long_generation(output, elapsed)
@@ -1732,67 +1385,18 @@ class LlamaServerBackend(ModelBackend):
             )
 
         except httpx.HTTPStatusError as e:
-            # Was uncaught here (HTTPStatusError is not a RequestError), so a
-            # non-overflow 4xx/5xx escaped infer_stream_text as a raw exception.
             elapsed = time.time() - start_time
-            return InferenceResult(
-                role=role_config.name,
-                output="",
-                tokens_generated=0,
-                generation_speed=0.0,
-                elapsed_time=elapsed,
-                success=False,
-                error_message=(
-                    f"llama-server HTTP {e.response.status_code}"
-                    + (f": {_response_text(e.response)[:200]}" if _response_text(e.response) else "")
-                ),
-                failure_stage="transport",
-                failure_reason="http_status",
-                completion_reason="http_error",
+            return http_status_failure(
+                role_config.name, "llama-server", e.response, elapsed, _response_text
             )
 
         except httpx.ReadTimeout:
-            # Read timeout during streaming — server stopped sending SSE
-            # events (slot finished without [DONE], or prompt eval exceeded
-            # the per-read timeout).  Return partial content if available.
-            _elapsed = time.time() - start_time
-            _partial = "".join(chunks) if chunks else ""
-            if _partial:
-                logger.warning(
-                    "Stream read timeout after %.1fs with %d chunks for %s; "
-                    "returning partial content",
-                    _elapsed, len(chunks), role_config.name,
-                )
-                # Populate the timing fields the tap writer reads so the
-                # TIMINGS line reflects what actually happened during the
-                # partial stream instead of falling back to dataclass zeros.
-                _partial_tps = 0.0  # no terminal server count
-                return InferenceResult(
-                    role=role_config.name,
-                    output=_partial,
-                    tokens_generated=0,
-                    generation_speed=_partial_tps,
-                    elapsed_time=_elapsed,
-                    success=False,
-                    partial=True,
-                    degraded=True,
-                    failure_stage="stream_read",
-                    failure_reason="read_timeout",
-                    completion_reason="read_timeout_partial",
-                    generation_ms=_elapsed * 1000.0,
-                    predicted_per_second=_partial_tps,
-                )
-            return InferenceResult(
-                role=role_config.name,
-                output="",
-                tokens_generated=0,
-                generation_speed=0.0,
-                elapsed_time=_elapsed,
-                success=False,
-                error_message=f"Stream read timed out after {_read_timeout}s with no content",
-                failure_stage="stream_read",
-                failure_reason="timeout",
-                completion_reason="timeout",
+            return stream_read_timeout_result(
+                role_config.name,
+                chunks,
+                time.time() - start_time,
+                _read_timeout,
+                log_prefix="Stream",
             )
 
         except httpx.TimeoutException:
@@ -1917,11 +1521,10 @@ class LlamaServerBackend(ModelBackend):
             Dictionary payload for POST request.
         """
         # Honor per-request cache_prompt override; default to True
-        cache_prompt = request.cache_prompt if request.cache_prompt is not None else True
         payload: dict[str, Any] = {
             "prompt": request.prompt or "",
             "n_predict": request.n_tokens,
-            "cache_prompt": cache_prompt,
+            "cache_prompt": _cache_prompt(request),
         }
 
         # Deterministic sampling (temperature honors generation_defaults; pinned
@@ -1973,45 +1576,6 @@ class LlamaServerBackend(ModelBackend):
 
         return payload
 
-    def get_slots(self) -> list[SlotInfo]:
-        """Get current slot information from the server.
-
-        Returns:
-            List of SlotInfo for each server slot.
-        """
-        try:
-            response = self.client.get(
-                "/slots",
-                timeout=self.config.connect_timeout,
-            )
-            response.raise_for_status()
-            slots_data = response.json()
-
-            result = []
-            for slot in slots_data:
-                # Field names are from llama.cpp production-consolidated-v9
-                # (server-context.cpp server_slot::to_json): n_prompt_tokens =
-                # total prompt tokens, n_prompt_tokens_cache = tokens reused
-                # from KV cache (the hit count), n_prompt_tokens_processed =
-                # tokens actually evaluated. The legacy n_past/n_cache names
-                # stopped existing upstream and always read 0 here (measurement
-                # defect, fixed 2026-08-13 under RTE-Prefix).
-                info = SlotInfo(
-                    slot_id=slot.get("id", 0),
-                    state=slot.get("state", "unknown"),
-                    prompt_tokens=slot.get("n_prompt_tokens", 0),
-                    cache_tokens=slot.get("n_prompt_tokens_cache", 0),
-                    last_access=time.time(),
-                )
-                result.append(info)
-                self.slots[info.slot_id] = info
-
-            return result
-
-        except httpx.RequestError as e:
-            logger.warning(f"Failed to get slot info: {e}")
-            return []
-
     def get_cache_stats(self) -> CacheStats:
         """Get cache performance statistics.
 
@@ -2019,73 +1583,6 @@ class LlamaServerBackend(ModelBackend):
             CacheStats with hit rates and token savings.
         """
         return self.cache_stats
-
-    def reset_cache_stats(self) -> None:
-        """Reset cache statistics."""
-        self.cache_stats = CacheStats()
-
-    def save_slot(self, slot_id: int, filename: str) -> bool:
-        """Save a slot's KV cache state to disk.
-
-        Args:
-            slot_id: Slot to save.
-            filename: BARE filename, never a path. The server resolves it under its
-                own ``--slot-save-path``; it rejects any name containing a path
-                separator via ``fs_validate_filename(name, allow_subdirs=false)``.
-
-        Returns:
-            True if save succeeded.
-        """
-        try:
-            response = self.client.post(
-                f"/slots/{slot_id}?action=save",
-                json={"filename": filename},
-                timeout=self.config.timeout,
-            )
-            # Catch httpx.HTTPError, not RequestError: raise_for_status() raises
-            # HTTPStatusError, which is NOT a RequestError subclass, so a 4xx used to
-            # propagate out of this method instead of returning False as documented.
-            response.raise_for_status()
-            logger.info(f"Saved slot {slot_id} to {filename}{_slot_token_suffix(response, 'n_saved')}")
-            return True
-        except httpx.HTTPError as e:
-            logger.error(f"Failed to save slot {slot_id} as {filename!r}: {e}")
-            return False
-
-    def restore_slot(self, slot_id: int, filename: str) -> bool:
-        """Restore a slot's KV cache state from disk.
-
-        Args:
-            slot_id: Slot to restore.
-            filename: BARE filename, never a path -- same contract as ``save_slot``.
-
-        Returns:
-            True if the request SUCCEEDED, which is not the same as "KV came
-            back". llama-server answers a zero-token restore with HTTP 200, so
-            the boolean proves transport only; ``n_restored`` in the body is the
-            token count and it is logged, not returned. Any caller about to do
-            something DESTRUCTIVE on the strength of this answer must read the
-            count instead -- that exact confusion let a zero-token restore erase
-            a source slot and record it as verified
-            (see ``concurrency_aware._migrate_kv``, fixed 2026-08-22).
-        """
-        try:
-            response = self.client.post(
-                f"/slots/{slot_id}?action=restore",
-                json={"filename": filename},
-                timeout=self.config.timeout,
-            )
-            # See save_slot: HTTPStatusError is not a RequestError, so a 4xx used to
-            # propagate rather than returning False.
-            response.raise_for_status()
-            logger.info(
-                f"Restored slot {slot_id} from {filename}"
-                f"{_slot_token_suffix(response, 'n_restored')}"
-            )
-            return True
-        except httpx.HTTPError as e:
-            logger.error(f"Failed to restore slot {slot_id} from {filename!r}: {e}")
-            return False
 
     def _infer_stream_text_chat_completions(
         self,
@@ -2103,73 +1600,29 @@ class LlamaServerBackend(ModelBackend):
         """
         import json as _json
 
-        user_content = request.prompt or ""
-        # Same un-template logic as the non-streaming variant
-        for marker in ("<|im_start|>user\n", "<|im_start|>user "):
-            if user_content.startswith(marker):
-                user_content = user_content[len(marker):]
-                for closer in ("<|im_end|>\n<|im_start|>assistant\n", "<|im_end|>"):
-                    idx = user_content.rfind(closer)
-                    if idx > 0:
-                        user_content = user_content[:idx]
-                break
-        if user_content.startswith("<start_of_turn>user\n"):
-            user_content = user_content[len("<start_of_turn>user\n"):]
-            for closer in ("<end_of_turn>\n<start_of_turn>model\n", "<end_of_turn>"):
-                idx = user_content.rfind(closer)
-                if idx > 0:
-                    user_content = user_content[:idx]
-        user_content = user_content.strip()
-
-        chat_payload = _chat_payload(request)
-        if chat_payload is not None:
-            messages = [dict(message) for message in chat_payload.get("messages") or []]
-        else:
-            messages = [{"role": "user", "content": user_content}]
-        payload: dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": request.n_tokens if request.n_tokens > 0 else 4096,
-            "stream": True,
-            "cache_prompt": _cache_prompt(request),
-        }
-        _apply_pinned_slot(payload, request)
-        if chat_payload is not None:
-            if chat_payload.get("tools") is not None:
-                payload["tools"] = chat_payload["tools"]
-            if chat_payload.get("tool_choice") is not None:
-                payload["tool_choice"] = chat_payload["tool_choice"]
-        self._apply_deterministic_sampling(payload, role_config, request)
-        if request.stop_sequences:
-            payload["stop"] = request.stop_sequences
-        self._apply_schema_constraint(payload, request)
-        spec_policy.apply_to_payload(payload, getattr(request, "speculative_n_max", None))
-
-        ctk = _chat_template_kwargs(role_config, request)
-        if ctk:
-            payload["chat_template_kwargs"] = ctk
-
-        from src.backends.repl_thinking_budget import clamp_payload_thinking_budget, request_fields
-
-        payload.update(request_fields(request, ctk))
-        clamp_payload_thinking_budget(payload)
-
-        from src.security.special_token_defang import defang_chat_payload
-
-        defang_chat_payload(payload, self.config.base_url)
+        payload, user_content, _ = build_chat_payload(
+            role_config,
+            request,
+            base_url=self.config.base_url,
+            stream=True,
+            apply_sampling=self._apply_deterministic_sampling,
+            apply_schema=self._apply_schema_constraint,
+            chat_payload_fn=_chat_payload,
+            cache_prompt_fn=_cache_prompt,
+            apply_pinned_slot_fn=_apply_pinned_slot,
+            chat_template_kwargs_fn=_chat_template_kwargs,
+        )
 
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
         tool_call_parts: dict[int, dict[str, Any]] = {}
-        payload["stream_options"] = {"include_usage": True}
         completion_reason = "stop"
         terminal_event_seen = False
         interrupted = False
         stream_usage: dict[str, Any] = {}
         # llama-server attaches its `timings` object to the LAST chunk of a chat
         # stream (server-task.cpp to_json_oaicompat_chat_stream: `if (timings.prompt_n
-        # >= 0) deltas.back().push_back({"timings", ...})`). This path used to ignore
-        # it and hard-code prompt_eval_ms=0.0, which is why every progress-log
-        # completion read prompt_eval_ms = 0.0 (workspace-89, 2026-10-03).
+        # >= 0) deltas.back().push_back({"timings", ...})`).
         stream_timings: dict[str, Any] = {}
         output_tokens_reported: int | None = None
 
@@ -2183,12 +1636,8 @@ class LlamaServerBackend(ModelBackend):
             payload["timings_per_token"] = True
 
         try:
-            _overall = request.timeout or self.config.timeout
-            _read_timeout = _overall  # non-streaming: read must cover the full budget (see above)
-            _stream_timeout = httpx.Timeout(
-                connect=self.config.connect_timeout,
-                read=_read_timeout, write=_overall, pool=_overall,
-            )
+            _stream_timeout, _overall = request_timeout(request, self.config, stream=True)
+            _read_timeout = _overall
             logger.info(
                 "llama STREAM /v1/chat/completions start role=%s prompt_chars=%d max_tokens=%d",
                 role_config.name, len(user_content), payload["max_tokens"],
@@ -2234,16 +1683,11 @@ class LlamaServerBackend(ModelBackend):
                                             failure_reason=_tpr.FAILURE_REASON,
                                             completion_reason="server_error",
                                         )
-                                    err = evt.get("error")
-                                    err_msg = err.get("message") if isinstance(err, dict) else str(err)
-                                    return InferenceResult(
-                                        role=role_config.name, output="", tokens_generated=0,
-                                        generation_speed=0.0,
-                                        elapsed_time=time.time() - start_time, success=False,
-                                        error_message=f"chat_completions stream error: {err_msg}",
-                                        degraded=True, failure_stage="stream",
-                                        failure_reason="server_error",
-                                        completion_reason="server_error",
+                                    return in_band_stream_error_result(
+                                        role_config.name,
+                                        "chat_completions",
+                                        evt.get("error"),
+                                        time.time() - start_time,
                                     )
                                 _evt_timings = evt.get("timings")
                                 if isinstance(_evt_timings, dict) and _evt_timings:
@@ -2316,12 +1760,13 @@ class LlamaServerBackend(ModelBackend):
                             except _json.JSONDecodeError:
                                 continue
                 except httpx.ReadTimeout:
-                    logger.warning(
-                        "chat_completions stream read timeout (role=%s, accumulated %d chunks)",
-                        role_config.name, len(chunks),
+                    return stream_read_timeout_result(
+                        role_config.name,
+                        chunks,
+                        time.time() - start_time,
+                        _read_timeout,
+                        log_prefix="chat_completions stream",
                     )
-                    completion_reason = "read_timeout"
-                    interrupted = True
                 if degenerate is not None:
                     # Stop reading and drop the connection so llama-server cancels the slot.
                     response.close()
@@ -2391,9 +1836,7 @@ class LlamaServerBackend(ModelBackend):
                 prompt_tokens = None
                 output_tokens_reported = None
             tokens_generated = output_tokens_reported or 0
-            if completion_reason == "length" and 0 < tokens_generated < int(payload["max_tokens"]):
-                # Same native-count rule as non-streaming chat: a length stop
-                # below the requested budget signals the slot context limit.
+            if length_stop_is_context_limit(completion_reason, tokens_generated, payload["max_tokens"]):
                 logger.warning(
                     "chat_completions stream truncated by context limit role=%s "
                     "prompt=%s completion=%d max_tokens=%s",
@@ -2472,6 +1915,14 @@ class LlamaServerBackend(ModelBackend):
                     output_source
                     if output_tokens_reported is not None else None
                 ),
+            )
+        except httpx.HTTPStatusError as e:
+            elapsed = time.time() - start_time
+            overflow = _overflow_from_error_response(e.response)
+            if overflow is not None:
+                return _context_overflow_result(role_config, overflow, elapsed)
+            return http_status_failure(
+                role_config.name, "chat_completions stream", e.response, elapsed, _response_text
             )
         except Exception as e:
             elapsed = time.time() - start_time

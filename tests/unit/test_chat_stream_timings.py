@@ -256,4 +256,5 @@ def test_chat_stream_interruption_closes_stream_without_context_limit_inference(
     if interruption == "consumer":
         assert stream.consumed == lines[:1]
     else:
-        assert stream.consumed == lines and result.completion_reason == "read_timeout"
+        assert stream.consumed == lines and result.completion_reason == "read_timeout_partial"
+        assert result.failure_reason == "read_timeout" and not result.success

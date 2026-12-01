@@ -146,14 +146,14 @@ async def _execute_repl_with_timeout(repl: Any, code: str) -> Any:
     return result
 
 
-def _use_inline_calls_in_tests() -> bool:
-    """Return True when running under pytest to avoid threadpool teardown hangs."""
-    return bool(os.getenv("PYTEST_CURRENT_TEST"))
-
-
-def _frontdoor_trace_enabled() -> bool:
-    raw = os.environ.get("ORCHESTRATOR_FRONTDOOR_TRACE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+from src.backends.topology_helpers import frontdoor_trace_enabled as _frontdoor_trace_enabled
+from src.graph.turn import (
+    gather_turn_inputs,
+    is_status_only_final,
+    rescue_or_nudge_comments,
+    run_blocking,
+    use_inline_calls_in_tests as _use_inline_calls_in_tests,
+)
 
 
 def _tap_write_repl_exec(
@@ -1611,11 +1611,22 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     deps.repl._task_manager = state.task_manager  # noqa: SLF001
     deps.repl._task_type = state.task_type  # noqa: SLF001
 
-    # Seed task manager from TaskIR and gather context before prompt build.
+    # Seed task manager from TaskIR and gather context off the event loop (A2-15).
     if state.turns == 1:
         _auto_seed_tasks_from_task_ir(state)
-    gathered_context = _auto_gather_context(ctx, _extract_candidate_files_from_task_ir(state))
-    state.anti_pattern_warning = _check_anti_pattern(ctx) or ""
+    from src.prompt_builders.builder import build_corpus_context
+
+    gathered_context, _anti_warn, _prefetched_corpus_ctx = await run_blocking(
+        deps,
+        gather_turn_inputs,
+        ctx,
+        role,
+        auto_gather_fn=_auto_gather_context,
+        extract_candidates_fn=_extract_candidate_files_from_task_ir,
+        check_anti_pattern_fn=_check_anti_pattern,
+        build_corpus_fn=build_corpus_context,
+    )
+    state.anti_pattern_warning = _anti_warn
 
     # MF-FIN-1: set when THIS turn's prompt instructs the file-editing finish FINAL('done')
     # (interleaved-edit rider or loop-guard HALT) so the status-message guard accepts it.
@@ -1628,20 +1639,14 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         state.escalation_prompt = ""
         _drop_stale_layout()
     else:
-        from src.prompt_builders.builder import PromptBuilder, build_corpus_context
+        from src.prompt_builders.builder import PromptBuilder
         from src.prompt_builders.turn_memory import turn_memory_kwargs as _turn_memory_kwargs
         from src.prompt_builders.types import PromptConfig, PromptStyle
 
         repl_state = deps.repl.get_state()
 
         # Inject corpus context on first turn for prompt-lookup acceleration
-        corpus_ctx = ""
-        if state.turns == 1:
-            corpus_ctx = build_corpus_context(
-                role=str(role),
-                task_description=state.prompt,
-                task_id=state.task_id or None,
-            )
+        corpus_ctx = _prefetched_corpus_ctx
 
         # Pass solution file path when there's an error so the model can patch
         sol_file = ""
@@ -2319,19 +2324,19 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     # REPL loop-guard Fix B: count consecutive no-progress turns (no file write / no FINAL).
     loop_guard_enabled = _repl_loop_guard_enabled()
     progress_code = _loop_guard_classification_view(code) if loop_guard_enabled else code
-    if __import__("os").environ.get("ORCHESTRATOR_LOOPGUARD_PROBE") == "1":  # prod-safe diagnostic
+    if os.environ.get("ORCHESTRATOR_LOOPGUARD_PROBE") == "1":  # prod-safe diagnostic
         log.warning("LOOPGUARD-PROBE t=%s enabled=%s env=%r count=%s fws=%s final=%s",
                     getattr(state, "turns", "?"), loop_guard_enabled,
-                    __import__("os").environ.get("ORCHESTRATOR_REPL_LOOP_GUARD"),
+                    os.environ.get("ORCHESTRATOR_REPL_LOOP_GUARD"),
                     state.repl_noprogress_count, "file_write_safe" in progress_code,
                     "FINAL(" in progress_code)
     if loop_guard_enabled:
         _made_progress = ("file_write_safe" in progress_code) or ("FINAL(" in progress_code)
         state.repl_noprogress_count = _loop_guard_noprogress(_made_progress, state.repl_noprogress_count)
 
-    # Persist extracted code for incremental editing on error/escalation
+    # Persist extracted code for incremental editing on error/escalation (offloaded — A2-15)
     state.last_code = code
-    _persist_solution_file(state, code)
+    await run_blocking(deps, _persist_solution_file, state, code)
 
     _update_workspace_from_turn(state, role, raw_llm_output, None)
 
@@ -2360,58 +2365,21 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             )
             code = f'FINAL("{prose_answer}")'
 
-    # Comment-only guard: model reasoned in comments without executable code.
-    # Try to rescue the answer from the comments before nudging.
-    if _is_comment_only(code):
-        comment_text = "\n".join(
-            ln.strip().lstrip("#").strip()
-            for ln in code.split("\n") if ln.strip().startswith("#")
-        )
-        prose_answer = _extract_prose_answer(comment_text)
-        if prose_answer:
-            log.info(
-                "Comment-only rescue (turn %d): extracted %r from comments",
-                state.turns, prose_answer[:50],
-            )
-            code = f'FINAL("{prose_answer}")'
-            # Fall through to execute FINAL()
-        else:
-            log.info("Comment-only code detected (turn %d), nudging model", state.turns)
-            nudge = _no_executable_code_nudge(state)
-            _emit_bep_trace(False, "comment_only")
-            _record_session_turn(state, role=str(role), code=code, nudge=nudge)
-            return "", None, False, {"_nudge": nudge}
-
-    # Comment-ratio guard: model is reasoning in comments with minimal
-    # executable code (e.g. a bare `for` loop full of `# thinking...`).
-    # This wastes turns without progress.  Nudge toward file-based workflow.
-    code_lines = [ln for ln in code.split("\n") if ln.strip()]
-    if code_lines:
-        comment_lines = sum(1 for ln in code_lines if ln.strip().startswith("#"))
-        ratio = comment_lines / len(code_lines)
-        if ratio > 0.6 and len(code_lines) > 5 and "FINAL(" not in code:
-            # Try to extract the answer the model already reasoned to
-            comment_text = "\n".join(
-                ln.strip().lstrip("#").strip()
-                for ln in code_lines if ln.strip().startswith("#")
-            )
-            prose_answer = _extract_prose_answer(comment_text)
-            if prose_answer:
-                log.info(
-                    "Comment-ratio rescue (turn %d, %.0f%% comments): extracted %r",
-                    state.turns, ratio * 100, prose_answer[:50],
-                )
-                code = f'FINAL("{prose_answer}")'
-                # Fall through to execute FINAL()
-            else:
-                log.info(
-                    "High comment ratio (%.0f%%, turn %d), nudging to commit",
-                    ratio * 100, state.turns,
-                )
-                nudge = _no_executable_code_nudge(state, comment_ratio=ratio)
-                _emit_bep_trace(True, "comment_ratio")
-                _record_session_turn(state, role=str(role), code=code, nudge=nudge)
-                return "", None, False, {"_nudge": nudge}
+    # Comment-only and comment-ratio guards (unified — A2-07).
+    _rescued_code, _comment_nudge, _bep_flag, _bep_kind = rescue_or_nudge_comments(
+        code,
+        state=state,
+        is_comment_only_fn=_is_comment_only,
+        extract_prose_fn=_extract_prose_answer,
+        nudge_fn=_no_executable_code_nudge,
+    )
+    if _comment_nudge is not None:
+        if _bep_kind is not None:
+            _emit_bep_trace(_bep_flag, _bep_kind)
+        _record_session_turn(state, role=str(role), code=code, nudge=_comment_nudge)
+        return "", None, False, {"_nudge": _comment_nudge}
+    if _rescued_code is not None:
+        code = _rescued_code
 
     # Pre-REPL FINAL shortcut: if extracted code contains FINAL() mixed
     # with non-Python prose (common when code extraction pulls in markdown/
@@ -2623,37 +2591,10 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         )
         return "", None, False, {"_nudge": nudge}
 
-    # Status-message guard: model called FINAL() with a status phrase
-    # instead of the actual answer (e.g. "Code execution complete.",
-    # "Done", "Function implemented and tested successfully").  Reject and nudge.
+    # Status-message guard (module-level frozensets in graph/turn/guards.py — A2-07).
     if result.is_final and hasattr(result, "final_answer") and result.final_answer:
-        _fa = result.final_answer.strip().rstrip(".!").lower()
-        _STATUS_PHRASES = {
-            "code execution complete", "execution complete",
-            "done", "complete", "completed", "implemented",
-            "implementation complete", "finished", "success",
-            "task complete", "task completed", "code complete",
-            # Template placeholder echoes — model copied the example
-            # instead of substituting the actual value
-            "answer", "your answer", "your_answer",
-            "your answer here", "your_answer_here",
-            "result", "the answer", "the result",
-            "your_computed_value", "your computed value",
-            # Prompt-echo artifacts seen in seeding diagnostics
-            "code", "explanation of code or reasoning",
-            "code execution complete. check output",
-        }
-        # Keyword detection: catch longer status messages that aren't in the
-        # exact set (e.g. "Function implemented and tested successfully").
-        # Only flag if the answer has NO code-like content.
-        _STATUS_KEYWORDS = {"implemented", "completed", "successfully", "finished", "executed"}
-        _CODE_MARKERS = {"def ", "class ", "import ", "return ", "print(", "for ", "while ", "if ", "= "}
-        _has_status_kw = any(kw in _fa for kw in _STATUS_KEYWORDS)
-        _has_code = any(m in result.final_answer for m in _CODE_MARKERS)
-        # MF-FIN-1: "done" is the sanctioned finish when this turn's prompt asked for it.
-        _sanctioned_done = _edit_finish_sanctioned and _fa == "done"
-        if not _sanctioned_done and (
-            _fa in _STATUS_PHRASES or (_has_status_kw and not _has_code and len(_fa.split()) < 12)
+        if is_status_only_final(
+            result.final_answer, edit_finish_sanctioned=_edit_finish_sanctioned
         ):
             log.info("Status-message FINAL rejected (turn %d): %r", state.turns, result.final_answer)
             nudge = (
