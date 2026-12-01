@@ -10,7 +10,8 @@ the result must equal the original document plus EXACTLY the planned keys (no ot
 
   artifact plan  (backfill_registry_artifact_pins.py)  -> roles.<role>.model.{hf_repo,hf_revision,sha256,shard_sha256}
   template plan  (backfill_template_pins.py / template_provenance.py) -> server_mode.<role>.chat_template.
-                 {served_template_sha256, upstream_template_sha256, template_diff, upstream_ref, upstream_revision}
+                 {served_template_sha256, upstream_template_sha256, template_diff, upstream_ref,
+                  upstream_revision, template_reads_date}
   uploader map   {"<role>": "first_party|allowlisted_requantizer|community"} -> roles.<role>.model.uploader_class
 
 Existing keys are never overwritten: a role that already carries a different value is reported and left alone.
@@ -70,6 +71,8 @@ _HEXISH = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 
 def _scalar(v: Any) -> str:
     """Digests are double-quoted: an all-digit (or digits-e-digits) hex string would otherwise parse as a number."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
     v = str(v)
     return f'"{v}"' if _HEXISH.match(v) else v
 
@@ -98,11 +101,12 @@ def insert_model_pins(lines: list[str], role: str, pins: dict[str, Any]) -> list
 
 TEMPLATE_KEYS = (
     "served_template_sha256", "upstream_template_sha256", "template_diff",
-    "upstream_ref", "upstream_revision", "template_diff_reviewed",
+    "upstream_ref", "upstream_revision", "template_diff_reviewed", "template_reads_date",
 )
+_BOOL_TEMPLATE_KEYS = frozenset({"template_reads_date"})
 
 
-def insert_template_pin(lines: list[str], role: str, keys: dict[str, str]) -> list[str]:
+def insert_template_pin(lines: list[str], role: str, keys: dict[str, Any]) -> list[str]:
     """Insert `chat_template.<key>` lines for every key in TEMPLATE_KEYS not already present."""
     lo, hi = _section(lines, "server_mode")
     rr = _child(lines, lo + 1, hi, 2, role)
@@ -133,7 +137,7 @@ def insert_template_pin(lines: list[str], role: str, keys: dict[str, str]) -> li
     return lines[:at + 1] + ["    chat_template:"] + [f"      {k}: {_scalar(keys[k])}" for k in ordered] + lines[at + 1:]
 
 
-def _expected(doc: dict[str, Any], model_pins: dict[str, dict], tmpl_pins: dict[str, dict[str, str]]) -> dict[str, Any]:
+def _expected(doc: dict[str, Any], model_pins: dict[str, dict], tmpl_pins: dict[str, dict[str, Any]]) -> dict[str, Any]:
     out = copy.deepcopy(doc)
     for role, pins in model_pins.items():
         model = out["roles"][role]["model"]
@@ -163,11 +167,20 @@ def apply(text: str, artifact_rows: list[dict], template_rows: list[dict], uploa
         if klass not in CLASSES:
             raise ApplyError(f"uploader_class {klass!r} for {role} not in {CLASSES}")
         model_pins.setdefault(role, {})["uploader_class"] = klass
-    tmpl_pins = {
-        r["role"]: {**{k: str(r[k]) for k in TEMPLATE_KEYS if r.get(k)},
-                    **({"template_diff_reviewed": reviewed_note} if reviewed_note and r.get("template_diff") else {})}
-        for r in template_rows if r.get("status") == "pin"
-    }
+    tmpl_pins: dict[str, dict[str, Any]] = {}
+    for r in template_rows:
+        if r.get("status") != "pin":
+            continue
+        vals: dict[str, Any] = {}
+        for k in TEMPLATE_KEYS:
+            if k in _BOOL_TEMPLATE_KEYS:
+                if isinstance(r.get(k), bool):
+                    vals[k] = r[k]
+            elif r.get(k):
+                vals[k] = str(r[k])
+        if reviewed_note and r.get("template_diff"):
+            vals["template_diff_reviewed"] = reviewed_note
+        tmpl_pins[r["role"]] = vals
     for role, pins in sorted(model_pins.items()):
         existing = (doc.get("roles", {}).get(role, {}).get("model") or {})
         for k, v in pins.items():
@@ -177,7 +190,7 @@ def apply(text: str, artifact_rows: list[dict], template_rows: list[dict], uploa
     for role, keys in sorted(tmpl_pins.items()):
         block = (doc.get("server_mode", {}).get(role, {}) or {}).get("chat_template") or {}
         for k, v in keys.items():
-            if block.get(k) and block[k] != v:
+            if k in block and block[k] not in (None, "") and block[k] != v:
                 notes.append(f"server_mode.{role}.chat_template.{k} already {block[k]!r}; plan says {v!r} -- left alone")
         lines = insert_template_pin(lines, role, keys)
     new_text = "\n".join(lines)

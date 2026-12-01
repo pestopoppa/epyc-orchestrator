@@ -92,6 +92,24 @@ def test_apply_is_idempotent_and_never_overwrites():
     assert again == once and any("left alone" in n for n in notes)
 
 
+def test_apply_carries_template_reads_date_bool_and_preserves_conflicts():
+    rows = [
+        {"role": "frontdoor", "status": "pin", "served_template_sha256": "f" * 64, "template_reads_date": False},
+        {"role": "architect_general", "status": "pin", "served_template_sha256": "8" * 64, "template_reads_date": True},
+    ]
+    updated, notes = ap.apply(REG, [], rows, {})
+    assert notes == []
+    doc = yaml.safe_load(updated)
+    assert doc["server_mode"]["frontdoor"]["chat_template"]["template_reads_date"] is False
+    assert doc["server_mode"]["architect_general"]["chat_template"]["template_reads_date"] is True
+    assert "template_reads_date: false" in updated and "template_reads_date: true" in updated
+    again, notes2 = ap.apply(updated, [], rows, {})
+    assert again == updated and notes2 == []
+    conflict = [dict(rows[0], template_reads_date=True)]
+    kept, notes3 = ap.apply(updated, [], conflict, {})
+    assert kept == updated and any("template_reads_date" in n and "left alone" in n for n in notes3)
+
+
 def test_unknown_role_and_bad_uploader_class_refuse():
     with pytest.raises(ap.ApplyError):
         ap.apply(REG, [{"role": "ghost", "status": "pin", "hf_repo": "o/r", "hf_revision": "a" * 40, "sha256": D64}], [], {})

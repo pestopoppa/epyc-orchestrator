@@ -526,6 +526,56 @@ def check_template_pins(registry: dict[str, Any]) -> tuple[list[str], list[str]]
     return malformed, missing
 
 
+def check_template_date_pins(registry: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """EV-DATE-PIN-1 over ``server_mode``. Returns (malformed, warnings).
+
+    Warns on any served or eval role whose ``chat_template.template_reads_date`` is True (directly
+    or inherited via ``alias_of``) without a non-empty ``chat_template_kwargs.date_string`` pin.
+    A non-boolean ``template_reads_date`` value is reported in ``malformed`` (error).
+    """
+    from src.registry import artifact_integrity as _ai
+
+    malformed: list[str] = []
+    warnings: list[str] = []
+    server_mode = registry.get("server_mode") or {}
+    if not isinstance(server_mode, dict):
+        return malformed, warnings
+
+    reads_by_role: dict[str, bool] = {}
+    for role, cfg in sorted(server_mode.items()):
+        if not isinstance(cfg, dict):
+            continue
+        block = cfg.get("chat_template")
+        if not isinstance(block, dict) or "template_reads_date" not in block:
+            continue
+        val = block.get("template_reads_date")
+        if not isinstance(val, bool):
+            malformed.append(
+                f"server_mode.{role}.chat_template.template_reads_date={val!r} must be a boolean"
+            )
+            continue
+        reads_by_role[role] = val
+
+    for role, cfg in sorted(server_mode.items()):
+        if not isinstance(cfg, dict):
+            continue
+        alias_of = cfg.get("alias_of") if isinstance(cfg.get("alias_of"), str) else None
+        reads = reads_by_role.get(role)
+        if reads is None and alias_of:
+            reads = reads_by_role.get(alias_of)
+        if reads is not True:
+            continue
+        pinned = _ai.date_pinned(registry, role) or (bool(alias_of) and _ai.date_pinned(registry, alias_of))
+        if not pinned:
+            host_note = f" (inherited from alias host {alias_of!r})" if alias_of and role not in reads_by_role else ""
+            warnings.append(
+                f"role {role!r}{host_note}: chat_template.template_reads_date is true but "
+                f"server_mode.{role}.chat_template_kwargs.{_ai.DATE_PIN_KEY} is not pinned; "
+                "llama-server fills wall-clock date inputs (eval inputs drift)"
+            )
+    return malformed, warnings
+
+
 def validate_all(
     registry_path: str | Path, *, strict_artifact_pins: bool | None = None
 ) -> list[str]:
@@ -572,6 +622,10 @@ def validate_all(
             "%s=1 makes this fatal): %s",
             len(t_missing), _ai.TEMPLATE_PINS_STRICT[0], "; ".join(t_missing),
         )
+    d_malformed, d_warnings = check_template_date_pins(registry)
+    errors += [f"template date pin: {m}" for m in d_malformed]
+    for w in d_warnings:
+        log.warning("EV-DATE-PIN-1: %s", w)
     r_errors, r_warnings = check_uploader_review(registry, strict=strict)
     errors += [f"artifact review: {m}" for m in r_errors]
     for w in r_warnings:

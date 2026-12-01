@@ -2,11 +2,13 @@
 
 import importlib.util
 import json
+import logging
 from pathlib import Path
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -128,7 +130,11 @@ PLAIN_TMPL = b"{% for m in messages %}{{ m.content }}{% endfor %}"
     [
         (DATE_TMPL, True),
         (b"Date: {{ date_string }}", True),
+        (b"Date: {{ datetime }}", True),
+        (b"{{ datetime.now() }}", True),
         (b"{{ current_date }}", True),
+        (b"{{ today_date }}", True),
+        (b"{{ now() }}", True),
         (PLAIN_TMPL, False),
         (b"", False),
         (None, False),
@@ -136,6 +142,113 @@ PLAIN_TMPL = b"{% for m in messages %}{{ m.content }}{% endfor %}"
 )
 def test_template_reads_date(tmpl, expected):
     assert tp.ai.template_reads_date(tmpl) is expected
+
+
+def test_template_date_tokens_identifies_all_three_llama_cpp_wall_clock_inputs():
+    assert tp.ai.DATE_READ_TOKENS == ("strftime_now", "date_string", "datetime")
+    assert tp.ai.template_date_tokens(b"{{ strftime_now('%Y-%m-%d') }}") == ["strftime_now"]
+    assert tp.ai.template_date_tokens(b"{{ date_string }}") == ["date_string"]
+    assert tp.ai.template_date_tokens(b"{{ datetime }}") == ["datetime"]
+    assert tp.ai.template_date_tokens(PLAIN_TMPL) == []
+
+
+def test_apply_registry_pins_carries_template_reads_date_boolean(tmp_path):
+    spec = importlib.util.spec_from_file_location("ap_ev", ROOT / "scripts/validate/apply_registry_integrity_pins.py")
+    ap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ap)
+
+    row_true, _ = row(tmp_path, DATE_TMPL, DATE_TMPL)
+    row_true["role"] = "date_role"
+    row_false, _ = row(tmp_path, PLAIN_TMPL, PLAIN_TMPL)
+    row_false["role"] = "clean_role"
+
+    reg_text = (
+        "server_mode:\n"
+        "  date_role:\n"
+        "    model: a.gguf\n"
+        "    port: 8080\n"
+        "  clean_role:\n"
+        "    model: b.gguf\n"
+        "    port: 8081\n"
+        "    chat_template:\n"
+        "      provenance: epyc\n"
+    )
+    updated, notes = ap.apply(reg_text, [], [row_true, row_false], {})
+    assert notes == []
+    doc = yaml.safe_load(updated)
+    assert doc["server_mode"]["date_role"]["chat_template"]["template_reads_date"] is True
+    assert doc["server_mode"]["clean_role"]["chat_template"]["template_reads_date"] is False
+
+    # Re-applying is idempotent; conflicting boolean is reported and left untouched.
+    again, notes2 = ap.apply(updated, [], [row_true, row_false], {})
+    assert again == updated and notes2 == []
+    flipped = dict(row_false, template_reads_date=True)
+    kept, notes3 = ap.apply(updated, [], [flipped], {})
+    assert kept == updated and any("template_reads_date" in n and "left alone" in n for n in notes3)
+
+
+def test_registry_validator_warns_on_unpinned_template_reads_date(tmp_path, caplog, monkeypatch):
+    from src.registry import registry_validator as rv
+
+    reg_unpinned = {
+        "server_mode": {
+            "date_role": {
+                "model": "/m/a.gguf",
+                "chat_template": {"template_reads_date": True},
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            "date_alias": {
+                "alias_of": "date_role",
+            },
+            "clean_role": {
+                "model": "/m/b.gguf",
+                "chat_template": {"template_reads_date": False},
+            },
+            "pinned_role": {
+                "model": "/m/c.gguf",
+                "chat_template": {"template_reads_date": True},
+                "chat_template_kwargs": {"date_string": "2026-01-01"},
+            },
+            "pinned_alias": {
+                "alias_of": "pinned_role",
+            },
+        }
+    }
+    malformed, warnings = rv.check_template_date_pins(reg_unpinned)
+    assert malformed == []
+    assert len(warnings) == 2
+    assert any("role 'date_role'" in w and "date_string" in w for w in warnings)
+    assert any("role 'date_alias'" in w and "date_role" in w for w in warnings)
+
+    # Non-boolean shape is a validation error.
+    bad = {"server_mode": {"r": {"chat_template": {"template_reads_date": "yes"}}}}
+    bad_malformed, bad_warnings = rv.check_template_date_pins(bad)
+    assert len(bad_malformed) == 1 and "must be a boolean" in bad_malformed[0]
+    assert bad_warnings == []
+
+    # validate_all logs EV-DATE-PIN-1 warnings without turning them into errors.
+    reg_file = tmp_path / "reg.yaml"
+    reg_file.write_text(yaml.safe_dump(reg_unpinned, sort_keys=False))
+    monkeypatch.setenv(rv.ARTIFACT_PINS_STRICT_ENV, "0")
+    monkeypatch.setattr(rv, "_check_numa_ports_vs_topology", lambda reg: [])
+    monkeypatch.setattr(rv, "_check_drafter_selection", lambda reg: [])
+    with caplog.at_level(logging.WARNING, logger=rv.__name__):
+        errors = rv.validate_all(reg_file, strict_artifact_pins=False)
+    assert not [e for e in errors if "template date pin" in e]
+    assert any("EV-DATE-PIN-1" in rec.message and "date_role" in rec.message for rec in caplog.records)
+
+
+def test_live_lean_registry_templates_read_no_date():
+    spec = importlib.util.spec_from_file_location("bf_live", ROOT / "scripts/validate/backfill_template_pins.py")
+    bf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bf)
+    reg = yaml.safe_load((ROOT / "orchestration" / "model_registry.yaml").read_text())
+    rows = bf.plan(reg)
+    pin_rows = [r for r in rows if r["status"] == "pin"]
+    assert pin_rows, "expected pinned served roles in lean model_registry.yaml"
+    for r in rows:
+        assert r["template_reads_date"] is False, r
+        assert "date_pin_warning" not in r, r
 
 
 def test_plan_row_carries_template_reads_date(tmp_path):

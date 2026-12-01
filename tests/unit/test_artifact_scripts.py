@@ -73,7 +73,9 @@ def test_template_backfill_plan_file_vs_embedded_and_conflict(tmp_path):
         "aux": {"model": "whisper-large"},
     }}
     rows = {r["role"]: r for r in tpl_cli.plan(reg)}
-    assert set(rows) == {"with_file", "embedded", "stale12"}
+    assert set(rows) == {"with_file", "embedded", "stale12", "alias"}
+    assert rows["alias"]["status"] == "alias" and rows["alias"]["alias_of"] == "embedded"
+    assert rows["alias"]["template_reads_date"] is False
     assert rows["with_file"]["status"] == "pin" and rows["with_file"]["source"].startswith("file:")
     assert rows["embedded"]["status"] == "pin" and rows["embedded"]["source"].startswith("gguf:")
     assert rows["embedded"]["served_template_sha256"] == digest

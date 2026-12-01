@@ -396,15 +396,25 @@ def template_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# A chat template "reads the date" when it references llama-server's wall-clock-filled date inputs.
-_DATE_READ_RE = re.compile(rb"strftime_now|date_string|current_date|today_date|datetime\.|\bnow\(\)")
+# A chat template "reads the date" when it references llama-server's wall-clock-filled date inputs:
+# common/chat.cpp injects ctx["date_string"] and ctx["datetime"]; common/jinja/value.cpp registers
+# strftime_now(...). Match those three plus common Jinja date aliases (current_date, today_date, now()).
+DATE_READ_TOKENS = ("strftime_now", "date_string", "datetime")
+_DATE_READ_RE = re.compile(rb"strftime_now|date_string|\bdatetime\b|current_date|today_date|\bnow\(\)")
 # The pin: `server_mode.<role>.chat_template_kwargs.date_string`. llama-server accepts it per request through
 # chat_template_kwargs, and backends auto-inject the role's kwargs (registry_loader.chat_template_kwargs_for_role).
 DATE_PIN_KEY = "date_string"
 
 
+def template_date_tokens(data: bytes | None) -> list[str]:
+    """Sorted unique wall-clock date tokens found in template bytes."""
+    if not data:
+        return []
+    return sorted({m.group(0).decode("ascii", errors="replace") for m in _DATE_READ_RE.finditer(data)})
+
+
 def template_reads_date(data: bytes | None) -> bool:
-    """True when the template bytes reference the date (strftime_now, date_string, a datetime value...)."""
+    """True when the template bytes reference the date (strftime_now, date_string, datetime...)."""
     return bool(data) and _DATE_READ_RE.search(data) is not None
 
 
@@ -606,5 +616,6 @@ __all__ = [
     "stat_fingerprint", "load_ledger", "update_ledger", "register_gguf", "verify_gguf_for_launch",
     "read_gguf_chat_template", "read_gguf_chat_templates", "named_gguf_chat_templates",
     "template_sha256", "effective_template_bytes", "check_template_pin", "check_named_template_pins",
-    "verify_launch_argv", "argv_value", "template_reads_date", "date_pinned", "check_date_pin", "DATE_PIN_KEY",
+    "verify_launch_argv", "argv_value", "template_reads_date", "template_date_tokens",
+    "DATE_READ_TOKENS", "date_pinned", "check_date_pin", "DATE_PIN_KEY",
 ]
