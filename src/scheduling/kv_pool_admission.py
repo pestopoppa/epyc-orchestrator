@@ -442,7 +442,8 @@ class SharedKVPoolAdmission:
         return get_prefix_history()
 
     def history_prefill_estimate(self, url: str, prompt_tokens: int,
-                                 prefix_ladder: dict[str, Any] | None
+                                 prefix_ladder: dict[str, Any] | None, *,
+                                 role: str | None = None, format_fixer: bool = False
                                  ) -> tuple[int, dict[str, Any]]:
         """``(new-token estimate, facts)`` from the KVU-15c prefix history.
         ``facts`` carries ``matched_chars`` / ``prefix_tokens_est`` on a match,
@@ -452,7 +453,16 @@ class SharedKVPoolAdmission:
         if margin < 0:
             return prompt_tokens, {"reason": "disabled"}
         try:
-            match, reason = self._history_source().lookup(url, prefix_ladder)
+            hist_src = self._history_source()
+            if role is not None or format_fixer:
+                try:
+                    match, reason = hist_src.lookup(
+                        url, prefix_ladder, role=role, format_fixer=format_fixer
+                    )
+                except TypeError:
+                    match, reason = hist_src.lookup(url, prefix_ladder)
+            else:
+                match, reason = hist_src.lookup(url, prefix_ladder)
         except Exception:
             logger.debug("KV pool admission: prefix history lookup failed", exc_info=True)
             match, reason = None, "no_history"
@@ -476,16 +486,26 @@ class SharedKVPoolAdmission:
         }
 
     def _credit(self, url: str, tokens: int, prompt_text: str | None,
-                prefix_ladder: dict[str, Any] | None, observed: tuple | None
+                prefix_ladder: dict[str, Any] | None, observed: tuple | None, *,
+                role: str | None = None, format_fixer: bool = False
                 ) -> tuple[int, dict[str, Any]]:
         """The new-token estimate and the admission-record credit fields: the
         better of the history and /slots-text sources (KVU-15c)."""
         tokens = int(tokens)
-        hist_tokens, hist = self.history_prefill_estimate(url, tokens, prefix_ladder)
-        cached_chars = int(observed[3]) if observed is not None and len(observed) > 3 else 0
-        slots_tokens = self.prefill_tokens_estimate(tokens, prompt_text, cached_chars)
-        if self.cache_credit_margin() < 0:
-            slots_reason: str | None = "disabled"
+        hist_tokens, hist = self.history_prefill_estimate(
+            url, tokens, prefix_ladder, role=role, format_fixer=format_fixer
+        )
+        exact_bypass = hist.get("reason") == "exact_agent_bypass"
+        cached_chars = 0 if exact_bypass else (
+            int(observed[3]) if observed is not None and len(observed) > 3 else 0
+        )
+        slots_tokens = tokens if exact_bypass else self.prefill_tokens_estimate(
+            tokens, prompt_text, cached_chars
+        )
+        if exact_bypass:
+            slots_reason: str | None = "exact_agent_bypass"
+        elif self.cache_credit_margin() < 0:
+            slots_reason = "disabled"
         elif observed is None:
             slots_reason = "no_prompt_text" if not prompt_text else "slots_unavailable"
         else:
@@ -744,6 +764,8 @@ class SharedKVPoolAdmission:
         prompt_text: str | None = None,
         prefix_ladder: dict[str, Any] | None = None,
         prefix_key: str | None = None,
+        role: str | None = None,
+        format_fixer: bool = False,
     ) -> int | None:
         """Queue for ``tokens`` (+ ratio-weighted ``max_new_tokens``) of ``url``'s
         pool; return a ticket, or None when the wait ends (deadline, timeout,
@@ -842,9 +864,15 @@ class SharedKVPoolAdmission:
             while True:
                 # Read the server outside the lock (an HTTP GET, cached ~1.5 s).
                 observed = self._observed(url, prompt_text)
-                prefill_tokens, credit = self._credit(url, tokens, prompt_text,
-                                                      prefix_ladder, observed)
-                if pidx is not None:
+                prefill_tokens, credit = self._credit(
+                    url, tokens, prompt_text, prefix_ladder, observed,
+                    role=role, format_fixer=format_fixer,
+                )
+                exact_bypass = (
+                    (credit.get("cache_credit_unavailable") or {}).get("fp_history")
+                    == "exact_agent_bypass"
+                )
+                if pidx is not None and not exact_bypass:
                     prefill_tokens, credit, pview = self._prefix_index_view(
                         url, ticket, pidx, prefix_key, tokens, want, prefill_tokens, credit,
                         first=pview is None, hashes=phashes, caps=caps,

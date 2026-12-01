@@ -116,12 +116,41 @@ class ReplayEngine:
             except Exception as e:
                 logger.warning("Failed to clean up replay dir %s: %s", store_dir, e)
 
+    def run_mode_bias_audit(
+        self,
+        retrieval_config: RetrievalConfig,
+        scoring_config: ScoringConfig,
+        episodes: List[Any],
+        *,
+        thresholds: Any = None,
+    ) -> Any:
+        """Evaluate MemRL memory specificity via MemT-style dswap/dzero audit."""
+        from ..mode_bias_audit import (
+            compute_mode_bias_audit,
+            evaluate_episodic_specificity,
+            FrozenMemRLEpisode,
+        )
+
+        if episodes and isinstance(episodes[0], FrozenMemRLEpisode):
+            return evaluate_episodic_specificity(
+                episodes,
+                retrieval_config=retrieval_config,
+                scoring_config=scoring_config,
+                tmp_dir=self.tmp_dir,
+                embedding_dim=self.embedding_dim,
+                thresholds=thresholds,
+            )
+        return compute_mode_bias_audit(episodes, thresholds=thresholds)
+
     def run_with_metrics(
         self,
         retrieval_config: RetrievalConfig,
         scoring_config: ScoringConfig,
         trajectories: List[Trajectory],
         candidate_id: Optional[str] = None,
+        *,
+        mode_bias_episodes: Optional[List[Any]] = None,
+        mode_bias_thresholds: Any = None,
     ) -> ReplayMetrics:
         """Run replay and compute aggregate metrics.
 
@@ -130,6 +159,9 @@ class ReplayEngine:
             scoring_config: Scoring parameters for this candidate.
             trajectories: Pre-sorted trajectories (by started_at).
             candidate_id: Optional ID for this candidate.
+            mode_bias_episodes: Optional frozen specificity episodes evaluated
+                when ``features().memrl_dswap_bias_audit`` is enabled.
+            mode_bias_thresholds: Optional ``ModeBiasThresholds`` override.
 
         Returns:
             Aggregate ReplayMetrics.
@@ -138,7 +170,7 @@ class ReplayEngine:
         start_time = time.monotonic()
         results = self.run(retrieval_config, scoring_config, trajectories, cid)
         elapsed = time.monotonic() - start_time
-        return self._compute_metrics(
+        metrics = self._compute_metrics(
             candidate_id=cid,
             trajectories=trajectories,
             results=results,
@@ -146,6 +178,17 @@ class ReplayEngine:
             retrieval_config=retrieval_config,
             scoring_config=scoring_config,
         )
+        if mode_bias_episodes is not None:
+            from ..mode_bias_audit import memrl_dswap_bias_audit_enabled
+
+            if memrl_dswap_bias_audit_enabled():
+                metrics.mode_bias_audit = self.run_mode_bias_audit(
+                    retrieval_config,
+                    scoring_config,
+                    mode_bias_episodes,
+                    thresholds=mode_bias_thresholds,
+                ).to_dict()
+        return metrics
 
     def _replay(
         self,

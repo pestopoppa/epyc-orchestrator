@@ -58,9 +58,12 @@ class ReplayMetrics:
     # Timing
     replay_duration_seconds: float = 0.0
 
+    # MemT dswap/dzero mode-bias specificity audit (optional; None when off)
+    mode_bias_audit: Optional[Dict[str, Any]] = None
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dict for JSON storage."""
-        return {
+        d: Dict[str, Any] = {
             "candidate_id": self.candidate_id,
             "num_trajectories": self.num_trajectories,
             "num_complete": self.num_complete,
@@ -86,6 +89,9 @@ class ReplayMetrics:
             "tier_usage": self.tier_usage,
             "replay_duration_seconds": self.replay_duration_seconds,
         }
+        if self.mode_bias_audit is not None:
+            d["mode_bias_audit"] = self.mode_bias_audit
+        return d
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ReplayMetrics:
@@ -115,6 +121,7 @@ class ReplayMetrics:
             conformal_risk=data.get("conformal_risk", 0.0),
             tier_usage=data.get("tier_usage", {}),
             replay_duration_seconds=data.get("replay_duration_seconds", 0.0),
+            mode_bias_audit=data.get("mode_bias_audit"),
         )
 
     def compare(self, baseline: ReplayMetrics) -> Dict[str, Dict[str, float]]:

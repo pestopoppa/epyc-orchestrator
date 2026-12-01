@@ -70,7 +70,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,189 @@ FILE_PREFIX = "kv_prefix_history."
 SERVED_OUTCOMES = ("ok", "early_stop")
 _MIB = 1024 * 1024
 _OFF = {"0", "false", "no", "off"}
+
+# RebaseKV §7.1 EXACT_AGENTS format-fixer bypass (KPF-TOKENCAKE-OFFLOAD-1).
+EXACT_AGENTS_ENV = "ORCHESTRATOR_KPF_EXACT_AGENTS"
+DEFAULT_EXACT_AGENTS: frozenset[str] = frozenset(
+    {
+        "format_fixer",
+        "pfxc_summary",
+        "decision_maker",
+        "output_formalizer",
+        "json_formatter",
+        "rubric_formatter",
+        "structured_output",
+        "strict_formatter",
+    }
+)
+MAX_LOGIT_MARGIN_RECORDS = 128
+
+
+def kpf_exact_agents_bypass_enabled() -> bool:
+    """Return True iff ``features().kpf_exact_agents_bypass`` is enabled (default off)."""
+    try:
+        from src.features import features as _get_features
+
+        return bool(_get_features().kpf_exact_agents_bypass)
+    except Exception:  # noqa: BLE001 - fail closed to legacy behavior
+        return False
+
+
+def configured_exact_agents() -> frozenset[str]:
+    """Return normalized role names routed to exact-path execution (RebaseKV §7.1)."""
+    raw = os.environ.get(EXACT_AGENTS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_EXACT_AGENTS
+    parsed = {part.strip().lower().replace("-", "_") for part in raw.split(",") if part.strip()}
+    return frozenset(parsed) if parsed else DEFAULT_EXACT_AGENTS
+
+
+def is_exact_agent_role(
+    role: str | None,
+    *,
+    format_fixer: bool = False,
+    exact_agents: Iterable[str] | None = None,
+) -> bool:
+    """Return True when ``role`` (or explicit ``format_fixer``) must bypass prefix reuse."""
+    if format_fixer:
+        return True
+    if not role or not isinstance(role, str):
+        return False
+    agents = (
+        frozenset(a.strip().lower().replace("-", "_") for a in exact_agents if a.strip())
+        if exact_agents is not None
+        else configured_exact_agents()
+    )
+    norm = role.strip().lower().replace("-", "_")
+    if norm in agents:
+        return True
+    # Match structured suffixes like "pfxc_summary_1" or scoped names like "worker:format_fixer".
+    tokens = [tok for seg in norm.split("/") for tok in seg.split(":") if tok]
+    for tok in tokens:
+        if tok in agents:
+            return True
+        for agent in agents:
+            if tok.startswith(f"{agent}_"):
+                return True
+    return False
+
+
+@dataclass(frozen=True)
+class LogitMarginStep:
+    """Per-token RebaseKV Proposition 3 greedy identity certificate."""
+
+    step: int
+    linf_error: float
+    gamma_margin: float
+    half_gamma: float
+    certified_greedy_identical: bool
+    exact_top_token: int
+    draft_top_token: int
+    greedy_match: bool
+
+
+@dataclass(frozen=True)
+class LogitMarginTelemetry:
+    """Aggregate RebaseKV Prop 3 telemetry over a K-token replay/verify window."""
+
+    steps: int
+    certified_steps: int
+    certification_rate: float
+    greedy_agreement_rate: float
+    max_linf_error: float
+    min_gamma_margin: float
+    min_safety_slack: float
+    all_certified: bool
+    step_details: tuple[LogitMarginStep, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "steps": self.steps,
+            "certified_steps": self.certified_steps,
+            "certification_rate": round(self.certification_rate, 6),
+            "greedy_agreement_rate": round(self.greedy_agreement_rate, 6),
+            "max_linf_error": round(self.max_linf_error, 6),
+            "min_gamma_margin": round(self.min_gamma_margin, 6),
+            "min_safety_slack": round(self.min_safety_slack, 6),
+            "all_certified": self.all_certified,
+        }
+
+
+def evaluate_logit_margin_step(
+    exact_logits: Sequence[float],
+    draft_logits: Sequence[float],
+    *,
+    step: int = 0,
+) -> LogitMarginStep:
+    """Verify RebaseKV Prop 3: ``||z_tilde_t - z_t||_inf < gamma_t / 2``.
+
+    Here ``gamma_t = z_t(a*_t) - max_{a != a*_t} z_t(a)`` is the exact top-1 vs
+    top-2 logit margin, computable at zero extra model passes whenever exact
+    prefill/verify and draft logits are both available.
+    """
+    if len(exact_logits) == 0 or len(exact_logits) != len(draft_logits):
+        raise ValueError("exact_logits and draft_logits must be non-empty and equal length")
+    exact_vals = [float(x) for x in exact_logits]
+    draft_vals = [float(x) for x in draft_logits]
+    exact_top = max(range(len(exact_vals)), key=exact_vals.__getitem__)
+    draft_top = max(range(len(draft_vals)), key=draft_vals.__getitem__)
+    if len(exact_vals) == 1:
+        gamma = float("inf")
+    else:
+        second_best = max(v for idx, v in enumerate(exact_vals) if idx != exact_top)
+        gamma = exact_vals[exact_top] - second_best
+    half_gamma = 0.5 * gamma
+    linf_error = max(abs(d - e) for e, d in zip(exact_vals, draft_vals))
+    certified = linf_error < half_gamma
+    return LogitMarginStep(
+        step=step,
+        linf_error=linf_error,
+        gamma_margin=gamma,
+        half_gamma=half_gamma,
+        certified_greedy_identical=certified,
+        exact_top_token=exact_top,
+        draft_top_token=draft_top,
+        greedy_match=(exact_top == draft_top),
+    )
+
+
+def evaluate_logit_margin_trajectory(
+    exact_logits_seq: Sequence[Sequence[float]],
+    draft_logits_seq: Sequence[Sequence[float]],
+) -> LogitMarginTelemetry:
+    """Aggregate RebaseKV Prop 3 certificates across a sequence of token steps."""
+    if len(exact_logits_seq) != len(draft_logits_seq):
+        raise ValueError("exact_logits_seq and draft_logits_seq must have equal length")
+    if not exact_logits_seq:
+        return LogitMarginTelemetry(
+            steps=0,
+            certified_steps=0,
+            certification_rate=0.0,
+            greedy_agreement_rate=0.0,
+            max_linf_error=0.0,
+            min_gamma_margin=0.0,
+            min_safety_slack=0.0,
+            all_certified=False,
+            step_details=(),
+        )
+    details = tuple(
+        evaluate_logit_margin_step(exact_l, draft_l, step=idx)
+        for idx, (exact_l, draft_l) in enumerate(zip(exact_logits_seq, draft_logits_seq))
+    )
+    n = len(details)
+    certified_steps = sum(1 for s in details if s.certified_greedy_identical)
+    greedy_matches = sum(1 for s in details if s.greedy_match)
+    return LogitMarginTelemetry(
+        steps=n,
+        certified_steps=certified_steps,
+        certification_rate=certified_steps / n,
+        greedy_agreement_rate=greedy_matches / n,
+        max_linf_error=max(s.linf_error for s in details),
+        min_gamma_margin=min(s.gamma_margin for s in details),
+        min_safety_slack=min(s.half_gamma - s.linf_error for s in details),
+        all_certified=(certified_steps == n),
+        step_details=details,
+    )
 
 
 def _env_float(name: str, default: float) -> float:
@@ -175,6 +358,8 @@ class PrefixHistory:
         self._mem: dict[str, dict[str, Any]] = {}
         # path -> (mtime_ns, size, state) for the host-wide file
         self._file_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+        # key -> list of Prop 3 logit-margin telemetry summaries
+        self._logit_margin_history: dict[str, list[dict[str, Any]]] = {}
 
     # -- configuration --------------------------------------------------------
     @staticmethod
@@ -342,15 +527,29 @@ class PrefixHistory:
         except Exception:
             logger.debug("prefix history: remember failed", exc_info=True)
 
-    def lookup(self, url: str, ladder: dict[str, Any] | None
+    @staticmethod
+    def should_bypass_prefix(
+        *,
+        role: str | None = None,
+        format_fixer: bool = False,
+    ) -> bool:
+        """True when RebaseKV §7.1 EXACT_AGENTS bypass applies (gated off by default)."""
+        if not kpf_exact_agents_bypass_enabled():
+            return False
+        return is_exact_agent_role(role, format_fixer=format_fixer)
+
+    def lookup(self, url: str, ladder: dict[str, Any] | None, *,
+               role: str | None = None, format_fixer: bool = False,
                ) -> tuple[HistoryMatch | None, str | None]:
         """``(best match, None)`` or ``(None, reason)`` — reason is one of
-        ``disabled``, ``no_fingerprint``, ``cache_ram_off``, ``no_history``,
-        ``no_match`` or ``idle_purge_risk`` (a fingerprint matched, but every matching
-        entry fails the idle-slot no-purge bound). Never raises."""
+        ``disabled``, ``exact_agent_bypass``, ``no_fingerprint``, ``cache_ram_off``,
+        ``no_history``, ``no_match`` or ``idle_purge_risk`` (a fingerprint matched,
+        but every matching entry fails the idle-slot no-purge bound). Never raises."""
         try:
             if not self.enabled():
                 return None, "disabled"
+            if self.should_bypass_prefix(role=role, format_fixer=format_fixer):
+                return None, "exact_agent_bypass"
             if not url or not ladder or not ladder.get("fp"):
                 return None, "no_fingerprint"
             capacity = self.capacity_tokens(url)
@@ -397,10 +596,105 @@ class PrefixHistory:
             logger.debug("prefix history: lookup failed", exc_info=True)
             return None, "no_history"
 
+    def resolve_routing_path(
+        self,
+        url: str,
+        ladder: dict[str, Any] | None,
+        *,
+        role: str | None = None,
+        format_fixer: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve whether a request routes via ``exact_path`` or ``prefix_reuse``."""
+        if self.should_bypass_prefix(role=role, format_fixer=format_fixer):
+            return {
+                "routing_path": "exact_path",
+                "prefix_reused": False,
+                "bypassed": True,
+                "reason": "exact_agent_bypass",
+                "role": role,
+                "matched_chars": 0,
+            }
+        match, reason = self.lookup(url, ladder)
+        if match is not None:
+            return {
+                "routing_path": "prefix_reuse",
+                "prefix_reused": True,
+                "bypassed": False,
+                "reason": None,
+                "role": role,
+                "matched_chars": match.matched_chars,
+            }
+        return {
+            "routing_path": "exact_path",
+            "prefix_reused": False,
+            "bypassed": False,
+            "reason": reason,
+            "role": role,
+            "matched_chars": 0,
+        }
+
+    def record_logit_margin(
+        self,
+        url: str,
+        exact_logits_seq: Sequence[Sequence[float]],
+        draft_logits_seq: Sequence[Sequence[float]],
+        *,
+        role: str | None = None,
+    ) -> LogitMarginTelemetry | None:
+        """Evaluate and record Prop 3 greedy logit-margin telemetry when enabled."""
+        if not kpf_exact_agents_bypass_enabled():
+            return None
+        telemetry = evaluate_logit_margin_trajectory(exact_logits_seq, draft_logits_seq)
+        record = telemetry.to_dict()
+        record["role"] = role
+        record["ts"] = self._clock()
+        k = self.key(url) if url else "unknown"
+        with self._lock:
+            bucket = self._logit_margin_history.setdefault(k, [])
+            bucket.append(record)
+            if len(bucket) > MAX_LOGIT_MARGIN_RECORDS:
+                del bucket[:-MAX_LOGIT_MARGIN_RECORDS]
+        return telemetry
+
+    def logit_margin_summary(self, url: str | None = None) -> dict[str, Any]:
+        """Return aggregated Prop 3 logit-margin telemetry (for ``url`` or all servers)."""
+        with self._lock:
+            if url is not None:
+                records = list(self._logit_margin_history.get(self.key(url), ()))
+            else:
+                records = [r for bucket in self._logit_margin_history.values() for r in bucket]
+        if not records:
+            return {
+                "records": 0,
+                "total_steps": 0,
+                "certified_steps": 0,
+                "certification_rate": 0.0,
+                "greedy_agreement_rate": 0.0,
+                "max_linf_error": 0.0,
+                "min_safety_slack": 0.0,
+                "all_certified": False,
+            }
+        total_steps = sum(int(r["steps"]) for r in records)
+        certified_steps = sum(int(r["certified_steps"]) for r in records)
+        greedy_matches = sum(
+            round(float(r["greedy_agreement_rate"]) * int(r["steps"])) for r in records
+        )
+        return {
+            "records": len(records),
+            "total_steps": total_steps,
+            "certified_steps": certified_steps,
+            "certification_rate": (certified_steps / total_steps) if total_steps > 0 else 0.0,
+            "greedy_agreement_rate": (greedy_matches / total_steps) if total_steps > 0 else 0.0,
+            "max_linf_error": max(float(r["max_linf_error"]) for r in records),
+            "min_safety_slack": min(float(r["min_safety_slack"]) for r in records),
+            "all_certified": all(bool(r["all_certified"]) for r in records),
+        }
+
     def clear(self) -> None:
         with self._lock:
             self._mem.clear()
             self._file_cache.clear()
+            self._logit_margin_history.clear()
 
 
 def remember_record(record: dict[str, Any], ladder: dict[str, Any] | None) -> None:
@@ -448,9 +742,18 @@ def set_prefix_history(history: PrefixHistory | None) -> None:
 
 
 __all__ = [
+    "DEFAULT_EXACT_AGENTS",
+    "EXACT_AGENTS_ENV",
     "HistoryMatch",
+    "LogitMarginStep",
+    "LogitMarginTelemetry",
     "PrefixHistory",
+    "configured_exact_agents",
+    "evaluate_logit_margin_step",
+    "evaluate_logit_margin_trajectory",
     "get_prefix_history",
+    "is_exact_agent_role",
+    "kpf_exact_agents_bypass_enabled",
     "remember_record",
     "set_prefix_history",
 ]

@@ -97,6 +97,7 @@ flags:
   injection_scanning: baseline
   input_formalizer: baseline
   interleaved_edit_rider: baseline
+  kpf_exact_agents_bypass: baseline
   l3_textrow:
     expected: on
     reason: "STACKCHG-OCR-LIGHTON-20261117 (operator-approved 2026-11-17): scripts/server/orchestrator_stack.py env.setdefault ORCHESTRATOR_L3_TEXTROW=1 enables the empty-L3 text-row table fallback. The code default stays off; revert by relaunch/reload with the env =0 or POST /config."
@@ -110,6 +111,7 @@ flags:
   langgraph_worker: baseline
   logit_probe: baseline
   memrl: baseline
+  memrl_dswap_bias_audit: baseline
   mock_mode: baseline
   model_fallback: baseline
   model_grading: baseline

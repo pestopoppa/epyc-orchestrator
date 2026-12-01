@@ -542,6 +542,13 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("atif_tamper_scan", False, False, "ATIF_TAMPER_SCAN", "HARNESS-ATIF-SAFE-CRC-1: channel-typed ATIF tamper, verifier-path, and escape-smuggling scanner (default off)"),
     FeatureSpec("safeagents_selfprotect", False, False, "SAFEAGENTS_SELFPROTECT", "HARNESS-ATIF-SAFE-CRC-1: SafeAgents dual raw/decoded self-protection and assistant-turn-excluded host grounding (default off)"),
     FeatureSpec("tool_picker_crc_calibration", False, False, "TOOL_PICKER_CRC_CALIBRATION", "HARNESS-ATIF-SAFE-CRC-1: offline TRACE Conformal Risk Control (alpha=0.10) k calibration for tool_picker.py preserving prompt_stable_prefix (default off)"),
+    # KPF-TOKENCAKE-OFFLOAD-1 (2026-12-01): RebaseKV §7.1 EXACT_AGENTS format-fixer bypass
+    # + Prop 3 zero-cost greedy logit-margin telemetry in src/scheduling/prefix_history.py.
+    # Default OFF in test and prod; off = 100% legacy PrefixHistory behavior preserved.
+    FeatureSpec("kpf_exact_agents_bypass", False, False, "KPF_EXACT_AGENTS_BYPASS", "KPF-TOKENCAKE-OFFLOAD-1: bypass prefix-history reuse for format-fixer/decision EXACT_AGENTS roles (RebaseKV §7.1) and record Prop 3 greedy logit-margin telemetry (default off)", env_on="1", env_off="0"),
+    # MEM-DSWAP-BIAS-AUDIT-1 (2026-12-01): MemT eval_v2.py dswap/dzero (warn_mode_bias)
+    # memory-specificity audit hook in MemRL replay diagnostics. Default OFF in test and prod.
+    FeatureSpec("memrl_dswap_bias_audit", False, False, "MEMRL_DSWAP_BIAS_AUDIT", "MEM-DSWAP-BIAS-AUDIT-1: emit MemT eval_v2.py dswap/dzero (warn_mode_bias) specificity diagnostics in MemRL replay suites (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1131,6 +1138,8 @@ class Features:
     atif_tamper_scan: bool = False  # HARNESS-ATIF-SAFE-CRC-1: channel-typed tamper/escape-smuggling detector (default off)
     safeagents_selfprotect: bool = False  # HARNESS-ATIF-SAFE-CRC-1: dual raw/decoded self-protection + assistant-excluded host grounding (default off)
     tool_picker_crc_calibration: bool = False  # HARNESS-ATIF-SAFE-CRC-1: TRACE CRC k(alpha) calibration for tool_picker (default off)
+    kpf_exact_agents_bypass: bool = False  # KPF-TOKENCAKE-OFFLOAD-1: RebaseKV §7.1 EXACT_AGENTS bypass + Prop 3 logit-margin telemetry (default off)
+    memrl_dswap_bias_audit: bool = False  # MEM-DSWAP-BIAS-AUDIT-1: MemT dswap/dzero (warn_mode_bias) MemRL specificity audit hook (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
