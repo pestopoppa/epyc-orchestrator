@@ -1,14 +1,11 @@
 """The sequential QPH evidence observes the ratified speed-era boundary."""
 from datetime import datetime, timezone
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 import autopilot  # noqa: E402
 from safety_gate import SafetyGate  # noqa: E402
 from experiment_journal import ExperimentJournal  # noqa: E402

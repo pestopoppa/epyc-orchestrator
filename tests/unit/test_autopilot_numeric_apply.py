@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import sys
 from pathlib import Path
 
 import pytest
@@ -12,8 +11,6 @@ from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 AUTOPILOT_DIR = ROOT / "scripts" / "autopilot"
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(AUTOPILOT_DIR))
 
 actions = importlib.import_module("actions")
 autopilot = importlib.import_module("scripts.autopilot.autopilot")

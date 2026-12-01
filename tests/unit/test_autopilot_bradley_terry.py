@@ -12,13 +12,11 @@ consumer call sites.
 from __future__ import annotations
 
 import importlib
-import sys
 from math import isclose
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 # bradley_terry lives in src/ (moved 2026-05-27 as part of DAR-6 scaffolding).
 bt = importlib.import_module("src.bradley_terry")
