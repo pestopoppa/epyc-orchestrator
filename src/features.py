@@ -635,6 +635,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # from reasoning_effort_certifications.yaml (explicit fail-closed defaults).
     # Default OFF in test and prod; off = zero live routing mutation.
     FeatureSpec("reasoning_level_routing_action", False, False, "REASONING_LEVEL_ROUTING_ACTION", "TD-34: first-class (model, effort) reasoning-level routing action space over physical models x certified effort levels with chat_template_kwargs enable_thinking enforcement (default off)"),
+    # WORKER-TASK-BRIEF (harness-program.md:211-213): typed WorkerTaskBrief contract,
+    # prefix-stable post-prefix renderer, and bounded shell=False acceptance check runner.
+    # Default OFF in test and prod; off = byte-identical worker dispatch prompts.
+    FeatureSpec("worker_task_brief", False, False, "WORKER_TASK_BRIEF", "WORKER-TASK-BRIEF: carry typed WorkerTaskBrief (where, <=5-line approach, bare acceptance, non_goals, tier) after stable prefix in worker dispatch with bounded shell=False acceptance runner (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1259,6 +1263,7 @@ class Features:
     v1_chat_routing_parity: bool = False  # HS-4-P4: /v1 model="orchestrator" shares /chat routing parity + x_max_escalation enforcement (default off)
     ev_depth_escalation_gate: bool = False  # TOC-CMP-9: expected-value depth escalation gate (default off)
     reasoning_level_routing_action: bool = False  # TD-34: first-class (model, effort) reasoning-level routing action space (default off)
+    worker_task_brief: bool = False  # WORKER-TASK-BRIEF: typed task brief after stable prefix + bounded acceptance runner (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

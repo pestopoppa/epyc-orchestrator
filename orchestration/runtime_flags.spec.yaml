@@ -280,6 +280,7 @@ flags:
   web_fetch_guard: baseline
   web_research_rerank: baseline
   worker_call_budget: baseline
+  worker_task_brief: baseline
 
 # Behaviour-gating keys inside orchestration/autopilot_state.json.
 # That file has a code-derived bootstrap

@@ -68,6 +68,21 @@ from src.proactive_delegation.escalation_override import (
     normalize_escalation_override,
     resolve_escalation_override,
 )
+from src.proactive_delegation.worker_task_brief import (
+    APPROACH_MAX_LINES,
+    DEFAULT_ACCEPTANCE_TIMEOUT_S,
+    DEFAULT_OUTPUT_TAIL_CHARS,
+    MAX_ACCEPTANCE_TIMEOUT_S,
+    VALID_BRIEF_TIERS,
+    AcceptanceCheckResult,
+    WorkerTaskBrief,
+    attach_worker_task_brief_to_prompt,
+    is_worker_task_brief_enabled,
+    render_worker_task_brief_block,
+    run_worker_brief_acceptance,
+    validate_acceptance_command,
+    validate_where_entry,
+)
 
 __all__ = [
     # Exceptions
@@ -114,4 +129,18 @@ __all__ = [
     "SUPPRESS_REFUSED_HG3_PREFIX",
     "normalize_escalation_override",
     "resolve_escalation_override",
+    # WORKER-TASK-BRIEF
+    "APPROACH_MAX_LINES",
+    "DEFAULT_ACCEPTANCE_TIMEOUT_S",
+    "DEFAULT_OUTPUT_TAIL_CHARS",
+    "MAX_ACCEPTANCE_TIMEOUT_S",
+    "VALID_BRIEF_TIERS",
+    "AcceptanceCheckResult",
+    "WorkerTaskBrief",
+    "attach_worker_task_brief_to_prompt",
+    "is_worker_task_brief_enabled",
+    "render_worker_task_brief_block",
+    "run_worker_brief_acceptance",
+    "validate_acceptance_command",
+    "validate_where_entry",
 ]
