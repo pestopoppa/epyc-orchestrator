@@ -293,6 +293,12 @@ def _cmd_paired_runs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ingest_projector(args: argparse.Namespace) -> int:
+    from src.trace import ingest_projector
+
+    return ingest_projector.main(["--db-path", args.db_path, *args.files])
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="trace", description="Unified trace / memory service CLI")
     p.add_argument("--db", help=f"sqlite path (default: {DEFAULT_DB_PATH})")
@@ -415,6 +421,14 @@ def main(argv: list[str] | None = None) -> int:
     ppr.add_argument("--align-null-turns", action="store_true")
     ppr.add_argument("--json", action="store_true")
     ppr.set_defaults(func=_cmd_paired_runs)
+
+    pj = sub.add_parser(
+        "ingest-projector",
+        help="ingest dev-harness projector JSONL into a PRIVATE db (requires --db-path)",
+    )
+    pj.add_argument("--db-path", required=True)
+    pj.add_argument("files", nargs="+")
+    pj.set_defaults(func=_cmd_ingest_projector)
 
     args = p.parse_args(argv)
     return args.func(args)

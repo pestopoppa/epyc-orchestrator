@@ -43,6 +43,9 @@ class EventSource:
     # trace store only ever learned about a trial if someone remembered to
     # run ingest — trial 1460 wrote 9 episodic rows and 0 trace events.
     AUTOPILOT_LIVE = "autopilot_live"
+    # UTM-LB2.2: dev-harness projector event logs (JSONL), ingested into a
+    # PRIVATE db only (see src/trace/ingest_projector.py).
+    DEV_HARNESS = "dev_harness"
 
 
 class EventCategory:
