@@ -10,6 +10,10 @@ import threading
 import time
 from typing import Any, Protocol
 
+from src.voice.barge_in import (
+    BargeInCancellationChain,
+    BargeInResult,
+)
 from src.voice.context_manager import (
     ContextTrimResult,
     ContextTrimStrategy,
@@ -155,11 +159,17 @@ class VoiceController:
         clock: Callable[[], float] = time.monotonic,
         on_routing_decision: Callable[[VoiceRoutingDecision], None] | None = None,
         context_manager: InterlocutorContextManager | None = None,
+        barge_in_chain: BargeInCancellationChain | None = None,
+        on_barge_in: Callable[[BargeInResult], None] | None = None,
     ) -> None:
         if context_manager is not None and not isinstance(
             context_manager, InterlocutorContextManager
         ):
             raise TypeError("context_manager must be an InterlocutorContextManager or None")
+        if barge_in_chain is not None and not isinstance(
+            barge_in_chain, BargeInCancellationChain
+        ):
+            raise TypeError("barge_in_chain must be a BargeInCancellationChain or None")
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
@@ -170,6 +180,12 @@ class VoiceController:
         self._clock = clock
         self._on_routing_decision = on_routing_decision
         self._context_manager = context_manager
+        self._barge_in_chain = (
+            barge_in_chain
+            if barge_in_chain is not None
+            else BargeInCancellationChain(clock=clock, concurrent_stage2=True)
+        )
+        self._on_barge_in = on_barge_in
         self._circuit = _InterlocutorCircuit(
             failure_threshold=interlocutor_failure_threshold,
             cooldown_s=interlocutor_cooldown_s,
@@ -192,6 +208,11 @@ class VoiceController:
         self._last_context_trim: ContextTrimResult | None = None
         self._context_trim_count = 0
         self._context_tokens_reclaimed = 0
+        self._last_barge_in: BargeInResult | None = None
+        self._barge_in_history: deque[BargeInResult] = deque(maxlen=MAX_ROUTING_HISTORY)
+        self._barge_in_count = 0
+        self._barge_in_retained_count = 0
+        self._barge_in_partial_failures = 0
 
     @property
     def last_routing_decision(self) -> VoiceRoutingDecision | None:
@@ -223,6 +244,21 @@ class VoiceController:
     def routing_history(self) -> tuple[VoiceRoutingDecision, ...]:
         with self._state_lock:
             return tuple(self._routing_history)
+
+    @property
+    def last_barge_in(self) -> BargeInResult | None:
+        with self._state_lock:
+            return self._last_barge_in
+
+    @property
+    def barge_in_history(self) -> tuple[BargeInResult, ...]:
+        with self._state_lock:
+            return tuple(self._barge_in_history)
+
+    @property
+    def has_active_turn(self) -> bool:
+        with self._state_lock:
+            return self._active is not None
 
     def reset_interlocutor_circuit(self) -> None:
         with self._state_lock:
@@ -284,6 +320,14 @@ class VoiceController:
                 "last_context_trim": (
                     self._last_context_trim.to_dict()
                     if self._last_context_trim is not None
+                    else None
+                ),
+                "barge_in_count": self._barge_in_count,
+                "barge_in_retained_count": self._barge_in_retained_count,
+                "barge_in_partial_failures": self._barge_in_partial_failures,
+                "last_barge_in": (
+                    self._last_barge_in.to_dict()
+                    if self._last_barge_in is not None
                     else None
                 ),
             }
@@ -497,6 +541,9 @@ class VoiceController:
                     if owner.cancelled:
                         return None
                 if index >= MAX_CONTROLLER_EVENTS:
+                    with self._state_lock:
+                        if owner.cancelled:
+                            return None
                     self._record_interlocutor_failure()
                     if not decision_recorded:
                         self._record_decision(
@@ -511,6 +558,9 @@ class VoiceController:
                     yield VoiceEvent("error", "voice backend exceeded event limit")
                     return None
                 if not self._valid_event(event):
+                    with self._state_lock:
+                        if owner.cancelled:
+                            return None
                     if not decision_recorded:
                         self._record_decision(
                             turn=turn,
@@ -524,6 +574,9 @@ class VoiceController:
                     yield VoiceEvent("error", "voice backend emitted malformed event")
                     return None
                 if event.kind == "error":
+                    with self._state_lock:
+                        if owner.cancelled:
+                            return None
                     reason, detail = self._classify_failure(
                         event.payload or "interlocutor returned error", during_health=False
                     )
@@ -533,6 +586,9 @@ class VoiceController:
                     yield event
                     return None
                 if event.kind == "end":
+                    with self._state_lock:
+                        if owner.cancelled:
+                            return None
                     recovered = self._record_interlocutor_success()
                     if not decision_recorded:
                         self._record_decision(
@@ -840,6 +896,71 @@ class VoiceController:
 
     def cancel(self, session_id: str, turn_id: str) -> None:
         """Cancel only the named turn and attempt every ordered cleanup hook."""
+        self._execute_barge_in(
+            session_id,
+            turn_id,
+            concurrent_stage2=False,
+            stage2_timeout_s=None,
+            raise_on_error=True,
+        )
+
+    def barge_in(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        choice: RetainCancelChoice = RetainCancelChoice.CANCEL,
+        raise_on_error: bool = False,
+        stage2_timeout_s: float | None = None,
+    ) -> BargeInResult:
+        """Execute CS-23 ordered barge-in cancellation per CS-18 retain/cancel policy."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            raise ValueError("turn_id must be a non-empty string")
+        if not isinstance(choice, RetainCancelChoice):
+            raise TypeError("choice must be a RetainCancelChoice")
+        if choice is RetainCancelChoice.RETAIN:
+            with self._state_lock:
+                owner = self._matching_active(session_id, turn_id)
+                if owner is None or owner.cancelled:
+                    raise ValueError("no active matching voice turn")
+                backend_name = owner.backend_name
+            result = BargeInResult(
+                session_id=session_id,
+                turn_id=turn_id,
+                choice=RetainCancelChoice.RETAIN,
+                retained=True,
+                had_active_turn=True,
+                backend_name=backend_name,
+                stage_order=(),
+                audio_stopped_ms=0.0,
+                interlocutor_vocoder_stopped_ms=None,
+                orchestrator_cancelled_ms=None,
+                total_cancel_ms=0.0,
+                completed_cleanly=True,
+                turn_released=False,
+                circuit_tripped=False,
+            )
+            self._record_barge_in(result)
+            return result
+        return self._execute_barge_in(
+            session_id,
+            turn_id,
+            concurrent_stage2=True,
+            stage2_timeout_s=stage2_timeout_s,
+            raise_on_error=raise_on_error,
+        )
+
+    def _execute_barge_in(
+        self,
+        session_id: str,
+        turn_id: str,
+        *,
+        concurrent_stage2: bool,
+        stage2_timeout_s: float | None,
+        raise_on_error: bool,
+    ) -> BargeInResult:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string")
         if not isinstance(turn_id, str) or not turn_id.strip():
@@ -850,47 +971,95 @@ class VoiceController:
                 owner.operations_in_flight += 1
         try:
             if owner is None:
-                try:
-                    self._audio_queue.stop_queued_audio(session_id, turn_id)
-                except Exception as exc:
-                    raise RuntimeError("voice cancellation incomplete: queued audio cancellation failed") from exc
-                return
-            self._cancel_owner(owner)
+                result = self._barge_in_chain.execute(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    stop_queued_audio=lambda: self._audio_queue.stop_queued_audio(
+                        session_id, turn_id
+                    ),
+                    had_active_turn=False,
+                    concurrent_stage2=concurrent_stage2,
+                    stage2_timeout_s=stage2_timeout_s,
+                )
+                self._record_barge_in(result)
+                if raise_on_error and result.errors:
+                    raise RuntimeError(
+                        "voice cancellation incomplete: " + "; ".join(result.errors)
+                    )
+                return result
+            return self._cancel_owner(
+                owner,
+                concurrent_stage2=concurrent_stage2,
+                stage2_timeout_s=stage2_timeout_s,
+                raise_on_error=raise_on_error,
+            )
         finally:
             if owner is not None:
                 with self._state_lock:
                     owner.operations_in_flight -= 1
                     self._retire_if_finished(owner)
 
-    def _cancel_owner(self, owner: _ActiveTurn) -> None:
+    def _cancel_owner(
+        self,
+        owner: _ActiveTurn,
+        *,
+        concurrent_stage2: bool = False,
+        stage2_timeout_s: float | None = None,
+        raise_on_error: bool = True,
+    ) -> BargeInResult:
         run_cleanup = False
         with self._state_lock:
+            backend_name = owner.backend_name
             if self._active is owner and not owner.cleanup_started:
                 owner.cancelled = True
                 owner.cleanup_started = True
                 owner.cleanup_done = False
                 run_cleanup = True
-        errors: list[Exception] = []
-        operations = [("queued audio", lambda: self._audio_queue.stop_queued_audio(
-            owner.session_id, owner.turn_id
-        ))]
-        if owner is not None and run_cleanup:
-            operations.extend((
-                ("generation", owner.backend.cancel_generation),
-                ("vocoder", owner.backend.cancel_vocoder),
-                ("orchestrator", owner.backend.cancel_orchestrator),
-            ))
-        for label, operation in operations:
-            try:
-                operation()
-            except Exception as exc:
-                errors.append(RuntimeError(f"{label} cancellation failed: {exc}"))
-        if owner is not None and run_cleanup:
+
+        def finish_cleanup() -> bool:
+            if not run_cleanup:
+                return False
             with self._state_lock:
                 owner.cleanup_done = True
                 self._retire_if_finished(owner)
-        if errors:
-            raise RuntimeError("voice cancellation incomplete: " + "; ".join(map(str, errors))) from errors[0]
+            return True
+
+        orchestrator_hook = getattr(
+            owner.backend, "cancel_orchestrator_call", owner.backend.cancel_orchestrator
+        )
+        result = self._barge_in_chain.execute(
+            session_id=owner.session_id,
+            turn_id=owner.turn_id,
+            stop_queued_audio=lambda: self._audio_queue.stop_queued_audio(
+                owner.session_id, owner.turn_id
+            ),
+            cancel_generation=owner.backend.cancel_generation if run_cleanup else None,
+            cancel_vocoder=owner.backend.cancel_vocoder if run_cleanup else None,
+            cancel_orchestrator_call=orchestrator_hook if run_cleanup else None,
+            had_active_turn=run_cleanup,
+            backend_name=backend_name,
+            concurrent_stage2=concurrent_stage2,
+            stage2_timeout_s=stage2_timeout_s,
+            on_cleanup_complete=finish_cleanup if run_cleanup else None,
+        )
+        self._record_barge_in(result)
+        if raise_on_error and result.errors:
+            raise RuntimeError("voice cancellation incomplete: " + "; ".join(result.errors))
+        return result
+
+    def _record_barge_in(self, result: BargeInResult) -> None:
+        with self._state_lock:
+            self._last_barge_in = result
+            self._barge_in_history.append(result)
+            if result.retained:
+                self._barge_in_retained_count += 1
+            else:
+                self._barge_in_count += 1
+                if result.partial_failure:
+                    self._barge_in_partial_failures += 1
+            callback = self._on_barge_in
+        if callback is not None:
+            callback(result)
 
     def apply_retain_cancel_choice(
         self, session_id: str, turn_id: str, choice: RetainCancelChoice
@@ -906,7 +1075,12 @@ class VoiceController:
                 owner.operations_in_flight += 1
         if choice is RetainCancelChoice.CANCEL:
             try:
-                self._cancel_owner(owner)
+                self._cancel_owner(
+                    owner,
+                    concurrent_stage2=False,
+                    stage2_timeout_s=None,
+                    raise_on_error=True,
+                )
             finally:
                 with self._state_lock:
                     owner.operations_in_flight -= 1

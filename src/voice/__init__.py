@@ -1,5 +1,15 @@
 """Transport-neutral voice controller contracts and injected backends."""
 
+from src.voice.barge_in import (
+    BARGE_IN_STAGE_ORDER,
+    STAGE_CANCEL_INTERLOCUTOR_AND_VOCODER,
+    STAGE_CANCEL_ORCHESTRATOR_CALL,
+    STAGE_STOP_QUEUED_AUDIO,
+    BargeInCancellationChain,
+    BargeInLatencySummary,
+    BargeInResult,
+    summarize_barge_in_latencies,
+)
 from src.voice.cascade import CascadeBackend
 from src.voice.context_manager import (
     ContextTrimResult,
@@ -37,6 +47,10 @@ from src.voice.routing_config import (
 )
 
 __all__ = [
+    "BARGE_IN_STAGE_ORDER",
+    "BargeInCancellationChain",
+    "BargeInLatencySummary",
+    "BargeInResult",
     "CascadeBackend",
     "ContextTrimResult",
     "ContextTrimStrategy",
@@ -47,6 +61,9 @@ __all__ = [
     "InterlocutorContextBudget",
     "InterlocutorContextManager",
     "InterlocutorContextTurn",
+    "STAGE_CANCEL_INTERLOCUTOR_AND_VOCODER",
+    "STAGE_CANCEL_ORCHESTRATOR_CALL",
+    "STAGE_STOP_QUEUED_AUDIO",
     "VOICE_COGNITION_TARGET_ENV",
     "VOICE_ROUTING_CONFIG_PATH_ENV",
     "VoiceCognitionRoute",
@@ -64,4 +81,5 @@ __all__ = [
     "normalize_language_tag",
     "primary_language_tag",
     "resolve_voice_cognition_target",
+    "summarize_barge_in_latencies",
 ]
