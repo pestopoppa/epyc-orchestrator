@@ -37,6 +37,7 @@ _ORPHAN_DRAIN_TIMEOUT_S / _BATCH_WALL_BUDGET_S):
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -46,6 +47,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -186,6 +188,16 @@ def _read_instrument_ledger() -> dict[str, Any]:
             return {}
         return json.loads(_INSTRUMENT_LEDGER_PATH.read_text()) or {}
     except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError):
+            # B2-19: keep the corrupt file aside so the next write cannot erase it.
+            try:
+                _INSTRUMENT_LEDGER_PATH.replace(
+                    _INSTRUMENT_LEDGER_PATH.with_name(
+                        f"{_INSTRUMENT_LEDGER_PATH.name}.corrupt-{int(time.time())}"
+                    )
+                )
+            except OSError:
+                pass
         # Never fail the eval on a bad ledger, but never pretend drift detection ran
         # either — a detector that quietly degrades to "no drift" is worse than none.
         log.error(
@@ -205,63 +217,107 @@ def _record_instrument_identity(
     execution_instrument_id: str = EVAL_EXECUTION_INSTRUMENT_ID,
     scoring_schedule_id: str = EVAL_SCORING_SCHEDULE_ID,
 ) -> dict[str, Any] | None:
-    """Persist this core_id's instrument identity; return drift details if it changed."""
+    """Persist this core_id's instrument identity; return drift details if it changed.
+
+    B2-19: the read-modify-write is serialised across threads (threading.Lock) AND
+    processes (flock on a sibling ``.lock`` file).
+    """
     with _INSTRUMENT_LEDGER_LOCK:
-        ledger = _read_instrument_ledger()
-        entry = ledger.get(core_id) if isinstance(ledger.get(core_id), dict) else None
-        drift: dict[str, Any] | None = None
-        # Drift on EITHER axis. `dataset_content_sha256` hashes suite/id/prompt/expected/
-        # scoring_method/scoring_config — deliberately NOT `tier`. So a pure re-tiering of
-        # the pool changes every tier-stratified draw and the whole mix report while
-        # leaving the content hash identical. Under a questions/hour objective the mix is
-        # part of the instrument's identity, so compare it too.
-        content_changed = bool(entry) and entry.get("dataset_content_sha256") != dataset_sha
-        mix_changed = bool(entry) and entry.get("tier_mix") != tier_mix
-        execution_changed = bool(entry) and (
-            entry.get("execution_instrument_id") != execution_instrument_id
-        )
-        scoring_schedule_changed = bool(entry) and (
-            entry.get("scoring_schedule_id") != scoring_schedule_id
-        )
-        if entry and (
-            content_changed or mix_changed or execution_changed or scoring_schedule_changed
-        ):
-            drift = {
-                "changed_content": content_changed,
-                "changed_tier_mix": mix_changed,
-                "changed_execution_instrument": execution_changed,
-                "changed_scoring_schedule": scoring_schedule_changed,
-                "core_id": core_id,
-                "previous_dataset_content_sha256": entry.get("dataset_content_sha256"),
-                "current_dataset_content_sha256": dataset_sha,
-                "previous_tier_mix": entry.get("tier_mix"),
-                "current_tier_mix": tier_mix,
-                "previous_n_questions": entry.get("n_questions"),
-                "current_n_questions": n_questions,
-                "previous_execution_instrument_id": entry.get("execution_instrument_id"),
-                "current_execution_instrument_id": execution_instrument_id,
-                "previous_scoring_schedule_id": entry.get("scoring_schedule_id"),
-                "current_scoring_schedule_id": scoring_schedule_id,
-                "previous_first_seen": entry.get("first_seen"),
-                "detected_across_restart": True,
-            }
-        ledger[core_id] = {
-            "dataset_content_sha256": dataset_sha,
-            "tier_mix": tier_mix,
-            "n_questions": n_questions,
-            "execution_instrument_id": execution_instrument_id,
-            "scoring_schedule_id": scoring_schedule_id,
-            "first_seen": (entry or {}).get("first_seen") or datetime.now(timezone.utc).isoformat(),
-            "last_seen": datetime.now(timezone.utc).isoformat(),
-        }
+        lock_fd = None
         try:
             _INSTRUMENT_LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _INSTRUMENT_LEDGER_PATH.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(ledger, indent=2, sort_keys=True))
-            tmp.replace(_INSTRUMENT_LEDGER_PATH)  # atomic; concurrent evals last-writer-wins
+            lock_fd = os.open(
+                str(_INSTRUMENT_LEDGER_PATH) + ".lock", os.O_RDWR | os.O_CREAT, 0o644
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except OSError as exc:
-            log.error("Could not persist eval instrument ledger: %s", exc)
-        return drift
+            log.warning("Eval instrument ledger flock unavailable (%s); proceeding unlocked", exc)
+        try:
+            return _record_instrument_identity_locked(
+                core_id,
+                dataset_sha,
+                tier_mix,
+                n_questions,
+                execution_instrument_id,
+                scoring_schedule_id,
+            )
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)  # closing releases the flock
+
+
+def _record_instrument_identity_locked(
+    core_id: str,
+    dataset_sha: str,
+    tier_mix: dict[str, int],
+    n_questions: int,
+    execution_instrument_id: str,
+    scoring_schedule_id: str,
+) -> dict[str, Any] | None:
+    ledger = _read_instrument_ledger()
+    entry = ledger.get(core_id) if isinstance(ledger.get(core_id), dict) else None
+    drift: dict[str, Any] | None = None
+    # Drift on EITHER axis. `dataset_content_sha256` hashes suite/id/prompt/expected/
+    # scoring_method/scoring_config — deliberately NOT `tier`. So a pure re-tiering of
+    # the pool changes every tier-stratified draw and the whole mix report while
+    # leaving the content hash identical. Under a questions/hour objective the mix is
+    # part of the instrument's identity, so compare it too.
+    content_changed = bool(entry) and entry.get("dataset_content_sha256") != dataset_sha
+    mix_changed = bool(entry) and entry.get("tier_mix") != tier_mix
+    execution_changed = bool(entry) and (
+        entry.get("execution_instrument_id") != execution_instrument_id
+    )
+    scoring_schedule_changed = bool(entry) and (
+        entry.get("scoring_schedule_id") != scoring_schedule_id
+    )
+    if entry and (
+        content_changed or mix_changed or execution_changed or scoring_schedule_changed
+    ):
+        drift = {
+            "changed_content": content_changed,
+            "changed_tier_mix": mix_changed,
+            "changed_execution_instrument": execution_changed,
+            "changed_scoring_schedule": scoring_schedule_changed,
+            "core_id": core_id,
+            "previous_dataset_content_sha256": entry.get("dataset_content_sha256"),
+            "current_dataset_content_sha256": dataset_sha,
+            "previous_tier_mix": entry.get("tier_mix"),
+            "current_tier_mix": tier_mix,
+            "previous_n_questions": entry.get("n_questions"),
+            "current_n_questions": n_questions,
+            "previous_execution_instrument_id": entry.get("execution_instrument_id"),
+            "current_execution_instrument_id": execution_instrument_id,
+            "previous_scoring_schedule_id": entry.get("scoring_schedule_id"),
+            "current_scoring_schedule_id": scoring_schedule_id,
+            "previous_first_seen": entry.get("first_seen"),
+            "detected_across_restart": True,
+        }
+    ledger[core_id] = {
+        "dataset_content_sha256": dataset_sha,
+        "tier_mix": tier_mix,
+        "n_questions": n_questions,
+        "execution_instrument_id": execution_instrument_id,
+        "scoring_schedule_id": scoring_schedule_id,
+        "first_seen": (entry or {}).get("first_seen") or datetime.now(timezone.utc).isoformat(),
+        "last_seen": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(_INSTRUMENT_LEDGER_PATH.parent), prefix=".eval_instrument_ledger."
+        )
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(json.dumps(ledger, indent=2, sort_keys=True))
+            os.replace(tmp_name, _INSTRUMENT_LEDGER_PATH)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        log.error("Could not persist eval instrument ledger: %s", exc)
+    return drift
 
 
 def _instrument_drift_log_message(drift: Mapping[str, Any]) -> tuple[int, str]:
