@@ -357,6 +357,14 @@ class ChatResponse(BaseModel):
         ),
         **_omit_when_none(),
     )
+    self_check: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "HS-TD-2 observe-only per-turn noul self-check telemetry when "
+            "per_turn_self_check_noul is enabled; omitted when off."
+        ),
+        **_omit_when_none(),
+    )
 
     @model_validator(mode="after")
     def normalize_nonfinite_floats(self) -> "ChatResponse":

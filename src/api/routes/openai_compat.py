@@ -567,6 +567,39 @@ def _apply_openai_tool_contract_metadata(
     return meta
 
 
+async def _observe_v1_turn_self_check(
+    *,
+    enabled: bool,
+    prompt: str,
+    response_text: str,
+    role: Any,
+    client_mode: bool,
+    disable_repl: bool,
+    finish_reason: str | None,
+    tool_calls_count: int,
+    state: AppState,
+) -> dict[str, Any] | None:
+    """HS-TD-2: observe-only per-turn self-check before /v1 response handback."""
+    if not enabled:
+        return None
+    from src.typed_decisions.self_check import SelfCheckInput, run_turn_self_check_async
+
+    sc = await run_turn_self_check_async(
+        SelfCheckInput(
+            prompt=prompt,
+            response_text=response_text or "",
+            role=_role_name(role),
+            turn=1,
+            mode=("client_tool" if client_mode else "direct" if disable_repl else "repl"),
+            finish_reason=finish_reason,
+            tool_calls_count=tool_calls_count,
+        ),
+        checker=getattr(state, "self_check_checker", None),
+        force_enable=True,
+    )
+    return sc.to_dict() if sc is not None else None
+
+
 # ── HS-4 P0.2: typed request keys ────────────────────────────────────────────
 _REQUEST_KEY_FIELDS = (
     "x_session_id",
@@ -2647,6 +2680,17 @@ async def openai_chat_completions(
             )
             escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
             _persist_v1_assistant_turn(response_text, finish=finish_reason)
+            stream_self_check = await _observe_v1_turn_self_check(
+                enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
+                prompt=prompt,
+                response_text=response_text or "",
+                role=role,
+                client_mode=client_mode,
+                disable_repl=disable_repl,
+                finish_reason=finish_reason,
+                tool_calls_count=len(client_tool_calls),
+                state=state,
+            )
             # Final chunk with finish_reason
             final_chunk = {
                 "id": chat_id,
@@ -2695,6 +2739,8 @@ async def openai_chat_completions(
                     meta["backpressure"] = bp_telemetry
                 if predispatch_telemetry is not None:
                     meta["predispatch_classification"] = predispatch_telemetry
+                if stream_self_check is not None:
+                    meta["self_check"] = stream_self_check
                 _apply_request_key_metadata(meta, request_keys)
                 final_chunk["x_orchestrator_metadata"] = meta
             yield f"data: {json.dumps(final_chunk)}\n\n"
@@ -3057,6 +3103,17 @@ async def openai_chat_completions(
             escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
         )
         escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
+        nonstream_self_check = await _observe_v1_turn_self_check(
+            enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
+            prompt=prompt,
+            response_text=response_text or "",
+            role=role,
+            client_mode=client_mode,
+            disable_repl=disable_repl,
+            finish_reason=finish_reason,
+            tool_calls_count=len(client_tool_calls),
+            state=state,
+        )
 
         if client_tool_calls:
             response_message = OpenAIMessage(
@@ -3100,6 +3157,8 @@ async def openai_chat_completions(
                 response_meta["backpressure"] = bp_telemetry
             if predispatch_telemetry is not None:
                 response_meta["predispatch_classification"] = predispatch_telemetry
+            if nonstream_self_check is not None:
+                response_meta["self_check"] = nonstream_self_check
             _apply_request_key_metadata(response_meta, request_keys)
         else:
             response_meta = None

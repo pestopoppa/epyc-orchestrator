@@ -583,6 +583,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # enum sets (risk tier, intent category, confidence, rationale) with fail-closed fallback
     # and structured shadow/telemetry emission. Default OFF in test and prod; off = zero-overhead no-op.
     FeatureSpec("predispatch_risk_classifier", False, False, "PREDISPATCH_RISK_CLASSIFIER", "HS-TD-1: pre-dispatch typed risk/intent classification over closed sets with fail-closed fallback and telemetry emission (default off)", env_on="1", env_off="0"),
+    # HS-TD-2 (2026-12-01): observe-only per-turn noul self-check asking whether
+    # the turn satisfied the task before handing back; logs confidence and never
+    # gates or mutates response. Default OFF in test and prod; off = 100% byte-identical.
+    FeatureSpec("per_turn_self_check_noul", False, False, "PER_TURN_SELF_CHECK_NOUL", "HS-TD-2: observe-only per-turn noul self-check before handing back; logs confidence and never gates or mutates response (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1184,6 +1188,7 @@ class Features:
     datafilter_tool_sanitizer: bool = False  # DATAFILTER-8B-PREP: shadow-mode DataFilter-8B tool-output sanitizer (default off)
     dynamic_queue_backpressure: bool = False  # HS-OD-9: dynamic queue-state backpressure delay from admission-ledger / DAR-LAT-1 (default off)
     predispatch_risk_classifier: bool = False  # HS-TD-1: pre-dispatch typed risk/intent classification over closed sets (default off)
+    per_turn_self_check_noul: bool = False  # HS-TD-2: observe-only per-turn noul self-check before handback; never gates (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

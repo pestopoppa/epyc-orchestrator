@@ -132,6 +132,7 @@ flags:
     expected: on
     reason: "STACKCHG-OCR-LIGHTON-20261117 (operator-approved 2026-11-17): scripts/server/orchestrator_stack.py env.setdefault ORCHESTRATOR_PDF_ROUTE_LIGHTON=1 routes needs_ocr PDFs to the LightOnOCR-2-1B aux server. The code default stays off; revert by relaunch/reload with the env =0 or POST /config."
     since: 2026-11-17
+  per_turn_self_check_noul: baseline
   personas: baseline
   plan_review: baseline
   predispatch_risk_classifier: baseline

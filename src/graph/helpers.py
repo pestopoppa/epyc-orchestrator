@@ -2701,6 +2701,28 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     )
     if result.error and not result.is_final:
         state.total_repl_failures += 1  # regeneration budget (decision_gates._regeneration_cap_reached)
+    if _get_features().per_turn_self_check_noul:
+        from src.typed_decisions.self_check import (
+            SelfCheckInput,
+            run_turn_self_check_async,
+        )
+
+        sc = await run_turn_self_check_async(
+            SelfCheckInput(
+                prompt=state.prompt,
+                response_text=output or "",
+                role=str(role),
+                turn=int(state.turns),
+                mode="repl_turn",
+                finish_reason="stop" if result.is_final else None,
+                error=result.error if result.error else None,
+            ),
+            checker=getattr(deps, "self_check_checker", None),
+        )
+        if sc is not None:
+            turns_log = state.artifacts.setdefault("_self_check_turns", [])
+            if isinstance(turns_log, list):
+                turns_log.append(sc.to_dict())
     return output, result.error if result.error else None, result.is_final, artifacts
 
 

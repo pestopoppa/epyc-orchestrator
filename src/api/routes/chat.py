@@ -338,6 +338,29 @@ async def chat(
             response.task_scope = task_scope.snapshot()
         if quiescence_carrier is not None:
             response.quiescence = quiescence_carrier.snapshot()
+        from src.typed_decisions.self_check import (
+            SelfCheckInput,
+            per_turn_self_check_enabled,
+            run_turn_self_check_async,
+        )
+
+        if per_turn_self_check_enabled():
+            sc = await run_turn_self_check_async(
+                SelfCheckInput(
+                    prompt=request.prompt,
+                    response_text=response.answer or "",
+                    role=str(response.routed_to or ""),
+                    turn=int(response.turns or 0),
+                    mode=str(response.mode or ""),
+                    finish_reason=response.finish_reason,
+                    error=response.error_detail,
+                    error_code=response.error_code,
+                ),
+                checker=getattr(state, "self_check_checker", None),
+                force_enable=True,
+            )
+            if sc is not None:
+                response.self_check = sc.to_dict()
         # SC19 — persist the echoed verdict for the vidya belief kernel. Opt-in via
         # ORCHESTRATOR_CONTENTION_GATE_CAPTURE, never raises; the JSONL capture is the
         # durable bytes the adapter projects from. Both exits below (error JSONResponse

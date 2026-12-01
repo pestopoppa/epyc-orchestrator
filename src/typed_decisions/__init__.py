@@ -30,6 +30,19 @@ from __future__ import annotations
 
 from src.typed_decisions.native import run_typed_decisions_native
 from src.typed_decisions.runner import run_typed_decisions
+from src.typed_decisions.self_check import (
+    SelfCheckInput,
+    SelfCheckTelemetry,
+    SelfCheckVerdict,
+    build_primitives_self_check_checker,
+    build_self_check_question,
+    load_self_check_jsonl,
+    offline_heuristic_self_check,
+    per_turn_self_check_enabled,
+    run_turn_self_check,
+    run_turn_self_check_async,
+    summarize_self_check_disagreements,
+)
 from src.typed_decisions.sidecar_profiles import (
     ELEPHANT1_PROFILE,
     KNOWLINE4B_PROFILE,
@@ -69,13 +82,24 @@ __all__ = [
     "QuestionKind",
     "ROLE_DOMAIN",
     "ROLE_PRIORITY",
+    "SelfCheckInput",
+    "SelfCheckTelemetry",
+    "SelfCheckVerdict",
     "SidecarProfile",
     "SidecarRouteResolution",
+    "build_primitives_self_check_checker",
+    "build_self_check_question",
     "cpu_sidecar_enabled",
     "get_sidecar_profile",
+    "load_self_check_jsonl",
+    "offline_heuristic_self_check",
     "option_c_summary",
+    "per_turn_self_check_enabled",
     "resolve_sidecar_route",
+    "run_turn_self_check",
+    "run_turn_self_check_async",
     "run_typed_decisions",
     "run_typed_decisions_native",
     "split_questions_by_sidecar",
+    "summarize_self_check_disagreements",
 ]
