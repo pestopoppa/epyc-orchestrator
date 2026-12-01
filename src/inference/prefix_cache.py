@@ -30,14 +30,20 @@ is a separate per-physical-server structure that the KV pool gate and the
 serving record drive. With the index on and ``ORCHESTRATOR_PREFIX_INDEX_PIN=idle``,
 ``CachingBackend`` asks the index first and pins only a VERIFIED IDLE slot that
 holds the request's longest prefix; otherwise this module behaves exactly as
-before. Retiring the 256-char hash routing on ``--kv-unified`` servers waits on
-the index's shadow metric (``slot_prediction_hits`` against the server's own
-``id_slot``) and on INF-05 KV-6's measurement of ``canonicalize_prompt``.
+before.
+
+KPF-23 RECONCILED POLICY. (1) ``id_slot`` pinning is SESSION CONTINUITY ONLY: same
+session -> its own slot, only when that slot is idle, never a hard pin that defers
+(the UFH14-B4 failure mode). Prefix affinity does not need ``id_slot``: a
+``--kv-unified`` server picks the fork source by LCP across all slots. (2) The
+256-char hash routing is RETIRED on ``--kv-unified`` servers; it survives only as the
+legacy opt-in pin path on non-unified servers. (3) ``canonicalize_prompt`` is
+CONDITIONAL on INF-05 KV-6: it is kept only if KV-6 measures it cheap, and it never
+runs on the default production path (pinning off).
 
 UFH14-B4h (2026-10-05): with pinning off (the default) ``CachingBackend`` returns
 before ``get_slot_for_prompt``, so ``canonicalize_prompt`` never runs on the
-production path and costs nothing there. It is kept for the opt-in pin path; whether
-it survives is KPF-23's decision, on KV-6's measurement.
+production path and costs nothing there.
 """
 
 from __future__ import annotations

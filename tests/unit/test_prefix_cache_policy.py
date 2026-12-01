@@ -149,3 +149,14 @@ def test_numa_cap_arithmetic():
     assert numa_domain_cap_mib(1000, resident_mib=2000) == 0.0
     with pytest.raises(PrefixCachePolicyError):
         numa_domain_cap_mib(1000, resident_mib=0, tenants=0)
+
+
+def test_kpf23_reconciled_policy_recorded_in_docstring():
+    import src.inference.prefix_cache as pc
+
+    doc = pc.__doc__
+    assert "KPF-23 RECONCILED POLICY" in doc
+    assert "SESSION CONTINUITY ONLY" in doc
+    assert "never a hard pin" in doc
+    assert "RETIRED on ``--kv-unified``" in doc
+    assert "CONDITIONAL on INF-05 KV-6" in doc

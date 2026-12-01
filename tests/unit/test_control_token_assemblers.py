@@ -68,6 +68,7 @@ ACCOUNTED_ELSEWHERE = {
     # worker pool: the single sink (_http_call) neutralises; these are pass-throughs
     # typed-decision plane: STATE neutralised in the prompt builders
     "typed_decisions/runner.py::run_typed_decisions": "_build_prompt neutralises STATE",
+    "typed_decisions/joint_tool_args.py::run_joint_tool_args": "prompt built by runner._build_prompt, which neutralises STATE (TD-12)",
     "typed_decisions/native.py::_score_native_batch": "build_native_prompt neutralises STATE",
     "typed_decisions/native.py::run_typed_decisions_native_parallel": "build_native_prompt neutralises STATE",
     "typed_decisions/native.py::worker": "build_native_prompt neutralises STATE",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import mimetypes
@@ -36,6 +37,47 @@ logger = logging.getLogger(__name__)
 
 _VL_BACKEND_ENV = "ORCHESTRATOR_VISION_VL_BACKEND"
 _VALID_VL_BACKENDS = {"auto", "server", "cli"}
+_VL_MAX_PIXELS_ENV = "ORCHESTRATOR_VL_MAX_PIXELS"
+_VL_PATCH = 28  # Qwen-VL patch (14) x spatial merge (2)
+
+
+def vision_token_estimate(w: int, h: int, patch: int = _VL_PATCH) -> int:
+    """Estimated vision tokens for a w x h image (one token per patch x patch)."""
+    return max(1, w // patch) * max(1, h // patch)
+
+
+def encode_image_for_vl(
+    path: Path | str, max_pixels: int | None = None
+) -> tuple[str, str, tuple[int, int]]:
+    """Return ``(base64, mime, (w, h))`` of the payload actually sent.
+
+    With ``max_pixels`` set and ``w*h > max_pixels`` the image is resized
+    (aspect preserved, sides rounded down to multiples of 28, pixel cap
+    re-enforced) and re-encoded as PNG. Otherwise the raw bytes are returned.
+    """
+    path = Path(path)
+    raw = path.read_bytes()
+    mime = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    with Image.open(io.BytesIO(raw)) as img:
+        w, h = img.size
+        if max_pixels is None or w * h <= max_pixels:
+            return base64.b64encode(raw).decode("utf-8"), mime, (w, h)
+        scale = (max_pixels / (w * h)) ** 0.5
+        nw = max(_VL_PATCH, int(w * scale) // _VL_PATCH * _VL_PATCH)
+        nh = max(_VL_PATCH, int(h * scale) // _VL_PATCH * _VL_PATCH)
+        while nw * nh > max_pixels and (nw > _VL_PATCH or nh > _VL_PATCH):
+            if nw >= nh and nw > _VL_PATCH:
+                nw -= _VL_PATCH
+            elif nh > _VL_PATCH:
+                nh -= _VL_PATCH
+            else:
+                nw -= _VL_PATCH
+        resized = img.convert("RGBA" if "A" in img.getbands() else "RGB").resize(
+            (nw, nh), Image.LANCZOS
+        )
+    buf = io.BytesIO()
+    resized.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), "image/png", (nw, nh)
 
 
 class VLDescribeAnalyzer(Analyzer):
@@ -55,6 +97,7 @@ class VLDescribeAnalyzer(Analyzer):
         backend: str | None = None,
         server_port: int = VL_SERVER_PORT,
         response_schema: dict[str, Any] | None = None,
+        max_pixels: int | None = None,
         **config: Any,
     ):
         """Initialize VL description analyzer.
@@ -77,9 +120,16 @@ class VLDescribeAnalyzer(Analyzer):
                 the top-level SHAPE (a JSON object) is the only thing this
                 site can honestly promise, since the fields themselves are
                 caller-open ("date, total, items... as applicable").
+            max_pixels: Optional pixel cap for server images (env
+                ORCHESTRATOR_VL_MAX_PIXELS); None = send raw bytes unchanged.
             **config: Additional configuration.
         """
         super().__init__(**config)
+        if max_pixels is None:
+            _env_mp = os.environ.get(_VL_MAX_PIXELS_ENV)
+            max_pixels = int(_env_mp) if _env_mp and _env_mp.strip() else None
+        self.max_pixels = max_pixels
+        self._last_image_size: tuple[int, int] | None = None
         self.prompt = prompt
         self.max_tokens = max_tokens
         self.model_path = Path(model_path) if model_path else VL_MODEL_PATH
@@ -175,8 +225,9 @@ class VLDescribeAnalyzer(Analyzer):
     def _analyze_with_server(self, image_path: Path, start: float) -> AnalyzerResult:
         """Run inference through the resident multimodal llama-server."""
         try:
-            image_b64 = base64.b64encode(image_path.read_bytes()).decode("utf-8")
-            mime_type = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
+            image_b64, mime_type, self._last_image_size = encode_image_for_vl(
+                image_path, self.max_pixels
+            )
             payload = {
                 "messages": [
                     {
@@ -252,12 +303,16 @@ class VLDescribeAnalyzer(Analyzer):
                     parsed = None
             b = parsed if isinstance(parsed, dict) else {}
             ch = b.get("choices") if isinstance(b.get("choices"), list) else []
+            _sz = getattr(self, "_last_image_size", None)
+            _notes = (
+                {"vision_token_estimate": vision_token_estimate(*_sz)} if _sz else None
+            )
             serving_calls.record_http_call(
                 method="vl_describe_chat", role="vl", base_url=f"http://127.0.0.1:{self.server_port}",
                 endpoint="/v1/chat/completions", ts_start=ts_start, ts_end=time.time(),
                 n_tokens=payload.get("max_tokens"), status=status,
                 finish_reason=ch[0].get("finish_reason") if ch and isinstance(ch[0], dict) else None,
-                timings=b.get("timings"), usage=b.get("usage"), exc=exc,
+                timings=b.get("timings"), usage=b.get("usage"), exc=exc, notes=_notes,
             )
         except Exception:  # noqa: BLE001 -- recording never fails the call
             pass
