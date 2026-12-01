@@ -163,6 +163,7 @@ flags:
   provisional_answer: baseline
   react_mode: baseline
   reasoning_length_alarm: baseline
+  reasoning_level_routing_action: baseline
   reasoning_runaway_retry: baseline
   repl: baseline
   repl_answer_force: baseline

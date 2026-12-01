@@ -629,6 +629,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("v1_chat_routing_parity", False, False, "V1_CHAT_ROUTING_PARITY", "HS-4-P4: route /v1/chat/completions with model='orchestrator' through /chat's routing pipeline and enforce x_max_escalation tier caps (default off)", env_on="1", env_off="0"),
     # TOC-CMP-9 (2026-12-01): expected-value depth escalation gate behind default-off flag.
     FeatureSpec("ev_depth_escalation_gate", False, False, "EV_DEPTH_ESCALATION_GATE", "TOC-CMP-9: expected-value depth escalation gate requiring P(fail)*rescue_value - (1-P(fail))*harm_if_correct > cost_multiplier with depth-2 measured-threshold guard and fail-closed bindings (default off)"),
+    # TD-34 (routing-program.md:87-88): first-class (model, effort) reasoning-level routing
+    # action space over physical models from model_descriptors.yaml x certified effort levels
+    # from reasoning_effort_certifications.yaml (explicit fail-closed defaults).
+    # Default OFF in test and prod; off = zero live routing mutation.
+    FeatureSpec("reasoning_level_routing_action", False, False, "REASONING_LEVEL_ROUTING_ACTION", "TD-34: first-class (model, effort) reasoning-level routing action space over physical models x certified effort levels with chat_template_kwargs enable_thinking enforcement (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1251,6 +1256,7 @@ class Features:
     cache_affinity_session_stickiness: bool = False  # TD-33: physical (server_url, slot_id) cache-affinity + session stickiness (default off)
     v1_chat_routing_parity: bool = False  # HS-4-P4: /v1 model="orchestrator" shares /chat routing parity + x_max_escalation enforcement (default off)
     ev_depth_escalation_gate: bool = False  # TOC-CMP-9: expected-value depth escalation gate (default off)
+    reasoning_level_routing_action: bool = False  # TD-34: first-class (model, effort) reasoning-level routing action space (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
