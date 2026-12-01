@@ -199,6 +199,7 @@ flags:
   rtg_ask_telemetry: baseline
   safeagents_selfprotect: baseline
   sag_citation_and_fts_expand: baseline
+  scaffold_then_nothink_composite: baseline
   script_interception: baseline
   scripts: baseline
   segment_cache_dedup: baseline
