@@ -470,25 +470,31 @@ def test_main_three_way_continuous_health_recovery_branches(file_name):
         patch("argparse.ArgumentParser.parse_args", return_value=args),
         patch.object(mod, "_build_retrieval_config_from_args", return_value=_retrieval_config_stub()),
         patch.object(mod, "_check_server_health", side_effect=[False, True]),
-        patch.object(mod, "_attempt_recovery", return_value=True),
-        patch.object(mod, "run_batch_3way", side_effect=lambda **_k: (setattr(mod.state, "shutdown", True), [])[1]),
+        patch.object(mod, "_attempt_recovery", return_value=True) as recovery,
+        patch.object(mod, "run_batch_3way", side_effect=lambda **_k: (setattr(mod.state, "shutdown", True), [])[1]) as batch,
         patch.object(mod, "print_3way_summary"),
         patch.object(mod.time, "sleep"),
     ):
         mod.state.shutdown = False
         mod.main()
 
+    recovery.assert_called_once()
+    batch.assert_called_once()
+
     # Pass 2: health down -> recovery failed -> backoff sleep.
     with (
         patch("argparse.ArgumentParser.parse_args", return_value=args),
         patch.object(mod, "_build_retrieval_config_from_args", return_value=_retrieval_config_stub()),
         patch.object(mod, "_check_server_health", return_value=False),
-        patch.object(mod, "_attempt_recovery", return_value=False),
+        patch.object(mod, "_attempt_recovery", return_value=False) as recovery,
         patch.object(mod, "print_3way_summary"),
-        patch.object(mod.time, "sleep", side_effect=lambda *_a, **_k: setattr(mod.state, "shutdown", True)),
+        patch.object(mod.time, "sleep", side_effect=lambda *_a, **_k: setattr(mod.state, "shutdown", True)) as sleep,
     ):
         mod.state.shutdown = False
         mod.main()
+
+    recovery.assert_called_once()
+    sleep.assert_called_once()  # backoff taken after failed recovery
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)

@@ -199,24 +199,37 @@ def test_wait_for_workers_ready_uses_parent_when_no_children():
 
     _MOD.state.shutdown = False
     with (
-        patch("subprocess.run", side_effect=_run),
+        patch("subprocess.run", side_effect=_run) as run,
         patch.object(_MOD.time, "perf_counter", side_effect=[0.0, 0.0, 1.0]),
     ):
-        _MOD._wait_for_workers_ready("http://localhost:8000", max_wait=10, settle_checks=1)
+        result = _MOD._wait_for_workers_ready(
+            "http://localhost:8000", max_wait=10, settle_checks=1
+        )
+
+    assert result is None
+    # Fell back to the parent PID: lsof, then ps --ppid, with no child found.
+    assert [c.args[0][0] for c in run.call_args_list][:2] == ["lsof", "ps"]
 
 
 def test_wait_for_workers_ready_returns_when_no_pid_found():
     _MOD._wait_for_workers_ready = _REAL_WAIT_FOR_WORKERS_READY
 
-    with patch("subprocess.run", return_value=SimpleNamespace(stdout="")):
-        _MOD._wait_for_workers_ready("http://localhost:8000", max_wait=10)
+    with patch("subprocess.run", return_value=SimpleNamespace(stdout="")) as run:
+        result = _MOD._wait_for_workers_ready("http://localhost:8000", max_wait=10)
+
+    assert result is None
+    run.assert_called_once()
+    assert run.call_args.args[0][:2] == ["lsof", "-ti"]
 
 
 def test_wait_for_workers_ready_returns_when_lsof_fails():
     _MOD._wait_for_workers_ready = _REAL_WAIT_FOR_WORKERS_READY
 
-    with patch("subprocess.run", side_effect=RuntimeError("lsof unavailable")):
-        _MOD._wait_for_workers_ready("http://localhost:8000", max_wait=10)
+    with patch("subprocess.run", side_effect=RuntimeError("lsof unavailable")) as run:
+        result = _MOD._wait_for_workers_ready("http://localhost:8000", max_wait=10)
+
+    assert result is None
+    run.assert_called_once()
 
 
 def test_wait_for_workers_ready_hot_then_stable_updates_deque_status():
