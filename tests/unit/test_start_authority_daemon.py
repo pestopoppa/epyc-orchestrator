@@ -8,7 +8,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "autopilot" / "start_authority_daemon.py"
-sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location("start_authority_daemon", SCRIPT)
 assert spec is not None and spec.loader is not None
 launcher = importlib.util.module_from_spec(spec)

@@ -7,11 +7,9 @@ set — that contract lives in the existing test_safety_gate_* suites and stays 
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import pytest
 from safety_gate import (  # type: ignore[import-not-found]  # noqa: E402

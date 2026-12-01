@@ -12,7 +12,6 @@ shipped artifact still describes the live stack is asserted separately, by the
 from __future__ import annotations
 
 import importlib
-import sys
 import threading
 import time
 from pathlib import Path
@@ -21,7 +20,6 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 contention = importlib.import_module("src.scheduling.contention")
 gate_mod = importlib.import_module("src.scheduling.contention_gate")

@@ -14,7 +14,6 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _BENCH = _ROOT / "scripts" / "benchmark"
-sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_BENCH))
 
 

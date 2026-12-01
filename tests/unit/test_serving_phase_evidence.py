@@ -15,7 +15,6 @@ from src.backends import serving_calls
 from src.backends.serving_phases import SCHEMA, phase_breakdown
 
 REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "scripts" / "autopilot"))
 
 from eval_tower import EvalTower, QuestionResult  # noqa: E402
 from experiment_journal import ExperimentJournal  # noqa: E402

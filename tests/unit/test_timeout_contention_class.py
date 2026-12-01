@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 
 import eval_tower  # noqa: E402
 from src.autopilot_core import timeout_contention as tc  # noqa: E402

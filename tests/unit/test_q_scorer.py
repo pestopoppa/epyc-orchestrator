@@ -32,11 +32,9 @@ class _FakeEntry:
 # ---------------------------------------------------------------------------
 # Import the real ScoringConfig and QScorer
 # ---------------------------------------------------------------------------
-import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
 
 _RETIRED_ARCHITECT_ROLE = "architect_" "coding"
 

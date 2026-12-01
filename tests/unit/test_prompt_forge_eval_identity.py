@@ -2,14 +2,12 @@
 
 import ast
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 
 from src.autopilot_core.mutation_guards import (
     CODE_MUTATION_ALLOWLIST,

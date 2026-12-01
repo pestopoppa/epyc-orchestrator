@@ -11,7 +11,6 @@ The content index is built in the vocabulary pass and shares its fail-closed cac
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +19,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AUTOPILOT_DIR = ROOT / "scripts" / "autopilot"
-sys.path.insert(0, str(AUTOPILOT_DIR))
 
 import species.prompt_forge as pf  # noqa: E402
 # HIL-6 S2: the MHS-3 guards and their tunables live in mutation_guards; patch them THERE.

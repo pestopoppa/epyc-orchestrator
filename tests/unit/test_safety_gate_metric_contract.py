@@ -6,11 +6,9 @@ tool-telemetry block (D6), interpolated-name sanitization (MET-2), and ece-as-nu
 from __future__ import annotations
 
 import math
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from safety_gate import EvalResult  # type: ignore[import-not-found]
 

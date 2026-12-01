@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "autopilot"))
 
 from hle_metrics import METRIC_SCHEMA_VERSION  # noqa: E402
 from role_cost_capture import role_cost_capture  # noqa: E402

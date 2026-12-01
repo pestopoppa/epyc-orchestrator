@@ -13,7 +13,6 @@ import sqlite3
 _ROOT = Path(__file__).resolve().parents[2]
 _BENCH = _ROOT / "scripts" / "benchmark"
 _AUTO = _ROOT / "scripts" / "autopilot" / "species"
-sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_BENCH))
 
 

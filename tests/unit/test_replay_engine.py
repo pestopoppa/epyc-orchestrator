@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
@@ -11,7 +10,6 @@ import numpy as np
 import pytest
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
 
 from orchestration.repl_memory.progress_logger import EventType, ProgressEntry
 from orchestration.repl_memory.q_scorer import ScoringConfig
