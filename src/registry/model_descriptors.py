@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import math
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, date, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -1260,6 +1264,870 @@ def _source_metadata(path: Path) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# RTG-VAR-2: Descriptor v3 variant sub-entry schema, quant normalization,
+# SEC-ART fingerprint pin reuse, validator, and migration.
+# ---------------------------------------------------------------------------
+
+VARIANT_SCHEMA_VERSION = 1
+
+VARIANT_REQUIRED_FIELDS: tuple[str, ...] = (
+    "variant_id",
+    "backend",
+    "device",
+    "quant_normalized",
+    "path",
+    "sha256",
+    "sha256_provenance",
+    "measured_tps",
+    "quality_ref",
+)
+
+VALID_SHA256_PROVENANCE: frozenset[str] = frozenset(
+    {
+        "sec_art_registry_pin",
+        "sec_art_ledger_unpinned",
+        "unpinned",
+        "path_missing",
+    }
+)
+
+_PINNED_SHA256_PROVENANCE: frozenset[str] = frozenset(
+    {
+        "sec_art_registry_pin",
+        "sec_art_ledger_unpinned",
+    }
+)
+
+_FORBIDDEN_ROLE_BINDING_VARIANT_KEYS: frozenset[str] = frozenset(
+    {
+        "variant",
+        "variants",
+        "variant_id",
+        "variant_ids",
+        "variant_bindings",
+    }
+)
+
+VARIANT_POLICY: dict[str, Any] = {
+    "schema_version": VARIANT_SCHEMA_VERSION,
+    "placement": "sub_entry",
+    "key_shape": "model_id::backend::device",
+    "role_binding_invariant": (
+        "role_bindings resolve through the (model, quant) model record, never through a variant"
+    ),
+}
+
+_QUANT_PREFIX_RE = re.compile(r"^(UD|I1|IMAT|IMATRIX)[\s_-]+(.+)$", re.IGNORECASE)
+_QUANT_FLOAT_ALIASES: dict[str, str] = {
+    "F16": "F16",
+    "FP16": "F16",
+    "FLOAT16": "F16",
+    "HALF": "F16",
+    "BF16": "BF16",
+    "BFLOAT16": "BF16",
+    "F32": "F32",
+    "FP32": "F32",
+    "FLOAT32": "F32",
+    "F64": "F64",
+    "FP64": "F64",
+    "FLOAT64": "F64",
+    "F16_UPCAST": "F16_UPCAST",
+    "FP16_UPCAST": "F16_UPCAST",
+}
+_QUANT_COMPACT_K_RE = re.compile(r"^Q([2-6])K_?(XXS|XS|XL|S|M|L)?$")
+_QUANT_SPLIT_K_RE = re.compile(r"^Q([2-6])_K(XXS|XS|XL|S|M|L)$")
+_QUANT_COMPACT_IQ_RE = re.compile(r"^IQ([1-4])(XXS|XS|NL|S|M|L)$")
+_QUANT_COMPACT_TQ_RE = re.compile(r"^TQ([1-3])([01])$")
+_SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DEVICE_ROCM_RE = re.compile(r"^rocm[:_-]?(\d+)$", re.IGNORECASE)
+_DEVICE_CUDA_RE = re.compile(r"^cuda[:_-]?(\d+)$", re.IGNORECASE)
+_DEVICE_VULKAN_RE = re.compile(r"^vulkan[:_-]?(\d+)$", re.IGNORECASE)
+_DEVICE_GPU_RE = re.compile(r"^gpu[:_-]?(\d+)$", re.IGNORECASE)
+
+
+class DescriptorVariantError(ValueError):
+    """Descriptor variant schema or invariant validation failed."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = list(errors)
+        lines = ["Descriptor variant validation failed:"]
+        lines.extend(f"  - {err}" for err in self.errors)
+        super().__init__("\n".join(lines))
+
+
+def normalize_quant_label(raw: str | None) -> str | None:
+    """Normalise a free-form quant string into a deterministic, lossless canonical label.
+
+    Examples:
+        ``"q4_k_m"`` / ``"Q4-K-M"`` / ``"q4km"`` -> ``"Q4_K_M"``
+        ``"ud-iq4_xs"`` / ``"UD_IQ4-XS"`` / ``" ud iq4xs "`` -> ``"UD-IQ4_XS"``
+        ``"iq3_s"`` / ``"IQ3-S"`` / ``"iq3s"`` -> ``"IQ3_S"``
+        ``"q8_0"`` / ``"Q8-0"`` -> ``"Q8_0"``
+        ``"mxfp4"`` / ``"MXFP4"`` -> ``"MXFP4"``
+        ``"fp16"`` / ``"f16"`` -> ``"F16"``
+        ``"bf16"`` / ``"BF16"`` -> ``"BF16"``
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    prefix_match = _QUANT_PREFIX_RE.match(text)
+    if prefix_match:
+        prefix = prefix_match.group(1).upper()
+        remainder = normalize_quant_label(prefix_match.group(2))
+        if not remainder:
+            return prefix
+        return f"{prefix}-{remainder}"
+
+    body = re.sub(r"[\s-]+", "_", text.upper())
+    body = re.sub(r"_+", "_", body).strip("_")
+    if not body:
+        return None
+
+    if body in _QUANT_FLOAT_ALIASES:
+        return _QUANT_FLOAT_ALIASES[body]
+
+    compact_k = _QUANT_COMPACT_K_RE.match(body)
+    if compact_k:
+        bits, suffix = compact_k.group(1), compact_k.group(2)
+        return f"Q{bits}_K_{suffix}" if suffix else f"Q{bits}_K"
+
+    split_k = _QUANT_SPLIT_K_RE.match(body)
+    if split_k:
+        return f"Q{split_k.group(1)}_K_{split_k.group(2)}"
+
+    compact_iq = _QUANT_COMPACT_IQ_RE.match(body)
+    if compact_iq:
+        return f"IQ{compact_iq.group(1)}_{compact_iq.group(2)}"
+
+    compact_tq = _QUANT_COMPACT_TQ_RE.match(body)
+    if compact_tq:
+        return f"TQ{compact_tq.group(1)}_{compact_tq.group(2)}"
+
+    return body
+
+
+def normalize_device_label(raw: str | None) -> str:
+    """Normalise a serving device declaration (``None``/``'none'``/``'cpu'`` -> ``'cpu'``)."""
+    if raw is None:
+        return "cpu"
+    text = str(raw).strip()
+    if not text or text.lower() in {"none", "cpu"}:
+        return "cpu"
+    rocm = _DEVICE_ROCM_RE.match(text)
+    if rocm:
+        return f"ROCm{rocm.group(1)}"
+    cuda = _DEVICE_CUDA_RE.match(text)
+    if cuda:
+        return f"CUDA{cuda.group(1)}"
+    vulkan = _DEVICE_VULKAN_RE.match(text)
+    if vulkan:
+        return f"Vulkan{vulkan.group(1)}"
+    gpu = _DEVICE_GPU_RE.match(text)
+    if gpu:
+        return f"gpu{gpu.group(1)}"
+    return text
+
+
+def normalize_backend_label(raw: str | None) -> str:
+    """Normalise a serving backend identifier (default ``'llama.cpp'``)."""
+    if raw is None:
+        return "llama.cpp"
+    text = str(raw).strip().lower()
+    return text or "llama.cpp"
+
+
+def make_variant_id(
+    model_id: str,
+    backend: str,
+    device: str,
+    *,
+    disambiguator: str | None = None,
+) -> str:
+    """Build a deterministic canonical variant ID under ``model_id``."""
+    base = f"{model_id}::{_canonical_slug(backend)}::{_canonical_slug(device)}"
+    if disambiguator:
+        return f"{base}::{_canonical_slug(disambiguator)}"
+    return base
+
+
+@dataclass(frozen=True)
+class VariantRecord:
+    """Physical serving variant sub-entry under a ``(model, quant)`` descriptor record."""
+
+    variant_id: str
+    backend: str
+    device: str
+    quant_normalized: str | None
+    path: str | None
+    sha256: str | None
+    sha256_provenance: str
+    measured_tps: float | None
+    quality_ref: str | None
+    shard_sha256: dict[str, str] = dataclass_field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "variant_id": self.variant_id,
+            "backend": self.backend,
+            "device": self.device,
+            "quant_normalized": self.quant_normalized,
+            "path": self.path,
+            "sha256": self.sha256,
+            "sha256_provenance": self.sha256_provenance,
+            "measured_tps": self.measured_tps,
+            "quality_ref": self.quality_ref,
+        }
+        if self.shard_sha256:
+            out["shard_sha256"] = dict(sorted(self.shard_sha256.items()))
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VariantRecord:
+        shards = data.get("shard_sha256")
+        return cls(
+            variant_id=str(data["variant_id"]),
+            backend=str(data["backend"]),
+            device=str(data["device"]),
+            quant_normalized=(
+                str(data["quant_normalized"]) if data.get("quant_normalized") is not None else None
+            ),
+            path=str(data["path"]) if data.get("path") is not None else None,
+            sha256=str(data["sha256"]) if data.get("sha256") is not None else None,
+            sha256_provenance=str(data["sha256_provenance"]),
+            measured_tps=(
+                float(data["measured_tps"]) if data.get("measured_tps") is not None else None
+            ),
+            quality_ref=str(data["quality_ref"]) if data.get("quality_ref") is not None else None,
+            shard_sha256=dict(shards) if isinstance(shards, Mapping) else {},
+        )
+
+
+def _as_positive_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if (math.isfinite(num) and num > 0.0) else None
+    return None
+
+
+def _resolve_abs_model_path(raw: str, registry: Mapping[str, Any] | None) -> str:
+    if raw.startswith("/"):
+        return raw
+    base = (
+        ((registry or {}).get("runtime_defaults") or {}).get("model_base_path")
+        if isinstance((registry or {}).get("runtime_defaults"), Mapping)
+        else None
+    ) or "/mnt/raid0/llm/models"
+    return os.path.join(str(base), raw)
+
+
+def _resolve_server_chain(
+    server_role: str,
+    server_mode: Mapping[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Follow ``alias_of`` pointers on ``server_mode`` rows without looping."""
+    visited: set[str] = set()
+    current = server_role
+    while current not in visited:
+        visited.add(current)
+        cfg = server_mode.get(current)
+        if not isinstance(cfg, Mapping):
+            return current, None
+        alias_of = cfg.get("alias_of")
+        if isinstance(alias_of, str) and alias_of.strip() and alias_of in server_mode:
+            current = alias_of.strip()
+            continue
+        return current, dict(cfg)
+    cfg = server_mode.get(server_role)
+    return server_role, dict(cfg) if isinstance(cfg, Mapping) else None
+
+
+def _extract_path_for_target(
+    descriptor: Mapping[str, Any],
+    server_cfg: Mapping[str, Any] | None,
+    registry: Mapping[str, Any] | None,
+) -> str | None:
+    """Resolve the model artifact path from registry/server metadata without touching disk."""
+    roles_section = registry.get("roles") if isinstance(registry, Mapping) else None
+    roles_map = roles_section if isinstance(roles_section, Mapping) else {}
+
+    def _path_from_role(role_name: str | None) -> str | None:
+        if not role_name:
+            return None
+        rcfg = roles_map.get(role_name)
+        if not isinstance(rcfg, Mapping):
+            return None
+        model = rcfg.get("model")
+        if not isinstance(model, Mapping):
+            return None
+        raw = model.get("path") or model.get("full_path")
+        if isinstance(raw, str) and raw.strip():
+            return _resolve_abs_model_path(raw.strip(), registry)
+        return None
+
+    bare_server_model: str | None = None
+    if isinstance(server_cfg, Mapping):
+        raw_mp = server_cfg.get("model_path")
+        if isinstance(raw_mp, str) and raw_mp.strip():
+            return _resolve_abs_model_path(raw_mp.strip(), registry)
+        srv_model = server_cfg.get("model")
+        if isinstance(srv_model, Mapping):
+            raw_p = srv_model.get("path") or srv_model.get("full_path")
+            if isinstance(raw_p, str) and raw_p.strip():
+                return _resolve_abs_model_path(raw_p.strip(), registry)
+        elif isinstance(srv_model, str) and srv_model.strip():
+            cleaned = srv_model.strip()
+            if cleaned.startswith("/") or "/" in cleaned:
+                return _resolve_abs_model_path(cleaned, registry)
+            if cleaned.endswith(".gguf"):
+                bare_server_model = cleaned
+
+        # Prefer structured role path (preserves subdirectory layout over bare filename).
+        model_role = server_cfg.get("model_role")
+        if isinstance(model_role, str):
+            resolved = _path_from_role(model_role)
+            if resolved:
+                return resolved
+
+    bindings = descriptor.get("role_bindings")
+    if isinstance(bindings, Mapping):
+        for role_name in bindings.get("roles") or []:
+            if isinstance(role_name, str):
+                resolved = _path_from_role(role_name)
+                if resolved:
+                    return resolved
+
+    if bare_server_model:
+        return _resolve_abs_model_path(bare_server_model, registry)
+
+    return None
+
+
+def _extract_backend_for_target(
+    descriptor: Mapping[str, Any],
+    server_cfg: Mapping[str, Any] | None,
+) -> str:
+    if isinstance(server_cfg, Mapping):
+        runtime = server_cfg.get("runtime_requirements")
+        binary_dir = runtime.get("binary_dir") if isinstance(runtime, Mapping) else None
+        if binary_dir and "ik_llama.cpp" in str(binary_dir):
+            return "ik-pr1744"
+        explicit = server_cfg.get("backend")
+        if isinstance(explicit, str) and explicit.strip():
+            return normalize_backend_label(explicit)
+    serving = descriptor.get("serving")
+    if isinstance(serving, Mapping):
+        binary = serving.get("binary")
+        if isinstance(binary, str) and binary.strip():
+            return normalize_backend_label(binary)
+    return "llama.cpp"
+
+
+def _extract_device_for_target(
+    descriptor: Mapping[str, Any],
+    server_cfg: Mapping[str, Any] | None,
+    registry: Mapping[str, Any] | None,
+) -> str:
+    if isinstance(server_cfg, Mapping):
+        raw_dev = server_cfg.get("device")
+        if isinstance(raw_dev, str) and raw_dev.strip():
+            return normalize_device_label(raw_dev)
+        model_role = server_cfg.get("model_role")
+        roles_map = registry.get("roles") if isinstance(registry, Mapping) else None
+        if isinstance(model_role, str) and isinstance(roles_map, Mapping):
+            rcfg = roles_map.get(model_role)
+            if isinstance(rcfg, Mapping) and isinstance(rcfg.get("device"), str):
+                return normalize_device_label(rcfg["device"])
+    serving = descriptor.get("serving")
+    if isinstance(serving, Mapping) and isinstance(serving.get("device"), str):
+        return normalize_device_label(serving["device"])
+    return "cpu"
+
+
+def _resolve_sec_art_pin(
+    path: str | None,
+    pins: Mapping[str, Any],
+    ledger: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str, dict[str, str]]:
+    """Reuse SEC-ART launch-time GGUF fingerprint pins without hashing any file on disk."""
+    if not path:
+        return None, "path_missing", {}
+
+    real = os.path.realpath(path)
+    pin = pins.get(real)
+    if pin is None:
+        pin = pins.get(path)
+    if pin is not None:
+        pin_sha = getattr(pin, "sha256", None)
+        pin_shards = getattr(pin, "shard_sha256", None)
+        if isinstance(pin_sha, str) and _SHA64_RE.fullmatch(pin_sha):
+            shards = (
+                {
+                    str(k): str(v)
+                    for k, v in sorted(pin_shards.items())
+                    if isinstance(v, str) and _SHA64_RE.fullmatch(v)
+                }
+                if isinstance(pin_shards, Mapping)
+                else {}
+            )
+            return pin_sha, "sec_art_registry_pin", shards
+
+    if isinstance(ledger, Mapping):
+        entry = ledger.get(real) or ledger.get(path)
+        if isinstance(entry, Mapping):
+            ledger_sha = entry.get("sha256")
+            if isinstance(ledger_sha, str) and _SHA64_RE.fullmatch(ledger_sha):
+                return ledger_sha, "sec_art_ledger_unpinned", {}
+
+    return None, "unpinned", {}
+
+
+def _extract_variant_measured_tps(
+    descriptor: Mapping[str, Any],
+    server_cfg: Mapping[str, Any] | None = None,
+    *,
+    multi_target: bool = False,
+) -> float | None:
+    """Extract measured throughput strictly from existing measurements (never fabricated)."""
+    if isinstance(server_cfg, Mapping):
+        srv_tps = _as_positive_finite_float(server_cfg.get("throughput"))
+        if srv_tps is not None:
+            return srv_tps
+        if multi_target:
+            # Never cross-contaminate measured throughput across distinct backend/device targets.
+            return None
+
+    speed = descriptor.get("speed")
+    if not isinstance(speed, Mapping):
+        return None
+
+    measured = speed.get("measured")
+    if isinstance(measured, list):
+        for entry in measured:
+            if not isinstance(entry, Mapping):
+                continue
+            for key in ("value_tps", "optimized_tps", "baseline_tps"):
+                val = _as_positive_finite_float(entry.get(key))
+                if val is not None:
+                    return val
+
+    for key in ("solo_96t_tps", "quarter_48t_tps", "optimized_tps"):
+        val = _as_positive_finite_float(speed.get(key))
+        if val is not None:
+            return val
+
+    return None
+
+
+def _extract_variant_quality_ref(descriptor: Mapping[str, Any]) -> str | None:
+    """Extract tracked quality evidence reference strictly from existing descriptor fields."""
+    quality = descriptor.get("quality")
+    if not isinstance(quality, Mapping):
+        return None
+
+    explicit_ref = quality.get("quality_ref")
+    if isinstance(explicit_ref, str) and explicit_ref.strip():
+        return explicit_ref.strip()
+
+    measured = quality.get("measured")
+    if isinstance(measured, list):
+        for entry in measured:
+            if not isinstance(entry, Mapping):
+                continue
+            direct_ev = entry.get("evidence")
+            if isinstance(direct_ev, str) and direct_ev.strip():
+                return direct_ev.strip()
+            val = entry.get("value")
+            if isinstance(val, Mapping):
+                nested_ev = val.get("evidence")
+                if isinstance(nested_ev, str) and nested_ev.strip():
+                    return nested_ev.strip()
+
+    suite_vector = quality.get("suite_vector")
+    has_measured_quality = bool(
+        (isinstance(suite_vector, Mapping) and len(suite_vector) > 0)
+        or (isinstance(measured, list) and len(measured) > 0)
+    )
+    if not has_measured_quality:
+        return None
+
+    source = quality.get("source")
+    model_id = descriptor.get("model_id")
+    if isinstance(source, str) and source.strip():
+        if isinstance(model_id, str) and model_id.strip():
+            return f"{source.strip()}#{model_id.strip()}"
+        return source.strip()
+
+    public = quality.get("public")
+    if isinstance(public, Mapping):
+        source_url = public.get("source_url")
+        if isinstance(source_url, str) and source_url.strip():
+            return source_url.strip()
+
+    return None
+
+
+def _build_variants_for_descriptor(
+    descriptor: Mapping[str, Any],
+    *,
+    registry: Mapping[str, Any] | None,
+    pins: Mapping[str, Any],
+    ledger: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    model_id = str(descriptor["model_id"])
+    quant_normalized = normalize_quant_label(
+        str(descriptor["quant"]) if descriptor.get("quant") is not None else None
+    )
+    quality_ref = _extract_variant_quality_ref(descriptor)
+
+    server_mode = registry.get("server_mode") if isinstance(registry, Mapping) else None
+    server_mode_map = server_mode if isinstance(server_mode, Mapping) else {}
+
+    candidate_server_roles: list[str] = []
+    bindings = descriptor.get("role_bindings")
+    if isinstance(bindings, Mapping):
+        for sr in bindings.get("server_roles") or []:
+            if isinstance(sr, str) and sr not in candidate_server_roles:
+                candidate_server_roles.append(sr)
+    serving = descriptor.get("serving")
+    if isinstance(serving, Mapping):
+        primary_sr = serving.get("server_role")
+        if isinstance(primary_sr, str) and primary_sr not in candidate_server_roles:
+            candidate_server_roles.insert(0, primary_sr)
+
+    # Resolve alias_of chains so aliases share their host's physical serving target
+    # instead of fabricating phantom variants.
+    resolved_targets: list[tuple[str, str, str | None, dict[str, Any] | None]] = []
+    seen_target_keys: set[tuple[str, str, str | None]] = set()
+    for sr in candidate_server_roles:
+        _host_role, host_cfg = _resolve_server_chain(sr, server_mode_map)
+        if host_cfg is None:
+            continue
+        backend = _extract_backend_for_target(descriptor, host_cfg)
+        device = _extract_device_for_target(descriptor, host_cfg, registry)
+        path = _extract_path_for_target(descriptor, host_cfg, registry)
+        key = (backend, device, path)
+        if key not in seen_target_keys:
+            seen_target_keys.add(key)
+            resolved_targets.append((backend, device, path, host_cfg))
+
+    if not resolved_targets:
+        backend = _extract_backend_for_target(descriptor, None)
+        device = _extract_device_for_target(descriptor, None, registry)
+        path = _extract_path_for_target(descriptor, None, registry)
+        resolved_targets.append((backend, device, path, None))
+
+    multi_target = len(resolved_targets) > 1
+    backend_device_counts: dict[tuple[str, str], int] = {}
+    for backend, device, _path, _cfg in resolved_targets:
+        backend_device_counts[(backend, device)] = backend_device_counts.get((backend, device), 0) + 1
+
+    variants: list[VariantRecord] = []
+    for idx, (backend, device, path, host_cfg) in enumerate(resolved_targets):
+        disambiguator: str | None = None
+        if backend_device_counts[(backend, device)] > 1:
+            disambiguator = Path(path).stem if path else f"v{idx + 1}"
+        variant_id = make_variant_id(model_id, backend, device, disambiguator=disambiguator)
+        sha256, sha256_provenance, shard_sha256 = _resolve_sec_art_pin(path, pins, ledger)
+        measured_tps = _extract_variant_measured_tps(
+            descriptor, host_cfg, multi_target=multi_target
+        )
+        variants.append(
+            VariantRecord(
+                variant_id=variant_id,
+                backend=backend,
+                device=device,
+                quant_normalized=quant_normalized,
+                path=path,
+                sha256=sha256,
+                sha256_provenance=sha256_provenance,
+                measured_tps=measured_tps,
+                quality_ref=quality_ref,
+                shard_sha256=shard_sha256,
+            )
+        )
+
+    variants.sort(key=lambda item: item.variant_id)
+    return [item.to_dict() for item in variants]
+
+
+def validate_variant_record(
+    variant: Mapping[str, Any],
+    *,
+    model_id: str | None = None,
+    expected_quant: str | None = None,
+) -> list[str]:
+    """Validate a single variant sub-entry against the RTG-VAR-2 schema."""
+    errors: list[str] = []
+    prefix = f"{model_id or '<model>'}"
+    if not isinstance(variant, Mapping):
+        return [f"{prefix}: variant entry must be a mapping"]
+
+    if "role_bindings" in variant:
+        errors.append(
+            f"{prefix}: variant sub-entry must never carry role_bindings "
+            "(role_bindings belong exclusively on the (model, quant) record)"
+        )
+
+    missing = [key for key in VARIANT_REQUIRED_FIELDS if key not in variant]
+    if missing:
+        errors.append(f"{prefix}: variant missing required fields {missing}")
+        return errors
+
+    variant_id = variant.get("variant_id")
+    if not isinstance(variant_id, str) or not variant_id.strip():
+        errors.append(f"{prefix}: variant_id must be a non-empty string")
+    elif model_id and variant_id == model_id:
+        errors.append(f"{prefix}: variant_id {variant_id!r} must not collide with model_id")
+
+    backend = variant.get("backend")
+    if not isinstance(backend, str) or not backend.strip():
+        errors.append(f"{prefix} ({variant_id}): backend must be a non-empty string")
+
+    device = variant.get("device")
+    if not isinstance(device, str) or not device.strip():
+        errors.append(f"{prefix} ({variant_id}): device must be a non-empty string")
+
+    quant_norm = variant.get("quant_normalized")
+    if quant_norm is not None:
+        if not isinstance(quant_norm, str) or not quant_norm.strip():
+            errors.append(f"{prefix} ({variant_id}): quant_normalized must be non-empty str or null")
+        else:
+            canonical = normalize_quant_label(quant_norm)
+            if canonical != quant_norm:
+                errors.append(
+                    f"{prefix} ({variant_id}): quant_normalized {quant_norm!r} is not canonical "
+                    f"(expected {canonical!r})"
+                )
+            if expected_quant is not None and quant_norm != expected_quant:
+                errors.append(
+                    f"{prefix} ({variant_id}): quant_normalized {quant_norm!r} disagrees with "
+                    f"parent model normalized quant {expected_quant!r}"
+                )
+
+    path = variant.get("path")
+    if path is not None and (not isinstance(path, str) or not path.strip()):
+        errors.append(f"{prefix} ({variant_id}): path must be a non-empty string or null")
+
+    sha256 = variant.get("sha256")
+    provenance = variant.get("sha256_provenance")
+    if not isinstance(provenance, str) or provenance not in VALID_SHA256_PROVENANCE:
+        errors.append(
+            f"{prefix} ({variant_id}): sha256_provenance {provenance!r} not in "
+            f"{sorted(VALID_SHA256_PROVENANCE)}"
+        )
+    elif provenance in _PINNED_SHA256_PROVENANCE:
+        if not isinstance(sha256, str) or not _SHA64_RE.fullmatch(sha256):
+            errors.append(
+                f"{prefix} ({variant_id}): sha256_provenance={provenance!r} requires a 64-hex sha256"
+            )
+    else:
+        if sha256 is not None:
+            errors.append(
+                f"{prefix} ({variant_id}): sha256_provenance={provenance!r} must pair with sha256=null"
+            )
+        if provenance == "path_missing" and path is not None:
+            errors.append(
+                f"{prefix} ({variant_id}): sha256_provenance='path_missing' disagrees with non-null path"
+            )
+
+    if "shard_sha256" in variant:
+        shards = variant["shard_sha256"]
+        if not isinstance(shards, Mapping):
+            errors.append(f"{prefix} ({variant_id}): shard_sha256 must be a mapping")
+        else:
+            for shard_name, digest in shards.items():
+                if not isinstance(shard_name, str) or not shard_name.strip():
+                    errors.append(f"{prefix} ({variant_id}): shard_sha256 key must be non-empty str")
+                if not isinstance(digest, str) or not _SHA64_RE.fullmatch(digest):
+                    errors.append(
+                        f"{prefix} ({variant_id}): shard_sha256[{shard_name!r}] is not 64-hex"
+                    )
+
+    measured_tps = variant.get("measured_tps")
+    if measured_tps is not None and _as_positive_finite_float(measured_tps) is None:
+        errors.append(
+            f"{prefix} ({variant_id}): measured_tps must be a positive finite float or null, "
+            f"got {measured_tps!r}"
+        )
+
+    quality_ref = variant.get("quality_ref")
+    if quality_ref is not None and (not isinstance(quality_ref, str) or not quality_ref.strip()):
+        errors.append(f"{prefix} ({variant_id}): quality_ref must be a non-empty string or null")
+
+    return errors
+
+
+def validate_descriptor_variants(
+    descriptors: Mapping[str, Any],
+    *,
+    require_variants: bool = True,
+) -> list[str]:
+    """Validate descriptor v3 variant sub-entries and model-level ``role_bindings`` invariants."""
+    errors: list[str] = []
+    models = descriptors.get("models")
+    if not isinstance(models, list):
+        return ["descriptors.models must be a list"]
+
+    seen_model_ids: set[str] = set()
+    seen_variant_ids: set[str] = set()
+    all_variant_ids: set[str] = set()
+
+    for model in models:
+        if isinstance(model, Mapping):
+            variants = model.get("variants")
+            if isinstance(variants, list):
+                for variant in variants:
+                    if isinstance(variant, Mapping) and isinstance(variant.get("variant_id"), str):
+                        all_variant_ids.add(variant["variant_id"])
+
+    for idx, model in enumerate(models):
+        if not isinstance(model, Mapping):
+            errors.append(f"models[{idx}] must be a mapping")
+            continue
+        model_id = model.get("model_id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            errors.append(f"models[{idx}].model_id must be a non-empty string")
+            continue
+        if model_id in seen_model_ids:
+            errors.append(f"duplicate model_id {model_id!r}")
+        seen_model_ids.add(model_id)
+        if model_id in all_variant_ids or "::" in model_id:
+            errors.append(
+                f"model_id {model_id!r} violates (model, quant) identity invariant (looks like a variant)"
+            )
+
+        bindings = model.get("role_bindings")
+        if not isinstance(bindings, Mapping):
+            errors.append(f"{model_id}: role_bindings must be a mapping")
+        else:
+            bad_keys = sorted(set(bindings) & _FORBIDDEN_ROLE_BINDING_VARIANT_KEYS)
+            if bad_keys:
+                errors.append(
+                    f"{model_id}: role_bindings must resolve through the model, not a variant "
+                    f"(forbidden keys: {bad_keys})"
+                )
+            for list_key in ("roles", "server_roles", "runtime_aliases"):
+                values = bindings.get(list_key)
+                if values is None:
+                    continue
+                if not isinstance(values, list):
+                    errors.append(f"{model_id}: role_bindings.{list_key} must be a list")
+                    continue
+                for val in values:
+                    if not isinstance(val, str) or not val.strip():
+                        errors.append(
+                            f"{model_id}: role_bindings.{list_key} contains invalid entry {val!r}"
+                        )
+                    elif val in all_variant_ids or "::" in val:
+                        errors.append(
+                            f"{model_id}: role_bindings.{list_key} entry {val!r} targets a variant "
+                            "instead of resolving through the (model, quant) model record"
+                        )
+            alias_overrides = bindings.get("alias_overrides")
+            if isinstance(alias_overrides, list):
+                for override in alias_overrides:
+                    if not isinstance(override, Mapping):
+                        continue
+                    for field_key in ("role", "served_by", "ignored_model_id"):
+                        val = override.get(field_key)
+                        if isinstance(val, str) and (val in all_variant_ids or "::" in val):
+                            errors.append(
+                                f"{model_id}: role_bindings.alias_overrides.{field_key} entry "
+                                f"{val!r} targets a variant instead of a model/role"
+                            )
+
+        expected_quant = normalize_quant_label(
+            str(model["quant"]) if model.get("quant") is not None else None
+        )
+        variants = model.get("variants")
+        if variants is None:
+            if require_variants:
+                errors.append(f"{model_id}: missing variants list (must resolve to >= 1 variant)")
+            continue
+        if not isinstance(variants, list):
+            errors.append(f"{model_id}: variants must be a list")
+            continue
+        if require_variants and not variants:
+            errors.append(f"{model_id}: variants list is empty (must resolve to >= 1 variant)")
+            continue
+
+        for variant in variants:
+            errors.extend(
+                validate_variant_record(
+                    variant,
+                    model_id=model_id,
+                    expected_quant=expected_quant,
+                )
+            )
+            if isinstance(variant, Mapping) and isinstance(variant.get("variant_id"), str):
+                vid = variant["variant_id"]
+                if vid in seen_variant_ids:
+                    errors.append(f"{model_id}: duplicate variant_id {vid!r}")
+                seen_variant_ids.add(vid)
+
+    return errors
+
+
+def migrate_descriptors_add_variants(
+    descriptors: Mapping[str, Any],
+    *,
+    lean_registry: Mapping[str, Any] | None = None,
+    lean_registry_path: Path | None = None,
+    ledger_path: Path | None = None,
+    normalize_model_quant: bool = True,
+) -> dict[str, Any]:
+    """Migrate a descriptor v3 mapping in-memory to add validated ``variants`` sub-entries.
+
+    Properties:
+      - Preserves the per-``(model, quant)`` identity invariant and all existing fields.
+      - Resolves every existing ``(model, quant)`` record to ``>= 1`` variant sub-entry.
+      - Reuses SEC-ART launch-time GGUF fingerprint pins (``artifact_integrity.pin_index``)
+        without ever hashing multi-GB GGUF files on disk.
+      - Invents zero measurements (``measured_tps`` and ``quality_ref`` come strictly from
+        existing descriptor/registry evidence or ``None``).
+      - Normalises free-form quant strings deterministically.
+      - Verifies ``role_bindings`` resolve strictly through the ``(model, quant)`` record.
+    """
+    from src.registry.artifact_integrity import load_ledger, pin_index
+
+    registry: Mapping[str, Any] | None = lean_registry
+    if registry is None and lean_registry_path is not None and lean_registry_path.exists():
+        registry = _load_yaml(lean_registry_path)
+
+    pins = pin_index(dict(registry)) if isinstance(registry, Mapping) else {}
+    ledger = load_ledger(ledger_path) if ledger_path is not None else None
+
+    migrated = copy.deepcopy(dict(descriptors))
+    models = migrated.get("models")
+    if not isinstance(models, list):
+        raise DescriptorVariantError(["descriptors.models must be a list"])
+
+    migrated["variant_policy"] = copy.deepcopy(VARIANT_POLICY)
+
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        if normalize_model_quant and model.get("quant") is not None:
+            model["quant"] = normalize_quant_label(str(model["quant"]))
+        model["variants"] = _build_variants_for_descriptor(
+            model,
+            registry=registry,
+            pins=pins,
+            ledger=ledger,
+        )
+
+    errors = validate_descriptor_variants(migrated, require_variants=True)
+    if errors:
+        raise DescriptorVariantError(errors)
+    return migrated
+
+
 def compile_model_descriptors(
     lean_registry_path: Path = DEFAULT_LEAN_REGISTRY,
     research_registry_path: Path | None = DEFAULT_RESEARCH_REGISTRY,
@@ -1267,12 +2135,21 @@ def compile_model_descriptors(
     active_roles: set[str] | None = None,
     allow_incomplete: bool = False,
     host_capabilities_path: Path | None = None,
+    include_variants: bool = False,
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compile one descriptor per canonical model identity.
 
     ``host_capabilities_path`` (RTG-VAR-1, opt-in): when given, the host-capability
     manifest's sha256 and headline facts are recorded under ``host_capabilities`` in the
     metadata. Omitted, the output is byte-identical to before.
+
+    ``include_variants`` (RTG-VAR-2, opt-in): when ``True``, populates validated
+    ``variants`` sub-entries under each ``(model, quant)`` record, reuses SEC-ART
+    GGUF fingerprint pins without re-hashing, and records ``variant_policy``. When
+    ``False`` (default), compiled output stays byte-identical to pre-RTG-VAR-2 so
+    pinned stack-change artifacts remain untouched until an operator stack-change
+    refresh.
 
     The current W2 compiler is intentionally conservative: it derives model identity,
     role bindings, serving, acceleration, and registry-carried quality/speed evidence
@@ -1372,6 +2249,12 @@ def compile_model_descriptors(
         from src.registry.host_capabilities import load_host_capabilities
 
         metadata["host_capabilities"] = load_host_capabilities(host_capabilities_path)
+    if include_variants:
+        metadata = migrate_descriptors_add_variants(
+            metadata,
+            lean_registry=registry,
+            ledger_path=ledger_path,
+        )
     return metadata
 
 
@@ -1382,12 +2265,18 @@ def write_model_descriptors(
     research_registry_path: Path | None = DEFAULT_RESEARCH_REGISTRY,
     active_roles: set[str] | None = None,
     allow_incomplete: bool = False,
+    host_capabilities_path: Path | None = None,
+    include_variants: bool = False,
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     descriptors = compile_model_descriptors(
         lean_registry_path=lean_registry_path,
         research_registry_path=research_registry_path,
         active_roles=active_roles,
         allow_incomplete=allow_incomplete,
+        host_capabilities_path=host_capabilities_path,
+        include_variants=include_variants,
+        ledger_path=ledger_path,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as fh:
@@ -1439,6 +2328,12 @@ def main(argv: list[str] | None = None) -> int:
         help="RTG-VAR-1: record this host-capability manifest (sha256 + headline facts) in the "
         "descriptor metadata. Opt-in; default output is unchanged.",
     )
+    parser.add_argument(
+        "--include-variants",
+        action="store_true",
+        help="RTG-VAR-2: emit validated per-(model, quant) variant sub-entries reusing SEC-ART "
+        "GGUF fingerprint pins. Opt-in; default output is unchanged.",
+    )
     parser.add_argument("--roles", nargs="+", help="Explicit active role list")
     parser.add_argument(
         "--dry-run", action="store_true", help="Print descriptors instead of writing"
@@ -1465,6 +2360,7 @@ def main(argv: list[str] | None = None) -> int:
             active_roles=active_roles,
             allow_incomplete=args.allow_incomplete,
             host_capabilities_path=args.host_capabilities,
+            include_variants=args.include_variants,
         )
     finally:
         # provenance_for() was consulted inside compile; the temp copy is no longer needed.
