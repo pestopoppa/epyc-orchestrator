@@ -26,6 +26,14 @@ from src.repl_environment.types import (
     ExplorationLog,
     REPLConfig,
     ExecutionResult,
+    EgressChannelSpec,
+    KERNEL_EGRESS_CHANNELS,
+    bound_egress_channel,
+    get_egress_channel_spec,
+)
+from src.repl_environment.state import (
+    capture_variable_shape,
+    format_bounded_preview,
 )
 from src.repl_environment.security import ASTSecurityVisitor
 from src.repl_environment.environment import (
@@ -48,6 +56,13 @@ __all__ = [
     "ExplorationLog",
     "REPLConfig",
     "ExecutionResult",
+    "EgressChannelSpec",
+    "KERNEL_EGRESS_CHANNELS",
+    "bound_egress_channel",
+    "get_egress_channel_spec",
+    # Shape & bounded preview (D-h)
+    "capture_variable_shape",
+    "format_bounded_preview",
     # Security
     "ASTSecurityVisitor",
     # Core classes

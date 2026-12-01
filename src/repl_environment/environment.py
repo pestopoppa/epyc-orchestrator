@@ -26,8 +26,16 @@ from src.repl_environment.types import (
     REPLSecurityError,
     REPLDeadline,
     REPLTimeout,
+    TOOL_OUTPUT_START,
+    TOOL_OUTPUT_END,
     wrap_tool_output,
     neutralise_tool_markers,
+)
+from src.repl_environment.egress import (
+    bound_egress_channel,
+    egress_bounds_enabled,
+    final_expr_render_enabled,
+    get_egress_channel_spec,
 )
 from src.repl_environment.parallel_dispatch import (
     _ParallelCall,
@@ -36,7 +44,11 @@ from src.repl_environment.parallel_dispatch import (
     extract_tool_calls,
     execute_parallel_calls,
 )
-from src.repl_environment.security import ASTSecurityVisitor, harden_exception_handlers
+from src.repl_environment.security import (
+    ASTSecurityVisitor,
+    _HandlerHardener,
+    harden_exception_handlers,
+)
 from src.repl_environment.unicode_sanitizer import sanitize_code_unicode
 from src.repl_environment import exception_schema as _exception_schema
 from src import denial_hints as _denial_hints
@@ -838,9 +850,22 @@ class REPLEnvironment(
         content, and records the escaped form so the exact-string strip fallback
         still matches what was emitted.
         """
+        enforce_bounds = egress_bounds_enabled()
         if self._deferred_tool_results:
+            if enforce_bounds:
+                output, _ = bound_egress_channel("tool_output", output)
             return output
         output = neutralise_tool_markers(output)
+        if enforce_bounds:
+            spec = get_egress_channel_spec("tool_output")
+            overhead_chars = len(TOOL_OUTPUT_START) + len(TOOL_OUTPUT_END)
+            overhead_bytes = len((TOOL_OUTPUT_START + TOOL_OUTPUT_END).encode("utf-8"))
+            output, _ = bound_egress_channel(
+                "tool_output",
+                output,
+                max_chars=max(0, spec.max_chars - overhead_chars),
+                max_bytes=max(0, spec.max_bytes - overhead_bytes),
+            )
         self.artifacts.setdefault("_tool_outputs", []).append(output)
         return wrap_tool_output(output)
 
@@ -1021,8 +1046,76 @@ class REPLEnvironment(
         routed through ``_spill_output(..., error=...)`` -> head+tail+peek, no worker."""
         capped = self._bundle_cap_output(text)
         if self._spill_error_preserve_enabled() and len(capped) > self.config.output_cap:
-            return self._spill_output(capped, error=capped)
+            capped = self._spill_output(capped, error=capped)
+        if egress_bounds_enabled():
+            capped, _ = bound_egress_channel("traceback", capped)
         return capped
+
+    def _bound_error(self, text: str) -> str:
+        """Bound an error/traceback string on the 'traceback' channel when egress bounds are active."""
+        if not egress_bounds_enabled():
+            return text
+        bounded, _ = bound_egress_channel("traceback", text)
+        return bounded
+
+    def _should_render_final_expr(self, render_final_expr: bool | None) -> bool:
+        """Return True only when cell final-expression auto-rendering is explicitly opted in."""
+        if render_final_expr is not None:
+            return bool(render_final_expr)
+        if getattr(self.config, "opt_in_final_expr_render", False):
+            return True
+        return final_expr_render_enabled()
+
+    def _exec_cell(self, code: str, *, render_final_expr: bool) -> str:
+        """Execute *code* in ``self._globals``; optionally render a trailing expression value."""
+        if not render_final_expr:
+            exec(harden_exception_handlers(code), self._globals)
+            return ""
+        tree = ast.parse(code, mode="exec")
+        tree = ast.fix_missing_locations(_HandlerHardener().visit(tree))
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            prefix_body = tree.body[:-1]
+            if prefix_body:
+                prefix_mod = ast.Module(body=prefix_body, type_ignores=[])
+                ast.fix_missing_locations(prefix_mod)
+                exec(compile(prefix_mod, "<string>", "exec"), self._globals)
+            tail_expr = ast.Expression(body=tree.body[-1].value)
+            ast.fix_missing_locations(tail_expr)
+            expr_val = eval(compile(tail_expr, "<string>", "eval"), self._globals)
+            if expr_val is not None:
+                from src.repl_environment.redaction import redact_if_enabled
+
+                expr_repr = redact_if_enabled(repr(expr_val))
+                bounded_expr, _ = bound_egress_channel("final_expr_repr", expr_repr)
+                return bounded_expr
+            return ""
+        exec(compile(tree, "<string>", "exec"), self._globals)
+        return ""
+
+    @staticmethod
+    def _format_cell_output(
+        stdout_raw: str,
+        stderr_raw: str,
+        final_expr_out: str,
+        *,
+        egress_bounds: bool,
+    ) -> str:
+        """Combine stdout, optional opt-in final_expr_repr, and stderr with channel bounds."""
+        if egress_bounds:
+            stdout_part, _ = bound_egress_channel("stdout", stdout_raw)
+            stderr_part = bound_egress_channel("stderr", stderr_raw)[0] if stderr_raw else ""
+        else:
+            stdout_part = stdout_raw
+            stderr_part = stderr_raw
+
+        output = stdout_part
+        if final_expr_out:
+            if output and not output.endswith("\n"):
+                output += "\n"
+            output += final_expr_out
+        if stderr_part:
+            output += "\n[STDERR]\n" + stderr_part
+        return output
 
     def _is_error_bearing(self, output: str, error: str | None) -> bool:
         return bool(error) or bool(self._ERROR_MARKER_RE.search(output))
@@ -1221,7 +1314,13 @@ class REPLEnvironment(
         parts.append("--- End Hint ---")
         return "\n".join(parts)
 
-    def _execute_structured(self, code: str, start_time: float) -> ExecutionResult:
+    def _execute_structured(
+        self,
+        code: str,
+        start_time: float,
+        *,
+        render_final_expr: bool | None = None,
+    ) -> ExecutionResult:
         """Execute in structured (React-style) mode: one tool call per turn.
 
         This mode enforces the Thought/Action/Observation pattern:
@@ -1252,7 +1351,7 @@ class REPLEnvironment(
             return ExecutionResult(
                 output="",
                 is_final=False,
-                error=str(e),
+                error=self._bound_error(str(e)),
                 elapsed_seconds=time.perf_counter() - start_time,
             )
 
@@ -1510,15 +1609,20 @@ class REPLEnvironment(
                     pass
 
             try:
+                egress_bounds = egress_bounds_enabled()
+                render_final = self._should_render_final_expr(render_final_expr)
                 with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                    exec(harden_exception_handlers(code), self._globals)
+                    final_expr_out = self._exec_cell(code, render_final_expr=render_final)
                 if _deadline_state["hit"]:
                     # the deadline fired but model code swallowed it: still a timeout
                     raise REPLDeadline(self.timeout_error)
 
-                output = stdout_capture.getvalue()
-                if stderr_capture.getvalue():
-                    output += "\n[STDERR]\n" + stderr_capture.getvalue()
+                output = self._format_cell_output(
+                    stdout_capture.getvalue(),
+                    stderr_capture.getvalue(),
+                    final_expr_out,
+                    egress_bounds=egress_bounds,
+                )
 
                 # Redact credentials before they enter model context
                 from src.repl_environment.redaction import redact_if_enabled
@@ -1531,12 +1635,17 @@ class REPLEnvironment(
                 else:
                     observation = "Observation: [No output]"
 
-                # Spill large output to file with summary
-                observation = self._spill_output(observation)
+                if egress_bounds:
+                    observation, _ = bound_egress_channel("tool_output", observation)
+                else:
+                    # Spill large output to file with summary
+                    observation = self._spill_output(observation)
 
                 # S3a: Append contextual suggestions (feature-gated)
                 _tool_name = tool_calls[0] if tool_calls else ""
                 observation = self._maybe_append_suggestions(_tool_name, observation)
+                if egress_bounds:
+                    observation, _ = bound_egress_channel("tool_output", observation)
 
                 return ExecutionResult(
                     output=observation,
@@ -1551,8 +1660,11 @@ class REPLEnvironment(
                 return self._timeout_result(start_time)
 
             except FinalSignal as e:
+                final_out = stdout_capture.getvalue()
+                if egress_bounds_enabled():
+                    final_out, _ = bound_egress_channel("stdout", final_out)
                 return ExecutionResult(
-                    output=stdout_capture.getvalue(),
+                    output=final_out,
                     is_final=True,
                     final_answer=e.answer,
                     elapsed_seconds=time.perf_counter() - start_time,
@@ -1563,7 +1675,7 @@ class REPLEnvironment(
                 return ExecutionResult(
                     output="",
                     is_final=False,
-                    error=f"SyntaxError: {e}{hint}",
+                    error=self._bound_error(f"SyntaxError: {e}{hint}"),
                     elapsed_seconds=time.perf_counter() - start_time,
                 )
 
@@ -1572,10 +1684,13 @@ class REPLEnvironment(
                     self.mark_timed_out()
                     return self._timeout_result(start_time)
                 hint = self._tool_hint_if_relevant(code, e)
+                err_out = stdout_capture.getvalue()
+                if egress_bounds_enabled():
+                    err_out, _ = bound_egress_channel("stdout", err_out)
                 return ExecutionResult(
-                    output=self._bundle_cap_output(stdout_capture.getvalue()),
+                    output=self._bundle_cap_output(err_out),
                     is_final=False,
-                    error=_exception_schema.format_exception(e, hint=hint),
+                    error=self._bound_error(_exception_schema.format_exception(e, hint=hint)),
                     elapsed_seconds=time.perf_counter() - start_time,
                 )
 
@@ -1793,7 +1908,7 @@ class REPLEnvironment(
             elapsed_seconds=time.perf_counter() - start_time,
         )
 
-    def execute(self, code: str) -> ExecutionResult:
+    def execute(self, code: str, *, render_final_expr: bool | None = None) -> ExecutionResult:
         """Execute model code. Refuses re-entrant calls: a nested ``execute`` would
         reset the outer call's SIGALRM deadline (``signal.alarm(0)`` in its ``finally``)."""
         if getattr(self, "_in_execute", False):
@@ -1818,7 +1933,7 @@ class REPLEnvironment(
         if _hs is not None:
             _hs.begin_cell()
         try:
-            _res = self._execute_impl(code)
+            _res = self._execute_impl(code, render_final_expr=render_final_expr)
             if _hs is not None:  # CM-5: only a cell that succeeded may write handles
                 _hs.rollback() if getattr(_res, "error", None) else _hs.commit()
             return _res
@@ -1829,11 +1944,19 @@ class REPLEnvironment(
         finally:
             self._in_execute = False
 
-    def _execute_impl(self, code: str) -> ExecutionResult:
+    def _execute_impl(
+        self,
+        code: str,
+        *,
+        render_final_expr: bool | None = None,
+    ) -> ExecutionResult:
         """Execute Python code in the sandboxed environment.
 
         Args:
             code: Python code to execute.
+            render_final_expr: Explicit per-call opt-in/out for trailing expression
+                auto-rendering. ``None`` delegates to ``REPLConfig.opt_in_final_expr_render``
+                and ``features().opt_in_final_expr_render`` (both default ``False``).
 
         Returns:
             ExecutionResult with output, is_final flag, and optional error.
@@ -1849,7 +1972,9 @@ class REPLEnvironment(
 
         # Structured mode: React-style one-tool-per-turn execution
         if self._structured_mode:
-            result = self._execute_structured(code, start_time)
+            result = self._execute_structured(
+                code, start_time, render_final_expr=render_final_expr
+            )
             if self._context_bundle is not None:
                 result.output = self._bundle_cap_output(result.output or "")
                 if result.error:
@@ -1868,7 +1993,7 @@ class REPLEnvironment(
             return ExecutionResult(
                 output="",
                 is_final=False,
-                error=str(e),
+                error=self._bound_error(str(e)),
                 elapsed_seconds=time.perf_counter() - start_time,
             )
 
@@ -1903,15 +2028,20 @@ class REPLEnvironment(
                     pass  # Not main thread — skip signal-based timeout
 
             try:
+                egress_bounds = egress_bounds_enabled()
+                render_final = self._should_render_final_expr(render_final_expr)
                 with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-                    exec(harden_exception_handlers(code), self._globals)
+                    final_expr_out = self._exec_cell(code, render_final_expr=render_final)
                 if _deadline_state["hit"]:
                     # the deadline fired but model code swallowed it: still a timeout
                     raise REPLDeadline(self.timeout_error)
 
-                output = stdout_capture.getvalue()
-                if stderr_capture.getvalue():
-                    output += "\n[STDERR]\n" + stderr_capture.getvalue()
+                output = self._format_cell_output(
+                    stdout_capture.getvalue(),
+                    stderr_capture.getvalue(),
+                    final_expr_out,
+                    egress_bounds=egress_bounds,
+                )
 
                 # Redact credentials before they enter model context
                 from src.repl_environment.redaction import redact_if_enabled
@@ -1921,8 +2051,12 @@ class REPLEnvironment(
                 # INF-78 OAB-7: per-turn print cap while a context bundle is attached.
                 output = self._bundle_cap_output(output)
 
-                # Spill large output to file with summary
+                # Spill large output to file with summary (unless egress bounds already
+                # bounded single-channel output, or combined output exceeds config cap).
                 output = self._spill_output(output)
+
+                if egress_bounds and not stderr_capture.getvalue() and not final_expr_out:
+                    output, _ = bound_egress_channel("stdout", output)
 
                 return ExecutionResult(
                     output=output,
@@ -1937,7 +2071,10 @@ class REPLEnvironment(
                 return self._timeout_result(start_time)
 
             except FinalSignal as e:
-                output = self._bundle_cap_output(stdout_capture.getvalue())
+                final_out = stdout_capture.getvalue()
+                if egress_bounds_enabled():
+                    final_out, _ = bound_egress_channel("stdout", final_out)
+                output = self._bundle_cap_output(final_out)
                 return ExecutionResult(
                     output=output,
                     is_final=True,
@@ -1950,7 +2087,7 @@ class REPLEnvironment(
                 return ExecutionResult(
                     output="",
                     is_final=False,
-                    error=f"SyntaxError: {e}{hint}",
+                    error=self._bound_error(f"SyntaxError: {e}{hint}"),
                     elapsed_seconds=time.perf_counter() - start_time,
                 )
 
@@ -1959,11 +2096,14 @@ class REPLEnvironment(
                     self.mark_timed_out()
                     return self._timeout_result(start_time)
                 hint = self._tool_hint_if_relevant(code, e)
+                err_out = stdout_capture.getvalue()
+                if egress_bounds_enabled():
+                    err_out, _ = bound_egress_channel("stdout", err_out)
                 return ExecutionResult(
                     # INF-78 OAB-7: the print cap holds on the error path too -- for the
                     # printed output AND the exception text (`raise ValueError(context[...])`
                     # would otherwise carry a pulled value into the root prompt uncapped).
-                    output=self._bundle_cap_output(stdout_capture.getvalue()),
+                    output=self._bundle_cap_output(err_out),
                     is_final=False,
                     error=self._error_text_for_result(_exception_schema.format_exception(e, hint=hint)),
                     elapsed_seconds=time.perf_counter() - start_time,
@@ -2096,7 +2236,7 @@ class _RestrictedREPLEnvironment(REPLEnvironment):
             llm_primitives=self.llm_primitives,
         )
 
-    def execute(self, code: str) -> ExecutionResult:
+    def execute(self, code: str, *, render_final_expr: bool | None = None) -> ExecutionResult:
         """Execute using RestrictedPython.
 
         Args:
@@ -2113,7 +2253,7 @@ class _RestrictedREPLEnvironment(REPLEnvironment):
         from src.repl_environment import child_lane as _child_lane
 
         if _child_lane.enabled():  # D-RI-CONTAIN-T2: the contained lane has its own gates
-            return REPLEnvironment.execute(self, code)
+            return REPLEnvironment.execute(self, code, render_final_expr=render_final_expr)
 
         # Use the restricted executor
         result = self._restricted_executor.execute(code)
@@ -2130,11 +2270,18 @@ class _RestrictedREPLEnvironment(REPLEnvironment):
 
             output = redact_if_enabled(output)
 
+        error = result.error
+        if egress_bounds_enabled():
+            if output:
+                output, _ = bound_egress_channel("stdout", output)
+            if error:
+                error, _ = bound_egress_channel("traceback", error)
+
         # Convert to our ExecutionResult type
         return ExecutionResult(
             output=output,
             is_final=result.is_final,
             final_answer=result.final_answer,
-            error=result.error,
+            error=error,
             elapsed_seconds=result.elapsed_seconds,
         )

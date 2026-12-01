@@ -6,6 +6,12 @@ from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING
 
 from src.config import _registry_timeout
+from src.repl_environment.egress import (  # noqa: F401
+    EgressChannelSpec,
+    KERNEL_EGRESS_CHANNELS,
+    bound_egress_channel,
+    get_egress_channel_spec,
+)
 
 if TYPE_CHECKING:
     pass
@@ -329,6 +335,8 @@ class REPLConfig:
     # When True, enforces single tool call per execute() and returns observation.
     # Replaces separate React mode with unified REPL that can operate in structured fashion.
     structured_mode: bool = False
+    # D-i: opt-in auto-rendering of a cell's final expression value (default False).
+    opt_in_final_expr_render: bool = False
     allowed_builtins: frozenset[str] = field(
         default_factory=lambda: frozenset(
             {

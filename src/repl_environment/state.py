@@ -5,13 +5,19 @@ Provides mixin with: get_state, exploration log access, checkpoint, restore, res
 
 from __future__ import annotations
 
+import collections
+import collections.abc
+import inspect
+import itertools
 import json
 import logging
+import pickle
 import time
 import types
 from typing import Any, TYPE_CHECKING
 
 from src.repl_environment import safe_pickle
+from src.repl_environment.egress import bound_egress_channel, egress_bounds_enabled
 from src.repl_environment.types import ExplorationEvent, ExplorationLog, REPLTimeout
 
 if TYPE_CHECKING:
@@ -31,6 +37,222 @@ def _is_json_serializable(value: Any) -> bool:
         return True
     except (TypeError, ValueError, OverflowError):
         return False
+
+
+def _safe_repr(value: Any, max_chars: int = 240) -> str:
+    """Best-effort bounded repr() that never raises on hostile objects."""
+    try:
+        text = repr(value)
+    except Exception as exc:
+        return f"<unrepresentable {type(value).__name__}: {type(exc).__name__}>"
+    if len(text) > max_chars:
+        return text[:max_chars] + "..."
+    return text
+
+
+def _is_picklable(value: Any) -> bool:
+    """Return True if *value* can be serialized via standard pickle without raising."""
+    try:
+        pickle.dumps(value, protocol=safe_pickle.PICKLE_PROTOCOL)
+        return True
+    except Exception:
+        return False
+
+
+def capture_variable_shape(val: Any) -> dict[str, Any]:
+    """D-h: capture truthful shape/length/picklability metadata for any REPL variable.
+
+    Never consumes generators or iterators, never fabricates a length, and safely
+    handles un-picklable objects (locks, open file handles, lambdas/closures).
+    """
+    type_name = type(val).__name__
+    is_type_obj = isinstance(val, type)
+    is_iterator = inspect.isgenerator(val) or isinstance(val, collections.abc.Iterator)
+
+    true_len: int | None = None
+    if not is_type_obj and hasattr(val, "__len__"):
+        try:
+            raw_len = len(val)
+            if isinstance(raw_len, int) and not isinstance(raw_len, bool):
+                true_len = int(raw_len)
+        except Exception:
+            true_len = None
+
+    shape_val: list[int] | None = None
+    if not is_type_obj:
+        try:
+            raw_shape = getattr(val, "shape", None)
+        except Exception:
+            raw_shape = None
+        if raw_shape is not None and not callable(raw_shape) and isinstance(raw_shape, (tuple, list)):
+            try:
+                shape_val = [int(d) for d in raw_shape]
+            except Exception:
+                shape_val = None
+
+    ndim_val: int | None = None
+    if not is_type_obj:
+        try:
+            raw_ndim = getattr(val, "ndim", None)
+        except Exception:
+            raw_ndim = None
+        if isinstance(raw_ndim, int) and not isinstance(raw_ndim, bool):
+            ndim_val = int(raw_ndim)
+        elif shape_val is not None:
+            ndim_val = len(shape_val)
+
+    dtype_val: str | None = None
+    if not is_type_obj:
+        try:
+            raw_dtype = getattr(val, "dtype", None)
+        except Exception:
+            raw_dtype = None
+        if raw_dtype is not None and not callable(raw_dtype):
+            try:
+                dtype_val = str(raw_dtype)[:64]
+            except Exception:
+                dtype_val = None
+
+    keys_count: int | None = None
+    if not is_type_obj and isinstance(val, collections.abc.Mapping):
+        keys_count = true_len
+
+    picklable = _is_picklable(val)
+
+    if shape_val is not None:
+        summary_parts = [f"shape={tuple(shape_val)}"]
+        if ndim_val is not None:
+            summary_parts.append(f"ndim={ndim_val}")
+        if dtype_val is not None:
+            summary_parts.append(f"dtype={dtype_val}")
+        size_summary = ", ".join(summary_parts)
+    elif keys_count is not None:
+        size_summary = f"keys={keys_count}"
+    elif true_len is not None:
+        size_summary = f"len={true_len}"
+    elif is_iterator:
+        size_summary = "unbounded/lazy iterator (len unknown)"
+    elif val is None or isinstance(val, (bool, int, float, complex)):
+        size_summary = "scalar"
+    elif callable(val):
+        size_summary = "callable (un-sized)"
+    else:
+        size_summary = "un-sized" if picklable else "un-sized (unpicklable)"
+
+    return {
+        "type": type_name,
+        "len": true_len,
+        "shape": shape_val,
+        "ndim": ndim_val,
+        "dtype": dtype_val,
+        "keys_count": keys_count,
+        "picklable": picklable,
+        "size_summary": size_summary,
+    }
+
+
+def format_bounded_preview(name: str, val: Any, k: int = 3) -> str:
+    """D-h / D-RI-PREVIEW-1: render a variable with true length/shape and head/tail slices.
+
+    For sequences of length ``N > 2*k``, produces::
+
+        name = type(len=N, first k: [...], last k: [...])
+
+    preserving both the exact length ``N`` and tail items so downstream consumers
+    never infer a whole-collection rule from only the leading slice.
+    """
+    k = max(1, int(k))
+    info = capture_variable_shape(val)
+    t = info["type"]
+
+    if inspect.isgenerator(val) or isinstance(val, collections.abc.Iterator):
+        return f"{name} = {t}(len=unknown, {info['size_summary']}, picklable={info['picklable']})"
+
+    if info["shape"] is not None:
+        parts = [f"shape={tuple(info['shape'])}"]
+        if info["ndim"] is not None:
+            parts.append(f"ndim={info['ndim']}")
+        if info["dtype"] is not None:
+            parts.append(f"dtype={info['dtype']}")
+        n = info["len"]
+        if n is not None:
+            parts.append(f"len={n}")
+            try:
+                if 0 < n <= 2 * k:
+                    items = val.tolist() if hasattr(val, "tolist") else list(val)
+                    parts.append(f"items={_safe_repr(items, max_chars=240)}")
+                elif n > 2 * k:
+                    head = val[:k]
+                    tail = val[-k:]
+                    head_obj = head.tolist() if hasattr(head, "tolist") else head
+                    tail_obj = tail.tolist() if hasattr(tail, "tolist") else tail
+                    parts.append(f"first {k}: {_safe_repr(head_obj, max_chars=180)}")
+                    parts.append(f"last {k}: {_safe_repr(tail_obj, max_chars=180)}")
+            except Exception:
+                pass
+        return f"{name} = {t}({', '.join(parts)})"
+
+    if isinstance(val, collections.abc.Mapping):
+        n = len(val)
+        if n == 0:
+            return f"{name} = {t}(len=0, {{}})"
+        if n <= 2 * k:
+            items = dict(itertools.islice(val.items(), n))
+            return f"{name} = {t}(len={n}, {_safe_repr(items, max_chars=480)})"
+        head = list(itertools.islice(val.items(), k))
+        tail = list(collections.deque(val.items(), maxlen=k))
+        return (
+            f"{name} = {t}(len={n}, first {k}: {_safe_repr(head, max_chars=480)}, "
+            f"last {k}: {_safe_repr(tail, max_chars=480)})"
+        )
+
+    if isinstance(val, (set, frozenset)):
+        n = len(val)
+        if n == 0:
+            return f"{name} = {t}(len=0, {t}())"
+        if n <= 2 * k:
+            return f"{name} = {t}(len={n}, {_safe_repr(list(val), max_chars=480)})"
+        head = list(itertools.islice(val, k))
+        tail = list(collections.deque(val, maxlen=k))
+        return (
+            f"{name} = {t}(len={n}, first {k}: {_safe_repr(head, max_chars=480)}, "
+            f"last {k}: {_safe_repr(tail, max_chars=480)})"
+        )
+
+    if isinstance(val, (str, bytes, bytearray)):
+        n = len(val)
+        slice_k = max(16, k * 12)
+        if n <= slice_k * 2:
+            return f"{name} = {t}(len={n}, {val!r})"
+        return (
+            f"{name} = {t}(len={n}, first {slice_k}: {val[:slice_k]!r}, "
+            f"last {slice_k}: {val[-slice_k:]!r})"
+        )
+
+    if isinstance(val, (list, tuple, range)) or (
+        isinstance(val, collections.abc.Sequence) and not isinstance(val, (str, bytes, bytearray))
+    ):
+        n = len(val)
+        if n == 0:
+            return f"{name} = {t}(len=0, [])"
+        if n <= 2 * k:
+            return f"{name} = {t}(len={n}, {_safe_repr(list(val), max_chars=480)})"
+        if isinstance(val, range):
+            head = [val[i] for i in range(k)]
+            tail = [val[i] for i in range(n - k, n)]
+        else:
+            head = list(val[:k])
+            tail = list(val[-k:])
+        head_r = repr(head) if len(repr(head)) <= 2000 else _safe_repr(head, max_chars=480)
+        tail_r = repr(tail) if len(repr(tail)) <= 2000 else _safe_repr(tail, max_chars=480)
+        return f"{name} = {t}(len={n}, first {k}: {head_r}, last {k}: {tail_r})"
+
+    preview = _safe_repr(val, max_chars=80)
+    if info["len"] is not None:
+        return f"{name} = {t}(len={info['len']}, picklable={info['picklable']}, {preview})"
+    if not info["picklable"]:
+        return f"{name} = {t}({info['size_summary']}, picklable=False, {preview})"
+    return f"{name} = {t}({preview})"
 
 
 class _StateMixin:
@@ -58,12 +280,33 @@ class _StateMixin:
         _build_globals: Callable[[], dict] — method to rebuild globals dict
     """
 
+    def get_namespace_shapes(self) -> dict[str, dict[str, Any]]:
+        """Capture shape/length/picklability metadata for all user-defined globals.
+
+        Covers every user variable in ``self._globals`` including un-picklable objects
+        (locks, open file handles, generators, lambdas/closures).
+        """
+        globals_dict = getattr(self, "_globals", {})
+        builtin_keys = getattr(self, "_builtin_global_keys", frozenset())
+        shapes: dict[str, dict[str, Any]] = {}
+        for key, value in globals_dict.items():
+            if key in builtin_keys or key.startswith("_"):
+                continue
+            shapes[key] = capture_variable_shape(value)
+        return shapes
+
     def get_state(self) -> str:
         """Get a summary of current REPL state for the Root LM.
 
         Returns:
             String describing available variables and artifacts.
         """
+        from src.features import features as _get_features
+
+        _feat = _get_features()
+        use_bounded_preview = bool(getattr(_feat, "repl_bounded_preview", False))
+        enforce_egress_bounds = egress_bounds_enabled()
+
         deferred_mode = bool(getattr(self, "_deferred_tool_results", False))
         artifact_keys = list(self.artifacts.keys()) if self.artifacts else []
         if deferred_mode and "_tool_outputs" in artifact_keys:
@@ -83,19 +326,26 @@ class _StateMixin:
             f"artifacts: {artifact_keys if artifact_keys else '{}'}",
         ]
         if getattr(self, "_provisional_answers", None):
-            from src.features import features as _get_features
-
-            if getattr(_get_features(), "provisional_answer", False) is True:
+            if getattr(_feat, "provisional_answer", False) is True:
                 state_lines.append(f"provisional_answers: {len(self._provisional_answers)} recorded")
 
-        # Show artifact previews
+        # Show artifact previews (bounded on channel 'artifact_summary' when egress bounds enabled)
+        artifact_lines: list[str] = []
         for key, value in self.artifacts.items():
             if deferred_mode and key == "_tool_outputs":
                 continue
             preview = str(value)[:100]
             if len(str(value)) > 100:
                 preview += "..."
-            state_lines.append(f"  artifacts['{key}']: {preview}")
+            artifact_lines.append(f"  artifacts['{key}']: {preview}")
+        if artifact_lines:
+            if enforce_egress_bounds:
+                bounded_artifacts, _ = bound_egress_channel(
+                    "artifact_summary", "\n".join(artifact_lines)
+                )
+                state_lines.append(bounded_artifacts)
+            else:
+                state_lines.extend(artifact_lines)
 
         # Show user-defined variables that persist across turns.
         globals_dict = getattr(self, "_globals", {})
@@ -104,11 +354,14 @@ class _StateMixin:
         for key, value in globals_dict.items():
             if key in builtin_keys or key.startswith("_"):
                 continue
-            type_name = type(value).__name__
-            preview = repr(value)
-            if len(preview) > 80:
-                preview = preview[:80] + "..."
-            user_vars.append(f"  {key} ({type_name}) = {preview}")
+            if use_bounded_preview:
+                user_vars.append(f"  {format_bounded_preview(key, value)}")
+            else:
+                type_name = type(value).__name__
+                preview = repr(value)
+                if len(preview) > 80:
+                    preview = preview[:80] + "..."
+                user_vars.append(f"  {key} ({type_name}) = {preview}")
 
         if bundle is not None:
             # INF-78 OAB-7: a variable's repr preview is the second route (after print)
@@ -139,7 +392,10 @@ class _StateMixin:
             state_lines.append("")
             state_lines.append(self._research_context.render())
 
-        return "\n".join(state_lines)
+        rendered = "\n".join(state_lines)
+        if enforce_egress_bounds:
+            rendered, _ = bound_egress_channel("state_summary", rendered)
+        return rendered
 
     # ---- curation layer (D-d) ----
 
@@ -471,14 +727,17 @@ class _StateMixin:
 
         curated = self.get_curated()
 
-        def _lineage(value: Any, tier: str, key: str) -> dict[str, Any]:
+        def _lineage(value: Any, tier: str, key: str, *, skip_reason: str | None = None) -> dict[str, Any]:
             entry = {
                 "role": getattr(self, "role", "unknown"),
                 "saved_at_execution_count": self._execution_count,
                 "saved_at_ts": time.time(),
                 "value_type": type(value).__name__,
                 "tier": tier,
+                "shape": capture_variable_shape(value),
             }
+            if skip_reason is not None:
+                entry["skip_reason"] = skip_reason
             if key in curated:
                 entry["curated"] = True
                 if curated[key]:
@@ -499,8 +758,12 @@ class _StateMixin:
                 pickled_globals[key] = safe_pickle.dumps(value)
                 variable_lineage[key] = _lineage(value, "pickle", key)
             except Exception as e:
+                reason = str(e)[:200]
                 skipped_user_globals.append(key)
-                skip_reasons[key] = str(e)[:200]
+                skip_reasons[key] = reason
+                # D-h: still record shape + lineage for un-picklable/skipped variables
+                # so namespace digests never omit them or lie about their shape.
+                variable_lineage[key] = _lineage(value, "skipped", key, skip_reason=reason)
 
         curated_lost = [k for k in skipped_user_globals if k in curated]
         if curated_lost:

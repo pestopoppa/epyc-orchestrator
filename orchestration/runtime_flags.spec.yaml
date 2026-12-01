@@ -118,6 +118,7 @@ flags:
   monty_repl: baseline
   observed_dependency_logging: baseline
   openai_compat: baseline
+  opt_in_final_expr_render: baseline
   output_formalizer: baseline
   output_spill_to_file: baseline
   parallel_execution: baseline
@@ -140,10 +141,12 @@ flags:
   reasoning_runaway_retry: baseline
   repl: baseline
   repl_answer_force: baseline
+  repl_bounded_preview: baseline
   repl_child_lane: baseline
   repl_classify: baseline
   repl_compaction: baseline
   repl_embedding_pool: baseline
+  repl_explicit_egress_bounds: baseline
   repl_explicit_final: baseline
   repl_explicit_final_strict: baseline
   repl_handles: baseline
