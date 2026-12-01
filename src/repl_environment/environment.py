@@ -851,6 +851,15 @@ class REPLEnvironment(
         still matches what was emitted.
         """
         enforce_bounds = egress_bounds_enabled()
+        from src.security.datafilter_sanitizer import (
+            is_enabled as _df_enabled,
+            shadow_inspect_tool_output as _df_shadow_inspect,
+        )
+
+        if _df_enabled():
+            _df_tel = _df_shadow_inspect(output)
+            if _df_tel is not None and isinstance(getattr(self, "artifacts", None), dict):
+                self.artifacts.setdefault("_datafilter_audit", []).append(_df_tel.to_dict())
         if self._deferred_tool_results:
             if enforce_bounds:
                 output, _ = bound_egress_channel("tool_output", output)

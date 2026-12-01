@@ -569,6 +569,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # ceiling, fail-closed on unknown usage, explicit token_budget metadata). Default OFF in
     # test and prod; off = 100% unchanged legacy turn-count mapping & 1024-token REPL calls.
     FeatureSpec("explicit_repl_max_tokens_contract", False, False, "EXPLICIT_REPL_MAX_TOKENS_CONTRACT", "HS-OD-4: enforce request.max_tokens as cumulative model-generation budget in default text REPL mode with explicit contract metadata (default off)", env_on="1", env_off="0"),
+    # DATAFILTER-8B-PREP (2026-12-01): DataFilter-8B short-instruction extractor +
+    # Llama-3.1 special-token round-trip guard running in shadow mode in front of the
+    # orchestrator tool-output path (src/security/datafilter_sanitizer.py).
+    # Default OFF in test and prod; off = zero-overhead no-op.
+    FeatureSpec("datafilter_tool_sanitizer", False, False, "DATAFILTER_TOOL_SANITIZER", "DATAFILTER-8B-PREP: DataFilter-8B short-instruction extractor + Llama-3.1 special-token round-trip guard running in shadow mode in front of the orchestrator tool-output path (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1167,6 +1172,7 @@ class Features:
     opt_in_final_expr_render: bool = False  # D-i: opt-in auto-rendering of REPL cell final expression (default off)
     dar4_bilinear_predictor: bool = False  # DAR-4: descriptor-conditioned bilinear Q(prompt, model) predictor (default off)
     explicit_repl_max_tokens_contract: bool = False  # HS-OD-4: cumulative request.max_tokens budget + explicit metadata in default text REPL mode (default off)
+    datafilter_tool_sanitizer: bool = False  # DATAFILTER-8B-PREP: shadow-mode DataFilter-8B tool-output sanitizer (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

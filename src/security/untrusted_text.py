@@ -67,6 +67,10 @@ def sanitize_tool_text(text: str, cap: int | None = None) -> str:
     if cap is not None and len(text) > cap:
         text = text[:cap]
         truncated = True
+    from src.security.datafilter_sanitizer import shadow_inspect_tool_output
+
+    # Shadow-only DataFilter-8B inspection (default off; zero mutation of text).
+    shadow_inspect_tool_output(text)
     text = text.replace("```", "`" + ZWSP + "`" + ZWSP + "`")
     text = text.replace(UNTRUSTED_OPEN, "<<" + ZWSP + "<UNTRUSTED_TOOL_DATA")
     text = text.replace(UNTRUSTED_CLOSE, "UNTRUSTED_TOOL_DATA>" + ZWSP + ">>")
