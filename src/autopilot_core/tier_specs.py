@@ -180,6 +180,17 @@ def _nested(row: dict, *path: str) -> Any:
     return current
 
 
+def _positive_count(value: Any) -> int:
+    """Return ``value`` as a positive int, or 0 for malformed/non-positive input."""
+    if isinstance(value, bool):
+        return 0
+    try:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if n > 0 else 0
+
+
 def _task_rate_inputs_from_row(row: dict) -> tuple[float, float]:
     eval_details = row.get("eval_details") or {}
     completed = (
@@ -198,7 +209,7 @@ def _task_rate_inputs_from_row(row: dict) -> tuple[float, float]:
     if not n_questions:
         counts = _nested(eval_details, "details", "per_suite_counts")
         if isinstance(counts, dict):
-            n_questions = sum(int(v) for v in counts.values() if int(v) > 0)
+            n_questions = sum(n for n in map(_positive_count, counts.values()) if n)
     eval_wall_s = (
         row.get("eval_wall_s")
         or eval_details.get("eval_wall_s")

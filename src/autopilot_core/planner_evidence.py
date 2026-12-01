@@ -15,6 +15,7 @@ from statistics import median
 from typing import Any
 
 from src.autopilot_core.action_identity import config_fingerprint_from_row
+from src.autopilot_core.measurement_guards import is_quality_admissible
 from src.autopilot_core.sequential_verdict import (
     DEFAULT_POLICY,
     rebuild_candidate_view,
@@ -383,7 +384,7 @@ def _question_outcome_map(row: Mapping[str, Any]) -> dict[str, bool]:
     outcomes: dict[str, bool] = {}
     for item in _question_results(row):
         qid = str(item.get("qid") or item.get("question_id") or "").strip()
-        if not qid:
+        if not qid or not is_quality_admissible(item.get("disposition")):
             continue
         outcomes[qid] = bool(item.get("correct"))
     return outcomes

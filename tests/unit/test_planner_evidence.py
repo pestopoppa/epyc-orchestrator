@@ -653,3 +653,20 @@ def test_dataclass_rows_are_normalized_at_boundary() -> None:
 
     assert "vector_trials=1 candidates=1" in text
     assert "trials=[40]" in text
+
+
+def test_question_diff_note_ignores_infra_failed_rows() -> None:
+    """B5-06: an infra-failed answer is not a lost correct answer."""
+    from src.autopilot_core.planner_evidence import _question_diff_note
+
+    prev = _row(1, question_results=[{"qid": "q1", "correct": True}, {"qid": "q2", "correct": True}])
+    latest = _row(
+        2,
+        question_results=[
+            {"qid": "q1", "correct": False, "disposition": "infra_failed"},
+            {"qid": "q2", "correct": True},
+        ],
+    )
+    note = _question_diff_note([prev, latest])
+    assert "-correct=0" in note
+    assert "overlap=1" in note

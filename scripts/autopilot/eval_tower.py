@@ -4214,6 +4214,18 @@ def screen_paired_arms(
             wa_lo, wa_hi = wilson_interval(a_correct, len(shared), z=z)
             wb_lo, wb_hi = wilson_interval(b_correct, len(shared), z=z)
             p = result.p_value_two_sided
+            pair_verdict = apply_rerun_noise_rule(
+                mcnemar_verdict(
+                    result.a_correct_b_wrong,
+                    result.a_wrong_b_correct,
+                    alpha=alpha,
+                    exact_max_discordant=mcnemar_exact_max_discordant,
+                ),
+                b=result.a_correct_b_wrong,
+                c=result.a_wrong_b_correct,
+                n_pairs=result.shared_qids,
+                rerun=rerun_flip,
+            )
             pairs.append(
                 {
                     "arm_a": arm_a["label"],
@@ -4232,24 +4244,15 @@ def screen_paired_arms(
                     "wilson_a": [round(wa_lo, 6), round(wa_hi, 6)],
                     "wilson_b": [round(wb_lo, 6), round(wb_hi, 6)],
                     # Screening signals for a grounded verdict:
-                    "significant": (p < alpha),
+                    # B2-M2: derived from the gating verdict (not the exact p) so the two
+                    # signals cannot disagree near alpha.
+                    "significant": pair_verdict.get("verdict") != "indistinguishable",
                     "wilson_ci_overlap": not (wa_hi < wb_lo or wb_hi < wa_lo),
                     # PROMOTED gating surface: an explicit McNemar verdict
                     # (indistinguishable / a_better / b_better) with p (and z on
                     # the normal branch), discordant count, and method. This is
                     # what downstream keep/prefer decisions read.
-                    "verdict": apply_rerun_noise_rule(
-                        mcnemar_verdict(
-                            result.a_correct_b_wrong,
-                            result.a_wrong_b_correct,
-                            alpha=alpha,
-                            exact_max_discordant=mcnemar_exact_max_discordant,
-                        ),
-                        b=result.a_correct_b_wrong,
-                        c=result.a_wrong_b_correct,
-                        n_pairs=result.shared_qids,
-                        rerun=rerun_flip,
-                    ),
+                    "verdict": pair_verdict,
                 }
             )
 

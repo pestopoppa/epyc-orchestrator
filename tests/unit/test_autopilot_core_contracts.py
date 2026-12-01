@@ -408,3 +408,18 @@ def test_reconstruction_counts_rows_dropped_for_unmeasured_objectives() -> None:
     assert archive is not None
     assert archive["exclusions"]["unmeasured_objectives"] == {"count": 2, "max_trial_id": 4}
     assert {e["trial_id"] for e in archive["all_entries"]} == {1, 3}
+
+
+import pytest as _pytest_b507
+
+
+@_pytest_b507.mark.parametrize("bad", [None, "n/a", True, -1])
+def test_task_rate_tolerates_malformed_per_suite_counts(bad) -> None:
+    """B5-07: one malformed per_suite_counts value must not raise."""
+    from src.autopilot_core.tier_specs import task_rate_qph_from_row
+
+    row = {
+        "eval_wall_s": 100,
+        "eval_details": {"details": {"per_suite_counts": {"math": 10, "code": bad}}},
+    }
+    assert task_rate_qph_from_row(row) == 10 / (100 / 3600.0)

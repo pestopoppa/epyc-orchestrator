@@ -336,3 +336,13 @@ def test_screen_with_verdict_round_trips_through_json() -> None:
 
     out = screen_paired_arms([_arm("A", ARM_A), _arm("B", ARM_B)])
     assert json.loads(json.dumps(out)) == out
+
+
+@pytest.mark.parametrize("b,c", [(15, 29), (25, 42), (37, 57)])
+def test_significant_agrees_with_gating_verdict_near_alpha(b: int, c: int) -> None:
+    """B2-M2: 'significant' follows the verdict, not the exact p, near alpha."""
+    a_out = {f"q{i}": i < b for i in range(b + c)}
+    b_out = {f"q{i}": i >= b for i in range(b + c)}
+    out = screen_paired_arms([_arm("A", a_out), _arm("B", b_out)])
+    pair = out["pairs"][0]
+    assert pair["significant"] == (pair["verdict"]["verdict"] != "indistinguishable")
