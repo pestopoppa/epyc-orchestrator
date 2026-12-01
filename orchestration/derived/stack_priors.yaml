@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-11-24T20:37:54Z'
+compiled_at: '2026-12-01T23:27:25Z'
 status: compiled
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: a1b38496c3d9878d798302216b698634e187d815c11c58e03302681054ecca1d
-    repo_commit: 9de4356f
+    sha256: e3939978d98a684eda205a75fd001e1f46fb3a4979768452927df879178c4228
+    repo_commit: fa00c687
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: 0940e9dba3876b672968bd1843be0a9868edf1de23f192671905fc851b9c75c2
-    repo_commit: 9de4356f
+    sha256: d10815f6a8b770702e0e9da1706d8817372a0b3119a4e247423586a73e3269e0
+    repo_commit: fa00c687
   stack_manifest:
     path: scripts/server/stack_manifest.py
-    sha256: 8329d81f8a7435f0e1cfce1e3a32e4a8635d0e80bc92fcf21100fd2e813b9143
-    repo_commit: 9de4356f
+    sha256: f7f47cbc4bea3594ce1d258a0eac37e6eb633037a526fe8eb061586197ee4ca5
+    repo_commit: fa00c687
   stack_numa:
     path: scripts/server/stack_numa.py
-    sha256: edfdb41035ec638d3eab60631024ebece56a5e2d9b577851bf02e05a446e0c32
-    repo_commit: 9de4356f
+    sha256: a8f988585eae89d4a5352bc22bef52448da9b54f3d6d156e92103436340581e0
+    repo_commit: fa00c687
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 8ebd0f7e92b5d27b252211bf7e7c912775711db9f0ee8701c908ba96712b4583
-    repo_commit: 9de4356f
+    repo_commit: fa00c687
   stack_topology:
     path: orchestration/stack_topology.yaml
-    sha256: 17798233b89efd1ed966a0245d647413f8994ce98829525381a0e84b39962b65
-    repo_commit: 9de4356f
+    sha256: b97a23da2686c736605ce0f1c2cf40e791f5ceefb0f47b509806a7d1a76b93fb
+    repo_commit: fa00c687
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
-    sha256: b23445a0ecc5190ee3c248ce55fe9c5f95b2b6a4ea2616090f8cddf137a8cba1
-    repo_commit: 9de4356f
+    sha256: dea4bbe1c0b45094bf9a417a1f3126a649eb9bf661f7800d9a2f380fb15ef5c2
+    repo_commit: fa00c687
   stack_paths:
     path: scripts/server/stack_paths.py
-    sha256: 85291c79110d3ab7683b0acbffb9158f320c138ad61f8acbdde269ee7a47abd5
-    repo_commit: 9de4356f
+    sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
+    repo_commit: fa00c687
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: 9de4356f
+    repo_commit: fa00c687
 roles:
   architect_critic:
     role: architect_critic
@@ -104,6 +104,7 @@ roles:
       - 8083
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 393216
       binary: llama.cpp
       binary_dir: null
@@ -335,6 +336,7 @@ roles:
       - 8074
       slots: 1
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -520,6 +522,7 @@ roles:
       - 8083
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 393216
       binary: llama.cpp
       binary_dir: null
@@ -753,6 +756,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -907,6 +911,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -971,6 +976,7 @@ roles:
       - 8083
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 393216
       binary: llama.cpp
       binary_dir: null
@@ -1204,6 +1210,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
       binary_dir: null
@@ -1283,6 +1290,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -1347,6 +1355,7 @@ roles:
       - 8083
       slots: 1
       tier: hot
+      default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
       binary_dir: null
@@ -1516,6 +1525,7 @@ roles:
       - 8074
       slots: 1
       tier: hot
+      default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
       binary_dir: null
@@ -1645,6 +1655,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -1785,6 +1796,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -1849,6 +1861,7 @@ roles:
       - 8086
       slots: 1
       tier: warm
+      default_launch: false
       effective_context_tokens: 65536
       binary: llama.cpp
       binary_dir: null
@@ -2044,218 +2057,15 @@ roles:
     display_name: Qwen3.6-35B-A3B-MTP-Q8_0
     serving:
       endpoint: http://localhost:8070
-      server_role: worker
-      binding: server_mode.direct
-      ports:
-      - 8070
-      - 8080
-      - 8180
-      slots: 4
-      tier: hot
-      effective_context_tokens: 262144
-      binary: llama.cpp
-      binary_dir: null
-      numa_policy: 2x48t_half_instances
-      shared_mmap: true
-      launch:
-        entries:
-        - port: 8070
-          primary_role: frontdoor
-          mode: default
-          alias: true
-          numa_instance: 0
-          cpu_shape_class: full
-          slots: 4
-        primary_roles:
-        - frontdoor
-        modes:
-        - default
-        requirements:
-          model_path: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
-          draft_model_path: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
-        runtime:
-          binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/cpu-20260921-ffc1bac82/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20260921-ffc1bac82/bin
-          ld_library_path: []
-          env_policy: canonical
-          kmp_blocktime: null
-          cache:
-            context_tokens: 262144
-            slots: 4
-            slots_by_port:
-              8070: 4
-              8080: 4
-              8180: 4
-            ubatch: 2048
-            kv_type_k: q8_0
-            kv_type_v: q8_0
-            kv_hadamard: false
-            kv_unified: null
-            draft_kv_type_k: null
-            draft_kv_type_v: null
-            no_mmap: false
-            mlock: true
-            slot_save_path: /mnt/raid0/llm/cache/kv_slots/frontdoor
-          flags:
-            flash_attn: true
-            jinja: true
-            device: null
-            device_draft: null
-            n_gpu_layers: null
-            image_min_tokens: null
-            cache_ram: null
-            chat_template_file: null
-            reasoning: 'off'
-            override_kv: []
-            spec:
-              enabled: false
-              type: null
-              disabled_by: null
-              draft_model_path: null
-              draft_max: null
-              draft_min: null
-              draft_p_min: null
-              draft_p_split: null
-              threads_draft: null
-              ngram_mod_n_min: null
-              ngram_mod_n_max: null
-              ngram_mod_n_match: null
-              n_gpu_layers_draft: null
-    policy:
-      lock_class: exclusive
-      contention_class: heavy
-      tap_safe_non_stream: false
-      high_cost: false
-      model_mem_gb: 37.0
-      source: stack_priors.compile
-      thresholds:
-        tap_safe_non_stream_min_mem_gb: 64.0
-        high_cost_min_mem_gb: 60.0
-    priors:
-      throughput_tps: 40.22
-      quality_overall: 0.8387
-      quality_by_axis:
-        local:
-          math: 0.825
-          mmlu_pro: 0.375
-          gpqa_diamond: 0.55
-          cruxeval: 0.325
-          agentic: 0.8667
-          general: 1.0
-          coder: 0.9667
-          thinking: 0.9333
-          long_context: 1.0
-        public:
-          mmlu_pro: 0.852
-          gpqa_diamond: 0.86
-          aime26: 0.927
-          livecodebench_v6: 0.804
-          swe_bench_verified: 0.734
-          terminal_bench_2: 0.515
-          mmmu: 0.817
-          mmmu_pro: 0.753
-          tool_compliance_local: 0.778
-        public_conditions:
-          provenance: vendor_reported
-          reported_precision: bf16
-          reported_mode: thinking
-          served_precision: Q8_0
-          source_url: https://huggingface.co/Qwen/Qwen3.6-35B-A3B
-          retrieved: *id001
-        comparable_across_all_models:
-        - mmlu_pro
-        - gpqa_diamond
-        - livecodebench_v6
-      quality_for_role:
-        value: 0.852
-        axis: reasoning
-        benchmark: mmlu_pro
-        rankable: true
-        comparable_value: 0.8387
-        skipped_axes: []
-        basis: role-relevant axis reasoning via mmlu_pro
-      quality_advisories: []
-      memory_cost: 1.0
-    acceleration:
-      spec_type: draft-mtp
-      draft_compat:
-      - qwen3.6-35b-a3b-mtp-q8_0
-      enable_thinking: false
-      thinking_control:
-        mode: toggle_off
-        source: model.disable_thinking
-      kv:
-        k: null
-        v: null
-      draft_max: 4
-      draft_p_min: 0.75
-      lookup: false
-      corpus_retrieval: false
-    model:
-      family: qwen3.6
-      arch: qwen35moe
-      params_b: 35.0
-      active_b: 3.0
-      quant: Q8_0
-      mem_gb: 37.0
-      ctx_max: 262144
-      ctx_model_max: null
-      modalities:
-      - text
-      attention_layers: 28
-    evidence:
-      precedence:
-        serving: server_mode/stack_manifest outrank roles metadata
-        memory_cost: server_mode.tier
-        spec: docs/reference/stack-truth-precedence.md
-      descriptor_server_roles:
-      - frontdoor
-      - worker
-      alias_overrides: []
-      quality:
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      - date: '2026-05-04'
-        protocol: registry benchmark_score
-        value: 170/183 (92.9%)
-      speed:
-      - date: '2026-05-04'
-        protocol: server_mode throughput
-        value_tps: 40.22
-    known_gaps: []
-  worker_explore:
-    role: worker_explore
-    deployment_status: live_stack
-    status: compiled
-    model_id: qwen3.6-35b-a3b-mtp-q8_0
-    display_name: Qwen3.6-35B-A3B-MTP-Q8_0
-    serving:
-      endpoint: http://localhost:8070
       server_role: frontdoor
-      binding: server_mode.shared_with
+      binding: stack_manifest.alias->server_mode.direct
       ports:
       - 8070
       - 8080
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -2396,6 +2206,215 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
+      lookup: false
+      corpus_retrieval: false
+    model:
+      family: qwen3.6
+      arch: qwen35moe
+      params_b: 35.0
+      active_b: 3.0
+      quant: Q8_0
+      mem_gb: 37.0
+      ctx_max: 262144
+      ctx_model_max: null
+      modalities:
+      - text
+      attention_layers: 28
+    evidence:
+      precedence:
+        serving: server_mode/stack_manifest outrank roles metadata
+        memory_cost: server_mode.tier
+        spec: docs/reference/stack-truth-precedence.md
+      descriptor_server_roles:
+      - frontdoor
+      - worker
+      alias_overrides: []
+      quality:
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      - date: '2026-05-04'
+        protocol: registry benchmark_score
+        value: 170/183 (92.9%)
+      speed:
+      - date: '2026-05-04'
+        protocol: server_mode throughput
+        value_tps: 40.22
+    known_gaps: []
+  worker_explore:
+    role: worker_explore
+    deployment_status: live_stack
+    status: compiled
+    model_id: qwen3.6-35b-a3b-mtp-q8_0
+    display_name: Qwen3.6-35B-A3B-MTP-Q8_0
+    serving:
+      endpoint: http://localhost:8070
+      server_role: frontdoor
+      binding: server_mode.shared_with
+      ports:
+      - 8070
+      - 8080
+      - 8180
+      slots: 4
+      tier: hot
+      default_launch: true
+      effective_context_tokens: 262144
+      binary: llama.cpp
+      binary_dir: null
+      numa_policy: 2x48t_half_instances
+      shared_mmap: true
+      launch:
+        entries:
+        - port: 8070
+          primary_role: frontdoor
+          mode: default
+          alias: true
+          numa_instance: 0
+          cpu_shape_class: full
+          slots: 4
+        primary_roles:
+        - frontdoor
+        modes:
+        - default
+        requirements:
+          model_path: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
+          draft_model_path: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
+        runtime:
+          binary_family: llama.cpp
+          binary_path: /mnt/raid0/llm/kernels/builds/cpu-20260921-ffc1bac82/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20260921-ffc1bac82/bin
+          ld_library_path: []
+          env_policy: canonical
+          kmp_blocktime: null
+          cache:
+            context_tokens: 262144
+            slots: 4
+            slots_by_port:
+              8070: 4
+              8080: 1
+              8180: 1
+            ubatch: 2048
+            kv_type_k: q8_0
+            kv_type_v: q8_0
+            kv_hadamard: false
+            kv_unified: null
+            draft_kv_type_k: null
+            draft_kv_type_v: null
+            no_mmap: true
+            mlock: true
+            slot_save_path: /mnt/raid0/llm/cache/kv_slots/frontdoor
+          flags:
+            flash_attn: true
+            jinja: true
+            device: null
+            device_draft: null
+            n_gpu_layers: null
+            image_min_tokens: null
+            cache_ram: 32768
+            ctx_checkpoints: 32
+            chat_template_file: /mnt/raid0/llm/models/chat-templates/sha256/1443ea9ab4bb0a2663b1002a5d4baad970e9f0b2f42ca4ec12b4683838284551.jinja
+            served_template_sha256: 1443ea9ab4bb0a2663b1002a5d4baad970e9f0b2f42ca4ec12b4683838284551
+            reasoning: 'off'
+            override_kv: []
+            spec:
+              enabled: false
+              type: null
+              disabled_by: null
+              draft_model_path: null
+              draft_max: null
+              draft_min: null
+              draft_p_min: null
+              draft_p_split: null
+              threads_draft: null
+              ngram_mod_n_min: null
+              ngram_mod_n_max: null
+              ngram_mod_n_match: null
+              n_gpu_layers_draft: null
+    policy:
+      lock_class: exclusive
+      contention_class: heavy
+      tap_safe_non_stream: false
+      high_cost: false
+      model_mem_gb: 37.0
+      source: stack_priors.compile
+      thresholds:
+        tap_safe_non_stream_min_mem_gb: 64.0
+        high_cost_min_mem_gb: 60.0
+    priors:
+      throughput_tps: 40.22
+      quality_overall: 0.8387
+      quality_by_axis:
+        local:
+          math: 0.825
+          mmlu_pro: 0.375
+          gpqa_diamond: 0.55
+          cruxeval: 0.325
+          agentic: 0.8667
+          general: 1.0
+          coder: 0.9667
+          thinking: 0.9333
+          long_context: 1.0
+        public:
+          mmlu_pro: 0.852
+          gpqa_diamond: 0.86
+          aime26: 0.927
+          livecodebench_v6: 0.804
+          swe_bench_verified: 0.734
+          terminal_bench_2: 0.515
+          mmmu: 0.817
+          mmmu_pro: 0.753
+          tool_compliance_local: 0.778
+        public_conditions:
+          provenance: vendor_reported
+          reported_precision: bf16
+          reported_mode: thinking
+          served_precision: Q8_0
+          source_url: https://huggingface.co/Qwen/Qwen3.6-35B-A3B
+          retrieved: *id001
+        comparable_across_all_models:
+        - mmlu_pro
+        - gpqa_diamond
+        - livecodebench_v6
+      quality_for_role:
+        value: 0.852
+        axis: reasoning
+        benchmark: mmlu_pro
+        rankable: true
+        comparable_value: 0.8387
+        skipped_axes: []
+        basis: role-relevant axis reasoning via mmlu_pro
+      quality_advisories: []
+      memory_cost: 1.0
+    acceleration:
+      spec_type: draft-mtp
+      draft_compat:
+      - qwen3.6-35b-a3b-mtp-q8_0
+      enable_thinking: false
+      thinking_control:
+        mode: toggle_off
+        source: model.disable_thinking
+      kv:
+        k: null
+        v: null
+      draft_max: 4
+      draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -2462,6 +2481,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -2602,6 +2622,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -2668,6 +2689,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -2808,6 +2830,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -2874,6 +2897,7 @@ roles:
       - 8180
       slots: 4
       tier: hot
+      default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
       binary_dir: null
@@ -3014,6 +3038,7 @@ roles:
         v: null
       draft_max: 4
       draft_p_min: 0.75
+      k: 4
       lookup: false
       corpus_retrieval: false
     model:
@@ -3078,6 +3103,7 @@ roles:
       - 8086
       slots: 1
       tier: warm
+      default_launch: false
       effective_context_tokens: 65536
       binary: llama.cpp
       binary_dir: null

@@ -290,3 +290,32 @@ def test_active_roles_from_launch_meta_unified_a3_17(monkeypatch) -> None:
     assert "stack_manifest" not in sys.modules
     assert "eval_batch_frontdoor" not in roles
     assert "frontdoor" in roles
+
+
+def test_real_master_with_stack_topology_compiles_without_drafter_selection_error() -> None:
+    """Regression: master + stack_topology.drafter_selection must resolve end-to-end.
+
+    Every server named in `drafter_selection` must serve a model that lists the
+    selected drafter, and no hand-carried drafter fields may remain on its rows.
+    """
+    import pytest
+
+    from src.registry.drafter_selection import DEFAULT_TOPOLOGY_PATH, DrafterSelectionError
+
+    master_path = Path(DEFAULT_MASTER_PATH)
+    if not master_path.exists() or not DEFAULT_TOPOLOGY_PATH.exists():
+        pytest.skip("master registry or stack topology not available")
+
+    topology = yaml.safe_load(DEFAULT_TOPOLOGY_PATH.read_text(encoding="utf-8"))
+    selection = topology["drafter_selection"]
+    active = set(selection)
+
+    try:
+        lean = compile_lean(master_path, active)
+    except DrafterSelectionError as exc:  # pragma: no cover - failure path
+        pytest.fail(f"drafter selection does not resolve: {exc}")
+
+    for server in ("architect_general", "frontdoor"):
+        assert selection[server] == "mtp"
+        accel = lean["roles"][server]["acceleration"]
+        assert accel["spec_type"] == "draft-mtp"
