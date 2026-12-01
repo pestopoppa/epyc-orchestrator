@@ -1259,6 +1259,7 @@ def _build_worker_general_command(
             *(["--flash-attn", "on"] if flags.get("flash_attn", True) is True else []),
         ]
     )
+    _append_runtime_serving_flags(cmd, flags)
     return cmd
 
 
@@ -1356,6 +1357,7 @@ def _build_eval_batch_frontdoor_command(port: int, numa_instance: int = 0) -> li
         cmd.append("--mlock")
     if cache.get("no_mmap", False) is True:
         cmd.append("--no-mmap")
+    _append_runtime_serving_flags(cmd, flags)
     _append_runtime_spec_args(cmd, runtime, model_path)
     reasoning = flags.get("reasoning")
     if isinstance(reasoning, str) and reasoning:

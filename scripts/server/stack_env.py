@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from collections.abc import Iterable, MutableMapping
 from pathlib import Path
+from typing import Any
 
 from src.roles import Role
 
@@ -271,6 +273,91 @@ def build_service_env(spec: "object", base_env: dict[str, str] | None = None) ->
             getattr(spec, "ld_library_path_mode", "prepend"),
         )
     return env
+
+
+_OMP_AUDIT_KEYS: tuple[str, ...] = (
+    "OMP_WAIT_POLICY",
+    "KMP_BLOCKTIME",
+    "OMP_DYNAMIC",
+    "OMP_PROC_BIND",
+    "OMP_PLACES",
+    "KMP_LIBRARY",
+)
+
+_OPENMP_RUNTIME_PASSIVE_ENV: dict[str, dict[str, str]] = {
+    "libgomp": {"OMP_WAIT_POLICY": "passive"},
+    "libomp": {"OMP_WAIT_POLICY": "passive", "KMP_BLOCKTIME": "0"},
+}
+
+
+def detect_openmp_runtime(
+    binary: str | Path,
+    *,
+    env: dict[str, str] | None = None,
+    runner: Any = subprocess.run,
+) -> str | None:
+    """Inspect ``ldd <binary>`` and return ``'libgomp'``, ``'libomp'``, or ``None``.
+
+    Read-only diagnostic helper for ``SCG-SPEECH-OMP-PASSIVE``: proves whether an
+    ELF binary dynamically links GNU ``libgomp``, LLVM ``libomp``/``libiomp5``, or
+    no OpenMP runtime at all (e.g. ``GGML_OPENMP_ENABLED=OFF``).
+    """
+    proc = runner(
+        ["ldd", str(binary)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ldd failed for {binary}: {(proc.stderr or proc.stdout).strip()}")
+    for line in proc.stdout.splitlines():
+        soname = line.strip().split("=>", 1)[0].strip()
+        if "libgomp" in soname:
+            return "libgomp"
+        if "libomp" in soname or "libiomp5" in soname:
+            return "libomp"
+    return None
+
+
+def passive_omp_env_for_runtime(runtime: str | None) -> dict[str, str]:
+    """Return the passive OpenMP env vars consumed by ``runtime`` (or ``{}`` if none)."""
+    if runtime is None:
+        return {}
+    if runtime not in _OPENMP_RUNTIME_PASSIVE_ENV:
+        raise ValueError(
+            f"unknown OpenMP runtime {runtime!r}; valid: {sorted(_OPENMP_RUNTIME_PASSIVE_ENV)}"
+        )
+    return dict(_OPENMP_RUNTIME_PASSIVE_ENV[runtime])
+
+
+def audit_aux_omp_env(
+    spec: "object",
+    base_env: dict[str, str] | None = None,
+    *,
+    openmp_runtime: str | None = None,
+) -> dict[str, Any]:
+    """Audit an aux service's declared vs inherited OpenMP env without mutating it.
+
+    ``build_service_env`` starts from ``base_env`` and strips ``LLAMA_ARG_*``,
+    ``LD_PRELOAD``, ``SHIM_NPROCS``, and ambient ``GGML_*`` — it does NOT strip
+    ambient ``OMP_*`` / ``KMP_*``. This helper surfaces inherited ambient OMP
+    keys alongside the minimal passive env recommended for ``openmp_runtime``.
+    """
+    base = dict(base_env or {})
+    declared_raw = {k: str(v) for k, v in (getattr(spec, "env", None) or {}).items()}
+    composed = build_service_env(spec, base)
+    declared_omp = {k: declared_raw[k] for k in _OMP_AUDIT_KEYS if k in declared_raw}
+    ambient_inherited = [k for k in _OMP_AUDIT_KEYS if k in base and k not in declared_raw]
+    effective_omp = {k: composed[k] for k in _OMP_AUDIT_KEYS if k in composed}
+    return {
+        "service": getattr(spec, "name", None),
+        "declared_omp_env": declared_omp,
+        "ambient_inherited_omp_keys": ambient_inherited,
+        "effective_omp_env": effective_omp,
+        "openmp_runtime": openmp_runtime,
+        "recommended_manifest_env": passive_omp_env_for_runtime(openmp_runtime),
+    }
 
 
 def _role_env_overrides(role: str) -> dict[str, str]:
