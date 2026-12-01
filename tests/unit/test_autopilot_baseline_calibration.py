@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 import autopilot  # type: ignore[import-not-found]  # noqa: E402
 import safety_gate as sg  # type: ignore[import-not-found]  # noqa: E402
 from safety_gate import EvalResult  # type: ignore[import-not-found]  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 def _baseline_yaml(path: Path) -> None:
@@ -41,7 +42,7 @@ _T1_ERA = "E16-eval-instrument"
 
 
 def _t1_result() -> EvalResult:
-    return EvalResult(
+    return make_eval_result(
         tier=1,
         quality=1.82,
         speed=21.0,

@@ -23,6 +23,7 @@ from src.autopilot_core.authority_consent import (  # noqa: E402
     SEQ_P0_2_BRIDGE_MODE,
 )
 from tests.unit.autopilot_loop_harness import _run_loop_inner_seq_harness  # noqa: E402
+from tests.unit.autopilot_factories import make_journal_entry  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -157,16 +158,14 @@ def _entry(
     }
     if eval_details_extra:
         eval_details.update(eval_details_extra)
-    return JournalEntry(
+    return make_journal_entry(
         trial_id=trial_id,
         timestamp=timestamp,
         species="test",
         action_type=str(action.get("type") or "seed_batch"),
         tier=tier,
         quality=3.0 if correct else 0.0,
-        speed=10.0,
         cost=0.2,
-        reliability=1.0,
         pareto_status=pareto_status,
         config_snapshot=dict(action),
         failure_analysis=failure_analysis,

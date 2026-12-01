@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import autopilot  # noqa: E402
 from experiment_journal import ExperimentJournal, JournalEntry  # noqa: E402
+from tests.unit.autopilot_factories import make_journal_entry  # noqa: E402
 from pareto_archive import ParetoArchive, ParetoEntry  # noqa: E402
 from src.autopilot_core.journal_reconstruction import (  # noqa: E402
     reconstruct_archive_from_journal_rows,
@@ -70,7 +71,7 @@ def _make_entry(
     species: str = "test_species",
     eval_details: dict[str, Any] | None = None,
 ) -> JournalEntry:
-    return JournalEntry(
+    return make_journal_entry(
         trial_id=trial_id,
         timestamp="2026-05-24T00:00:00Z",
         species=species,

@@ -1314,8 +1314,38 @@ async def _call_llm_capturing_meta(
     # Unit tests often inject MagicMock llm_call; using to_thread on mocked
     # callables can deadlock event-loop teardown in pytest-asyncio.
     if _use_inline_calls_in_tests() or type(llm_call_fn).__module__.startswith("unittest.mock"):
-        return _run()
-    return await asyncio.to_thread(_run)
+        result_meta = _run()
+    else:
+        result_meta = await asyncio.to_thread(_run)
+    _publish_generation_stop(result_meta[1], kwargs)
+    return result_meta
+
+
+def _publish_generation_stop(meta: Any, call_kwargs: dict[str, Any]) -> None:
+    """UFH14-LB2: re-publish this call's stop signal in the PARENT context.
+
+    The thread hop above discards ``serving_calls.last_call()``, so a later
+    ``parse_with_repair(site="repl_final")`` saw no finish_reason (``unknown_stop``).
+    Never raises.
+    """
+    try:
+        if not isinstance(meta, dict):
+            return
+        reason = meta.get("completion_reason")
+        if not isinstance(reason, str) or not reason:
+            return
+        n_tokens = meta.get("output_tokens_reported", meta.get("tokens"))
+        cap = meta.get("max_tokens", call_kwargs.get("n_tokens", call_kwargs.get("max_tokens")))
+        from src.structured_output import parse_events
+
+        parse_events.note_generation(
+            finish_reason=reason,
+            n_tokens=n_tokens if isinstance(n_tokens, int) else None,
+            max_tokens=cap if isinstance(cap, int) else None,
+            call_site="graph.repl_turn",
+        )
+    except Exception:
+        pass
 
 
 #: UFH14-B1 F2 (D4): share of the request's time budget after which a REPL turn

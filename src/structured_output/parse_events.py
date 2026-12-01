@@ -71,6 +71,9 @@ _failed_once = False
 _GENERATION: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "parse_events_generation", default=None
 )
+_NOTED: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "parse_events_noted_generation", default=None
+)
 _REPAIR_TURN: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "parse_events_repair_turn", default=None
 )
@@ -116,6 +119,35 @@ def generation_context(
         yield
     finally:
         _GENERATION.reset(token)
+
+
+def note_generation(
+    *,
+    finish_reason: str | None,
+    n_tokens: int | None = None,
+    max_tokens: int | None = None,
+    call_site: str | None = None,
+) -> None:
+    """Sticky, context-level record of the latest generation's stop signal.
+
+    For a caller that obtained the stop signal in a worker thread (``asyncio.to_thread``
+    hops lose ``serving_calls.last_call()``) and re-publishes it in the parent context.
+    Used after an explicit :func:`generation_context` and before the last-call fallback.
+    Never raises.
+    """
+    try:
+        if finish_reason is None:
+            return
+        _NOTED.set(
+            {
+                "finish_reason": str(finish_reason),
+                "n_tokens": n_tokens,
+                "max_tokens": max_tokens,
+                "call_site": call_site,
+            }
+        )
+    except Exception:
+        pass
 
 
 def note_repair_turn(
@@ -185,6 +217,15 @@ def _generation_fields() -> dict[str, Any]:
             "generation_site": last.get("role"),
             "generation_record_id": last.get("record_id"),
             "finish_reason_source": "last_call_in_context",
+        }
+    noted = _NOTED.get()
+    if noted and noted.get("finish_reason") is not None:
+        return {
+            "finish_reason": noted.get("finish_reason"),
+            "n_tokens": noted.get("n_tokens"),
+            "max_tokens": noted.get("max_tokens"),
+            "generation_site": noted.get("call_site"),
+            "finish_reason_source": "noted_generation",
         }
     return {
         "finish_reason": None,

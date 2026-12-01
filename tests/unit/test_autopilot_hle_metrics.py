@@ -16,6 +16,7 @@ from hle_metrics import (  # noqa: E402
     infer_oracle_adequacy,
 )
 from safety_gate import EvalResult  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 def _result(**overrides) -> EvalResult:
@@ -32,7 +33,7 @@ def _result(**overrides) -> EvalResult:
         "degraded_count": 0,
     }
     base.update(overrides)
-    return EvalResult(**base)
+    return make_eval_result(**base)
 
 
 def test_hle_payload_computes_observe_only_axes_from_trial_evidence() -> None:

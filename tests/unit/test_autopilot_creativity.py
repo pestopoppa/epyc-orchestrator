@@ -29,6 +29,7 @@ sys.path.insert(0, str(AUTOPILOT_DIR))
 experiment_journal = importlib.import_module("experiment_journal")
 ExperimentJournal = experiment_journal.ExperimentJournal
 JournalEntry = experiment_journal.JournalEntry
+from tests.unit.autopilot_factories import make_journal_entry  # noqa: E402
 
 # Match the dotted-path form used by test_autopilot_numeric_apply.py so that
 # both tests share the same sys.modules entry — otherwise monkeypatches on
@@ -60,17 +61,13 @@ class _DeterministicEmbedder:
 
 
 def _entry(trial_id: int, action_type: str, **kw) -> JournalEntry:
-    return JournalEntry(
+    kw.setdefault("species", "auto")
+    kw.setdefault("pareto_status", "dominated")
+    return make_journal_entry(
         trial_id=trial_id,
         timestamp=datetime.now(timezone.utc).isoformat(),
-        species=kw.pop("species", "auto"),
         action_type=action_type,
-        tier=1,
-        quality=kw.pop("quality", 0.5),
-        speed=10.0,
         cost=0.1,
-        reliability=1.0,
-        pareto_status=kw.pop("pareto_status", "dominated"),
         **kw,
     )
 

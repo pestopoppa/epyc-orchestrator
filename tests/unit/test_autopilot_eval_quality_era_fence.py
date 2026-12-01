@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import autopilot  # type: ignore[import-not-found]  # noqa: E402
 from experiment_journal import ExperimentJournal, JournalEntry  # noqa: E402
+from tests.unit.autopilot_factories import make_journal_entry  # noqa: E402
 import src.autopilot_core.instrument_era_guard as era_guard  # noqa: E402
 from src.autopilot_core.instrument_era_guard import (  # noqa: E402
     INSTRUMENT_ERAS_ENV,
@@ -53,16 +54,13 @@ def _write_registry(tmp_path: Path, body: str, monkeypatch: pytest.MonkeyPatch) 
 
 
 def _entry(trial_id: int, action: dict, *, correct: bool, timestamp: str) -> JournalEntry:
-    return JournalEntry(
+    return make_journal_entry(
         trial_id=trial_id,
         timestamp=timestamp,
         species="test",
         action_type=str(action.get("type") or "seed_batch"),
-        tier=1,
         quality=3.0 if correct else 0.0,
-        speed=10.0,
         cost=0.2,
-        reliability=1.0,
         pareto_status="frontier",
         config_snapshot=dict(action),
         eval_details={
