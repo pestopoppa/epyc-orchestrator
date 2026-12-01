@@ -15,6 +15,19 @@ from src.config import get_config as _get_config
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
+_LOCAL_WINDOW_WORDS = 100
+
+
+def _min_local_unique_ratio(words: list[str]) -> float:
+    """Minimum trigram unique ratio over half-overlapping full windows (1.0 if text is short)."""
+    lowest = 1.0
+    for start in range(0, len(words) - _LOCAL_WINDOW_WORDS + 1, _LOCAL_WINDOW_WORDS // 2):
+        win = words[start : start + _LOCAL_WINDOW_WORDS]
+        tri = [tuple(win[i : i + 3]) for i in range(len(win) - 2)]
+        lowest = min(lowest, len(set(tri)) / len(tri))
+    return lowest
+
+
 def detect_output_quality_issue(answer: str) -> str | None:
     """Detect quality issues in model output using text-based heuristics.
 
@@ -46,6 +59,11 @@ def detect_output_quality_issue(answer: str) -> str | None:
             unique_ratio = len(set(trigrams)) / len(trigrams)
             if unique_ratio < _chat_thresholds.repetition_unique_ratio:
                 return f"high_repetition (unique_ratio={unique_ratio:.2f})"
+            # TD-30f: a loop embedded in long coherent text is diluted in the
+            # whole-response ratio; also check fixed local windows.
+            local = _min_local_unique_ratio(words)
+            if local < _chat_thresholds.repetition_unique_ratio:
+                return f"high_repetition (local_unique_ratio={local:.2f})"
 
     # 2. Self-contradictory trace (model says X then says not-X)
     lines = answer.strip().split("\n")
@@ -110,10 +128,7 @@ def detect_think_block_loop(
         return None
 
     # Build n-grams and compute repetition ratio
-    ngrams = [
-        " ".join(words[i : i + ngram_size])
-        for i in range(len(words) - ngram_size + 1)
-    ]
+    ngrams = [" ".join(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)]
     if not ngrams:
         return None
 

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -85,6 +86,9 @@ def _request_is_grammar_constrained(request: Any) -> bool:
     return bool(getattr(request, "json_schema", None)) or bool(getattr(request, "grammar", None))
 
 
+_MD_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
 def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: int = 3) -> bool:
     """Detect paragraph-level repetition in streaming text.
 
@@ -107,6 +111,10 @@ def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: in
     for i in range(len(lines) - 2):
         block = "\n".join(lines[i : i + 3])
         if len(block) < min_block or not block.strip():
+            continue
+        # TD-30f: a Markdown table header/separator is legitimate structure that
+        # recurs once per table in long coherent documents, not a loop.
+        if any(_MD_TABLE_SEPARATOR_RE.match(ln) for ln in lines[i : i + 3]):
             continue
         if tail.count(block) >= min_repeats:
             return True
@@ -242,8 +250,10 @@ def _note_prefill_budget(
             log.warning(
                 "doomed prefill: ~%s uncached prompt tokens need ~%ss of silent prefill on %s "
                 "but the call's timeout is %ss; the server will keep prefilling after it",
-                block.get("expected_prefill_tokens"), block.get("expected_prefill_s"),
-                allowance.get("url"), block["timeout_s"],
+                block.get("expected_prefill_tokens"),
+                block.get("expected_prefill_s"),
+                allowance.get("url"),
+                block["timeout_s"],
             )
     except Exception:
         pass
@@ -587,7 +597,9 @@ class InferenceMixin:
         from src.runtime import gpu_window
 
         backend_url = (
-            _primary_url(self.server_urls.get(role, "")) if getattr(self, "server_urls", None) else ""
+            _primary_url(self.server_urls.get(role, ""))
+            if getattr(self, "server_urls", None)
+            else ""
         )
         request_id = None
         for getter_name in ("get_request_id", "get_request_task_id"):
@@ -824,7 +836,10 @@ class InferenceMixin:
             from src.backends.repl_thinking_budget import current_budget
 
             sampling_key = _sampling_cache_key(
-                temperature=temperature, seed=seed, top_p=top_p, top_k=top_k,
+                temperature=temperature,
+                seed=seed,
+                top_p=top_p,
+                top_k=top_k,
                 thinking_budget=current_budget(),
             )
             cache_key = ContentAddressableCache.make_key(
@@ -839,34 +854,51 @@ class InferenceMixin:
             from .usage import NATIVE_OUTPUT_SOURCES, token_count
 
             cached = cache.get_entry(cache_key)
-            usage = cached.metadata.get("usage") if cached is not None and isinstance(cached.metadata, dict) else None
-            if isinstance(usage, dict) and usage.get("provenance") == "server_reported" and cache.verifies_native_usage(cache_key, cached):
+            usage = (
+                cached.metadata.get("usage")
+                if cached is not None and isinstance(cached.metadata, dict)
+                else None
+            )
+            if (
+                isinstance(usage, dict)
+                and usage.get("provenance") == "server_reported"
+                and cache.verifies_native_usage(cache_key, cached)
+            ):
                 prompt_count = token_count(usage.get("prompt_tokens"))
                 completion_count = token_count(usage.get("completion_tokens"))
                 if (
-                    prompt_count is not None and completion_count is not None
+                    prompt_count is not None
+                    and completion_count is not None
                     and (n_tokens <= 0 or completion_count <= n_tokens)
                     and isinstance(usage.get("native_source"), str)
                     and usage["native_source"] in NATIVE_OUTPUT_SOURCES
                     and isinstance(usage.get("finish_reason"), str)
-                    and isinstance(usage.get("server_call_id"), str) and usage["server_call_id"]
+                    and isinstance(usage.get("server_call_id"), str)
+                    and usage["server_call_id"]
                 ):
                     ledger = self._get_usage_ledger()
                     ledger.finish(
-                        ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()), prompt_tokens=prompt_count,
+                        ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()),
+                        prompt_tokens=prompt_count,
                         completion_tokens=completion_count,
                         cached_tokens=usage.get("cached_tokens"),
                         provenance="cached_replay_of_server_reported",
-                        source="content_cache", finish_reason=usage["finish_reason"],
+                        source="content_cache",
+                        finish_reason=usage["finish_reason"],
                         replay_of_call_id=usage["server_call_id"],
                     )
-                    self._set_last_inference_meta({
-                        "role": role, "transport": "content_cache", "tokens": completion_count,
-                        "output_tokens_reported": completion_count,
-                        "prompt_tokens": prompt_count, "usage_provenance": "cached_replay_of_server_reported",
-                        "cached_prompt_tokens": usage.get("cached_tokens"),
-                        "completion_reason": usage["finish_reason"],
-                    })
+                    self._set_last_inference_meta(
+                        {
+                            "role": role,
+                            "transport": "content_cache",
+                            "tokens": completion_count,
+                            "output_tokens_reported": completion_count,
+                            "prompt_tokens": prompt_count,
+                            "usage_provenance": "cached_replay_of_server_reported",
+                            "cached_prompt_tokens": usage.get("cached_tokens"),
+                            "completion_reason": usage["finish_reason"],
+                        }
+                    )
                     # Replayed logical usage is charged only to the request
                     # ledger. No model decoded tokens during this cache hit.
                     self._record_request_prompt_tokens(prompt_count)
@@ -922,7 +954,8 @@ class InferenceMixin:
             backends = getattr(self, "_backends", None) or {}
             # Only reroute to roles this primitives instance can actually call.
             reroute_candidates = [
-                r for r in context_overflow_roles()
+                r
+                for r in context_overflow_roles()
                 if r in backends or getattr(self, "model_server", None) is not None
             ]
             result = recover_context_overflow(
@@ -933,9 +966,11 @@ class InferenceMixin:
                 reroute_candidates=reroute_candidates,
                 urls_for_role=(lambda r: server_urls.get(r)) if server_urls else None,
                 deadline_s=self.get_request_deadline_s()
-                if hasattr(self, "get_request_deadline_s") else None,
+                if hasattr(self, "get_request_deadline_s")
+                else None,
                 cancel_check=self.get_request_cancel_check()
-                if hasattr(self, "get_request_cancel_check") else None,
+                if hasattr(self, "get_request_cancel_check")
+                else None,
             )
         except RuntimeError as primary_error:
             from src.backends.native_tool_parse import NativeToolParseLoss
@@ -988,9 +1023,16 @@ class InferenceMixin:
             meta = self.get_last_inference_meta() or {}
             prompt_count = token_count(meta.get("prompt_tokens"))
             completion_count = token_count(meta.get("output_tokens_reported"))
-            if prompt_count is not None and completion_count is not None and isinstance(meta.get("output_tokens_source"), str) and meta["output_tokens_source"] in NATIVE_OUTPUT_SOURCES and not meta.get("usage_censored"):
+            if (
+                prompt_count is not None
+                and completion_count is not None
+                and isinstance(meta.get("output_tokens_source"), str)
+                and meta["output_tokens_source"] in NATIVE_OUTPUT_SOURCES
+                and not meta.get("usage_censored")
+            ):
                 native_usage = {
-                    "prompt_tokens": prompt_count, "completion_tokens": completion_count,
+                    "prompt_tokens": prompt_count,
+                    "completion_tokens": completion_count,
                     "provenance": "server_reported",
                     "native_source": meta["output_tokens_source"],
                     "cached_tokens": token_count(meta.get("cached_prompt_tokens")),
@@ -1295,8 +1337,12 @@ class InferenceMixin:
         if max_tokens_clamp is not None:
             log.warning(
                 "max_tokens clamped for role=%s: %d -> %d (per-request n_ctx %d, ~%d prompt tokens, %s)",
-                role, max_tokens_clamp["from"], max_tokens_clamp["to"], max_tokens_clamp["n_ctx"],
-                max_tokens_clamp["prompt_tokens_est"], max_tokens_clamp["source"],
+                role,
+                max_tokens_clamp["from"],
+                max_tokens_clamp["to"],
+                max_tokens_clamp["n_ctx"],
+                max_tokens_clamp["prompt_tokens_est"],
+                max_tokens_clamp["source"],
             )
             n_tokens = clamped
             request.n_tokens = clamped
@@ -1389,10 +1435,10 @@ class InferenceMixin:
                         )
                 elif not self.health_tracker.is_available(backend_url):
                     raise BackendCircuitOpenError(
-                            f"Backend unavailable (circuit open): {backend_url}",
-                            backend_url=backend_url,
-                            role=role,
-                        )
+                        f"Backend unavailable (circuit open): {backend_url}",
+                        backend_url=backend_url,
+                        role=role,
+                    )
 
             from src.inference_lock import inference_lock
 
@@ -1569,9 +1615,7 @@ class InferenceMixin:
                                 )
                             else:
                                 # Prefer streaming for cancellation support
-                                if not batch_only and hasattr(
-                                    backend, "infer_stream_text"
-                                ):
+                                if not batch_only and hasattr(backend, "infer_stream_text"):
                                     observer = _new_observer()
                                     result = backend.infer_stream_text(
                                         role_config, request, on_chunk=observer
@@ -1616,13 +1660,15 @@ class InferenceMixin:
                 serving_calls.abandon_staged(exc)
                 req_elapsed_ms = (time.perf_counter() - req_started) * 1000
                 transport = "stream" if can_stream else "batch"
-                self._set_last_inference_meta({
-                    "role": role,
-                    "transport": transport,
-                    "elapsed_ms": req_elapsed_ms,
-                    "completion_reason": "exception",
-                    "error": str(exc),
-                })
+                self._set_last_inference_meta(
+                    {
+                        "role": role,
+                        "transport": transport,
+                        "elapsed_ms": req_elapsed_ms,
+                        "completion_reason": "exception",
+                        "error": str(exc),
+                    }
+                )
                 self._record_request_prompt_tokens(None, prompt_usage_attempt)
                 self._record_request_output_tokens(None, None, output_usage_attempt)
                 if "lock timeout" in str(exc).lower() or "cancelled" in str(exc).lower():
@@ -1676,8 +1722,12 @@ class InferenceMixin:
                         "prompt_n": prompt_n,
                         "cache_n": cache_n,
                         "prompt_ms": _server_duration(server_timings.get("prompt_ms")),
-                        "prompt_tokens": call_meta.get("prompt_tokens") if _server_count(call_meta.get("prompt_tokens")) is not None else (
-                            prompt_n + cache_n if prompt_n is not None and cache_n is not None else None
+                        "prompt_tokens": call_meta.get("prompt_tokens")
+                        if _server_count(call_meta.get("prompt_tokens")) is not None
+                        else (
+                            prompt_n + cache_n
+                            if prompt_n is not None and cache_n is not None
+                            else None
                         ),
                         "cached_prompt_tokens": cache_n,
                     }
@@ -1691,21 +1741,15 @@ class InferenceMixin:
                     # telemetry. Key absent unless the flag is on (flag-off meta unchanged).
                     call_meta["reasoning_content"] = _reasoning
             if getattr(request, "chat_payload", None) is not None:
-                call_meta["tool_calls"] = list(
-                    getattr(result, "tool_calls", None) or []
-                )
+                call_meta["tool_calls"] = list(getattr(result, "tool_calls", None) or [])
                 # HS-4 P0.4: the server's own usage numbers for the /v1 client
                 # response (None = not reported; never estimated).
                 call_meta["prompt_tokens"] = getattr(result, "prompt_tokens", None)
-                call_meta["cached_prompt_tokens"] = getattr(
-                    result, "cached_prompt_tokens", None
-                )
+                call_meta["cached_prompt_tokens"] = getattr(result, "cached_prompt_tokens", None)
             self._set_last_inference_meta(call_meta)
             # The structured chat lane overwrites prompt_tokens from the terminal
             # /v1 usage object above. Record only after that finalized value is known.
-            self._record_request_prompt_tokens(
-                call_meta.get("prompt_tokens"), prompt_usage_attempt
-            )
+            self._record_request_prompt_tokens(call_meta.get("prompt_tokens"), prompt_usage_attempt)
             if _is_frontdoor_role(role) and _frontdoor_trace_enabled():
                 log.warning(
                     "Frontdoor inference telemetry: transport=%s elapsed_ms=%.1f "

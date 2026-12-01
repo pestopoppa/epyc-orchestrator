@@ -145,7 +145,17 @@ def detect_repetition_loop(answer: str, threshold: float | None = None) -> bool:
     if not trigrams:
         return False
     unique_ratio = len(set(trigrams)) / len(trigrams)
-    return unique_ratio < threshold
+    if unique_ratio < threshold:
+        return True
+    # TD-30f: a loop embedded in long coherent text is diluted in the whole-response
+    # ratio; also check half-overlapping 100-word local windows.
+    win_n = 100
+    for start in range(0, len(words) - win_n + 1, win_n // 2):
+        win = words[start : start + win_n]
+        tri = [tuple(win[i : i + 3]) for i in range(len(win) - 2)]
+        if len(set(tri)) / len(tri) < threshold:
+            return True
+    return False
 
 
 def detect_comment_only(answer: str) -> bool:
@@ -177,7 +187,10 @@ def detect_self_doubt_loop(answer: str, threshold: int | None = None) -> bool:
 
 
 def detect_format_violation(
-    answer: str, role: str, mode: str, role_history: list[str] | None = None,
+    answer: str,
+    role: str,
+    mode: str,
+    role_history: list[str] | None = None,
 ) -> bool:
     """Architect role in delegated mode but no D| or I| prefix in answer.
 
@@ -207,7 +220,10 @@ def detect_think_tag_leak(answer: str) -> bool:
 
 
 def detect_near_empty(
-    answer: str, error: str | None, scoring_method: str = "", threshold: int | None = None,
+    answer: str,
+    error: str | None,
+    scoring_method: str = "",
+    threshold: int | None = None,
 ) -> bool:
     """Answer has fewer than N tokens and no error — model produced almost nothing."""
     if threshold is None:
@@ -257,7 +273,10 @@ def detect_self_escalation(role_history: list[str]) -> bool:
 
 
 def detect_vision_blindness(
-    answer: str, role: str, mode: str = "", threshold: int | None = None,
+    answer: str,
+    role: str,
+    mode: str = "",
+    threshold: int | None = None,
 ) -> bool:
     """Vision role but answer has fewer than N tokens — model didn't see the image."""
     if threshold is None:
@@ -273,7 +292,9 @@ def detect_vision_blindness(
 
 
 def detect_silent_execution(
-    answer: str, tools_used: int, error: str | None,
+    answer: str,
+    tools_used: int,
+    error: str | None,
 ) -> bool:
     """Tools were used, no error, but answer is empty — silent execution."""
     if tools_used <= 0:
@@ -312,15 +333,30 @@ def detect_function_repr_leak(answer: str) -> bool:
 
 
 _STATUS_PHRASES = {
-    "code execution complete", "execution complete",
-    "done", "complete", "completed", "implemented",
-    "implementation complete", "finished", "success",
-    "task complete", "task completed", "code complete",
-    "answer", "your answer", "your_answer",
-    "your answer here", "your_answer_here",
-    "result", "the answer", "the result",
-    "your_computed_value", "your computed value",
-    "code", "explanation of code or reasoning",
+    "code execution complete",
+    "execution complete",
+    "done",
+    "complete",
+    "completed",
+    "implemented",
+    "implementation complete",
+    "finished",
+    "success",
+    "task complete",
+    "task completed",
+    "code complete",
+    "answer",
+    "your answer",
+    "your_answer",
+    "your answer here",
+    "your_answer_here",
+    "result",
+    "the answer",
+    "the result",
+    "your_computed_value",
+    "your computed value",
+    "code",
+    "explanation of code or reasoning",
     "code execution complete. check output",
 }
 
@@ -431,7 +467,8 @@ _CODE_INDICATOR_RE = re.compile(
 
 
 def detect_prose_only_code_task(
-    answer: str, scoring_method: str,
+    answer: str,
+    scoring_method: str,
 ) -> bool:
     """Code execution task answered with pure prose — no executable code at all."""
     if scoring_method != "code_execution":
@@ -452,7 +489,8 @@ def detect_no_skills_available(skills_retrieved: int, skill_coverage: bool) -> b
 
 
 def detect_timeout_no_retry(
-    error: str | None, error_type: str = "",
+    error: str | None,
+    error_type: str = "",
 ) -> bool:
     """Infrastructure timeout where retry was skipped — data point lost silently."""
     if error_type != "infrastructure" or not error:
@@ -476,7 +514,9 @@ def detect_max_turns_exhausted(answer: str, mode: str) -> bool:
 
 
 def detect_tool_discovery_missing(
-    mode: str, tools_used: int, tools_called: list[str] | None = None,
+    mode: str,
+    tools_used: int,
+    tools_called: list[str] | None = None,
 ) -> bool:
     """REPL mode with zero registered tool calls — model never discovered tools.
 
@@ -584,7 +624,8 @@ def compute_anomaly_signals(
         "think_tag_leak": detect_think_tag_leak(answer),
         "near_empty": detect_near_empty(answer, error, scoring_method),
         "excessive_tokens": detect_excessive_tokens(
-            tokens_generated, scoring_method,
+            tokens_generated,
+            scoring_method,
         ),
         "delegation_format_error": detect_delegation_format_error(answer),
         "self_escalation": detect_self_escalation(role_history or []),
@@ -595,21 +636,28 @@ def compute_anomaly_signals(
         "function_repr_leak": detect_function_repr_leak(answer),
         "status_phrase_final": detect_status_phrase_final(answer),
         "misrouted_to_coder": detect_misrouted_to_coder(
-            scoring_method, role, deleg,
+            scoring_method,
+            role,
+            deleg,
         ),
         "wasteful_delegation": detect_wasteful_delegation(
-            answer, role, deleg, scoring_method,
+            answer,
+            role,
+            deleg,
+            scoring_method,
         ),
         "repl_max_turns": detect_repl_max_turns(answer, mode),
         "escalation_cycle": detect_escalation_cycle(role_history or []),
         "assistant_help_request": detect_assistant_help_request(answer),
         "prose_only_code_task": detect_prose_only_code_task(
-            answer, scoring_method,
+            answer,
+            scoring_method,
         ),
         # SkillBank signals
         "skill_mismatch": detect_skill_mismatch(passed, skills_retrieved),
         "no_skills_available": detect_no_skills_available(
-            skills_retrieved, skill_coverage,
+            skills_retrieved,
+            skill_coverage,
         ),
         # Distillation latency
         "distill_batch_latency": detect_distill_batch_latency(
@@ -619,11 +667,15 @@ def compute_anomaly_signals(
         "timeout_no_retry": detect_timeout_no_retry(error, error_type),
         "max_turns_exhausted": detect_max_turns_exhausted(answer, mode),
         "tool_discovery_missing": detect_tool_discovery_missing(
-            mode, tools_used, tools_called,
+            mode,
+            tools_used,
+            tools_called,
         ),
         "malformed_delegation": detect_malformed_delegation(answer, role),
         "coder_on_knowledge_task": detect_coder_on_knowledge_task(
-            scoring_method, role, deleg,
+            scoring_method,
+            role,
+            deleg,
         ),
         # Specialist REPL wasted turns
         "specialist_repl_errors": detect_specialist_repl_errors(deleg),
@@ -633,11 +685,7 @@ def compute_anomaly_signals(
 def anomaly_score(signals: dict[str, bool]) -> float:
     """Compute anomaly score from signal dict. Returns max weight of triggered signals, [0, 1]."""
     weights = get_signal_weights()
-    triggered = [
-        weights.get(name, 0.0)
-        for name, active in signals.items()
-        if active
-    ]
+    triggered = [weights.get(name, 0.0) for name, active in signals.items() if active]
     if not triggered:
         return 0.0
     return max(triggered)
