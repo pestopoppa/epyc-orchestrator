@@ -1713,11 +1713,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             _error_for_prompt = ""
         if _get_features().tool_output_compression:
             try:
-                import sys as _sys
-                _root = "/mnt/raid0/llm/epyc-root/scripts/utils"
-                if _root not in _sys.path:
-                    _sys.path.insert(0, _root)
-                from compress_tool_output import compress_tool_output as _compress
+                from src.tool_output.compress import compress_tool_output as _compress
                 import time as _time
                 _t_compress = _time.perf_counter()
                 _output_for_prompt = _compress(state.last_output, state.last_code)

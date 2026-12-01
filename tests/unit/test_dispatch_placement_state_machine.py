@@ -180,7 +180,7 @@ def test_dispatcher_uses_topology_safe_candidate_when_full_held(
     monkeypatch.setattr("src.runtime.cpu_region_lock.cpu_region_lock_for_instance", _mock_lock)
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.active_region_holders",
-        lambda: {"frontdoor": [0]},
+        lambda **_k: {"frontdoor": [0]},
     )
     # The dispatcher's placement filter reads the EXACT held-region set. Full
     # (idx 0) genuinely decoding == its regions {q0, q1} held.
@@ -190,7 +190,7 @@ def test_dispatcher_uses_topology_safe_candidate_when_full_held(
     )
     monkeypatch.setattr(
         "src.runtime.instance_topology.get_instance_regions",
-        lambda: _FRONTDOOR_REGIONS,
+        lambda **_k: _FRONTDOOR_REGIONS,
     )
 
     with backend._dispatch(session_id="s1") as (chosen_backend, idx, is_full):
@@ -210,7 +210,7 @@ def test_dispatcher_queues_when_all_candidates_overlap_then_succeeds_after_relea
     # After 1 poll: holders drop (q3 released) so q3 becomes safe.
     holder_state = {"calls": 0, "current": {"frontdoor": [0, 3, 4]}}
 
-    def _holders():
+    def _holders(**_k):
         holder_state["calls"] += 1
         if holder_state["calls"] >= 2:
             holder_state["current"] = {"frontdoor": [0, 3]}  # q2 released → q3 still has q2 free? no: drop q3 idx
@@ -237,7 +237,7 @@ def test_dispatcher_queues_when_all_candidates_overlap_then_succeeds_after_relea
     monkeypatch.setattr("src.runtime.cpu_region_lock.held_regions_by_role", lambda *a, **k: _held())
     monkeypatch.setattr(
         "src.runtime.instance_topology.get_instance_regions",
-        lambda: _FRONTDOOR_REGIONS,
+        lambda **_k: _FRONTDOOR_REGIONS,
     )
 
     start = time.perf_counter()
@@ -259,7 +259,7 @@ def test_dispatcher_raises_contention_denied_on_poll_timeout(
 
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.active_region_holders",
-        lambda: {"frontdoor": [0, 1, 2, 3, 4]},  # all instances "held"
+        lambda **_k: {"frontdoor": [0, 1, 2, 3, 4]},  # all instances "held"
     )
     # EXACT held-region view: every atomic region is occupied → no safe candidate.
     monkeypatch.setattr(
@@ -268,7 +268,7 @@ def test_dispatcher_raises_contention_denied_on_poll_timeout(
     )
     monkeypatch.setattr(
         "src.runtime.instance_topology.get_instance_regions",
-        lambda: _FRONTDOOR_REGIONS,
+        lambda **_k: _FRONTDOOR_REGIONS,
     )
 
     # Make the poll deadline elapse immediately by patching time.perf_counter.
@@ -296,14 +296,14 @@ def test_dispatcher_marks_only_lock_snapshot_races_as_race_lost(
     """
     backend = _make_backend(monkeypatch)
     monkeypatch.setattr(
-        "src.runtime.cpu_region_lock.active_region_holders", lambda: {}
+        "src.runtime.cpu_region_lock.active_region_holders", lambda **_k: {}
     )
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role", lambda *a, **k: {}
     )
     monkeypatch.setattr(
         "src.runtime.instance_topology.get_instance_regions",
-        lambda: _FRONTDOOR_REGIONS,
+        lambda **_k: _FRONTDOOR_REGIONS,
     )
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.cpu_region_lock_for_instance",
@@ -478,7 +478,7 @@ def test_full_disabled_places_four_concurrent_on_four_quarters(
     monkeypatch.setattr("src.runtime.cpu_region_lock.cpu_region_lock_for_instance", _mock_lock)
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.active_region_holders",
-        lambda: {WG_HOST: sorted(held)},
+        lambda **_k: {WG_HOST: sorted(held)},
     )
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role",
@@ -535,7 +535,7 @@ def test_burst_prefer_split_solo_request_goes_full(
         return _FakeLockCtx(role, instance_idx, succeed=True)
 
     monkeypatch.setattr("src.runtime.cpu_region_lock.cpu_region_lock_for_instance", _mock_lock)
-    monkeypatch.setattr("src.runtime.cpu_region_lock.active_region_holders", lambda: {})
+    monkeypatch.setattr("src.runtime.cpu_region_lock.active_region_holders", lambda **_k: {})
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role", lambda *args, **kwargs: {}
     )
@@ -576,7 +576,7 @@ def test_burst_prefer_split_under_load_prefers_split_over_free_full(
     # is DISJOINT from {q2} and free → a full-first policy would take it.
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.active_region_holders",
-        lambda: {"frontdoor": [3]},
+        lambda **_k: {"frontdoor": [3]},
     )
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role",
@@ -617,7 +617,7 @@ def test_full_slot_port_mismatch_skips_full_candidate(
         return _FakeLockCtx(role, instance_idx, succeed=True)
 
     monkeypatch.setattr("src.runtime.cpu_region_lock.cpu_region_lock_for_instance", _mock_lock)
-    monkeypatch.setattr("src.runtime.cpu_region_lock.active_region_holders", lambda: {})
+    monkeypatch.setattr("src.runtime.cpu_region_lock.active_region_holders", lambda **_k: {})
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role",
         lambda *args, **kwargs: {},

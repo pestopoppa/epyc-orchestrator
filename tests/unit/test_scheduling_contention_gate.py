@@ -73,7 +73,7 @@ def test_active_region_holders_returns_instances_with_held_regions(tmp_path, mon
     """Create a held lock file → its (role, idx) shows up in the result."""
     monkeypatch.setattr(cpu_region_lock, "_tmp_dir", lambda: tmp_path)
     # Stub _current_lock_owner_pids: q0 of frontdoor is held; q1 isn't.
-    def fake_owners(path):
+    def fake_owners(path, owners=None):
         return ["12345"] if path.name == "cpu_region.frontdoor.q0.lock" else []
     monkeypatch.setattr(cpu_region_lock, "_current_lock_owner_pids", fake_owners)
     # Touch the lock files so .exists() passes
@@ -93,7 +93,7 @@ def test_active_region_holders_returns_instances_with_held_regions(tmp_path, mon
 
 def test_active_region_holders_groups_multiple_instances(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(cpu_region_lock, "_tmp_dir", lambda: tmp_path)
-    def fake_owners(path):
+    def fake_owners(path, owners=None):
         return ["111"] if "q0" in path.name or "q2" in path.name else []
     monkeypatch.setattr(cpu_region_lock, "_current_lock_owner_pids", fake_owners)
     for region in ("q0", "q1", "q2", "q3"):

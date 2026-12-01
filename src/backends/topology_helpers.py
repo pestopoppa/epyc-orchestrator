@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from src.env_parsing import env_bool
+from src.runtime_env_flags import env_flag
 
 
 def primary_url(url_str: str | None) -> str:
@@ -44,9 +44,9 @@ def shape_for_regions(regions: frozenset[str] | set[str] | list[str]) -> str:
 
 def per_region_locks_enabled() -> bool:
     """True when ORCHESTRATOR_PER_REGION_LOCKS is truthy."""
-    return env_bool("ORCHESTRATOR_PER_REGION_LOCKS", False)
+    return env_flag("ORCHESTRATOR_PER_REGION_LOCKS")
 
 
 def frontdoor_trace_enabled() -> bool:
     """True when ORCHESTRATOR_FRONTDOOR_TRACE is truthy."""
-    return env_bool("ORCHESTRATOR_FRONTDOOR_TRACE", False)
+    return env_flag("ORCHESTRATOR_FRONTDOOR_TRACE")

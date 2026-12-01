@@ -623,28 +623,35 @@ def _acquire_one_with_timeout(
             _record_region_lock_wait(blocked_holder, time.perf_counter() - start)
 
 
-def _current_lock_owner_pids(lock_file: Path) -> list[str]:
-    """Best-effort lock owners from /proc/locks for the target inode."""
-    try:
-        inode = str(lock_file.stat().st_ino)
-    except Exception:
-        return []
-    owners: set[str] = set()
+def read_lock_owner_snapshot() -> dict[str, list[str]]:
+    """One /proc/locks read: {inode: sorted owner pids}. Empty on any error."""
+    owners: dict[str, set[str]] = {}
     try:
         with open("/proc/locks", "r", encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
-                if len(parts) < 6:
+                if len(parts) < 6 or not parts[4].isdigit():
                     continue
-                pid = parts[4]
-                dev_inode = parts[5]
-                if not pid.isdigit():
-                    continue
-                if dev_inode.rsplit(":", 1)[-1] == inode:
-                    owners.add(pid)
+                owners.setdefault(parts[5].rsplit(":", 1)[-1], set()).add(parts[4])
+    except Exception:
+        return {}
+    return {ino: sorted(pids) for ino, pids in owners.items()}
+
+
+def _current_lock_owner_pids(
+    lock_file: Path, owners: dict[str, list[str]] | None = None
+) -> list[str]:
+    """Best-effort lock owners from /proc/locks for the target inode.
+
+    Pass ``owners`` (from :func:`read_lock_owner_snapshot`) to reuse one scan.
+    """
+    try:
+        inode = str(lock_file.stat().st_ino)
     except Exception:
         return []
-    return sorted(owners)
+    if owners is None:
+        owners = read_lock_owner_snapshot()
+    return list(owners.get(inode, []))
 
 
 def _lock_payload_for_region(
@@ -754,6 +761,7 @@ def read_region_lock_payload(lock_file: Path) -> dict[str, object] | None:
 
 def active_region_holders(
     instance_regions: dict[tuple[str, int], frozenset[str]] | None = None,
+    owners: dict[str, list[str]] | None = None,
 ) -> dict[str, list[int]]:
     """Return {role: [instance_idx, ...]} for instances currently holding
     any CPU region lock (i.e. actively dispatched under PER_REGION_LOCKS=1).
@@ -766,10 +774,12 @@ def active_region_holders(
     `instance_regions`: optional override (e.g. for tests). Defaults to the
     live mapping from `src.runtime.instance_topology.get_instance_regions()`.
 
-    The mapping is cheap to call (one /proc/locks scan + per-region stat),
-    typically <2 ms even on a busy host. Safe to call from request-handling
+    ``owners``: optional /proc/locks snapshot (read_lock_owner_snapshot); when
+    omitted one scan is taken per call. Safe to call from request-handling
     threads.
     """
+    if owners is None:
+        owners = read_lock_owner_snapshot()
     if instance_regions is None:
         try:
             from src.runtime.instance_topology import get_instance_regions
@@ -792,7 +802,7 @@ def active_region_holders(
         if not lock_path.exists():
             region_held[key] = False
             return False
-        held = bool(_current_lock_owner_pids(lock_path))
+        held = bool(_current_lock_owner_pids(lock_path, owners))
         region_held[key] = held
         return held
 
@@ -871,6 +881,7 @@ def active_region_holder_instances(
 
 def held_regions_by_role(
     instance_regions: dict[tuple[str, int], frozenset[str]] | None = None,
+    owners: dict[str, list[str]] | None = None,
 ) -> dict[str, frozenset[str]]:
     """EXACT cross-role region view: {role: frozenset(regions with a held lock)}.
 
@@ -887,6 +898,8 @@ def held_regions_by_role(
     same `/proc/locks` detection as `active_region_holders`; that function is
     UNCHANGED — this is a separate, additive helper.
     """
+    if owners is None:
+        owners = read_lock_owner_snapshot()
     if instance_regions is None:
         try:
             from src.runtime.instance_topology import get_instance_regions
@@ -910,7 +923,7 @@ def held_regions_by_role(
         held = {
             region
             for region in regions
-            if (lp := region_lock_path(role, region)).exists() and _current_lock_owner_pids(lp)
+            if (lp := region_lock_path(role, region)).exists() and _current_lock_owner_pids(lp, owners)
         }
         if held:
             out[role] = frozenset(held)

@@ -14,8 +14,8 @@ llama-server built with ``LLAMA_LLGUIDANCE``: production v10 is not, and a
 
 from __future__ import annotations
 
-import os
 
+from src.runtime_env_flags import env_flag
 from src.backends._vendor.llg_gbnf_to_lark import gbnf_to_lark, is_lark_syntax
 
 ENV_FLAG = "ORCHESTRATOR_GRAMMAR_LLGUIDANCE"
@@ -23,8 +23,8 @@ LLGUIDANCE_PREFIX = "%llguidance"
 
 
 def llguidance_routing_enabled() -> bool:
-    """True only when the operator opted in (``1``/``true``/``on``/``yes``)."""
-    return os.environ.get(ENV_FLAG, "0").strip().lower() in {"1", "true", "on", "yes"}
+    """True only when the operator opted in (see ``src.runtime_env_flags``)."""
+    return env_flag(ENV_FLAG)
 
 
 def gbnf_to_llguidance(grammar: str) -> str:

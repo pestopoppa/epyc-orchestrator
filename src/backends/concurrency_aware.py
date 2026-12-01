@@ -100,7 +100,7 @@ from src.backends.topology_helpers import (
     port_of as _extract_port,
     shape_for_regions as _shape_for_regions,
 )
-from src.env_parsing import env_bool
+from src.runtime_env_flags import env_flag
 
 
 def _slot_filename(role: str, session_id: str, txn_id: str) -> str:
@@ -1058,13 +1058,9 @@ class ConcurrencyAwareBackend:
 
     @staticmethod
     def _reverse_migration_enabled() -> bool:
-        """WP-4: gate the quarter→full reverse migration trigger. Default off
-        until the gate passes (30-min mixed traffic shows reverse migrations
-        firing; solo-after-burst latency ≤+10% vs solo-only baseline)."""
-        import os as _os
-        return _os.environ.get("ORCHESTRATOR_REVERSE_MIGRATION", "0").strip() in {
-            "1", "true", "yes", "on",
-        }
+        """WP-4: gate the quarter→full reverse migration trigger. Code default off;
+        the production launcher setdefaults it to 1 (see ``src.runtime_env_flags``)."""
+        return env_flag("ORCHESTRATOR_REVERSE_MIGRATION")
 
     def _maybe_spawn_reverse_migration(self, released_quarter_idx: int) -> None:
         """WP-4: check the four reverse-migration guards and, if all pass,
@@ -1292,13 +1288,13 @@ class ConcurrencyAwareBackend:
 
     @staticmethod
     def _placement_state_machine_enabled() -> bool:
-        """WP-2: gate the topology-safe placement filter + poll-on-queue fallback."""
-        return env_bool("ORCHESTRATOR_PLACEMENT_STATE_MACHINE", False)
+        """WP-2: topology-safe placement filter + poll-on-queue fallback (launcher default on)."""
+        return env_flag("ORCHESTRATOR_PLACEMENT_STATE_MACHINE")
 
     @staticmethod
     def _cross_role_disjoint_placement_enabled() -> bool:
         """Part A (shape-keyed-contention-gating): exclude regions held by OTHER roles too."""
-        return env_bool("ORCHESTRATOR_CROSS_ROLE_DISJOINT_PLACEMENT", False)
+        return env_flag("ORCHESTRATOR_CROSS_ROLE_DISJOINT_PLACEMENT")
 
     @staticmethod
     def _shape_aware_contention_enabled() -> bool:
@@ -1314,7 +1310,7 @@ class ConcurrencyAwareBackend:
     def _contention_backfill_enabled() -> bool:
         """W-38 (C backfill): default-off ORCHESTRATOR_CONTENTION_BACKFILL (also
         requires the dual shape-aware gate)."""
-        if not env_bool("ORCHESTRATOR_CONTENTION_BACKFILL", False):
+        if not env_flag("ORCHESTRATOR_CONTENTION_BACKFILL"):
             return False
         return ConcurrencyAwareBackend._shape_aware_contention_enabled()
 
@@ -1787,6 +1783,7 @@ class ConcurrencyAwareBackend:
             from src.runtime.cpu_region_lock import (
                 active_region_holders,
                 held_regions_by_role,
+                read_lock_owner_snapshot,
             )
             from src.runtime.instance_topology import get_instance_regions
             from src.scheduling.contention_gate import ContentionDenied, get_gate
@@ -1809,7 +1806,9 @@ class ConcurrencyAwareBackend:
             timeout_class = "admission_denied"
             timeout_code = "placement_unavailable"
             while True:
-                all_holders = active_region_holders()
+                # A2-17: one /proc/locks snapshot per poll iteration, shared below.
+                _lock_owners = read_lock_owner_snapshot()
+                all_holders = active_region_holders(owners=_lock_owners)
                 holders_for_role = all_holders.get(self._topology_role, [])
                 # DISPATCH-A: BURST_PREFER_SPLIT abandons the full instance for
                 # split instances the moment the role has an in-flight holder (design
@@ -1862,7 +1861,7 @@ class ConcurrencyAwareBackend:
                 # quarter. `held_regions_by_role()` is the exact physical truth
                 # (never over-reports the phantom full) and matches the
                 # shape-aware seam. Recomputed per poll so releases are observed.
-                held_by_role = held_regions_by_role(instance_regions)
+                held_by_role = held_regions_by_role(instance_regions, owners=_lock_owners)
                 same_role_regions = held_by_role.get(
                     self._topology_role, frozenset()
                 )
