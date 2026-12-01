@@ -46,6 +46,11 @@ from scripts.graph_router.extract_training_data import normalize_action
 # Kernel STORE path (production/cpu), not an in-tree build literal.
 from scripts.server.stack_paths import LLAMA_SERVER
 from orchestration.repl_memory.indexed_memory_policy import indexed_memory_predicate
+from orchestration.repl_memory.memory_record import (
+    _epd3_canonical_embedding_text_on,
+    canonical_embedding_text,
+    record_from_legacy_context,
+)
 
 TEXT_FIELDS = (
     "objective",
@@ -86,13 +91,44 @@ def memory_embedding_text(
     context: dict,
     outcome: object,
     limit: int = 450,
+    canonical: bool | None = None,
 ) -> str:
     """Return stable semantic text for rebuilding a memory embedding.
 
-    Older seeded rows often used ``task_description`` instead of ``objective``.
-    The repair path must preserve those rows too; otherwise a full rebuild can
-    silently drop valid SQLite memories from the FAISS/id_map mirror.
+    When ``epd3_canonical_embedding_text`` is OFF (default until EG2 re-embed),
+    preserves the legacy raw-field BGE repair text byte-for-byte. When ON (or
+    ``canonical=True``), normalizes through ``canonical_embedding_text(...)``
+    so repair paths never re-introduce raw unprefixed or ``priority:`` drift.
     """
+    use_canonical = _epd3_canonical_embedding_text_on() if canonical is None else bool(canonical)
+    if use_canonical:
+        rec = record_from_legacy_context(context if isinstance(context, dict) else {})
+        if rec.is_task_memory():
+            return canonical_embedding_text(
+                objective=rec.objective,
+                task_type=rec.task_type,
+            )
+        task_type = context.get("task_type") if isinstance(context, dict) else None
+        for field in TEXT_FIELDS:
+            text = _text_value(context.get(field) if isinstance(context, dict) else None)
+            if text:
+                return canonical_embedding_text(objective=text, task_type=task_type)
+        fallback_parts = [
+            f"action_type={action_type}",
+            f"action={action}",
+        ]
+        for field in ("task_type", "source", "question_id", "suite", "tier"):
+            text = _text_value(context.get(field) if isinstance(context, dict) else None)
+            if text:
+                fallback_parts.append(f"{field}={text}")
+        outcome_text = _text_value(outcome)
+        if outcome_text:
+            fallback_parts.append(f"outcome={outcome_text[:160]}")
+        return canonical_embedding_text(
+            objective=" | ".join(fallback_parts),
+            task_type=task_type,
+        )
+
     for field in TEXT_FIELDS:
         text = _text_value(context.get(field))
         if text:
@@ -114,6 +150,8 @@ def memory_embedding_text(
 
 def rows_for_embedding(
     rows: list[tuple[str, str, str, str | None, object, float]],
+    *,
+    canonical: bool | None = None,
 ) -> tuple[list[tuple[str, str, dict, str, float]], dict[str, int]]:
     """Normalize SQLite memory rows into re-embedding rows and skip counts."""
     valid_rows: list[tuple[str, str, dict, str, float]] = []
@@ -134,6 +172,7 @@ def rows_for_embedding(
             action_type=action_type,
             context=ctx,
             outcome=outcome,
+            canonical=canonical,
         )
         if not text:
             skipped["empty_text"] += 1
@@ -273,6 +312,11 @@ def main():
         default=None,
         help="Optional newline-delimited memory IDs to re-embed instead of all rows.",
     )
+    parser.add_argument(
+        "--canonical-epd3",
+        action="store_true",
+        help="Use EPD-3 canonical priority-free embedding text (post-EG2 only).",
+    )
     args = parser.parse_args()
 
     db_path = Path(args.db)
@@ -302,7 +346,9 @@ def main():
             )
     logger.info("Loaded %d memories", len(rows))
 
-    valid_rows, skipped = rows_for_embedding(rows)
+    valid_rows, skipped = rows_for_embedding(
+        rows, canonical=True if args.canonical_epd3 else None
+    )
 
     total = len(valid_rows)
     logger.info(

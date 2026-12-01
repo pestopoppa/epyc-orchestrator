@@ -709,9 +709,17 @@ class EpisodicStore:
         """
         self._refresh_embedding_store_if_changed()
 
+        from orchestration.repl_memory.source_filter import (
+            episodic_source_filter_enabled,
+            filter_memories_by_source,
+        )
+
+        source_filter_on = episodic_source_filter_enabled()
+
         # Phase 1: Embedding search (FAISS or NumPy)
-        # Over-fetch to account for filtering
-        candidates = self._embedding_store.search(query_embedding, k=k * 2)
+        # Over-fetch to account for filtering (widen only when source filter is active)
+        fetch_k = k * 4 if source_filter_on else k * 2
+        candidates = self._embedding_store.search(query_embedding, k=fetch_k)
 
         if not candidates:
             return []
@@ -778,6 +786,8 @@ class EpisodicStore:
             results.append(entry)
 
         # Sort by similarity score and return top k
+        if source_filter_on:
+            results = filter_memories_by_source(results, enabled=True)
         results.sort(key=lambda m: m.similarity_score, reverse=True)
         return results[:k]
 

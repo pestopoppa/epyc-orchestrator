@@ -469,6 +469,12 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # composition can be separated by source. Write side only: default off, no retrieval change. Read through
     # src.flag_env.episodic_source_label_on(), so POST /config toggles it live.
     FeatureSpec("episodic_source_label", False, False, "EPISODIC_SOURCE_LABEL", "M-27d.1: stamp request_source (interactive/autopilot/benchmark/repl_experiment) on episodic task-start journal entries and MemRL rows (extra, not embedded); write side only, retrieval unchanged", env_on="1", env_off="0"),
+    # M-27d.1: gate context.source allowlist/exclusion retrieval filter for the future flagged A/B.
+    # Default OFF in test and prod; off = zero filtering, full recall pool unchanged.
+    FeatureSpec("episodic_source_filter", False, False, "EPISODIC_SOURCE_FILTER", "M-27d.1: gate context.source allowlist/exclusion filter on episodic retrieval for flagged A/B (default off; off = zero filtering)", env_on="1", env_off="0"),
+    # EPD-3: drop priority: segment and use single-convention canonical_embedding_text on live writers/queries.
+    # Default OFF until EG2 re-embed window completes; off = byte-identical legacy BGE embedding text.
+    FeatureSpec("epd3_canonical_embedding_text", False, False, "EPD3_CANONICAL_EMBEDDING_TEXT", "EPD-3: drop priority: segment via canonical_embedding_text on live episodic writers/queries; keep OFF until EG2 store re-embed completes (default off)", env_on="1", env_off="0"),
     # M-12k (2026-11-19): the memory-off arm of the frontdoor answer-quality A/B. ON (default) = today's
     # behaviour: the learned HybridRouter (episodic KNN over MemRL memories) picks the initial role, the
     # execution mode, the try-cheap-first Q-value gate and the plan-review Q-value gate. OFF = those four
@@ -1189,6 +1195,8 @@ class Features:
     pdf_route_lighton: bool = False
     l3_textrow: bool = False
     episodic_source_label: bool = False  # M-27d.1: stamp request_source on episodic rows (write side)
+    episodic_source_filter: bool = False  # M-27d.1: gate context.source retrieval filter for flagged A/B (default off)
+    epd3_canonical_embedding_text: bool = False  # EPD-3: drop priority: segment on live embedding text (keep OFF until EG2 re-embed)
     episodic_routing_lookups: bool = True  # M-12k: False skips episodic lookups in routing (see registry)
     barter_slot_valuation: bool = False  # ORCH-BARTER-SLOT-VAL-1: <50 us whole-slot joint (ready, victim) valuation in PrefixRouter (default off)
     sag_citation_and_fts_expand: bool = False  # UTM-SAG-CITATOR-AND-EXPANSION-1: SAG-Wiki anchor relocator + SAG2 1-hop FTS5 expansion in ms.search/ms.expand (default off)

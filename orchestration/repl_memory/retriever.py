@@ -20,6 +20,7 @@ import numpy as np
 
 from .embedder import TaskEmbedder
 from .episodic_store import EpisodicStore, MemoryEntry
+from .source_filter import episodic_source_filter_enabled, filter_memories_by_source
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,11 @@ class TwoPhaseRetriever:
 
         if not candidates:
             return []
+
+        if episodic_source_filter_enabled():
+            candidates = filter_memories_by_source(candidates, enabled=True)
+            if not candidates:
+                return []
 
         # Compute similarities for candidates
         query_norm = embedding / (np.linalg.norm(embedding) + 1e-8)
@@ -766,6 +772,11 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
 
         if not candidates:
             return []
+
+        if episodic_source_filter_enabled():
+            candidates = filter_memories_by_source(candidates, enabled=True)
+            if not candidates:
+                return []
 
         # Compute similarities for candidates
         query_norm = embedding / (np.linalg.norm(embedding) + 1e-8)

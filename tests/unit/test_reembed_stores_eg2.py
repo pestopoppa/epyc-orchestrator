@@ -163,7 +163,7 @@ def make_episodic(d: Path, n: int = 12, dim: int = 1024) -> dict[str, str]:
             ctx,
             outcome="success",
         )
-        texts[mid] = f"type:{task_type} | objective:{objective} | priority:normal"
+        texts[mid] = f"type:{task_type} | objective:{objective}"
     store.close()
     return texts
 

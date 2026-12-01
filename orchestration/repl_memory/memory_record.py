@@ -49,9 +49,10 @@ construction, so performance fields can never influence similarity search.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 #: Cap on the text handed to the embedder. BGE-large truncates around 512
 #: tokens anyway, so a generous character bound loses nothing while keeping the
@@ -295,6 +296,123 @@ def join_embedding_segments(segments: Any, max_chars: int = EMBED_TEXT_MAX_CHARS
     return EMBED_SEGMENT_SEPARATOR.join(parts)[:max_chars]
 
 
+def _epd3_canonical_embedding_text_on() -> bool:
+    """Lazy flag reader for EPD-3 single-convention canonical embedding text.
+
+    Default OFF so live BGE store writes stay 100% byte-identical until the
+    EG2 re-embed window completes. Imported lazily for offline scripts.
+    """
+    try:
+        from src.flag_env import epd3_canonical_embedding_text_on
+
+        return epd3_canonical_embedding_text_on()
+    except Exception:  # pragma: no cover - offline script fallback
+        for env_key in (
+            "ORCHESTRATOR_EPD3_CANONICAL_EMBEDDING_TEXT",
+            "ORCHESTRATOR_FEATURE_EPD3_CANONICAL_EMBEDDING_TEXT",
+        ):
+            raw = os.environ.get(env_key)
+            if raw is not None:
+                return raw.strip().lower() in {"1", "true", "yes", "on"}
+        return False
+
+
+_CANONICAL_PREFIX_RE = re.compile(r"^(?:type:[^|\n]+ \| )?objective:")
+_PRIORITY_SEGMENT_RE = re.compile(r"(?:^|\s\|\s)priority:")
+_LEGACY_DRIFT_SEGMENT_RE = re.compile(r"\s\|\s(?:priority|constraints|input_types):")
+
+
+def canonical_embedding_text(
+    objective: str | None = None,
+    task_type: str | None = None,
+    priority: str | None = None,
+    *,
+    context: dict[str, Any] | None = None,
+    record: MemoryRecord | None = None,
+) -> str:
+    """Single-convention EPD-3 embedding text: drops ``priority:`` completely.
+
+    Normalizes every writer and re-embedder path identically to::
+
+        type:{task_type} | objective:{objective}
+
+    or ``objective:{objective}`` when ``task_type`` is blank/absent. ``priority``
+    is accepted for signature parity with ``embedding_text_for`` and deliberately
+    excluded so writer path cannot leak into the vector.
+    """
+    del priority  # deliberately dropped in canonical single-convention text
+    if record is not None:
+        objective = record.objective
+        task_type = record.task_type
+    elif context is not None:
+        adapted = record_from_legacy_context(context)
+        objective = adapted.objective
+        task_type = adapted.task_type
+
+    clean_type = (str(task_type).strip() if task_type is not None else "") or None
+    clean_obj = (str(objective) if objective is not None else "").strip()
+    return join_embedding_segments(
+        (
+            ("type", clean_type),
+            ("objective", clean_obj),
+        )
+    )
+
+
+def verify_single_convention(
+    texts: Iterable[str],
+    *,
+    contexts: Iterable[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Fail closed if any embedding text carries ``priority:`` or mixed conventions.
+
+    Checks that every entry conforms to ``canonical_embedding_text`` (either
+    ``type:<non-empty> | objective:<text>`` or ``objective:<text>`` with zero
+    ``priority:`` or drifted segments). When ``contexts`` is supplied, also
+    verifies exact byte equality with ``canonical_embedding_text(context=ctx)``.
+    """
+    text_list = list(texts)
+    ctx_list = list(contexts) if contexts is not None else None
+    if ctx_list is not None and len(ctx_list) != len(text_list):
+        raise ValueError(
+            f"single-convention verify length mismatch: {len(text_list)} texts vs {len(ctx_list)} contexts"
+        )
+
+    with_type = 0
+    objective_only = 0
+    for idx, text in enumerate(text_list):
+        if not isinstance(text, str) or not text:
+            raise ValueError(f"row {idx}: empty or non-string embedding text")
+        if _PRIORITY_SEGMENT_RE.search(text):
+            raise ValueError(f"row {idx}: priority: segment leaked into embedding text: {text[:120]!r}")
+        if _LEGACY_DRIFT_SEGMENT_RE.search(text):
+            raise ValueError(f"row {idx}: drifted segment in embedding text: {text[:120]!r}")
+        if not _CANONICAL_PREFIX_RE.match(text):
+            raise ValueError(
+                f"row {idx}: non-canonical embedding text (expected [type:... | ]objective:...): {text[:120]!r}"
+            )
+        if ctx_list is not None:
+            expected = canonical_embedding_text(context=ctx_list[idx])
+            if text != expected:
+                raise ValueError(
+                    f"row {idx}: embedding text differs from canonical_embedding_text: "
+                    f"got {text[:120]!r}, expected {expected[:120]!r}"
+                )
+        if text.startswith("type:"):
+            with_type += 1
+        else:
+            objective_only += 1
+
+    return {
+        "ok": True,
+        "checked": len(text_list),
+        "with_type": with_type,
+        "objective_only": objective_only,
+        "priority_leakage": 0,
+        "convention_violations": 0,
+    }
+
+
 @dataclass
 class MemoryRecord:
     """One episodic memory, in the shape every write site must produce."""
@@ -315,13 +433,17 @@ class MemoryRecord:
     metrics: dict[str, Any] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
-    def embedding_text(self) -> str:
+    def embedding_text(self, *, canonical: bool | None = None) -> str:
         """The ONE embedding convention, for every write site.
 
-        Matches the historical ``type: | objective: | priority:`` shape so
-        vectors written before and after this change remain comparable, but is
-        now produced in exactly one place instead of four.
+        When ``epd3_canonical_embedding_text`` is OFF (default until EG2 re-embed),
+        preserves the historical ``type: | objective: | priority:`` shape byte-for-byte.
+        When ON (or ``canonical=True``), delegates to ``canonical_embedding_text``
+        which drops ``priority:`` completely.
         """
+        use_canonical = _epd3_canonical_embedding_text_on() if canonical is None else bool(canonical)
+        if use_canonical:
+            return canonical_embedding_text(objective=self.objective, task_type=self.task_type)
         return join_embedding_segments(
             (
                 ("type", self.task_type or None),
@@ -381,6 +503,8 @@ def embedding_text_for(
     objective: str | None,
     task_type: str | None = None,
     priority: str | None = None,
+    *,
+    canonical: bool | None = None,
 ) -> str:
     """The canonical embedding text for a loose (objective, task_type, priority).
 
@@ -400,7 +524,7 @@ def embedding_text_for(
         objective=objective or "",
         task_type=task_type,
         priority=priority,
-    ).embedding_text()
+    ).embedding_text(canonical=canonical)
 
 
 def build_memory_record(

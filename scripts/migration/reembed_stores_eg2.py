@@ -260,7 +260,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 
@@ -1068,9 +1068,9 @@ class EpisodicComponent(FaissComponent):
     table = "memories"
     _extra_copy = (".episodic_faiss.lock",)
     text_source = (
-        "memories.context (JSON) -> record_from_legacy_context(ctx).embedding_text() "
-        "[objective|task_description + task_type + priority; orchestration/repl_memory/"
-        "memory_record.py, the convention reseed_episodic_store.py wrote]"
+        "memories.context (JSON) -> canonical_embedding_text(objective, task_type) "
+        "[objective|task_description + task_type, priority dropped; orchestration/repl_memory/"
+        "memory_record.py, EPD-3 single convention]"
     )
 
     def _inspect_legacy(self, r: ComponentReport) -> None:
@@ -1102,7 +1102,10 @@ class EpisodicComponent(FaissComponent):
                 if not rec.is_task_memory():
                     out[mid] = (None, "no_task_text")
                     continue
-                text = rec.embedding_text()
+                text = mr.canonical_embedding_text(
+                    objective=rec.objective,
+                    task_type=rec.task_type,
+                )
             except Exception:  # noqa: BLE001 - odd field types: report, do not guess
                 out[mid] = (None, "bad_task_fields")
                 continue
@@ -1703,6 +1706,42 @@ def copy_unit(unit: Unit, migrating: Path, log: RunLog) -> dict[str, Any]:
     return {"managed_copy": managed_copy, "old_vectors": old_vectors, "carried": carried}
 
 
+def verify_single_convention(
+    target: Path | str | Iterable[str],
+    *,
+    contexts: Iterable[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Post-verify EPD-3 single-convention canonical text with zero ``priority:`` leakage.
+
+    Accepts either an episodic store directory (reading ``episodic.db`` +
+    ``id_map.npy`` in ``mode=ro``) or an iterable of rendered embedding texts.
+    Fails closed with ``ValueError`` on any ``priority:`` segment or mixed convention.
+    """
+    mr = _memory_record()
+    if isinstance(target, (Path, str)):
+        comp = EpisodicComponent(Path(target))
+        id_map = comp._load_id_map()
+        all_texts: list[str] = []
+        all_contexts: list[dict[str, Any]] = []
+        with _ro_connect(comp.dir / comp.db_name) as con:
+            for chunk in _chunks(id_map, SQL_CHUNK):
+                marks = ",".join("?" * len(chunk))
+                ctx_by_id: dict[str, dict[str, Any]] = {}
+                for mid, ctx_json in con.execute(
+                    f"SELECT id, context FROM memories WHERE id IN ({marks})", list(chunk)
+                ):
+                    ctx_by_id[mid] = json.loads(ctx_json)
+                got = comp.resolve_rows(con, chunk)
+                for mid in chunk:
+                    text, reason = got.get(mid, (None, "no_db_row"))
+                    if text is None:
+                        raise ValueError(f"episodic: id {mid} has no source text ({reason})")
+                    all_texts.append(text)
+                    all_contexts.append(ctx_by_id[mid])
+        return mr.verify_single_convention(all_texts, contexts=all_contexts)
+    return mr.verify_single_convention(target, contexts=contexts)
+
+
 def reembed_faiss_component(
     comp: FaissComponent, migrating: Path, client: EmbedClient, log: RunLog
 ) -> dict[str, Any]:
@@ -1714,6 +1753,13 @@ def reembed_faiss_component(
     next_report = 0.1
     t0 = time.monotonic()
     for ids, texts in comp.iter_texts():
+        if comp.kind == "episodic":
+            try:
+                verify_single_convention(texts)
+            except ValueError as exc:
+                raise ValidationError(
+                    [f"episodic: single-convention check failed: {exc}"]
+                ) from exc
         vecs = client.embed_documents(texts)
         if vecs.shape != (len(ids), TARGET_DIM):
             raise EmbedError(f"{comp.kind}: embed returned {vecs.shape} for {len(ids)} texts")
@@ -1869,6 +1915,11 @@ def validate_unit(
         n = int(index.ntotal)
         if n == 0:
             continue
+        if isinstance(comp, EpisodicComponent):
+            try:
+                comp_res["single_convention_check"] = verify_single_convention(migrating)
+            except ValueError as exc:
+                failures.append(f"{comp.kind}: single-convention post-verify failed: {exc}")
         # every vector finite and unit-norm
         nonfinite = 0
         offnorm = 0
@@ -2723,6 +2774,7 @@ __all__ = [
     "StoreMarkerError",
     "main",
     "read_marker",
+    "verify_single_convention",
     "verify_store_marker",
 ]
 

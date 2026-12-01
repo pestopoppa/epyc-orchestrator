@@ -67,6 +67,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from orchestration.repl_memory.indexed_memory_policy import indexed_memory_predicate
+from orchestration.repl_memory.memory_record import _epd3_canonical_embedding_text_on
 
 try:
     from scripts.server.stack_manifest import EMBEDDER_PORTS
@@ -389,6 +390,8 @@ def _invoke_reembed(
     ]
     if only_ids_file is not None:
         cmd.extend(["--only-ids-file", str(only_ids_file)])
+    if _epd3_canonical_embedding_text_on():
+        cmd.append("--canonical-epd3")
     logger.info("Invoking reembed_episodic_store.py: %s", " ".join(cmd))
     rc = subprocess.call(cmd)
     if rc != 0:

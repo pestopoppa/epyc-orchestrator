@@ -93,7 +93,9 @@ flags:
   derived_prefill_timeout: baseline
   dynamic_queue_backpressure: baseline
   empty_output_vacuity_guard: baseline
+  epd3_canonical_embedding_text: baseline
   episodic_routing_lookups: baseline
+  episodic_source_filter: baseline
   episodic_source_label: baseline
   escalation_compression: baseline
   eval_batch_serving: baseline

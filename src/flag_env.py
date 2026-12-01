@@ -163,14 +163,37 @@ def flag_env() -> Mapping[str, str]:
     return _FLAG_ENV
 
 
+def _flag_bool(env_var: str) -> bool:
+    """Read a boolean flag-bound knob via ``flag_env()``, never raising."""
+    try:
+        raw = flag_env().get(env_var)
+    except Exception:  # noqa: BLE001
+        raw = os.environ.get(env_var)
+    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def episodic_source_label_on() -> bool:
     """M-27d.1: stamp the request-source label on episodic rows. Default off; runtime-toggleable.
 
     Bound to the ``episodic_source_label`` feature (env ``ORCHESTRATOR_EPISODIC_SOURCE_LABEL=1``);
     a live ``POST /config`` override wins. Never raises: an unreadable overlay reads as off.
     """
-    try:
-        raw = flag_env().get("ORCHESTRATOR_EPISODIC_SOURCE_LABEL")
-    except Exception:  # noqa: BLE001
-        raw = os.environ.get("ORCHESTRATOR_EPISODIC_SOURCE_LABEL")
-    return raw is not None and raw.strip().lower() in {"1", "true", "yes", "on"}
+    return _flag_bool("ORCHESTRATOR_EPISODIC_SOURCE_LABEL")
+
+
+def episodic_source_filter_on() -> bool:
+    """M-27d.1: gate ``context.source`` retrieval filtering for flagged A/B. Default off.
+
+    Bound to ``episodic_source_filter`` (env ``ORCHESTRATOR_EPISODIC_SOURCE_FILTER=1``).
+    Never raises: an unreadable overlay reads as off.
+    """
+    return _flag_bool("ORCHESTRATOR_EPISODIC_SOURCE_FILTER")
+
+
+def epd3_canonical_embedding_text_on() -> bool:
+    """EPD-3: drop ``priority:`` and use ``canonical_embedding_text`` on live writers/queries. Default off.
+
+    Bound to ``epd3_canonical_embedding_text`` (env ``ORCHESTRATOR_EPD3_CANONICAL_EMBEDDING_TEXT=1``).
+    Must stay off on BGE until the EG2 store re-embed completes. Never raises.
+    """
+    return _flag_bool("ORCHESTRATOR_EPD3_CANONICAL_EMBEDDING_TEXT")
