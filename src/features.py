@@ -374,8 +374,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # the DECOUPLED shadow-emission path: plan_review requires memrl (see validate()), but
     # the decision-plane shadow machinery must be able to flow WITHOUT flipping plan_review
     # (and therefore without requiring memrl). Always-on trace emission (TM-3) is independent
-    # of both flags; these gate only the extra shadow processing / (blocked) enforcement.
-    FeatureSpec("review_decision_shadow", False, False, "REVIEW_DECISION_SHADOW", "RD-5: emit + trace review-plane decisions (verifier precedence, reject-admissibility, warn-only downgrade) WITHOUT acting. Decoupled from plan_review→memrl (no dependencies)."),
+    # of both flags. A4-M2: NO orchestrator runtime code currently reads
+    # review_decision_shadow — shadow_decide() is called unconditionally by the offline
+    # scripts/review/review_replay_50.py, so the flag is declarative only and attesting it
+    # on uvicorn workers proves nothing about TM-8 coverage. Do not use it as a gate.
+    FeatureSpec("review_decision_shadow", False, False, "REVIEW_DECISION_SHADOW", "RD-5: declarative only (A4-M2) — no runtime code reads it; shadow_decide runs unconditionally from the offline replay. Decoupled from plan_review→memrl (no dependencies)."),
     FeatureSpec("review_decision_enforce", False, False, "REVIEW_DECISION_ENFORCE", "RD-5: ACT on review-plane decisions. Default OFF and BLOCKED on the H-LB LB-6 latency/sampling budget gate — do not enable until that gate passes."),
     # gpu-serving-tie-in-program P0-7: role-agnostic GPU-resident shadow lane
     # (MI210). Default-off in BOTH test and prod. Gates only the lane's

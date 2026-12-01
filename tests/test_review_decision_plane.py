@@ -128,6 +128,25 @@ class TestDecisionPlaneFlags:
         assert f.review_decision_shadow is False
         assert f.review_decision_enforce is False
 
+    def test_shadow_flag_has_no_runtime_reader(self):
+        """A4-M2 guard: nothing under src/ may read review_decision_shadow.
+
+        The flag is declarative only (shadow_decide runs unconditionally from the
+        offline replay), so it must not gate a campaign attestation. If you wire it,
+        update this test, the features.py note and the RCP-W1 manifest together.
+        """
+        import re
+        from pathlib import Path
+
+        src = Path(__file__).resolve().parents[1] / "src"
+        pat = re.compile(r"review_decision_shadow")
+        readers = [
+            str(p.relative_to(src))
+            for p in src.rglob("*.py")
+            if p.name != "features.py" and pat.search(p.read_text(encoding="utf-8"))
+        ]
+        assert readers == []
+
     def test_shadow_flag_has_no_memrl_dependency(self):
         """Decoupled path: enabling shadow does NOT require memrl (unlike plan_review)."""
         f = Features(review_decision_shadow=True, memrl=False)
