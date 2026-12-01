@@ -42,11 +42,12 @@ from src.api.routes.dashboard_tap import (
     _INFERENCE_TAP_EVENTS_PATH,
     _INFERENCE_TAP_PATH,
     _REPL_TAP_PATH,
+    _dashboard_tmp_dir,
 )
 
 # --- Producer file locations (mirror dashboard.py; guarded by test) ----------
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_TMP_DIR = Path("/mnt/raid0/llm/tmp")
+_TMP_DIR = _dashboard_tmp_dir()
 _LOG_DIR = _REPO_ROOT / "logs"
 
 AUTOPILOT_PHASE_PATH = _TMP_DIR / "autopilot_phase.json"

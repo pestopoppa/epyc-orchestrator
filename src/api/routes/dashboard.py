@@ -25,8 +25,9 @@ import json
 import logging
 import os
 import re
-import time
 import sqlite3
+import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,7 +55,10 @@ from src.api.routes.dashboard_snapshot import (
 )
 from src.api.routes.dashboard_freshness import (
     Source as _FreshnessSource,
+    attach_degraded_errors as _attach_degraded_errors,
+    degraded as _degraded,
     envelope as _freshness_envelope,
+    record_degraded as _record_degraded,
     value_consistency as _value_consistency,
 )
 from src.api.routes.dashboard_panels import (
@@ -67,6 +71,7 @@ from src.api.routes.dashboard_tap import (
     _INFERENCE_TAP_PATH,
     _REPL_TAP_PATH,
     _TAP_SENTINEL_PATH,
+    _dashboard_tmp_dir,
     _parse_inference_sections,
     _parse_structured_tap_requests,
     _parse_trial_state,
@@ -162,10 +167,10 @@ router = APIRouter()
 ORCHESTRATOR_LOG_DIR = _REPO_ROOT / "logs"
 PROGRESS_LOG_DIR = ORCHESTRATOR_LOG_DIR / "progress"
 AUTOPILOT_LOG = ORCHESTRATOR_LOG_DIR / "autopilot.log"
-AUTOPILOT_PHASE_PATH = Path("/mnt/raid0/llm/tmp/autopilot_phase.json")
+AUTOPILOT_PHASE_PATH = _dashboard_tmp_dir() / "autopilot_phase.json"
 ORCHESTRATOR_STATE_PATH = ORCHESTRATOR_LOG_DIR / "orchestrator_state.json"
 REPO_READINESS_DIR = Path("/mnt/raid0/llm/epyc-root/data/repo_readiness")
-REPO_READINESS_PROGRESS_DIR = Path("/mnt/raid0/llm/epyc-root/progress/2026-06")
+REPO_READINESS_PROGRESS_DIR = Path("/mnt/raid0/llm/epyc-root/progress")
 
 
 def _load_state_services() -> list[dict[str, Any]]:
@@ -173,7 +178,13 @@ def _load_state_services() -> list[dict[str, Any]]:
     return _load_state_services_impl(ORCHESTRATOR_STATE_PATH)
 
 
-def _stamp(payload: dict[str, Any], key: str, *, now: float | None = None) -> dict[str, Any]:
+def _stamp(
+    payload: dict[str, Any],
+    key: str,
+    *,
+    now: float | None = None,
+    errors: Iterable[dict[str, str]] | None = None,
+) -> dict[str, Any]:
     """Attach a uniform ``_freshness`` envelope to a panel payload, in place.
 
     Additive and non-breaking — existing keys are untouched, so current frontend
@@ -183,11 +194,20 @@ def _stamp(payload: dict[str, Any], key: str, *, now: float | None = None) -> di
     degrades to a minimal live envelope rather than crashing the endpoint.
     """
     now = time.time() if now is None else now
+    prior_errors = (
+        list(payload["_freshness"].get("errors") or [])
+        if isinstance(payload.get("_freshness"), dict)
+        else []
+    )
     spec = _PANELS_BY_KEY.get(key)
     sources = spec.live_sources() if spec is not None else []
     payload["_freshness"] = _freshness_envelope(
         sources, now=now, generated_at=payload.get("generated_at", now)
     )
+    if prior_errors:
+        _attach_degraded_errors(payload, prior_errors)
+    if errors:
+        _attach_degraded_errors(payload, errors)
     return payload
 
 
@@ -373,6 +393,17 @@ def _latest_matching_file(root: Path, pattern: str) -> Path | None:
     return max(candidates, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
 
+def _latest_matching_file_by_name(root: Path, pattern: str) -> Path | None:
+    """Pick the newest dated report by filename (tie-broken on mtime)."""
+    try:
+        candidates = [path for path in root.glob(pattern) if path.is_file()]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (path.name, path.stat().st_mtime_ns))
+
+
 def _load_json_file(path: Path | None) -> dict[str, Any]:
     if path is None:
         return {}
@@ -408,7 +439,10 @@ def _repo_readiness_summary(
             str(item.get("criterion_id") or ""),
         ),
     )[:top_n]
-    markdown_path = _latest_matching_file(
+    markdown_path = _latest_matching_file_by_name(
+        progress_dir,
+        "*/repo-readiness-remediation-*.md",
+    ) or _latest_matching_file_by_name(
         progress_dir,
         "repo-readiness-remediation-*.md",
     )
@@ -1095,6 +1129,7 @@ async def _sample_slots_with_placement_window(
     active_mode: str,
     *,
     max_attempts: int = 2,
+    ports: list[int] | None = None,
 ) -> dict[str, Any]:
     """Bracket `/slots` with placement reads and retry one torn window.
 
@@ -1106,12 +1141,18 @@ async def _sample_slots_with_placement_window(
     result: dict[str, Any] = {}
     for attempt in range(1, attempts + 1):
         frame_started_at = time.time()
-        placement_before = _region_locks_payload(active_mode)
+        placement_before = await asyncio.to_thread(_region_locks_payload, active_mode)
         placement_before_at = time.time()
         slots_started_at = time.time()
-        slots_by_port, slots_poll_meta = await _poll_all_slots()
+        if ports is not None:
+            try:
+                slots_by_port, slots_poll_meta = await _poll_all_slots(ports=ports)
+            except TypeError:
+                slots_by_port, slots_poll_meta = await _poll_all_slots()
+        else:
+            slots_by_port, slots_poll_meta = await _poll_all_slots()
         slots_completed_at = time.time()
-        placement_after = _region_locks_payload(active_mode)
+        placement_after = await asyncio.to_thread(_region_locks_payload, active_mode)
         placement_after_at = time.time()
         stable = _placement_frame_signature(placement_before) == _placement_frame_signature(
             placement_after
@@ -1615,7 +1656,6 @@ def _region_locks_payload(
 ) -> dict[str, Any]:
     """Return the current per-region lock snapshot as plain JSON data."""
     import os
-    from pathlib import Path
 
     # Resolve realized-fleet-first (C1) so the `launch_selected` overlay (M2)
     # tracks the live fleet, not a launch-time env hint. A caller that passes an
@@ -1635,7 +1675,7 @@ def _region_locks_payload(
         occupancy_before_observed_at = time.time()
         occupancy = read_region_occupancy()
     except Exception:
-        tmp_dir = Path("/mnt/raid0/llm/tmp")
+        tmp_dir = _dashboard_tmp_dir()
         occupancy = {"entries": [], "per_region": {}}
         occupancy_before_observed_at = time.time()
         from src.runtime.cpu_region_lock import _current_lock_owner_pids
@@ -2686,7 +2726,7 @@ async def planner_tap_stream(request: Request, tail_bytes: int = 16384) -> Strea
     The tap is APPENDED across planner sessions with section separators,
     so the panel shows recent planner history at a glance.
     """
-    planner_tap_path = Path("/mnt/raid0/llm/tmp/planner_tap.log")
+    planner_tap_path = _PLANNER_TAP_PATH
 
     async def event_gen():
         try:
@@ -2812,26 +2852,79 @@ async def inference_tap_stream(request: Request) -> StreamingResponse:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/dashboard/api/process_status")
-async def process_status() -> JSONResponse:
-    """Aliveness check for autopilot + count of GEPA worker subprocesses."""
-    autopilot = _process_info_by_match("autopilot.py start")
-    # Count spawn_main children (GEPA workers + reembed workers)
-    try:
-        import subprocess
+def _read_process_table() -> list[tuple[int, int, str]]:
+    """Return ``[(pid, ppid, cmd), ...]`` from ``ps -eo pid,ppid,args``."""
+    import subprocess
 
-        out = subprocess.run(
-            ["pgrep", "-cf", "spawn_main"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        ).stdout.strip()
-        n_workers = int(out) if out else 0
-    except Exception:
-        n_workers = 0
-    # Recent autopilot log tail (last 3 substantive lines)
+    proc = subprocess.run(
+        ["ps", "-eo", "pid,ppid,args"],
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=True,
+    )
+    rows: list[tuple[int, int, str]] = []
+    for line in proc.stdout.splitlines()[1:]:
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+        except ValueError:
+            continue
+    return rows
+
+
+def _count_descendant_spawn_workers(
+    root_pid: int | None,
+    *,
+    process_table: list[tuple[int, int, str]] | None = None,
+) -> int | None:
+    """Count ``spawn_main`` worker descendants of ``root_pid`` (A1-21).
+
+    Scoped strictly to descendants of the AutoPilot PID rather than a
+    host-wide ``pgrep -cf spawn_main`` so unrelated sessions (pytest-xdist,
+    AutoKernel, other workers) cannot inflate the count. Returns ``None`` on
+    probe failure rather than collapsing to ``0``.
+    """
+    if root_pid is None:
+        return 0
+    try:
+        rows = process_table if process_table is not None else _read_process_table()
+    except Exception as exc:
+        _record_degraded("gepa_worker_count", exc, logger=logger)
+        return None
+    children_by_ppid: dict[int, list[tuple[int, str]]] = {}
+    for pid, ppid, cmd in rows:
+        children_by_ppid.setdefault(ppid, []).append((pid, cmd))
+    visited: set[int] = {int(root_pid)}
+    queue: list[int] = [int(root_pid)]
+    count = 0
+    while queue:
+        parent = queue.pop()
+        for child_pid, cmd in children_by_ppid.get(parent, ()):
+            if child_pid in visited:
+                continue
+            visited.add(child_pid)
+            if "spawn_main" in cmd:
+                count += 1
+            queue.append(child_pid)
+    return count
+
+
+def _process_status_payload() -> dict[str, Any]:
+    """Build the process_status payload synchronously (invoked via asyncio.to_thread)."""
+    autopilot = _process_info_by_match("autopilot.py start")
+    autopilot_pid = (
+        int(autopilot["pid"])
+        if isinstance(autopilot, dict) and autopilot.get("running") and autopilot.get("pid")
+        else None
+    )
+    n_workers = _count_descendant_spawn_workers(autopilot_pid)
+    # Recent autopilot log tail (last 5 substantive lines)
     recent_lines: list[str] = []
     last_log_age_s: float | None = None
+    log_tail_exc: Exception | None = None
     if AUTOPILOT_LOG.exists():
         try:
             mtime = AUTOPILOT_LOG.stat().st_mtime
@@ -2842,8 +2935,8 @@ async def process_status() -> JSONResponse:
                     f.seek(-16 * 1024, 2)
                 tail = f.read().decode("utf-8", errors="ignore")
             recent_lines = [line for line in tail.splitlines() if line.strip()][-5:]
-        except Exception:
-            pass
+        except Exception as exc:
+            log_tail_exc = exc
 
     # Stream-source mtimes — drive the live-dot activity-state badges in the
     # left-column panels. The browser computes its own age from the timestamp
@@ -2851,7 +2944,7 @@ async def process_status() -> JSONResponse:
     def _age_s(p: Path) -> float | None:
         try:
             return time.time() - p.stat().st_mtime
-        except Exception:
+        except OSError:
             return None
 
     phase = _read_autopilot_phase()
@@ -2868,7 +2961,7 @@ async def process_status() -> JSONResponse:
         phase = dict(phase)
         phase.setdefault("idle_reason", "autopilot process not running")
 
-    planner_tap_path = Path("/mnt/raid0/llm/tmp/planner_tap.log")
+    planner_tap_path = _PLANNER_TAP_PATH
     planner_tap_mtime_s: float | None = None
     planner_tap_precedes_process = False
     try:
@@ -2880,30 +2973,44 @@ async def process_status() -> JSONResponse:
     except OSError:
         pass
 
-    return JSONResponse(
-        _stamp(
-            {
-                "autopilot": autopilot,
-                "gepa_worker_count": n_workers,
-                "last_autopilot_log_age_s": last_log_age_s,
-                "autopilot_recent_lines": recent_lines,
-                "autopilot_phase": phase,
-                "autopilot_phase_health": phase_health,
-                "autopilot_outcome_progress": outcome_progress,
-                "autopilot_state": _autopilot_state_summary(),
-                # H2: shared autopilot-plane epoch so a client can cross-check
-                # this panel against the other three and discard a torn set.
-                "state_generation": _autopilot_state_generation(),
-                "autopilot_phase_age_s": phase_age_s,
-                "inference_tap_age_s": _age_s(_INFERENCE_TAP_PATH),
-                "planner_tap_age_s": _age_s(planner_tap_path),
-                "planner_tap_mtime_s": planner_tap_mtime_s,
-                "planner_tap_precedes_autopilot_start": planner_tap_precedes_process,
-            },
-            "process_status",
-        ),
-        headers=_NO_STORE_HEADERS,
+    payload = _stamp(
+        {
+            "autopilot": autopilot,
+            "gepa_worker_count": n_workers,
+            "last_autopilot_log_age_s": last_log_age_s,
+            "autopilot_recent_lines": recent_lines,
+            "autopilot_phase": phase,
+            "autopilot_phase_health": phase_health,
+            "autopilot_outcome_progress": outcome_progress,
+            "autopilot_state": _autopilot_state_summary(),
+            # H2: shared autopilot-plane epoch so a client can cross-check
+            # this panel against the other three and discard a torn set.
+            "state_generation": _autopilot_state_generation(),
+            "autopilot_phase_age_s": phase_age_s,
+            "inference_tap_age_s": _age_s(_INFERENCE_TAP_PATH),
+            "planner_tap_age_s": _age_s(planner_tap_path),
+            "planner_tap_mtime_s": planner_tap_mtime_s,
+            "planner_tap_precedes_autopilot_start": planner_tap_precedes_process,
+        },
+        "process_status",
     )
+    if log_tail_exc is not None:
+        _degraded(payload, "autopilot_log", log_tail_exc, logger=logger)
+    if autopilot_pid is not None and n_workers is None:
+        _degraded(
+            payload,
+            "gepa_worker_count",
+            RuntimeError("process table probe failed"),
+            logger=logger,
+        )
+    return payload
+
+
+@router.get("/dashboard/api/process_status")
+async def process_status() -> JSONResponse:
+    """Aliveness check for autopilot + count of GEPA worker subprocesses."""
+    payload = await asyncio.to_thread(_process_status_payload)
+    return JSONResponse(payload, headers=_NO_STORE_HEADERS)
 
 
 @router.post("/dashboard/api/autopilot_control")
@@ -3026,10 +3133,13 @@ async def insight_graph(
     limit: int = _INSIGHT_GRAPH_DEFAULT_LIMIT,
 ) -> JSONResponse:
     """Return a bounded, read-only graph of StrategyStore and journal insights."""
-    payload = _insight_graph_payload(focus=focus, depth=depth, limit=limit)
-    # H2: shared autopilot-plane epoch (cross-panel coherence cross-check).
-    payload["state_generation"] = _autopilot_state_generation()
-    return JSONResponse(_stamp(payload, "insight_graph"), headers=_NO_STORE_HEADERS)
+    def _build() -> dict[str, Any]:
+        payload = _insight_graph_payload(focus=focus, depth=depth, limit=limit)
+        # H2: shared autopilot-plane epoch (cross-panel coherence cross-check).
+        payload["state_generation"] = _autopilot_state_generation()
+        return _stamp(payload, "insight_graph")
+
+    return JSONResponse(await asyncio.to_thread(_build), headers=_NO_STORE_HEADERS)
 
 
 @router.get("/dashboard/api/optimization_brief")
@@ -3290,8 +3400,8 @@ async def node_detail(port: int) -> JSONResponse:
                             }
                         )
             recent_routed = recent_routed[-15:]
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_degraded("node_recent_routed", exc, logger=logger)
 
     return JSONResponse(
         {
@@ -3374,7 +3484,8 @@ def _read_git_short_sha() -> str | None:
             return None
         # Detached HEAD: file directly contains the SHA
         return head[:7] if len(head) >= 7 else None
-    except Exception:
+    except Exception as exc:
+        _record_degraded("git_head", exc, logger=logger)
         return None
 
 
@@ -3391,7 +3502,7 @@ _PLANNER_HINT_SEEDS_PATH = (
     Path(__file__).resolve().parents[3] / "scripts" / "autopilot" / "operator_seed_strategies.yaml"
 )
 _AUTOPILOT_LOG_DIR = Path(__file__).resolve().parents[3] / "logs"
-_AUTOPILOT_TMP_LOG_DIR = Path("/mnt/raid0/llm/tmp")
+_AUTOPILOT_TMP_LOG_DIR = _dashboard_tmp_dir()
 _AUTOPILOT_CONTROL_AUDIT_PATH = _AUTOPILOT_LOG_DIR / "autopilot_operator_control.jsonl"
 _EPHEMERAL_ACTION_KEYS = EPHEMERAL_ACTION_KEYS
 _WITHIN_NOISE_EXCL = WITHIN_NOISE_EXCLUSIONS
@@ -4105,17 +4216,39 @@ def _autopilot_journal_shards() -> list[Path]:
     return [p for _, p in sorted(ordered, key=lambda t: t[0])]
 
 
+_AUTOPILOT_JOURNAL_CACHE_LOCK = threading.Lock()
+_AUTOPILOT_JOURNAL_CACHE: dict[tuple[tuple[str, int, int], ...], tuple[dict[str, Any], ...]] = {}
+_AUTOPILOT_JOURNAL_CACHE_MAX = 8
+
+
 def _read_autopilot_journal_rows(path: Path | None = None) -> list[dict[str, Any]] | None:
     # With no explicit path, read ALL journal shards (base + rotations) in trial
     # order so journal-derived panels follow the live run across a rotation
     # instead of freezing at the last trial in the base file. An explicit path
     # keeps single-file behaviour for callers that want exactly one shard.
+    # Memoized on (resolved_path, st_size, st_mtime_ns) across shards (A1-08):
+    # stat calls are cheap; full JSONL reparsing across 1k+ trials is not.
     paths = [path] if path is not None else _autopilot_journal_shards()
+    existing: list[tuple[Path, str, int, int]] = []
+    for p in paths:
+        if not p:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        existing.append((p, str(p.resolve()), st.st_size, st.st_mtime_ns))
+    if not existing:
+        return None
+    cache_key = tuple((resolved, size, mtime_ns) for _, resolved, size, mtime_ns in existing)
+    with _AUTOPILOT_JOURNAL_CACHE_LOCK:
+        cached = _AUTOPILOT_JOURNAL_CACHE.get(cache_key)
+    if cached is not None:
+        return [dict(row) for row in cached]
+
     rows: list[dict[str, Any]] = []
     any_read = False
-    for p in paths:
-        if not p or not p.exists():
-            continue
+    for p, _, _, _ in existing:
         try:
             with open(p) as f:
                 for line in f:
@@ -4130,7 +4263,14 @@ def _read_autopilot_journal_rows(path: Path | None = None) -> list[dict[str, Any
             any_read = True
         except Exception:
             continue
-    return rows if any_read else None
+    if not any_read:
+        return None
+    frozen = tuple(rows)
+    with _AUTOPILOT_JOURNAL_CACHE_LOCK:
+        if len(_AUTOPILOT_JOURNAL_CACHE) >= _AUTOPILOT_JOURNAL_CACHE_MAX:
+            _AUTOPILOT_JOURNAL_CACHE.clear()
+        _AUTOPILOT_JOURNAL_CACHE[cache_key] = frozen
+    return [dict(row) for row in frozen]
 
 
 # ── H2: shared snapshot epoch for the autopilot-state plane ──────────────────
@@ -4211,7 +4351,8 @@ def _state_trial_counter(*, state_path: Path | None = None) -> int | None:
     state_path = state_path if state_path is not None else _AUTOPILOT_STATE_PATH
     try:
         state = _read_json_object(state_path)
-    except Exception:
+    except Exception as exc:
+        _record_degraded("autopilot_state", exc, logger=logger)
         return None
     try:
         return int(state.get("trial_counter"))
@@ -4237,7 +4378,11 @@ def _autopilot_snapshot_sources() -> list["_FreshnessSource"]:
     ]
 
 
-def _read_strategy_store_rows(path: Path | None = None) -> list[dict[str, Any]] | None:
+def _read_strategy_store_rows(
+    path: Path | None = None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]] | None:
     """Read StrategyStore rows from the on-disk SQLite mirror in read-only mode."""
     store_dir = path or _STRATEGY_STORE_PATH
     db_path = store_dir / "strategies.db"
@@ -4250,8 +4395,8 @@ def _read_strategy_store_rows(path: Path | None = None) -> list[dict[str, Any]] 
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA query_only = 1")
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            logger.debug("strategy_store PRAGMA query_only failed: %s", exc)
         rows: list[dict[str, Any]] = []
         for row in conn.execute(
             "SELECT id, description, insight, source_trial_id, species, created_at, "
@@ -4289,7 +4434,8 @@ def _read_strategy_store_rows(path: Path | None = None) -> list[dict[str, Any]] 
                 }
             )
         return rows
-    except Exception:
+    except Exception as exc:
+        _record_degraded("strategy_store", exc, errors=errors, logger=logger)
         return None
     finally:
         if conn is not None:
@@ -4299,19 +4445,25 @@ def _read_strategy_store_rows(path: Path | None = None) -> list[dict[str, Any]] 
                 pass
 
 
-def _read_planner_hint_seed_rows(path: Path | None = None) -> list[dict[str, Any]] | None:
+def _read_planner_hint_seed_rows(
+    path: Path | None = None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]] | None:
     """Read planner-hint seed rows from the curated YAML source."""
     seed_path = path or _PLANNER_HINT_SEEDS_PATH
     if not seed_path.exists():
         return None
     try:
         import yaml
-    except Exception:
+    except Exception as exc:
+        _record_degraded("planner_hint_seeds", exc, errors=errors, logger=logger)
         return None
 
     try:
         loaded = yaml.safe_load(seed_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        _record_degraded("planner_hint_seeds", exc, errors=errors, logger=logger)
         return None
     if not isinstance(loaded, list):
         return None
@@ -4385,13 +4537,20 @@ def _insight_graph_payload(
     except (TypeError, ValueError):
         limit = _INSIGHT_GRAPH_DEFAULT_LIMIT
 
+    degraded_errors: list[dict[str, str]] = []
     journal_rows = _read_autopilot_journal_rows()
     journal_rows = journal_rows or []
     journal_rows, journal_meta = _latest_journal_run_rows(
         _effective_journal_trial_rows(journal_rows)
     )
-    strategy_rows = _read_strategy_store_rows() or []
-    planner_hint_rows = _read_planner_hint_seed_rows() or []
+    try:
+        strategy_rows = _read_strategy_store_rows(errors=degraded_errors) or []
+    except TypeError:
+        strategy_rows = _read_strategy_store_rows() or []
+    try:
+        planner_hint_rows = _read_planner_hint_seed_rows(errors=degraded_errors) or []
+    except TypeError:
+        planner_hint_rows = _read_planner_hint_seed_rows() or []
     if strategy_rows:
         graph_rows = [{**row, "_graph_kind": "strategy"} for row in strategy_rows]
         graph_source = "strategy_store"
@@ -5011,7 +5170,7 @@ def _insight_graph_payload(
         "focus_kind": focus_node.get("kind") if focus_node else None,
     }
 
-    return {
+    result = {
         "available": bool(nodes),
         "read_only": True,
         "focus": focus_summary,
@@ -5035,6 +5194,9 @@ def _insight_graph_payload(
         "nodes": selected_nodes,
         "edges": selected_edges,
     }
+    if degraded_errors:
+        _attach_degraded_errors(result, degraded_errors)
+    return result
 
 
 def _shape_baseline_promotion_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -5212,7 +5374,10 @@ def _trial_outcome_summary(
     }
 
 
-def _autopilot_current_code_health() -> dict[str, Any] | None:
+def _autopilot_current_code_health(
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> dict[str, Any] | None:
     """Return the current-code health report when the phase snapshot exists."""
     try:
         report = build_phase_health_report(
@@ -5238,7 +5403,8 @@ def _autopilot_current_code_health() -> dict[str, Any] | None:
                 "blockers": [f"restart advice unavailable: {exc}"],
             }
         return report
-    except Exception:
+    except Exception as exc:
+        _record_degraded("autopilot_code_health", exc, errors=errors, logger=logger)
         return None
 
 
@@ -5286,7 +5452,8 @@ def _newest_autopilot_log() -> Path | None:
             reverse=True,
         )
         return candidates[0] if candidates else None
-    except Exception:
+    except Exception as exc:
+        _record_degraded("autopilot_stdout_log", exc, logger=logger)
         return None
 
 
@@ -5324,13 +5491,12 @@ def _tail_deep_eval_progress(log_path: Path) -> dict[str, int | str] | None:
                 "completed": int(last_match.group(2)),
                 "total": int(last_match.group(3)),
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_degraded("deep_eval_progress", exc, logger=logger)
     return None
 
 
-@router.get("/dashboard/api/autopilot_progress")
-async def autopilot_progress() -> JSONResponse:
+def _autopilot_progress_payload() -> dict[str, Any]:
     """Live progress estimate for the autopilot's currently-running trial.
 
     Sources, in priority order:
@@ -5413,7 +5579,11 @@ async def autopilot_progress() -> JSONResponse:
         },
         "current_code_health": None,
     }
-    current_code_health = _autopilot_current_code_health()
+    degraded_errors: list[dict[str, str]] = []
+    try:
+        current_code_health = _autopilot_current_code_health(errors=degraded_errors)
+    except TypeError:
+        current_code_health = _autopilot_current_code_health()
     # Is autopilot alive? Quick pgrep-equivalent
     try:
         for p in Path("/proc").iterdir():
@@ -5426,8 +5596,8 @@ async def autopilot_progress() -> JSONResponse:
             if "autopilot.py" in cmd and "start" in cmd:
                 out["autopilot_alive"] = True
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_degraded("proc_scan", exc, errors=degraded_errors, logger=logger)
 
     # Read state.json for in_flight_trial
     if _AUTOPILOT_STATE_PATH.exists():
@@ -5446,8 +5616,8 @@ async def autopilot_progress() -> JSONResponse:
                         "elapsed_s": elapsed,
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_degraded("autopilot_state", exc, errors=degraded_errors, logger=logger)
 
     # Per-action_type durations from journal: successive-timestamp deltas
     # (autopilot is serial, so entry[i].timestamp − entry[i-1].timestamp
@@ -5489,8 +5659,8 @@ async def autopilot_progress() -> JSONResponse:
                 all_durations.append(dt)
             out["baseline_promotions"] = baseline_promotions
             out["outcome_kpis"] = outcome_kpis
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_degraded("autopilot_journal", exc, errors=degraded_errors, logger=logger)
     if current_code_health is not None:
         out["current_code_health"] = current_code_health
 
@@ -5600,7 +5770,13 @@ async def autopilot_progress() -> JSONResponse:
 
     # H2: shared autopilot-plane epoch (cross-panel coherence cross-check).
     out["state_generation"] = _autopilot_state_generation()
-    return JSONResponse(_stamp(out, "autopilot_progress"), headers=_NO_STORE_HEADERS)
+    return _stamp(out, "autopilot_progress", errors=degraded_errors)
+
+
+@router.get("/dashboard/api/autopilot_progress")
+async def autopilot_progress() -> JSONResponse:
+    """Live progress estimate for the autopilot's currently-running trial."""
+    return JSONResponse(await asyncio.to_thread(_autopilot_progress_payload), headers=_NO_STORE_HEADERS)
 
 
 @router.get("/dashboard/api/pareto")
@@ -6083,11 +6259,11 @@ async def _autopilot_snapshot_impl(scope: str = "current") -> JSONResponse:
     attempts = 0
     while attempts < _AUTOPILOT_SNAPSHOT_MAX_COHERENCE_ATTEMPTS:
         attempts += 1
-        gen_before = _autopilot_state_generation()
+        gen_before = await asyncio.to_thread(_autopilot_state_generation)
         # ONE shared read of the journal shards for the frame-level summary
         # (reusing the existing rotation-aware reader); the per-panel logic is
         # reused unchanged via the endpoint calls below rather than duplicated.
-        journal_rows = _read_autopilot_journal_rows() or []
+        journal_rows = (await asyncio.to_thread(_read_autopilot_journal_rows)) or []
         journal_max_trial = _journal_max_trial_id(journal_rows)
         state_trial_counter = _state_trial_counter()
         process = json.loads((await process_status()).body)
@@ -6223,6 +6399,8 @@ def _topology_activity_payload(
     now: float | None = None,
     structured_requests: list[dict[str, Any]] | None = None,
     slots_by_port: dict[int, list[dict[str, Any]]] | None = None,
+    port_roles: dict[int, str] | None = None,
+    recent_completed_tasks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Per-role recent activity stats for the topology strip.
 
@@ -6279,7 +6457,7 @@ def _topology_activity_payload(
         )
 
     per_role: dict[str, dict[str, Any]] = {}
-    live_ports = _discover_llama_ports()
+    live_ports = port_roles if port_roles is not None else _discover_llama_ports()
     for svc in expected_stack_services():
         role = base_role(svc.get("role") or "")
         if not role:
@@ -6398,14 +6576,18 @@ def _topology_activity_payload(
             bucket["running"] = True
 
     # Augment from recent_completed_tasks (gives chat-XXX-tracked durations).
-    log_path = _todays_progress_log()
-    completed_pairs, _rolling, _cum = _scan_recent_decisions(log_path)
-    _, recent_completed = _scan_orchestrator_tasks(
-        log_path,
-        in_flight_max_age_s=90.0,
-        completed_window_s=window_s,
-        max_items=80,
-    )
+    # Reuse the caller's scan when provided (A1-04) so _snapshot_impl does not
+    # re-read the entire day's progress JSONL inside _topology_activity_payload.
+    if recent_completed_tasks is None:
+        log_path = _todays_progress_log()
+        _, recent_completed = _scan_orchestrator_tasks(
+            log_path,
+            in_flight_max_age_s=90.0,
+            completed_window_s=window_s,
+            max_items=80,
+        )
+    else:
+        recent_completed = recent_completed_tasks
     for t in recent_completed:
         role = base_role(t.get("final_role") or t.get("chosen_action") or "")
         if not role:
@@ -7072,7 +7254,10 @@ def _count_values(values: list[str]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-async def _poll_all_slots() -> tuple[dict[int, list[dict[str, Any]]], dict[str, Any]]:
+async def _poll_all_slots(
+    *,
+    ports: list[int] | None = None,
+) -> tuple[dict[int, list[dict[str, Any]]], dict[str, Any]]:
     """Concurrently poll /slots on every discovered llama-server port.
 
     Returns (slots_by_port, slots_poll_meta). Every discovered port is present
@@ -7087,7 +7272,7 @@ async def _poll_all_slots() -> tuple[dict[int, list[dict[str, Any]]], dict[str, 
     can mark the affected roles' occupancy as a LOWER BOUND instead of
     silently shrinking the denominator.
     """
-    ports = list(_discover_llama_ports().keys())
+    ports = list(ports) if ports is not None else list(_discover_llama_ports().keys())
     out: dict[int, list[dict[str, Any]]] = {}
     started = time.time()
     if not ports:
@@ -7339,14 +7524,45 @@ _SNAPSHOT_BUILD_STATS: dict[str, Any] = {
 _SNAPSHOT_SERVE_PATH_STALL_S = 30.0
 
 
-@router.get("/dashboard/api/snapshot")
-async def snapshot(view: Literal["full", "machine"] = "full") -> JSONResponse:
-    """Point-in-time state; machine view omits only an equal live-frame alias."""
+_SNAPSHOT_FRAME_CACHE_TTL_S = 0.5
+_SNAPSHOT_FRAME_CACHE: dict[str, Any] = {
+    "monotonic": 0.0,
+    "frame": None,
+}
+_SNAPSHOT_FRAME_LOCK = asyncio.Lock()
+
+
+async def _shared_snapshot_frame(
+    *,
+    max_age_s: float = _SNAPSHOT_FRAME_CACHE_TTL_S,
+    now_mono: float | None = None,
+) -> dict[str, Any]:
+    """Coalesce concurrent / rapid SSE client snapshot builds on this worker (A1-04)."""
+    ts_mono = time.monotonic() if now_mono is None else now_mono
+    cached = _SNAPSHOT_FRAME_CACHE.get("frame")
+    if isinstance(cached, dict) and (ts_mono - float(_SNAPSHOT_FRAME_CACHE.get("monotonic") or 0.0)) < max_age_s:
+        return cached
+    async with _SNAPSHOT_FRAME_LOCK:
+        cached = _SNAPSHOT_FRAME_CACHE.get("frame")
+        if isinstance(cached, dict) and (ts_mono - float(_SNAPSHOT_FRAME_CACHE.get("monotonic") or 0.0)) < max_age_s:
+            return cached
+        frame = await _build_tracked_snapshot_frame()
+        _SNAPSHOT_FRAME_CACHE["monotonic"] = ts_mono
+        _SNAPSHOT_FRAME_CACHE["frame"] = frame
+        return frame
+
+
+async def _build_tracked_snapshot_frame() -> dict[str, Any]:
+    """Build one snapshot frame and update `_SNAPSHOT_BUILD_STATS`."""
     stats = _SNAPSHOT_BUILD_STATS
     started = time.time()
     stats["last_attempt_ts"] = started
     try:
-        resp = await _snapshot_impl()
+        if _snapshot_impl is _DEFAULT_SNAPSHOT_IMPL:
+            frame = await _snapshot_frame()
+        else:
+            resp = await _snapshot_impl()
+            frame = json.loads(resp.body)
     except Exception as exc:
         stats["last_error"] = str(exc)
         stats["last_error_ts"] = time.time()
@@ -7355,13 +7571,42 @@ async def snapshot(view: Literal["full", "machine"] = "full") -> JSONResponse:
     stats["last_success_ts"] = done
     stats["last_duration_s"] = round(done - started, 3)
     stats["build_count"] += 1
+    return frame
+
+
+@router.get("/dashboard/api/snapshot")
+async def snapshot(view: Literal["full", "machine"] = "full") -> JSONResponse:
+    """Point-in-time state; machine view omits only an equal live-frame alias."""
+    if _snapshot_impl is not _DEFAULT_SNAPSHOT_IMPL:
+        stats = _SNAPSHOT_BUILD_STATS
+        started = time.time()
+        stats["last_attempt_ts"] = started
+        try:
+            resp = await _snapshot_impl()
+        except Exception as exc:
+            stats["last_error"] = str(exc)
+            stats["last_error_ts"] = time.time()
+            raise
+        done = time.time()
+        stats["last_success_ts"] = done
+        stats["last_duration_s"] = round(done - started, 3)
+        stats["build_count"] += 1
+        if view == "machine":
+            return JSONResponse(
+                project_machine_frame(json.loads(resp.body)),
+                status_code=resp.status_code,
+                headers={
+                    key: value for key, value in resp.headers.items() if key != "content-length"
+                },
+            )
+        return resp
+    frame = await _build_tracked_snapshot_frame()
     if view == "machine":
-        return JSONResponse(
-            project_machine_frame(json.loads(resp.body)),
-            status_code=resp.status_code,
-            headers={key: value for key, value in resp.headers.items() if key != "content-length"},
-        )
-    return resp
+        return JSONResponse(project_machine_frame(frame))
+    return JSONResponse(frame)
+
+
+_DEFAULT_SNAPSHOT = snapshot
 
 
 @router.get("/dashboard/api/live_activity")
@@ -7370,13 +7615,14 @@ async def live_activity() -> JSONResponse:
     return JSONResponse(live_batch_activity_summary())
 
 
-async def _snapshot_impl() -> JSONResponse:
-    numa_resolution = active_stack_numa_mode_resolution()
+async def _snapshot_frame() -> dict[str, Any]:
+    numa_resolution = await asyncio.to_thread(active_stack_numa_mode_resolution)
     active_mode = numa_resolution["mode"]
     progress_log = _todays_progress_log()
-    recent, rolling, cumulative = _scan_recent_decisions(progress_log)
+    recent, rolling, cumulative = await asyncio.to_thread(_scan_recent_decisions, progress_log)
     orch_log = ORCHESTRATOR_LOG_DIR / "orchestrator.log"
-    log_counts = _count_log_events(
+    log_counts = await asyncio.to_thread(
+        _count_log_events,
         orch_log,
         {
             "inference_aborted": r"Inference aborted",
@@ -7386,16 +7632,22 @@ async def _snapshot_impl() -> JSONResponse:
         },
     )
 
+    # Discover llama ports ONCE per tick and thread them through both
+    # /slots fan-out and _topology_activity_payload (A1-04).
+    port_roles = await asyncio.to_thread(_discover_llama_ports)
+
     # Live-plane coherence bracket. Placement is sampled on both sides of the
     # independently polled backend watchdog, with one bounded retry if the
     # owner changes during that window. Raw disagreements survive into the
     # frame; this only determines whether their timing is certifiable.
-    live_sample = await _sample_slots_with_placement_window(active_mode)
+    live_sample = await _sample_slots_with_placement_window(
+        active_mode,
+        ports=list(port_roles.keys()),
+    )
     slots_by_port = live_sample["slots_by_port"]
     slots_poll_meta = live_sample["slots_poll_meta"]
 
     # Derive per-node activity from slot states + live busy slots per base role.
-    port_roles = _discover_llama_ports()
     role_busy: dict[str, int] = {}
     alias_to_topology_role: dict[str, str] = {}
     for role_label in set(port_roles.values()):
@@ -7438,7 +7690,9 @@ async def _snapshot_impl() -> JSONResponse:
             "active_slots": active_slots,
         }
 
-    in_flight_tasks, recent_completed_tasks = _scan_orchestrator_tasks(progress_log)
+    in_flight_tasks, recent_completed_tasks = await asyncio.to_thread(
+        _scan_orchestrator_tasks, progress_log
+    )
     # Gate in-flight tasks on live slot occupancy so the task list, the active
     # badge, and the slot dots can't disagree (drops restart-orphans).
     in_flight_tasks = _gate_inflight_by_live_slots(
@@ -7455,7 +7709,8 @@ async def _snapshot_impl() -> JSONResponse:
         region_locks=region_locks,
     )
     region_locks["placement_telemetry"] = placement_telemetry
-    structured_requests = _structured_tap_requests_for_dashboard(
+    structured_requests = await asyncio.to_thread(
+        _structured_tap_requests_for_dashboard,
         max_requests=80,
         now_epoch=_snap_now,
         region_locks=region_locks,
@@ -7473,7 +7728,7 @@ async def _snapshot_impl() -> JSONResponse:
         tap_observed_at=tap_observed_at,
         event_frame=reducer_frame,
     )
-    topology_nodes = _topology_nodes_cached(active_mode)
+    topology_nodes = await asyncio.to_thread(_topology_nodes_cached, active_mode)
     display_activity = _coherent_display_activity(
         activity,
         structured_requests=structured_requests,
@@ -7481,58 +7736,65 @@ async def _snapshot_impl() -> JSONResponse:
         port_roles=port_roles,
         topology_nodes=topology_nodes,
     )
-    topology_activity_payload = _topology_activity_payload(
+    topology_activity_payload = await asyncio.to_thread(
+        _topology_activity_payload,
         window_s=600.0,
         now=_snap_now,
         structured_requests=structured_requests,
-        # Reuse THIS tick's fan-out: the strip's busy/idle claim and the
-        # `activity` slot dots then derive from one and the same /slots read
-        # and cannot disagree within a frame.
+        # Reuse THIS tick's fan-out, port discovery, and completed-task scan
+        # so the strip's busy/idle claim and `activity` derive from one read.
         slots_by_port=slots_by_port,
+        port_roles=port_roles,
+        recent_completed_tasks=recent_completed_tasks,
     )
-    return JSONResponse(
-        _stamp(
-            {
-                "generated_at": _snap_now,
-                "frame_id": live_frame["frame_id"],
-                "live_frame": live_frame,
-                "api_lifecycle": reducer_frame.get("batch_activity") or {},
-                # Coherent live correlation: topology + region locks + activity are all
-                # built within THIS single snapshot() call and stamped with one
-                # generated_at, so the strip, the region-lock grid, and the slot/activity
-                # dots the frontend renders from this one object can never reflect
-                # different instants. This is the keystone that kills the "tap shows
-                # active inference beside a 'no locks held' grid" inconsistency.
+    return _stamp(
+        {
+            "generated_at": _snap_now,
+            "frame_id": live_frame["frame_id"],
+            "live_frame": live_frame,
+            "api_lifecycle": reducer_frame.get("batch_activity") or {},
+            # Coherent live correlation: topology + region locks + activity are all
+            # built within THIS single snapshot() call and stamped with one
+            # generated_at, so the strip, the region-lock grid, and the slot/activity
+            # dots the frontend renders from this one object can never reflect
+            # different instants. This is the keystone that kills the "tap shows
+            # active inference beside a 'no locks held' grid" inconsistency.
+            "stack_numa_mode": active_mode,
+            "stack_numa_mode_provenance": numa_resolution,
+            "topology": {
+                "nodes": topology_nodes,
                 "stack_numa_mode": active_mode,
                 "stack_numa_mode_provenance": numa_resolution,
-                "topology": {
-                    "nodes": topology_nodes,
-                    "stack_numa_mode": active_mode,
-                    "stack_numa_mode_provenance": numa_resolution,
-                },
-                "activity": activity,
-                "display_activity": display_activity,
-                "placement_telemetry": placement_telemetry,
-                # Fan-out degradation is data, not a silent gap: timed_out > 0 means
-                # some ports' slots are missing from `activity` this frame.
-                "slots_poll_meta": slots_poll_meta,
-                "in_flight_tasks": in_flight_tasks,
-                "recent_completed_tasks": recent_completed_tasks,
-                "structured_requests": structured_requests,
-                "tap_active": _structured_tap_active(structured_requests),
-                "structured_tap_mtime": _latest_tap_events_mtime(),
-                "topology_activity": topology_activity_payload,
-                "live_busy_by_role": role_busy,
-                "region_locks": region_locks,
-                "recent_decisions": recent,
-                "source_counts_rolling": rolling,
-                "source_counts_cumulative": cumulative,
-                "log_counts": log_counts,
             },
-            "snapshot",
-            now=_snap_now,
-        )
+            "activity": activity,
+            "display_activity": display_activity,
+            "placement_telemetry": placement_telemetry,
+            # Fan-out degradation is data, not a silent gap: timed_out > 0 means
+            # some ports' slots are missing from `activity` this frame.
+            "slots_poll_meta": slots_poll_meta,
+            "in_flight_tasks": in_flight_tasks,
+            "recent_completed_tasks": recent_completed_tasks,
+            "structured_requests": structured_requests,
+            "tap_active": _structured_tap_active(structured_requests),
+            "structured_tap_mtime": _latest_tap_events_mtime(),
+            "topology_activity": topology_activity_payload,
+            "live_busy_by_role": role_busy,
+            "region_locks": region_locks,
+            "recent_decisions": recent,
+            "source_counts_rolling": rolling,
+            "source_counts_cumulative": cumulative,
+            "log_counts": log_counts,
+        },
+        "snapshot",
+        now=_snap_now,
     )
+
+
+async def _snapshot_impl() -> JSONResponse:
+    return JSONResponse(await _snapshot_frame())
+
+
+_DEFAULT_SNAPSHOT_IMPL = _snapshot_impl
 
 
 # ---------------------------------------------------------------------------
@@ -7569,7 +7831,7 @@ async def stream(request: Request, view: Literal["full", "machine"] = "full") ->
 # multi-connection path (client kill-switch sseMultiplex=0).
 # ---------------------------------------------------------------------------
 
-_PLANNER_TAP_PATH = Path("/mnt/raid0/llm/tmp/planner_tap.log")
+_PLANNER_TAP_PATH = _dashboard_tmp_dir() / "planner_tap.log"
 
 
 async def _snapshot_payloads(*, view: Literal["full", "machine"] = "full"):
@@ -7590,9 +7852,22 @@ async def _snapshot_payloads(*, view: Literal["full", "machine"] = "full"):
         coalesce_ready = now_monotonic - last_emit_monotonic >= 0.5
         if watchdog_due or (transition_due and coalesce_ready):
             try:
-                resp = await snapshot()
-                payload = resp.body.decode("utf-8")  # type: ignore[union-attr]
-                payload_frame = json.loads(payload)
+                if snapshot is _DEFAULT_SNAPSHOT:
+                    payload_frame = await _shared_snapshot_frame(now_mono=now_monotonic)
+                    out_frame = (
+                        project_machine_frame(payload_frame)
+                        if view == "machine"
+                        else payload_frame
+                    )
+                    payload = JSONResponse(out_frame).body.decode("utf-8")
+                else:
+                    resp = await snapshot()
+                    payload = resp.body.decode("utf-8")  # type: ignore[union-attr]
+                    payload_frame = json.loads(payload)
+                    if view == "machine":
+                        payload = JSONResponse(project_machine_frame(payload_frame)).body.decode(
+                            "utf-8"
+                        )
                 lifecycle = (payload_frame.get("live_frame") or {}).get("lifecycle") or {}
                 emitted_event_sequence = tuple(
                     sorted(
@@ -7600,10 +7875,6 @@ async def _snapshot_payloads(*, view: Literal["full", "machine"] = "full"):
                         for pid, sequence in (lifecycle.get("source_sequences") or {}).items()
                     )
                 )
-                if view == "machine":
-                    payload = JSONResponse(project_machine_frame(payload_frame)).body.decode(
-                        "utf-8"
-                    )
             except Exception as exc:
                 payload = json.dumps({"error": str(exc)})
                 emitted_event_sequence = last_event_sequence
@@ -7635,7 +7906,8 @@ async def _structured_tap_payloads():
             # Shared helper: parses the live tail, recovers off-window lock
             # holders (so this stream stops flagging tapped autopilot-eval
             # traffic as "off-tap"), and enriches — same frame as the snapshot.
-            enriched_requests = _structured_tap_requests_for_dashboard(
+            enriched_requests = await asyncio.to_thread(
+                _structured_tap_requests_for_dashboard,
                 max_requests=40,
                 now_epoch=now_epoch,
             )
@@ -8094,22 +8366,23 @@ async def task_stream(task_id: str, request: Request) -> StreamingResponse:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/dashboard/api/gepa")
-async def gepa_status() -> JSONResponse:
+def _gepa_status_payload() -> dict[str, Any]:
     """Recent GEPA progress lines + parsed trial state + sentinel completion count."""
     # Early exits still carry the freshness envelope: a missing/unreadable
     # autopilot log is exactly the dead-producer case the envelope must report
     # (an unstamped body hides it from /api/health consumers).
     if not AUTOPILOT_LOG.exists():
-        return JSONResponse(_stamp({"active": False, "lines": [], "state": {}}, "gepa"))
+        return _stamp({"active": False, "lines": [], "state": {}}, "gepa")
     try:
         size = AUTOPILOT_LOG.stat().st_size
         with open(AUTOPILOT_LOG, "rb") as f:
             if size > 256 * 1024:
                 f.seek(-256 * 1024, 2)
             tail = f.read().decode("utf-8", errors="ignore")
-    except Exception:
-        return JSONResponse(_stamp({"active": False, "lines": [], "state": {}}, "gepa"))
+    except Exception as exc:
+        payload = _stamp({"active": False, "lines": [], "state": {}}, "gepa")
+        _degraded(payload, "autopilot_log", exc)
+        return payload
 
     lines = tail.splitlines()
     gepa_lines = [
@@ -8170,6 +8443,7 @@ async def gepa_status() -> JSONResponse:
     # autopilot_journal_1.jsonl). See _autopilot_journal_shards() for the full
     # rationale; this is the same stale-panel bug the frontier/trial panels
     # already fixed by routing through _read_autopilot_journal_rows().
+    degraded_errors: list[dict[str, str]] = []
     recent_trials: list[dict[str, Any]] = []
     journal_rows = _read_autopilot_journal_rows()
     if journal_rows:
@@ -8234,8 +8508,8 @@ async def gepa_status() -> JSONResponse:
                         ],
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_degraded("gepa_recent_trials", exc, errors=degraded_errors, logger=logger)
 
     # GEPA optimizer-provenance windows (display-only honesty labels, 2026-07-26).
     # Canonical constant lives in scripts/autopilot/optimization_brief.py (cites
@@ -8267,29 +8541,34 @@ async def gepa_status() -> JSONResponse:
         )
     ]
 
-    return JSONResponse(
-        _stamp(
-            {
-                "active": bool(gepa_lines),
-                "lines": gepa_lines,
-                "state": trial_state,
-                "recent_trials": recent_trials,
-                "current_decision_question_mix": next(
-                    (
-                        trial["decision_question_mix"]
-                        for trial in reversed(recent_trials)
-                        if trial.get("decision_question_mix") is not None
-                    ),
-                    None,
+    return _stamp(
+        {
+            "active": bool(gepa_lines),
+            "lines": gepa_lines,
+            "state": trial_state,
+            "recent_trials": recent_trials,
+            "current_decision_question_mix": next(
+                (
+                    trial["decision_question_mix"]
+                    for trial in reversed(recent_trials)
+                    if trial.get("decision_question_mix") is not None
                 ),
-                # Trials timestamped inside any window carry broken optimizer
-                # provenance (the reflective-mutation path was a no-op); the
-                # client hatches/greys those rows + shows a caveat badge.
-                "provenance_windows": provenance_windows,
-            },
-            "gepa",
-        )
+                None,
+            ),
+            # Trials timestamped inside any window carry broken optimizer
+            # provenance (the reflective-mutation path was a no-op); the
+            # client hatches/greys those rows + shows a caveat badge.
+            "provenance_windows": provenance_windows,
+        },
+        "gepa",
+        errors=degraded_errors,
     )
+
+
+@router.get("/dashboard/api/gepa")
+async def gepa_status() -> JSONResponse:
+    """Recent GEPA progress lines + parsed trial state + sentinel completion count."""
+    return JSONResponse(await asyncio.to_thread(_gepa_status_payload))
 
 
 # ---------------------------------------------------------------------------

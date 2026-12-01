@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -192,8 +193,16 @@ def _sorted_pair_key(role_a: str, role_b: str) -> tuple[str, str]:
     return tuple(sorted([role_a, role_b]))  # type: ignore[return-value]
 
 
+_MATRIX_CACHE_LOCK = threading.Lock()
+_MATRIX_CACHE: dict[tuple[str, int, int], ContentionMatrix] = {}
+_MATRIX_CACHE_MAX = 8
+
+
 def load_contention_matrix(path: Path | None = None) -> ContentionMatrix:
     """Parse the YAML matrix into a ContentionMatrix dataclass.
+
+    Memoized on ``(resolved_path, st_size, st_mtime_ns)`` (A1-04) so repeated
+    dashboard ticks and admission checks do not re-parse YAML on every call.
 
     Raises FileNotFoundError if missing, ValueError on schema problems.
     Callers should use `matrix_status()` first to handle missing/stale
@@ -202,9 +211,17 @@ def load_contention_matrix(path: Path | None = None) -> ContentionMatrix:
     import yaml  # imported here so missing yaml doesn't import-break the module
 
     path = path or DEFAULT_MATRIX_PATH
-    if not path.exists():
-        raise FileNotFoundError(f"contention matrix not found: {path}")
-    data = yaml.safe_load(path.read_text())
+    try:
+        st = path.stat()
+    except OSError:
+        raise FileNotFoundError(f"contention matrix not found: {path}") from None
+    cache_key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+    with _MATRIX_CACHE_LOCK:
+        cached = _MATRIX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    data = yaml.load(path.read_text(), Loader=loader)
     if not isinstance(data, dict):
         raise ValueError(f"matrix YAML root is not a mapping: {path}")
 
@@ -302,7 +319,7 @@ def load_contention_matrix(path: Path | None = None) -> ContentionMatrix:
             contains_heavy=bool(entry.get("contains_heavy", False)),
         )
 
-    return ContentionMatrix(
+    matrix = ContentionMatrix(
         version=int(data.get("version", 1)),
         measured_at=str(data.get("measured_at", "")),
         host=str(data.get("host", "")),
@@ -316,6 +333,11 @@ def load_contention_matrix(path: Path | None = None) -> ContentionMatrix:
         light_roles=frozenset(data.get("nway_light_roles", []) or []),
         heavy_roles=frozenset(data.get("nway_heavy_roles", []) or []),
     )
+    with _MATRIX_CACHE_LOCK:
+        if len(_MATRIX_CACHE) >= _MATRIX_CACHE_MAX:
+            _MATRIX_CACHE.clear()
+        _MATRIX_CACHE[cache_key] = matrix
+    return matrix
 
 
 def matrix_status(

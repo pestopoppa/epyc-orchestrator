@@ -11,16 +11,58 @@ Includes _parse_trial_state for GEPA trial-state extraction from autopilot.log.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 
+def _dashboard_tmp_dir() -> Path:
+    """Single source of truth for the dashboard tmp directory.
+
+    Honours ``ORCHESTRATOR_TMP_DIR`` / ``ORCHESTRATOR_PATHS_TMP_DIR`` and
+    ``get_config().paths.tmp_dir`` so dashboard readers stay aligned with
+    ``src.runtime.inference_tap`` and lock writers.
+    """
+    env_tmp = os.environ.get("ORCHESTRATOR_TMP_DIR") or os.environ.get("ORCHESTRATOR_PATHS_TMP_DIR")
+    if env_tmp:
+        return Path(env_tmp)
+    try:
+        from src.config import get_config
+
+        return Path(get_config().paths.tmp_dir)
+    except Exception:
+        return Path("/mnt/raid0/llm/tmp")
+
+
+def _default_tap_sentinel_path() -> Path:
+    try:
+        from src.runtime.inference_tap import _get_sentinel
+
+        return Path(_get_sentinel())
+    except Exception:
+        return _dashboard_tmp_dir() / ".inference_tap_active"
+
+
+def _default_inference_tap_path() -> Path:
+    env_path = os.environ.get("INFERENCE_TAP_FILE")
+    if env_path:
+        return Path(env_path)
+    return _dashboard_tmp_dir() / "inference_tap.log"
+
+
+def _default_inference_tap_events_path() -> Path:
+    env_path = os.environ.get("INFERENCE_TAP_EVENTS_FILE")
+    if env_path:
+        return Path(env_path)
+    return _dashboard_tmp_dir() / "inference_tap_events.jsonl"
+
+
 # Tap-file paths (autopilot/seeding writes; dashboard reads).
-_INFERENCE_TAP_PATH = Path("/mnt/raid0/llm/tmp/inference_tap.log")
-_INFERENCE_TAP_EVENTS_PATH = Path("/mnt/raid0/llm/tmp/inference_tap_events.jsonl")
-_REPL_TAP_PATH = Path("/mnt/raid0/llm/tmp/repl_tap.log")
-_TAP_SENTINEL_PATH = Path("/mnt/raid0/llm/tmp/.inference_tap_active")
+_INFERENCE_TAP_PATH = _default_inference_tap_path()
+_INFERENCE_TAP_EVENTS_PATH = _default_inference_tap_events_path()
+_REPL_TAP_PATH = _dashboard_tmp_dir() / "repl_tap.log"
+_TAP_SENTINEL_PATH = _default_tap_sentinel_path()
 
 _SECTION_SEP = "=" * 72
 _SUBSECTION_SEP = "-" * 72

@@ -33,7 +33,10 @@ safe to import from any route module and trivially unit-testable.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
+import threading
+import time
 from typing import Any, Iterable
 
 # Staleness classes, least → most severe. Kept as plain strings so they pass
@@ -267,3 +270,108 @@ def stamp(payload: dict[str, Any], sources: Iterable[Source], *, now: float) -> 
     """
     payload["_freshness"] = envelope(sources, now=now, generated_at=payload.get("generated_at", now))
     return payload
+
+
+_DEGRADED_LOGGER = logging.getLogger("src.api.routes.dashboard")
+_DEGRADED_LOG_LOCK = threading.Lock()
+_DEGRADED_LOG_LAST: dict[tuple[str, str], float] = {}
+_DEGRADED_LOG_MIN_INTERVAL_S = 60.0
+
+
+def reset_degraded_log_cache() -> None:
+    """Clear the rate-limited degraded-warning cache (for unit tests)."""
+    with _DEGRADED_LOG_LOCK:
+        _DEGRADED_LOG_LAST.clear()
+
+
+def _log_degraded_once(
+    source: str,
+    exc: BaseException,
+    *,
+    logger: logging.Logger | None = None,
+    min_interval_s: float = _DEGRADED_LOG_MIN_INTERVAL_S,
+) -> None:
+    exc_type = type(exc).__name__
+    key = (source, exc_type)
+    now_mono = time.monotonic()
+    should_log = False
+    with _DEGRADED_LOG_LOCK:
+        last = _DEGRADED_LOG_LAST.get(key)
+        if last is None or (now_mono - last) >= min_interval_s:
+            _DEGRADED_LOG_LAST[key] = now_mono
+            should_log = True
+    if should_log:
+        (logger or _DEGRADED_LOGGER).warning(
+            "dashboard source degraded [%s]: %s: %s",
+            source,
+            exc_type,
+            exc,
+        )
+
+
+def _format_degraded_entry(source: str, exc: BaseException) -> dict[str, str]:
+    exc_type = type(exc).__name__
+    msg = str(exc).strip()
+    return {
+        "source": source,
+        "error": f"{exc_type}: {msg}" if msg else exc_type,
+    }
+
+
+def record_degraded(
+    source: str,
+    exc: BaseException,
+    *,
+    errors: list[dict[str, str]] | None = None,
+    logger: logging.Logger | None = None,
+    min_interval_s: float = _DEGRADED_LOG_MIN_INTERVAL_S,
+) -> dict[str, str]:
+    """Rate-limit-log a source failure at WARNING and optionally record it (A1-13)."""
+    _log_degraded_once(source, exc, logger=logger, min_interval_s=min_interval_s)
+    entry = _format_degraded_entry(source, exc)
+    if errors is not None and entry not in errors:
+        errors.append(entry)
+    return entry
+
+
+def attach_degraded_errors(
+    payload: dict[str, Any],
+    errors: Iterable[dict[str, str]],
+) -> dict[str, Any]:
+    """Attach collected ``{source, error}`` entries onto ``payload['_freshness']['errors']``."""
+    items = [e for e in errors if isinstance(e, dict) and e.get("source")]
+    if not items:
+        return payload
+    freshness = payload.setdefault("_freshness", {})
+    err_list = freshness.setdefault("errors", [])
+    for entry in items:
+        if entry not in err_list:
+            err_list.append(entry)
+    if not freshness.get("reason") and err_list:
+        first = err_list[0]
+        freshness["reason"] = f"degraded ({first['source']}): {first['error']}"
+    return payload
+
+
+def degraded(
+    payload: dict[str, Any],
+    source: str,
+    exc: BaseException,
+    *,
+    logger: logging.Logger | None = None,
+    min_interval_s: float = _DEGRADED_LOG_MIN_INTERVAL_S,
+) -> dict[str, Any]:
+    """Record a degraded data source on ``payload['_freshness']['errors']`` (A1-13).
+
+    Logs once per ``(source, exc_type)`` per ``min_interval_s`` at WARNING and
+    appends ``{"source": source, "error": ...}`` to
+    ``payload["_freshness"]["errors"]`` so the UI and ``/api/health`` surface
+    explicit degradation instead of a silent empty panel.
+    """
+    entry = record_degraded(
+        source,
+        exc,
+        logger=logger,
+        min_interval_s=min_interval_s,
+    )
+    return attach_degraded_errors(payload, [entry])
