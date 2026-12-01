@@ -47,6 +47,18 @@ from src.autopilot_core.authority_consent import (
     SEQ_P0_2_BRIDGE_MODE,
     seq_p0_2_bridge_status,
 )
+from src.autopilot_core.protected_actions import (
+    PROTECTED_ACTION_CLASSES,
+    PROTECTED_ACTION_CONTRACT_VERSION,
+    PROTECTED_ACTION_ESCALATION_REASON,
+    PROTECTED_ACTION_NAMES,
+    PROTECTED_ACTION_REGISTRY,
+    ProtectedActionAssessment,
+    ProtectedActionClass,
+    classify_protected_action,
+    is_protected_action,
+    protected_action_contract_digest,
+)
 
 log = logging.getLogger("autopilot.safety")
 
@@ -2446,8 +2458,92 @@ def gate_evidence_from(
     )
 
 
+def protected_action_leg(
+    action: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+    *,
+    human_approved: bool = False,
+    **kwargs: Any,
+) -> tuple[GateLeg, ProtectedActionAssessment]:
+    """HG-3: fail-closed SafetyGate leg over the canonical protected-action contract.
+
+    Shares ``src.autopilot_core.protected_actions`` directly with the reviewer control
+    plane (zero drift). Any match across deploy, baseline_change,
+    measurement_adjacent_edits, protected_branch_merges, or db_migrations yields a
+    blocking hold unless explicit human approval is supplied.
+    """
+    assessment = classify_protected_action(action, **kwargs)
+    if not assessment.is_protected:
+        return GateLeg(), assessment
+    names = ", ".join(assessment.matched_class_names)
+    evidence_summary = ", ".join(
+        f"{m.action_class.value}({m.matched_by}={m.evidence})" for m in assessment.matches
+    )
+    if human_approved:
+        return (
+            GateLeg(
+                warnings=(
+                    f"Protected action [{names}] cleared by explicit human approval "
+                    f"({evidence_summary}; contract={assessment.contract_digest[:19]})",
+                )
+            ),
+            assessment,
+        )
+    return (
+        GateLeg(
+            violations=(
+                f"Protected action hold [{names}]: mandatory escalation / human gate "
+                f"required ({evidence_summary}; reason={PROTECTED_ACTION_ESCALATION_REASON}; "
+                f"contract={assessment.contract_digest[:19]})",
+            ),
+            categories=(
+                "protected_action_hold",
+                *(f"protected_action:{cls.value}" for cls in assessment.matched_classes),
+            ),
+        ),
+        assessment,
+    )
+
+
+def protected_action_verdict(
+    action: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+    *,
+    human_approved: bool = False,
+    **kwargs: Any,
+) -> SafetyVerdict:
+    """Pure HG-3 SafetyVerdict for an action context (no gate-state mutation)."""
+    leg, _assessment = protected_action_leg(action, human_approved=human_approved, **kwargs)
+    return SafetyVerdict(
+        passed=len(leg.violations) == 0,
+        violations=list(leg.violations),
+        warnings=list(leg.warnings),
+        categories=list(leg.categories),
+    )
+
+
 class SafetyGate:
-    """Enforces safety constraints on trial results."""
+    """Enforces safety constraints on trial results and canonical protected actions."""
+
+    # HG-3: exact canonical protected-action contract shared with the reviewer control plane.
+    PROTECTED_ACTION_REGISTRY = PROTECTED_ACTION_REGISTRY
+    PROTECTED_ACTION_CLASSES = PROTECTED_ACTION_CLASSES
+    PROTECTED_ACTION_NAMES = PROTECTED_ACTION_NAMES
+    PROTECTED_ACTION_CONTRACT_VERSION = PROTECTED_ACTION_CONTRACT_VERSION
+    protected_action_contract_digest = staticmethod(protected_action_contract_digest)
+    classify_protected_action = staticmethod(classify_protected_action)
+    is_protected_action = staticmethod(is_protected_action)
+
+    def check_protected_action(
+        self,
+        action: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+        *,
+        human_approved: bool = False,
+        **kwargs: Any,
+    ) -> SafetyVerdict:
+        """Fail-closed HG-3 hold check over the canonical protected-action registry."""
+        verdict = protected_action_verdict(action, human_approved=human_approved, **kwargs)
+        if not verdict.passed:
+            log.warning("SafetyGate protected-action HOLD: %s", "; ".join(verdict.violations))
+        return verdict
 
     def __init__(
         self,

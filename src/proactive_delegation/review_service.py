@@ -21,7 +21,7 @@ import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, TYPE_CHECKING
+from typing import Any, Callable, Mapping, TYPE_CHECKING
 
 from src.config import get_config
 from src.config import _registry_timeout
@@ -46,8 +46,22 @@ from src.proactive_delegation.policy_reducer import (
     FA_CANDIDATE,
     FR_CANDIDATE,  # noqa: F401 — re-exported for back-compat (tests/consumers import it off this module)
     OBJECTIVE_EVIDENCE_KINDS,
+    PROTECTED_ACTION_CLASSES,
+    PROTECTED_ACTION_CONTRACT_VERSION,
+    PROTECTED_ACTION_ESCALATION_REASON,
+    PROTECTED_ACTION_NAMES,
+    PROTECTED_ACTION_REGISTRY,
+    VERIFIER_DISAGREEMENT_ESCALATION_REASON,
+    DisagreementDisposition,
+    ProtectedActionAssessment,
+    ProtectedActionClass,
+    VerifierDisagreementResult,
+    classify_protected_action,
     conclusive_verdict as _reducer_conclusive_verdict,
+    evaluate_protected_action_gate,
+    evaluate_verifier_disagreement,
     fail_certificates as _reducer_fail_certificates,
+    protected_action_contract_digest,
     verifier_precedence_recommendation,
 )
 
@@ -448,6 +462,14 @@ class ArchitectReviewService:
     the plan rubric (phase-coverage/order/executor-alignment, NOT prose) is
     ``PLAN_REVIEW_RUBRIC_PROMPT`` + ``review_plan_rubric()``.
     """
+
+    # HG-3: exact canonical protected-action contract shared with SafetyGate & policy_reducer.
+    PROTECTED_ACTION_REGISTRY = PROTECTED_ACTION_REGISTRY
+    PROTECTED_ACTION_CLASSES = PROTECTED_ACTION_CLASSES
+    PROTECTED_ACTION_NAMES = PROTECTED_ACTION_NAMES
+    PROTECTED_ACTION_CONTRACT_VERSION = PROTECTED_ACTION_CONTRACT_VERSION
+    protected_action_contract_digest = staticmethod(protected_action_contract_digest)
+    classify_protected_action = staticmethod(classify_protected_action)
 
     # Concise review prompt - minimize architect output tokens
     FORCE_VERDICT_SUFFIX = (
@@ -1789,6 +1811,227 @@ Rules:
         )
         return review
 
+    # ── HG-2: conclusive vs. inconclusive verifier-disagreement rule ──────────
+
+    def apply_verifier_disagreement(
+        self,
+        review: ArchitectReview,
+        report: dict[str, Any] | list[dict[str, Any]] | None,
+        *,
+        escalation_sink: Any | None = None,
+        session_id: Any | None = None,
+        trial_id: int | None = None,
+        executor_model_id: str | None = None,
+    ) -> tuple[ArchitectReview, VerifierDisagreementResult]:
+        """Apply the HG-2 conclusive vs. inconclusive verifier-disagreement rule.
+
+        * Reviewer vs. CONCLUSIVE gate conflict -> ESCALATE (preserving / emitting
+          the mechanical RD-3 ``fa_candidate`` / ``fr_candidate`` event and
+          optionally persisting a durable escalation via ``escalation_sink``).
+        * Reviewer vs. INCONCLUSIVE gate conflict -> STAYS WITH THE REVIEWER
+          (no escalation, no ``fa_candidate`` / ``fr_candidate``; records a
+          structured non-escalating disposition trace event).
+        * Agreement / no conclusive signal -> reviewer decision stands unchanged.
+        """
+        disagreement = evaluate_verifier_disagreement(review, report)
+        report_id = report.get("report_id") if isinstance(report, Mapping) else None
+
+        if disagreement.should_escalate:
+            fail_certs = (
+                self._fail_certificates(report) if isinstance(report, Mapping) else []
+            )
+            if disagreement.disagreement_event == FA_CANDIDATE:
+                evidence = list(review.evidence or []) + [
+                    {
+                        "kind": "gate_result",
+                        "ref": fc.get("check_id"),
+                        "summary": "conclusive FAIL certificate",
+                    }
+                    for fc in fail_certs
+                ]
+                adjusted = replace(
+                    review,
+                    decision=ReviewDecision.ESCALATE,
+                    approved_output=None,
+                    evidence=evidence,
+                )
+            elif disagreement.disagreement_event == FR_CANDIDATE:
+                adjusted = replace(
+                    review,
+                    decision=ReviewDecision.ESCALATE,
+                    tripwire=False,
+                )
+            else:
+                adjusted = replace(
+                    review,
+                    decision=ReviewDecision.ESCALATE,
+                    approved_output=None,
+                )
+
+            if disagreement.disagreement_event in (FA_CANDIDATE, FR_CANDIDATE):
+                trace_cat = disagreement.disagreement_event
+                self._emit_review_event(
+                    category=trace_cat,
+                    summary=(
+                        f"verifier disagreement {trace_cat}: "
+                        f"{review.decision.value}->{adjusted.decision.value}"
+                    ),
+                    status=disagreement.disposition.value,
+                    detail={
+                        "kind": trace_cat,
+                        "phase": "verification",
+                        "rule": "HG-2",
+                        "disposition": disagreement.disposition.value,
+                        "original_decision": review.decision.value,
+                        "adjusted_decision": adjusted.decision.value,
+                        "report_id": report_id,
+                        "certificates": fail_certs,
+                        "conflicting_conclusive_checks": [
+                            c.to_dict() for c in disagreement.conflicting_conclusive_checks
+                        ],
+                        "executor_model_id": executor_model_id,
+                    },
+                    session_id=session_id,
+                    trial_id=trial_id,
+                )
+
+            esc_reason = disagreement.escalation_reason or VERIFIER_DISAGREEMENT_ESCALATION_REASON
+            self._emit_review_event(
+                category=CAT_REVIEW_ESCALATION,
+                summary=f"verifier disagreement escalate {review.subtask_id}: {esc_reason}",
+                status=esc_reason,
+                detail={
+                    "phase": "escalation",
+                    "rule": "HG-2",
+                    "subtask_id": review.subtask_id,
+                    "original_decision": review.decision.value,
+                    "adjusted_decision": adjusted.decision.value,
+                    "escalation_reason": esc_reason,
+                    "disagreement_event": disagreement.disagreement_event,
+                    "disposition": disagreement.disposition.value,
+                    "report_id": report_id,
+                    "conflicting_conclusive_checks": [
+                        c.to_dict() for c in disagreement.conflicting_conclusive_checks
+                    ],
+                    "certificates": fail_certs,
+                    "executor_model_id": executor_model_id,
+                },
+                session_id=session_id,
+                trial_id=trial_id,
+            )
+
+            if escalation_sink is not None:
+                escalation_sink.escalate(
+                    subject={
+                        "subtask_id": review.subtask_id,
+                        "report_id": report_id,
+                        "original_decision": review.decision.value,
+                        "disagreement_event": disagreement.disagreement_event,
+                    },
+                    reason=esc_reason,
+                    options={
+                        "rule": "HG-2",
+                        "conflicting_conclusive_checks": [
+                            c.to_dict() for c in disagreement.conflicting_conclusive_checks
+                        ],
+                    },
+                )
+            return adjusted, disagreement
+
+        if disagreement.has_inconclusive_disagreement:
+            self._emit_review_event(
+                category=CAT_REVIEW_DECISION,
+                summary=(
+                    f"inconclusive verifier disagreement stays with reviewer "
+                    f"{review.subtask_id}: {review.decision.value}"
+                ),
+                status="inconclusive_disagreement",
+                detail={
+                    "mode": "verifier_disagreement",
+                    "phase": "verification",
+                    "rule": "HG-2",
+                    "disposition": DisagreementDisposition.STAY_WITH_REVIEWER.value,
+                    "reviewer_decision": review.decision.value,
+                    "report_id": report_id,
+                    "conflicting_inconclusive_checks": [
+                        c.to_dict() for c in disagreement.conflicting_inconclusive_checks
+                    ],
+                    "executor_model_id": executor_model_id,
+                },
+                session_id=session_id,
+                trial_id=trial_id,
+            )
+        return review, disagreement
+
+    # ── HG-3: SafetyGate-aligned protected-action gate ────────────────────────
+
+    def apply_protected_action_gate(
+        self,
+        review: ArchitectReview,
+        action_context: Mapping[str, Any] | str | ProtectedActionClass | None,
+        *,
+        human_approved: bool = False,
+        escalation_sink: Any | None = None,
+        session_id: Any | None = None,
+        trial_id: int | None = None,
+        executor_model_id: str | None = None,
+    ) -> tuple[ArchitectReview, ProtectedActionAssessment]:
+        """Enforce the HG-3 protected-action gate aligned with ``SafetyGate``.
+
+        Any action matching one of the 5 canonical protected-action classes
+        (deploy, baseline_change, measurement_adjacent_edits,
+        protected_branch_merges, db_migrations) cannot be silently auto-approved:
+        without ``human_approved=True`` it is escalated to ``ReviewDecision.ESCALATE``
+        with ``approved_output=None``, traced, and optionally persisted to
+        ``escalation_sink``.
+        """
+        assessment, gate_result = evaluate_protected_action_gate(
+            action_context, human_approved=human_approved
+        )
+        if gate_result is None:
+            return review, assessment
+
+        adjusted = replace(
+            review,
+            decision=ReviewDecision.ESCALATE,
+            approved_output=None,
+        )
+        self._emit_review_event(
+            category=CAT_REVIEW_ESCALATION,
+            summary=(
+                f"protected action gate escalate {review.subtask_id}: "
+                f"{','.join(assessment.matched_class_names)}"
+            ),
+            status=PROTECTED_ACTION_ESCALATION_REASON,
+            detail={
+                "phase": "protected_action_gate",
+                "rule": "HG-3",
+                "subtask_id": review.subtask_id,
+                "original_decision": review.decision.value,
+                "adjusted_decision": adjusted.decision.value,
+                "escalation_reason": PROTECTED_ACTION_ESCALATION_REASON,
+                "protected_action": assessment.to_dict(),
+                "executor_model_id": executor_model_id,
+            },
+            session_id=session_id,
+            trial_id=trial_id,
+        )
+        if escalation_sink is not None:
+            escalation_sink.escalate(
+                subject={
+                    "subtask_id": review.subtask_id,
+                    "original_decision": review.decision.value,
+                    "matched_classes": list(assessment.matched_class_names),
+                    "contract_digest": assessment.contract_digest,
+                },
+                reason=PROTECTED_ACTION_ESCALATION_REASON,
+                options={
+                    "rule": "HG-3",
+                    "matches": [m.to_dict() for m in assessment.matches],
+                },
+            )
+        return adjusted, assessment
+
     # ── RD-3/5/8 shadow orchestration entry point ─────────────────────────────
 
     def shadow_decide(
@@ -1801,34 +2044,62 @@ Rules:
         latency_ms: float | None = None,
         tokens: dict[str, int] | None = None,
         executor_model_id: str | None = None,
+        action_context: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+        human_approved: bool = False,
+        use_verifier_disagreement_rule: bool = False,
+        escalation_sink: Any | None = None,
     ) -> dict[str, Any]:
-        """Run the full SHADOW decision pipeline over a review (RD-3/5/8).
+        """Run the full SHADOW decision pipeline over a review (RD-3/5/8 + opt-in HG-2/HG-3).
 
-        Order: verifier precedence → warn-only downgrade → escalate-stub (if escalate)
-        → reject-admissibility marking. Emits trace only; never enforces or mutates
-        external state. Returns a decision artifact dict (superset of
-        ``ArchitectReview.to_dict()``). This is the single entry point a caller in
-        shadow mode (gated by ``review_decision_shadow``) invokes.
-
-        RD-12: when ``latency_ms`` / ``tokens`` are supplied, the returned artifact
-        carries a schema-aligned ``telemetry`` block (``wall_ms`` / ``tokens_in`` /
-        ``tokens_out`` — the channels ``review_decision_to_ledger_row`` reads, so the
-        artifact feeds the H4 ledger + H-LB).
-
-        TM-8: EVERY invocation emits one REVIEW_DECISION trace row (``phase=
-        "decision"``), so a review invocation that exercises no sub-step still
-        produces a trace row — this is what makes the coverage gate measurable.
+        Order: (opt-in HG-3 protected-action gate) → verifier precedence (or opt-in
+        HG-2 verifier-disagreement rule) → warn-only downgrade → escalate-stub
+        (if escalate and not already emitted) → reject-admissibility marking.
+        Defaults preserve pre-HG-2/HG-3 behavior byte-for-byte.
         """
         r = review
-        if verification_report is not None:
-            r = self.apply_verifier_precedence(
-                r, verification_report, session_id=session_id, trial_id=trial_id,
+        already_escalated = False
+        protected_assessment: ProtectedActionAssessment | None = None
+        disagreement_result: VerifierDisagreementResult | None = None
+
+        if action_context is not None:
+            r, protected_assessment = self.apply_protected_action_gate(
+                r,
+                action_context,
+                human_approved=human_approved,
+                escalation_sink=escalation_sink,
+                session_id=session_id,
+                trial_id=trial_id,
                 executor_model_id=executor_model_id,
             )
+            if protected_assessment.is_protected and not human_approved:
+                already_escalated = True
+
+        if verification_report is not None:
+            if use_verifier_disagreement_rule:
+                if not already_escalated:
+                    r, disagreement_result = self.apply_verifier_disagreement(
+                        r,
+                        verification_report,
+                        escalation_sink=escalation_sink,
+                        session_id=session_id,
+                        trial_id=trial_id,
+                        executor_model_id=executor_model_id,
+                    )
+                    if disagreement_result.should_escalate:
+                        already_escalated = True
+                else:
+                    disagreement_result = evaluate_verifier_disagreement(
+                        review, verification_report
+                    )
+            elif not already_escalated:
+                r = self.apply_verifier_precedence(
+                    r, verification_report, session_id=session_id, trial_id=trial_id,
+                    executor_model_id=executor_model_id,
+                )
         r = self.apply_warn_only(
             r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,
         )
-        if r.decision == ReviewDecision.ESCALATE:
+        if r.decision == ReviewDecision.ESCALATE and not already_escalated:
             self.escalate(
                 r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,
             )
@@ -1836,6 +2107,10 @@ Rules:
             r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,
         )
         artifact["shadow"] = True
+        if disagreement_result is not None:
+            artifact["verifier_disagreement"] = disagreement_result.to_dict()
+        if protected_assessment is not None:
+            artifact["protected_action"] = protected_assessment.to_dict()
         # RD-12: schema-aligned telemetry block (telemetry.wall_ms / tokens_in / tokens_out).
         if latency_ms is not None or tokens:
             artifact["telemetry"] = {

@@ -78,10 +78,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping
 
+from src.autopilot_core.protected_actions import (
+    PROTECTED_ACTION_CLASSES,
+    PROTECTED_ACTION_CONTRACT_VERSION,
+    PROTECTED_ACTION_ESCALATION_REASON,
+    PROTECTED_ACTION_NAMES,
+    PROTECTED_ACTION_ORDER,
+    PROTECTED_ACTION_REGISTRY,
+    ProtectedActionAssessment,
+    ProtectedActionClass,
+    ProtectedActionMatch,
+    ProtectedActionSpec,
+    classify_protected_action,
+    is_protected_action,
+    protected_action_contract_digest,
+)
 from src.proactive_delegation.authority import (
     Authority,
     ExecutionStatus,
@@ -807,6 +823,736 @@ def _as_report(verification: Any) -> Mapping[str, Any]:
     return {}
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# HG-2 — Conclusive vs. Inconclusive Verifier-Disagreement Rule (pure)
+# ══════════════════════════════════════════════════════════════════════════════
+
+VERIFIER_DISAGREEMENT_ESCALATION_REASON = "VERIFIER_DISAGREEMENT_CONCLUSIVE"
+SOFT_CONFIDENCE_THRESHOLD = 0.8
+
+#: Deterministic objective gate types whose clean pass/fail verdict is CONCLUSIVE.
+#: Reviewer disagreement against any of these escalates (emitting fa/fr_candidate).
+CONCLUSIVE_GATE_TYPES: frozenset[str] = frozenset(
+    {
+        "unit",
+        "unit_test",
+        "test",
+        "pytest",
+        "compiler",
+        "compile",
+        "build",
+        "typecheck",
+        "mypy",
+        "pyright",
+        "schema",
+        "jsonschema",
+        "contract",
+        "constraint_check",
+        "invariant",
+        "security",
+        "sandbox",
+        "sandbox_violation",
+        "static_safety",
+        "ast_safety",
+        "math_check",
+        "numeric_answer",
+        "exact_match",
+        "proof",
+        "formal_proof",
+        "complete_decider",
+    }
+)
+
+#: Heuristic, soft, advisory, or non-deterministic gate types whose disagreement
+#: stays with the reviewer (no escalation; structured disposition recorded).
+INCONCLUSIVE_GATE_TYPES: frozenset[str] = frozenset(
+    {
+        "lint",
+        "heuristic_lint",
+        "lint_warning",
+        "style",
+        "style_hint",
+        "format",
+        "soft_score",
+        "heuristic_score",
+        "low_confidence_score",
+        "scorer",
+        "advisory_score",
+        "llm_judge",
+        "llm_judgment",
+        "heuristic",
+        "heuristic_static",
+        "advisory",
+        "non_deterministic",
+        "nondeterministic",
+        "flaky",
+        "fuzzy",
+        "retrieval_check",
+    }
+)
+
+
+class DisagreementDisposition(str, Enum):
+    """Structured HG-2 disposition for reviewer vs. verifier comparison."""
+
+    AGREE = "agree"
+    STAY_WITH_REVIEWER = "stay_with_reviewer"
+    ESCALATE = "escalate"
+
+
+@dataclass(frozen=True)
+class GateCheckClassification:
+    """Deterministic conclusiveness classification for a single verifier check."""
+
+    check_id: str
+    criterion_id: str
+    gate_type: str
+    outcome: str  # "pass" | "fail" | "inconclusive" | "conflict"
+    conclusive: bool
+    reason: str
+    certificate: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "criterion_id": self.criterion_id,
+            "gate_type": self.gate_type,
+            "outcome": self.outcome,
+            "conclusive": self.conclusive,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class VerifierDisagreementResult:
+    """Pure output of the HG-2 conclusive vs. inconclusive verifier-disagreement rule."""
+
+    disposition: DisagreementDisposition
+    reviewer_decision: str
+    should_escalate: bool
+    disagreement_event: str | None  # FA_CANDIDATE | FR_CANDIDATE | None
+    escalation_reason: str | None
+    policy_action: PolicyAction
+    effective_decision: str
+    has_conclusive_conflict: bool
+    has_inconclusive_disagreement: bool
+    conclusive_checks: tuple[GateCheckClassification, ...] = ()
+    inconclusive_checks: tuple[GateCheckClassification, ...] = ()
+    conflicting_conclusive_checks: tuple[GateCheckClassification, ...] = ()
+    conflicting_inconclusive_checks: tuple[GateCheckClassification, ...] = ()
+    undecided_checks: tuple[GateCheckClassification, ...] = ()
+    reason_codes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "disposition": self.disposition.value,
+            "reviewer_decision": self.reviewer_decision,
+            "should_escalate": self.should_escalate,
+            "disagreement_event": self.disagreement_event,
+            "escalation_reason": self.escalation_reason,
+            "policy_action": self.policy_action.value,
+            "effective_decision": self.effective_decision,
+            "has_conclusive_conflict": self.has_conclusive_conflict,
+            "has_inconclusive_disagreement": self.has_inconclusive_disagreement,
+            "conclusive_checks": [c.to_dict() for c in self.conclusive_checks],
+            "inconclusive_checks": [c.to_dict() for c in self.inconclusive_checks],
+            "conflicting_conclusive_checks": [
+                c.to_dict() for c in self.conflicting_conclusive_checks
+            ],
+            "conflicting_inconclusive_checks": [
+                c.to_dict() for c in self.conflicting_inconclusive_checks
+            ],
+            "undecided_checks": [c.to_dict() for c in self.undecided_checks],
+            "reason_codes": list(self.reason_codes),
+        }
+
+
+def _normalize_gate_token(raw: Any) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip().lower()
+    return re.sub(r"[\s\-]+", "_", text)
+
+
+def _match_gate_vocab(token: str) -> tuple[bool, str] | None:
+    """Match a gate_type/check_id token against INCONCLUSIVE vs CONCLUSIVE vocabularies."""
+    if not token:
+        return None
+    if token in INCONCLUSIVE_GATE_TYPES:
+        return False, f"inconclusive_gate:{token}"
+    if token in CONCLUSIVE_GATE_TYPES:
+        return True, f"conclusive_gate:{token}"
+    parts = [p for p in token.split("_") if p]
+    candidates = list(parts) + [f"{parts[i]}_{parts[i + 1]}" for i in range(len(parts) - 1)]
+    for cand in candidates:
+        if cand in INCONCLUSIVE_GATE_TYPES:
+            return False, f"inconclusive_gate_token:{cand}"
+    for cand in candidates:
+        if cand in CONCLUSIVE_GATE_TYPES:
+            return True, f"conclusive_gate_token:{cand}"
+    return None
+
+
+def classify_gate_conclusiveness(
+    check: Mapping[str, Any],
+    *,
+    profile: AssuranceProfile | None = None,
+) -> GateCheckClassification:
+    """Classify one verifier check as conclusive vs. inconclusive deterministically.
+
+    Precedence:
+      1. Execution/operational failure, timeout, abstention, non-determinism,
+         ``inconclusive_reason``, or non-pass/fail outcome -> INCONCLUSIVE.
+      2. Explicit ``conclusive`` boolean / ``advisory`` / ``low_confidence`` flags.
+      3. v1.1 ``authority`` block (respects ``authority.py`` §7.1 directionality).
+      4. Explicit ``gate_type`` / ``kind`` / ``verifier`` / ``check_id`` taxonomy
+         (``CONCLUSIVE_GATE_TYPES`` vs. ``INCONCLUSIVE_GATE_TYPES``).
+      5. Unknown non-gate kinds fail safe toward INCONCLUSIVE (matching
+         ``authority.py`` heuristic fallback); generic required ``kind="gate"``
+         retains RD-3 compatibility as conclusive unless flagged low-confidence.
+    """
+    _ = profile  # reserved for profile-scoped overrides
+    check_id = str(check.get("check_id") or check.get("criterion_id") or check.get("verifier") or "")
+    criterion_id = str(check.get("criterion_id") or check_id)
+    explicit_gt = _normalize_gate_token(check.get("gate_type") or "")
+    kind_norm = _normalize_gate_token(check.get("kind") or "")
+    verifier_norm = _normalize_gate_token(check.get("verifier") or "")
+    check_id_norm = _normalize_gate_token(check_id)
+    display_gt = explicit_gt or kind_norm or verifier_norm or check_id_norm or "unknown"
+    certificate = check.get("certificate")
+
+    execution = coerce_execution(check.get("execution_status", "ok"))
+    logical_raw = check.get("logical_status")
+    outcome_raw = _normalize_gate_token(check.get("outcome") or "")
+
+    if logical_raw is not None:
+        logical = coerce_logical(logical_raw)
+        if logical is LogicalStatus.PASS:
+            outcome = "pass"
+        elif logical is LogicalStatus.FAIL:
+            outcome = "fail"
+        elif logical is LogicalStatus.CONFLICT:
+            outcome = "conflict"
+        else:
+            outcome = "inconclusive"
+    else:
+        if outcome_raw in ("pass", "passed", "ok"):
+            outcome = "pass"
+        elif outcome_raw in ("fail", "failed"):
+            outcome = "fail"
+        elif outcome_raw == "conflict":
+            outcome = "conflict"
+        else:
+            outcome = "inconclusive"
+
+    # 1. Execution failure, timeout, abstention, non-determinism, or undecided outcome.
+    if is_operational_error(execution):
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, "inconclusive", False, f"execution_{execution.value}", certificate
+        )
+    if bool(check.get("timed_out", False)):
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, "inconclusive", False, "timed_out", certificate
+        )
+    if bool(check.get("abstained", False)):
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, "inconclusive", False, "abstained", certificate
+        )
+    if check.get("inconclusive_reason"):
+        return GateCheckClassification(
+            check_id,
+            criterion_id,
+            display_gt,
+            "inconclusive",
+            False,
+            f"inconclusive_reason:{check['inconclusive_reason']}",
+            certificate,
+        )
+    if check.get("deterministic") is False or bool(check.get("non_deterministic", False)):
+        return GateCheckClassification(
+            check_id,
+            criterion_id,
+            display_gt,
+            outcome if outcome in ("pass", "fail") else "inconclusive",
+            False,
+            "non_deterministic",
+            certificate,
+        )
+    if outcome == "conflict":
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, "conflict", True, "logical_conflict", certificate
+        )
+    if outcome not in ("pass", "fail"):
+        return GateCheckClassification(
+            check_id,
+            criterion_id,
+            display_gt,
+            "inconclusive",
+            False,
+            f"outcome_{outcome_raw or 'missing'}",
+            certificate,
+        )
+
+    # 2. Explicit conclusive / advisory / low_confidence flags.
+    if check.get("conclusive") is False:
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, outcome, False, "explicit_inconclusive", certificate
+        )
+    if bool(check.get("advisory", False)):
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, outcome, False, "advisory_flag", certificate
+        )
+    if bool(check.get("low_confidence", False)):
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, outcome, False, "low_confidence_flag", certificate
+        )
+    if check.get("conclusive") is True:
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, outcome, True, "explicit_conclusive", certificate
+        )
+
+    # 3. v1.1 authority block (direction-aware soundness semantics from authority.py).
+    auth_raw = check.get("authority")
+    if isinstance(auth_raw, Mapping) and auth_raw:
+        auth = Authority.from_dict(auth_raw)
+        logical_val = LogicalStatus.PASS if outcome == "pass" else LogicalStatus.FAIL
+        is_conc = (
+            is_conclusive_failure(auth, logical_val, execution)
+            if outcome == "fail"
+            else is_conclusive_pass(auth, logical_val, execution)
+        )
+        return GateCheckClassification(
+            check_id,
+            criterion_id,
+            display_gt,
+            outcome,
+            is_conc,
+            f"authority:{auth.cls.value}:{'conclusive' if is_conc else 'inconclusive'}",
+            certificate,
+        )
+
+    # 4. Explicit gate_type / kind / verifier / check_id taxonomy.
+    for tok in (explicit_gt, kind_norm):
+        if not tok or tok == "gate":
+            continue
+        matched = _match_gate_vocab(tok)
+        if matched is not None:
+            is_conc, reason = matched
+            return GateCheckClassification(
+                check_id, criterion_id, display_gt, outcome, is_conc, reason, certificate
+            )
+
+    if kind_norm in ("gate", ""):
+        for tok in (verifier_norm, check_id_norm):
+            matched = _match_gate_vocab(tok)
+            if matched is not None:
+                is_conc, reason = matched
+                return GateCheckClassification(
+                    check_id, criterion_id, display_gt, outcome, is_conc, reason, certificate
+                )
+
+    # Soft numeric confidence below threshold on non-conclusive-typed check -> inconclusive.
+    raw_conf = check.get("confidence")
+    if raw_conf is not None and not isinstance(raw_conf, bool):
+        try:
+            if float(raw_conf) < SOFT_CONFIDENCE_THRESHOLD:
+                return GateCheckClassification(
+                    check_id, criterion_id, display_gt, outcome, False, "low_confidence_score", certificate
+                )
+        except (TypeError, ValueError):
+            pass
+
+    if kind_norm == "gate":
+        if check.get("required", True) is False:
+            return GateCheckClassification(
+                check_id, criterion_id, display_gt, outcome, False, "optional_gate", certificate
+            )
+        return GateCheckClassification(
+            check_id, criterion_id, display_gt, outcome, True, "required_gate", certificate
+        )
+
+    return GateCheckClassification(
+        check_id,
+        criterion_id,
+        display_gt,
+        outcome,
+        False,
+        f"unclassified_gate_type:{display_gt}",
+        certificate,
+    )
+
+
+def _extract_reviewer_decision_str(review: Any) -> str:
+    if review is None:
+        return ""
+    if isinstance(review, ReviewView):
+        if review.raw is not None and not isinstance(review.raw, ReviewView):
+            raw_dec = _extract_reviewer_decision_str(review.raw)
+            if raw_dec:
+                return raw_dec
+        return review.recommendation
+    if isinstance(review, str):
+        return review.strip().lower()
+    decision = getattr(review, "decision", None)
+    if decision is not None and not isinstance(review, Mapping):
+        val = decision.value if hasattr(decision, "value") else str(decision)
+        return str(val).strip().lower()
+    if isinstance(review, Mapping):
+        raw = review.get("decision") or review.get("recommendation") or ""
+        return str(raw).strip().lower()
+    return ""
+
+
+def _normalize_verification_checks(
+    verification: Any, *, profile: AssuranceProfile | None = None
+) -> tuple[list[GateCheckClassification], Mapping[str, Any]]:
+    """Extract and classify all checks from a report dict, VerificationView, VerdictResult, or check list."""
+    if verification is None:
+        return [], {}
+    if isinstance(verification, VerificationView):
+        report = verification.report
+    elif isinstance(verification, Mapping):
+        report = verification
+    elif callable(getattr(verification, "to_report", None)):
+        report = verification.to_report()
+    elif isinstance(verification, Iterable) and not isinstance(verification, (str, bytes)):
+        report = {"checks": list(verification)}
+    else:
+        report = {}
+
+    summary = report.get("summary") or {}
+    raw_checks = list(report.get("checks") or [])
+    if raw_checks:
+        classified = [
+            classify_gate_conclusiveness(c, profile=profile)
+            for c in raw_checks
+            if isinstance(c, Mapping)
+        ]
+        return classified, summary
+
+    # Summary-only legacy report fallback (e.g. {"summary": {"conclusive_verdict": "pass"}})
+    sv = summary.get("conclusive_verdict")
+    if sv in ("pass", "fail"):
+        return [
+            GateCheckClassification(
+                check_id="summary",
+                criterion_id="summary",
+                gate_type="summary",
+                outcome=sv,
+                conclusive=True,
+                reason="summary_conclusive_verdict",
+            )
+        ], summary
+    if sv == "conflict":
+        return [
+            GateCheckClassification(
+                check_id="summary",
+                criterion_id="summary",
+                gate_type="summary",
+                outcome="conflict",
+                conclusive=True,
+                reason="summary_conflict",
+            )
+        ], summary
+    if sv == "inconclusive":
+        return [
+            GateCheckClassification(
+                check_id="summary",
+                criterion_id="summary",
+                gate_type="summary",
+                outcome="inconclusive",
+                conclusive=False,
+                reason="summary_inconclusive",
+            )
+        ], summary
+    return [], summary
+
+
+def evaluate_verifier_disagreement(
+    review: Any,
+    verification: Any,
+    *,
+    profile: Any = None,
+) -> VerifierDisagreementResult:
+    """HG-2 pure verifier-disagreement rule (conclusive vs. inconclusive gates).
+
+    Truth table:
+      * Reviewer APPROVE  × ANY conclusive FAIL     -> ESCALATE (``fa_candidate``)
+      * Reviewer APPROVE  × conclusive PASS only    -> AGREE    (continue)
+      * Reviewer REJECT   × conclusive PASS (0 fail)-> ESCALATE (``fr_candidate``)
+      * Reviewer REJECT   × ANY conclusive FAIL     -> AGREE    (replan; rejection justified)
+      * Reviewer APPROVE  × inconclusive FAIL only  -> STAY_WITH_REVIEWER (no escalation)
+      * Reviewer REJECT   × inconclusive PASS only  -> STAY_WITH_REVIEWER (no escalation)
+      * Missing / empty / abstained / timed-out     -> STAY_WITH_REVIEWER (no escalation)
+      * Same-criterion conclusive PASS + FAIL       -> ESCALATE (``CONFLICTING_AUTHORITATIVE_EVIDENCE``)
+
+    Mixed-gate invariant: ANY conclusive conflict against the reviewer escalates,
+    even when additional inconclusive / abstained / passing checks are present.
+    """
+    prof = _as_profile(profile) if profile is not None else None
+    reviewer_dec = _extract_reviewer_decision_str(review)
+    classified, summary = _normalize_verification_checks(verification, profile=prof)
+
+    conclusive_checks = tuple(c for c in classified if c.conclusive)
+    inconclusive_checks = tuple(c for c in classified if not c.conclusive)
+    undecided_checks = tuple(c for c in classified if c.outcome == "inconclusive")
+
+    conclusive_fails = tuple(c for c in conclusive_checks if c.outcome == "fail")
+    conclusive_passes = tuple(c for c in conclusive_checks if c.outcome == "pass")
+    inconclusive_fails = tuple(c for c in inconclusive_checks if c.outcome == "fail")
+    inconclusive_passes = tuple(c for c in inconclusive_checks if c.outcome == "pass")
+
+    # Detect authoritative check-vs-check conflicts on the same criterion.
+    same_crit_outcomes: dict[str, set[str]] = {}
+    for c in conclusive_checks:
+        if c.criterion_id and c.outcome in ("pass", "fail"):
+            same_crit_outcomes.setdefault(c.criterion_id, set()).add(c.outcome)
+    has_check_conflict = (
+        int(summary.get("conflicts") or 0) > 0
+        or summary.get("conclusive_verdict") == "conflict"
+        or any(c.outcome == "conflict" for c in conclusive_checks)
+        or any({"pass", "fail"} <= outs for outs in same_crit_outcomes.values())
+    )
+    if has_check_conflict:
+        conflict_event: str | None = None
+        if reviewer_dec == "approve" and conclusive_fails:
+            conflict_event = FA_CANDIDATE
+        elif reviewer_dec in ("reject", "reject_to_empty") and conclusive_passes and not conclusive_fails:
+            conflict_event = FR_CANDIDATE
+        codes = ["CONFLICTING_AUTHORITATIVE_EVIDENCE"]
+        if conflict_event:
+            codes.append(conflict_event.upper())
+        return VerifierDisagreementResult(
+            disposition=DisagreementDisposition.ESCALATE,
+            reviewer_decision=reviewer_dec,
+            should_escalate=True,
+            disagreement_event=conflict_event,
+            escalation_reason="CONFLICTING_AUTHORITATIVE_EVIDENCE",
+            policy_action=PolicyAction.ESCALATE,
+            effective_decision="escalate",
+            has_conclusive_conflict=True,
+            has_inconclusive_disagreement=bool(inconclusive_fails or inconclusive_passes),
+            conclusive_checks=conclusive_checks,
+            inconclusive_checks=inconclusive_checks,
+            conflicting_conclusive_checks=conclusive_checks,
+            conflicting_inconclusive_checks=(),
+            undecided_checks=undecided_checks,
+            reason_codes=tuple(codes),
+        )
+
+    # Reviewer already chose ESCALATE directly.
+    if reviewer_dec == "escalate":
+        return VerifierDisagreementResult(
+            disposition=DisagreementDisposition.ESCALATE,
+            reviewer_decision=reviewer_dec,
+            should_escalate=True,
+            disagreement_event=None,
+            escalation_reason="REVIEWER_ESCALATE",
+            policy_action=PolicyAction.ESCALATE,
+            effective_decision="escalate",
+            has_conclusive_conflict=False,
+            has_inconclusive_disagreement=False,
+            conclusive_checks=conclusive_checks,
+            inconclusive_checks=inconclusive_checks,
+            undecided_checks=undecided_checks,
+            reason_codes=("REVIEWER_ESCALATE",),
+        )
+
+    # Quadrant 1 & 2: Reviewer APPROVE
+    if reviewer_dec == "approve":
+        if conclusive_fails:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.ESCALATE,
+                reviewer_decision=reviewer_dec,
+                should_escalate=True,
+                disagreement_event=FA_CANDIDATE,
+                escalation_reason=VERIFIER_DISAGREEMENT_ESCALATION_REASON,
+                policy_action=PolicyAction.ESCALATE,
+                effective_decision="escalate",
+                has_conclusive_conflict=True,
+                has_inconclusive_disagreement=bool(inconclusive_fails),
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                conflicting_conclusive_checks=conclusive_fails,
+                conflicting_inconclusive_checks=inconclusive_fails,
+                undecided_checks=undecided_checks,
+                reason_codes=(VERIFIER_DISAGREEMENT_ESCALATION_REASON, "FA_CANDIDATE"),
+            )
+        if inconclusive_fails:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.STAY_WITH_REVIEWER,
+                reviewer_decision=reviewer_dec,
+                should_escalate=False,
+                disagreement_event=None,
+                escalation_reason=None,
+                policy_action=PolicyAction.CONTINUE,
+                effective_decision=reviewer_dec,
+                has_conclusive_conflict=False,
+                has_inconclusive_disagreement=True,
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                conflicting_conclusive_checks=(),
+                conflicting_inconclusive_checks=inconclusive_fails,
+                undecided_checks=undecided_checks,
+                reason_codes=("INCONCLUSIVE_VERIFIER_DISAGREEMENT_STAYS_WITH_REVIEWER",),
+            )
+        if conclusive_passes:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.AGREE,
+                reviewer_decision=reviewer_dec,
+                should_escalate=False,
+                disagreement_event=None,
+                escalation_reason=None,
+                policy_action=PolicyAction.CONTINUE,
+                effective_decision=reviewer_dec,
+                has_conclusive_conflict=False,
+                has_inconclusive_disagreement=False,
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                undecided_checks=undecided_checks,
+                reason_codes=("REVIEWER_VERIFIER_AGREE_PASS",),
+            )
+        return VerifierDisagreementResult(
+            disposition=DisagreementDisposition.STAY_WITH_REVIEWER,
+            reviewer_decision=reviewer_dec,
+            should_escalate=False,
+            disagreement_event=None,
+            escalation_reason=None,
+            policy_action=PolicyAction.CONTINUE,
+            effective_decision=reviewer_dec,
+            has_conclusive_conflict=False,
+            has_inconclusive_disagreement=False,
+            conclusive_checks=conclusive_checks,
+            inconclusive_checks=inconclusive_checks,
+            undecided_checks=undecided_checks,
+            reason_codes=("NO_CONCLUSIVE_VERIFIER_SIGNAL",),
+        )
+
+    # Quadrant 3 & 4: Reviewer REJECT / REJECT_TO_EMPTY
+    if reviewer_dec in ("reject", "reject_to_empty"):
+        if conclusive_fails:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.AGREE,
+                reviewer_decision=reviewer_dec,
+                should_escalate=False,
+                disagreement_event=None,
+                escalation_reason=None,
+                policy_action=PolicyAction.REPLAN,
+                effective_decision=reviewer_dec,
+                has_conclusive_conflict=False,
+                has_inconclusive_disagreement=bool(inconclusive_passes),
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                conflicting_conclusive_checks=(),
+                conflicting_inconclusive_checks=inconclusive_passes,
+                undecided_checks=undecided_checks,
+                reason_codes=("REVIEWER_VERIFIER_AGREE_FAIL",),
+            )
+        if conclusive_passes:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.ESCALATE,
+                reviewer_decision=reviewer_dec,
+                should_escalate=True,
+                disagreement_event=FR_CANDIDATE,
+                escalation_reason=VERIFIER_DISAGREEMENT_ESCALATION_REASON,
+                policy_action=PolicyAction.ESCALATE,
+                effective_decision="escalate",
+                has_conclusive_conflict=True,
+                has_inconclusive_disagreement=bool(inconclusive_passes),
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                conflicting_conclusive_checks=conclusive_passes,
+                conflicting_inconclusive_checks=inconclusive_passes,
+                undecided_checks=undecided_checks,
+                reason_codes=(VERIFIER_DISAGREEMENT_ESCALATION_REASON, "FR_CANDIDATE"),
+            )
+        if inconclusive_passes:
+            return VerifierDisagreementResult(
+                disposition=DisagreementDisposition.STAY_WITH_REVIEWER,
+                reviewer_decision=reviewer_dec,
+                should_escalate=False,
+                disagreement_event=None,
+                escalation_reason=None,
+                policy_action=PolicyAction.REPLAN,
+                effective_decision=reviewer_dec,
+                has_conclusive_conflict=False,
+                has_inconclusive_disagreement=True,
+                conclusive_checks=conclusive_checks,
+                inconclusive_checks=inconclusive_checks,
+                conflicting_conclusive_checks=(),
+                conflicting_inconclusive_checks=inconclusive_passes,
+                undecided_checks=undecided_checks,
+                reason_codes=("INCONCLUSIVE_VERIFIER_DISAGREEMENT_STAYS_WITH_REVIEWER",),
+            )
+        return VerifierDisagreementResult(
+            disposition=DisagreementDisposition.STAY_WITH_REVIEWER,
+            reviewer_decision=reviewer_dec,
+            should_escalate=False,
+            disagreement_event=None,
+            escalation_reason=None,
+            policy_action=PolicyAction.REPLAN,
+            effective_decision=reviewer_dec,
+            has_conclusive_conflict=False,
+            has_inconclusive_disagreement=False,
+            conclusive_checks=conclusive_checks,
+            inconclusive_checks=inconclusive_checks,
+            undecided_checks=undecided_checks,
+            reason_codes=("NO_CONCLUSIVE_VERIFIER_SIGNAL",),
+        )
+
+    # Non-binary reviewer decisions (request_changes, request_evidence, abstain, absent).
+    fallback_action = (
+        PolicyAction.COLLECT_EVIDENCE
+        if reviewer_dec == "request_evidence"
+        else PolicyAction.ADVISORY
+        if reviewer_dec == "request_changes"
+        else PolicyAction.DEFER
+    )
+    return VerifierDisagreementResult(
+        disposition=DisagreementDisposition.STAY_WITH_REVIEWER,
+        reviewer_decision=reviewer_dec,
+        should_escalate=False,
+        disagreement_event=None,
+        escalation_reason=None,
+        policy_action=fallback_action,
+        effective_decision=reviewer_dec,
+        has_conclusive_conflict=False,
+        has_inconclusive_disagreement=False,
+        conclusive_checks=conclusive_checks,
+        inconclusive_checks=inconclusive_checks,
+        undecided_checks=undecided_checks,
+        reason_codes=("NON_BINARY_REVIEWER_DECISION",),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HG-3 — Protected-Action Gate (aligned with SafetyGate canonical contract)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def evaluate_protected_action_gate(
+    action: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+    *,
+    human_approved: bool = False,
+    **kwargs: Any,
+) -> tuple[ProtectedActionAssessment, PolicyResult | None]:
+    """Evaluate the HG-3 protected-action gate over the canonical shared registry.
+
+    Returns ``(assessment, PolicyResult.escalate(...))`` whenever the action
+    matches any protected class and ``human_approved`` is False — preventing
+    silent auto-approval. Returns ``(assessment, None)`` when non-protected or
+    explicitly human-approved.
+    """
+    assessment = classify_protected_action(action, **kwargs)
+    if not assessment.is_protected or human_approved:
+        return assessment, None
+    codes = (
+        PROTECTED_ACTION_ESCALATION_REASON,
+        *(f"PROTECTED_ACTION_{cls.value.upper()}" for cls in assessment.matched_classes),
+    )
+    return assessment, PolicyResult.escalate(*codes)
+
+
 def reduce_decision(
     package: Any,
     verification: Any,
@@ -815,8 +1561,11 @@ def reduce_decision(
     calibration: Any,
     *,
     loop_state: LoopState | None = None,
+    action_context: Mapping[str, Any] | str | ProtectedActionClass | None = None,
+    human_approved: bool = False,
+    enforce_verifier_disagreement: bool = False,
 ) -> PolicyResult:
-    """Pure deterministic policy reduction (spec §8).
+    """Pure deterministic policy reduction (spec §8 + opt-in HG-2/HG-3 gates).
 
     Combines conclusive criterion-scoped evidence, evidence conflicts, operational
     health, critical unknowns, reviewer recommendation, and cohort calibration into
@@ -824,10 +1573,23 @@ def reduce_decision(
     (§5.3). Same inputs -> same output (§12.4). ``loop_state`` bounds the evidence/
     review loops (§5.6); omit it to skip loop bounding (single-shot reduction).
 
-    ``package`` is accepted for signature-completeness + future criterion scoping
-    (the CandidatePackage's declared scope); the current reduction is driven by the
-    verification evidence + reviewer recommendation, so it is not yet dereferenced.
+    Additive HG-2/HG-3 hooks (inert by default so existing callers stay byte-identical):
+      * ``action_context`` (HG-3): when provided, evaluates the canonical
+        SafetyGate-aligned protected-action contract BEFORE auto-approval; any
+        protected action without ``human_approved=True`` escalates immediately.
+      * ``enforce_verifier_disagreement`` (HG-2): when True, reviewer vs.
+        conclusive-gate conflicts escalate immediately (preserving ``fa_candidate``/
+        ``fr_candidate`` reason codes), while inconclusive-gate conflicts stay
+        with the reviewer.
     """
+    # 0a. HG-3 protected-action gate (never silent auto-approval).
+    if action_context is not None:
+        _assessment, protected_result = evaluate_protected_action_gate(
+            action_context, human_approved=human_approved
+        )
+        if protected_result is not None:
+            return protected_result
+
     prof = _as_profile(profile)
     policy = prof.policy
     vv = (
@@ -837,6 +1599,12 @@ def reduce_decision(
     )
     rv = ReviewView.from_review(review)
     cal = _as_calibration(calibration)
+
+    # 0b. HG-2 conclusive vs. inconclusive verifier-disagreement rule (opt-in).
+    if enforce_verifier_disagreement and rv is not None:
+        disagreement = evaluate_verifier_disagreement(review, verification, profile=prof)
+        if disagreement.should_escalate:
+            return PolicyResult.escalate(*disagreement.reason_codes)
 
     # 1. Conclusive criterion-scoped failures dominate (§7.3 rule 1).
     if vv.has_conclusive_failure(
@@ -906,6 +1674,31 @@ __all__ = [
     "conclusive_verdict",
     "fail_certificates",
     "verifier_precedence_recommendation",
+    # HG-2 verifier-disagreement rule
+    "VERIFIER_DISAGREEMENT_ESCALATION_REASON",
+    "SOFT_CONFIDENCE_THRESHOLD",
+    "CONCLUSIVE_GATE_TYPES",
+    "INCONCLUSIVE_GATE_TYPES",
+    "DisagreementDisposition",
+    "GateCheckClassification",
+    "VerifierDisagreementResult",
+    "classify_gate_conclusiveness",
+    "evaluate_verifier_disagreement",
+    # HG-3 canonical SafetyGate-aligned protected-action contract
+    "PROTECTED_ACTION_CONTRACT_VERSION",
+    "PROTECTED_ACTION_ESCALATION_REASON",
+    "PROTECTED_ACTION_ORDER",
+    "PROTECTED_ACTION_CLASSES",
+    "PROTECTED_ACTION_NAMES",
+    "PROTECTED_ACTION_REGISTRY",
+    "ProtectedActionClass",
+    "ProtectedActionSpec",
+    "ProtectedActionMatch",
+    "ProtectedActionAssessment",
+    "protected_action_contract_digest",
+    "classify_protected_action",
+    "is_protected_action",
+    "evaluate_protected_action_gate",
     # policy + profile + calibration
     "ReducerPolicy",
     "CriterionSpec",

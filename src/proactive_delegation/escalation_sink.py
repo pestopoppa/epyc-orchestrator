@@ -97,6 +97,8 @@ ESCALATION_REASONS = frozenset(
         "NO_REVIEWER_AVAILABLE",  # §8/§16 no reviewer / runner unavailable
         "SEVERE_DEFECT_SUSPECTED",  # §11.4 severe escaped-defect suspicion
         "HUMAN_REVIEW_REQUESTED",  # review_decision.human_review_required
+        "VERIFIER_DISAGREEMENT_CONCLUSIVE",  # HG-2 reviewer vs conclusive verifier conflict
+        "PROTECTED_ACTION_GATE",  # HG-3 canonical SafetyGate-aligned protected action
         "MANUAL",  # operator-raised
     }
 )
