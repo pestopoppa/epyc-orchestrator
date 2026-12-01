@@ -10322,6 +10322,31 @@ def _seq_confirmed_from_verdict(verdict: Any) -> bool | None:
     return bool(seq.get("baseline_promotion_finalized")) if seq is not None else None
 
 
+def _admit_representative(
+    archive: Any,
+    *,
+    fingerprint: str,
+    eval_result: Any,
+    trial_counter: int,
+    effective_action: dict[str, Any],
+    species_name: str,
+    timestamp: str,
+    memory_count: int,
+) -> tuple[str, Any]:
+    """Median-representative Pareto admission, always stamped with the journal row ts."""
+    return archive.upsert_representative(
+        fingerprint,
+        eval_result.tier,
+        objectives_from(eval_result),
+        trial_id=trial_counter,
+        config_snapshot=effective_action,
+        species=species_name,
+        timestamp=timestamp,
+        memory_count=memory_count,
+        reasoning=json.dumps(effective_action),
+    )
+
+
 def _stage_multitier_if_eligible(
     state: dict[str, Any],
     *,
@@ -12004,6 +12029,12 @@ def _run_loop_inner(
         # Re-review B2: the decision mutates gate.baseline in memory. Keep the pre-decision
         # baseline so a journal/decision mismatch can be rolled back before anything persists.
         baseline_before_decision = copy.deepcopy(gate.baseline)
+        # B1-12: the final-T1 predicate, computed once for the whole decision block.
+        is_final_t1 = (
+            MULTITIER_PROMOTION_ENABLED
+            and isinstance(multitier_validation_context, dict)
+            and multitier_validation_context.get("stage") == "final_t1"
+        )
         if not rate_measured:
             log.warning(
                 "Trial %d: Pareto archive write SKIPPED — dominance axis unmeasured "
@@ -12018,17 +12049,15 @@ def _run_loop_inner(
         ):
             fingerprint = trial_cluster_key
             if rate_measured:
-                pareto_status, rep_objs = archive.upsert_representative(
-                    fingerprint,
-                    eval_result.tier,
-                    objectives_from(eval_result),
-                    trial_id=trial_counter,
-                    config_snapshot=effective_action,
-                    species=species_name,
-                    # B1-12: the journal row timestamp, so live archive == replay.
+                pareto_status, rep_objs = _admit_representative(
+                    archive,
+                    fingerprint=fingerprint,
+                    eval_result=eval_result,
+                    trial_counter=trial_counter,
+                    effective_action=effective_action,
+                    species_name=species_name,
                     timestamp=trial_journal_ts,
                     memory_count=memory_count,
-                    reasoning=json.dumps(effective_action),
                 )
                 log.info(
                     "Trial %d: Pareto representative admission %s (T%d fp=%s n=%d) "
@@ -12099,16 +12128,15 @@ def _run_loop_inner(
             if rate_measured and clean_representative:
                 # Decision (c): same median-representative admission as the replay applies
                 # to the stamped row, so the live archive and journal authority agree.
-                pareto_status, _rep_objs = archive.upsert_representative(
-                    trial_cluster_key,
-                    eval_result.tier,
-                    objectives_from(eval_result),
-                    trial_id=trial_counter,
-                    config_snapshot=effective_action,
-                    species=species_name,
+                pareto_status, _rep_objs = _admit_representative(
+                    archive,
+                    fingerprint=trial_cluster_key,
+                    eval_result=eval_result,
+                    trial_counter=trial_counter,
+                    effective_action=effective_action,
+                    species_name=species_name,
                     timestamp=trial_journal_ts,
                     memory_count=memory_count,
-                    reasoning=json.dumps(effective_action),
                 )
             elif rate_measured:
                 pareto_status = archive.update(
@@ -12125,12 +12153,7 @@ def _run_loop_inner(
                 )
             else:
                 pareto_status = "dominated"  # placeholder for JournalEntry only
-            allow_multitier_final = (
-                MULTITIER_PROMOTION_ENABLED
-                and isinstance(multitier_validation_context, dict)
-                and multitier_validation_context.get("stage") == "final_t1"
-            )
-            if MULTITIER_PROMOTION_ENABLED and not allow_multitier_final:
+            if MULTITIER_PROMOTION_ENABLED and not is_final_t1:
                 eligible, eligibility_reason, pending = _stage_multitier_if_eligible(
                     state,
                     gate=gate,
@@ -12180,9 +12203,7 @@ def _run_loop_inner(
         # otherwise the staged policy could validate T2/T3 correctly and then
         # reject forever merely because the final confirmation reproduced.
         if (
-            MULTITIER_PROMOTION_ENABLED
-            and isinstance(multitier_validation_context, dict)
-            and multitier_validation_context.get("stage") == "final_t1"
+            is_final_t1
             and baseline_update is None
             and bool(verdict)
             and not ap55_gate.get("hold")
@@ -12216,9 +12237,7 @@ def _run_loop_inner(
             )
 
         if (
-            MULTITIER_PROMOTION_ENABLED
-            and isinstance(multitier_validation_context, dict)
-            and multitier_validation_context.get("stage") == "final_t1"
+            is_final_t1
         ):
             _finish_multitier_promotion(
                 state,

@@ -519,6 +519,43 @@ def test_stage_multitier_if_eligible(monkeypatch) -> None:
     assert autopilot._stage_multitier_if_eligible({}, **kwargs) == (True, "ok", {"p": 1})
     assert started[0]["trial_counter"] == 3
 
+def test_admit_representative_stamps_journal_timestamp(monkeypatch) -> None:
+    calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class Archive:
+        def upsert_representative(self, *a: Any, **k: Any) -> tuple[str, list[float]]:
+            calls.append((a, k))
+            return "frontier", [0.5]
+
+    monkeypatch.setattr(autopilot, "objectives_from", lambda r: (1.0, 2.0))
+    out = autopilot._admit_representative(
+        Archive(),
+        fingerprint="fp",
+        eval_result=types.SimpleNamespace(tier=1),
+        trial_counter=7,
+        effective_action={"type": "x"},
+        species_name="sp",
+        timestamp="2026-01-01T00:00:00",
+        memory_count=4,
+    )
+    assert out == ("frontier", [0.5])
+    args, kw = calls[0]
+    assert args == ("fp", 1, (1.0, 2.0))
+    assert kw["timestamp"] == "2026-01-01T00:00:00"
+    assert kw["trial_id"] == 7 and kw["memory_count"] == 4 and kw["species"] == "sp"
+    assert kw["config_snapshot"] == {"type": "x"}
+    assert kw["reasoning"] == '{"type": "x"}'
+
+
+def test_decision_block_computes_final_t1_once_and_admits_via_helper() -> None:
+    import inspect
+
+    src = inspect.getsource(autopilot)
+    assert src.count('multitier_validation_context.get("stage") == "final_t1"') == 1
+    assert "allow_multitier_final" not in src
+    # the only direct call lives inside _admit_representative
+    assert src.count("archive.upsert_representative(") == 1
+
 
 # ── Journal-entry helpers ───────────────────────────────────────────────────
 
