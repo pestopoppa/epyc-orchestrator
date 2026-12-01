@@ -1,8 +1,10 @@
-"""Scenario-level simulated stack-change fixtures.
+"""Scenario-level synthetic stack-change fixtures (NI18 fixture boundary).
 
-These tests use only temporary registries/artifacts. They exercise the
-stack-change pipeline against realistic data-only edits without touching live
-generated files or running inference.
+All fixtures in this module are disposable synthetic `tmp_path` registries,
+descriptors, priors, and summaries kept strictly distinct from operator/runtime
+evidence. They exercise the stack-change pipeline against data-only edits
+without touching live generated files, reading operator receipts, sending API
+traffic, reloading services, or running inference.
 """
 
 from __future__ import annotations

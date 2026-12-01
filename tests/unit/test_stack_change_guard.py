@@ -1,4 +1,11 @@
-"""Tests for stack-prior drift validation."""
+"""Tests for stack-prior drift validation (NI18 fixture boundary).
+
+Tree-level checks assert directly against the generated repository artifacts
+(`orchestration/derived/stack_priors.yaml` and `orchestration/model_descriptors.yaml`);
+all unit-level `tmp_path` registries, priors, git sandboxes, and import-time
+`/proc/meminfo` overrides are disposable synthetic fixtures kept distinct from
+operator/runtime evidence. Reads no operator receipts.
+"""
 
 from __future__ import annotations
 

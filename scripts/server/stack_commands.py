@@ -1765,8 +1765,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                 DEFAULT_REEMBEDDED_PATH,
             )
             _print_embedding_report(_report)
+            repair_embeddings = bool(getattr(args, "repair_embeddings", False))
             if not _report.healthy:
-                if getattr(args, "repair_embeddings", False):
+                if repair_embeddings:
                     print("\n[0.7] --repair-embeddings: starting bulk re-embed + FAISS rebuild...")
                     print(
                         "      "
@@ -1799,6 +1800,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                         "    Repair: python3 scripts/maintenance/repair_episodic_embeddings.py --repair"
                     )
                     print("    Or re-run with --repair-embeddings to auto-repair.")
+            elif repair_embeddings:
+                print("[0.7] --repair-embeddings: episodic FAISS already healthy; no repair needed.")
             print()
         except ImportError as exc:
             # Maintenance script not present (older deployment) — proceed without check.
@@ -2366,11 +2369,15 @@ def cmd_reload(args: argparse.Namespace) -> int:
     code_ref = _current_code_ref()
     from src.features import features as _features
 
-    if _features().deploy_ancestry_guard and not getattr(args, "allow_rollback", False):
-        refusal = _ancestry_refusal(code_ref, _last_deployed_ref())
-        if refusal:
-            print(f"[REFUSED] {refusal}")
-            return 2
+    allow_rollback = bool(getattr(args, "allow_rollback", False))
+    if _features().deploy_ancestry_guard:
+        if not allow_rollback:
+            refusal = _ancestry_refusal(code_ref, _last_deployed_ref())
+            if refusal:
+                print(f"[REFUSED] {refusal}")
+                return 2
+    elif allow_rollback:
+        print("  [i] --allow-rollback noted (deploy_ancestry_guard is off)")
     state = load_state()
     registry: RegistryLoader | None = None
 
@@ -2421,7 +2428,8 @@ def cmd_reload(args: argparse.Namespace) -> int:
         if not override_owner:
             print("[REFUSED] --diag-env-override needs --override-owner (session-bus roster id)")
             return 2
-        ttl_s = float(getattr(args, "override_ttl_s", _env_override.DEFAULT_TTL_S))
+        raw_ttl = getattr(args, "override_ttl_s", None)
+        ttl_s = float(_env_override.DEFAULT_TTL_S if raw_ttl is None else raw_ttl)
         if not 0 < ttl_s <= _env_override.MAX_TTL_S:
             print(f"[REFUSED] --override-ttl-s must be in (0, {_env_override.MAX_TTL_S:.0f}]")
             return 2
@@ -2433,7 +2441,8 @@ def cmd_reload(args: argparse.Namespace) -> int:
         if not (experiment_id and str(experiment_id).strip()):
             print("[REFUSED] --embedder-env-override needs --experiment-id")
             return 2
-        ttl_s = float(getattr(args, "override_ttl_s", _emb_override.DEFAULT_TTL_S))
+        raw_ttl = getattr(args, "override_ttl_s", None)
+        ttl_s = float(_emb_override.DEFAULT_TTL_S if raw_ttl is None else raw_ttl)
         if not 0 < ttl_s <= _emb_override.MAX_TTL_S:
             print(f"[REFUSED] --override-ttl-s must be in (0, {_emb_override.MAX_TTL_S:.0f}]")
             return 2

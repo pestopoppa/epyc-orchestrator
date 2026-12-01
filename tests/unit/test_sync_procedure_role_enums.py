@@ -1,4 +1,9 @@
-"""Tests for syncing procedure role enums from stack priors."""
+"""Tests for syncing procedure role enums from stack priors (NI18 fixture boundary).
+
+All fixtures in this module (`tmp_path` priors, procedure YAML, and schema JSON)
+are disposable synthetic fixtures kept distinct from operator/runtime evidence.
+Reads no operator receipts and performs no live I/O or inference.
+"""
 
 from __future__ import annotations
 

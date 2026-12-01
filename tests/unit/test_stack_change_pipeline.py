@@ -1,4 +1,11 @@
-"""Tests for the canonical stack-change pipeline command."""
+"""Tests for the canonical stack-change pipeline command (NI18 fixture boundary).
+
+Tree-level alignment checks assert directly against the generated repository
+artifacts (`orchestration/derived/stack_priors.yaml`, `orchestration/stack_topology.yaml`,
+and `orchestration/model_registry_full.yaml`); all isolated `tmp_path` registries,
+priors, and runtime-attestation stubs are disposable synthetic fixtures kept
+distinct from operator/runtime evidence. Reads no operator receipts.
+"""
 
 from __future__ import annotations
 

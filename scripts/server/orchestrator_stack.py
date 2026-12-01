@@ -3748,7 +3748,8 @@ def main() -> int:
         "--allow-incomplete-descriptors",
         action="store_true",
         help="With --compile-descriptors, emit descriptor records with known_gaps "
-        "instead of failing on incomplete evidence. Intended for diagnostics only.",
+        "instead of failing on incomplete evidence. Intended for diagnostics only; "
+        "refused without --compile-descriptors.",
     )
 
     # Stop command
@@ -3756,7 +3757,10 @@ def main() -> int:
     stop_parser.add_argument("--all", action="store_true", help="Stop all components")
     stop_parser.add_argument("components", nargs="*", help="Components to stop")
     stop_parser.add_argument(
-        "--reason", default=None, help="Reason recorded in the operator-stop marker"
+        "--reason",
+        default=None,
+        help="Reason recorded in the operator-stop marker "
+        "(use with --all, server_8083, or coder_escalation; refused otherwise)",
     )
 
     # Reload command
@@ -3803,14 +3807,14 @@ def main() -> int:
         "--override-owner",
         default=None,
         help="Session-bus roster id responsible for restoring a diagnostic override "
-        "(required with --diag-env-override; receives one expiry nudge)",
+        "(required with --diag-env-override; receives one expiry nudge; refused without it)",
     )
     reload_parser.add_argument(
         "--override-ttl-s",
         type=float,
-        default=5400.0,
+        default=None,
         help="Expiry of the recorded override; past it env_attestation reports the deviation "
-        "as an ERROR again (default 5400 s, max 14400 s)",
+        "as an ERROR again (default 5400 s, max 14400 s; refused without an override flag)",
     )
 
     reload_parser.add_argument(
@@ -3840,6 +3844,152 @@ def main() -> int:
     # that would silently select WARM servers through --only/--include-warm.
     if args.command == "start" and args.hot_only and (args.include_warm or args.only):
         print("[REFUSED] --hot-only cannot be combined with --only or --include-warm")
+        return 2
+
+    # SCG-INERT-FLAGS: refuse parsed options that would be silently unread on
+    # the dispatched path (short-circuit order preserves genuine downstream reads
+    # for valid invocations).
+    if (
+        args.command == "start"
+        and getattr(args, "validate_only", False)
+        and (getattr(args, "migrate_to", None) is not None or getattr(args, "dry_run", False))
+    ):
+        print(
+            "[REFUSED] start --validate-only validates the active/--stack-profile template "
+            "and cannot be combined with --migrate-to or --dry-run."
+        )
+        return 2
+
+    if (
+        args.command == "start"
+        and getattr(args, "allow_incomplete_descriptors", False)
+        and not getattr(args, "compile_descriptors", False)
+    ):
+        print(
+            "[REFUSED] start --allow-incomplete-descriptors only applies with "
+            "--compile-descriptors; pass --compile-descriptors to compile descriptors."
+        )
+        return 2
+
+    if (
+        args.command == "start"
+        and not getattr(args, "compile_registry", True)
+        and not getattr(args, "compile_descriptors", False)
+        and getattr(args, "research_registry", None) is not None
+    ):
+        print(
+            "[REFUSED] start --research-registry is unused when --no-compile-registry "
+            "is set without --compile-descriptors."
+        )
+        return 2
+
+    if (
+        args.command == "start"
+        and (getattr(args, "only", None) or getattr(args, "dev", False))
+        and getattr(args, "include_warm", None)
+    ):
+        print("[REFUSED] start --include-warm cannot be combined with --only or --dev.")
+        return 2
+
+    if args.command == "start" and getattr(args, "dev", False) and getattr(args, "only", None):
+        print("[REFUSED] start --dev cannot be combined with --only.")
+        return 2
+
+    if (
+        args.command == "start"
+        and getattr(args, "dev", False)
+        and getattr(args, "repair_embeddings", False)
+    ):
+        print(
+            "[REFUSED] start --repair-embeddings cannot be combined with --dev "
+            "(--dev skips the episodic embedding check)."
+        )
+        return 2
+
+    if (
+        args.command == "start"
+        and getattr(args, "only", None)
+        and getattr(args, "profile", None) is not None
+    ):
+        print(
+            "[REFUSED] start --profile configures the orchestrator API, which --only skips."
+        )
+        return 2
+
+    if (
+        args.command == "start"
+        and getattr(args, "migrate_to", None) is not None
+        and getattr(args, "stack_profile", None) is not None
+    ):
+        print(
+            "[REFUSED] start --stack-profile cannot be combined with --migrate-to "
+            "(--migrate-to validates its own target template)."
+        )
+        return 2
+
+    if args.command == "stop" and getattr(args, "all", False) and getattr(args, "components", None):
+        print(
+            "[REFUSED] stop --all cannot be combined with explicit component names "
+            f"({list(args.components)})."
+        )
+        return 2
+
+    if (
+        args.command == "stop"
+        and getattr(args, "reason", None) is not None
+        and not _operator_stop_roles("stop", args)
+    ):
+        print(
+            "[REFUSED] stop --reason only records to the operator-stop marker "
+            f"(use with --all or {', '.join(OPERATOR_STOP_ROLES)})."
+        )
+        return 2
+
+    if (
+        args.command == "reload"
+        and getattr(args, "profile", None) is not None
+        and "orchestrator" not in (getattr(args, "components", None) or [])
+    ):
+        print(
+            "[REFUSED] reload --profile only applies when reloading `orchestrator` "
+            f"(got components {list(args.components)})."
+        )
+        return 2
+
+    if (
+        args.command == "reload"
+        and getattr(args, "override_owner", None) is not None
+        and not (getattr(args, "diag_env_override", None) or [])
+    ):
+        print("[REFUSED] reload --override-owner only applies with --diag-env-override.")
+        return 2
+
+    if (
+        args.command == "reload"
+        and getattr(args, "override_ttl_s", None) is not None
+        and not (
+            (getattr(args, "embedder_env_override", None) or [])
+            or (getattr(args, "diag_env_override", None) or [])
+        )
+    ):
+        print(
+            "[REFUSED] reload --override-ttl-s only applies with "
+            "--embedder-env-override or --diag-env-override."
+        )
+        return 2
+
+    if (
+        args.command == "reload"
+        and getattr(args, "experiment_id", None) is not None
+        and not (
+            (getattr(args, "embedder_env_override", None) or [])
+            or (getattr(args, "diag_env_override", None) or [])
+        )
+    ):
+        print(
+            "[REFUSED] reload --experiment-id without --embedder-env-override or "
+            "--diag-env-override records nothing."
+        )
         return 2
 
     # Lazy import — stack_commands imports back into this module's helpers
