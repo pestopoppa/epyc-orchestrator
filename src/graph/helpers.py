@@ -2701,6 +2701,25 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     )
     if result.error and not result.is_final:
         state.total_repl_failures += 1  # regeneration budget (decision_gates._regeneration_cap_reached)
+    from src.repl_environment.recall_telemetry import (
+        maybe_emit_turn_recall_attribution,
+        recall_telemetry_enabled,
+    )
+
+    if recall_telemetry_enabled():
+        try:
+            maybe_emit_turn_recall_attribution(
+                repl=deps.repl,
+                answer_text=output or "",
+                role=str(role),
+                artifacts=artifacts,
+                is_final=bool(result.is_final),
+                task_id=getattr(state, "task_id", None) or None,
+                turn=int(getattr(state, "turns", 0) or 0),
+                role_history=getattr(state, "role_history", None),
+            )
+        except Exception:
+            log.debug("recall answer attribution failed", exc_info=True)
     if _get_features().per_turn_self_check_noul:
         from src.typed_decisions.self_check import (
             SelfCheckInput,

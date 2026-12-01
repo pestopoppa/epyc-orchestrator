@@ -1,0 +1,110 @@
+schema: epyc.routing_classifier_manifest.v1
+schema_version: 1
+task_id: RTG-RETRAIN-1
+status: pending_era_window_and_eg2_reembed
+label_keying: descriptor_v3_model_id
+
+descriptors_source:
+  path: orchestration/model_descriptors.yaml
+  sha256: 0940e9dba3876b672968bd1843be0a9868edf1de23f192671905fc851b9c75c2
+
+embedder:
+  id: embeddinggemma2@256
+  arm_id: eg2-gguf-bf16-256
+  embedding_dim: 256
+  native_dim: 768
+  truncate_renormalise: true
+  feature_dim: 263
+  feature_breakdown: "256-d embeddinggemma2@256 + 5 task_type one-hot + log1p(context_length)/12 + has_images"
+  query_prefix: "task: search result | query: "
+  document_prefix: "title: none | text: "
+
+label_map:
+  0: qwen3-vl-30b-a3b-q4_k_m
+  1: qwen3.6-35b-a3b-mtp-q8_0
+  2: qwen3.8-27b-q8_0
+  3: qwen3.8-flash-next-ud-iq4_xs
+
+era_window:
+  era_fence_id: E22-cpu-membw-ddr5-5600-20261129
+  window_status: pending_operator_ratification
+  start_utc: null
+  end_utc: null
+  min_samples_per_model: 50
+  requires_eg2_reembed: true
+  requires_non_null_model_id: true
+
+inputs:
+  model_descriptors:
+    path: orchestration/model_descriptors.yaml
+    sha256: 0940e9dba3876b672968bd1843be0a9868edf1de23f192671905fc851b9c75c2
+    required: true
+  stack_priors:
+    path: orchestration/derived/stack_priors.yaml
+    sha256: 1edbbf440485aef119477dd82a7e88ef3e4a75f9b2234611dcd644f8253f0301
+    required: true
+  training_data:
+    path: orchestration/repl_memory/training_data_eg2_256.npz
+    sha256: null
+    required: true
+  episodic_db:
+    path: orchestration/repl_memory/sessions/episodic.db
+    sha256: null
+    required: true
+
+hyperparameters:
+  architecture: mlp_2layer
+  input_dim: 263
+  hidden1: 128
+  hidden2: 64
+  epochs: 200
+  lr: 0.01
+  patience: 30
+  batch_size: 64
+  val_split: 0.2
+  target_precision: 0.9
+  min_calibration_samples: 10
+
+seed: 42
+
+output_artifact:
+  schema: epyc.routing_classifier_weights.v2
+  weights_path: orchestration/repl_memory/routing_classifier_weights.npz
+  provenance_sidecar_suffix: .provenance.json
+  format: npz
+  generation: 1
+  required_arrays:
+    - W1
+    - b1
+    - W2
+    - b2
+    - W3
+    - b3
+    - _config
+    - _label_map_keys
+    - _label_map_vals
+    - _generation
+    - _payload_sha256
+  optional_arrays:
+    - _threshold_keys
+    - _threshold_vals
+  provenance_sidecar_fields:
+    - schema
+    - manifest_path
+    - manifest_sha256
+    - git_commit
+    - embedder
+    - embedding_dim
+    - input_dim
+    - label_keying
+    - label_map
+    - era_window
+    - seed
+    - hyperparameters
+    - input_sha256s
+    - weights_path
+    - weights_sha256
+    - payload_sha256
+    - per_model_sample_counts
+    - train_accuracy
+    - val_accuracy

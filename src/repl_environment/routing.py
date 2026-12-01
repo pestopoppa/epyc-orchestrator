@@ -18,6 +18,12 @@ from src.orchestration.delegation_records import (
     record_caller_followup,
     record_delegation_call,
 )
+from src.repl_environment.recall_telemetry import (
+    emit_recall_telemetry as _emit_recall_telemetry_impl,
+    recall_telemetry_enabled as recall_telemetry_enabled,
+    record_recall_answer_attribution as record_recall_answer_attribution,
+    summarize_recall_telemetry as summarize_recall_telemetry,
+)
 from src.structured_output.repair import parse_with_repair, primitives_completer
 from src.task_ir import canonicalize_task_ir
 from src.roles import Role
@@ -38,44 +44,29 @@ def _recall_memory_scope() -> dict:
     }
 
 
-def _emit_recall_telemetry(tool: str, role: str, query: str, output: str) -> None:
+def _emit_recall_telemetry(
+    tool: str,
+    role: str,
+    query: str,
+    output: str,
+    *,
+    repl: object | None = None,
+    hit_items: list[dict] | None = None,
+) -> dict | None:
     """M-20: log one record per model-initiated recall()/route_advice() call.
 
-    Default OFF (``ORCHESTRATOR_RECALL_TELEMETRY=1`` enables it). Records the query, the
-    result status and hit count, never the full payload. If
-    ``ORCHESTRATOR_RECALL_TELEMETRY_PATH`` is set the record is appended there as JSONL,
-    otherwise it is logged at INFO. Never raises into the REPL.
+    Default OFF (``ORCHESTRATOR_RECALL_TELEMETRY=1`` enables it). Records the query,
+    result status, hit count, hit IDs/key tokens, never the full payload. Never raises
+    into the REPL.
     """
-    import os
-
-    if os.environ.get("ORCHESTRATOR_RECALL_TELEMETRY", "0") != "1":
-        return
-    try:
-        import time
-
-        try:
-            payload = json.loads(output)
-        except Exception:
-            payload = {}
-        hits = payload.get("results", payload.get("similar_tasks", []))
-        rec = {
-            "ts": time.time(),
-            "tool": tool,
-            "role": role,
-            "query": (query or "")[:300],
-            "status": payload.get("status", payload.get("strategy")),
-            "hits": len(hits) if isinstance(hits, list) else None,
-            "best": payload.get("best_action", payload.get("recommended_role")),
-            "confidence": payload.get("confidence"),
-        }
-        path = os.environ.get("ORCHESTRATOR_RECALL_TELEMETRY_PATH")
-        if path:
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
-        else:
-            logger.info("recall_telemetry %s", json.dumps(rec))
-    except Exception:  # telemetry must never break a REPL call
-        logger.debug("recall telemetry failed", exc_info=True)
+    return _emit_recall_telemetry_impl(
+        tool,
+        role,
+        query,
+        output,
+        repl=repl,
+        hit_items=hit_items,
+    )
 
 
 def _recall_unavailable(reason: str) -> dict:
@@ -164,7 +155,17 @@ class _RoutingMixin:
         else:
             # Legacy fallback: create fresh instances
             out = self._recall_legacy(query, limit)
-        _emit_recall_telemetry("recall", getattr(self, "role", ""), query, out)
+        if recall_telemetry_enabled():
+            hit_items = getattr(self, "_pending_recall_hit_items", None)
+            self._pending_recall_hit_items = None
+            _emit_recall_telemetry(
+                "recall",
+                getattr(self, "role", ""),
+                query,
+                out,
+                repl=self,
+                hit_items=hit_items,
+            )
         return out
 
     def _recall_via_retriever(self, query: str, limit: int = 5) -> str:
@@ -178,19 +179,28 @@ class _RoutingMixin:
             )
 
             results = []
-            for r in results_raw[:limit]:
+            telemetry_hits: list[dict] | None = [] if recall_telemetry_enabled() else None
+            for idx, r in enumerate(results_raw[:limit]):
                 ctx = r.memory.context or {}
-                results.append(
-                    {
-                        "task": ctx.get("objective", r.memory.action)[:200],
-                        "outcome": r.memory.outcome or "pending",
-                        "action": r.memory.action[:100],
-                        "q_value": round(r.q_value, 3),
-                        "similarity": round(r.similarity, 3),
-                        "combined_score": round(r.combined_score, 3),
-                        "role_used": ctx.get("role", "unknown"),
-                    }
-                )
+                item = {
+                    "task": ctx.get("objective", r.memory.action)[:200],
+                    "outcome": r.memory.outcome or "pending",
+                    "action": r.memory.action[:100],
+                    "q_value": round(r.q_value, 3),
+                    "similarity": round(r.similarity, 3),
+                    "combined_score": round(r.combined_score, 3),
+                    "role_used": ctx.get("role", "unknown"),
+                }
+                results.append(item)
+                if telemetry_hits is not None:
+                    telemetry_hits.append(
+                        {
+                            **item,
+                            "id": getattr(r.memory, "id", None) or f"recall:{idx}",
+                        }
+                    )
+            if telemetry_hits is not None:
+                self._pending_recall_hit_items = telemetry_hits
 
             # Get best action recommendation
             best = self._retriever.get_best_action(results_raw)
@@ -264,19 +274,28 @@ class _RoutingMixin:
             )
 
             results = []
-            for mem in memories[:limit]:
+            telemetry_hits: list[dict] | None = [] if recall_telemetry_enabled() else None
+            for idx, mem in enumerate(memories[:limit]):
                 ctx = mem.context or {}
-                results.append(
-                    {
-                        "task": str(ctx.get("objective", mem.action))[:200],
-                        "outcome": mem.outcome or "pending",
-                        "action": mem.action[:100],
-                        "q_value": round(mem.q_value, 3),
-                        "similarity": round(mem.similarity_score, 3),
-                        "combined_score": 0.0,
-                        "role_used": ctx.get("role", "unknown"),
-                    }
-                )
+                item = {
+                    "task": str(ctx.get("objective", mem.action))[:200],
+                    "outcome": mem.outcome or "pending",
+                    "action": mem.action[:100],
+                    "q_value": round(mem.q_value, 3),
+                    "similarity": round(mem.similarity_score, 3),
+                    "combined_score": 0.0,
+                    "role_used": ctx.get("role", "unknown"),
+                }
+                results.append(item)
+                if telemetry_hits is not None:
+                    telemetry_hits.append(
+                        {
+                            **item,
+                            "id": getattr(mem, "id", None) or f"recall:{idx}",
+                        }
+                    )
+            if telemetry_hits is not None:
+                self._pending_recall_hit_items = telemetry_hits
 
             response = {
                 "status": "ok",
@@ -414,7 +433,17 @@ class _RoutingMixin:
     def _route_advice(self, task_description: str) -> str:
         """Telemetry wrapper (M-20, default off) around :meth:`_route_advice_impl`."""
         out = self._route_advice_impl(task_description)
-        _emit_recall_telemetry("route_advice", getattr(self, "role", ""), task_description, out)
+        if recall_telemetry_enabled():
+            hit_items = getattr(self, "_pending_route_advice_hit_items", None)
+            self._pending_route_advice_hit_items = None
+            _emit_recall_telemetry(
+                "route_advice",
+                getattr(self, "role", ""),
+                task_description,
+                out,
+                repl=self,
+                hit_items=hit_items,
+            )
         return out
 
     def _route_advice_impl(self, task_description: str) -> str:
@@ -455,13 +484,25 @@ class _RoutingMixin:
 
             # Aggregate results by role
             role_stats: dict[str, dict] = {}
-            for r in results:
+            telemetry_hits: list[dict] | None = [] if recall_telemetry_enabled() else None
+            for idx, r in enumerate(results):
                 ctx = r.memory.context or {}
                 role = ctx.get("role", r.memory.action)
                 if role not in role_stats:
                     role_stats[role] = {"q_sum": 0.0, "count": 0}
                 role_stats[role]["q_sum"] += r.q_value
                 role_stats[role]["count"] += 1
+                if telemetry_hits is not None and idx < 5:
+                    telemetry_hits.append(
+                        {
+                            "id": getattr(r.memory, "id", None) or f"route_advice:{idx}",
+                            "task": str(ctx.get("objective", r.memory.action))[:200],
+                            "action": r.memory.action[:100],
+                            "role_used": role,
+                        }
+                    )
+            if telemetry_hits is not None:
+                self._pending_route_advice_hit_items = telemetry_hits
 
             similar_tasks = []
             for role, stats in sorted(

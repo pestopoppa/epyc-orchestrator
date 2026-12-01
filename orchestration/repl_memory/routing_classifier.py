@@ -182,11 +182,13 @@ class RoutingClassifier:
         label_map: Optional[Dict[int, str]] = None,
         class_thresholds: Optional[Dict[int, float]] = None,
         generation: int = 0,
+        seed: int = 42,
     ):
         self.input_dim = input_dim
         self.hidden1 = hidden1
         self.hidden2 = hidden2
         self.n_actions = n_actions
+        self._seed = int(seed)
         self._label_map: Dict[int, str] = dict(label_map) if label_map else {}
         # Per-class confidence thresholds (class_idx → threshold).
         # If set, predict_action returns (action, confidence) only when
@@ -226,7 +228,7 @@ class RoutingClassifier:
 
     def _init_weights(self) -> None:
         """Xavier uniform initialization."""
-        rng = np.random.default_rng(42)
+        rng = np.random.default_rng(self._seed)
 
         def xavier(fan_in: int, fan_out: int) -> np.ndarray:
             limit = np.sqrt(6.0 / (fan_in + fan_out))
@@ -497,6 +499,7 @@ class RoutingClassifier:
         val_split: float = 0.2,
         patience: int = 30,
         batch_size: int = 64,
+        seed: Optional[int] = None,
     ) -> Dict[str, List[float]]:
         """Train with mini-batch SGD and Q-value weighted cross-entropy.
 
@@ -519,7 +522,7 @@ class RoutingClassifier:
             self._publish_local_snapshot()
 
         N = X.shape[0]
-        rng = np.random.default_rng(42)
+        rng = np.random.default_rng(self._seed if seed is None else int(seed))
 
         # Stratified train/val split
         indices = np.arange(N)

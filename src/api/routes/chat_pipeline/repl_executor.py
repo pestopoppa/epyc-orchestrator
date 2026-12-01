@@ -952,6 +952,25 @@ async def _execute_repl_body(
     success = not answer.startswith("[ERROR") and not answer.startswith("[Max turns")
     repl.log_exploration_completed(success=success, result=answer)
 
+    from src.repl_environment.recall_telemetry import (
+        maybe_flush_recall_attribution,
+        recall_telemetry_enabled,
+    )
+
+    if recall_telemetry_enabled():
+        try:
+            maybe_flush_recall_attribution(
+                repl=repl,
+                answer_text=answer,
+                routed_role=str(current_role),
+                role_history=[str(r) for r in role_history],
+                role=str(current_role),
+                task_id=task_id,
+                turn=turns,
+            )
+        except Exception:
+            log.debug("recall answer attribution flush failed", exc_info=True)
+
     if state.progress_logger:
         role_info = f", roles: {' -> '.join(role_history)}" if len(role_history) > 1 else ""
         state.progress_logger.log_task_completed(
