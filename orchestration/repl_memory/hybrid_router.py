@@ -457,7 +457,7 @@ class HybridRouter:
         """Build DAR-4 descriptor-conditioned candidate scorer when flagged on."""
         from src.features import features
 
-        if not features().dar4_bilinear_predictor:
+        if not bool(getattr(features(), "dar4_bilinear_predictor", False)):
             return None, None
         predictor = getattr(self, "_bilinear_predictor", None)
         if predictor is None or not bool(getattr(predictor, "selection_ready", False)):
