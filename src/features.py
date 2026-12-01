@@ -535,6 +535,13 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # and last-complete") storing state.provisional_answers; at max turns, selects the last
     # provisional validating against output_schema. Default OFF in test and prod.
     FeatureSpec("provisional_answer", False, False, "PROVISIONAL_ANSWER", "UFH14-B1e: expose non-terminal PROVISIONAL(answer) REPL primitive and rescue last schema-valid provisional answer at max turns (default off)"),
+    # HARNESS-ATIF-SAFE-CRC-1 (2026-12-01): channel-typed tamper/escape-smuggling
+    # detector, SafeAgents dual raw/decoded self-protection + assistant-excluded host
+    # grounding, and TRACE Conformal Risk Control calibration for tool_picker.py.
+    # All default OFF in test and prod per 2026-11-29 reset directive.
+    FeatureSpec("atif_tamper_scan", False, False, "ATIF_TAMPER_SCAN", "HARNESS-ATIF-SAFE-CRC-1: channel-typed ATIF tamper, verifier-path, and escape-smuggling scanner (default off)"),
+    FeatureSpec("safeagents_selfprotect", False, False, "SAFEAGENTS_SELFPROTECT", "HARNESS-ATIF-SAFE-CRC-1: SafeAgents dual raw/decoded self-protection and assistant-turn-excluded host grounding (default off)"),
+    FeatureSpec("tool_picker_crc_calibration", False, False, "TOOL_PICKER_CRC_CALIBRATION", "HARNESS-ATIF-SAFE-CRC-1: offline TRACE Conformal Risk Control (alpha=0.10) k calibration for tool_picker.py preserving prompt_stable_prefix (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1121,6 +1128,9 @@ class Features:
     ri25_delegation_record_capture: bool = False  # RI-25a: persist replayable per-delegate() JSONL records for RI-25 fold replay (default off)
     patch_pre_gate_dispatch: bool = False  # EV-21 (EV-12): execution-free patch pre-gate before coder_escalation inference (default off)
     provisional_answer: bool = False  # UFH14-B1e: non-terminal PROVISIONAL(answer) primitive + max-turns last-complete rescue (default off)
+    atif_tamper_scan: bool = False  # HARNESS-ATIF-SAFE-CRC-1: channel-typed tamper/escape-smuggling detector (default off)
+    safeagents_selfprotect: bool = False  # HARNESS-ATIF-SAFE-CRC-1: dual raw/decoded self-protection + assistant-excluded host grounding (default off)
+    tool_picker_crc_calibration: bool = False  # HARNESS-ATIF-SAFE-CRC-1: TRACE CRC k(alpha) calibration for tool_picker (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

@@ -40,6 +40,7 @@ flags:
   approval_gates: baseline
   architect_delegation: baseline
   architect_untrusted_boundary_sentence: baseline
+  atif_tamper_scan: baseline
   autopilot_alert_push: baseline
   autopilot_alfworld_suite: baseline
   autopilot_bsv2_accept_gate: baseline
@@ -164,6 +165,7 @@ flags:
   role_aware_compaction: baseline
   routing_classifier: baseline
   rtg_ask_telemetry: baseline
+  safeagents_selfprotect: baseline
   sag_citation_and_fts_expand: baseline
   script_interception: baseline
   scripts: baseline
@@ -210,6 +212,7 @@ flags:
   tool_denial_names_allowed: baseline
   tool_output_bound: baseline
   tool_output_compression: baseline
+  tool_picker_crc_calibration: baseline
   tool_process_cpu_pin: baseline
   tool_result_clearing: baseline
   tool_selector: baseline

@@ -79,10 +79,39 @@ class PickerConfig:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> PickerConfig:
         env = flag_env() if environ is None else environ
         k_min = max(1, _num(env, ENV_K_MIN, DEFAULTS["k_min"], int))
-        return cls(k_min=k_min, k_max=max(k_min, _num(env, ENV_K_MAX, DEFAULTS["k_max"], int)),
+        k_max = max(k_min, _num(env, ENV_K_MAX, DEFAULTS["k_max"], int))
+        k_max = crc_calibrated_k_max(k_max, k_min=k_min, environ=env)
+        return cls(k_min=k_min, k_max=k_max,
                    delta=max(0.0, _num(env, ENV_DELTA, DEFAULTS["delta"])), family_cap=max(1, _num(env, ENV_FAMILY_CAP, DEFAULTS["family_cap"], int)),
                    full_list_max=max(0, _num(env, ENV_FULL_LIST_MAX, DEFAULTS["full_list_max"], int)),
                    budget_ms=max(1.0, _num(env, ENV_BUDGET_MS, DEFAULTS["budget_ms"])))
+
+
+ENV_CRC_K_OVERRIDE = "ORCHESTRATOR_TOOL_SELECTOR_CRC_K"
+
+
+def crc_calibrated_k_max(
+    default_k_max: int,
+    *,
+    k_min: int = 1,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Return offline CRC-calibrated ``k(alpha)`` when ``tool_picker_crc_calibration`` is enabled.
+
+    Default OFF: returns ``default_k_max`` unchanged with zero overhead.
+    """
+    from src.prompt_builders.tool_picker_crc import is_tool_picker_crc_enabled
+
+    if not is_tool_picker_crc_enabled():
+        return default_k_max
+    env = flag_env() if environ is None else environ
+    raw = env.get(ENV_CRC_K_OVERRIDE)
+    if raw is None or not str(raw).strip():
+        return default_k_max
+    try:
+        return max(k_min, int(str(raw).strip()))
+    except ValueError:
+        return default_k_max
 
 
 # --- core pin + family ------------------------------------------------------------------------------------
