@@ -523,19 +523,26 @@ class TestClassifyError:
         result = classify_error("early abort: high entropy detected")
         assert result.value.upper() == "EARLY_ABORT"
 
-    def test_generation_abort_unknown(self):
-        """'aborted' alone doesn't match 'early abort' pattern."""
+    def test_generation_abort_is_early_abort(self):
+        """A2-11: one classifier (graph.error_classifier) -- 'aborted' is EARLY_ABORT."""
         result = classify_error("Generation aborted: entropy spike detected")
-        assert result.value.upper() == "UNKNOWN"
+        assert result.value.upper() == "EARLY_ABORT"
 
     def test_unknown_fallback(self):
         result = classify_error("solar flare disrupted the quasar")
         assert result.value.upper() == "UNKNOWN"
 
-    def test_expected_in_substring_is_logic(self):
-        """'unexpected' contains 'expected' — classified as LOGIC."""
+    def test_unexpected_substring_is_not_logic(self):
+        """A2-11: the old 'expected' substring match misread 'unexpected' as LOGIC."""
         result = classify_error("something completely unexpected happened")
-        assert result.value.upper() == "LOGIC"
+        assert result.value.upper() == "UNKNOWN"
+
+    def test_assertionerror_is_logic_single_implementation(self):
+        from src.graph.error_classifier import classify_error as graph_classify
+
+        msg = "AssertionError: test failed"
+        assert classify_error(msg) == graph_classify(msg)
+        assert classify_error(msg).value.upper() == "LOGIC"
 
     def test_empty_message(self):
         result = classify_error("")

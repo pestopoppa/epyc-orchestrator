@@ -36,6 +36,8 @@ from src.graph.repl_tap import tap_write_repl_exec as _tap_write_repl_exec_impl
 from src.graph.repl_tap import tap_write_repl_result as _tap_write_repl_result_impl
 from src.graph.answer_resolution import (  # noqa: F401
     _FINAL_RE,
+    _FINAL_STOP_RE,
+    repl_early_stop_predicate,
     _extract_final_from_raw,
     _extract_prose_answer,
     _looks_like_plan_narration,
@@ -1920,8 +1922,8 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     # completed CALL(...) is detected.  For CALL, this lets the REPL
     # execute the tool and feed results back before the model continues.
     if deps.primitives is not None:
-        deps.primitives._early_stop_check = lambda text: (
-            bool(_FINAL_RE.search(text)) or bool(_CALL_STOP_RE.search(text))
+        deps.primitives._early_stop_check = repl_early_stop_predicate(
+            _FINAL_STOP_RE, _CALL_STOP_RE
         )
     llm_started = asyncio.get_event_loop().time()
     if str(role) == str(Role.FRONTDOOR) and _frontdoor_trace_enabled():

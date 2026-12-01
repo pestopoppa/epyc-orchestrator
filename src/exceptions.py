@@ -25,6 +25,46 @@ class BackendUnavailableError(InferenceError):
     """Backend server is unreachable or returned 502/503."""
 
 
+class BackendCircuitOpenError(BackendUnavailableError, RuntimeError):
+    """Circuit breaker is open for the backend (A2-05).
+
+    Subclasses ``RuntimeError`` so existing ``except RuntimeError`` callers
+    (and ``classify_failure``'s message matching) keep working.
+    """
+
+    failure_reason = "circuit_open"
+
+    def __init__(self, message: str, *, backend_url: str = "", role: str = "") -> None:
+        super().__init__(message)
+        self.backend_url = backend_url
+        self.role = role
+
+
+class InferenceFailed(InferenceError, RuntimeError):
+    """A backend result came back ``success=False`` (A2-05).
+
+    Carries the backend's typed terminal state so callers need not string-match
+    the message. Subclasses ``RuntimeError`` like ``ContextOverflowError``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        role: str = "",
+        backend_url: str = "",
+        failure_stage: str = "",
+        failure_reason: str = "",
+        completion_reason: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.role = role
+        self.backend_url = backend_url
+        self.failure_stage = failure_stage
+        self.failure_reason = failure_reason
+        self.completion_reason = completion_reason
+
+
 class AdmissionDenied(BackendUnavailableError):
     """Admission refused before dispatch; waiting may make the same request fit."""
 

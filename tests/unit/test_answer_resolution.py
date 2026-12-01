@@ -1,6 +1,8 @@
 """Tests for graph/answer_resolution.py — answer extraction helpers."""
 
 
+import pytest
+
 from src.graph.answer_resolution import (
     _looks_like_prompt_echo,
     _should_attempt_prose_rescue,
@@ -208,3 +210,48 @@ class TestResolveAnswer:
 
     def test_none_tool_outputs_filtered(self):
         assert _resolve_answer("", ["good", None, "also good"]) == "good\nalso good"
+
+
+class TestFinalStopRegexStreaming:
+    """A2-M1 / A2-03: early stop never fires inside an unclosed FINAL('''...''')."""
+
+    CODE = "FINAL('''\nimport sys\ndef main():\n    a, b = map(int, input().split(' '))\n    print(a + b)\nmain()\n''')"
+
+    @staticmethod
+    def _first_stop(text: str, size: int, predicate) -> int | None:
+        for end in range(size, len(text) + size, size):
+            if predicate(text[:end]):
+                return min(end, len(text))
+        return None
+
+    @pytest.mark.parametrize("size", [1, 3, 7])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            CODE,
+            CODE.replace("'''", '"""').replace("split(' ')", 'split(" ")'),
+        ],
+    )
+    def test_triple_quoted_stops_exactly_at_close(self, text, size):
+        from src.graph.answer_resolution import _FINAL_STOP_RE
+
+        stop = self._first_stop(text, size, lambda t: bool(_FINAL_STOP_RE.search(t)))
+        assert stop is not None and stop >= len(text) - size + 1
+        assert not _FINAL_STOP_RE.search(text[: text.rindex("''')" if "'''" in text else '""")')])
+
+    def test_simple_finals_and_extraction_unchanged(self):
+        from src.graph.answer_resolution import _FINAL_STOP_RE, _extract_final_from_raw
+
+        for s in ['FINAL("42")', "FINAL('x')", "FINAL(3.5)", "FINAL(True)"]:
+            assert _FINAL_STOP_RE.search(s)
+        assert _extract_final_from_raw('FINAL("42")') == "42"
+        assert _extract_final_from_raw("FINAL('''a\nb''')") == "a\nb"
+        # Truncated triple quote no longer yields a garbage slice.
+        assert _extract_final_from_raw(self.CODE[: self.CODE.index("print")]) is None
+
+    def test_predicate_declares_paren_trigger(self):
+        from src.graph.answer_resolution import _FINAL_STOP_RE, repl_early_stop_predicate
+
+        pred = repl_early_stop_predicate(_FINAL_STOP_RE)
+        assert pred.triggers == ")"
+        assert pred('FINAL("1")') and not pred("FINAL(")

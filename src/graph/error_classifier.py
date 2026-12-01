@@ -17,7 +17,7 @@ def classify_error(error_message: str) -> ErrorCategory:
         return ErrorCategory.FORMAT
     if any(
         kw in lower
-        for kw in ("abort", "generation aborted", "early_abort", "early abort")
+        for kw in ("abort", "generation aborted", "early_abort", "early abort", "high entropy")
     ):
         return ErrorCategory.EARLY_ABORT
     if any(
@@ -25,9 +25,14 @@ def classify_error(error_message: str) -> ErrorCategory:
         for kw in ("backend", "connection", "unreachable", "infrastructure", "502", "503")
     ):
         return ErrorCategory.INFRASTRUCTURE
+    if "assertionerror" in lower:
+        return ErrorCategory.LOGIC
     if any(
         kw in lower
-        for kw in ("syntax", "type error", "typeerror", "nameerror", "import error", "test fail")
+        for kw in (
+            "syntax", "type error", "typeerror", "nameerror", "import error", "test fail",
+            "indentationerror", "importerror", "modulenotfound", "attributeerror",
+        )
     ):
         return ErrorCategory.CODE
     if any(kw in lower for kw in ("wrong", "incorrect", "assertion", "logic")):

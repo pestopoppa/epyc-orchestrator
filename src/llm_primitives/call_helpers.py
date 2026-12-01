@@ -120,26 +120,34 @@ class ChunkObserver:
         self._tap = tap
         self._early_stop = early_stop
         self._rep_guard = rep_guard
-        self._acc: list[str] = []
+        self._text = ""
         self._chunk_count = 0
+        # Optional opt-in (A2-03): a predicate may expose ``triggers`` (str of
+        # characters); it is then only evaluated when the new chunk contains one.
+        # Valid only for append-only predicates whose matches end on a trigger.
+        self._early_stop_triggers: str | None = getattr(early_stop, "triggers", None)
 
     def __call__(self, content: str) -> None:
         self._first_output_cb(content)
         if self._tap is not None:
             self._tap.write_chunk(content)
         if self._early_stop is not None or self._rep_guard is not None:
-            self._acc.append(content)
+            self._text += content
             self._chunk_count += 1
         if self._on_chunk is not None:
             self._on_chunk(content)
         if self._cancel_check is not None and self._cancel_check():
             raise StopIteration
-        if self._early_stop is not None and self._early_stop("".join(self._acc)):
-            raise StopIteration
+        if self._early_stop is not None and (
+            self._early_stop_triggers is None
+            or any(t in content for t in self._early_stop_triggers)
+        ):
+            if self._early_stop(self._text):
+                raise StopIteration
         if (
             self._rep_guard is not None
             and self._chunk_count % self.REP_CHECK_INTERVAL == 0
-            and self._rep_guard("".join(self._acc))
+            and self._rep_guard(self._text)
         ):
             log.warning(
                 "Repetition loop detected after %d chunks, aborting generation",

@@ -64,6 +64,29 @@ _LOGIT_PROBE_PATH = str(_REPO_ROOT / "data/logit_probe.jsonl")
 _DETERMINISTIC_SAMPLING_SEED = 42
 
 
+def _is_transport_error(exc: BaseException) -> bool:
+    """True for network/wire failures (counts toward circuit accounting)."""
+    return isinstance(exc, (httpx.HTTPError, json.JSONDecodeError, OSError))
+
+
+def _client_parse_failure(
+    role_config: RoleConfig, lane: str, exc: BaseException, elapsed: float, output: str = ""
+) -> InferenceResult:
+    """A bug in our own response handling, not a sick backend (A2-16).
+
+    ``failure_stage='client'`` / ``client_parse_error`` is skipped by circuit
+    accounting, like ``context_overflow``.
+    """
+    logger.error("%s client-side handling failed role=%s", lane, role_config.name, exc_info=exc)
+    return InferenceResult(
+        role=role_config.name, output=output, tokens_generated=0,
+        generation_speed=0.0, elapsed_time=elapsed, success=False,
+        error_message=f"{lane} client error: {type(exc).__name__}: {exc}",
+        failure_stage="client", failure_reason="client_parse_error",
+        completion_reason="client_parse_error",
+    )
+
+
 def _empty_generation_failure_after_s() -> float:
     """Seconds after which an empty model response is treated as infrastructure failure."""
     try:
@@ -1118,6 +1141,8 @@ class LlamaServerBackend(ModelBackend):
             )
         except Exception as e:
             elapsed = time.time() - start_time
+            if not _is_transport_error(e):
+                return _client_parse_failure(role_config, "chat_completions", e, elapsed)
             return InferenceResult(
                 role=role_config.name, output="", tokens_generated=0,
                 generation_speed=0.0, elapsed_time=elapsed, success=False,
@@ -1926,6 +1951,10 @@ class LlamaServerBackend(ModelBackend):
             )
         except Exception as e:
             elapsed = time.time() - start_time
+            if not _is_transport_error(e):
+                return _client_parse_failure(
+                    role_config, "chat_completions stream", e, elapsed, "".join(chunks)
+                )
             return InferenceResult(
                 role=role_config.name,
                 output="".join(chunks),

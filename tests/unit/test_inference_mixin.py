@@ -1521,3 +1521,45 @@ def test_admission_lease_releases_http_slot_on_pool_reservation_error(mock_backe
 
     admission.acquire.assert_called_once()
     admission.release.assert_called_once_with("http://localhost:8080")
+
+
+class TestStreamingGuardsWithoutTap:
+    """A2-M2 / A2-03: early stop + repetition guard apply with the tap OFF."""
+
+    def _prims(self, monkeypatch):
+        monkeypatch.delenv("INFERENCE_TAP_FILE", raising=False)
+        return LLMPrimitives(mock_mode=False, server_urls={"coder": "http://localhost:9999"})
+
+    def _call(self, prims, chunks):
+        be = TestStreamingRepetitionGuardSchemaExemption._make_streaming_backend(chunks)
+        return prims._call_caching_backend(be, "go", "coder")
+
+    def test_early_stop_fires_without_tap(self, monkeypatch):
+        prims = self._prims(monkeypatch)
+        prims._early_stop_check = lambda text: 'FINAL("42")' in text
+        out = self._call(prims, ["x = 1\n", 'FINAL("42")', "\nmore", " text"])
+        assert out == 'x = 1\nFINAL("42")'
+
+    def test_repetition_guard_fires_without_tap(self, monkeypatch):
+        prims = self._prims(monkeypatch)
+        block = TestStreamingRepetitionGuardSchemaExemption._REPEATING_BLOCK
+        out = self._call(prims, [block] * 60)
+        assert 0 < out.count(block) < 60
+
+    def test_early_stop_triggers_skip_predicate_calls(self):
+        from src.llm_primitives.call_helpers import ChunkObserver
+
+        calls: list[str] = []
+
+        def pred(text: str) -> bool:
+            calls.append(text)
+            return text.endswith(")")
+
+        pred.triggers = ")"  # type: ignore[attr-defined]
+        obs = ChunkObserver(first_output_cb=lambda c: None, early_stop=pred)
+        obs("abc")
+        obs("def")
+        assert calls == []
+        with pytest.raises(StopIteration):
+            obs("x)")
+        assert calls == ["abcdefx)"]

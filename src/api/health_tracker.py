@@ -232,6 +232,18 @@ class BackendHealthTracker:
         ):
             return "admission_denied"
 
+        # Typed reason first (A2-05): InferenceFailed / BackendCircuitOpenError.
+        typed = str(getattr(error, "failure_reason", "") or "")
+        mapped = {
+            "circuit_open": "circuit_open",
+            "read_timeout": "timeout",
+            "timeout": "timeout",
+            "request_error": "connection_error",
+            "connect_error": "connection_error",
+        }.get(typed)
+        if mapped:
+            return mapped
+
         msg = str(error).lower()
         if "circuit open" in msg or "unavailable" in msg:
             return "circuit_open"

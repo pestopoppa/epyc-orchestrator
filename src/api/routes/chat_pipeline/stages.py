@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import re
+
+from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
 import time
 
 from src.api.models import ChatRequest, ChatResponse
@@ -266,15 +268,13 @@ def _execute_react(
                 turn=_turn,
             )
             _final_re = re.compile(
-                r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|["'](.+?)["']|(\S+?))\s*\)""",
+                r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|(?!'{2}|"{2})["'](.+?)["']|(?!'{3}|"{3})(\S+?))\s*\)""",
                 re.DOTALL,
             )
             _call_re = re.compile(
                 r'CALL\s*\(\s*"[^"]+"\s*(?:,\s*\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|\d+|True|False|None))*\s*\)',
             )
-            primitives._early_stop_check = lambda text: (
-                bool(_final_re.search(text)) or bool(_call_re.search(text))
-            )
+            primitives._early_stop_check = _repl_early_stop(_final_re, _call_re)
             try:
                 code = primitives.llm_call(
                     react_prompt,

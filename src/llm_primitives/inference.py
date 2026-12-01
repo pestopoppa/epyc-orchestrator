@@ -12,7 +12,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
 from src.backends import serving_calls
-from src.exceptions import AdmissionDenied, ContextOverflowError
+from src.exceptions import (
+    AdmissionDenied,
+    BackendCircuitOpenError,
+    ContextOverflowError,
+    InferenceFailed,
+)
 from src.scheduling import gate_observation
 
 from .call_helpers import AdmissionLease, ChunkObserver
@@ -111,6 +116,15 @@ def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: in
 def _extract_port(url: str) -> int | None:
     """Extract port number from a backend URL (resolving comma/'full:' lists)."""
     return _port_of(url, primary=True)
+
+
+def _failure_message(result: Any) -> str:
+    """Non-empty message for a failed result (a bare ``None`` helps nobody)."""
+    msg = getattr(result, "error_message", None)
+    if msg:
+        return str(msg)
+    reason = getattr(result, "failure_reason", "") or getattr(result, "completion_reason", "")
+    return str(reason) if reason else "backend returned success=False with no error message"
 
 
 def _raise_if_context_overflow(result: Any, role: str, backend_url: str) -> None:
@@ -1368,9 +1382,17 @@ class InferenceMixin:
             if backend_url and self.health_tracker:
                 if fleet_managed:
                     if not backend.any_endpoint_available():
-                        raise RuntimeError(f"Backend unavailable (circuit open): {backend_url}")
+                        raise BackendCircuitOpenError(
+                            f"Backend unavailable (circuit open): {backend_url}",
+                            backend_url=backend_url,
+                            role=role,
+                        )
                 elif not self.health_tracker.is_available(backend_url):
-                    raise RuntimeError(f"Backend unavailable (circuit open): {backend_url}")
+                    raise BackendCircuitOpenError(
+                            f"Backend unavailable (circuit open): {backend_url}",
+                            backend_url=backend_url,
+                            role=role,
+                        )
 
             from src.inference_lock import inference_lock
 
@@ -1475,6 +1497,22 @@ class InferenceMixin:
                             details={"content_chars": len(content)},
                         )
 
+                    def _new_observer(tap: Any = None) -> ChunkObserver:
+                        # One observer config for every streaming branch (A2-M2):
+                        # early stop + repetition guard apply with or without the tap.
+                        return ChunkObserver(
+                            first_output_cb=_emit_first_output,
+                            on_chunk=on_chunk,
+                            cancel_check=self.get_request_cancel_check(),
+                            tap=tap,
+                            early_stop=getattr(self, "_early_stop_check", None),
+                            rep_guard=(
+                                None
+                                if _request_is_grammar_constrained(request)
+                                else _detect_streaming_repetition
+                            ),
+                        )
+
                     if not _backend_manages_region_locks(backend):
                         emit_lifecycle_transition(
                             "backend_dispatched",
@@ -1525,18 +1563,7 @@ class InferenceMixin:
                             tap_metadata["request_keys"] = trace_keys
                         with tap_section(role, prompt, metadata=tap_metadata) as tap:
                             if can_stream:
-                                observer = ChunkObserver(
-                                    first_output_cb=_emit_first_output,
-                                    on_chunk=on_chunk,
-                                    cancel_check=self.get_request_cancel_check(),
-                                    tap=tap,
-                                    early_stop=getattr(self, "_early_stop_check", None),
-                                    rep_guard=(
-                                        None
-                                        if _request_is_grammar_constrained(request)
-                                        else _detect_streaming_repetition
-                                    ),
-                                )
+                                observer = _new_observer(tap)
                                 result = backend.infer_stream_text(
                                     role_config, request, on_chunk=observer
                                 )
@@ -1545,11 +1572,7 @@ class InferenceMixin:
                                 if not batch_only and hasattr(
                                     backend, "infer_stream_text"
                                 ):
-                                    observer = ChunkObserver(
-                                        first_output_cb=_emit_first_output,
-                                        on_chunk=on_chunk,
-                                        cancel_check=self.get_request_cancel_check(),
-                                    )
+                                    observer = _new_observer()
                                     result = backend.infer_stream_text(
                                         role_config, request, on_chunk=observer
                                     )
@@ -1582,11 +1605,7 @@ class InferenceMixin:
                         # cancellation checkpoint, preventing indefinite lock
                         # hold when the httpx batch read hangs.
                         if not batch_only and hasattr(backend, "infer_stream_text"):
-                            observer = ChunkObserver(
-                                first_output_cb=_emit_first_output,
-                                on_chunk=on_chunk,
-                                cancel_check=self.get_request_cancel_check(),
-                            )
+                            observer = _new_observer()
                             result = backend.infer_stream_text(
                                 role_config, request, on_chunk=observer
                             )
@@ -1751,14 +1770,25 @@ class InferenceMixin:
             if backend_url and self.health_tracker and not fleet_managed:
                 if result.success and not result.partial:
                     self.health_tracker.record_success(backend_url)
-                elif not result.success and not result.partial:
+                elif (
+                    not result.success
+                    and not result.partial
+                    and getattr(result, "failure_reason", "") != "client_parse_error"
+                ):
                     self.health_tracker.record_failure(backend_url)
                 # partial results: skip health tracking (neither success nor failure)
             # fleet_managed: the fleet backend recorded per-endpoint health
             # for the endpoint it actually dispatched to.
 
             if not result.success and not result.partial:
-                raise RuntimeError(f"Inference failed: {result.error_message}")
+                raise InferenceFailed(
+                    f"Inference failed: {_failure_message(result)}",
+                    role=role,
+                    backend_url=backend_url or "",
+                    failure_stage=str(getattr(result, "failure_stage", "") or ""),
+                    failure_reason=str(getattr(result, "failure_reason", "") or ""),
+                    completion_reason=str(getattr(result, "completion_reason", "") or ""),
+                )
 
             # SINGLE SOURCE OF TRUTH for model-decode token accounting. This is the
             # backend's EXACT completion count; the primitives layer must NOT re-add a

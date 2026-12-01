@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import re
+
+from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
 import time
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, TYPE_CHECKING
@@ -784,15 +786,13 @@ def _run_specialist_loop(
                     corpus_context=corpus_ctx if _turn == 0 else "",
                 )
             _final_re = re.compile(
-                r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|["'](.+?)["']|(\S+?))\s*\)""",
+                r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|(?!'{2}|"{2})["'](.+?)["']|(?!'{3}|"{3})(\S+?))\s*\)""",
                 re.DOTALL,
             )
             _call_re = re.compile(
                 r'CALL\s*\(\s*"[^"]+"\s*(?:,\s*\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|\d+|True|False|None))*\s*\)',
             )
-            primitives._early_stop_check = lambda text: (
-                bool(_final_re.search(text)) or bool(_call_re.search(text))
-            )
+            primitives._early_stop_check = _repl_early_stop(_final_re, _call_re)
             llm_started = time.perf_counter()
             try:
                 code = primitives.llm_call(

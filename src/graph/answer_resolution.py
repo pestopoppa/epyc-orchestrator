@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from src.env_parsing import env_bool as _env_bool
 
@@ -76,9 +77,34 @@ def _should_attempt_prose_rescue(raw_output: str, extracted_code: str) -> bool:
 
 
 _FINAL_RE = re.compile(
-    r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|["'](.+?)["']|(-?[\d.]+(?:e[+-]?\d+)?|True|False|None))\s*\)""",
+    r"""FINAL\(\s*(?:'{3}(.+?)'{3}|"{3}(.+?)"{3}|(?!'{2}|"{2})["'](.+?)["']|(-?[\d.]+(?:e[+-]?\d+)?|True|False|None))\s*\)""",
     re.DOTALL,
 )
+
+# Streaming early-stop twin of _FINAL_RE (A2-M1). Its single-quote alternatives cannot
+# start at a triple quote or cross a newline, so an unclosed FINAL('''...''') body that
+# contains ``split(' ')`` etc. never fires early. Ends in ')' (see A2-03 triggers).
+_FINAL_STOP_RE = re.compile(
+    r"""FINAL\(\s*(?:'''.*?'''|\"\"\".*?\"\"\"|'(?!'')[^'\n]*'|\"(?!\"\")[^\"\n]*\"|"""
+    r"""-?[\d.]+(?:e[+-]?\d+)?|True|False|None)\s*\)""",
+    re.DOTALL,
+)
+
+
+def repl_early_stop_predicate(*patterns: "re.Pattern[str]") -> "Callable[[str], bool]":
+    """Early-stop predicate: True once any pattern matches the streamed text.
+
+    Every pattern must be append-only and end in ')' (no lookahead / '$'), so a NEW
+    match can only complete in a chunk containing ')'. ``triggers`` lets the stream
+    observer skip the predicate for other chunks (A2-03) with identical results.
+    """
+
+    def _stop(text: str) -> bool:
+        return any(p.search(text) for p in patterns)
+
+    _stop.triggers = ")"  # type: ignore[attr-defined]
+    return _stop
+
 
 _PROSE_ANSWER_RE = re.compile(
     r"(?:^|\n)\s*(?:"

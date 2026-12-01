@@ -1487,6 +1487,9 @@ class ConcurrencyAwareBackend:
             # Request-sized (or load-induced) KV exhaustion is not endpoint
             # ill-health; counting it would open the circuit on a healthy server.
             return
+        if getattr(result, "failure_reason", "") == "client_parse_error":
+            # A2-16: our own response-handling bug, not endpoint ill-health.
+            return
         success = bool(getattr(result, "success", True))
         partial = bool(getattr(result, "partial", False))
         if success and not partial:

@@ -7,7 +7,6 @@ import functools
 import hashlib
 import json
 import logging
-import os
 import re
 import threading
 from typing import TYPE_CHECKING, NamedTuple
@@ -984,7 +983,8 @@ def rescue_bare_name_final(code: str, error: str | None) -> str | None:
     return f'FINAL("{name}")'
 
 
-# Error classification utilities
+# Error classification utilities (A2-11): single implementation lives in
+# src.graph.error_classifier; this wrapper only adds the gate-name pre-check.
 def classify_error(error_message: str, gate_name: str = "") -> ErrorCategory:
     """Classify an error message into an ErrorCategory.
 
@@ -995,43 +995,10 @@ def classify_error(error_message: str, gate_name: str = "") -> ErrorCategory:
     Returns:
         ErrorCategory for the error.
     """
-    # Import here to avoid circular imports
+    # Lazy imports avoid circular imports.
     from src.escalation import ErrorCategory
+    from src.graph.error_classifier import classify_error as _classify
 
-    error_lower = error_message.lower()
-
-    # Schema/format errors (from gates or parsing)
     if gate_name in ("schema", "format", "lint", "mdformat", "shfmt"):
         return ErrorCategory.FORMAT
-    if "schema" in error_lower or "validation" in error_lower:
-        return ErrorCategory.SCHEMA
-    if "format" in error_lower or "style" in error_lower:
-        return ErrorCategory.FORMAT
-
-    # Code errors (syntax, type, import)
-    code_keywords = [
-        "syntaxerror",
-        "indentationerror",
-        "typeerror",
-        "nameerror",
-        "importerror",
-        "modulenotfound",
-        "attributeerror",
-    ]
-    if any(kw in error_lower for kw in code_keywords):
-        return ErrorCategory.CODE
-
-    # Logic errors (test failures, assertions)
-    logic_keywords = ["assertionerror", "test failed", "expected", "actual"]
-    if any(kw in error_lower for kw in logic_keywords):
-        return ErrorCategory.LOGIC
-
-    # Timeout errors
-    if "timeout" in error_lower or "timed out" in error_lower:
-        return ErrorCategory.TIMEOUT
-
-    # Early abort (from generation monitor)
-    if "early abort" in error_lower or "high entropy" in error_lower:
-        return ErrorCategory.EARLY_ABORT
-
-    return ErrorCategory.UNKNOWN
+    return _classify(error_message)

@@ -1397,3 +1397,65 @@ class TestChatCompletionsSchemaForwarding:
         assert "json_schema" not in payload
         assert "grammar" not in payload
         assert "response_format" not in payload
+
+
+class TestClientParseError:
+    """A2-16: client-side bugs are not transport failures."""
+
+    def _backend(self, role_config):
+        role_config.name = "frontdoor"
+        config = ServerConfig(base_url="http://test:8080", use_chat_completions=True)
+        return LlamaServerBackend(config=config), InferenceRequest(
+            role="frontdoor", prompt="Hi", n_tokens=8
+        )
+
+    def test_null_usage_fields_do_not_raise(self, role_config):
+        backend, request = self._backend(role_config)
+
+        def reply(_r):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": None, "completion_tokens": None},
+                },
+            )
+
+        with (
+            httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as c,
+            patch.object(backend, "client", c),
+        ):
+            result = backend.infer(role_config, request)
+        assert result.success
+        assert result.prompt_tokens is None
+
+    def test_internal_error_is_client_parse_error(self, role_config):
+        backend, request = self._backend(role_config)
+
+        def reply(_r):
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+            )
+
+        with (
+            httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as c,
+            patch.object(backend, "client", c),
+            patch("src.backends.llama_server._server_count", side_effect=RuntimeError("boom")),
+        ):
+            result = backend.infer(role_config, request)
+        assert not result.success
+        assert result.failure_stage == "client"
+        assert result.failure_reason == "client_parse_error"
+
+    def test_transport_error_stays_request_error(self, role_config):
+        backend, request = self._backend(role_config)
+
+        def reply(_r):
+            raise httpx.ConnectError("down")
+
+        with (
+            httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as c,
+            patch.object(backend, "client", c),
+        ):
+            result = backend.infer(role_config, request)
+        assert result.failure_reason == "request_error"
