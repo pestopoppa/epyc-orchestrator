@@ -33,6 +33,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -343,6 +345,247 @@ def reset_judge_parse_stats(arm_key: Any = None) -> None:
             del _JUDGE_PARSE_COUNTS[key]
 
 
+# ── Think-block stripping & MIT think-leakage telemetry (P13 / EVL-14) ───
+# Reflection-word detectors ported from WenxuanZhu1103/think-leakage
+# (arXiv:2610.14270v1, scripts/think_leak_gen.py:9-30, MIT license).
+THINK_LEAK_MARKERS: dict[str, str] = {
+    "wait": r"\bwait\b",
+    "hmm": r"\bhmm+\b",
+    "alternatively": r"\balternatively\b",
+    "let_me_re": r"\blet me (?:re-?\w+|check|verify|double[- ]check|think|reconsider)",
+    "no_comma": r"(?:^|[.!?\n]\s*)no,",
+    "but_wait": r"\bbut wait\b",
+    "actually": r"\bactually\b",
+}
+_THINK_LEAK_MARKER_RE: dict[str, re.Pattern[str]] = {
+    name: re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+    for name, pattern in THINK_LEAK_MARKERS.items()
+}
+_THINK_LEAK_ANY_RE = re.compile(
+    "|".join(f"(?:{pattern})" for pattern in THINK_LEAK_MARKERS.values()),
+    re.IGNORECASE | re.MULTILINE,
+)
+_THINK_TAG_RE = re.compile(r"<(/?)think(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ThinkStripResult:
+    """Result of depth-aware ``<think>...</think>`` stripping and tag telemetry."""
+
+    text: str
+    has_think_open: bool
+    has_think_close: bool
+    has_stray_think_close: bool
+    has_think_close_no_open: bool
+    has_unclosed_think: bool
+    nested_depth_max: int
+    matched_blocks: int
+
+
+def strip_think_blocks_with_telemetry(text: str) -> ThinkStripResult:
+    """Strip ``<think>...</think>`` blocks safely, handling stray/unclosed/nested tags.
+
+    Unlike naive ``re.sub(r"<think>.*?</think>", "", text)``, this stack-based
+    scanner handles:
+      - normal matched ``<think>...</think>`` (case-insensitive)
+      - nested ``<think>...<think>...</think>...</think>``
+      - stray ``</think>`` with no active ``<think>`` opener (strips everything
+        before and including the stray ``</think>``, setting ``has_stray_think_close``)
+      - unclosed ``<think>`` with no closing ``</think>`` (strips from ``<think>``
+        to EOF, setting ``has_unclosed_think``)
+    """
+    raw = "" if text is None else str(text)
+    if not raw:
+        return ThinkStripResult(
+            text="",
+            has_think_open=False,
+            has_think_close=False,
+            has_stray_think_close=False,
+            has_think_close_no_open=False,
+            has_unclosed_think=False,
+            nested_depth_max=0,
+            matched_blocks=0,
+        )
+
+    kept_segments: list[str] = []
+    cursor = 0
+    depth = 0
+    max_depth = 0
+    matched_blocks = 0
+    has_open = False
+    has_close = False
+    has_stray_close = False
+
+    for match in _THINK_TAG_RE.finditer(raw):
+        is_close = match.group(1) == "/"
+        if not is_close:
+            has_open = True
+            if depth == 0 and match.start() > cursor:
+                kept_segments.append(raw[cursor : match.start()])
+            depth += 1
+            if depth > max_depth:
+                max_depth = depth
+            cursor = match.end()
+        else:
+            has_close = True
+            if depth == 0:
+                # Stray </think> without matching <think>: drop pre-</think> leaked text.
+                has_stray_close = True
+                kept_segments.clear()
+                cursor = match.end()
+            else:
+                depth -= 1
+                if depth == 0:
+                    matched_blocks += 1
+                    cursor = match.end()
+
+    has_unclosed = depth > 0
+    if depth == 0 and cursor < len(raw):
+        kept_segments.append(raw[cursor:])
+
+    return ThinkStripResult(
+        text="".join(kept_segments).strip(),
+        has_think_open=has_open,
+        has_think_close=has_close,
+        has_stray_think_close=has_stray_close,
+        has_think_close_no_open=has_stray_close,
+        has_unclosed_think=has_unclosed,
+        nested_depth_max=max_depth,
+        matched_blocks=matched_blocks,
+    )
+
+
+def strip_think_blocks(text: str) -> str:
+    """Strip ``<think>...</think>``, stray ``</think>``, and unclosed ``<think>`` blocks."""
+    return strip_think_blocks_with_telemetry(text).text
+
+
+def think_leak_text_stats(
+    text: str,
+    *,
+    n_tok: int | None = None,
+    strip_result: ThinkStripResult | None = None,
+) -> dict[str, Any]:
+    """Compute MIT think-leakage marker and tag-asymmetry stats for one response."""
+    raw = "" if text is None else str(text)
+    sr = strip_result if strip_result is not None else strip_think_blocks_with_telemetry(raw)
+    marker_counts = {f"m_{k}": len(rx.findall(raw)) for k, rx in _THINK_LEAK_MARKER_RE.items()}
+    first_match = _THINK_LEAK_ANY_RE.search(raw)
+    n_markers = sum(marker_counts.values())
+    out: dict[str, Any] = {
+        **marker_counts,
+        "n_markers": n_markers,
+        "has_marker": n_markers > 0,
+        "first_marker_relpos": (first_match.start() / max(1, len(raw))) if first_match else None,
+        "has_think_open": sr.has_think_open,
+        "has_think_close": sr.has_think_close,
+        "has_stray_think_close": sr.has_stray_think_close,
+        "has_think_close_no_open": sr.has_think_close_no_open,
+        "has_unclosed_think": sr.has_unclosed_think,
+        "nested_depth_max": sr.nested_depth_max,
+        "n_tok": int(n_tok) if isinstance(n_tok, int) and n_tok >= 0 else None,
+    }
+    return out
+
+
+def summarize_think_leakage(samples: Sequence[str | Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate MIT think-leakage telemetry across a collection of responses or stat dicts."""
+    n_samples = len(samples)
+    marker_totals = {k: 0 for k in THINK_LEAK_MARKERS}
+    total_markers = 0
+    with_marker = 0
+    open_count = 0
+    close_count = 0
+    stray_close_count = 0
+    unclosed_count = 0
+    total_tokens = 0
+    token_samples = 0
+
+    for item in samples:
+        if isinstance(item, Mapping) and "n_markers" in item:
+            stats = item
+        else:
+            raw_text = str(item.get("text", "") if isinstance(item, Mapping) else item)
+            n_tok = item.get("n_tok") if isinstance(item, Mapping) else None
+            stats = think_leak_text_stats(raw_text, n_tok=n_tok)
+        for k in THINK_LEAK_MARKERS:
+            marker_totals[k] += int(stats.get(f"m_{k}", 0))
+        n_m = int(stats.get("n_markers", 0))
+        total_markers += n_m
+        if n_m > 0:
+            with_marker += 1
+        if stats.get("has_think_open"):
+            open_count += 1
+        if stats.get("has_think_close"):
+            close_count += 1
+        if stats.get("has_think_close_no_open") or stats.get("has_stray_think_close"):
+            stray_close_count += 1
+        if stats.get("has_unclosed_think"):
+            unclosed_count += 1
+        tok = stats.get("n_tok")
+        if isinstance(tok, int) and tok > 0:
+            total_tokens += tok
+            token_samples += 1
+
+    return {
+        "n_samples": n_samples,
+        "n_with_marker": with_marker,
+        "total_markers": total_markers,
+        "frac_with_marker": (with_marker / n_samples) if n_samples else None,
+        "markers_per_sample": (total_markers / n_samples) if n_samples else None,
+        "markers_per_1k": (1000.0 * total_markers / total_tokens) if total_tokens > 0 else None,
+        "token_samples": token_samples,
+        "total_tokens": total_tokens,
+        "frac_think_open": (open_count / n_samples) if n_samples else None,
+        "frac_think_close": (close_count / n_samples) if n_samples else None,
+        "frac_think_close_no_open": (stray_close_count / n_samples) if n_samples else None,
+        "frac_unclosed_think": (unclosed_count / n_samples) if n_samples else None,
+        "n_stray_think_close": stray_close_count,
+        "n_unclosed_think": unclosed_count,
+        "marker_counts": marker_totals,
+    }
+
+
+_THINK_LEAK_LOCK = threading.Lock()
+_THINK_LEAK_ARM_BUCKETS: dict[Any, list[dict[str, Any]]] = {}
+
+
+def _record_think_leak_sample(
+    strip_result: ThinkStripResult,
+    raw_text: str,
+    *,
+    arm_key: Any = None,
+    thinking_off: bool = False,
+    n_tok: int | None = None,
+) -> None:
+    stats = think_leak_text_stats(raw_text, n_tok=n_tok, strip_result=strip_result)
+    stats["thinking_off"] = bool(thinking_off)
+    with _THINK_LEAK_LOCK:
+        _THINK_LEAK_ARM_BUCKETS.setdefault(arm_key, []).append(stats)
+
+
+def think_leak_stats(arm_key: Any = None, *, thinking_off_only: bool = False) -> dict[str, Any]:
+    """Return aggregated think-leakage telemetry for one ``arm_key``."""
+    with _THINK_LEAK_LOCK:
+        rows = list(_THINK_LEAK_ARM_BUCKETS.get(arm_key, ()))
+    if thinking_off_only:
+        rows = [r for r in rows if r.get("thinking_off")]
+    summary = summarize_think_leakage(rows)
+    if not thinking_off_only:
+        thinking_off_rows = [r for r in rows if r.get("thinking_off")]
+        summary["thinking_off_n_samples"] = len(thinking_off_rows)
+        if thinking_off_rows:
+            off_summary = summarize_think_leakage(thinking_off_rows)
+            summary["thinking_off"] = off_summary
+    return summary
+
+
+def reset_think_leak_stats(arm_key: Any = None) -> None:
+    """Zero think-leakage telemetry counters for one ``arm_key``."""
+    with _THINK_LEAK_LOCK:
+        _THINK_LEAK_ARM_BUCKETS.pop(arm_key, None)
+
+
 def _unparseable_answer(
     scoring_method: str, detail: str, config: dict[str, Any] | None = None
 ) -> bool:
@@ -385,13 +628,23 @@ def score_answer(
     if not answer or not answer.strip():
         return False
 
-    # Strip <think>...</think> blocks before scoring (architect models produce these)
-    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()
+    config = scoring_config or {}
+    arm_key = config.get("_eval_batch_id")
+    raw_n_tok = config.get("_completion_tokens")
+    n_tok = int(raw_n_tok) if isinstance(raw_n_tok, int) and not isinstance(raw_n_tok, bool) else None
+    strip_result = strip_think_blocks_with_telemetry(answer)
+    _record_think_leak_sample(
+        strip_result,
+        answer,
+        arm_key=arm_key,
+        thinking_off=bool(config.get("thinking_off") or config.get("enable_thinking") is False),
+        n_tok=n_tok,
+    )
+    answer = strip_result.text
     if not answer:
         return False
 
     expected = "" if expected is None else str(expected)
-    config = scoring_config or {}
 
     scorers = {
         "exact_match": _score_exact_match,
@@ -738,7 +991,7 @@ def _expected_choice_index(expected: str, choices: list[Any]) -> int | None:
 
 
 def _normalize_choice_text(text: str) -> str:
-    text = re.sub(r"<think>.*?</think>", "", str(text), flags=re.DOTALL)
+    text = strip_think_blocks(str(text))
     text = re.sub(r"[*_`~]+", "", text)
     text = text.strip().lower()
     text = text.strip("\"'“”‘’()[]{}")

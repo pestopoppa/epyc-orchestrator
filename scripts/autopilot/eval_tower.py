@@ -5508,6 +5508,14 @@ class EvalTower:
             # Internal scorer lifecycle metadata. debug_scorer forwards this to
             # /chat so judge inference is correlated with the same eval batch.
             scoring_config["_eval_batch_id"] = eval_batch_id
+        if outcome.tokens > 0 and "_completion_tokens" not in scoring_config:
+            scoring_config["_completion_tokens"] = outcome.tokens
+        if "thinking_off" not in scoring_config and "enable_thinking" not in scoring_config:
+            ctk = resp.get("chat_template_kwargs") if isinstance(resp, dict) else None
+            if (isinstance(ctk, dict) and ctk.get("enable_thinking") is False) or bool(
+                resp.get("thinking_off") if isinstance(resp, dict) else False
+            ) or bool(q.get("thinking_off")):
+                scoring_config["thinking_off"] = True
 
         correct = False
         scoring_failed = False
@@ -6591,6 +6599,10 @@ class EvalTower:
             else None
         )
         _scorer_for_stats.reset_judge_parse_stats(arm_key=_parse_failure_arm_key or None)
+        think_leak_telemetry = _scorer_for_stats.think_leak_stats(
+            arm_key=_parse_failure_arm_key or None
+        )
+        _scorer_for_stats.reset_think_leak_stats(arm_key=_parse_failure_arm_key or None)
 
         # Quality: fraction correct over the scored quality denominator
         # (scored + task_failed rows, scaled to 0-3). Infrastructure/scoring
@@ -7042,6 +7054,8 @@ class EvalTower:
                 "judge_parse_unparseable_count": judge_parse_unparseable_count,
                 "judge_parse_total_count": judge_parse_total_count,
                 "judge_parse_unparseable_rate": judge_parse_unparseable_rate,
+                "think_leak_telemetry": think_leak_telemetry,
+                "frac_think_close_no_open": think_leak_telemetry.get("frac_think_close_no_open"),
                 # False ⇒ `quality` above is a PLACEHOLDER, not a measurement.
                 # A batch that is ENTIRELY task_failed still has
                 # quality_measured=True (0.0 is a real measurement there —

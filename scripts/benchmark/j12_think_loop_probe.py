@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -24,6 +25,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.registry.stack_priors import live_role_primary_ports  # noqa: E402
+
+
+def _load_debug_scorer():
+    key = "epyc_orch_debug_scorer"
+    cached = sys.modules.get(key)
+    if cached is not None:
+        return cached
+    path = Path(__file__).resolve().parent / "debug_scorer.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:  # pragma: no cover
+        raise ImportError(f"cannot load debug_scorer from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[key] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 DEFAULT_ROLES = ("frontdoor", "architect_general")
 DEFAULT_OUTPUT_DIR = Path("/mnt/raid0/llm/tmp")
@@ -229,6 +245,10 @@ def _row_from_response(
     if isinstance(usage, dict):
         tokens_generated = usage.get("completion_tokens")
     error_answer = http_status != 200 or bool(error_text)
+    leak_stats = _load_debug_scorer().think_leak_text_stats(
+        answer,
+        n_tok=tokens_generated if isinstance(tokens_generated, int) else None,
+    )
     return {
         "stamp": stamp,
         "role": role,
@@ -243,6 +263,9 @@ def _row_from_response(
         "empty": not answer.strip(),
         "expect_match": expected_match(answer, task.expect),
         "think_leak": think_leak(answer),
+        "has_think_close_no_open": leak_stats["has_think_close_no_open"],
+        "has_unclosed_think": leak_stats["has_unclosed_think"],
+        "think_leak_markers": leak_stats,
         "known_wait_reference_loop": known_wait_reference_loop(answer),
         "repetition_loop": repetition_loop(answer),
         "tokens_generated": tokens_generated,
@@ -251,7 +274,9 @@ def _row_from_response(
 
 
 def summarize(rows: list[dict[str, Any]], *, stamp: str, artifact_jsonl: Path) -> dict[str, Any]:
+    scorer = _load_debug_scorer()
     by_role: dict[str, dict[str, Any]] = {}
+    role_leak_samples: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         role = str(row["role"])
         summary = by_role.setdefault(
@@ -277,6 +302,17 @@ def summarize(rows: list[dict[str, Any]], *, stamp: str, artifact_jsonl: Path) -
         summary["think_leaks"] += int(bool(row.get("think_leak")))
         summary["known_wait_reference_loops"] += int(bool(row.get("known_wait_reference_loop")))
         summary["repetition_loops"] += int(bool(row.get("repetition_loop")))
+        if isinstance(row.get("think_leak_markers"), dict):
+            role_leak_samples.setdefault(role, []).append(row["think_leak_markers"])
+        else:
+            role_leak_samples.setdefault(role, []).append(
+                scorer.think_leak_text_stats(
+                    str(row.get("answer") or ""),
+                    n_tok=row.get("tokens_generated")
+                    if isinstance(row.get("tokens_generated"), int)
+                    else None,
+                )
+            )
         if row.get("error_answer"):
             summary["failed_task_ids"].append(row["task_id"])
         if not row.get("expect_match"):
@@ -286,11 +322,14 @@ def summarize(rows: list[dict[str, Any]], *, stamp: str, artifact_jsonl: Path) -
             if summary["avg_tokens_generated"] is None:
                 summary["avg_tokens_generated"] = 0.0
             summary["avg_tokens_generated"] += int(row["tokens_generated"])
-    for summary in by_role.values():
+    for role, summary in by_role.items():
         n = max(1, int(summary["n"]))
         summary["avg_elapsed_s"] = round(float(summary["avg_elapsed_s"]) / n, 3)
         if summary["avg_tokens_generated"] is not None:
             summary["avg_tokens_generated"] = round(float(summary["avg_tokens_generated"]) / n, 3)
+        summary["think_leak_telemetry"] = scorer.summarize_think_leakage(
+            role_leak_samples.get(role, [])
+        )
     return {
         "stamp": stamp,
         "artifact_jsonl": str(artifact_jsonl),

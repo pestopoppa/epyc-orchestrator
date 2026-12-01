@@ -433,7 +433,7 @@ def _normalized_scorer_answer(answer: str) -> str:
     """Mirror score_answer's pre-dispatch normalization."""
     if not answer or not answer.strip():
         return ""
-    return re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()
+    return _load_orchestrator_debug_scorer().strip_think_blocks(answer)
 
 
 def _judge_candidate(answer: str) -> str:
