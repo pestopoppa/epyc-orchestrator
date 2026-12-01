@@ -80,8 +80,9 @@ from __future__ import annotations
 
 import logging
 import copy
+import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -239,10 +240,20 @@ def propose_shadow_typed_arguments(
     mode: str = "json",
     tool: Any = None,
     question_family: str | None = None,
+    exactness_critical_only: bool | None = None,
 ) -> ShadowArgumentProposal:
-    """Observe a typed proposal; never return arguments for foreground dispatch."""
+    """Observe a typed proposal; never return arguments for foreground dispatch.
+
+    ``exactness_critical_only`` (TD-29.M3, default off; ``None`` defers to the
+    ``TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY`` env var) restricts selection to
+    ``EXACTNESS_CRITICAL_TOOLS``; other tools abstain with zero typed-decision calls.
+    """
     if mode not in {"json", "native"} or not isinstance(full_schema, Mapping):
         return ShadowArgumentProposal("abstained", None, "complete_schema_unavailable")
+    if exactness_critical_only is None:
+        exactness_critical_only = _exactness_critical_only_env()
+    if exactness_critical_only and not is_exactness_critical_tool(tool_name):
+        return ShadowArgumentProposal("abstained", None, REASON_SKIPPED_NON_EXACTNESS_CRITICAL)
     if not isinstance(original_kwargs, Mapping) or not isinstance(state, str) or not state.strip():
         return ShadowArgumentProposal("abstained", None, "invalid_original_or_state")
     try:
@@ -326,6 +337,7 @@ def submit_tool_argument_shadow(
     joint_proposal: Any = None,
     joint_tools: Mapping[str, Mapping[str, Any]] | None = None,
     question_family: str | None = None,
+    exactness_critical_only: bool | None = None,
 ) -> bool:
     """Queue the Q4 observer; never wait for it or change executed arguments."""
     full_schema = registry_parameters_to_full_schema(getattr(tool, "parameters", None))
@@ -349,6 +361,7 @@ def submit_tool_argument_shadow(
         joint_proposal=joint_proposal,
         joint_tools=copy.deepcopy(dict(joint_tools)) if joint_tools else None,
         question_family=question_family,
+        exactness_critical_only=exactness_critical_only,
     )
 
 
@@ -370,6 +383,7 @@ def _run_tool_argument_shadow(
     joint_proposal: Any = None,
     joint_tools: Mapping[str, Mapping[str, Any]] | None = None,
     question_family: str | None = None,
+    exactness_critical_only: bool | None = None,
 ) -> None:
     """Run after foreground completion with isolated usage and one receipt."""
     started = time.perf_counter()
@@ -410,6 +424,7 @@ def _run_tool_argument_shadow(
                     mode=mode,
                     tool=tool,
                     question_family=question_family,
+                    exactness_critical_only=exactness_critical_only,
                 )
                 if joint_proposal is None and joint_tools:
                     # TD-12 joint source: one typed call over the tool catalogue, shadow only.
@@ -495,8 +510,29 @@ EXACTNESS_CRITICAL_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+REASON_SKIPPED_NON_EXACTNESS_CRITICAL = "skipped_non_exactness_critical"
+_EXACTNESS_ONLY_ENV = "TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY"
+
+
+def _exactness_critical_only_env() -> bool:
+    return os.environ.get(_EXACTNESS_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_exactness_critical_tool(tool_name: str) -> bool:
+    """True when ``tool_name`` is in ``EXACTNESS_CRITICAL_TOOLS``."""
+    return isinstance(tool_name, str) and tool_name in EXACTNESS_CRITICAL_TOOLS
+
+
+def filter_exactness_critical_tools(tool_names: Iterable[str]) -> list[str]:
+    """Keep only exactness-critical names, preserving input order."""
+    return [name for name in tool_names if is_exactness_critical_tool(name)]
+
+
 __all__ = [
     "EXACTNESS_CRITICAL_TOOLS",
+    "REASON_SKIPPED_NON_EXACTNESS_CRITICAL",
+    "filter_exactness_critical_tools",
+    "is_exactness_critical_tool",
     "maybe_typed_arguments",
     "registry_parameters_to_schema",
 ]

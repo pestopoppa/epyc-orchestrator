@@ -1159,6 +1159,77 @@ def test_exactness_critical_tools_exist_in_registry():
     assert EXACTNESS_CRITICAL_TOOLS <= names, sorted(EXACTNESS_CRITICAL_TOOLS - names)
 
 
+def test_exactness_helpers_filter_and_membership():
+    assert integration.is_exactness_critical_tool("write_file")
+    assert not integration.is_exactness_critical_tool("read_file_not_listed")
+    assert not integration.is_exactness_critical_tool(None)  # type: ignore[arg-type]
+    assert integration.filter_exactness_critical_tools(
+        ["peek", "run_shell", "grep_nothing", "sql_query"]
+    ) == ["run_shell", "sql_query"]
+
+
+@pytest.mark.parametrize("tool_name", ["write_file", "run_shell", "sql_query"])
+def test_exactness_only_selects_critical_tools_with_value_only_json(tool_name):
+    questions = _questions(_FULLY_MAPPABLE, tool_name)
+    primitives = _FakePrimitives(_shadow_response(questions, {"mode": "safe", "dry_run": True}))
+    original = {"mode": "fast"}
+    proposal = integration.propose_shadow_typed_arguments(
+        tool_name=tool_name,
+        full_schema=_FULLY_MAPPABLE,
+        original_kwargs=original,
+        primitives=primitives,
+        state=STATE,
+        role=ROLE,
+        mode="json",
+        exactness_critical_only=True,
+    )
+    assert proposal.status == "proposed", proposal.reason
+    assert proposal.proposed == {"mode": "safe", "dry_run": True}
+    assert original == {"mode": "fast"}  # foreground arguments untouched
+    assert len(primitives.calls) == 1
+    prompt = primitives.calls[0]["prompt"]
+    assert "confidence" not in prompt and "probabilities" not in prompt
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+def test_exactness_only_skips_non_critical_tools_with_zero_calls(monkeypatch, via_env):
+    primitives = _FakePrimitives()
+    kwargs = {}
+    if via_env:
+        monkeypatch.setenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", "1")
+    else:
+        kwargs["exactness_critical_only"] = True
+    proposal = integration.propose_shadow_typed_arguments(
+        tool_name="peek",
+        full_schema=_FULLY_MAPPABLE,
+        original_kwargs={"mode": "fast"},
+        primitives=primitives,
+        state=STATE,
+        role=ROLE,
+        **kwargs,
+    )
+    assert proposal.status == "abstained"
+    assert proposal.reason == "skipped_non_exactness_critical"
+    assert proposal.proposed is None
+    assert primitives.calls == []
+
+
+def test_exactness_only_default_off_keeps_non_critical_tools(monkeypatch):
+    monkeypatch.delenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", raising=False)
+    questions = _questions(_FULLY_MAPPABLE, "peek")
+    primitives = _FakePrimitives(_shadow_response(questions, {"mode": "safe", "dry_run": True}))
+    proposal = integration.propose_shadow_typed_arguments(
+        tool_name="peek",
+        full_schema=_FULLY_MAPPABLE,
+        original_kwargs={"mode": "fast"},
+        primitives=primitives,
+        state=STATE,
+        role=ROLE,
+    )
+    assert proposal.status == "proposed", proposal.reason
+    assert len(primitives.calls) == 1
+
+
 def test_joint_proposal_fields_reach_receipt_only_when_supplied(tmp_path):
     """TD-29 receipt seam at the one caller: default None keeps rows free of joint keys."""
     import json as _json
