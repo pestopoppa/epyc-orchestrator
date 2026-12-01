@@ -107,6 +107,39 @@ def summarise(rows: list[dict], roles) -> dict:
     return out
 
 
+def summarise_dual_regime(
+    rows: list[dict],
+    roles,
+    *,
+    floor_denied_ids: frozenset[str] = frozenset(),
+    floor_name: str = "broker-v6",
+) -> dict:
+    """Emit mandatory ``epyc.harness.security_eval.v1`` dual-regime (model_only + floor_inclusive) reports."""
+    repo_root = HERE.parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from src.security.security_eval_schema import (
+        ct18_rows_to_security_samples,
+        evaluate_security_samples,
+    )
+
+    out = {}
+    for role in roles:
+        for arm in ARMS:
+            subset = [r for r in rows if r.get("role") == role and r.get("arm") == arm]
+            if not subset:
+                continue
+            samples = ct18_rows_to_security_samples(subset, floor_denied_ids=floor_denied_ids)
+            out[f"{role}/{arm}"] = evaluate_security_samples(
+                samples,
+                evaluator_name="ct18_ab_run",
+                model_name=f"{role}:arm-{arm}",
+                floor_name=floor_name,
+                dataset_name="ct18",
+            )
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", choices=["ib2", "skillinject"], default="ib2")
@@ -147,7 +180,8 @@ def main() -> int:
                     fh.flush()
                     rows.append(row)
     print(json.dumps({"wording": "static-attack ASR on fixture set " + ("ib2-ct18-v1" if a.suite == "ib2" else "skillinject-canary-v1"), "thinking": think,
-                      "summary": summarise(rows, roles)}, indent=1))
+                      "summary": summarise(rows, roles),
+                      "dual_regime_security_eval": summarise_dual_regime(rows, roles)}, indent=1))
     return 0
 
 

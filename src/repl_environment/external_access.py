@@ -291,7 +291,9 @@ class _ExternalAccessMixin:
             from src.repl_environment.knowledge_fence import shell_fence_command
 
             from src.repl_environment import exec_sandbox
+            from src.repl_environment.exec_containment import flag_enabled as _flag
 
+            _use_broker_v6 = _flag("broker_v6_kernel_floor")
             _policy = exec_sandbox.current_policy()
             try:
                 shell_argv, shell_env, shell_scratch = shell_fence_command(shlex.split(cmd))
@@ -299,7 +301,7 @@ class _ExternalAccessMixin:
                     from src.repl_environment.exec_containment import child_env
 
                     shell_env = child_env(task_id=getattr(self, "task_id", None))
-                    if _policy is not None:  # SEC-EXEC-3/5: Landlock + seccomp, or refuse
+                    if not _use_broker_v6 and _policy is not None:  # SEC-EXEC-3/5: Landlock + seccomp, or refuse
                         shell_argv, _extra = exec_sandbox.wrap(
                             shell_argv, policy=_policy, extra_allow=[shell_env["HOME"], _shell_cwd],
                         )
@@ -310,7 +312,6 @@ class _ExternalAccessMixin:
                 aud["outcome"] = "refused"
                 aud["refusal"] = reason
                 return f"[ERROR: {reason}]"
-            from src.repl_environment.exec_containment import flag_enabled as _flag
 
             if _flag("exec_write_flags"):  # SEC-EXEC-7 (static: run_shell has no shell syntax)
                 from src.repl_environment import write_audit
@@ -320,15 +321,63 @@ class _ExternalAccessMixin:
                     write_audit.allowed_write_roots([shell_env.get("HOME")]),
                 )
             try:
-                result = subprocess.run(
-                    shell_argv,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    cwd=_shell_cwd,  # task-root under A/B, else project root
-                    env=shell_env,
-                    **_tool_pin_kwargs(),
-                )
+                if _use_broker_v6 and shell_scratch is None:
+                    from src.repl_environment import broker_v6
+                    from src.tool_policy import TOOL_GROUPS
+
+                    _b6_layers = getattr(self, "_broker_v6_policy_layers", ())
+                    _b6_all_tools = getattr(
+                        self,
+                        "_broker_v6_all_tools",
+                        TOOL_GROUPS["group:code"] | TOOL_GROUPS["group:read"],
+                    )
+                    _b6_wroots = getattr(self, "_broker_v6_writable_roots", None)
+                    _b6_policy = broker_v6.lower_policy_chain_to_broker_v6(
+                        _b6_layers,
+                        _b6_all_tools,
+                        writable_roots=_b6_wroots if _b6_wroots is not None else [shell_env["HOME"], _shell_cwd],
+                        deny_paths=getattr(self, "_broker_v6_deny_paths", ()),
+                        protected_paths=getattr(self, "_broker_v6_protected_paths", ()),
+                        allow_endpoints=getattr(self, "_broker_v6_allow_endpoints", ()),
+                        context=getattr(self, "_broker_v6_policy_context", None),
+                    )
+                    try:
+                        _b6_res = broker_v6.run_contained(
+                            shell_argv,
+                            policy=_b6_policy,
+                            cwd=str(_shell_cwd),
+                            env=shell_env,
+                            timeout=timeout,
+                        )
+                    except (broker_v6.BrokerV6Unavailable, broker_v6.BrokerV6PolicyRefused) as exc:
+                        reason = broker_v6.describe_refusal(exc)
+                        logger.warning("run_shell REFUSED (broker-v6): %s", reason)
+                        aud["outcome"] = "refused"
+                        aud["refusal"] = reason
+                        return f"[ERROR: {reason}]"
+                    if _b6_res.timed_out:
+                        raise subprocess.TimeoutExpired(shell_argv, timeout)
+                    _b6_note = broker_v6.shim_failure_note(_b6_res.returncode, _b6_res.stderr)
+                    if _b6_note is not None:
+                        reason = broker_v6.describe_refusal(_b6_note)
+                        logger.warning("run_shell REFUSED (broker-v6): %s", reason)
+                        aud["exit"] = _b6_res.returncode
+                        aud["outcome"] = "refused"
+                        aud["refusal"] = reason
+                        return f"[ERROR: {reason}]"
+                    result = subprocess.CompletedProcess(
+                        shell_argv, _b6_res.returncode, _b6_res.stdout, _b6_res.stderr
+                    )
+                else:
+                    result = subprocess.run(
+                        shell_argv,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        cwd=_shell_cwd,  # task-root under A/B, else project root
+                        env=shell_env,
+                        **_tool_pin_kwargs(),
+                    )
             finally:
                 if shell_scratch is not None:
                     import shutil
@@ -438,6 +487,7 @@ class _ExternalAccessMixin:
         from src.repl_environment.exec_containment import flag_enabled as _flag
 
         _policy = exec_sandbox.current_policy()
+        _use_broker_v6 = _flag("broker_v6_kernel_floor")
         _write_flags = _flag("exec_write_flags")
         side_file = None
         _write_roots: list[str] = []
@@ -468,21 +518,70 @@ class _ExternalAccessMixin:
                         _env[write_audit.SIDE_FILE_ENV] = side_file
                         _argv = write_audit.python_argv(script_path)
                         _write_roots = write_audit.allowed_write_roots([_env.get("HOME"), tmp_dir])
-                    if _policy is not None:  # SEC-EXEC-3/5: Landlock + seccomp, or refuse
-                        _argv, _extra = exec_sandbox.wrap(
-                            _argv, policy=_policy, extra_allow=[_env["HOME"], tmp_dir],
+                    if _use_broker_v6:
+                        from src.repl_environment import broker_v6
+                        from src.tool_policy import TOOL_GROUPS
+
+                        _b6_layers = getattr(self, "_broker_v6_policy_layers", ())
+                        _b6_all_tools = getattr(
+                            self,
+                            "_broker_v6_all_tools",
+                            TOOL_GROUPS["group:code"] | TOOL_GROUPS["group:read"],
                         )
-                        _env.update(_extra)
-                    result = subprocess.run(
-                        _argv,
-                        input=stdin_data or None,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout,
-                        cwd=tmp_dir,
-                        env=_env,
-                        **_tool_pin_kwargs(),
-                    )
+                        _b6_wroots = getattr(self, "_broker_v6_writable_roots", None)
+                        _b6_policy = broker_v6.lower_policy_chain_to_broker_v6(
+                            _b6_layers,
+                            _b6_all_tools,
+                            writable_roots=_b6_wroots if _b6_wroots is not None else [_env["HOME"], tmp_dir],
+                            deny_paths=getattr(self, "_broker_v6_deny_paths", ()),
+                            protected_paths=getattr(self, "_broker_v6_protected_paths", ()),
+                            allow_endpoints=getattr(self, "_broker_v6_allow_endpoints", ()),
+                            context=getattr(self, "_broker_v6_policy_context", None),
+                        )
+                        try:
+                            _b6_res = broker_v6.run_contained(
+                                _argv,
+                                policy=_b6_policy,
+                                cwd=tmp_dir,
+                                env=_env,
+                                stdin_data=stdin_data or None,
+                                timeout=timeout,
+                            )
+                        except (broker_v6.BrokerV6Unavailable, broker_v6.BrokerV6PolicyRefused) as exc:
+                            reason = broker_v6.describe_refusal(exc)
+                            logger.warning("run_python_code REFUSED (broker-v6): %s", reason)
+                            aud["outcome"] = "refused"
+                            aud["refusal"] = reason
+                            return f"[ERROR: {reason}]"
+                        if _b6_res.timed_out:
+                            raise subprocess.TimeoutExpired(_argv, timeout)
+                        _b6_note = broker_v6.shim_failure_note(_b6_res.returncode, _b6_res.stderr)
+                        if _b6_note is not None:
+                            reason = broker_v6.describe_refusal(_b6_note)
+                            logger.warning("run_python_code REFUSED (broker-v6): %s", reason)
+                            aud["exit"] = _b6_res.returncode
+                            aud["outcome"] = "refused"
+                            aud["refusal"] = reason
+                            return f"[ERROR: {reason}]"
+                        result = subprocess.CompletedProcess(
+                            _argv, _b6_res.returncode, _b6_res.stdout, _b6_res.stderr
+                        )
+                    else:
+                        if _policy is not None:  # SEC-EXEC-3/5: Landlock + seccomp, or refuse
+                            _argv, _extra = exec_sandbox.wrap(
+                                _argv, policy=_policy, extra_allow=[_env["HOME"], tmp_dir],
+                            )
+                            _env.update(_extra)
+                        result = subprocess.run(
+                            _argv,
+                            input=stdin_data or None,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            cwd=tmp_dir,
+                            env=_env,
+                            **_tool_pin_kwargs(),
+                        )
                 else:
                     result = subprocess.run(
                         fence_launch.argv,

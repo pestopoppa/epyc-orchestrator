@@ -51,6 +51,7 @@ flags:
   barter_slot_valuation: baseline
   batch_edit_mode: baseline
   binding_routing: baseline
+  broker_v6_kernel_floor: baseline
   caching: baseline
   cascading_tool_policy: baseline
   chat_finish_reason: baseline
