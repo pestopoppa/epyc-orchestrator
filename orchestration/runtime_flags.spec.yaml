@@ -67,6 +67,7 @@ flags:
   context_fold_digest: baseline
   credential_redaction: baseline
   cro_suffix_replay: baseline
+  dar4_bilinear_predictor: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
   deep_research_mode: baseline

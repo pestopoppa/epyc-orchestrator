@@ -560,6 +560,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # opt-in cell final-expression auto-rendering.
     FeatureSpec("repl_explicit_egress_bounds", False, False, "REPL_EXPLICIT_EGRESS_BOUNDS", "D-i: enforce explicit per-channel byte/char caps and deterministic truncation markers across all KERNEL_EGRESS_CHANNELS in REPL execution and state summaries (default off)", env_on="1", env_off="0"),
     FeatureSpec("opt_in_final_expr_render", False, False, "OPT_IN_FINAL_EXPR_RENDER", "D-i: opt-in auto-rendering of a REPL cell's final expression value (bounded via KERNEL_EGRESS_CHANNELS['final_expr_repr']); suppressed when off (default off)", env_on="1", env_off="0"),
+    # DAR-4 (2026-12-01): descriptor-conditioned bilinear predictor Q(prompt, model) =
+    # sigmoid(v_model^T W v_prompt + b) over compiled model descriptors and normalized prompt
+    # features/embeddings for cold-start model routing. Default OFF in test and prod.
+    FeatureSpec("dar4_bilinear_predictor", False, False, "DAR4_BILINEAR_PREDICTOR", "DAR-4: descriptor-conditioned bilinear predictor Q(prompt, model) over compiled model descriptors and normalized prompt features/embeddings (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1156,6 +1160,7 @@ class Features:
     repl_bounded_preview: bool = False  # D-h: bounded-preview grammar with true shape/length in get_state() (default off)
     repl_explicit_egress_bounds: bool = False  # D-i: explicit per-channel bounds across KERNEL_EGRESS_CHANNELS (default off)
     opt_in_final_expr_render: bool = False  # D-i: opt-in auto-rendering of REPL cell final expression (default off)
+    dar4_bilinear_predictor: bool = False  # DAR-4: descriptor-conditioned bilinear Q(prompt, model) predictor (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

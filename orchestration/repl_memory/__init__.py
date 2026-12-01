@@ -102,6 +102,24 @@ except ImportError:
     score_with_venn_flag = None
     validate_advisory_caller = None
 
+# DAR-4 descriptor-conditioned bilinear predictor (default-off flag)
+try:
+    from .bilinear_predictor import (
+        BilinearDescriptorPredictor,
+        ModelDescriptorFeatures,
+        build_model_descriptor_vector,
+        build_prompt_vector,
+        load_compiled_model_descriptors,
+    )
+    _DAR4_BILINEAR_AVAILABLE = True
+except ImportError:
+    _DAR4_BILINEAR_AVAILABLE = False
+    BilinearDescriptorPredictor = None
+    ModelDescriptorFeatures = None
+    build_model_descriptor_vector = None
+    build_prompt_vector = None
+    load_compiled_model_descriptors = None
+
 # Graph modules are optional (require kuzu)
 try:
     from .failure_graph import FailureGraph, FailureMode, Symptom, Mitigation
@@ -162,6 +180,12 @@ __all__ = [
     "debiased_ece_interval",
     "score_with_venn_flag",
     "validate_advisory_caller",
+    # DAR-4 descriptor-conditioned bilinear predictor (optional, default-off flag)
+    "BilinearDescriptorPredictor",
+    "ModelDescriptorFeatures",
+    "build_model_descriptor_vector",
+    "build_prompt_vector",
+    "load_compiled_model_descriptors",
     # Graphs (optional)
     "FailureGraph",
     "FailureMode",

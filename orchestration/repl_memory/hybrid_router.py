@@ -58,11 +58,13 @@ class HybridRouter:
         bilinear_selection_enabled: bool = False,
         venn_bilinear_head: Optional[Any] = None,
         venn_confidence_threshold: float = 0.7,
+        bilinear_predictor: Optional[Any] = None,
     ):
         self.action_outcome_scorer = action_outcome_scorer
         self.admissible_roles_provider = admissible_roles_provider
         self.venn_bilinear_head = venn_bilinear_head
         self.venn_confidence_threshold = float(venn_confidence_threshold)
+        self._bilinear_predictor = bilinear_predictor
         self.retriever = retriever
         self.rule_based = rule_based_router
         self.graph_router = graph_router
@@ -418,6 +420,69 @@ class HybridRouter:
         except Exception as exc:
             logger.warning("DAR-4 selection setup failed; using empirical Q: %s", exc)
             return None
+
+    def _resolve_dar4_prompt_vector(
+        self, task_ir: Dict[str, Any], predictor: Any
+    ) -> Optional[np.ndarray]:
+        """Build a prompt vector matching ``predictor.prompt_dim``."""
+        from orchestration.repl_memory.bilinear_predictor import (
+            PROMPT_HEURISTIC_DIM,
+            build_prompt_vector,
+        )
+
+        expected_dim = getattr(predictor, "prompt_dim", None)
+        if expected_dim is None or expected_dim <= 0:
+            return None
+        if expected_dim == PROMPT_HEURISTIC_DIM:
+            return build_prompt_vector(task_ir, embedding=None, include_heuristics=True)
+
+        emb = task_ir.get("embedding")
+        if emb is None and getattr(self.retriever, "embedder", None) is not None:
+            try:
+                emb = self.retriever.embedder.embed_task_ir(task_ir, side="query")
+            except Exception:
+                emb = None
+        if emb is None:
+            return None
+        emb_arr = np.asarray(emb, dtype=np.float64).reshape(-1)
+        if emb_arr.shape[0] == expected_dim:
+            return build_prompt_vector(task_ir, embedding=emb_arr, include_heuristics=False)
+        if emb_arr.shape[0] + PROMPT_HEURISTIC_DIM == expected_dim:
+            return build_prompt_vector(task_ir, embedding=emb_arr, include_heuristics=True)
+        return None
+
+    def _build_dar4_candidate_value(
+        self, task_ir: Dict[str, Any]
+    ) -> tuple[Any | None, dict[str, float] | None]:
+        """Build DAR-4 descriptor-conditioned candidate scorer when flagged on."""
+        from src.features import features
+
+        if not features().dar4_bilinear_predictor:
+            return None, None
+        predictor = getattr(self, "_bilinear_predictor", None)
+        if predictor is None or not bool(getattr(predictor, "selection_ready", False)):
+            return None, None
+        try:
+            from orchestration.repl_memory.bilinear_predictor import _canonical_role_name
+
+            prompt_vec = self._resolve_dar4_prompt_vector(task_ir, predictor)
+            if prompt_vec is None:
+                return None, None
+
+            ranked = predictor.rank_models(prompt_vec)
+            scores_meta = {k: round(float(v), 4) for k, v in ranked[:5]}
+
+            def candidate_value(memory):
+                role = self.retriever._extract_role_from_memory(memory)
+                canon = _canonical_role_name(role)
+                if canon not in predictor.model_vectors:
+                    return None
+                return predictor.predict_q(prompt_vec, canon)
+
+            return candidate_value, scores_meta
+        except Exception as exc:
+            logger.warning("DAR-4 predictor setup failed; using empirical Q: %s", exc)
+            return None, None
 
     # Task types matching extract_training_data.py (order must be stable)
     _CLASSIFIER_TASK_TYPES = ["code", "chat", "architecture", "ingest", "general"]
@@ -803,7 +868,12 @@ class HybridRouter:
         # Optional DAR-4 selection hook. It is active only when explicitly
         # requested and the loaded/injected scorer proves trained, finite,
         # dimension-matched state. Unsupported roles fall back per candidate.
-        candidate_value = self._build_bilinear_candidate_value(task_ir)
+        dar4_candidate_value, dar4_scores_meta = self._build_dar4_candidate_value(task_ir)
+        candidate_value = (
+            dar4_candidate_value
+            if dar4_candidate_value is not None
+            else self._build_bilinear_candidate_value(task_ir)
+        )
 
         # Try learned routing first. The callback is omitted on the default
         # path to preserve the established retriever call contract exactly.
@@ -872,6 +942,8 @@ class HybridRouter:
                     results=results,
                     risk_gate=risk_gate,
                 )
+                if dar4_scores_meta is not None:
+                    self.last_decision_meta["dar4_bilinear_scores"] = dar4_scores_meta
                 return (routing, strategy)
 
         # Fall back to rule-based routing
@@ -885,6 +957,8 @@ class HybridRouter:
             results=results,
             risk_gate=risk_gate,
         )
+        if dar4_scores_meta is not None:
+            self.last_decision_meta["dar4_bilinear_scores"] = dar4_scores_meta
         return (routing, "rules")
 
     def route_with_mode(

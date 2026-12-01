@@ -18,14 +18,18 @@ class RoutingModelBundle:
     routing_graph: Any | None = None
     routing_classifier: Any | None = None
     frontdoor_verifier: Any | None = None
+    bilinear_predictor: Any | None = None
 
     def hybrid_router_kwargs(self) -> dict[str, Any]:
         """Return kwargs accepted by HybridRouter for optional models."""
-        return {
+        kwargs: dict[str, Any] = {
             "graph_router": self.graph_router,
             "routing_classifier": self.routing_classifier,
             "frontdoor_verifier": self.frontdoor_verifier,
         }
+        if self.bilinear_predictor is not None:
+            kwargs["bilinear_predictor"] = self.bilinear_predictor
+        return kwargs
 
 
 def project_root() -> Path:
@@ -52,6 +56,7 @@ def build_routing_model_bundle(
         routing_graph=routing_graph,
         routing_classifier=load_routing_classifier(feature_flags, logger, env),
         frontdoor_verifier=load_frontdoor_verifier(logger, env),
+        bilinear_predictor=load_bilinear_predictor(feature_flags, logger, env),
     )
 
 
@@ -161,4 +166,52 @@ def load_frontdoor_verifier(
         return frontdoor_verifier
     except Exception as exc:
         logger.warning("Frontdoor verifier init failed: %s", exc, exc_info=True)
+        return None
+
+
+def load_bilinear_predictor(
+    feature_flags: Any,
+    logger: logging.Logger,
+    environ: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Load the DAR-4 descriptor-conditioned bilinear predictor when flagged on."""
+    if not getattr(feature_flags, "dar4_bilinear_predictor", False):
+        return None
+
+    env = environ if environ is not None else os.environ
+    try:
+        from orchestration.repl_memory.bilinear_predictor import (
+            DEFAULT_CHECKPOINT_PATH,
+            BilinearDescriptorPredictor,
+            load_compiled_model_descriptors,
+        )
+
+        weights_path = Path(
+            env.get("DAR4_BILINEAR_PREDICTOR_WEIGHTS", str(DEFAULT_CHECKPOINT_PATH))
+        )
+        if not weights_path.exists():
+            logger.warning(
+                "dar4_bilinear_predictor flag is ON but checkpoint not found at %s - disabled",
+                weights_path,
+            )
+            return None
+
+        descriptors = load_compiled_model_descriptors(key_by="both")
+        predictor = BilinearDescriptorPredictor(descriptors)
+        if not predictor.load(weights_path):
+            logger.warning(
+                "BilinearDescriptorPredictor.load returned False for %s - disabled",
+                weights_path,
+            )
+            return None
+
+        logger.info(
+            "DAR-4 bilinear predictor loaded: prompt_dim=%s, updates=%d, weights=%s",
+            predictor.prompt_dim,
+            predictor.updates,
+            weights_path,
+        )
+        return predictor
+    except Exception as exc:
+        logger.warning("DAR-4 bilinear predictor init failed: %s", exc, exc_info=True)
         return None
