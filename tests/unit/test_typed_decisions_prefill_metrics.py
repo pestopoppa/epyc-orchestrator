@@ -39,3 +39,122 @@ def test_rollup_keeps_unknown_unknown_and_splits_by_kind():
     out = rollup_by_kind(calls)
     assert out["choice"]["prefix_reuse_rate"] == 80 / 200 and out["choice"]["prompt_ms_total"] == 40.0
     assert out["noul"]["prefix_reuse_rate"] is None and out["noul"]["cache_n_total"] is None
+
+
+# --- TD-29.M0a: server-reported prefill tokens through llama_server -> inference -> recorder ---
+import json
+from unittest.mock import Mock, patch
+
+import httpx
+import pytest
+
+from src.backends.llama_server import LlamaServerBackend, ServerConfig
+from src.llm_primitives import LLMPrimitives
+from src.model_server import InferenceRequest
+from src.registry_loader import (
+    AccelerationConfig, MemoryConfig, ModelConfig, PerformanceMetrics, RoleConfig,
+)
+from src.typed_decisions.call_recorder import record_llm_calls
+
+
+def _role_config():
+    return RoleConfig(
+        name="test_role", tier="C", description="t",
+        model=ModelConfig(name="m", path="m.gguf", quant="Q4_K_M", size_gb=1.0),
+        acceleration=AccelerationConfig(type="baseline", temperature=0.0),
+        performance=PerformanceMetrics(baseline_tps=10.0),
+        memory=MemoryConfig(residency="hot"),
+    )
+
+
+def _run_raw(stream, body):
+    """Drive the real /completion lane over a mock transport; return InferenceResult."""
+    backend = LlamaServerBackend(config=ServerConfig(base_url="http://test:8080"))
+    role_config = _role_config()
+    request = InferenceRequest(role="test_role", prompt="hello")
+
+    def reply(http_request):
+        assert http_request.url.path == "/completion"
+        if stream:
+            chunks = [{"content": "o", "stop": False}, dict(body, content="k", stop=True)]
+            text = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+            return httpx.Response(200, text=text)
+        return httpx.Response(200, json=dict(body, content="ok", stop=True))
+
+    with (
+        httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as client,
+        patch.object(backend, "client", client),
+    ):
+        result = (
+            backend.infer_stream_text(role_config, request) if stream
+            else backend.infer(role_config, request)
+        )
+    assert result.success
+    return result
+
+
+def _record(result):
+    prims = LLMPrimitives(mock_mode=False)
+    backend = Mock(spec=[])
+    backend.infer = Mock(return_value=result)
+    prims._backends["test_role"] = backend
+    with record_llm_calls(prims) as log:
+        prims.llm_call("fixed fixture prompt", role="test_role")
+    return log
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_known_server_timings_give_exact_counts_end_to_end(stream):
+    body = {
+        "tokens_predicted": 2, "tokens_evaluated": 999, "tokens_cached": 555,
+        "timings": {"prompt_n": 7, "cache_n": 3, "prompt_ms": 12.5,
+                    "predicted_ms": 4.0, "predicted_per_second": 500.0},
+    }
+    result = _run_raw(stream, body)
+    assert result.prompt_tokens == 10
+    assert result.cached_prompt_tokens == 3
+    assert result.prompt_eval_ms == 12.5
+    assert result.timings["prompt_n"] == 7
+    log = _record(result)
+    call = log.calls[0]
+    assert (call["prompt_n"], call["cache_n"], call["prompt_ms"]) == (7.0, 3.0, 12.5)
+    assert call["prompt_tokens"] == 10.0
+    summary = log.summary() if hasattr(log, "summary") else None
+    if isinstance(summary, dict) and "prompt_n_total" in summary:
+        assert summary["prompt_n_total"] == 7.0 and summary["cache_n_total"] == 3.0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_zero_cache_hit_is_known_zero_not_unknown(stream):
+    result = _run_raw(stream, {"timings": {"prompt_n": 5, "cache_n": 0, "prompt_ms": 1.0}})
+    call = _record(result).calls[0]
+    assert (call["prompt_n"], call["cache_n"]) == (5.0, 0.0)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("timings", [{}, None, {"predicted_ms": 3.0}])
+def test_missing_timings_stay_unknown_never_tokens_cached(stream, timings):
+    body = {"tokens_predicted": 2, "tokens_evaluated": 42, "tokens_cached": 41}
+    if timings is not None:
+        body["timings"] = timings
+    else:
+        body["timings"] = None
+    result = _run_raw(stream, body)
+    assert result.cached_prompt_tokens is None
+    assert result.prompt_tokens is None
+    call = _record(result).calls[0]
+    assert call["prompt_n"] is None
+    assert call["cache_n"] is None
+    assert call["prompt_ms"] is None
+    assert call["prompt_tokens"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_partial_timings_do_not_fabricate_totals(stream):
+    result = _run_raw(
+        stream, {"tokens_evaluated": 42, "tokens_cached": 41, "timings": {"prompt_n": 4}}
+    )
+    call = _record(result).calls[0]
+    assert call["prompt_n"] == 4.0
+    assert call["cache_n"] is None
+    assert call["prompt_tokens"] is None

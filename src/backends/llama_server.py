@@ -624,7 +624,7 @@ class LlamaServerBackend(ModelBackend):
                 completion_reason = "context_limit"
 
             # Extract clean timing data from llama.cpp timings object
-            timings = result_data.get("timings", {})
+            timings = result_data.get("timings") or {}
             serving_calls.note_timings(timings, endpoint="/completion", stream=False)
             serving_calls.note_server_slot(result_data.get("id_slot"))
             prompt_eval_ms = timings.get("prompt_ms", 0.0)
@@ -1295,7 +1295,7 @@ class LlamaServerBackend(ModelBackend):
                         break
 
                     if data.get("stop", False):
-                        timings = data.get("timings", {})
+                        timings = data.get("timings") or {}
                         serving_calls.note_server_slot(data.get("id_slot"))
                         output_tokens_reported = _server_count(
                             data.get("tokens_predicted")
