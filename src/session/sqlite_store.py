@@ -1370,7 +1370,8 @@ class SQLiteSessionStore(BaseSessionStore):
                     active_leased = {
                         str(r["session_id"])
                         for r in conn.execute(
-                            "SELECT session_id FROM session_leases WHERE expires_at > ?",
+                            "SELECT session_id FROM session_leases "
+                            "WHERE released_at IS NULL AND expires_at > ?",
                             (time.time(),),
                         ).fetchall()
                     }

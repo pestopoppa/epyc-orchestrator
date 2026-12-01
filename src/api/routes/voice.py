@@ -15,6 +15,7 @@ import time
 import uuid
 from typing import Any, Literal
 
+import anyio
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -178,12 +179,13 @@ async def _drain_thread_task(task: asyncio.Task, cancel_event: threading.Event) 
     """Keep ownership until a to_thread worker exits, despite repeated cancel."""
     drain = asyncio.ensure_future(asyncio.gather(task, return_exceptions=True))
     interrupted = False
-    while not drain.done():
-        try:
-            await asyncio.shield(drain)
-        except asyncio.CancelledError:
-            interrupted = True
-            cancel_event.set()
+    with anyio.CancelScope(shield=True):
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                interrupted = True
+                cancel_event.set()
     if interrupted:
         raise asyncio.CancelledError
 
@@ -352,11 +354,12 @@ async def voice_turn(
         if lease_release_task is None:
             lease_release_task = asyncio.create_task(lease_guard.__aexit__(None, None, None))
         interrupted = False
-        while not lease_release_task.done():
-            try:
-                await asyncio.shield(lease_release_task)
-            except asyncio.CancelledError:
-                interrupted = True
+        with anyio.CancelScope(shield=True):
+            while not lease_release_task.done():
+                try:
+                    await asyncio.shield(lease_release_task)
+                except asyncio.CancelledError:
+                    interrupted = True
         lease_released = True
         if interrupted:
             raise asyncio.CancelledError
