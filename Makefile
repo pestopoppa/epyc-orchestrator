@@ -8,7 +8,7 @@
 # Run specific:  make shellcheck
 
 SHELL := /usr/bin/env bash
-.PHONY: all gates schema shellcheck shfmt shfmt-check mdlint format lint typecheck coverage coverage-orchestrator-slice warnings-orchestrator-slice integration-sanity unit integration security security-check health docs docs-check bench clean help setup bootstrap download-models validate-paths docker-build docker-build-dev docker-run docker-dev docker-test docker-lint docker-clean nix-develop nix-build nix-shell nextplaid-reindex check-agent-config
+.PHONY: test test-ci all gates schema shellcheck shfmt shfmt-check mdlint format lint typecheck coverage coverage-orchestrator-slice warnings-orchestrator-slice integration-sanity unit integration security security-check health docs docs-check bench clean help setup bootstrap download-models validate-paths docker-build docker-build-dev docker-run docker-dev docker-test docker-lint docker-clean nix-develop nix-build nix-shell nextplaid-reindex check-agent-config
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -280,8 +280,14 @@ integration:
 		echo "  (no tests/integration directory)"; \
 	fi
 
-test: unit integration
+# Single entry point: pytest tests (matches CONTRIBUTING.md and Justfile)
+test:
+	$(PY) -m pytest tests -q
 	@echo "  ✓ all tests passed"
+
+# CI: same command minus reviewed host-only exclusions (tests/ci_host_only_exclusions.yaml)
+test-ci:
+	$(PY) -m pytest tests -q $$($(PY) -c "import yaml;print(' '.join('--ignore='+e['path'] for e in yaml.safe_load(open('tests/ci_host_only_exclusions.yaml'))['exclusions']))")
 
 # ── Optional Gates ────────────────────────────────────────────────────────────
 

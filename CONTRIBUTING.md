@@ -33,6 +33,7 @@ pip install -e ".[dev,toon]"
 ## Testing
 
 ```bash
+make test                   # canonical: pytest tests -q (same as Justfile; CI uses make test-ci)
 pytest tests/ -n 8          # Parallel (safe default)
 pytest tests/ -v             # Verbose, single-threaded
 pytest tests/ -k "test_name" # Run specific test

@@ -23,7 +23,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.server.stack_manifest import HOT_SERVERS, ROLE_LAUNCH_META, WARM_SERVERS
 from src.registry.stack_priors import (
     live_stack_default_launch_role_records,
     stack_prior_primary_port,
@@ -35,10 +34,40 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STACK_PRIORS_PATH = Path(__file__).parent.parent / "orchestration" / "derived" / "stack_priors.yaml"
 
+# Lazy-loaded manifest tables (A5-03: avoid top-level src -> scripts.server import).
+# Kept as module attributes so unit tests can monkeypatch them directly.
+HOT_SERVERS: list[dict] | None = None
+WARM_SERVERS: list[dict] | None = None
+ROLE_LAUNCH_META: dict[str, dict] | None = None
+
+
+def _get_role_launch_meta() -> dict[str, dict]:
+    if ROLE_LAUNCH_META is not None:
+        return ROLE_LAUNCH_META
+    from scripts.server.stack_manifest import ROLE_LAUNCH_META as manifest_meta
+
+    return manifest_meta
+
+
+def _get_manifest_servers() -> list[dict]:
+    hot = HOT_SERVERS
+    warm = WARM_SERVERS
+    if hot is None or warm is None:
+        from scripts.server.stack_manifest import (
+            HOT_SERVERS as manifest_hot,
+            WARM_SERVERS as manifest_warm,
+        )
+
+        if hot is None:
+            hot = manifest_hot
+        if warm is None:
+            warm = manifest_warm
+    return list(hot) + list(warm)
+
 
 def _fallback_status_role_mode(role: str) -> str | None:
     canonical = Role.from_string(role) or role
-    launch_meta = ROLE_LAUNCH_META.get(str(canonical))
+    launch_meta = _get_role_launch_meta().get(str(canonical))
     if not isinstance(launch_meta, dict):
         return None
     mode = launch_meta.get("mode")
@@ -51,7 +80,7 @@ def _fallback_status_includes_role(role: str) -> bool:
 
 def _fallback_status_targets() -> list[tuple[str, int]]:
     names_by_port: dict[int, list[str]] = {}
-    for server in HOT_SERVERS + WARM_SERVERS:
+    for server in _get_manifest_servers():
         if not isinstance(server, dict):
             continue
         port = server.get("port")

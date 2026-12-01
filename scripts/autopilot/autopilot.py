@@ -560,7 +560,28 @@ def _required_gate_env() -> dict[str, str]:
     return {k: declared[k] for k in keys if k in declared}
 
 
-AUTOPILOT_REQUIRED_GATE_ENV = _required_gate_env()
+def _authority_gate_env() -> dict[str, str]:
+    """The required authority env, derived from the launcher on first use (B1-11).
+
+    Deriving it executes ``start_authority_daemon.py``; doing that at import time made
+    every ``import autopilot`` (every test module, every CLI subcommand) pay for it.
+    The result is cached as the module global ``AUTOPILOT_REQUIRED_GATE_ENV``, so a
+    test that patches that name is still what the startup attestation reads.
+    """
+    cached = globals().get("AUTOPILOT_REQUIRED_GATE_ENV")
+    if cached is None:
+        cached = _required_gate_env()
+        globals()["AUTOPILOT_REQUIRED_GATE_ENV"] = cached
+    return cached
+
+
+def __getattr__(name: str) -> Any:
+    # PEP 562: `autopilot.AUTOPILOT_REQUIRED_GATE_ENV` keeps working, derived lazily.
+    if name == "AUTOPILOT_REQUIRED_GATE_ENV":
+        return _authority_gate_env()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 AUTOPILOT_AUTHORITY_LAUNCHER = "scripts/autopilot/start_authority_daemon.py"
 SAFE_FALLBACK_SEED_N = 14
 FALLBACK_SEED_CANDIDATES = (14, 16, 18, 20, 24, 30, 40, 50, 10)
@@ -3980,6 +4001,7 @@ def _seq_inputs_for_trial(
     candidate_override: str | None = None,
     quality_exclude_before_ts: float | None = None,
     rate_exclude_before_ts: float | None = None,
+    sequential_enabled: bool = True,
 ) -> dict[str, Any]:
     """Build default-off W4 shadow inputs from trusted prior journal evidence.
 
@@ -3993,6 +4015,11 @@ def _seq_inputs_for_trial(
     that their comparator used this quality boundary; timestamps alone cannot prove it.
     The independently ratified speed boundary additionally fences the rate comparator
     and rate observations, without changing quality or alpha.
+
+    B1-07: with ``sequential_enabled=False`` (the gate's sequential path is off, as in
+    production) the journal is not folded at all. The gate ignores every journal-derived
+    input in that mode, and verdict.seq stays None, so only the candidate identity and
+    the era witnesses are returned, with empty profile/observations.
     """
     quality_exclude_before_ts = _seq_validated_cutoff(quality_exclude_before_ts)
     rate_exclude_before_ts = _seq_validated_cutoff(rate_exclude_before_ts)
@@ -4000,6 +4027,19 @@ def _seq_inputs_for_trial(
                     "quality_exclude_before_ts": quality_exclude_before_ts}
     quality_witness = {"version": 1, "quality_exclude_before_ts": quality_exclude_before_ts}
     candidate = candidate_override or _config_fingerprint(action)
+    if not sequential_enabled:
+        return {
+            "candidate": candidate,
+            "core_id": DEFAULT_EVIDENCE_CORE_ID,
+            "baseline_profile": {},
+            "baseline_task_rate": None,
+            "prior_quality_obs": [],
+            "prior_rate_obs": [],
+            "rate_era_witness": rate_witness,
+            "quality_era_witness": quality_witness,
+            "baseline_reference": None,
+            "alpha_wealth": None,
+        }
     prior_quality_obs: list[tuple[int | None, float]] = []
     prior_rate_obs: list[tuple[int | None, float]] = []
     baseline_trials: list[dict[str, bool]] = []
@@ -6262,10 +6302,11 @@ def _startup_attestation_payload() -> dict[str, Any]:
         digest.update(b"\0")
         digest.update((value or "missing").encode("utf-8"))
         digest.update(b"\0")
+    required_gate_env = _authority_gate_env()
     gate_env = {
         key: os.environ.get(key, "")
         for key in sorted(
-            set(AUTOPILOT_REQUIRED_GATE_ENV)
+            set(required_gate_env)
             | {
                 "AUTOPILOT_PLANNER_PRIMARY",
                 "AUTOPILOT_PLANNER_CRITIC",
@@ -6285,7 +6326,7 @@ def _startup_attestation_payload() -> dict[str, Any]:
     }
     missing_or_mismatch = {
         key: {"expected": expected, "actual": os.environ.get(key, "")}
-        for key, expected in AUTOPILOT_REQUIRED_GATE_ENV.items()
+        for key, expected in required_gate_env.items()
         if os.environ.get(key) != expected
     }
     try:
@@ -9117,6 +9158,1440 @@ def _record_belief_degraded_dispatch(
     )
 
 
+# ── Loop phases (LOOP-82 D1 / B1-02 Stage 1) ─────────────────────
+#
+# `_run_loop_inner` used to inline every phase of a trial in one ~3,200-line body.
+# The helpers below are its extracted seams. They live in THIS module on purpose:
+# every collaborator they call is resolved through autopilot's globals, so the
+# `monkeypatch.setattr(autopilot, ...)` seams the loop harness and the wiring tests
+# rely on keep reaching the moved code unchanged.
+
+
+@dataclasses.dataclass(frozen=True)
+class LoopHalt:
+    """A durable operator halt raised by a loop phase (B1-05).
+
+    Every in-loop halt used to repeat the same latch/log/phase/break block by hand.
+    ``_latch_operator_halt`` applies one in the order every site used: persist the
+    latch (H4 merge + pause + ``deficiency`` + ``state_updates``), log ``message`` at
+    ``level``, publish ``phase``. The loop then records ``exit_trigger`` and breaks.
+    """
+
+    deficiency: str
+    phase: str
+    message: str
+    args: tuple[Any, ...] = ()
+    level: int = logging.ERROR
+    state_updates: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    phase_fields: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+    @property
+    def exit_trigger(self) -> str:
+        return self.deficiency
+
+
+def _latch_operator_halt(
+    state: dict[str, Any],
+    phase: Any,
+    trial_counter: int,
+    halt: LoopHalt,
+) -> str:
+    """Latch ``halt`` durably, log it, publish its phase; return the loop exit trigger."""
+    _latch_daemon_halt(state, halt.deficiency, **dict(halt.state_updates))
+    log.log(halt.level, halt.message, *halt.args)
+    phase.set(halt.phase, trial_id=trial_counter, **dict(halt.phase_fields))
+    return halt.exit_trigger
+
+
+@dataclasses.dataclass
+class TrialSelection:
+    """What the selection phases hand to dispatch (B1-02 ``TrialSelection``).
+
+    Every field is defaulted, which retires the conditionally-bound locals of the
+    inline loop (``seq_gate_preflight`` only existed when no critic-repeat skip fired).
+    """
+
+    action: dict[str, Any] | None = None
+    rationale: dict[str, Any] | None = None
+    seq_fresh_eval_context: dict[str, Any] | None = None
+    seq_baseline_draw_reference: dict[str, Any] | None = None
+    seq_candidate_replay_context: dict[str, Any] | None = None
+    multitier_validation_context: dict[str, Any] | None = None
+    seq_gate_preflight: dict[str, Any] | None = None
+    seq_due_bypassed_planner: bool = False
+    critic_repeat_skip: Any | None = None
+
+    @property
+    def seq_forced(self) -> bool:
+        """True once any sequential forcer has claimed this trial."""
+        return (
+            self.seq_fresh_eval_context is not None
+            or self.seq_baseline_draw_reference is not None
+            or self.seq_candidate_replay_context is not None
+        )
+
+
+def _select_preplanner_forced(
+    *,
+    state: dict[str, Any],
+    journal: ExperimentJournal,
+    archive: ParetoArchive,
+    gate: Any,
+    lab: Any,
+    blacklist: list[dict[str, Any]],
+    trial_counter: int,
+    phase: Any,
+) -> TrialSelection:
+    """Run the forcers that may claim a trial before any planner turn is spent.
+
+    Priority order: due multitier validation, due sequential obligations, frontier
+    rerun. ``selection.action is None`` means no forcer claimed the trial.
+    """
+    selection = TrialSelection()
+    (
+        selection.action,
+        selection.rationale,
+        selection.multitier_validation_context,
+    ) = _maybe_force_multitier_due_action(
+        state=state,
+        blacklist=blacklist,
+        trial_counter=trial_counter,
+    )
+    multitier_context = selection.multitier_validation_context
+    if (
+        isinstance(multitier_context, dict)
+        and multitier_context.get("stage") == "final_t1"
+        and isinstance(multitier_context.get("seq_context"), dict)
+    ):
+        selection.seq_fresh_eval_context = {
+            "candidate": multitier_context.get("candidate"),
+            "source_trial_id": multitier_context.get("source_trial_id"),
+        }
+    if selection.action is None:
+        (
+            selection.action,
+            selection.rationale,
+            selection.seq_fresh_eval_context,
+            selection.seq_baseline_draw_reference,
+            selection.seq_candidate_replay_context,
+        ) = _maybe_force_seq_due_action(
+            state=state,
+            journal=journal,
+            tier=DEFAULT_FRONTIER_TIER,
+            blacklist=blacklist,
+            trial_counter=trial_counter,
+            enabled=gate.use_sequential,
+            lab=lab,
+        )
+    if selection.action is None:
+        preplanner_action, preplanner_rationale = _maybe_force_frontier_rerun_action(
+            {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N},
+            state,
+            journal=journal,
+            archive=archive,
+            blacklist=blacklist,
+            rationale=selection.rationale,
+            trial_counter=trial_counter,
+        )
+        if preplanner_action != {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}:
+            selection.action = preplanner_action
+            selection.rationale = preplanner_rationale or {}
+            phase.set(
+                "planner_bypassed_preemptive_gate",
+                trial_id=trial_counter,
+                gate="frontier_rerun",
+                action_type=selection.action.get("type", ""),
+            )
+    return selection
+
+
+# ── Controller prompt assembly (B1-06) ───────────────────────────
+
+# The full action vocabulary offered to the availability filter; also the fallback
+# selectable set when availability assembly fails.
+_PLANNER_KNOWN_ACTIONS: tuple[str, ...] = (
+    "seed_batch",
+    "numeric_trial",
+    "prompt_mutation",
+    "gepa_optimize",
+    "code_mutation",
+    "structural_experiment",
+    "consult_gate_probe",
+    "structural_prune",
+    "slot_compact",
+    "train_routing_models",
+    "distill_skillbank",
+    "reset_memories",
+    "deep_eval",
+    "rollback",
+    "distill_knowledge",
+)
+
+# Static journal-trust guidance. Built once at import instead of re-concatenated from
+# literals on every planner turn; the rendered prompt text is byte-identical.
+_TRUST_LOW_SIGNAL_TEXT = (
+    "WARNING: trustworthy < 5 — hypothesis-chain reasoning has low "
+    "signal. Prefer EXPLORE actions (seed_batch, structural_experiment, "
+    "tail-sampled creative actions) over EXPLOIT (rollback, "
+    "small numeric perturbations) until trustworthiness exceeds 5."
+)
+# Convergence vs corruption (2026-05-31). reproduction_confirmed trials REPRODUCE an
+# already-kept above-baseline gain: they are measurement-VALID confirmations (the
+# planner has converged on a surface), deliberately NOT counted in `corrupted`.
+_TRUST_REPRODUCTION_SUFFIX = (
+    " — these "
+    "reproduce an established above-baseline gain and are TRUSTWORTHY "
+    "confirmations (config converged on this surface), NOT noise or "
+    "corruption. Do not 'wait out a noise window' or re-run for a fresh "
+    "win; explore a NEW surface or idle cleanly."
+)
+# Attribution guard (C, 2026-05-31): every exclusion is a measurement-VALID
+# classification, NOT evidence of host noise or a broken eval tower. The planner must
+# not invent an "exogenous host-load noise window" from exclusions alone (the
+# 2026-05-31 meta-action loop did exactly that).
+_TRUST_ATTRIBUTION_GUARD_TEXT = (
+    "ATTRIBUTION GUARD: corrupted-by tags are classifications "
+    "(mad_noise=within-noise improvement; reproduction_confirmed="
+    "convergence; a commit SHA=operator code-fix invalidation; "
+    "exogenous_operator_reload=service restart). NONE of these are "
+    "evidence of host/exogenous eval-noise or a broken instrument. Do "
+    "NOT claim a host-load 'noise window' or escalate 'eval tower stuck' "
+    "unless the host-health line below shows an actual throttle/cache/load "
+    "signal; absent that, treat repeated reproduction_confirmed as "
+    "CONVERGENCE and move to a new surface."
+)
+_TRUST_HOST_NOMINAL_TEXT = (
+    "nominal (no CPU-throttle / page-cache / load signal "
+    "→ a host-noise narrative is UNSUPPORTED)"
+)
+_TRUST_HOST_UNCOLLECTED_TEXT = (
+    "host-health: not collected this turn — no positive evidence of "
+    "host noise; do not assume a noise window exists."
+)
+_BATCH_TELEMETRY_EMPTY_TEXT = (
+    "(no batch history yet — first seed_batch will use "
+    "the requested n; subsequent batches will auto-adapt)"
+)
+_BATCH_TELEMETRY_ADVICE_TEXT = (
+    "IMPORTANT: request seed_batch sizes that fit the "
+    "budget. Asking for 10 questions when the realistic "
+    "max is 3 just gets silently scaled down — better to "
+    "ask for 3 directly so you keep clean attribution."
+)
+_EXPLORATION_BLOCK_FALLBACK_TEXT = (
+    "Briefly enumerate up to 3 alternatives with one-line reject/accept "
+    "reasons before committing to your single action.\n"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class PlannerPrompt:
+    """The controller prompt plus the by-products the loop still reads (B1-06)."""
+
+    text: str
+    stagnation_signal: str
+    selectable_action_types: list[str]
+    planner_evidence_text: str
+    outcome_progress_pressure_text: str
+    vidya_kvq_context: Any
+
+
+def _prompt_section(build: Callable[[], str], fallback: str) -> str:
+    """Render one optional prompt section; a failure renders ``fallback`` instead.
+
+    ``fallback`` may reference the exception as ``{exc}``. A broken section must never
+    cost the planner turn, so the failure is folded into the prompt text.
+    """
+    try:
+        return build()
+    except Exception as exc:  # noqa: BLE001 - observe-only prompt section
+        return fallback.format(exc=exc)
+
+
+def _batch_telemetry_text() -> str:
+    """Adaptive-batch telemetry hint (recent s/question + realistic n_questions).
+
+    Lets the planner request batches that fit the budget rather than asking for 10
+    every time and getting silently scaled to 3 by ``adaptive_batch_size()``.
+    """
+    from seeding_telemetry import (
+        batch_summary as _batch_summary,
+        adaptive_batch_size as _adaptive_n,
+    )
+
+    _bs = _batch_summary()
+    _rate = _bs.get("median_s_per_q")
+    if _rate is None:
+        return _BATCH_TELEMETRY_EMPTY_TEXT
+    _budget_s = float(os.environ.get("SEEDING_BATCH_BUDGET_S", "900"))
+    _max_n_now, _max_reason = _adaptive_n(100)
+    return (
+        f"recent median: {_rate:.0f}s/question over "
+        f"{_bs['n_recent']} batches\n"
+        f"current budget: {_budget_s:.0f}s "
+        f"(SEEDING_BATCH_BUDGET_S)\n"
+        f"realistic max n_questions right now: ~{_max_n_now} "
+        f"(scaler reason: {_max_reason})\n"
+        f"recent batches: "
+        + json.dumps(_bs.get("recent", []), separators=(",", ":"))
+        + "\n"
+        + _BATCH_TELEMETRY_ADVICE_TEXT
+    )
+
+
+def _journal_trustworthiness_text(journal: ExperimentJournal) -> str:
+    """Bug-corrupted ratio, convergence count, attribution guard and host health."""
+    trust = journal.trustworthiness_score()
+    trust_lines = [
+        f"total trials: {trust['total']}",
+        f"trustworthy:  {trust['trustworthy']}",
+        f"corrupted:    {trust['corrupted']}",
+        f"ratio:        {trust['ratio']:.1%}",
+    ]
+    if trust["corrupted_by"]:
+        trust_lines.append(
+            "corrupted-by breakdown: "
+            + ", ".join(f"{sha}:{n}" for sha, n in trust["corrupted_by"].items())
+        )
+    if trust["low_signal"]:
+        trust_lines.append(_TRUST_LOW_SIGNAL_TEXT)
+    try:
+        _repro = sum(
+            1
+            for e in journal.recent(10)
+            if getattr(e, "deficiency_category", "") == "reproduction_confirmed"
+        )
+    except Exception:  # noqa: BLE001 - the count is advisory
+        _repro = 0
+    if _repro:
+        trust_lines.append(
+            f"reproduction_confirmed (convergence, last 10): {_repro}" + _TRUST_REPRODUCTION_SUFFIX
+        )
+    trust_lines.append(_TRUST_ATTRIBUTION_GUARD_TEXT)
+    try:
+        from host_health import HostHealthState  # type: ignore
+
+        _hh = HostHealthState.snapshot()
+        _throttled, _trig = _hh.is_throttled()
+        _mem_warnings = _hh.memory_residency_warnings()
+        trust_lines.append(
+            "host-health: "
+            + ("THROTTLED — " + "; ".join(_trig) if _throttled else _TRUST_HOST_NOMINAL_TEXT)
+        )
+        if _mem_warnings:
+            trust_lines.append(
+                "memory-residency: ADVISORY — "
+                + "; ".join(_mem_warnings)
+                + "; do not use drop_caches for this class of RAM"
+            )
+    except Exception:  # noqa: BLE001 - absence of host evidence is rendered explicitly
+        trust_lines.append(_TRUST_HOST_UNCOLLECTED_TEXT)
+    return "\n".join(trust_lines)
+
+
+def _hypotheses_under_test_text(journal: ExperimentJournal) -> str:
+    """The last three trustworthy trials' hypotheses and outcomes."""
+    hyps = journal.recent_hypotheses(n=3, exclude_bug_corrupted=True)
+    if not hyps:
+        return "(no recent trustworthy hypotheses)"
+    hyp_lines: list[str] = []
+    for e in hyps:
+        outcome = f"q={e.quality:.3f} sp={e.speed:.1f} → {e.pareto_status}"
+        hyp_lines.append(
+            f"#{e.trial_id} ({e.species}/{e.action_type}):\n"
+            f"  Hypothesis: {(e.hypothesis or '(none)')[:240]}\n"
+            f"  Outcome:    {outcome}"
+            + (
+                f"\n  Self-criticism: {scrub_legacy_scale_text(e.self_criticism)[:200]}"
+                if e.self_criticism
+                else ""
+            )
+        )
+    return "\n\n".join(hyp_lines)
+
+
+def _pareto_geometry_text(archive: ParetoArchive) -> str:
+    """Frontier geometry plus the optional stepping-stone and parent-utility lanes."""
+    text = _prompt_section(
+        lambda: archive.geometry_text(tier=DEFAULT_FRONTIER_TIER),
+        "(geometry unavailable: {exc})",
+    )
+    # Stepping-stone lane (intake-772 Darwin Gödel Machine): a diverse sample of
+    # dominated-but-novel configs so the planner sees exploration seeds beyond the
+    # frontier. Gated by AUTOPILOT_STEPPING_STONES (default on); "0" is the
+    # frontier-only arm of scripts/autopilot/STEPPING_STONE_ABLATION_PROTOCOL.md.
+    if os.environ.get("AUTOPILOT_STEPPING_STONES", "1") != "0":
+        try:
+            _stepping_text = archive.stepping_stones_text(tier=DEFAULT_FRONTIER_TIER, limit=8)
+            if _stepping_text:
+                text = f"{text}\n\n{_stepping_text}"
+        except Exception as _exc:  # noqa: BLE001 - observe-only lane
+            text = f"{text}\n\n(stepping-stones unavailable: {_exc})"
+    # AP-ME-2 parent utility: a COMPUTED, always-on parent-selection signal (port of
+    # aira-evo `compute_parent_utilities`), rendered unconditionally (not only under
+    # hypervolume stagnation). Gate flag follows the stepping-stones convention.
+    if os.environ.get("AUTOPILOT_PARENT_UTILITY", "1") != "0":
+        try:
+            _parent_util_text = archive.parent_utility_text(tier=DEFAULT_FRONTIER_TIER, limit=8)
+            if _parent_util_text:
+                text = f"{text}\n\n{_parent_util_text}"
+        except Exception as _exc:  # noqa: BLE001 - observe-only lane
+            text = f"{text}\n\n(parent utility unavailable: {_exc})"
+    return text
+
+
+def _build_controller_prompt(
+    *,
+    state: dict[str, Any],
+    journal: ExperimentJournal,
+    archive: ParetoArchive,
+    gate: Any,
+    seeder: Any,
+    meta: Any,
+    memory: Any,
+    lab: Any,
+    blacklist: list[dict[str, Any]],
+    strategy_store: Any,
+    memory_count: int,
+    converged: bool,
+    dry_run: bool,
+    trial_counter: int,
+    last_criticism_text: str,
+    plot_paths: list[str],
+    quality_exclude_before_ts: float | None,
+    belief_ready: Any,
+) -> PlannerPrompt | None:
+    """Assemble the controller prompt for one planner turn (B1-06).
+
+    Returns ``None`` when model signatures are unavailable: that is a deliberate
+    controller halt (logged CRITICAL here), never a crash with a partial prompt.
+    """
+    # Split controller guidance (W8): durable human policy plus the generated live
+    # system card. program.md remains historical only.
+    constitution_text = _read_guidance_file(CONSTITUTION_PATH, "constitution.md")
+    system_card_text = _render_system_card(state)
+    # B2: the full blacklist is always enforced at dispatch by check_blacklist(); the
+    # prompt view shows recent entries with reasons plus compact older patterns so the
+    # planner/critic do not unknowingly re-propose hidden hard blocks.
+    blacklist_text = _format_blacklist_for_prompt(blacklist)
+
+    # AM compaction: query slot memory so the controller can decide on compaction.
+    try:
+        slot_memory_text = _query_slot_memory() if not dry_run else "  (dry run)"
+    except Exception:  # noqa: BLE001 - advisory section
+        slot_memory_text = "  (query failed)"
+
+    # 2026-08-01: `load_model_signatures` RAISES when the descriptor artifact is
+    # unavailable instead of silently falling back to a hand-maintained table that had
+    # drifted three model generations. A REFUSAL is not a CRASH: halt deliberately so
+    # the operator gets a named artifact and a recompile command.
+    try:
+        model_sigs = load_model_signatures()
+    except ModelSignaturesUnavailableError as exc:
+        log.critical(
+            "model signatures unavailable — halting the controller rather "
+            "than planning against unknown models: %s",
+            exc,
+        )
+        return None
+    model_signatures_text = format_model_signatures(model_sigs)
+
+    batch_telemetry_text = _prompt_section(
+        _batch_telemetry_text, "(telemetry unavailable: {exc})"
+    )
+    # 2026-05-23 planner enrichment: pareto geometry, journal trustworthiness,
+    # hypotheses under test, structured insights, stagnation-gated exploration block.
+    journal_trustworthiness_text = _prompt_section(
+        lambda: _journal_trustworthiness_text(journal),
+        "(trustworthiness unavailable: {exc})",
+    )
+    hypotheses_text = _prompt_section(
+        lambda: _hypotheses_under_test_text(journal),
+        "(hypothesis chain unavailable: {exc})",
+    )
+    insights_structured_text = _prompt_section(
+        lambda: journal.insights_structured_text(
+            n=PLANNER_STRUCTURED_INSIGHTS_LIMIT,
+            exclude_bug_corrupted=True,
+        ),
+        "(structured insights unavailable: {exc})",
+    )
+    pareto_geometry_text = _pareto_geometry_text(archive)
+    planner_evidence_text = _prompt_section(
+        lambda: format_planner_evidence_section(
+            (asdict(entry) for entry in journal.entries_with_supersessions()),
+            exclude_before_ts=quality_exclude_before_ts,
+        ),
+        "(planner evidence unavailable: {exc})",
+    )
+    w8_replay_pressure_active = _w8_replay_pressure_active(planner_evidence_text)
+
+    _refresh_planner_convention_bindings(
+        strategy_store,
+        journal,
+        reason=f"planner_turn:{trial_counter}",
+    )
+
+    known_actions = list(_PLANNER_KNOWN_ACTIONS)
+    try:
+        (
+            action_availability_text,
+            viable_tail_actions,
+            selectable_action_types,
+        ) = _build_action_availability(
+            journal=journal,
+            known_actions=known_actions,
+            memory_count=memory_count,
+            converged=converged,
+            slot_memory_text=slot_memory_text,
+            blacklist=blacklist,
+            suppressed_numeric_surfaces=_PLANNER_SUPPRESSED_NUMERIC_SURFACES,
+            w8_replay_pressure_text=planner_evidence_text,
+        )
+        exploration_block, stagnation_signal = _build_exploration_block(
+            journal=journal,
+            archive=archive,
+            known_actions=viable_tail_actions,
+        )
+    except Exception as _exc:  # noqa: BLE001 - degrade to the full vocabulary
+        exploration_block = (
+            _EXPLORATION_BLOCK_FALLBACK_TEXT + f"(exploration-block assembly failed: {_exc})"
+        )
+        action_availability_text = "(action availability unavailable)"
+        selectable_action_types = known_actions
+        stagnation_signal = "unknown"
+
+    planner_strategy_hints_text = _build_planner_strategy_hints(strategy_store, journal)
+    higher_tier_pressure_text = _build_higher_tier_planner_pressure(
+        archive,
+        gate,
+        w8_candidate_generation_active=w8_replay_pressure_active,
+    )
+    eval_coverage_pressure_text = _build_eval_coverage_pressure(
+        journal,
+        w8_candidate_generation_active=w8_replay_pressure_active,
+    )
+    outcome_progress_pressure_text = _build_outcome_progress_pressure()
+
+    vidya_kvq_context = _build_vidya_kvq_context()
+    prompt = (
+        CONTROLLER_PROMPT_TEMPLATE.format(
+            constitution=constitution_text,
+            system_card=system_card_text,
+            pareto_summary=archive.summary_text(tier=DEFAULT_FRONTIER_TIER),
+            pareto_geometry=pareto_geometry_text,
+            planner_evidence=planner_evidence_text,
+            journal_trustworthiness=journal_trustworthiness_text,
+            hypotheses_under_test=hypotheses_text,
+            journal_summary=journal.summary_text(PLANNER_JOURNAL_SUMMARY_LIMIT),
+            seeder_status=json.dumps(seeder.convergence_status(), indent=2),
+            batch_telemetry=batch_telemetry_text,
+            species_effectiveness=json.dumps(journal.species_effectiveness(), indent=2),
+            health_status="OK" if not dry_run else "dry_run",
+            memory_count=memory_count,
+            converged=converged,
+            slot_memory=slot_memory_text,
+            action_availability=action_availability_text,
+            available_action_schemas=_format_available_action_schemas(selectable_action_types),
+            model_gate_advisory=_build_model_gate_advisory(),
+            higher_tier_pressure=higher_tier_pressure_text,
+            eval_coverage_pressure=eval_coverage_pressure_text,
+            outcome_progress_pressure=outcome_progress_pressure_text,
+            planner_strategy_hints=planner_strategy_hints_text,
+            repo_readiness_advisory=_build_repo_readiness_advisory(),
+            budget=json.dumps(meta.budget.as_dict(), indent=2),
+            suite_quality_trends=_format_suite_trends(journal.suite_quality_trend(10)),
+            insights_structured=insights_structured_text,
+            stagnation_signal=stagnation_signal,
+            exploration_block=exploration_block,
+            short_term_memory=memory.refresh_from_journal(journal),  # W5 generated STM
+            prior_planner_decisions=_build_prior_planner_decision_digest(),
+            last_criticism=last_criticism_text,  # AP-23
+            model_signatures=model_signatures_text,
+            blacklist_text=blacklist_text,
+            operator_outbox_feedback=_build_operator_outbox_feedback(),
+            operator_hypotheses_block=_build_operator_hypotheses_block(blacklist),
+            vidya_settled_ground_block=_build_vidya_settled_ground_block(),
+            vidya_kvq_evidence_block=_loop_beliefs.reconcile_kvq_text(
+                vidya_kvq_context, belief_ready
+            ),
+            vidya_loop_beliefs_block=_loop_beliefs.render_prompt_block(belief_ready),
+            feature_flags_block=_build_feature_flags_block(
+                lab,
+                denylisted_flags=_PLANNER_DENYLISTED_FEATURE_FLAGS,
+            ),
+            last_invalid_feedback=(
+                _build_last_invalid_feedback(state)
+                + _build_rejected_config_feedback(journal)  # AP-53
+            ),
+            plot_paths="\n".join(f"  - {p}" for p in plot_paths) or "  (none yet)",
+        )
+        + peaf.peaf_prompt_addendum()
+    )
+    return PlannerPrompt(
+        text=prompt,
+        stagnation_signal=stagnation_signal,
+        selectable_action_types=selectable_action_types,
+        planner_evidence_text=planner_evidence_text,
+        outcome_progress_pressure_text=outcome_progress_pressure_text,
+        vidya_kvq_context=vidya_kvq_context,
+    )
+
+
+# ── Post-planner selection policy ────────────────────────────────
+
+
+def _fallback_when_no_action(
+    state: dict[str, Any],
+    planner_decision: Any,
+    trial_counter: int,
+) -> tuple[dict[str, Any] | None, LoopHalt | None]:
+    """Choose an action when selection produced none, or halt for the operator."""
+    if getattr(planner_decision, "providers_unavailable", False):
+        # BOTH planner models are offline. Don't loop a model-free seed_batch silently
+        # and don't route through the LLM-critic gate (also offline). Pick a
+        # DETERMINISTIC, statistically-grounded Optuna numeric_trial if the numeric-swarm
+        # surfaces are available; otherwise pause. (cross-model failover, 2026-06-12)
+        _det_surface = None
+        try:
+            from species.numeric_swarm import SURFACES as _NS_SURFACES
+
+            if _NS_SURFACES:
+                _surface_names = sorted(_NS_SURFACES.keys())
+                _det_surface = (
+                    "memrl_retrieval" if "memrl_retrieval" in _NS_SURFACES else _surface_names[0]
+                )
+        except Exception:  # noqa: BLE001 - no surfaces means no deterministic fallback
+            _det_surface = None
+        if _det_surface is None:
+            return None, LoopHalt(
+                deficiency="planners_offline_no_deterministic_fallback",
+                phase="planners_offline_halt",
+                message=(
+                    "Both planner models offline and no deterministic fallback "
+                    "available — pausing for operator."
+                ),
+            )
+        # numeric_trial without "params" → Optuna fills them at execution (trial 969
+        # ran exactly this shape; the dispatch path handles it).
+        log.warning(
+            "Both planner models offline → deterministic Optuna "
+            "numeric_trial fallback (surface=%s)",
+            _det_surface,
+        )
+        return {"type": "numeric_trial", "surface": _det_surface}, None
+    if getattr(planner_decision, "deterministic_block_reason", ""):
+        block_reason = planner_decision.deterministic_block_reason
+        decision, consecutive_blocks = _planner_deterministic_block_decision(
+            state, planner_decision
+        )
+        if decision == "halt":
+            # A RUN of these is a genuinely stuck planner — mirror the critic-reject-loop
+            # breaker.
+            return None, LoopHalt(
+                deficiency="planner_deterministic_guard",
+                phase="planner_deterministic_guard_halt",
+                message=(
+                    "Planner action blocked deterministically %d consecutive times "
+                    "— pausing for operator review. Last reason: %s"
+                ),
+                args=(consecutive_blocks, block_reason),
+            )
+        save_state(state, merge_control=True)
+        log.warning(
+            "Planner action blocked deterministically (%d/%d consecutive): %s "
+            "— substituting seed_batch and continuing. The rejected draft still "
+            "feeds invalid-action feedback, so the planner learns from it.",
+            consecutive_blocks,
+            MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS,
+            block_reason,
+        )
+        return {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}, None
+    log.warning("No action proposed, defaulting to seed_batch")
+    return {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}, None
+
+
+def _apply_post_planner_policies(
+    selection: TrialSelection,
+    *,
+    state: dict[str, Any],
+    journal: ExperimentJournal,
+    archive: ParetoArchive,
+    gate: Any,
+    blacklist: list[dict[str, Any]],
+    memory_count: int,
+    trial_counter: int,
+    planner_evidence_text: str,
+    outcome_progress_pressure_text: str,
+    phase: Any,
+) -> LoopHalt | None:
+    """Apply the steering forcers and the seq-gate preflight to a selected action.
+
+    Mutates ``selection`` in place; returns a ``LoopHalt`` when the seq-gate preflight
+    blocks dispatch.
+
+    B1-10: the three sequential forcers already ran before the planner turn with the
+    same state, journal and (only-growing) blacklist and declined, so re-running all
+    three here could not change the outcome. Only the AP-55 seed-rerun baseline draw
+    can: it fingerprints the live serving regime, which may change during a planner
+    turn of up to 600 s. It is re-checked when AP-55 forcing is armed.
+    """
+    action, rationale = selection.action, selection.rationale
+    if not selection.seq_due_bypassed_planner:
+        selection.critic_repeat_skip = _critic_rejected_signature_skip(action, state)
+
+    if not selection.seq_due_bypassed_planner and selection.critic_repeat_skip is None:
+        # Meta actions are allowed as occasional bookkeeping, but a repeated metric-free
+        # action means the planner is avoiding the experiment loop.
+        action, rationale = _force_metric_action_after_meta(action, state, rationale, blacklist)
+        # Experiment quota: once memory is large, cap consecutive passive (seed/distill)
+        # actions so the planner cannot rationalize no-op work forever.
+        action, rationale = _enforce_experiment_quota(
+            action, state, memory_count, rationale, trial_counter, blacklist
+        )
+        if _ap55_seed_rerun_forcing_enabled():
+            action, rationale, selection.seq_baseline_draw_reference = (
+                _maybe_force_seq_baseline_draw(
+                    action,
+                    state=state,
+                    journal=journal,
+                    tier=DEFAULT_FRONTIER_TIER,
+                    blacklist=blacklist,
+                    rationale=rationale,
+                    trial_counter=trial_counter,
+                    enabled=gate.use_sequential,
+                )
+            )
+        if not selection.seq_forced:
+            action, rationale = _replace_w8_candidate_generation_deferral(
+                action,
+                blacklist,
+                rationale,
+                trial_counter=trial_counter,
+                w8_replay_pressure_text=planner_evidence_text,
+            )
+            action, rationale = _maybe_force_higher_tier_probe(
+                action,
+                state,
+                journal=journal,
+                archive=archive,
+                blacklist=blacklist,
+                rationale=rationale,
+                trial_counter=trial_counter,
+                w8_replay_pressure_text=planner_evidence_text,
+                outcome_progress_pressure_text=outcome_progress_pressure_text,
+            )
+            action, rationale = _maybe_force_outcome_progress_action(
+                action,
+                state,
+                blacklist=blacklist,
+                rationale=rationale,
+                trial_counter=trial_counter,
+                outcome_progress_pressure_text=outcome_progress_pressure_text,
+            )
+
+    halt: LoopHalt | None = None
+    if selection.critic_repeat_skip is None:
+        action, rationale = _maybe_force_frontier_rerun_action(
+            action,
+            state,
+            journal=journal,
+            archive=archive,
+            blacklist=blacklist,
+            rationale=rationale,
+            trial_counter=trial_counter,
+        )
+        action, rationale, seq_gate_preflight = _maybe_defer_seq_unreachable_candidate_action(
+            action,
+            state=state,
+            journal=journal,
+            blacklist=blacklist,
+            rationale=rationale,
+            trial_counter=trial_counter,
+            tier=DEFAULT_FRONTIER_TIER,
+            enabled=gate.use_sequential,
+        )
+        selection.seq_gate_preflight = seq_gate_preflight
+        if seq_gate_preflight is not None:
+            selection.seq_fresh_eval_context = None
+            selection.seq_candidate_replay_context = None
+            phase.set(
+                "seq_gate_preflight",
+                trial_id=trial_counter,
+                action_type=action.get("type", ""),
+                seq_gate_preflight_status=seq_gate_preflight.get("status"),
+                seq_gate_preflight_reason=seq_gate_preflight.get("reason"),
+            )
+            seq_gate_block_reason = _seq_gate_preflight_dispatch_block_reason(seq_gate_preflight)
+            if seq_gate_block_reason:
+                halt = LoopHalt(
+                    deficiency="seq_gate_preflight_blocked",
+                    phase="seq_gate_preflight_halt",
+                    message="Seq gate preflight blocked trial %d before dispatch (%s): %s",
+                    args=(
+                        trial_counter,
+                        seq_gate_block_reason,
+                        json.dumps(seq_gate_preflight, default=str),
+                    ),
+                    state_updates={
+                        "last_invalid_action": seq_gate_preflight.get("original_action", action),
+                        "last_invalid_reason": seq_gate_block_reason,
+                        "last_invalid_status": "seq_gate_preflight_blocked",
+                    },
+                    phase_fields={
+                        "seq_gate_preflight_status": seq_gate_preflight.get("status"),
+                        "seq_gate_preflight_reason": seq_gate_preflight.get("reason"),
+                    },
+                )
+    selection.action, selection.rationale = action, rationale
+    return halt
+
+
+# ── Non-metric outcomes (meta no-ops and skips) ──────────────────
+
+
+@dataclasses.dataclass
+class NonMetricOutcome:
+    """Loop state after a trial that produced no metrics."""
+
+    trial_counter: int
+    blacklist: list[dict[str, Any]]
+    halt: LoopHalt | None = None
+
+
+def _handle_non_metric_outcome(
+    *,
+    state: dict[str, Any],
+    journal: ExperimentJournal,
+    action: dict[str, Any],
+    eval_result: Any,
+    species_name: str,
+    memory_count: int,
+    rationale: dict[str, Any] | None,
+    trial_counter: int,
+    blacklist: list[dict[str, Any]],
+    phase: Any,
+) -> NonMetricOutcome:
+    """Account for a meta no-op or a non-executing (skipped/invalid) action.
+
+    The caller ``continue``s afterwards, or latches ``outcome.halt`` and breaks.
+    """
+    action_type = action.get("type", "")
+    if eval_result is None and action_type in META_NOOP_ACTIONS:
+        # Meta/housekeeping action: it executed its effect but collected no metrics,
+        # so it is NOT an independent trial — do not consume a trial number. Track
+        # consecutive meta actions so a stuck planner that only emits no-ops
+        # (gate-lock symptom) halts loudly instead of spinning the counter forever.
+        meta_streak = int(state.get("consecutive_meta_actions", 0)) + 1
+        state["consecutive_meta_actions"] = meta_streak
+        state["in_flight_trial"] = None
+        save_state(state, merge_control=True)
+        log.info(
+            "Meta action '%s' executed (no eval, no metrics) — not counted "
+            "as a trial (consecutive meta=%d, trial stays at %d)",
+            action_type,
+            meta_streak,
+            trial_counter,
+        )
+        if meta_streak < MAX_CONSECUTIVE_META:
+            return NonMetricOutcome(trial_counter, blacklist)
+        # Durable, terminal-until-operator-resume halt. A plain `break` let an external
+        # supervisor restart straight back into the same gate-locked state
+        # (consecutive_meta_actions persisted on disk), re-halting on meta action #1
+        # (2026-05-31). The durable pause latch makes the next launch idle until the
+        # operator resumes.
+        halt_record = _classify_meta_halt_record(journal)
+        halt_reason = halt_record.reason.value
+        if halt_reason == "converged":
+            level = logging.WARNING
+            message = (
+                "Planner emitted %d consecutive metric-free meta actions; "
+                "recent metric trials are reproduction-confirmed — the planner "
+                "has CONVERGED on the current surface (benign, not a malfunction "
+                "and not instrument noise). Pausing cleanly; resume after "
+                "pointing it at a NEW surface."
+            )
+        else:
+            level = logging.ERROR
+            message = (
+                "Planner emitted %d consecutive metric-free meta actions "
+                "without running a single trial — pausing for operator review "
+                "(likely a gate-lock or stuck planner)."
+            )
+        return NonMetricOutcome(
+            trial_counter,
+            blacklist,
+            LoopHalt(
+                deficiency="meta_action_loop",
+                phase="meta_loop_halt",
+                message=message,
+                args=(meta_streak,),
+                level=level,
+                state_updates={
+                    "_meta_halt_reason": halt_reason,
+                    "_meta_halt_record": {
+                        **halt_record.to_dict(),
+                        "trial_id": trial_counter,
+                        "meta_streak": meta_streak,
+                    },
+                },
+                phase_fields={
+                    "meta_streak": meta_streak,
+                    "halt_reason": halt_reason,
+                    "halt_record": halt_record.to_dict(),
+                },
+            ),
+        )
+
+    # Non-executing action (invalid flags / AP-9 scope / dirty-tree fence / unknown
+    # type / handler no-op). It leaves durable residue: the reason is journaled,
+    # fingerprinted, counted, fed back to the next planner prompt, blacklisted on
+    # repeat, and circuit-broken on a run (the graph_router deadlock re-sampled an
+    # impossible action 119× when the reason was discarded).
+    if isinstance(eval_result, SkipOutcome):
+        skip_status = eval_result.status
+        skip_reason = eval_result.reason
+        skip_bug_corrupted_by = getattr(eval_result, "bug_corrupted_by", "") or ""
+        skip_bug_corrupted_reason = getattr(eval_result, "bug_corrupted_reason", "") or ""
+    else:
+        skip_status = "skipped"
+        skip_reason = f"{action_type} returned no eval result (handler no-op)"
+        skip_bug_corrupted_by = ""
+        skip_bug_corrupted_reason = ""
+
+    sig = _action_signature(action)
+    sig_counts = state.setdefault("invalid_signature_counts", {})
+    if skip_bug_corrupted_by:
+        sig_seen = int(sig_counts.get(sig, 0))
+        skip_streak = int(state.get("consecutive_skip_actions", 0))
+    else:
+        sig_counts[sig] = int(sig_counts.get(sig, 0)) + 1
+        sig_seen = sig_counts[sig]
+        skip_streak = int(state.get("consecutive_skip_actions", 0)) + 1
+        state["consecutive_skip_actions"] = skip_streak
+        state["last_invalid_action"] = action
+        state["last_invalid_reason"] = skip_reason
+        state["last_invalid_status"] = skip_status
+
+    try:
+        _record_skip_trial(
+            journal,
+            trial_counter,
+            action,
+            species_name,
+            skip_status,
+            skip_reason,
+            memory_count,
+            bug_corrupted_by=skip_bug_corrupted_by,
+            bug_corrupted_reason=skip_bug_corrupted_reason,
+            run_manifest=_in_flight_run_manifest(state, trial_counter),  # AP-63(a)
+            lh_annotations=getattr(eval_result, "lh_annotations", None),  # AP-LH-DISTILL
+            rationale=rationale,
+        )
+    except Exception:
+        log.error(
+            "skip-trial journal write failed for trial %d; preserving in-flight "
+            "marker for startup recovery",
+            trial_counter,
+            exc_info=True,
+        )
+        raise
+
+    if skip_bug_corrupted_by:
+        log.warning(
+            "Trial %d %s (%s): %s [bug_corrupted_by=%s; not counted "
+            "against planner signature pressure]",
+            trial_counter,
+            skip_status,
+            action_type,
+            skip_reason,
+            skip_bug_corrupted_by,
+        )
+    else:
+        log.warning(
+            "Trial %d %s (%s): %s [signature seen %d×, consecutive skips=%d]",
+            trial_counter,
+            skip_status,
+            action_type,
+            skip_reason,
+            sig_seen,
+            skip_streak,
+        )
+    phase.set(
+        "dispatch_skip",
+        trial_id=trial_counter,
+        action_type=action_type,
+        skip_status=skip_status,
+    )
+
+    # Auto-blacklist a repeated INVALID signature (stable validator reason → safe to
+    # pattern-match). "skipped" outcomes are NOT blacklisted: their coarse pattern
+    # would over-match (one scope-violating numeric_trial would ban all of them).
+    if (
+        not skip_bug_corrupted_by
+        and skip_status == "invalid"
+        and sig_seen >= INVALID_SIGNATURE_BLACKLIST_THRESHOLD
+    ):
+        append_blacklist(
+            action,
+            trial_counter,
+            f"Auto-blacklisted: {sig_seen}× invalid — {skip_reason[:80]}",
+            reason_class="invalid_repeat",
+        )
+        blacklist = load_blacklist()
+
+    trial_counter += 1
+    state["trial_counter"] = trial_counter
+    state["in_flight_trial"] = None
+    save_state(state, merge_control=True)
+
+    # Hard circuit-breaker mirroring MAX_CONSECUTIVE_META: a run of non-executing
+    # actions means a stuck planner / impossible action space. Latch paused=True so a
+    # supervisor restart cannot re-enter the loop.
+    if not skip_bug_corrupted_by and skip_streak >= MAX_CONSECUTIVE_SKIP:
+        return NonMetricOutcome(
+            trial_counter,
+            blacklist,
+            LoopHalt(
+                deficiency="skip_action_loop",
+                phase="skip_loop_halt",
+                message=(
+                    "Planner emitted %d consecutive non-executing actions "
+                    "(last: %s — %s); pausing for operator review (stuck planner "
+                    "or impossible action space)."
+                ),
+                args=(skip_streak, action_type, skip_reason),
+                phase_fields={"skip_streak": skip_streak},
+            ),
+        )
+    return NonMetricOutcome(trial_counter, blacklist)
+
+
+# ── Safety gate ──────────────────────────────────────────────────
+
+
+@dataclasses.dataclass
+class GateOutcome:
+    """Safety-gate result plus the handles a rollback restore may have replaced."""
+
+    verdict: Any
+    failure_analysis: str
+    seq_inputs: dict[str, Any] | None
+    seq_finalized: bool | None
+    blacklist: list[dict[str, Any]]
+    memory: Any
+    strategy_store: Any
+
+
+def _run_safety_gate(
+    *,
+    state: dict[str, Any],
+    gate: Any,
+    swarm: Any,
+    lab: Any,
+    journal: ExperimentJournal,
+    eval_result: Any,
+    action: dict[str, Any],
+    trial_counter: int,
+    seq_fresh_eval_context: dict[str, Any] | None,
+    quality_exclude_before_ts: float | None,
+    rate_exclude_before_ts: float | None,
+    has_exo_unrecovered: bool,
+    blacklist: list[dict[str, Any]],
+    memory: Any,
+    strategy_store: Any,
+) -> GateOutcome:
+    """Run the main-loop safety gate (or the exogenous-reload bypass) for one trial."""
+    seq_finalized: bool | None = False
+    seq_inputs: dict[str, Any] | None = None
+    if has_exo_unrecovered:
+        # Bypass safety gate + archive update. The trial is journaled as a
+        # bug-corrupted placeholder for audit; the planner's trustworthiness gate
+        # excludes it from learning surfaces.
+        from safety_gate import SafetyVerdict  # type: ignore
+
+        verdict = SafetyVerdict(passed=True)
+        failure_analysis = (
+            f"Excluded: unrecovered operator/service reload during trial "
+            f"({eval_result.n_exogenous_unrecovered}/{eval_result.n_questions} "
+            f"questions affected)"
+        )
+        finalize_numeric_trial(state, swarm, eval_result, verdict, gate, excluded=True)
+        log.warning(
+            "Trial %d skipped safety gate + archive: %s",
+            trial_counter,
+            failure_analysis,
+        )
+        return GateOutcome(
+            verdict, failure_analysis, seq_inputs, seq_finalized, blacklist, memory, strategy_store
+        )
+
+    try:
+        seq_inputs = _seq_inputs_for_trial(
+            journal=journal,
+            action=action,
+            tier=eval_result.tier,
+            candidate_override=(
+                str(seq_fresh_eval_context.get("candidate")) if seq_fresh_eval_context else None
+            ),
+            quality_exclude_before_ts=quality_exclude_before_ts,
+            rate_exclude_before_ts=rate_exclude_before_ts,
+            # B1-07: the gate ignores every journal-derived seq input when the
+            # sequential path is off, so skip the full journal fold in that mode.
+            sequential_enabled=bool(getattr(gate, "use_sequential", True)),
+        )
+    except Exception:
+        trial_info = state.pop("_current_optuna_trial", None)
+        if trial_info:
+            swarm.mark_failed(
+                trial_info["surface"], trial_info["trial_number"], "safety gate inputs unavailable"
+            )
+        raise
+    try:
+        seq_may_be_fresh = _seq_prepare_cached_verdict(eval_result, seq_inputs)
+        verdict, numeric_observation = run_numeric_gate_check(
+            state,
+            gate,
+            eval_result,
+            question_results=list(getattr(eval_result, "question_results", []) or []),
+            # SEQ-B: paired with the incumbent comparator built in `_seq_inputs_for_trial`.
+            # NOT `task_rate_qph_from` — that divides the decision-partition question
+            # count by the full batch's wall clock.
+            task_rate=seq_task_rate_qph_from(eval_result),
+            baseline_profile=seq_inputs["baseline_profile"],
+            baseline_task_rate=seq_inputs["baseline_task_rate"],
+            prior_quality_obs=seq_inputs["prior_quality_obs"],
+            prior_rate_obs=seq_inputs["prior_rate_obs"],
+            candidate=seq_inputs["candidate"],
+            core_id=seq_inputs["core_id"],
+        )
+        if seq_may_be_fresh:
+            _seq_attach_rate_era_witness(verdict, seq_inputs)
+    except Exception as exc:  # noqa: BLE001 - SEQ-3b: seq inputs must never crash the loop
+        # SEQ-3b: mirror the actions.py action-gate fallback (_action_gate_check). A
+        # corrupt journal-derived seq input must fail THIS trial safely, not tear down
+        # the loop. Fall back to the legacy (non-sequential) gate check: verdict.seq is
+        # None => seq_confirmed=None downstream (conservative: no baseline ratchet).
+        log.warning(
+            "Main-loop safety gate fell back to legacy check "
+            "(sequential inputs raised %s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        try:
+            verdict, numeric_observation = run_numeric_gate_check(state, gate, eval_result)
+        except Exception:
+            trial_info = state.pop("_current_optuna_trial", None)
+            if trial_info:
+                swarm.mark_failed(
+                    trial_info["surface"],
+                    trial_info["trial_number"],
+                    "safety gate failed before producing a verdict",
+                )
+            raise
+    finalize_numeric_trial(state, swarm, eval_result, verdict, gate, observation=numeric_observation)
+    if isinstance(getattr(verdict, "seq", None), dict):
+        verdict.seq["alpha_wealth"] = seq_inputs.get("alpha_wealth")
+    seq_finalized = _annotate_seq_promotion_finalization(
+        verdict.seq,
+        baseline_reference=seq_inputs.get("baseline_reference"),
+        is_fresh_eval=seq_fresh_eval_context is not None,
+        fresh_eval_context=seq_fresh_eval_context,
+    )
+    if verdict.seq is not None and verdict.seq.get("baseline_reference_state") == "stale-reference":
+        verdict.categories.append("seq_stale_reference")
+    failure_analysis = gate.analyze_failure(eval_result, verdict)
+    if not verdict:
+        log.warning("Safety violations: %s", "; ".join(verdict.violations))
+        if gate.should_rollback():
+            log.error("Consecutive failure limit reached, rolling back")
+            state["_dispatch_deficiency"] = "consecutive_failures"  # AP-14
+            # B2: Auto-append failing config to blacklist
+            append_blacklist(
+                action,
+                trial_counter,
+                f"Auto-blacklisted: 3 consecutive failures ending at trial {trial_counter}",
+                reason_class="safety_failure",
+            )
+            blacklist = load_blacklist()  # Reload after append
+            if strategy_store is not None:
+                try:
+                    strategy_store.close()
+                except Exception as exc:
+                    log.warning("StrategyStore close before rollback restore failed: %s", exc)
+            restore_result = lab.restore_checkpoint()
+            memory = ShortTermMemory()
+            try:
+                strategy_store = StrategyStore()
+                _install_planner_convention_bindings(strategy_store, journal)
+            except Exception as exc:
+                strategy_store = None
+                log.warning("StrategyStore reload after rollback restore failed: %s", exc)
+            log.info(
+                "Rollback restore complete; AP-22 and StrategyStore handles reloaded: %s",
+                restore_result,
+            )
+            gate.reset_failures()
+    return GateOutcome(
+        verdict, failure_analysis, seq_inputs, seq_finalized, blacklist, memory, strategy_store
+    )
+
+
+# ── Archive admission and baseline promotion (B1-12) ─────────────
+
+
+def _seq_confirmed_from_verdict(verdict: Any) -> bool | None:
+    """The seq finalization flag ``update_baseline`` takes (None when seq did not run)."""
+    seq = getattr(verdict, "seq", None)
+    return bool(seq.get("baseline_promotion_finalized")) if seq is not None else None
+
+
+def _stage_multitier_if_eligible(
+    state: dict[str, Any],
+    *,
+    gate: Any,
+    action: dict[str, Any],
+    eval_result: Any,
+    verdict: Any,
+    pareto_status: str,
+    served_content: dict[str, Any] | None,
+    trial_counter: int,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Start binding T2/T3 validation for an eligible T1 candidate.
+
+    Returns ``(eligible, eligibility_reason, pending)``; ``pending`` is the started
+    validation record, or None when the candidate was not eligible.
+    """
+    eligible, eligibility_reason = _multitier_candidate_is_eligible(
+        state=state,
+        gate=gate,
+        action=action,
+        eval_result=eval_result,
+        verdict=verdict,
+        pareto_status=pareto_status,
+        served_content=served_content,
+    )
+    if not eligible:
+        return False, eligibility_reason, None
+    pending = _start_multitier_validation(
+        state,
+        action=action,
+        eval_result=eval_result,
+        verdict=verdict,
+        trial_counter=trial_counter,
+        served_content=served_content,
+    )
+    return True, eligibility_reason, pending
+
+
+# ── Trial journal entry ──────────────────────────────────────────
+
+
+def _hypothesis_for_action(action: dict[str, Any]) -> str:
+    """The action's stated hypothesis, or the AP-15 per-type fallback."""
+    hypothesis = action.get("description", "")
+    if hypothesis:
+        return hypothesis
+    action_type = action.get("type", "")
+    if action_type == "seed_batch":
+        return f"Seed {action.get('n_questions', 10)} questions across {action.get('suites', 'all')}"
+    if action_type == "numeric_trial":
+        return f"Optimize {action.get('surface', 'unknown')} surface"
+    if action_type == "structural_experiment":
+        return f"Toggle flags: {action.get('flags', {})}"
+    if action_type == "consult_gate_probe":
+        return "Probe targeted review-before-commit consult gate"
+    if action_type in ("train_routing_models", "distill_skillbank", "rollback"):
+        return action_type.replace("_", " ").title()
+    return hypothesis
+
+
+def _expected_mechanism_for_action(action: dict[str, Any]) -> str:
+    return action.get("mutation", "") or action.get("surface", "") or action.get("type", "")
+
+
+def _config_diff(prev_cfg: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Keys whose value changed between a parent config and this trial's config."""
+    diff: dict[str, Any] = {}
+    for key in set(list(prev_cfg.keys()) + list(cfg.keys())):
+        old_val = prev_cfg.get(key)
+        new_val = cfg.get(key)
+        if old_val != new_val:
+            diff[key] = {"old": old_val, "new": new_val}
+    return diff
+
+
+def _bsv_observe_payload(
+    *,
+    state: dict[str, Any],
+    eval_result: Any,
+    species_name: str,
+    trial_counter: int,
+    action: dict[str, Any],
+    parent_trial_id: int | None,
+    pareto_status: str,
+    verdict: Any,
+) -> dict[str, Any]:
+    """J11/BSV-2/BSV-3 observe-only behavior-signature differential.
+
+    Flag-gated (AUTOPILOT_BSV_OBSERVE=1), default OFF. Runs after SafetyGate and
+    ParetoArchive so it CANNOT affect trial acceptance, Pareto promotion, routing,
+    blacklists, or baseline mutation. The optional BSV-3 conflict policy governs only
+    the BSV ledger / incumbent diagnostic state.
+    """
+    bsv_payload: dict = {}
+    if os.environ.get("AUTOPILOT_BSV_OBSERVE") != "1":
+        return bsv_payload
+    try:
+        from bsv_observe import (  # type: ignore
+            build_conflict_report,
+            build_mutation_dependency_entry,
+            compute_bsv_observe_payload,
+        )
+
+        incumbent_signature = state.get("bsv_incumbent_signature")
+        bsv_payload = compute_bsv_observe_payload(
+            eval_result,
+            species_name=species_name,
+            trial_id=trial_counter,
+            archive_member_id=f"trial:{trial_counter}",
+            incumbent_signature=incumbent_signature,
+            incumbent_archive_member_id=state.get("bsv_incumbent_archive_member_id"),
+        )
+        # Incumbent = last frontier entry that ALSO PASSED the SafetyGate. archive.update
+        # runs even on gate-FAILED trials, so frontier alone could promote a failed
+        # trial's signature as the incumbent (finding #1).
+        if pareto_status == "frontier" and verdict:
+            archive_member_id = bsv_payload.get("archive_member_id")
+            signature = bsv_payload.get("signature")
+            dependency_entry = build_mutation_dependency_entry(
+                trial_id=trial_counter,
+                action=action,
+                parent_trial=parent_trial_id,
+                bsv_payload=bsv_payload,
+                incumbent_signature=incumbent_signature,
+                pareto_status=pareto_status,
+            )
+            existing_ledger = state.get("bsv_mutation_dependency_ledger", [])
+            if not isinstance(existing_ledger, list):
+                existing_ledger = []
+            conflict_report = build_conflict_report(dependency_entry, existing_ledger)
+            bsv_payload["mutation_dependency"] = dependency_entry
+            bsv_payload["conflict_report"] = conflict_report
+            conflict_policy = _bsv3_conflict_policy_decision(conflict_report)
+            if conflict_policy["enabled"]:
+                bsv_payload["conflict_policy"] = conflict_policy
+            if conflict_report.get("severity") in {"watch", "blocking"}:
+                log.warning(
+                    "BSV-3 conflict review signal for trial %d: severity=%s conflicts=%s",
+                    trial_counter,
+                    conflict_report.get("severity"),
+                    conflict_report.get("conflict_count"),
+                )
+            if conflict_policy["ledger_update_allowed"]:
+                state["bsv_mutation_dependency_ledger"] = [
+                    *existing_ledger[-499:],
+                    dependency_entry,
+                ]
+                state["bsv_incumbent_signature"] = signature
+                state["bsv_incumbent_archive_member_id"] = archive_member_id
+                if archive_member_id and signature:
+                    archive_signatures = state.setdefault("bsv_archive_signatures", {})
+                    archive_signatures[archive_member_id] = {
+                        "trial_id": trial_counter,
+                        "signature_hash": bsv_payload.get("signature_hash"),
+                        "signature_confidence": bsv_payload.get("signature_confidence"),
+                        "severity_vs_previous_incumbent": bsv_payload.get("severity"),
+                        "reasons": list(bsv_payload.get("reasons") or [])[:8],
+                        "conflict_severity": (bsv_payload.get("conflict_report") or {}).get(
+                            "severity"
+                        ),
+                        "conflict_count": (bsv_payload.get("conflict_report") or {}).get(
+                            "conflict_count"
+                        ),
+                        "signature": signature,
+                    }
+            else:
+                log.warning(
+                    "BSV-3 conflict policy withheld ledger/incumbent update "
+                    "for trial %d: policy=%s severity=%s conflicts=%s",
+                    trial_counter,
+                    conflict_policy["policy"],
+                    conflict_policy["severity"],
+                    conflict_policy["conflict_count"],
+                )
+    except Exception as _bsv_err:  # observe-only must never disrupt the trial loop
+        log.debug("BSV observe skipped (trial %s): %s", trial_counter, _bsv_err)
+    return bsv_payload
+
+
+def _eval_fence_fields(eval_result: Any) -> dict[str, str]:
+    """AP-54: the trial's eval-fence state, carried beside the infra regime."""
+    _fence_summary = (
+        eval_result.details.get("eval_fence")
+        if isinstance(getattr(eval_result, "details", None), dict)
+        else None
+    )
+    if not isinstance(_fence_summary, dict):
+        return {"eval_fence_state": "absent", "eval_fence_enforcement": ""}
+    return {
+        "eval_fence_state": str(_fence_summary.get("state") or "absent"),
+        "eval_fence_enforcement": str(_fence_summary.get("fence_enforcement") or ""),
+    }
+
+
+def _selection_context_details(
+    *,
+    seq_baseline_draw_reference: dict[str, Any] | None,
+    seq_fresh_eval_context: dict[str, Any] | None,
+    seq_candidate_replay_context: dict[str, Any] | None,
+    multitier_validation_context: dict[str, Any] | None,
+    multitier_tier_verdict: Any,
+) -> dict[str, Any]:
+    """eval_details provenance for the forced-selection contexts that chose a trial."""
+    details: dict[str, Any] = {}
+    if seq_baseline_draw_reference is not None:
+        details["seq_baseline_reference_draw"] = True
+        details["seq_baseline_reference_reason"] = seq_baseline_draw_reference.get("reason", "")
+    if seq_fresh_eval_context is not None:
+        details["seq_promotion_fresh_eval"] = {
+            "candidate": seq_fresh_eval_context.get("candidate"),
+            "source_trial_id": seq_fresh_eval_context.get("source_trial_id"),
+        }
+    if seq_candidate_replay_context is not None:
+        details["seq_candidate_replay"] = {
+            "candidate": seq_candidate_replay_context.get("candidate"),
+            "source_trial_id": seq_candidate_replay_context.get("source_trial_id"),
+            "k": seq_candidate_replay_context.get("k"),
+            "combined_E": seq_candidate_replay_context.get("combined_E"),
+        }
+    if multitier_validation_context is not None:
+        details["multitier_validation"] = {
+            "policy_version": MULTITIER_POLICY_VERSION,
+            "stage": multitier_validation_context.get("stage"),
+            "tier": multitier_validation_context.get("tier"),
+            "candidate": multitier_validation_context.get("candidate"),
+            "source_trial_id": multitier_validation_context.get("source_trial_id"),
+            "verdict": multitier_tier_verdict,
+        }
+    return details
+
+
+def _plot_paths() -> list[str]:
+    """Dashboard PNGs the planner prompt links once a periodic render was scheduled."""
+    return [
+        str(PLOTS_DIR / name)
+        for name in (
+            "hypervolume_trend.png",
+            "pareto_frontier_2d.png",
+            "species_effectiveness.png",
+            "per_suite_quality.png",
+            "memory_convergence.png",
+            "trial_timeline.png",
+        )
+    ]
+
+
 # ── Main Loop ────────────────────────────────────────────────────
 
 
@@ -9720,15 +11195,7 @@ def _run_loop_inner(
         if tui is not None:
             tui.set_status("selecting next trial (controller)…")
         critic_fallback_skip: SkipOutcome | None = None
-        critic_repeat_skip: SkipOutcome | None = None
         planner_decision: Any | None = None
-        action: dict[str, Any] | None = None
-        rationale: dict[str, Any] | None = None
-        seq_fresh_eval_context: dict[str, Any] | None = None
-        seq_baseline_draw_reference: dict[str, Any] | None = None
-        seq_candidate_replay_context: dict[str, Any] | None = None
-        multitier_validation_context: dict[str, Any] | None = None
-        seq_due_bypassed_planner = False
         selectable_action_types: list[str] | None = None
         planner_evidence_text = ""
         outcome_progress_pressure_text = ""
@@ -9739,60 +11206,17 @@ def _run_loop_inner(
         belief_seed_review: Any | None = None
         belief_degraded_selected: dict[str, Any] | None = None
         belief_refusal: dict[str, Any] | None = None
-        if action is None:
-            (
-                action,
-                rationale,
-                multitier_validation_context,
-            ) = _maybe_force_multitier_due_action(
-                state=state,
-                blacklist=blacklist,
-                trial_counter=trial_counter,
-            )
-            if (
-                isinstance(multitier_validation_context, dict)
-                and multitier_validation_context.get("stage") == "final_t1"
-                and isinstance(multitier_validation_context.get("seq_context"), dict)
-            ):
-                seq_fresh_eval_context = {
-                    "candidate": multitier_validation_context.get("candidate"),
-                    "source_trial_id": multitier_validation_context.get("source_trial_id"),
-                }
-        if action is None:
-            (
-                action,
-                rationale,
-                seq_fresh_eval_context,
-                seq_baseline_draw_reference,
-                seq_candidate_replay_context,
-            ) = _maybe_force_seq_due_action(
-                state=state,
-                journal=journal,
-                tier=DEFAULT_FRONTIER_TIER,
-                blacklist=blacklist,
-                trial_counter=trial_counter,
-                enabled=gate.use_sequential,
-                lab=lab,
-            )
-        if action is None:
-            preplanner_action, preplanner_rationale = _maybe_force_frontier_rerun_action(
-                {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N},
-                state,
-                journal=journal,
-                archive=archive,
-                blacklist=blacklist,
-                rationale=rationale,
-                trial_counter=trial_counter,
-            )
-            if preplanner_action != {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}:
-                action = preplanner_action
-                rationale = preplanner_rationale or {}
-                phase.set(
-                    "planner_bypassed_preemptive_gate",
-                    trial_id=trial_counter,
-                    gate="frontier_rerun",
-                    action_type=action.get("type", ""),
-                )
+        selection = _select_preplanner_forced(
+            state=state,
+            journal=journal,
+            archive=archive,
+            gate=gate,
+            lab=lab,
+            blacklist=blacklist,
+            trial_counter=trial_counter,
+            phase=phase,
+        )
+        action, rationale = selection.action, selection.rationale
         if use_controller and action is None:
             # ── 2a. Belief context (mandatory before any planner turn) ──
             phase.set("belief_prepare", trial_id=trial_counter)
@@ -9860,393 +11284,35 @@ def _run_loop_inner(
                 trial_id=trial_counter,
                 idle_reason="building controller prompt",
             )
-            # Load split controller guidance (W8): durable human policy plus
-            # generated live system card. program.md remains historical only.
-            constitution_text = _read_guidance_file(
-                CONSTITUTION_PATH,
-                "constitution.md",
+            planner_prompt = _build_controller_prompt(
+                state=state,
+                journal=journal,
+                archive=archive,
+                gate=gate,
+                seeder=seeder,
+                meta=meta,
+                memory=memory,
+                lab=lab,
+                blacklist=blacklist,
+                strategy_store=strategy_store,
+                memory_count=memory_count,
+                converged=converged,
+                dry_run=dry_run,
+                trial_counter=trial_counter,
+                last_criticism_text=last_criticism_text,
+                plot_paths=plot_paths,
+                quality_exclude_before_ts=quality_exclude_before_ts,
+                belief_ready=belief_ready,
             )
-            system_card_text = _render_system_card(state)
-            # B2: Format blacklist for controller. The full blacklist is always
-            # enforced at dispatch by check_blacklist(). The prompt view shows
-            # recent entries with reasons plus compact older patterns so the
-            # planner/critic do not unknowingly re-propose hidden hard blocks.
-            blacklist_text = _format_blacklist_for_prompt(blacklist)
-
-            # AM compaction: query slot memory so controller can decide on compaction
-            try:
-                slot_memory_text = _query_slot_memory() if not dry_run else "  (dry run)"
-            except Exception:
-                slot_memory_text = "  (query failed)"
-
-            # Load model signatures for hypothesis assessment.
-            #
-            # 2026-08-01: `load_model_signatures` now RAISES when the descriptor
-            # artifact is unavailable, instead of silently falling back to
-            # `model_quality_signatures.yaml` — a hand-maintained table that had
-            # drifted three model generations (it described the fleet retired
-            # 2026-05-08, at throughputs 1.4x-11x too low). Planning confidently
-            # against a dead fleet is worse than not planning.
-            #
-            # But a REFUSAL and a CRASH are not the same thing. Unhandled, that
-            # raise would tear down the controller loop mid-trial. Catch it here
-            # and halt deliberately: the operator gets a named artifact and a
-            # recompile command, and the trial ends cleanly rather than as a
-            # traceback with whatever partial state was in flight.
-            try:
-                model_sigs = load_model_signatures()
-            except ModelSignaturesUnavailableError as exc:
-                log.critical(
-                    "model signatures unavailable — halting the controller rather "
-                    "than planning against unknown models: %s",
-                    exc,
-                )
+            if planner_prompt is None:
                 exit_trigger = "model_signatures_unavailable"
                 break
-            model_signatures_text = format_model_signatures(model_sigs)
-
-            # Adaptive-batch telemetry hint for the controller. Surfaces
-            # recent seconds-per-question + recommended n_questions so the
-            # planner can request batches that will actually fit the budget,
-            # rather than asking for 10 every time and getting silently
-            # scaled to 3 by _action_seed_batch's adaptive_batch_size().
-            try:
-                from seeding_telemetry import (
-                    batch_summary as _batch_summary,
-                    adaptive_batch_size as _adaptive_n,
-                )
-
-                _bs = _batch_summary()
-                _rate = _bs.get("median_s_per_q")
-                if _rate is None:
-                    batch_telemetry_text = (
-                        "(no batch history yet — first seed_batch will use "
-                        "the requested n; subsequent batches will auto-adapt)"
-                    )
-                else:
-                    _budget_s = float(os.environ.get("SEEDING_BATCH_BUDGET_S", "900"))
-                    _max_n_now, _max_reason = _adaptive_n(100)
-                    batch_telemetry_text = (
-                        f"recent median: {_rate:.0f}s/question over "
-                        f"{_bs['n_recent']} batches\n"
-                        f"current budget: {_budget_s:.0f}s "
-                        f"(SEEDING_BATCH_BUDGET_S)\n"
-                        f"realistic max n_questions right now: ~{_max_n_now} "
-                        f"(scaler reason: {_max_reason})\n"
-                        f"recent batches: "
-                        + json.dumps(_bs.get("recent", []), separators=(",", ":"))
-                        + "\n"
-                        + "IMPORTANT: request seed_batch sizes that fit the "
-                        "budget. Asking for 10 questions when the realistic "
-                        "max is 3 just gets silently scaled down — better to "
-                        "ask for 3 directly so you keep clean attribution."
-                    )
-            except Exception as _exc:
-                batch_telemetry_text = f"(telemetry unavailable: {_exc})"
-
-            # 2026-05-23 planner enrichment — four new sections injected
-            # into the prompt:
-            #   1. pareto_geometry — frontier shape + blocking points + gaps
-            #   2. journal_trustworthiness — bug-corrupted ratio + low-signal flag
-            #   3. hypotheses_under_test — last 3 trustworthy trials' hypotheses
-            #   4. insights_structured — per-action-type observations + confidence
-            #   5. stagnation_signal + exploration_block — stagnation-gated
-            #      lean/rich creative-exploration fragment (2026-05-23 upgrade)
-            try:
-                trust = journal.trustworthiness_score()
-                trust_lines = [
-                    f"total trials: {trust['total']}",
-                    f"trustworthy:  {trust['trustworthy']}",
-                    f"corrupted:    {trust['corrupted']}",
-                    f"ratio:        {trust['ratio']:.1%}",
-                ]
-                if trust["corrupted_by"]:
-                    trust_lines.append(
-                        "corrupted-by breakdown: "
-                        + ", ".join(f"{sha}:{n}" for sha, n in trust["corrupted_by"].items())
-                    )
-                if trust["low_signal"]:
-                    trust_lines.append(
-                        "WARNING: trustworthy < 5 — hypothesis-chain reasoning has low "
-                        "signal. Prefer EXPLORE actions (seed_batch, structural_experiment, "
-                        "tail-sampled creative actions) over EXPLOIT (rollback, "
-                        "small numeric perturbations) until trustworthiness exceeds 5."
-                    )
-                # Convergence vs corruption (2026-05-31). reproduction_confirmed
-                # trials REPRODUCE an already-kept above-baseline gain: they are
-                # measurement-VALID confirmations (the planner has converged on a
-                # surface), deliberately NOT counted in `corrupted` above. Surface
-                # the count so the planner reads convergence, not "wasted trials".
-                try:
-                    _recent = journal.recent(10)
-                    _repro = sum(
-                        1
-                        for e in _recent
-                        if getattr(e, "deficiency_category", "") == "reproduction_confirmed"
-                    )
-                except Exception:
-                    _repro = 0
-                if _repro:
-                    trust_lines.append(
-                        f"reproduction_confirmed (convergence, last 10): {_repro} — these "
-                        "reproduce an established above-baseline gain and are TRUSTWORTHY "
-                        "confirmations (config converged on this surface), NOT noise or "
-                        "corruption. Do not 'wait out a noise window' or re-run for a fresh "
-                        "win; explore a NEW surface or idle cleanly."
-                    )
-                # Attribution guard (C, 2026-05-31): every exclusion above is a
-                # measurement-VALID classification, NOT evidence of host noise or a
-                # broken eval tower. The planner must not invent an "exogenous
-                # host-load noise window" from exclusions alone (the 2026-05-31
-                # meta-action loop did exactly that).
-                trust_lines.append(
-                    "ATTRIBUTION GUARD: corrupted-by tags are classifications "
-                    "(mad_noise=within-noise improvement; reproduction_confirmed="
-                    "convergence; a commit SHA=operator code-fix invalidation; "
-                    "exogenous_operator_reload=service restart). NONE of these are "
-                    "evidence of host/exogenous eval-noise or a broken instrument. Do "
-                    "NOT claim a host-load 'noise window' or escalate 'eval tower stuck' "
-                    "unless the host-health line below shows an actual throttle/cache/load "
-                    "signal; absent that, treat repeated reproduction_confirmed as "
-                    "CONVERGENCE and move to a new surface."
-                )
-                try:
-                    from host_health import HostHealthState  # type: ignore
-
-                    _hh = HostHealthState.snapshot()
-                    _throttled, _trig = _hh.is_throttled()
-                    _mem_warnings = _hh.memory_residency_warnings()
-                    trust_lines.append(
-                        "host-health: "
-                        + (
-                            "THROTTLED — " + "; ".join(_trig)
-                            if _throttled
-                            else "nominal (no CPU-throttle / page-cache / load signal "
-                            "→ a host-noise narrative is UNSUPPORTED)"
-                        )
-                    )
-                    if _mem_warnings:
-                        trust_lines.append(
-                            "memory-residency: ADVISORY — "
-                            + "; ".join(_mem_warnings)
-                            + "; do not use drop_caches for this class of RAM"
-                        )
-                except Exception:
-                    trust_lines.append(
-                        "host-health: not collected this turn — no positive evidence of "
-                        "host noise; do not assume a noise window exists."
-                    )
-                journal_trustworthiness_text = "\n".join(trust_lines)
-            except Exception as _exc:
-                journal_trustworthiness_text = f"(trustworthiness unavailable: {_exc})"
-
-            try:
-                hyps = journal.recent_hypotheses(n=3, exclude_bug_corrupted=True)
-                if not hyps:
-                    hypotheses_text = "(no recent trustworthy hypotheses)"
-                else:
-                    hyp_lines: list[str] = []
-                    for e in hyps:
-                        outcome = f"q={e.quality:.3f} sp={e.speed:.1f} → {e.pareto_status}"
-                        hyp_lines.append(
-                            f"#{e.trial_id} ({e.species}/{e.action_type}):\n"
-                            f"  Hypothesis: {(e.hypothesis or '(none)')[:240]}\n"
-                            f"  Outcome:    {outcome}"
-                            + (
-                                f"\n  Self-criticism: {scrub_legacy_scale_text(e.self_criticism)[:200]}"
-                                if e.self_criticism
-                                else ""
-                            )
-                        )
-                    hypotheses_text = "\n\n".join(hyp_lines)
-            except Exception as _exc:
-                hypotheses_text = f"(hypothesis chain unavailable: {_exc})"
-
-            try:
-                insights_structured_text = journal.insights_structured_text(
-                    n=PLANNER_STRUCTURED_INSIGHTS_LIMIT,
-                    exclude_bug_corrupted=True,
-                )
-            except Exception as _exc:
-                insights_structured_text = f"(structured insights unavailable: {_exc})"
-
-            try:
-                pareto_geometry_text = archive.geometry_text(tier=DEFAULT_FRONTIER_TIER)
-            except Exception as _exc:
-                pareto_geometry_text = f"(geometry unavailable: {_exc})"
-
-            # Stepping-stone lane (intake-772 Darwin Gödel Machine): append a diverse sample of
-            # dominated-but-novel configs to the geometry block so the planner sees exploration
-            # seeds beyond the frontier. Observe-only + fully guarded — never breaks the prompt.
-            # Gated by AUTOPILOT_STEPPING_STONES (default on); set to "0" for the frontier-only
-            # arm of the ablation in scripts/autopilot/STEPPING_STONE_ABLATION_PROTOCOL.md.
-            if os.environ.get("AUTOPILOT_STEPPING_STONES", "1") != "0":
-                try:
-                    _stepping_text = archive.stepping_stones_text(
-                        tier=DEFAULT_FRONTIER_TIER,
-                        limit=8,
-                    )
-                    if _stepping_text:
-                        pareto_geometry_text = f"{pareto_geometry_text}\n\n{_stepping_text}"
-                except Exception as _exc:
-                    pareto_geometry_text = (
-                        f"{pareto_geometry_text}\n\n(stepping-stones unavailable: {_exc})"
-                    )
-
-            # AP-ME-2 parent utility: a COMPUTED, always-on parent-selection
-            # signal (port of aira-evo `compute_parent_utilities`, shipped
-            # weights score 1.0 / delta 0.4 / novelty 0.25). Complementary to
-            # P17's stagnation-gated BT tiebreak — this one is proactive, so it
-            # is rendered unconditionally (not only under hypervolume
-            # stagnation). Observe-only + fully guarded — never breaks the
-            # prompt. Gate flag follows the stepping-stones convention.
-            if os.environ.get("AUTOPILOT_PARENT_UTILITY", "1") != "0":
-                try:
-                    _parent_util_text = archive.parent_utility_text(
-                        tier=DEFAULT_FRONTIER_TIER,
-                        limit=8,
-                    )
-                    if _parent_util_text:
-                        pareto_geometry_text = f"{pareto_geometry_text}\n\n{_parent_util_text}"
-                except Exception as _exc:
-                    pareto_geometry_text = (
-                        f"{pareto_geometry_text}\n\n(parent utility unavailable: {_exc})"
-                    )
-
-            try:
-                planner_evidence_text = format_planner_evidence_section(
-                    (asdict(entry) for entry in journal.entries_with_supersessions()),
-                    exclude_before_ts=quality_exclude_before_ts,
-                )
-            except Exception as _exc:
-                planner_evidence_text = f"(planner evidence unavailable: {_exc})"
-            w8_replay_pressure_active = _w8_replay_pressure_active(planner_evidence_text)
-
-            _refresh_planner_convention_bindings(
-                strategy_store,
-                journal,
-                reason=f"planner_turn:{trial_counter}",
-            )
-
-            try:
-                _known_actions = [
-                    "seed_batch",
-                    "numeric_trial",
-                    "prompt_mutation",
-                    "gepa_optimize",
-                    "code_mutation",
-                    "structural_experiment",
-                    "consult_gate_probe",
-                    "structural_prune",
-                    "slot_compact",
-                    "train_routing_models",
-                    "distill_skillbank",
-                    "reset_memories",
-                    "deep_eval",
-                    "rollback",
-                    "distill_knowledge",
-                ]
-                (
-                    action_availability_text,
-                    viable_tail_actions,
-                    selectable_action_types,
-                ) = _build_action_availability(
-                    journal=journal,
-                    known_actions=_known_actions,
-                    memory_count=memory_count,
-                    converged=converged,
-                    slot_memory_text=slot_memory_text,
-                    blacklist=blacklist,
-                    suppressed_numeric_surfaces=_PLANNER_SUPPRESSED_NUMERIC_SURFACES,
-                    w8_replay_pressure_text=planner_evidence_text,
-                )
-                exploration_block, stagnation_signal = _build_exploration_block(
-                    journal=journal,
-                    archive=archive,
-                    known_actions=viable_tail_actions,
-                )
-            except Exception as _exc:
-                exploration_block = (
-                    "Briefly enumerate up to 3 alternatives with one-line reject/accept "
-                    "reasons before committing to your single action.\n"
-                    f"(exploration-block assembly failed: {_exc})"
-                )
-                action_availability_text = "(action availability unavailable)"
-                selectable_action_types = _known_actions
-                stagnation_signal = "unknown"
-
-            planner_strategy_hints_text = _build_planner_strategy_hints(
-                strategy_store,
-                journal,
-            )
-            higher_tier_pressure_text = _build_higher_tier_planner_pressure(
-                archive,
-                gate,
-                w8_candidate_generation_active=w8_replay_pressure_active,
-            )
-            eval_coverage_pressure_text = _build_eval_coverage_pressure(
-                journal,
-                w8_candidate_generation_active=w8_replay_pressure_active,
-            )
-            outcome_progress_pressure_text = _build_outcome_progress_pressure()
-
-            vidya_kvq_context = _build_vidya_kvq_context()
-            prompt = (
-                CONTROLLER_PROMPT_TEMPLATE.format(
-                    constitution=constitution_text,
-                    system_card=system_card_text,
-                    pareto_summary=archive.summary_text(tier=DEFAULT_FRONTIER_TIER),
-                    pareto_geometry=pareto_geometry_text,
-                    planner_evidence=planner_evidence_text,
-                    journal_trustworthiness=journal_trustworthiness_text,
-                    hypotheses_under_test=hypotheses_text,
-                    journal_summary=journal.summary_text(PLANNER_JOURNAL_SUMMARY_LIMIT),
-                    seeder_status=json.dumps(seeder.convergence_status(), indent=2),
-                    batch_telemetry=batch_telemetry_text,
-                    species_effectiveness=json.dumps(journal.species_effectiveness(), indent=2),
-                    health_status="OK" if not dry_run else "dry_run",
-                    memory_count=memory_count,
-                    converged=converged,
-                    slot_memory=slot_memory_text,
-                    action_availability=action_availability_text,
-                    available_action_schemas=_format_available_action_schemas(
-                        selectable_action_types
-                    ),
-                    model_gate_advisory=_build_model_gate_advisory(),
-                    higher_tier_pressure=higher_tier_pressure_text,
-                    eval_coverage_pressure=eval_coverage_pressure_text,
-                    outcome_progress_pressure=outcome_progress_pressure_text,
-                    planner_strategy_hints=planner_strategy_hints_text,
-                    repo_readiness_advisory=_build_repo_readiness_advisory(),
-                    budget=json.dumps(meta.budget.as_dict(), indent=2),
-                    suite_quality_trends=_format_suite_trends(journal.suite_quality_trend(10)),
-                    insights_structured=insights_structured_text,
-                    stagnation_signal=stagnation_signal,
-                    exploration_block=exploration_block,
-                    short_term_memory=memory.refresh_from_journal(journal),  # W5 generated STM
-                    prior_planner_decisions=_build_prior_planner_decision_digest(),
-                    last_criticism=last_criticism_text,  # AP-23
-                    model_signatures=model_signatures_text,
-                    blacklist_text=blacklist_text,
-                    operator_outbox_feedback=_build_operator_outbox_feedback(),
-                    operator_hypotheses_block=_build_operator_hypotheses_block(blacklist),
-                    vidya_settled_ground_block=_build_vidya_settled_ground_block(),
-                    vidya_kvq_evidence_block=_loop_beliefs.reconcile_kvq_text(
-                        vidya_kvq_context, belief_ready
-                    ),
-                    vidya_loop_beliefs_block=_loop_beliefs.render_prompt_block(belief_ready),
-                    feature_flags_block=_build_feature_flags_block(
-                        lab,
-                        denylisted_flags=_PLANNER_DENYLISTED_FEATURE_FLAGS,
-                    ),
-                    last_invalid_feedback=(
-                        _build_last_invalid_feedback(state)
-                        + _build_rejected_config_feedback(journal)  # AP-53
-                    ),
-                    plot_paths="\n".join(f"  - {p}" for p in plot_paths) or "  (none yet)",
-                )
-                + peaf.peaf_prompt_addendum()
-            )
+            prompt = planner_prompt.text
+            stagnation_signal = planner_prompt.stagnation_signal
+            selectable_action_types = planner_prompt.selectable_action_types
+            planner_evidence_text = planner_prompt.planner_evidence_text
+            outcome_progress_pressure_text = planner_prompt.outcome_progress_pressure_text
+            vidya_kvq_context = planner_prompt.vidya_kvq_context
 
             phase.set(
                 "planner_invoke",
@@ -10349,17 +11415,25 @@ def _run_loop_inner(
                 is_repeated=_gate_is_rep,
             )
             if _uncritiqued_block:
-                _latch_daemon_halt(state, _uncritiqued_block)
-                exit_trigger = _uncritiqued_block
-                log.error(
-                    "Planner ran degraded with NO critic verdict and drafted a "
-                    "non-observational action %r — pausing (%s) for operator review "
-                    "instead of dispatching unreviewed (fallback_reason=%r).",
-                    action.get("type") if isinstance(action, dict) else action,
-                    _uncritiqued_block,
-                    planner_decision.fallback_reason,
+                exit_trigger = _latch_operator_halt(
+                    state,
+                    phase,
+                    trial_counter,
+                    LoopHalt(
+                        deficiency=_uncritiqued_block,
+                        phase="critic_unavailable_halt",
+                        message=(
+                            "Planner ran degraded with NO critic verdict and drafted a "
+                            "non-observational action %r — pausing (%s) for operator review "
+                            "instead of dispatching unreviewed (fallback_reason=%r)."
+                        ),
+                        args=(
+                            action.get("type") if isinstance(action, dict) else action,
+                            _uncritiqued_block,
+                            planner_decision.fallback_reason,
+                        ),
+                    ),
                 )
-                phase.set("critic_unavailable_halt", trial_id=trial_counter)
                 break
 
             # draft_critique authority: a BINDING reject/revise substituted the
@@ -10390,23 +11464,25 @@ def _run_loop_inner(
                     )
                 )
                 if critic_fallback_skip is not None:
-                    _latch_daemon_halt(
+                    exit_trigger = _latch_operator_halt(
                         state,
-                        "critic_reject_no_safe_fallback",
-                        last_invalid_action=action,
-                        last_invalid_reason=critic_fallback_skip.reason,
-                        last_invalid_status="critic_reject_no_safe_fallback",
-                    )
-                    exit_trigger = "critic_reject_no_safe_fallback"
-                    log.error(
-                        "Critic rejected/revised planner draft but the safe fallback "
-                        "is unavailable — pausing before dispatch instead of "
-                        "journaling a skipped trial (%s).",
-                        critic_fallback_skip.reason,
-                    )
-                    phase.set(
-                        "critic_reject_no_safe_fallback_halt",
-                        trial_id=trial_counter,
+                        phase,
+                        trial_counter,
+                        LoopHalt(
+                            deficiency="critic_reject_no_safe_fallback",
+                            phase="critic_reject_no_safe_fallback_halt",
+                            message=(
+                                "Critic rejected/revised planner draft but the safe fallback "
+                                "is unavailable — pausing before dispatch instead of "
+                                "journaling a skipped trial (%s)."
+                            ),
+                            args=(critic_fallback_skip.reason,),
+                            state_updates={
+                                "last_invalid_action": action,
+                                "last_invalid_reason": critic_fallback_skip.reason,
+                                "last_invalid_status": "critic_reject_no_safe_fallback",
+                            },
+                        ),
                     )
                     break
                 if critic_rejection_repaired:
@@ -10417,15 +11493,21 @@ def _run_loop_inner(
                 ):
                     # Durable halt mirroring the meta/skip breakers: the planner
                     # keeps drafting actions the critic overrides — operator call.
-                    _latch_daemon_halt(state, "critic_reject_loop")
-                    exit_trigger = "critic_reject_loop"
-                    log.error(
-                        "Critic rejected/revised %d consecutive planner drafts — "
-                        "pausing for operator review (stuck planner the critic "
-                        "keeps overriding).",
-                        int(state.get("consecutive_rejected_drafts", 0)),
+                    exit_trigger = _latch_operator_halt(
+                        state,
+                        phase,
+                        trial_counter,
+                        LoopHalt(
+                            deficiency="critic_reject_loop",
+                            phase="critic_reject_loop_halt",
+                            message=(
+                                "Critic rejected/revised %d consecutive planner drafts — "
+                                "pausing for operator review (stuck planner the critic "
+                                "keeps overriding)."
+                            ),
+                            args=(int(state.get("consecutive_rejected_drafts", 0)),),
+                        ),
                     )
-                    phase.set("critic_reject_loop_halt", trial_id=trial_counter)
                     break
             else:
                 # Draft accepted (approve / not critiqued / no substitution).
@@ -10455,7 +11537,7 @@ def _run_loop_inner(
             predicted_objectives = {}
             rationale = rationale or {}
             stagnation_signal = ""
-            seq_due_bypassed_planner = True
+            selection.seq_due_bypassed_planner = True
             phase.set(
                 "planner_bypassed_belief_degraded",
                 trial_id=trial_counter,
@@ -10467,246 +11549,48 @@ def _run_loop_inner(
             rationale = rationale or {}
             stagnation_signal = ""
             state["consecutive_rejected_drafts"] = 0
-            seq_due_bypassed_planner = True
+            selection.seq_due_bypassed_planner = True
             phase.set(
                 "planner_bypassed_seq_due",
                 trial_id=trial_counter,
                 action_type=action.get("type", ""),
-                seq_promotion_fresh_eval=seq_fresh_eval_context is not None,
-                seq_baseline_draw=seq_baseline_draw_reference is not None,
-                seq_candidate_replay=seq_candidate_replay_context is not None,
-                multitier_validation=multitier_validation_context is not None,
+                seq_promotion_fresh_eval=selection.seq_fresh_eval_context is not None,
+                seq_baseline_draw=selection.seq_baseline_draw_reference is not None,
+                seq_candidate_replay=selection.seq_candidate_replay_context is not None,
+                multitier_validation=selection.multitier_validation_context is not None,
             )
 
         if not action:
-            if getattr(planner_decision, "providers_unavailable", False):
-                # BOTH planner models are offline (no usable response from any
-                # attempted model). Don't loop a model-free seed_batch silently and
-                # don't route through the LLM-critic gate (it's also offline). Pick a
-                # DETERMINISTIC, statistically-grounded Optuna numeric_trial if the
-                # numeric-swarm surfaces are available; otherwise pause for the
-                # operator. (cross-model failover, 2026-06-12)
-                _det_surface = None
-                try:
-                    from species.numeric_swarm import SURFACES as _NS_SURFACES
+            action, fallback_halt = _fallback_when_no_action(state, planner_decision, trial_counter)
+            if fallback_halt is not None:
+                exit_trigger = _latch_operator_halt(state, phase, trial_counter, fallback_halt)
+                break
 
-                    if _NS_SURFACES:
-                        _surface_names = sorted(_NS_SURFACES.keys())
-                        _det_surface = (
-                            "memrl_retrieval"
-                            if "memrl_retrieval" in _NS_SURFACES
-                            else _surface_names[0]
-                        )
-                except Exception:
-                    _det_surface = None
-
-                if _det_surface is not None:
-                    # numeric_trial without "params" → Optuna fills them at execution
-                    # (trial 969 ran exactly this shape; the dispatch path handles it).
-                    action = {"type": "numeric_trial", "surface": _det_surface}
-                    log.warning(
-                        "Both planner models offline → deterministic Optuna "
-                        "numeric_trial fallback (surface=%s)",
-                        _det_surface,
-                    )
-                else:
-                    _latch_daemon_halt(
-                        state, "planners_offline_no_deterministic_fallback"
-                    )
-                    exit_trigger = "planners_offline_no_deterministic_fallback"
-                    log.error(
-                        "Both planner models offline and no deterministic fallback "
-                        "available — pausing for operator."
-                    )
-                    phase.set("planners_offline_halt", trial_id=trial_counter)
-                    break
-            elif getattr(planner_decision, "deterministic_block_reason", ""):
-                block_reason = planner_decision.deterministic_block_reason
-                decision, consecutive_blocks = _planner_deterministic_block_decision(
-                    state, planner_decision
-                )
-                if decision == "halt":
-                    # A RUN of these is a genuinely stuck planner — halt for the operator,
-                    # mirroring the critic-reject-loop breaker.
-                    _latch_daemon_halt(state, "planner_deterministic_guard")
-                    exit_trigger = "planner_deterministic_guard"
-                    log.error(
-                        "Planner action blocked deterministically %d consecutive times "
-                        "— pausing for operator review. Last reason: %s",
-                        consecutive_blocks,
-                        block_reason,
-                    )
-                    phase.set("planner_deterministic_guard_halt", trial_id=trial_counter)
-                    break
-                save_state(state, merge_control=True)
-                log.warning(
-                    "Planner action blocked deterministically (%d/%d consecutive): %s "
-                    "— substituting seed_batch and continuing. The rejected draft still "
-                    "feeds invalid-action feedback, so the planner learns from it.",
-                    consecutive_blocks,
-                    MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS,
-                    block_reason,
-                )
-                action = {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}
-            else:
-                log.warning("No action proposed, defaulting to seed_batch")
-                action = {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}
-
-        if not seq_due_bypassed_planner:
-            critic_repeat_skip = _critic_rejected_signature_skip(action, state)
-
-        if not seq_due_bypassed_planner and critic_repeat_skip is None:
-            # Meta actions are allowed as occasional bookkeeping, but a repeated
-            # metric-free action means the planner is avoiding the experiment loop.
-            action, rationale = _force_metric_action_after_meta(
-                action,
-                state,
-                rationale,
-                blacklist,
-            )
-
-            # Experiment quota: once memory is large, cap consecutive passive
-            # (seed/distill) actions so the planner cannot rationalize no-op work
-            # forever — force a frontier-moving experiment instead.
-            action, rationale = _enforce_experiment_quota(
-                action,
-                state,
-                memory_count,
-                rationale,
-                trial_counter,
-                blacklist,
-            )
-
-            action, rationale, seq_fresh_eval_context = _maybe_force_seq_promotion_fresh_eval(
-                action,
-                state=state,
-                blacklist=blacklist,
-                rationale=rationale,
-                trial_counter=trial_counter,
-                enabled=gate.use_sequential,
-            )
-            if seq_fresh_eval_context is None:
-                action, rationale, seq_baseline_draw_reference = _maybe_force_seq_baseline_draw(
-                    action,
-                    state=state,
-                    journal=journal,
-                    tier=DEFAULT_FRONTIER_TIER,
-                    blacklist=blacklist,
-                    rationale=rationale,
-                    trial_counter=trial_counter,
-                    enabled=gate.use_sequential,
-                )
-            if seq_fresh_eval_context is None and seq_baseline_draw_reference is None:
-                action, rationale, seq_candidate_replay_context = _maybe_force_seq_candidate_replay(
-                    action,
-                    state=state,
-                    journal=journal,
-                    tier=DEFAULT_FRONTIER_TIER,
-                    blacklist=blacklist,
-                    rationale=rationale,
-                    trial_counter=trial_counter,
-                    enabled=gate.use_sequential,
-                    lab=lab,
-                )
-            if (
-                seq_fresh_eval_context is None
-                and seq_baseline_draw_reference is None
-                and seq_candidate_replay_context is None
-            ):
-                action, rationale = _replace_w8_candidate_generation_deferral(
-                    action,
-                    blacklist,
-                    rationale,
-                    trial_counter=trial_counter,
-                    w8_replay_pressure_text=planner_evidence_text,
-                )
-            if (
-                seq_fresh_eval_context is None
-                and seq_baseline_draw_reference is None
-                and seq_candidate_replay_context is None
-            ):
-                action, rationale = _maybe_force_higher_tier_probe(
-                    action,
-                    state,
-                    journal=journal,
-                    archive=archive,
-                    blacklist=blacklist,
-                    rationale=rationale,
-                    trial_counter=trial_counter,
-                    w8_replay_pressure_text=planner_evidence_text,
-                    outcome_progress_pressure_text=outcome_progress_pressure_text,
-                )
-            if (
-                seq_fresh_eval_context is None
-                and seq_baseline_draw_reference is None
-                and seq_candidate_replay_context is None
-            ):
-                action, rationale = _maybe_force_outcome_progress_action(
-                    action,
-                    state,
-                    blacklist=blacklist,
-                    rationale=rationale,
-                    trial_counter=trial_counter,
-                    outcome_progress_pressure_text=outcome_progress_pressure_text,
-                )
-
-        if critic_repeat_skip is None:
-            action, rationale = _maybe_force_frontier_rerun_action(
-                action,
-                state,
-                journal=journal,
-                archive=archive,
-                blacklist=blacklist,
-                rationale=rationale,
-                trial_counter=trial_counter,
-            )
-
-        if critic_repeat_skip is None:
-            action, rationale, seq_gate_preflight = _maybe_defer_seq_unreachable_candidate_action(
-                action,
-                state=state,
-                journal=journal,
-                blacklist=blacklist,
-                rationale=rationale,
-                trial_counter=trial_counter,
-                tier=DEFAULT_FRONTIER_TIER,
-                enabled=gate.use_sequential,
-            )
-            if seq_gate_preflight is not None:
-                seq_fresh_eval_context = None
-                seq_candidate_replay_context = None
-                phase.set(
-                    "seq_gate_preflight",
-                    trial_id=trial_counter,
-                    action_type=action.get("type", ""),
-                    seq_gate_preflight_status=seq_gate_preflight.get("status"),
-                    seq_gate_preflight_reason=seq_gate_preflight.get("reason"),
-                )
-                seq_gate_block_reason = _seq_gate_preflight_dispatch_block_reason(
-                    seq_gate_preflight
-                )
-                if seq_gate_block_reason:
-                    _latch_daemon_halt(
-                        state,
-                        "seq_gate_preflight_blocked",
-                        last_invalid_action=seq_gate_preflight.get("original_action", action),
-                        last_invalid_reason=seq_gate_block_reason,
-                        last_invalid_status="seq_gate_preflight_blocked",
-                    )
-                    exit_trigger = "seq_gate_preflight_blocked"
-                    log.error(
-                        "Seq gate preflight blocked trial %d before dispatch (%s): %s",
-                        trial_counter,
-                        seq_gate_block_reason,
-                        json.dumps(seq_gate_preflight, default=str),
-                    )
-                    phase.set(
-                        "seq_gate_preflight_halt",
-                        trial_id=trial_counter,
-                        seq_gate_preflight_status=seq_gate_preflight.get("status"),
-                        seq_gate_preflight_reason=seq_gate_preflight.get("reason"),
-                    )
-                    break
+        selection.action, selection.rationale = action, rationale
+        policy_halt = _apply_post_planner_policies(
+            selection,
+            state=state,
+            journal=journal,
+            archive=archive,
+            gate=gate,
+            blacklist=blacklist,
+            memory_count=memory_count,
+            trial_counter=trial_counter,
+            planner_evidence_text=planner_evidence_text,
+            outcome_progress_pressure_text=outcome_progress_pressure_text,
+            phase=phase,
+        )
+        action, rationale = selection.action, selection.rationale
+        seq_fresh_eval_context = selection.seq_fresh_eval_context
+        seq_baseline_draw_reference = selection.seq_baseline_draw_reference
+        seq_candidate_replay_context = selection.seq_candidate_replay_context
+        multitier_validation_context = selection.multitier_validation_context
+        seq_gate_preflight = selection.seq_gate_preflight
+        seq_due_bypassed_planner = selection.seq_due_bypassed_planner
+        critic_repeat_skip = selection.critic_repeat_skip
+        if policy_halt is not None:
+            exit_trigger = _latch_operator_halt(state, phase, trial_counter, policy_halt)
+            break
 
         # ── 3. Act ───────────────────────────────────────────────
         # B2: Check failure blacklist before dispatch
@@ -10935,197 +11819,21 @@ def _run_loop_inner(
 
         # ── 4. Evaluate ─────────────────────────────────────────
         if eval_result is None or isinstance(eval_result, SkipOutcome):
-            action_type = action.get("type", "")
-            if eval_result is None and action_type in META_NOOP_ACTIONS:
-                # Meta/housekeeping action: it executed its effect but collected
-                # no metrics, so it is NOT an independent trial — do not consume a
-                # trial number. Track consecutive meta actions so a stuck planner
-                # that only emits no-ops (gate-lock symptom) halts loudly instead
-                # of spinning the counter forever.
-                meta_streak = int(state.get("consecutive_meta_actions", 0)) + 1
-                state["consecutive_meta_actions"] = meta_streak
-                state["in_flight_trial"] = None
-                save_state(state, merge_control=True)
-                log.info(
-                    "Meta action '%s' executed (no eval, no metrics) — not counted "
-                    "as a trial (consecutive meta=%d, trial stays at %d)",
-                    action_type,
-                    meta_streak,
-                    trial_counter,
-                )
-                if meta_streak >= MAX_CONSECUTIVE_META:
-                    # Durable, terminal-until-operator-resume halt. Previously
-                    # this only `break`-ed the inner loop; an external supervisor
-                    # then restarted the process straight back into the same
-                    # gate-locked state (consecutive_meta_actions persisted on
-                    # disk), so it re-halted on meta action #1 (2026-05-31).
-                    # The durable pause latch makes the next launch idle until the
-                    # operator resumes. This process exits after shutdown cleanup;
-                    # a clean supervisor exit does not restart it.
-                    halt_record = _classify_meta_halt_record(journal)
-                    halt_reason = halt_record.reason.value
-                    _latch_daemon_halt(
-                        state,
-                        "meta_action_loop",
-                        _meta_halt_reason=halt_reason,
-                        _meta_halt_record={
-                            **halt_record.to_dict(),
-                            "trial_id": trial_counter,
-                            "meta_streak": meta_streak,
-                        },
-                    )
-                    exit_trigger = "meta_action_loop"
-                    if halt_reason == "converged":
-                        log.warning(
-                            "Planner emitted %d consecutive metric-free meta actions; "
-                            "recent metric trials are reproduction-confirmed — the planner "
-                            "has CONVERGED on the current surface (benign, not a malfunction "
-                            "and not instrument noise). Pausing cleanly; resume after "
-                            "pointing it at a NEW surface.",
-                            meta_streak,
-                        )
-                    else:
-                        log.error(
-                            "Planner emitted %d consecutive metric-free meta actions "
-                            "without running a single trial — pausing for operator review "
-                            "(likely a gate-lock or stuck planner).",
-                            meta_streak,
-                        )
-                    phase.set(
-                        "meta_loop_halt",
-                        trial_id=trial_counter,
-                        meta_streak=meta_streak,
-                        halt_reason=halt_reason,
-                        halt_record=halt_record.to_dict(),
-                    )
-                    break
-                continue
-
-            # Non-executing action (invalid flags / AP-9 scope / dirty-tree
-            # fence / unknown type / handler no-op). This was the blind spot: the
-            # old path bumped the counter and `continue`d, discarding the reason —
-            # so the planner re-sampled an impossible action 119× until max_trials
-            # (the graph_router deadlock). Now it leaves durable residue: the
-            # reason is journaled, fingerprinted, counted, fed back to the next
-            # planner prompt, blacklisted on repeat, and circuit-broken on a run.
-            if isinstance(eval_result, SkipOutcome):
-                skip_status = eval_result.status
-                skip_reason = eval_result.reason
-                skip_bug_corrupted_by = getattr(eval_result, "bug_corrupted_by", "") or ""
-                skip_bug_corrupted_reason = getattr(eval_result, "bug_corrupted_reason", "") or ""
-            else:
-                skip_status = "skipped"
-                skip_reason = f"{action_type} returned no eval result (handler no-op)"
-                skip_bug_corrupted_by = ""
-                skip_bug_corrupted_reason = ""
-
-            sig = _action_signature(action)
-            sig_counts = state.setdefault("invalid_signature_counts", {})
-            if skip_bug_corrupted_by:
-                sig_seen = int(sig_counts.get(sig, 0))
-                skip_streak = int(state.get("consecutive_skip_actions", 0))
-            else:
-                sig_counts[sig] = int(sig_counts.get(sig, 0)) + 1
-                sig_seen = sig_counts[sig]
-                skip_streak = int(state.get("consecutive_skip_actions", 0)) + 1
-                state["consecutive_skip_actions"] = skip_streak
-                state["last_invalid_action"] = action
-                state["last_invalid_reason"] = skip_reason
-                state["last_invalid_status"] = skip_status
-
-            try:
-                _record_skip_trial(
-                    journal,
-                    trial_counter,
-                    action,
-                    species_name,
-                    skip_status,
-                    skip_reason,
-                    memory_count,
-                    bug_corrupted_by=skip_bug_corrupted_by,
-                    bug_corrupted_reason=skip_bug_corrupted_reason,
-                    run_manifest=_in_flight_run_manifest(state, trial_counter),  # AP-63(a)
-                    lh_annotations=getattr(eval_result, "lh_annotations", None),  # AP-LH-DISTILL
-                    rationale=rationale,
-                )
-            except Exception:
-                log.error(
-                    "skip-trial journal write failed for trial %d; preserving in-flight "
-                    "marker for startup recovery",
-                    trial_counter,
-                    exc_info=True,
-                )
-                raise
-
-            if skip_bug_corrupted_by:
-                log.warning(
-                    "Trial %d %s (%s): %s [bug_corrupted_by=%s; not counted "
-                    "against planner signature pressure]",
-                    trial_counter,
-                    skip_status,
-                    action_type,
-                    skip_reason,
-                    skip_bug_corrupted_by,
-                )
-            else:
-                log.warning(
-                    "Trial %d %s (%s): %s [signature seen %d×, consecutive skips=%d]",
-                    trial_counter,
-                    skip_status,
-                    action_type,
-                    skip_reason,
-                    sig_seen,
-                    skip_streak,
-                )
-            phase.set(
-                "dispatch_skip",
-                trial_id=trial_counter,
-                action_type=action_type,
-                skip_status=skip_status,
+            non_metric = _handle_non_metric_outcome(
+                state=state,
+                journal=journal,
+                action=action,
+                eval_result=eval_result,
+                species_name=species_name,
+                memory_count=memory_count,
+                rationale=rationale,
+                trial_counter=trial_counter,
+                blacklist=blacklist,
+                phase=phase,
             )
-
-            # Auto-blacklist a repeated INVALID signature (stable validator
-            # reason → safe to pattern-match). "skipped" outcomes are NOT
-            # blacklisted: their coarse pattern would over-match (e.g. one
-            # scope-violating numeric_trial would ban all numeric_trials).
-            if (
-                not skip_bug_corrupted_by
-                and skip_status == "invalid"
-                and sig_seen >= INVALID_SIGNATURE_BLACKLIST_THRESHOLD
-            ):
-                append_blacklist(
-                    action,
-                    trial_counter,
-                    f"Auto-blacklisted: {sig_seen}× invalid — {skip_reason[:80]}",
-                    reason_class="invalid_repeat",
-                )
-                blacklist = load_blacklist()
-
-            trial_counter += 1
-            state["trial_counter"] = trial_counter
-            state["in_flight_trial"] = None
-            save_state(state, merge_control=True)
-
-            # Hard circuit-breaker mirroring MAX_CONSECUTIVE_META: a run of
-            # non-executing actions means a stuck planner / impossible action
-            # space. Latch paused=True so a supervisor restart cannot re-enter
-            # the loop (same durable-halt semantics as the meta-action guard).
-            if not skip_bug_corrupted_by and skip_streak >= MAX_CONSECUTIVE_SKIP:
-                _latch_daemon_halt(state, "skip_action_loop")
-                exit_trigger = "skip_action_loop"
-                log.error(
-                    "Planner emitted %d consecutive non-executing actions "
-                    "(last: %s — %s); pausing for operator review (stuck planner "
-                    "or impossible action space).",
-                    skip_streak,
-                    action_type,
-                    skip_reason,
-                )
-                phase.set(
-                    "skip_loop_halt",
-                    trial_id=trial_counter,
-                    skip_streak=skip_streak,
-                )
+            trial_counter, blacklist = non_metric.trial_counter, non_metric.blacklist
+            if non_metric.halt is not None:
+                exit_trigger = _latch_operator_halt(state, phase, trial_counter, non_metric.halt)
                 break
             continue
 
@@ -11147,8 +11855,6 @@ def _run_loop_inner(
         # operator can see this trial weathered a reload cleanly.
         has_exo_unrecovered = getattr(eval_result, "n_exogenous_unrecovered", 0) > 0
         has_exo_recovered = getattr(eval_result, "n_exogenous_recovered", 0) > 0
-        seq_finalized = False
-        seq_inputs: dict[str, Any] | None = None
 
         # EV-14e: pin the baseline identity HERE — before the gate runs and, critically,
         # before `gate.update_baseline()` (below) can move the reference. Captured at this
@@ -11175,135 +11881,27 @@ def _run_loop_inner(
         if isinstance(baseline_pin_record, dict) and baseline_pin_record:
             baseline_pin_record["infra_comparability"] = trial_comparability.get("status")
 
-        if has_exo_unrecovered:
-            # Bypass safety gate + archive update. Trial is journaled below
-            # as a bug-corrupted placeholder for audit; the planner's
-            # trustworthiness gate excludes it from learning surfaces.
-            from safety_gate import SafetyVerdict  # type: ignore
-
-            verdict = SafetyVerdict(passed=True)
-            failure_analysis = (
-                f"Excluded: unrecovered operator/service reload during trial "
-                f"({eval_result.n_exogenous_unrecovered}/{eval_result.n_questions} "
-                f"questions affected)"
-            )
-            finalize_numeric_trial(state, swarm, eval_result, verdict, gate, excluded=True)
-            log.warning(
-                "Trial %d skipped safety gate + archive: %s",
-                trial_counter,
-                failure_analysis,
-            )
-        else:
-            # Safety gate
-            try:
-                seq_inputs = _seq_inputs_for_trial(
-                    journal=journal,
-                    action=action,
-                    tier=eval_result.tier,
-                    candidate_override=(
-                        str(seq_fresh_eval_context.get("candidate")) if seq_fresh_eval_context else None
-                    ),
-                    quality_exclude_before_ts=quality_exclude_before_ts,
-                    rate_exclude_before_ts=_exclude_ts,
-                )
-            except Exception:
-                trial_info = state.pop("_current_optuna_trial", None)
-                if trial_info:
-                    swarm.mark_failed(trial_info["surface"], trial_info["trial_number"],
-                                      "safety gate inputs unavailable")
-                raise
-            try:
-                seq_may_be_fresh = _seq_prepare_cached_verdict(eval_result, seq_inputs)
-                verdict, numeric_observation = run_numeric_gate_check(
-                    state, gate, eval_result,
-                    question_results=list(getattr(eval_result, "question_results", []) or []),
-                    # SEQ-B: paired with the incumbent comparator built in
-                    # `_seq_inputs_for_trial`. NOT `task_rate_qph_from` — that divides the
-                    # decision-partition question count by the full batch's wall clock.
-                    task_rate=seq_task_rate_qph_from(eval_result),
-                    baseline_profile=seq_inputs["baseline_profile"],
-                    baseline_task_rate=seq_inputs["baseline_task_rate"],
-                    prior_quality_obs=seq_inputs["prior_quality_obs"],
-                    prior_rate_obs=seq_inputs["prior_rate_obs"],
-                    candidate=seq_inputs["candidate"],
-                    core_id=seq_inputs["core_id"],
-                )
-                if seq_may_be_fresh:
-                    _seq_attach_rate_era_witness(verdict, seq_inputs)
-            except Exception as exc:  # noqa: BLE001 - SEQ-3b: seq inputs must never crash the loop
-                # SEQ-3b: mirror the actions.py action-gate fallback
-                # (_action_gate_check). A corrupt journal-derived seq input (e.g. an
-                # out-of-range z that slipped past the rebuild guard) must fail THIS
-                # trial safely, not tear down the whole optimization loop. Fall back to
-                # the legacy (non-sequential) gate check: baseline_profile omitted =>
-                # the e-process path is not taken => verdict.seq is None =>
-                # seq_confirmed=None downstream (conservative: no baseline ratchet).
-                log.warning(
-                    "Main-loop safety gate fell back to legacy check "
-                    "(sequential inputs raised %s: %s)",
-                    type(exc).__name__,
-                    exc,
-                )
-                try:
-                    verdict, numeric_observation = run_numeric_gate_check(state, gate, eval_result)
-                except Exception:
-                    trial_info = state.pop("_current_optuna_trial", None)
-                    if trial_info:
-                        swarm.mark_failed(trial_info["surface"], trial_info["trial_number"],
-                                          "safety gate failed before producing a verdict")
-                    raise
-            finalize_numeric_trial(state, swarm, eval_result, verdict, gate,
-                                   observation=numeric_observation)
-            if isinstance(getattr(verdict, "seq", None), dict):
-                verdict.seq["alpha_wealth"] = seq_inputs.get("alpha_wealth")
-            seq_finalized = _annotate_seq_promotion_finalization(
-                verdict.seq,
-                baseline_reference=seq_inputs.get("baseline_reference"),
-                is_fresh_eval=seq_fresh_eval_context is not None,
-                fresh_eval_context=seq_fresh_eval_context,
-            )
-            if (
-                verdict.seq is not None
-                and verdict.seq.get("baseline_reference_state") == "stale-reference"
-            ):
-                verdict.categories.append("seq_stale_reference")
-            failure_analysis = gate.analyze_failure(eval_result, verdict)
-            if not verdict:
-                log.warning("Safety violations: %s", "; ".join(verdict.violations))
-                if gate.should_rollback():
-                    log.error("Consecutive failure limit reached, rolling back")
-                    state["_dispatch_deficiency"] = "consecutive_failures"  # AP-14
-                    # B2: Auto-append failing config to blacklist
-                    append_blacklist(
-                        action,
-                        trial_counter,
-                        f"Auto-blacklisted: 3 consecutive failures ending at trial {trial_counter}",
-                        reason_class="safety_failure",
-                    )
-                    blacklist = load_blacklist()  # Reload after append
-                    if strategy_store is not None:
-                        try:
-                            strategy_store.close()
-                        except Exception as exc:
-                            log.warning(
-                                "StrategyStore close before rollback restore failed: %s", exc
-                            )
-                    restore_result = lab.restore_checkpoint()
-                    memory = ShortTermMemory()
-                    try:
-                        strategy_store = StrategyStore()
-                        _install_planner_convention_bindings(strategy_store, journal)
-                    except Exception as exc:
-                        strategy_store = None
-                        log.warning(
-                            "StrategyStore reload after rollback restore failed: %s",
-                            exc,
-                        )
-                    log.info(
-                        "Rollback restore complete; AP-22 and StrategyStore handles reloaded: %s",
-                        restore_result,
-                    )
-                    gate.reset_failures()
+        gate_outcome = _run_safety_gate(
+            state=state,
+            gate=gate,
+            swarm=swarm,
+            lab=lab,
+            journal=journal,
+            eval_result=eval_result,
+            action=action,
+            trial_counter=trial_counter,
+            seq_fresh_eval_context=seq_fresh_eval_context,
+            quality_exclude_before_ts=quality_exclude_before_ts,
+            rate_exclude_before_ts=_exclude_ts,
+            has_exo_unrecovered=has_exo_unrecovered,
+            blacklist=blacklist,
+            memory=memory,
+            strategy_store=strategy_store,
+        )
+        verdict, failure_analysis = gate_outcome.verdict, gate_outcome.failure_analysis
+        seq_inputs, seq_finalized = gate_outcome.seq_inputs, gate_outcome.seq_finalized
+        blacklist, memory = gate_outcome.blacklist, gate_outcome.memory
+        strategy_store = gate_outcome.strategy_store
 
         # ── 4b. Self-Criticism (AP-23/AP-24) ────────────────────
         phase.set("self_criticism", trial_id=trial_counter, species=species_name)
@@ -11451,7 +12049,8 @@ def _run_loop_inner(
                     trial_id=trial_counter,
                     config_snapshot=effective_action,
                     species=species_name,
-                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    # B1-12: the journal row timestamp, so live archive == replay.
+                    timestamp=trial_journal_ts,
                     memory_count=memory_count,
                     reasoning=json.dumps(effective_action),
                 )
@@ -11489,15 +12088,10 @@ def _run_loop_inner(
                 # reached update_baseline, but the 2nd+ run of an above-baseline config is
                 # labelled reproduction_confirmed, so its cluster could never promote.
                 # (Multitier mode stages the same trial below and re-checks at final_t1.)
-                seq_confirmed = (
-                    bool(verdict.seq.get("baseline_promotion_finalized"))
-                    if verdict.seq is not None
-                    else None
-                )
                 baseline_update = gate.update_baseline(
                     eval_result,
                     source_trial_id=trial_counter,
-                    seq_confirmed=seq_confirmed,
+                    seq_confirmed=_seq_confirmed_from_verdict(verdict),
                     pending_journal_rows=(provisional_row,),
                 )
                 _log_baseline_update_result(trial_counter, baseline_update)
@@ -11547,7 +12141,7 @@ def _run_loop_inner(
                         objectives=objectives_from(eval_result),
                         config_snapshot=effective_action,
                         species=species_name,
-                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        timestamp=trial_journal_ts,
                         eval_tier=eval_result.tier,
                         memory_count=memory_count,
                         reasoning=json.dumps(effective_action),
@@ -11561,24 +12155,17 @@ def _run_loop_inner(
                 and multitier_validation_context.get("stage") == "final_t1"
             )
             if MULTITIER_PROMOTION_ENABLED and not allow_multitier_final:
-                eligible, eligibility_reason = _multitier_candidate_is_eligible(
-                    state=state,
+                eligible, eligibility_reason, pending = _stage_multitier_if_eligible(
+                    state,
                     gate=gate,
                     action=effective_action,
                     eval_result=eval_result,
                     verdict=verdict,
                     pareto_status=pareto_status,
                     served_content=trial_served_content,
+                    trial_counter=trial_counter,
                 )
                 if eligible:
-                    pending = _start_multitier_validation(
-                        state,
-                        action=effective_action,
-                        eval_result=eval_result,
-                        verdict=verdict,
-                        trial_counter=trial_counter,
-                        served_content=trial_served_content,
-                    )
                     log.info(
                         "Trial %d: T1 baseline promotion HELD for binding T2/T3 "
                         "validation (candidate=%s, next=T%s)",
@@ -11602,15 +12189,10 @@ def _run_loop_inner(
                 )
             else:
                 # Runs whether or not the RATE was measured: this promotes on QUALITY.
-                seq_confirmed = (
-                    bool(verdict.seq.get("baseline_promotion_finalized"))
-                    if verdict.seq is not None
-                    else None
-                )
                 baseline_update = gate.update_baseline(
                     eval_result,
                     source_trial_id=trial_counter,
-                    seq_confirmed=seq_confirmed,
+                    seq_confirmed=_seq_confirmed_from_verdict(verdict),
                     pending_journal_rows=(provisional_row,),
                 )
                 # B4 / SEQ-2: surface the update/refusal outcome — including a distinct
@@ -11629,15 +12211,10 @@ def _run_loop_inner(
             and bool(verdict)
             and not ap55_gate.get("hold")
         ):
-            seq_confirmed = (
-                bool(verdict.seq.get("baseline_promotion_finalized"))
-                if verdict.seq is not None
-                else None
-            )
             baseline_update = gate.update_baseline(
                 eval_result,
                 source_trial_id=trial_counter,
-                seq_confirmed=seq_confirmed,
+                seq_confirmed=_seq_confirmed_from_verdict(verdict),
                 pending_journal_rows=(provisional_row,),
             )
             _log_baseline_update_result(trial_counter, baseline_update)
@@ -11651,24 +12228,16 @@ def _run_loop_inner(
             and not isinstance(state.get(MULTITIER_PENDING_STATE_KEY), dict)
             and bool(verdict)
         ):
-            eligible, _eligibility_reason = _multitier_candidate_is_eligible(
-                state=state,
+            _stage_multitier_if_eligible(
+                state,
                 gate=gate,
                 action=effective_action,
                 eval_result=eval_result,
                 verdict=verdict,
                 pareto_status=pareto_status,
                 served_content=trial_served_content,
+                trial_counter=trial_counter,
             )
-            if eligible:
-                _start_multitier_validation(
-                    state,
-                    action=effective_action,
-                    eval_result=eval_result,
-                    verdict=verdict,
-                    trial_counter=trial_counter,
-                    served_content=trial_served_content,
-                )
 
         if (
             MULTITIER_PROMOTION_ENABLED
@@ -11693,24 +12262,9 @@ def _run_loop_inner(
             seq_alpha_wealth=seq_inputs.get("alpha_wealth") if not has_exo_unrecovered else None,
         )
 
-        # Extract hypothesis and expected mechanism from action/controller
-        hypothesis = action.get("description", "")
-        # AP-15: Fallback for species that don't provide description
-        if not hypothesis:
-            action_type = action.get("type", "")
-            if action_type == "seed_batch":
-                hypothesis = f"Seed {action.get('n_questions', 10)} questions across {action.get('suites', 'all')}"
-            elif action_type == "numeric_trial":
-                hypothesis = f"Optimize {action.get('surface', 'unknown')} surface"
-            elif action_type == "structural_experiment":
-                hypothesis = f"Toggle flags: {action.get('flags', {})}"
-            elif action_type == "consult_gate_probe":
-                hypothesis = "Probe targeted review-before-commit consult gate"
-            elif action_type in ("train_routing_models", "distill_skillbank", "rollback"):
-                hypothesis = action_type.replace("_", " ").title()
-        expected_mechanism = (
-            action.get("mutation", "") or action.get("surface", "") or action.get("type", "")
-        )
+        # Hypothesis and expected mechanism from action/controller (AP-15 fallback).
+        hypothesis = _hypothesis_for_action(action)
+        expected_mechanism = _expected_mechanism_for_action(action)
 
         # B3: Capture execution traces for next PromptForge iteration
         recent_trace_text = state.get("last_traces", "")
@@ -11764,101 +12318,20 @@ def _run_loop_inner(
             journal, species_name, trial_lineage, effective_action
         )
         if parent is not None:
-            # Compute config diff: keys that changed between parent and current
-            prev_cfg = parent.config_snapshot
-            for key in set(list(prev_cfg.keys()) + list(effective_action.keys())):
-                old_val = prev_cfg.get(key)
-                new_val = effective_action.get(key)
-                if old_val != new_val:
-                    config_diff[key] = {"old": old_val, "new": new_val}
+            config_diff = _config_diff(parent.config_snapshot, effective_action)
 
         # J11/BSV-2/BSV-3: observe-only behavior-signature differential vs the last
-        # frontier-accepted incumbent. Flag-gated (AUTOPILOT_BSV_OBSERVE=1), default-OFF.
-        # Same observe-only zone as HLE (after SafetyGate + ParetoArchive) so it CANNOT affect
-        # trial acceptance, Pareto promotion, routing, blacklists, or baseline mutation. Optional
-        # BSV-3 conflict policy only governs BSV ledger/incumbent diagnostic-state promotion.
-        bsv_payload: dict = {}
-        if os.environ.get("AUTOPILOT_BSV_OBSERVE") == "1":
-            try:
-                from bsv_observe import (  # type: ignore
-                    build_conflict_report,
-                    build_mutation_dependency_entry,
-                    compute_bsv_observe_payload,
-                )
-
-                incumbent_signature = state.get("bsv_incumbent_signature")
-                bsv_payload = compute_bsv_observe_payload(
-                    eval_result,
-                    species_name=species_name,
-                    trial_id=trial_counter,
-                    archive_member_id=f"trial:{trial_counter}",
-                    incumbent_signature=incumbent_signature,
-                    incumbent_archive_member_id=state.get("bsv_incumbent_archive_member_id"),
-                )
-                # Incumbent = last frontier entry that ALSO PASSED the SafetyGate (verdict truthy =
-                # SafetyVerdict.passed). archive.update runs even on gate-FAILED trials, so frontier
-                # alone could promote a failed trial's signature as the incumbent (finding #1).
-                if pareto_status == "frontier" and verdict:
-                    archive_member_id = bsv_payload.get("archive_member_id")
-                    signature = bsv_payload.get("signature")
-                    dependency_entry = build_mutation_dependency_entry(
-                        trial_id=trial_counter,
-                        action=action,
-                        parent_trial=parent_trial_id,
-                        bsv_payload=bsv_payload,
-                        incumbent_signature=incumbent_signature,
-                        pareto_status=pareto_status,
-                    )
-                    existing_ledger = state.get("bsv_mutation_dependency_ledger", [])
-                    if not isinstance(existing_ledger, list):
-                        existing_ledger = []
-                    conflict_report = build_conflict_report(dependency_entry, existing_ledger)
-                    bsv_payload["mutation_dependency"] = dependency_entry
-                    bsv_payload["conflict_report"] = conflict_report
-                    conflict_policy = _bsv3_conflict_policy_decision(conflict_report)
-                    if conflict_policy["enabled"]:
-                        bsv_payload["conflict_policy"] = conflict_policy
-                    if conflict_report.get("severity") in {"watch", "blocking"}:
-                        log.warning(
-                            "BSV-3 conflict review signal for trial %d: severity=%s conflicts=%s",
-                            trial_counter,
-                            conflict_report.get("severity"),
-                            conflict_report.get("conflict_count"),
-                        )
-                    if conflict_policy["ledger_update_allowed"]:
-                        state["bsv_mutation_dependency_ledger"] = [
-                            *existing_ledger[-499:],
-                            dependency_entry,
-                        ]
-                        state["bsv_incumbent_signature"] = signature
-                        state["bsv_incumbent_archive_member_id"] = archive_member_id
-                        if archive_member_id and signature:
-                            archive_signatures = state.setdefault("bsv_archive_signatures", {})
-                            archive_signatures[archive_member_id] = {
-                                "trial_id": trial_counter,
-                                "signature_hash": bsv_payload.get("signature_hash"),
-                                "signature_confidence": bsv_payload.get("signature_confidence"),
-                                "severity_vs_previous_incumbent": bsv_payload.get("severity"),
-                                "reasons": list(bsv_payload.get("reasons") or [])[:8],
-                                "conflict_severity": (bsv_payload.get("conflict_report") or {}).get(
-                                    "severity"
-                                ),
-                                "conflict_count": (bsv_payload.get("conflict_report") or {}).get(
-                                    "conflict_count"
-                                ),
-                                "signature": signature,
-                            }
-                    else:
-                        log.warning(
-                            "BSV-3 conflict policy withheld ledger/incumbent update "
-                            "for trial %d: policy=%s severity=%s conflicts=%s",
-                            trial_counter,
-                            conflict_policy["policy"],
-                            conflict_policy["severity"],
-                            conflict_policy["conflict_count"],
-                        )
-            except Exception as _bsv_err:  # observe-only must never disrupt the trial loop
-                log.debug("BSV observe skipped (trial %s): %s", trial_counter, _bsv_err)
+        # frontier-accepted incumbent (flag-gated, default OFF).
+        bsv_payload = _bsv_observe_payload(
+            state=state,
+            eval_result=eval_result,
+            species_name=species_name,
+            trial_counter=trial_counter,
+            action=action,
+            parent_trial_id=parent_trial_id,
+            pareto_status=pareto_status,
+            verdict=verdict,
+        )
 
         # W8 paired evidence observability: compare this trial's same-qid
         # outcomes with the latest marked baseline-reference draw. This is
@@ -12043,32 +12516,15 @@ def _run_loop_inner(
                 "question_ids": list(getattr(eval_result, "exogenous_question_ids", [])),
                 "marker_observations": list(getattr(eval_result, "exogenous_marker_log", [])),
             }
-        if seq_baseline_draw_reference is not None:
-            eval_details_dict["seq_baseline_reference_draw"] = True
-            eval_details_dict["seq_baseline_reference_reason"] = seq_baseline_draw_reference.get(
-                "reason", ""
+        eval_details_dict.update(
+            _selection_context_details(
+                seq_baseline_draw_reference=seq_baseline_draw_reference,
+                seq_fresh_eval_context=seq_fresh_eval_context,
+                seq_candidate_replay_context=seq_candidate_replay_context,
+                multitier_validation_context=multitier_validation_context,
+                multitier_tier_verdict=multitier_tier_verdict,
             )
-        if seq_fresh_eval_context is not None:
-            eval_details_dict["seq_promotion_fresh_eval"] = {
-                "candidate": seq_fresh_eval_context.get("candidate"),
-                "source_trial_id": seq_fresh_eval_context.get("source_trial_id"),
-            }
-        if seq_candidate_replay_context is not None:
-            eval_details_dict["seq_candidate_replay"] = {
-                "candidate": seq_candidate_replay_context.get("candidate"),
-                "source_trial_id": seq_candidate_replay_context.get("source_trial_id"),
-                "k": seq_candidate_replay_context.get("k"),
-                "combined_E": seq_candidate_replay_context.get("combined_E"),
-            }
-        if multitier_validation_context is not None:
-            eval_details_dict["multitier_validation"] = {
-                "policy_version": MULTITIER_POLICY_VERSION,
-                "stage": multitier_validation_context.get("stage"),
-                "tier": multitier_validation_context.get("tier"),
-                "candidate": multitier_validation_context.get("candidate"),
-                "source_trial_id": multitier_validation_context.get("source_trial_id"),
-                "verdict": multitier_tier_verdict,
-            }
+        )
 
         # AP-55: eval-side consumers read eval_details, so stamp the regime there too.
         eval_details_dict["infra_fingerprint_digest"] = fingerprint_digest(trial_infra_fingerprint)
@@ -12097,21 +12553,7 @@ def _run_loop_inner(
             )
         # AP-54: carry the trial's eval-fence state beside the infra regime, so a
         # fenced and an unfenced run are never read as the same regime.
-        _fence_summary = (
-            eval_result.details.get("eval_fence")
-            if isinstance(getattr(eval_result, "details", None), dict)
-            else None
-        )
-        eval_details_dict["eval_fence_state"] = (
-            str(_fence_summary.get("state") or "absent")
-            if isinstance(_fence_summary, dict)
-            else "absent"
-        )
-        eval_details_dict["eval_fence_enforcement"] = (
-            str(_fence_summary.get("fence_enforcement") or "")
-            if isinstance(_fence_summary, dict)
-            else ""
-        )
+        eval_details_dict.update(_eval_fence_fields(eval_result))
         eval_details_dict["ap55_promotion_gate"] = ap55_promotion_gate.gate_summary(
             trial_comparability.get("promotion_gate")
         )
@@ -12267,17 +12709,7 @@ def _run_loop_inner(
             or (time.time() - plot_clock["last_ts"]) >= PLOT_MAX_AGE_S
         ):
             _refresh_plots(sync=False, reason="periodic")
-            plot_paths = [
-                str(PLOTS_DIR / name)
-                for name in (
-                    "hypervolume_trend.png",
-                    "pareto_frontier_2d.png",
-                    "species_effectiveness.png",
-                    "per_suite_quality.png",
-                    "memory_convergence.png",
-                    "trial_timeline.png",
-                )
-            ]
+            plot_paths = _plot_paths()
             phase.set(
                 "async_plots_scheduled",
                 trial_id=trial_counter,
@@ -12338,14 +12770,10 @@ def _run_loop_inner(
         # in place, which triggers the recovery branch on the next
         # startup. By the time we reach here both the journal and the
         # Pareto archive are durable on disk, so it is safe to clear.
+        # B1-07: nothing journal-side changed since the final save above, so re-running
+        # the journal/archive/baseline-ledger fold here would only repeat it.
         state["in_flight_trial"] = None
-        _save_state_with_journal_archive_authority(
-            state,
-            journal,
-            archive,
-            context=f"trial {trial_counter} in-flight clear",
-            merge_control=True,
-        )
+        save_state(state, merge_control=True)
 
         # A newly accepted staged candidate becomes the next rollback anchor.
         # Checkpoint only after the WAL marker is cleared so restoring the

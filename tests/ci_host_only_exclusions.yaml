@@ -1,0 +1,10 @@
+# Reviewed host-only exclusions for ubuntu-latest CI (LOOP-81 / A6-04).
+# One reason per entry. Baseline against the integration commit is still PENDING
+# (full-suite run not done in this slice); extend only from a fresh baseline.
+exclusions:
+  - path: tests/unit/test_gpu_window_executor.py
+    reason: requires host GPU window/preflight state not present on ubuntu-latest
+  - path: tests/unit/test_gpu_shadow_lane_preflight.py
+    reason: requires host GPU and /mnt/raid0 model paths
+  - path: tests/unit/test_host_health_pause_around_flush.py
+    reason: depends on host memory/health services of the EPYC box

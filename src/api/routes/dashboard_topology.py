@@ -16,16 +16,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from scripts.server.realized_fleet import derive_realized_numa_mode
-from scripts.server.runtime_facts_manifest import (
-    read_runtime_stack_numa_mode,
-    read_runtime_stack_selected_servers,
-    runtime_facts_manifest_path,
-)
-from scripts.server.stack_numa_mode import (
-    DASHBOARD_RUNTIME_FALLBACK_NUMA_MODE,
-    VALID_STACK_NUMA_MODES,
-)
 from src.roles import Role
 from src.registry.stack_priors import (
     live_stack_role_records,
@@ -34,6 +24,47 @@ from src.registry.stack_priors import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Lazy-bound scripts.server callables (A5-03: avoid top-level src -> scripts.server
+# imports while preserving monkeypatch seams used by dashboard unit tests).
+derive_realized_numa_mode: Any = None
+read_runtime_stack_numa_mode: Any = None
+read_runtime_stack_selected_servers: Any = None
+runtime_facts_manifest_path: Any = None
+
+
+def _call_derive_realized_numa_mode() -> str | None:
+    if derive_realized_numa_mode is not None:
+        return derive_realized_numa_mode()
+    from scripts.server.realized_fleet import derive_realized_numa_mode as _fn
+
+    return _fn()
+
+
+def _call_read_runtime_stack_numa_mode() -> str | None:
+    if read_runtime_stack_numa_mode is not None:
+        return read_runtime_stack_numa_mode()
+    from scripts.server.runtime_facts_manifest import read_runtime_stack_numa_mode as _fn
+
+    return _fn()
+
+
+def _call_read_runtime_stack_selected_servers() -> list[dict[str, Any]] | None:
+    if read_runtime_stack_selected_servers is not None:
+        return read_runtime_stack_selected_servers()
+    from scripts.server.runtime_facts_manifest import (
+        read_runtime_stack_selected_servers as _fn,
+    )
+
+    return _fn()
+
+
+def _call_runtime_facts_manifest_path() -> Path:
+    if runtime_facts_manifest_path is not None:
+        return runtime_facts_manifest_path()
+    from scripts.server.runtime_facts_manifest import runtime_facts_manifest_path as _fn
+
+    return _fn()
 
 _DEFAULT_STACK_PRIORS_PATH = (
     Path(__file__).resolve().parents[3] / "orchestration" / "derived" / "stack_priors.yaml"
@@ -149,8 +180,24 @@ def _build_port_hints() -> dict[int, str]:
     return hints
 
 
-# Public compatibility map used by tests and dashboard callers.
-_PORT_HINTS: dict[int, str] = _build_port_hints()
+def _get_port_hints() -> dict[int, str]:
+    cached = globals().get("_PORT_HINTS")
+    if isinstance(cached, dict):
+        return cached
+    hints = _build_port_hints()
+    globals()["_PORT_HINTS"] = hints
+    return hints
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily populate ``_PORT_HINTS`` on first attribute access (A5-03).
+
+    Avoids executing ``_aux_service_port_hints()`` (which imports
+    ``scripts.server.stack_manifest``) during module import.
+    """
+    if name == "_PORT_HINTS":
+        return _get_port_hints()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Realized-fleet probe cache. The dashboard must render the REALIZED live fleet,
@@ -173,7 +220,7 @@ def _probe_realized_numa_mode() -> str | None:
     neutralize or substitute this without touching sockets.
     """
     try:
-        return derive_realized_numa_mode()
+        return _call_derive_realized_numa_mode()
     except Exception:
         logger.debug("realized-fleet NUMA probe failed; ignoring", exc_info=True)
         return None
@@ -203,6 +250,8 @@ def _env_declared_numa_mode() -> str | None:
     raw = os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE")
     if raw is None:
         return None
+    from scripts.server.stack_numa_mode import VALID_STACK_NUMA_MODES
+
     normalized = raw.strip().lower()
     return normalized if normalized in VALID_STACK_NUMA_MODES else None
 
@@ -242,6 +291,8 @@ def active_stack_numa_mode_resolution() -> dict[str, Any]:
         mode, source = env, "env"
         lower = []
     else:
+        from scripts.server.stack_numa_mode import DASHBOARD_RUNTIME_FALLBACK_NUMA_MODE
+
         mode, source = DASHBOARD_RUNTIME_FALLBACK_NUMA_MODE, "default"
         lower = []
 
@@ -286,14 +337,14 @@ def _fail_closed_runtime_stack_numa_mode() -> str | None:
     process backs. Mirror the URL reader's rejection here and fall back to the
     dashboard's historical env/NUMA_CONFIG default with one loud log line.
     """
-    mode = read_runtime_stack_numa_mode()
-    servers = read_runtime_stack_selected_servers()
+    mode = _call_read_runtime_stack_numa_mode()
+    servers = _call_read_runtime_stack_selected_servers()
     lineup_ok = isinstance(servers, list) and bool(servers)
     if isinstance(mode, str) and mode and lineup_ok:
         return mode.strip().lower()
 
     try:
-        manifest_present = runtime_facts_manifest_path().exists()
+        manifest_present = _call_runtime_facts_manifest_path().exists()
     except Exception:
         manifest_present = False
     if manifest_present:
@@ -319,7 +370,7 @@ def _manifest_server_label(server: dict[str, Any]) -> str:
 
 def _manifest_port_hints(numa_mode: str | None = None) -> dict[int, str]:
     if numa_mode is None and os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE") is None:
-        runtime_servers = read_runtime_stack_selected_servers()
+        runtime_servers = _call_read_runtime_stack_selected_servers()
         if runtime_servers is not None:
             hints: dict[int, str] = {}
             for server in runtime_servers:
@@ -385,7 +436,7 @@ def _configured_numa_port_hints() -> dict[int, str]:
 
 def _port_hint(port: int) -> str:
     return (
-        _PORT_HINTS.get(port)
+        _get_port_hints().get(port)
         or _manifest_port_hints().get(port)
         or _configured_numa_port_hints().get(port)
         or f"port_{port}"
@@ -448,25 +499,19 @@ def _role_color(role: str) -> str:
 def role_aliases(role: str) -> list[str]:
     """Return the list of alias role names served by the same llama-server.
 
-    Reads `shared_with_first_n` from stack_manifest.ROLE_LAUNCH_META. e.g.
-    `frontdoor` returns `["coder_escalation", "worker_summarize"]`. Returns []
-    when the role has no aliases or when the manifest cannot be imported
-    (test contexts, scripts run outside the stack tree).
+    Reads `shared_with_first_n` from scripts.server.stack_manifest.ROLE_LAUNCH_META.
+    e.g. `frontdoor` returns `["coder_escalation", "worker_summarize"]`. Returns []
+    when the role has no aliases or when the manifest cannot be imported.
     """
     base = base_role(role)
     try:
-        # Lazy import — keeps dashboard_topology importable without the scripts
-        # tree on sys.path (e.g. unit tests).
-        import sys
-        scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "server"
-        if str(scripts_dir) not in sys.path:
-            sys.path.insert(0, str(scripts_dir))
-        from stack_manifest import ROLE_LAUNCH_META  # type: ignore
-        meta = ROLE_LAUNCH_META.get(base, {})
-        aliases = meta.get("shared_with_first_n") or []
-        return list(aliases)
-    except Exception:
+        from scripts.server.stack_manifest import ROLE_LAUNCH_META
+    except ImportError as exc:
+        logger.warning("role_aliases(%r): failed to import stack_manifest: %s", role, exc)
         return []
+    meta = ROLE_LAUNCH_META.get(base, {})
+    aliases = meta.get("shared_with_first_n") or []
+    return list(aliases)
 
 
 # --- Extern/unmanaged attribution (dashboard task M3, 2026-07-23) ------------
@@ -513,7 +558,7 @@ def _llama_fleet_markers() -> dict[int, dict[str, Any]]:
 def _launch_contract_ports() -> set[int]:
     """Ports in the current runtime launch contract (realized selected servers)."""
     try:
-        servers = read_runtime_stack_selected_servers()
+        servers = _call_read_runtime_stack_selected_servers()
     except Exception:
         return set()
     if not servers:
@@ -905,7 +950,7 @@ def _load_state_services(state_path: Path) -> list[dict[str, Any]]:
 def expected_stack_services(numa_mode: str | None = None) -> list[dict[str, Any]]:
     """Expected stack servers from the launch manifest, including unloaded ports."""
     if numa_mode is None and "ORCHESTRATOR_STACK_NUMA_MODE" not in os.environ:
-        runtime_servers = read_runtime_stack_selected_servers()
+        runtime_servers = _call_read_runtime_stack_selected_servers()
         if runtime_servers is not None:
             return _expected_services_from_manifest_servers(runtime_servers)
 

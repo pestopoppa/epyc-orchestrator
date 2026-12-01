@@ -82,13 +82,11 @@ typecheck:
 
 # Run unit tests (stub)
 unit:
-    @echo "==> unit (stub)"
-    @echo "  (no unit tests yet)"
+    make test
 
 # Run integration tests (stub)
 integration:
-    @echo "==> integration (stub)"
-    @echo "  (no integration tests yet)"
+    make test
 
 # ── Cleanup ───────────────────────────────────────────────────────────────────
 
