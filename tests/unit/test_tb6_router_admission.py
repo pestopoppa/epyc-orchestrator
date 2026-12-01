@@ -24,6 +24,7 @@ from src.routing.gpu_concurrency_admission import (
     gpu_np_budget_admission_enabled,
     lookup_np_policy,
     reset_gpu_admission_controller,
+    select_best_gpu_arm,
 )
 
 
@@ -111,9 +112,7 @@ class TestNpCeilingEnforcement:
         ],
     )
     def test_architect_critic_np_ceiling_buckets(self, budget, expected_ceiling):
-        opt_np, agg_tps, per_req_tps, np_ceiling = lookup_np_policy(
-            "architect_critic", budget
-        )
+        opt_np, agg_tps, per_req_tps, np_ceiling = lookup_np_policy("architect_critic", budget)
         assert np_ceiling == expected_ceiling
         assert 1 <= opt_np <= np_ceiling
         assert agg_tps > 0.0
@@ -122,9 +121,7 @@ class TestNpCeilingEnforcement:
     def test_enforces_np16_at_8k(self):
         ctrl = GpuConcurrencyAdmissionController()
         for idx in range(16):
-            dec = ctrl.acquire_slot(
-                "architect_critic", 8192, slot_id=f"s{idx}", enabled=True
-            )
+            dec = ctrl.acquire_slot("architect_critic", 8192, slot_id=f"s{idx}", enabled=True)
             assert dec.action == ACTION_ADMIT
             assert dec.admitted is True
             assert dec.active_slots == idx + 1
@@ -141,9 +138,7 @@ class TestNpCeilingEnforcement:
     def test_enforces_np8_at_16k(self):
         ctrl = GpuConcurrencyAdmissionController()
         for idx in range(8):
-            dec = ctrl.acquire_slot(
-                "Qwen3.8-27B-Q8_0", 16384, slot_id=f"s{idx}", enabled=True
-            )
+            dec = ctrl.acquire_slot("Qwen3.8-27B-Q8_0", 16384, slot_id=f"s{idx}", enabled=True)
             assert dec.action == ACTION_ADMIT
             assert dec.admitted is True
 
@@ -158,9 +153,7 @@ class TestNpCeilingEnforcement:
 
     def test_enforces_np1_at_32k_and_blocks_mixed_packing(self):
         ctrl = GpuConcurrencyAdmissionController()
-        first = ctrl.acquire_slot(
-            ":8083", 32768, slot_id="deep-0", enabled=True
-        )
+        first = ctrl.acquire_slot(":8083", 32768, slot_id="deep-0", enabled=True)
         assert first.action == ACTION_ADMIT
         assert first.np_ceiling == 1
 
@@ -214,9 +207,7 @@ class TestMoeForbiddenNp2:
 
     def test_dense_architect_critic_allows_np2(self):
         ctrl = GpuConcurrencyAdmissionController()
-        dec = ctrl.evaluate_admission(
-            "architect_critic", 2048, target_np=2, enabled=True
-        )
+        dec = ctrl.evaluate_admission("architect_critic", 2048, target_np=2, enabled=True)
         assert dec.admitted is True
         assert dec.action == ACTION_ADMIT
 
@@ -335,6 +326,7 @@ class TestC27R5SurfaceConsistencyAndHook:
             "architect_critic",
             "inkling2_mini",
             "q38fn_hybrid",
+            "frontdoor_mi210_vram",
         }
 
     def test_c27_r5_verified_numbers_match_catalog(self):
@@ -360,9 +352,7 @@ class TestC27R5SurfaceConsistencyAndHook:
             "C27-R5-MI210-PPL-ROUTES-AND-SERVING-MATRIX.json"
         )
         if matrix_path.exists():
-            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))[
-                "stage4_serving_np_matrix"
-            ]
+            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))["stage4_serving_np_matrix"]
             ac_pts = {(sp.budget_tokens, sp.np): sp for sp in ac.surface_points}
             assert ac_pts[(8192, 2)].agg_tps == pytest.approx(
                 matrix["27b_df2_np2"]["agg_tps"], abs=0.02
@@ -405,3 +395,127 @@ class TestC27R5SurfaceConsistencyAndHook:
         assert blocked.admitted is False
         assert blocked.action == ACTION_QUEUE
         assert blocked.binding_constraint == "np_ceiling"
+
+
+class TestFrontdoorMi210Vram:
+    ROLE = "frontdoor_mi210_vram"
+
+    def test_surface_metadata_and_kv_geometry(self):
+        sf = get_gpu_serving_surface(self.ROLE)
+        assert sf.model_id == "Qwen3.6-35B-A3B-MTP-Q8_0"
+        assert sf.is_moe is True
+        assert sf.forbidden_nps == (2,)
+        assert sf.draft_p_min == 0.0
+        # 10 full-attn layers * 2(K+V) * 2 kv_heads * 256 dim * 34/32 (q8_0)
+        assert sf.kv_bytes_per_token == 10 * 2 * 2 * 256 * 34 // 32 == 10880
+        for alias in ("Qwen3.6-35B-A3B-MTP-Q8_0", "qwen36_35b_a3b_mtp_q8_local"):
+            assert get_gpu_serving_surface(alias) is sf
+        # bare "frontdoor" stays a non-GPU CPU role
+        assert dataclasses.replace(sf).role == self.ROLE
+        with pytest.raises(KeyError):
+            get_gpu_serving_surface("frontdoor")
+
+    def test_wave8_receipt_numbers(self):
+        pts = {
+            (sp.budget_tokens, sp.np): sp
+            for sp in get_gpu_serving_surface(self.ROLE).surface_points
+        }
+        assert pts[(1536, 1)].agg_tps == pytest.approx(153.56, abs=0.01)
+        assert pts[(1536, 4)].agg_tps == pytest.approx(306.75, abs=0.01)
+        assert pts[(1536, 8)].agg_tps == pytest.approx(273.58, abs=0.01)
+        assert pts[(1536, 16)].agg_tps == pytest.approx(334.77, abs=0.01)
+        assert pts[(32768, 1)].agg_tps == pytest.approx(151.59, abs=0.01)
+        assert pts[(65536, 1)].agg_tps == pytest.approx(121.31, abs=0.01)
+        for (_, n), sp in pts.items():
+            assert sp.per_req_tps == pytest.approx(sp.agg_tps / n, rel=1e-6)
+
+    def test_lookup_policy_by_budget(self):
+        assert lookup_np_policy(self.ROLE, 1024)[0] == 16
+        assert lookup_np_policy(self.ROLE, 1024)[1] == pytest.approx(334.768163)
+        np_, agg, _, ceil = lookup_np_policy(self.ROLE, 32768)
+        assert (np_, ceil) == (1, 1) and agg == pytest.approx(151.585489)
+        np_, agg, _, ceil = lookup_np_policy(self.ROLE, 65536)
+        assert (np_, ceil) == (1, 1) and agg == pytest.approx(121.313331)
+
+    def test_admission_flag_on_ceiling_and_forbidden_np(self):
+        ctrl = GpuConcurrencyAdmissionController()
+        ok = ctrl.evaluate_admission(self.ROLE, 1024, enabled=True, acquire=True, slot_id="a")
+        assert ok.action == ACTION_ADMIT and ok.np_ceiling == 16
+        forbidden = ctrl.evaluate_admission(
+            self.ROLE, 1024, target_np=2, enabled=True, prefer_cpu_fallback=False
+        )
+        assert forbidden.admitted is False
+        assert forbidden.binding_constraint == "forbidden_np"
+        long_first = ctrl.evaluate_admission(
+            self.ROLE, 65536, enabled=True, acquire=True, slot_id="L"
+        )
+        assert long_first.np_ceiling == 1
+        blocked = ctrl.evaluate_admission(self.ROLE, 65536, enabled=True)
+        assert blocked.binding_constraint == "np_ceiling"
+        assert blocked.fallback_target == "frontdoor"
+
+    def test_flag_off_pass_through_unchanged(self):
+        dec = evaluate_gpu_concurrency_admission(self.ROLE, 65536, target_np=2)
+        assert dec.action == ACTION_ADMIT and dec.admitted is True
+        assert dec.binding_constraint == "flag_off" and dec.reason == "flag_off"
+        assert dec.optimal_np == 0 and dec.np_ceiling == 0 and dec.slot_id is None
+
+
+class TestSelectBestGpuArm:
+    def test_short_budget_idle_prefers_a3b(self):
+        sel = select_best_gpu_arm(1024, 0)
+        assert sel is not None
+        assert sel.role == "frontdoor_mi210_vram"
+        assert sel.expected_agg_tps == pytest.approx(153.561769)
+        assert len(sel.evaluations) == len(OPTIMAL_GPU_SERVING_CATALOG)
+
+    def test_short_budget_high_load_prefers_a3b_np16(self):
+        sel = select_best_gpu_arm(1024, 15)
+        assert sel is not None and sel.role == "frontdoor_mi210_vram"
+        assert sel.projected_np == sel.operating_np == 16
+        assert sel.expected_agg_tps == pytest.approx(334.768163)
+
+    def test_forbidden_np2_skips_moe_arms(self):
+        sel = select_best_gpu_arm(1024, 1)
+        assert sel is not None
+        by_role = {e.role: e for e in sel.evaluations}
+        for moe in ("frontdoor_mi210_vram", "inkling2_mini", "architect_general"):
+            assert by_role[moe].feasible is False
+            assert by_role[moe].reason == "forbidden_np"
+        assert sel.role == "architect_critic"
+        assert sel.projected_np == 2
+
+    def test_medium_budget_load(self):
+        sel = select_best_gpu_arm(8192, 0)
+        assert sel is not None and sel.role == "frontdoor_mi210_vram"
+        # A3B ceiling is 1 at 8k: second request must go elsewhere.
+        sel2 = select_best_gpu_arm(8192, 2)
+        assert sel2 is not None and sel2.role != "frontdoor_mi210_vram"
+        by_role = {e.role: e for e in sel2.evaluations}
+        assert by_role["frontdoor_mi210_vram"].reason == "np_ceiling"
+
+    def test_long_budget(self):
+        sel = select_best_gpu_arm(32768, 0)
+        assert sel is not None and sel.role == "frontdoor_mi210_vram"
+        assert sel.expected_agg_tps == pytest.approx(151.585489)
+        sel64 = select_best_gpu_arm(65536, 0, candidates=["frontdoor_mi210_vram"])
+        assert sel64 is not None and sel64.expected_agg_tps == pytest.approx(121.313331)
+        assert select_best_gpu_arm(65536, 1, candidates=["frontdoor_mi210_vram"]) is None
+
+    def test_candidates_subset_alias_and_errors(self):
+        sel = select_best_gpu_arm(1024, 0, candidates=["architect_critic", "inkling2_mini"])
+        assert sel is not None and sel.role == "inkling2_mini"
+        sel = select_best_gpu_arm(1024, 0, candidates=[":8083", "qwen36_35b_a3b_mtp_q8_local"])
+        assert sel is not None and sel.role == "frontdoor_mi210_vram"
+        with pytest.raises(KeyError):
+            select_best_gpu_arm(1024, 0, candidates=["nope"])
+        with pytest.raises(ValueError):
+            select_best_gpu_arm(-1, 0)
+        with pytest.raises(ValueError):
+            select_best_gpu_arm(1024, -1)
+
+    def test_selector_ignores_feature_flag(self, monkeypatch):
+        off = select_best_gpu_arm(2048, 3)
+        monkeypatch.setenv("ORCHESTRATOR_GPU_NP_BUDGET_ADMISSION", "1")
+        reset_features()
+        assert select_best_gpu_arm(2048, 3) == off

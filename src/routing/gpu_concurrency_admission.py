@@ -8,6 +8,8 @@ Implements the non-inference GPU admission & concurrency-policy layer specified 
    - ``architect_critic`` (``Qwen3.8-27B-Q8_0``, ``:8083``, dense)
    - ``inkling2_mini`` (``Inkling-2-Mini-GSQ-RCO-IQ3_S``, MoE, ``forbidden_nps=(2,)``)
    - ``q38fn_hybrid`` (``Qwen3.8-Flash-Next-UD-IQ4_XS``, ``:8074``, MoE, ``forbidden_nps=(2,)``)
+   - ``frontdoor_mi210_vram`` (``Qwen3.6-35B-A3B-MTP-Q8_0``, MI210 100% VRAM, MoE,
+     ``forbidden_nps=(2,)``, ``draft_p_min=0.0``; C27-r6 Wave 8 bare receipts)
 2. Pure lookup ``lookup_np_policy(model_id, reasoning_budget_tokens)`` returning
    ``(optimal_np, expected_agg_tps, expected_per_req_tps, np_ceiling)``.
 3. Thread-safe ``GpuConcurrencyAdmissionController`` tracking active slot KV load
@@ -15,7 +17,10 @@ Implements the non-inference GPU admission & concurrency-policy layer specified 
    ``bw_collapse_budget_gib``, enforcing ``np_ceiling(budget)`` and MoE ``np=2``
    exclusions, and emitting typed ``AdmissionDecision`` (``ADMIT`` | ``QUEUE`` |
    ``SHED_BUDGET`` | ``ROUTE_CPU``).
-4. Strictly gated behind ``features().gpu_np_budget_admission`` (default ``False``):
+4. Pure cross-model helper ``select_best_gpu_arm(budget_tokens, active_load, candidates=...)``
+   choosing which GPU arm sustains the highest throughput at ``(budget, load)`` without
+   breaching np ceilings, VRAM/BW KV budgets, or forbidden MoE ``np=2`` operating points.
+5. Strictly gated behind ``features().gpu_np_budget_admission`` (default ``False``):
    when OFF, admission returns unconditional ``ADMIT`` pass-through with zero live
    behavior change.
 """
@@ -29,7 +34,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -95,6 +100,7 @@ class GpuServingSurface:
     forbidden_nps: tuple[int, ...] = ()
     cpu_fallback_role: str = ""
     aliases: tuple[str, ...] = ()
+    draft_p_min: float | None = None
 
     def __post_init__(self) -> None:
         if not str(self.model_id or "").strip():
@@ -152,14 +158,22 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         np_ceiling_by_budget={2048: 16, 8192: 16, 16384: 8, 32768: 1},
         surface_points=(
             SurfacePoint(2048, 1, 63.89, 63.89, source="C27-r5:stage3_27b_served.np1_df2"),
-            SurfacePoint(2048, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"),
+            SurfacePoint(
+                2048, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"
+            ),
             SurfacePoint(2048, 4, 93.19, 23.2975, 46.78, "C27-r5:stage3_27b_served.np4_kvq8_262k"),
-            SurfacePoint(2048, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"),
+            SurfacePoint(
+                2048, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"
+            ),
             SurfacePoint(2048, 16, 152.9, 9.55625, source="TB-6-exec:A3_L2k"),
             SurfacePoint(8192, 1, 63.89, 63.89, source="C27-r5:stage3_27b_served.np1_df2"),
-            SurfacePoint(8192, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"),
+            SurfacePoint(
+                8192, 2, 77.67, 38.835, 38.48, "C27-r5:stage4_serving_np_matrix.27b_df2_np2"
+            ),
             SurfacePoint(8192, 4, 93.19, 23.2975, 46.78, "C27-r5:stage3_27b_served.np4_kvq8_262k"),
-            SurfacePoint(8192, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"),
+            SurfacePoint(
+                8192, 8, 112.89, 14.11125, 46.07, "C27-r5:stage4_serving_np_matrix.27b_df2_np8"
+            ),
             SurfacePoint(8192, 16, 104.0, 6.5, source="TB-6-exec:A3_L8k"),
             SurfacePoint(16384, 1, 41.4, 41.4, source="TB-6-exec:A3_L16k"),
             SurfacePoint(16384, 2, 64.0, 32.0, source="TB-6-exec:A3_L16k"),
@@ -197,19 +211,52 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         surface_points=(
             SurfacePoint(2048, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
             SurfacePoint(2048, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
-            SurfacePoint(2048, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
-            SurfacePoint(2048, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
-            SurfacePoint(2048, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"),
-            SurfacePoint(2048, 64, 379.33, 5.927031, 18.83, "C27-r5:stage4_ink2_served.np64_plain_wpr1"),
+            SurfacePoint(
+                2048, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"
+            ),
+            SurfacePoint(
+                2048,
+                16,
+                252.57,
+                15.785625,
+                13.93,
+                "C27-r5:stage4_serving_np_matrix.ink2_plain_np16",
+            ),
+            SurfacePoint(
+                2048, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"
+            ),
+            SurfacePoint(
+                2048, 64, 379.33, 5.927031, 18.83, "C27-r5:stage4_ink2_served.np64_plain_wpr1"
+            ),
             SurfacePoint(8192, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
             SurfacePoint(8192, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
-            SurfacePoint(8192, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
-            SurfacePoint(8192, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
-            SurfacePoint(8192, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"),
+            SurfacePoint(
+                8192, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"
+            ),
+            SurfacePoint(
+                8192,
+                16,
+                252.57,
+                15.785625,
+                13.93,
+                "C27-r5:stage4_serving_np_matrix.ink2_plain_np16",
+            ),
+            SurfacePoint(
+                8192, 32, 316.74, 9.898125, 15.55, "C27-r5:stage4_serving_np_matrix.ink2_plain_np32"
+            ),
             SurfacePoint(16384, 1, 88.75, 88.75, 17.61, "C27-r5:stage4_ink2_served.np1_dspark"),
             SurfacePoint(16384, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
-            SurfacePoint(16384, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"),
-            SurfacePoint(16384, 16, 252.57, 15.785625, 13.93, "C27-r5:stage4_serving_np_matrix.ink2_plain_np16"),
+            SurfacePoint(
+                16384, 8, 217.79, 27.22375, 13.05, "C27-r5:stage4_serving_np_matrix.ink2_plain_np8"
+            ),
+            SurfacePoint(
+                16384,
+                16,
+                252.57,
+                15.785625,
+                13.93,
+                "C27-r5:stage4_serving_np_matrix.ink2_plain_np16",
+            ),
             SurfacePoint(32768, 1, 44.83, 44.83, source="C27-r5:stage3_ink2_32k_summary.n_gen16"),
             SurfacePoint(32768, 4, 113.12, 28.28, 19.39, "C27-r5:stage4_ink2_served.np4_dspark"),
         ),
@@ -241,14 +288,28 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         np_ceiling_by_budget={2048: 4, 8192: 1, 16384: 1, 32768: 1},
         surface_points=(
             SurfacePoint(2048, 1, 52.48, 52.48, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d1k"),
-            SurfacePoint(2048, 2, 46.78, 23.39, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d1k"),
-            SurfacePoint(2048, 4, 55.01, 13.7525, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d1k"),
+            SurfacePoint(
+                2048, 2, 46.78, 23.39, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d1k"
+            ),
+            SurfacePoint(
+                2048, 4, 55.01, 13.7525, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d1k"
+            ),
             SurfacePoint(8192, 1, 52.48, 52.48, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d1k"),
-            SurfacePoint(8192, 2, 25.13, 12.565, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d4k"),
-            SurfacePoint(8192, 4, 26.79, 6.6975, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d4k"),
-            SurfacePoint(16384, 1, 45.14, 45.14, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d16k"),
-            SurfacePoint(32768, 1, 45.45, 45.45, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d32k"),
-            SurfacePoint(45000, 1, 38.76, 38.76, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d45k"),
+            SurfacePoint(
+                8192, 2, 25.13, 12.565, 60.93, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np2.d4k"
+            ),
+            SurfacePoint(
+                8192, 4, 26.79, 6.6975, 61.73, "Q38FN-HYBRID-MI210-CONCURRENT-NP2-NP4:np4.d4k"
+            ),
+            SurfacePoint(
+                16384, 1, 45.14, 45.14, 61.05, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d16k"
+            ),
+            SurfacePoint(
+                32768, 1, 45.45, 45.45, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d32k"
+            ),
+            SurfacePoint(
+                45000, 1, 38.76, 38.76, 61.06, "C27-r5:stage6_q38fn_hybrid_c27r5.mtp.d45k"
+            ),
         ),
         forbidden_nps=(2,),
         cpu_fallback_role="architect_general_cpu_48t",
@@ -263,10 +324,93 @@ def _build_default_catalog() -> dict[str, GpuServingSurface]:
         ),
     )
 
+    # 4. frontdoor_mi210_vram: Qwen3.6-35B-A3B-MTP-Q8_0 on MI210 100% VRAM (MoE, forbidden np=2)
+    # KV geometry (qwen35moe GGUF): 40 layers, full_attention_interval=4 -> 10 full-attn layers *
+    # 2(K+V) * 2 kv_heads * 256 dim * (34/32) B = 10,880 B/tok (q8_0 KV; f16 = 20,480 B/tok).
+    # Config c27r5-35b-a3b-mi210-vram (C27-R5-CANONICAL-SERVING-CONFIGS.json): fa=on, q8_0/q8_0 KV,
+    # spec_type=draft-mtp, draft_max=3, draft_p_min=0.0 (p_min>0 -> variable-length drafts -> -53% HIP-graph
+    # cliff), n_ctx_by_np {1: 4096, 4: 6144, 8: 12288, 16: 24576} -> 1536 tok/slot for np>=4.
+    # Wave 8 bare receipts (commit 66962c18f), sum_slot_tps (agg_tps in source tag):
+    #   np1 153.561769 (WAVE8-BARE-DEFAULTS-AND-KVQ-KMEAN-MI210), np4 306.750106 (same),
+    #   np8 273.575763 / agg 167.486982, np16 334.768163 / agg 194.46494 (WAVE8-BARE-EXTENDED-PEAKS-MI210),
+    #   d32k 151.585489, d64k 121.313331 (WAVE8-BARE-35B-A3B-LONGCTX-MI210, np=1).
+    # np8 < np4 sum (non-monotone); lookup still picks the max-agg non-forbidden point (np16 at <=1536).
+    # Long-ctx measured at np=1 only -> np_ceiling=1 above 4096 tok. vram_cap/bw budgets are conservative
+    # policy values (not measured knees): 64k tok * 10,880 B = 0.66 GiB; 1.0 GiB BW budget ~ 98.7k tok.
+    frontdoor_mi210_vram = GpuServingSurface(
+        model_id="Qwen3.6-35B-A3B-MTP-Q8_0",
+        role="frontdoor_mi210_vram",
+        port=0,
+        is_moe=True,
+        kv_bytes_per_token=10880,
+        vram_cap_gib=24.0,
+        bw_collapse_budget_gib=1.0,
+        np_ceiling_by_budget={1536: 16, 4096: 1, 32768: 1, 65536: 1},
+        surface_points=(
+            SurfacePoint(
+                1536,
+                1,
+                153.561769,
+                153.561769,
+                36.788006,
+                "WAVE8-BARE-DEFAULTS-AND-KVQ-KMEAN-MI210:35B_A3B_MTP_bare_np1",
+            ),
+            SurfacePoint(
+                1536,
+                4,
+                306.750106,
+                76.6875265,
+                37.644615,
+                "WAVE8-BARE-DEFAULTS-AND-KVQ-KMEAN-MI210:35B_A3B_MTP_bare_np4",
+            ),
+            SurfacePoint(
+                1536,
+                8,
+                273.575763,
+                34.19697,
+                38.73571,
+                "WAVE8-BARE-EXTENDED-PEAKS-MI210:a3b_mtp_bare.np8(agg=167.486982)",
+            ),
+            SurfacePoint(
+                1536,
+                16,
+                334.768163,
+                20.92301,
+                41.01289,
+                "WAVE8-BARE-EXTENDED-PEAKS-MI210:a3b_mtp_bare.np16(agg=194.46494)",
+            ),
+            SurfacePoint(
+                4096,
+                1,
+                153.561769,
+                153.561769,
+                36.788006,
+                "WAVE8-BARE-DEFAULTS-AND-KVQ-KMEAN-MI210:35B_A3B_MTP_bare_np1",
+            ),
+            SurfacePoint(
+                32768, 1, 151.585489, 151.585489, source="WAVE8-BARE-35B-A3B-LONGCTX-MI210:d32k"
+            ),
+            SurfacePoint(
+                65536, 1, 121.313331, 121.313331, source="WAVE8-BARE-35B-A3B-LONGCTX-MI210:d64k"
+            ),
+        ),
+        forbidden_nps=(2,),
+        cpu_fallback_role="frontdoor",
+        aliases=(
+            "frontdoor_mi210_vram",
+            "c27r5-35b-a3b-mi210-vram",
+            "coder_moe_35b_a3b_mi210",
+            "qwen3.6-35b-a3b-mtp-q8_0",
+            "qwen36_35b_a3b_mtp_q8_local",
+        ),
+        draft_p_min=0.0,
+    )
+
     return {
         "architect_critic": architect_critic,
         "inkling2_mini": inkling2_mini,
         "q38fn_hybrid": q38fn_hybrid,
+        "frontdoor_mi210_vram": frontdoor_mi210_vram,
     }
 
 
@@ -383,7 +527,9 @@ def load_gpu_serving_catalog_from_registry(
             return catalog
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001 - fail safe to verified built-in catalog
-        logger.warning("Failed reading %s for GPU KV constants (%s); using built-in catalog", path, exc)
+        logger.warning(
+            "Failed reading %s for GPU KV constants (%s); using built-in catalog", path, exc
+        )
         return catalog
 
     if not isinstance(doc, Mapping):
@@ -503,9 +649,7 @@ def lookup_np_policy(
     ]
     if not bucket_candidates:
         bucket_candidates = [
-            sp
-            for sp in surface.surface_points
-            if sp.np <= np_ceiling and sp.np not in forbidden
+            sp for sp in surface.surface_points if sp.np <= np_ceiling and sp.np not in forbidden
         ]
     if not bucket_candidates:
         raise ValueError(
@@ -515,6 +659,126 @@ def lookup_np_policy(
 
     best = max(bucket_candidates, key=lambda sp: (sp.agg_tps, sp.per_req_tps, -sp.np))
     return (best.np, best.agg_tps, best.per_req_tps, np_ceiling)
+
+
+@dataclass(frozen=True)
+class GpuArmCandidateEval:
+    """Per-candidate feasibility record produced by ``select_best_gpu_arm``."""
+
+    role: str
+    model_id: str
+    feasible: bool
+    reason: str
+    projected_np: int = 0
+    operating_np: int = 0
+    expected_agg_tps: float = 0.0
+    expected_per_req_tps: float = 0.0
+
+
+@dataclass(frozen=True)
+class GpuArmSelection:
+    """Winning GPU arm for ``(budget_tokens, active_load)`` plus all candidate evaluations."""
+
+    role: str
+    model_id: str
+    budget_tokens: int
+    active_load: int
+    projected_np: int
+    operating_np: int
+    expected_agg_tps: float
+    expected_per_req_tps: float
+    evaluations: tuple[GpuArmCandidateEval, ...]
+
+
+def _evaluate_arm(surface: GpuServingSurface, budget: int, active_load: int) -> GpuArmCandidateEval:
+    def _no(reason: str, projected: int = 0) -> GpuArmCandidateEval:
+        return GpuArmCandidateEval(surface.role, surface.model_id, False, reason, projected)
+
+    projected = active_load + 1
+    ceiling = surface.np_ceiling(budget)
+    if projected > ceiling:
+        return _no("np_ceiling", projected)
+    if projected in surface.forbidden_nps:
+        return _no("forbidden_np", projected)
+    projected_gib = projected * budget * surface.kv_bytes_per_token / _GIB_BYTES
+    if projected_gib > surface.vram_cap_gib:
+        return _no("vram_cap", projected)
+    if projected_gib > surface.bw_collapse_budget_gib:
+        return _no("bw_collapse", projected)
+
+    buckets = sorted({sp.budget_tokens for sp in surface.surface_points})
+    target_bucket = next((b for b in buckets if budget <= b), buckets[-1])
+    forbidden = set(surface.forbidden_nps)
+    points = [
+        sp
+        for sp in surface.surface_points
+        if sp.budget_tokens == target_bucket
+        and projected <= sp.np <= ceiling
+        and sp.np not in forbidden
+    ]
+    if not points:
+        return _no("no_measured_point", projected)
+    # Smallest measured np able to host the projected concurrency.
+    pt = min(points, key=lambda sp: sp.np)
+    return GpuArmCandidateEval(
+        surface.role,
+        surface.model_id,
+        True,
+        "feasible",
+        projected,
+        pt.np,
+        pt.agg_tps,
+        pt.per_req_tps,
+    )
+
+
+def select_best_gpu_arm(
+    budget_tokens: int,
+    active_load: int,
+    candidates: Sequence[str] | None = None,
+    *,
+    catalog: Mapping[str, GpuServingSurface] | None = None,
+) -> GpuArmSelection | None:
+    """Pick the GPU arm with the highest sustained throughput at ``(budget, load)``.
+
+    Pure lookup (no inference, no flag dependency): ``active_load`` is the number of
+    requests already in flight on each candidate arm, so the new request runs at
+    ``np = active_load + 1``. An arm is infeasible when that np exceeds its
+    ``np_ceiling(budget)``, hits a forbidden operating point (MoE ``np=2``), or the
+    projected KV footprint breaches ``vram_cap_gib`` / ``bw_collapse_budget_gib``.
+    Feasible arms rank by ``(agg_tps, per_req_tps)`` descending; ties keep candidate
+    order. Returns ``None`` when no candidate is feasible. ``candidates=None`` means
+    the whole catalog; unknown candidate names raise ``KeyError``.
+    """
+    budget = int(budget_tokens)
+    load = int(active_load)
+    if budget < 0:
+        raise ValueError(f"budget_tokens must be >= 0, got {budget}")
+    if load < 0:
+        raise ValueError(f"active_load must be >= 0, got {load}")
+    cat = catalog if catalog is not None else OPTIMAL_GPU_SERVING_CATALOG
+    if candidates is None:
+        surfaces = list(cat.values())
+    else:
+        surfaces = [get_gpu_serving_surface(c, catalog=cat) for c in candidates]
+
+    evals = tuple(_evaluate_arm(sf, budget, load) for sf in surfaces)
+    feasible = [e for e in evals if e.feasible]
+    if not feasible:
+        return None
+    best = max(feasible, key=lambda e: (e.expected_agg_tps, e.expected_per_req_tps))
+    # max() returns the first maximal element, preserving candidate order on ties.
+    return GpuArmSelection(
+        role=best.role,
+        model_id=best.model_id,
+        budget_tokens=budget,
+        active_load=load,
+        projected_np=best.projected_np,
+        operating_np=best.operating_np,
+        expected_agg_tps=best.expected_agg_tps,
+        expected_per_req_tps=best.expected_per_req_tps,
+        evaluations=evals,
+    )
 
 
 @dataclass(frozen=True)
@@ -713,9 +977,7 @@ class GpuConcurrencyAdmissionController:
             projected_kv_bytes = active_kv_bytes + req_kv_bytes
             projected_kv_gib = round(projected_kv_bytes / _GIB_BYTES, 6)
 
-            effective_np_ceiling = min(
-                [np_ceiling, *(s.np_ceiling for s in live_slots)]
-            )
+            effective_np_ceiling = min([np_ceiling, *(s.np_ceiling for s in live_slots)])
             projected_slots = active_count + 1
 
             # 1. Forbidden operating point guard (e.g. MoE np=2 universal dip).
@@ -780,12 +1042,8 @@ class GpuConcurrencyAdmissionController:
             bw_exceeded = projected_kv_gib > surface.bw_collapse_budget_gib
             if vram_exceeded or bw_exceeded:
                 constraint = "vram_cap" if vram_exceeded else "bw_collapse"
-                effective_cap_gib = min(
-                    surface.vram_cap_gib, surface.bw_collapse_budget_gib
-                )
-                remaining_bytes = max(
-                    0, int(effective_cap_gib * _GIB_BYTES) - active_kv_bytes
-                )
+                effective_cap_gib = min(surface.vram_cap_gib, surface.bw_collapse_budget_gib)
+                remaining_bytes = max(0, int(effective_cap_gib * _GIB_BYTES) - active_kv_bytes)
                 shed_tokens = remaining_bytes // surface.kv_bytes_per_token
                 min_floor = max(1, int(min_budget_tokens))
                 if (
@@ -975,6 +1233,8 @@ __all__ = [
     "ActiveGpuSlot",
     "AdmissionDecision",
     "DEFAULT_MODEL_REGISTRY_PATH",
+    "GpuArmCandidateEval",
+    "GpuArmSelection",
     "GpuConcurrencyAdmissionController",
     "GpuServingSurface",
     "OPTIMAL_GPU_SERVING_CATALOG",
@@ -990,4 +1250,5 @@ __all__ = [
     "read_registry_kv_bytes_per_token",
     "reset_gpu_admission_controller",
     "resolve_registry_kv_bytes_per_token",
+    "select_best_gpu_arm",
 ]
