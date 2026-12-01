@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -1668,6 +1669,7 @@ def build_model_gate_report(
     ]
     next_actions = build_next_actions(sections)
     return {
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "ready": not blockers,
         "summary": build_report_summary(sections, blockers, next_actions),
         "blockers": blockers,

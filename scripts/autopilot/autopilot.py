@@ -320,7 +320,7 @@ _config_fingerprint = config_fingerprint
 
 STATE_PATH = ORCH_ROOT / "orchestration" / "autopilot_state.json"
 LOCK_PATH = ORCH_ROOT / "orchestration" / ".autopilot.lock"
-BLACKLIST_PATH = SCRIPT_DIR / "failure_blacklist.yaml"
+from state_store import BLACKLIST_PATH  # noqa: E402
 OPERATOR_OUTBOX_PATH = ORCH_ROOT / "orchestration" / "autopilot_operator_outbox.jsonl"
 EXIT_BREADCRUMB_PATH = ORCH_ROOT / "logs" / "autopilot_exit_breadcrumb.jsonl"
 # Prompt-budget cap (2026-06-10): only the most-recent N blacklist entries are
@@ -4895,10 +4895,12 @@ def _build_feature_flags_block(
         current = {}
     try:
         schema = lab.flag_schema()
-    except Exception:
-        schema = []
+    except Exception as exc:
+        return f"  (flag schema unavailable: {exc})"
     if not schema:
         return "  (feature flag registry unavailable)"
+    if len(schema) == 1 and "_unavailable" in schema[0]:
+        return f"  ({schema[0]['_unavailable']})"
 
     def state_str(name: str) -> str:
         if not current:
@@ -5306,15 +5308,68 @@ def _build_repo_readiness_advisory(
     return "\n".join(lines)
 
 
+_MODEL_GATE_FILENAME_TS_RE = re.compile(r"(\d{8}T\d{6}Z)")
+
+
+def _parse_iso_utc_timestamp(raw: Any) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _model_gate_report_timestamp(
+    path: Path,
+    payload: dict[str, Any] | None = None,
+) -> float:
+    """Return report creation timestamp: payload['generated_at'] -> filename -> mtime (B4-09)."""
+    data = payload
+    if data is None:
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        parsed = _parse_iso_utc_timestamp(data.get("generated_at"))
+        if parsed is not None:
+            return parsed
+
+    match = _MODEL_GATE_FILENAME_TS_RE.search(path.name)
+    if match:
+        try:
+            dt = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            return dt.timestamp()
+        except ValueError:
+            pass
+
+    return path.stat().st_mtime
+
+
 def _latest_model_gate_report_path(reports_dir: Path | None = None) -> Path | None:
     """Return the newest generated model gate report artifact, if present."""
     base = reports_dir or ORCH_ROOT / "orchestration" / "reports"
+    seen: set[Path] = set()
     candidates: list[Path] = []
     for pattern in MODEL_GATE_REPORT_GLOBS:
-        candidates.extend(path for path in base.glob(pattern) if path.is_file())
+        for path in base.glob(pattern):
+            if path.is_file() and path not in seen:
+                seen.add(path)
+                candidates.append(path)
     if not candidates:
         return None
-    return max(candidates, key=lambda path: path.stat().st_mtime)
+    return max(candidates, key=_model_gate_report_timestamp)
 
 
 def _model_gate_evidence_brief(action: dict[str, Any]) -> str:
@@ -5370,7 +5425,6 @@ def _build_model_gate_advisory(
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        stat = path.stat()
     except Exception as exc:
         return f"  (model gate advisory unavailable: {exc})"
 
@@ -5382,7 +5436,10 @@ def _build_model_gate_advisory(
         actions = []
 
     now_s = datetime.now(timezone.utc).timestamp()
-    age_s = max(0, int(now_s - stat.st_mtime))
+    report_ts = _model_gate_report_timestamp(
+        path, payload if isinstance(payload, dict) else None
+    )
+    age_s = max(0, int(now_s - report_ts))
     freshness = "fresh" if age_s <= MODEL_GATE_ADVISORY_MAX_AGE_S else "stale"
     lines = [
         "  Planner context only. This is NOT an acceptance gate and MUST NOT "
@@ -6173,16 +6230,9 @@ STARTUP_ATTESTATION_PATHS = (
     BLACKLIST_PATH,
 )
 MODEL_GATE_REPORT_GLOBS = (
-    # New name FIRST — the generator is `scripts/autopilot/model_gate_report.py` as of the
-    # 2026-08-04 de-FABLE rename, so reports it writes from now on carry the new prefix.
-    # Matching only the old spelling would have made every future report invisible here
-    # while the freshness check kept passing on the last pre-rename artifact: a stale-
-    # evidence failure that looks exactly like "no new reports", not like a bug.
-    "model_gate_report_*.json",
+    # New name FIRST — matches both model_gate_report_*.json and model_gate_*.json.
     "model_gate_*.json",
-    # Old spelling still READ so the existing artifacts under orchestration/reports/
-    # keep resolving. Same doctrine as the env-var alias immediately below.
-    "fable5_gate_report_*.json",
+    # Old spelling still READ so existing artifacts under orchestration/reports/ resolve.
     "fable5_gate_*.json",
 )
 MODEL_GATE_ADVISORY_MAX_AGE_S = int(

@@ -1075,7 +1075,7 @@ class EvalResult:
     compaction_events: int = 0  # Number of compacted slots in this eval
     # EV-8: Diversity metrics (NIB2-42). All default to NaN ("unavailable"),
     # not zero, so SafetyGate NaN-guards cannot fire on missing signal.
-    # Populated by diversity_metrics.compute_diversity() after each eval batch.
+    # Unpopulated (NaN) until EV-8 wiring lands to call diversity_metrics.compute_diversity().
     # diversity_semantic_embedding_agreement is inference-gated: it remains
     # NaN unless an embedder is wired in at eval time.
     diversity_entropy: float = math.nan

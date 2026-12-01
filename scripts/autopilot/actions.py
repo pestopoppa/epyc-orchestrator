@@ -1660,6 +1660,13 @@ def _build_mutation_context(
         if rejected_block:
             failure_context = f"{rejected_block}\n\n{failure_context}"
 
+    # B4-06: cap failure_context to a bounded token budget (keeping the rejected-mutation
+    # ledger block first so it survives truncation).
+    if failure_context:
+        import context_budget as _context_budget
+
+        failure_context = _context_budget.truncate_to_budget(failure_context, 8000)
+
     # Get per-suite quality from most recent eval
     last_entries = ctx.journal.recent(1)
     last_per_suite = (

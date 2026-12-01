@@ -27,20 +27,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from scripts.autopilot.species.env_synth.boundary_contract import (
+from .boundary_contract import (
     HypothesisBoundaryContract,
     boundary_evidence,
 )
-from scripts.autopilot.species.env_synth.etd_agent import ETDAgent
-from scripts.autopilot.species.env_synth.mcp_tool_registry import (
+from .etd_agent import ETDAgent
+from .mcp_tool_registry import (
     MCPToolRegistry,
 )
-from scripts.autopilot.species.env_synth.task_synthesizer import (
+from .task_synthesizer import (
     DifficultyBand,
     SynthesizedTask,
     TaskSynthesizer,
 )
-from scripts.autopilot.species.env_synth.verifier_builder import VerifierSpec
+from .verifier_builder import VerifierSpec
 
 log = logging.getLogger("autopilot.env_synth.species")
 

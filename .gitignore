@@ -125,8 +125,10 @@ orchestration/autopilot_plots/
 orchestration/autopilot_rejected_mutations.jsonl
 orchestration/seeding_batch_telemetry.jsonl
 orchestration/autopilot_short_term_memory.md
+orchestration/autopilot_failure_blacklist.yaml
 orchestration/autopilot_state.json*
 orchestration/autopilot_state.pre-*.json
+scripts/autopilot/*.bak-*
 # Eval-instrument identity ledger (2026-08-04): per-core_id content hash + tier mix, written
 # on every eval. Runtime state, same class as autopilot_state.json.
 orchestration/eval_instrument_ledger.json

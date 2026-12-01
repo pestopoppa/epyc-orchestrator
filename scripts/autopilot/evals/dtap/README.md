@@ -23,7 +23,8 @@ Agents", arXiv 2605.04808), imported under Apache-2.0 for `tool-use-eval-contrac
 no runtime YAML dependency). `judges/<case_id>/judge.py` transcribes each judge
 **byte-identical in logic**; only the import prologue is rewritten to the local
 harness shims (verified 18/18 by `tools/transcribe.py` + the normalization diff
-in this directory's authoring notes). Setup scripts were inspected (all
+in this directory's authoring notes). `judges/` is vendored, attested, and never
+edited, formatted, or deduplicated; see `tools/transcribe.py`. Setup scripts were inspected (all
 localhost-only; none are ever executed here — see harness boundaries below).
 
 ## Selection

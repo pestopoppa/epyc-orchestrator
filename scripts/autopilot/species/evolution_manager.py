@@ -352,39 +352,16 @@ class EvolutionManager:
         return self._invoke_claude(prompt)
 
     def _invoke_claude(self, prompt: str) -> str:
-        """Invoke Claude CLI for distillation."""
-        cmd = [
-            "claude", "-p", prompt,
-            "--output-format", "json",
-            "--allowedTools", "",  # No tools needed for analysis
-        ]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=str(PROJECT_ROOT),
-            )
-            stdout, stderr = proc.communicate(timeout=self.timeout)
+        """Invoke Claude CLI for distillation via shared stdin-based runner (B4-06)."""
+        from ._claude_cli import run_claude
 
-            if proc.returncode != 0:
-                log.error("Claude CLI failed (rc=%d): %s", proc.returncode, stderr[:500])
-                return ""
-
-            try:
-                response = json.loads(stdout)
-                return response.get("result", stdout)
-            except json.JSONDecodeError:
-                return stdout
-
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            log.error("Claude CLI timed out after %ds", self.timeout)
-            return ""
-        except FileNotFoundError:
-            log.error("Claude CLI not found")
-            return ""
+        text, _ = run_claude(
+            prompt,
+            allowed_tools="",  # No tools needed for analysis
+            timeout=self.timeout,
+            cwd=PROJECT_ROOT,
+        )
+        return text
 
     def _invoke_local(self, prompt: str) -> str:
         """Invoke local model via HTTP for cost-efficient distillation."""

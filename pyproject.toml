@@ -160,6 +160,7 @@ registry-loader = "src.registry_loader:main"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+extend-exclude = ["scripts/autopilot/evals/dtap/judges/"]
 
 [tool.ruff.lint]
 select = [
@@ -176,7 +177,7 @@ ignore = [
 known-first-party = ["src", "orchestration"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "scripts/autopilot/evals/dtap/tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"

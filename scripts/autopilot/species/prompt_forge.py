@@ -988,50 +988,19 @@ class PromptForge:
     # ── Claude CLI invocation ────────────────────────────────────
 
     def _invoke_claude(self, prompt: str) -> str:
-        """Invoke Claude CLI following the claude_debugger pattern."""
-        cmd = [
-            "claude",
-            "-p",
+        """Invoke Claude CLI via shared stdin-based runner (B4-06)."""
+        from ._claude_cli import run_claude
+
+        text, new_session_id = run_claude(
             prompt,
-            "--output-format",
-            "json",
-            "--allowedTools",
-            "Read,Grep,Glob",
-        ]
-        if self._session_id:
-            cmd.extend(["--resume", self._session_id])
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=str(PROJECT_ROOT),
-            )
-            stdout, stderr = proc.communicate(timeout=self.timeout)
-
-            if proc.returncode != 0:
-                log.error("Claude CLI failed (rc=%d): %s", proc.returncode, stderr[:500])
-                return ""
-
-            # Parse JSON response
-            try:
-                response = json.loads(stdout)
-                # Capture session ID for resume
-                if "session_id" in response:
-                    self._session_id = response["session_id"]
-                return response.get("result", stdout)
-            except json.JSONDecodeError:
-                return stdout
-
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            log.error("Claude CLI timed out after %ds", self.timeout)
-            return ""
-        except FileNotFoundError:
-            log.error("Claude CLI not found. Ensure 'claude' is on PATH.")
-            return ""
+            allowed_tools="Read,Grep,Glob",
+            timeout=self.timeout,
+            session_id=self._session_id,
+            cwd=PROJECT_ROOT,
+        )
+        if new_session_id:
+            self._session_id = new_session_id
+        return text
 
     # ── prompt building ──────────────────────────────────────────
 
@@ -1524,15 +1493,6 @@ class PromptForge:
                     f"Reverted: {mutation.description}",
                 )
         log.info("Reverted code mutation on %s (committed)", mutation.file)
-
-    def _validate_syntax(self, code: str) -> bool:
-        """Validate Python syntax via ast.parse."""
-        try:
-            ast.parse(code)
-            return True
-        except SyntaxError as e:
-            log.warning("Syntax error in mutated code: %s", e)
-            return False
 
     def _validate_code_mutation(
         self,

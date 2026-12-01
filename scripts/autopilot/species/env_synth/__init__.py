@@ -16,38 +16,38 @@ Public surface:
   SynthesizedTask          composed task record
 """
 
-from scripts.autopilot.species.env_synth.etd_agent import ETDAgent
-from scripts.autopilot.species.env_synth.boundary_contract import (
+from .etd_agent import ETDAgent
+from .boundary_contract import (
     HypothesisBoundaryContract,
     boundary_evidence,
 )
-from scripts.autopilot.species.env_synth.task_synthesizer import (
+from .task_synthesizer import (
     DifficultyBand,
     SynthesizedTask,
     TaskSynthesizer,
 )
-from scripts.autopilot.species.env_synth.verifier_builder import (
+from .verifier_builder import (
     VerifierBuilder,
     VerifierSpec,
     VerifierType,
 )
-from scripts.autopilot.species.env_synth.mcp_tool_registry import (
+from .mcp_tool_registry import (
     MCPToolEntry,
     MCPToolRegistry,
 )
-from scripts.autopilot.species.env_synth.species import (
+from .species import (
     EnvSynth,
     EnvSynthAction,
     PlanExecutionGuard,
     PlanStep,
     SolvabilityGate,
 )
-from scripts.autopilot.species.env_synth.gap_diagnosis import (
+from .gap_diagnosis import (
     SuiteStagnation,
     diagnose_stagnation,
     render_arena_rollup,
 )
-from scripts.autopilot.species.env_synth.eval_integration import (
+from .eval_integration import (
     T1TaskEntry,
     arena_to_t1,
     flag_human_review,

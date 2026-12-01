@@ -23,7 +23,7 @@ for path in (REPO_ROOT, AUTOPILOT_DIR):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from collect_e9_operational_baseline import (  # noqa: E402
+from baseline_evidence_io import (  # noqa: E402
     API_URL,
     AUTOPILOT_LOCK,
     STATE_PATH,

@@ -724,7 +724,9 @@ def audit_blacklist() -> bool:
     _header("7. Failure Blacklist")
     import yaml
 
-    bl_path = SCRIPT_DIR / "failure_blacklist.yaml"
+    from state_store import BLACKLIST_PATH, LEGACY_BLACKLIST_PATH
+
+    bl_path = BLACKLIST_PATH if BLACKLIST_PATH.exists() else LEGACY_BLACKLIST_PATH
     journal_path = SCRIPT_DIR.parents[1] / "orchestration" / "autopilot_journal.jsonl"
     if not bl_path.exists():
         return _check("Blacklist file exists", False)

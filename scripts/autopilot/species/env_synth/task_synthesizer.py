@@ -25,11 +25,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
-from scripts.autopilot.species.env_synth.boundary_contract import (
+from .boundary_contract import (
     HypothesisBoundaryContract,
 )
-from scripts.autopilot.species.env_synth.mcp_tool_registry import MCPToolEntry
-from scripts.autopilot.species.env_synth.verifier_builder import (
+from .mcp_tool_registry import MCPToolEntry
+from .verifier_builder import (
     VerifierBuilder,
     VerifierSpec,
     VerifierType,

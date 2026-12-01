@@ -734,8 +734,12 @@ def run_case(
             result.trace_path = str(trace_path)
             if result.evaluator_provenance is not None:
                 result.evaluator_provenance["trace_id"] = result.trace_id
-        except Exception:
-            pass
+        except Exception as exc:
+            if result.failure is None:
+                result.failure = {
+                    "type": "harness",
+                    "detail": {"trace_close_error": repr(exc)},
+                }
     return result
 
 

@@ -723,32 +723,6 @@ class ReviewDecisionEvent:
         return payload
 
 
-@dataclass
-class ReviewPolicyTrialEvent:
-    """Append-only ledger event recording a class-1 knob-sweep trial (AP-7)."""
-
-    surface: str
-    knobs: list[str]
-    grid_size: int
-    corpus_slice: dict[str, Any]
-    eval_tier: int
-    inference_required: bool
-    trial_id: int | None = None
-    type: str = REVIEW_POLICY_TRIAL_EVENT_TYPE
-
-    def to_event(self) -> dict[str, Any]:
-        return {
-            "type": self.type,
-            "surface": self.surface,
-            "knobs": list(self.knobs),
-            "grid_size": self.grid_size,
-            "corpus_slice": dict(self.corpus_slice),
-            "eval_tier": self.eval_tier,
-            "inference_required": self.inference_required,
-            "trial_id": self.trial_id,
-        }
-
-
 # Checkpoint compatibility: new autopilot_state.json keys, optional-with-defaults
 # so an OLD checkpoint (that predates the review plane) still loads. A future
 # state-loader edit calls ensure_review_state_defaults() after json.load; here we

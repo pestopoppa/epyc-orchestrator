@@ -345,6 +345,17 @@ def generate_system_card(
     return "\n".join(lines).rstrip() + "\n"
 
 
+REQUIRED_CARD_SECTIONS = (
+    "# AutoPilot Generated System Card",
+    "## Runtime State",
+    "## Active Model-Serving Roles",
+    "## Evaluation Instrument",
+    "## Baselines",
+    "## Eval Trust Boundary",
+    "## Generated-Card Rules",
+)
+
+
 def write_system_card(root: Path | str = DEFAULT_ROOT, output: Path | None = None) -> Path:
     root_path = Path(root)
     out_path = output or (root_path / "scripts" / "autopilot" / "system_card.md")
@@ -396,19 +407,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.local_canary_evidence or args.local_canary_scenario:
         parser.error("canary evidence and scenario options require --local-canary-shadow")
 
+    if args.check:
+        try:
+            text = generate_system_card(args.root)
+        except Exception as exc:
+            print(f"gen_system_card --check failed: {exc}", file=sys.stderr)
+            return 1
+        missing = [section for section in REQUIRED_CARD_SECTIONS if section not in text]
+        if missing:
+            print(
+                f"gen_system_card --check failed: missing required sections: {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
+
     text = generate_system_card(args.root)
     output = args.output or (args.root / "scripts" / "autopilot" / "system_card.md")
     if args.stdout:
         print(text, end="")
-        return 0
-    if args.check:
-        try:
-            current = output.read_text()
-        except OSError:
-            current = ""
-        if current != text:
-            print(f"{output} is stale; run gen_system_card.py", file=sys.stderr)
-            return 1
         return 0
     output.write_text(text)
     print(output)

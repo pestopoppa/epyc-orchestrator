@@ -94,14 +94,6 @@ def _is_success_reward(value: Any) -> bool:
         return False
 
 
-def _question_with_strategy_hints(
-    question: dict[str, Any],
-    strategy_hints: str | None,
-) -> dict[str, Any]:
-    """Deprecated no-op: planner hints must never enter eval prompts."""
-    return question
-
-
 class Seeder:
     """Species 0: per-role seeding with Q-value convergence monitoring."""
 

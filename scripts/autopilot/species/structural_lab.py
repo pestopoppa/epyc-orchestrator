@@ -126,7 +126,7 @@ class StructuralLab:
             )
             copied.append(f"{STRATEGY_STORE_CHECKPOINT}/")
 
-        # Memory count
+        # Memory count (None when sqlite3 access fails — B4-15)
         memory_count = self._get_memory_count()
 
         # Write metadata
@@ -136,7 +136,7 @@ class StructuralLab:
             hypervolume=hypervolume,
             feature_flags=feature_flags or {},
             config_snapshot=config_snapshot or {},
-            memory_count=memory_count,
+            memory_count=memory_count if memory_count is not None else -1,
             is_production_best=mark_production_best,
             notes=notes,
         )
@@ -152,7 +152,12 @@ class StructuralLab:
             best_link.symlink_to(cp_dir)
             log.info("Marked as production best: %s", ts)
 
-        log.info("Checkpoint %s: %d files copied, %d memories", ts, len(copied), memory_count)
+        log.info(
+            "Checkpoint %s: %d files copied, %s memories",
+            ts,
+            len(copied),
+            memory_count if memory_count is not None else "unavailable",
+        )
         return cp_dir
 
     def restore_checkpoint(
@@ -244,6 +249,14 @@ class StructuralLab:
     def train_routing_models(self, min_memories: int = 500) -> dict[str, Any]:
         """Train MLP routing classifier + GAT GraphRouter from episodic memories."""
         memory_count = self._get_memory_count()
+        if memory_count is None:
+            return {
+                "status": "error",
+                "reason": (
+                    f"memory count unavailable: "
+                    f"{getattr(self, '_last_memory_count_error', 'sqlite error')}"
+                ),
+            }
         if memory_count < min_memories:
             return {
                 "status": "skipped",
@@ -344,7 +357,7 @@ class StructuralLab:
             import asyncio
             import numpy as np
 
-            from scripts.autopilot.species.distillation_pool_capture import write_capture
+            from .distillation_pool_capture import write_capture
             from orchestration.repl_memory.distillation.pipeline import DistillationPipeline
             from orchestration.repl_memory.distillation.teachers import (
                 ClaudeTeacher,
@@ -838,8 +851,9 @@ class StructuralLab:
             sys.path.insert(0, str(ORCH_ROOT))
         try:
             from src.features import _FEATURE_REGISTRY  # type: ignore
-        except Exception:
-            return []
+        except ImportError as exc:
+            log.warning("flag_schema unavailable: %s", exc)
+            return [{"_unavailable": f"flag schema unavailable: {exc}"}]
         return [
             {
                 "name": s.name,
@@ -852,18 +866,21 @@ class StructuralLab:
 
     # ── helpers ──────────────────────────────────────────────────
 
-    def _get_memory_count(self) -> int:
+    def _get_memory_count(self) -> int | None:
+        self._last_memory_count_error: str | None = None
+        if not EPISODIC_DB.exists():
+            return 0
         try:
-            if not EPISODIC_DB.exists():
-                return 0
             with sqlite3.connect(EPISODIC_DB) as conn:
                 row = conn.execute(
                     "SELECT COUNT(*) FROM memories WHERE action_type = ?",
                     ("routing",),
                 ).fetchone()
             return int(row[0]) if row else 0
-        except Exception:
-            return 0
+        except sqlite3.Error as exc:
+            self._last_memory_count_error = repr(exc)
+            log.warning("memory count unavailable (%s): %s", EPISODIC_DB, exc)
+            return None
 
     def prune_block(self, content: str, block_id: str) -> str | None:
         """AP-17: Remove a heading-delimited block from markdown content.

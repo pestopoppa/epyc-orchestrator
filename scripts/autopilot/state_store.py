@@ -14,12 +14,18 @@ import logging
 import math
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ORCH_ROOT = SCRIPT_DIR.parents[1]
+BLACKLIST_PATH = ORCH_ROOT / "orchestration" / "autopilot_failure_blacklist.yaml"
+LEGACY_BLACKLIST_PATH = SCRIPT_DIR / "failure_blacklist.yaml"
 
 # Ownership enforcement for the whole-file state write below. Re-exported so a
 # caller can `except state_store.DaemonOwnedStateWriteError` without reaching past
@@ -171,10 +177,37 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     _record_state_ownership_write(state_path, state)
 
 
-def load_blacklist(blacklist_path: Path) -> list[dict[str, Any]]:
-    """Load failure blacklist from YAML at `blacklist_path`."""
+def load_blacklist(
+    blacklist_path: Path,
+    *,
+    legacy_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load failure blacklist from YAML at `blacklist_path`.
+
+    B4-M1: if `blacklist_path` is absent and the legacy tracked path exists,
+    perform a one-time copy into `blacklist_path` so runtime writes never dirty
+    the tracked source tree.
+    """
     if not blacklist_path.exists():
-        return []
+        candidate_legacy = (
+            legacy_path
+            if legacy_path is not None
+            else (LEGACY_BLACKLIST_PATH if blacklist_path == BLACKLIST_PATH else None)
+        )
+        if candidate_legacy is not None and candidate_legacy.exists():
+            try:
+                blacklist_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(candidate_legacy, blacklist_path)
+                log.info(
+                    "Migrated legacy failure blacklist %s -> %s",
+                    candidate_legacy,
+                    blacklist_path,
+                )
+            except OSError as e:
+                log.warning("Could not migrate legacy blacklist %s: %s", candidate_legacy, e)
+                return []
+        else:
+            return []
     try:
         data = yaml.safe_load(blacklist_path.read_text()) or {}
         entries = data.get("blacklist", [])

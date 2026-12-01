@@ -20,7 +20,10 @@ from typing import Any
 import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_BLACKLIST = SCRIPT_DIR / "failure_blacklist.yaml"
+try:
+    from state_store import BLACKLIST_PATH as DEFAULT_BLACKLIST  # noqa: E402
+except ImportError:
+    from scripts.autopilot.state_store import BLACKLIST_PATH as DEFAULT_BLACKLIST  # type: ignore[no-redef]  # noqa: E402
 APPROVAL_TOKEN = "ERA_FENCED_BLACKLIST_PURGE_2026_07_11"
 
 
