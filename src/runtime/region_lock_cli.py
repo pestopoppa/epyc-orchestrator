@@ -71,6 +71,7 @@ import argparse
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -96,8 +97,20 @@ from src.runtime.instance_topology import ATOMIC_REGIONS, cpu_list_to_regions  #
 from src.runtime.lock_queue import queue_dir as _fifo_queue_dir  # noqa: E402
 from src.runtime.lock_queue import queue_status as _fifo_queue_status  # noqa: E402
 
+from src.runtime.partition_slots import (  # noqa: E402
+    STATIC_SLOTS,
+    WorktreeLockTimeout,
+    find_free_port,
+    get_slot,
+    worktree_lock,
+)
+
 EX_TEMPFAIL = 75
 EX_USAGE = 64
+
+
+class _DefaultStr(str):
+    """A parser default that is distinguishable from an explicitly passed equal value."""
 
 #: `--gpu-quiet` default: take no gpu-quiet lock (opt-in only, 2026-11-03).
 GPU_QUIET_NONE = "none"
@@ -455,7 +468,7 @@ def _acquire_subquarter(role: str, partial: dict[str, set[int]], timeout_s: floa
     return fhs
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run_inner(args: argparse.Namespace) -> int:
     if not args.command:
         raise SystemExit("[region-lock] no command given after `--`")
     if getattr(args, "gpu_quiet", None) == GPU_QUIET_NONE:
@@ -516,7 +529,7 @@ def _run(args: argparse.Namespace) -> int:
             print(f"[region-lock] held sub-quarter cores {{{', '.join(f'{q}: {sorted(c)}' for q, c in sorted(partial.items()))}}}",
                   file=sys.stderr)
         if not regions and args.gpu_quiet is None:
-            return _spawn(args.command)
+            return _spawn_args(args)
         if args.gpu_quiet is None:
             # Byte-for-byte the pre-gpu-quiet path.
             with cpu_region_lock(
@@ -531,7 +544,7 @@ def _run(args: argparse.Namespace) -> int:
                     f"running: {' '.join(args.command)}",
                     file=sys.stderr,
                 )
-                return _spawn(args.command)
+                return _spawn_args(args)
         with gpu_quiet_then_regions(
             args.role,
             regions,
@@ -546,7 +559,7 @@ def _run(args: argparse.Namespace) -> int:
                 f"running: {' '.join(args.command)}",
                 file=sys.stderr,
             )
-            return _spawn(args.command)
+            return _spawn_args(args)
     except CpuRegionLockTimeout as e:
         print(f"[region-lock] TIMEOUT acquiring {what}: {e}", file=sys.stderr)
         if args.gpu_quiet:
@@ -563,6 +576,74 @@ def _run(args: argparse.Namespace) -> int:
         _crl_module._WAIT_OBSERVER = prev_observer
         for fh in sub_fhs:
             fh.close()
+
+
+def _spawn_args(args: argparse.Namespace) -> int:
+    """Spawn args.command; with --slot, inject the slot env and (--pin) prepend its pin command."""
+    cmd = list(args.command)
+    env = getattr(args, "_slot_env", None)
+    if not env:
+        return _spawn(cmd)
+    slot = get_slot(args.slot)
+    if getattr(args, "pin", False) and slot.pin_cmd:
+        if shutil.which(slot.pin_cmd[0]):
+            cmd = [*slot.pin_cmd, *cmd]
+        else:
+            print(f"[region-lock] --pin: {slot.pin_cmd[0]} not found in PATH; running unpinned", file=sys.stderr)
+    return _spawn(cmd, env={**os.environ, **env})
+
+
+def _apply_slot(args: argparse.Namespace) -> None:
+    slot = get_slot(args.slot)
+    if not (args.cpu_list or args.regions):
+        args.cpu_list = slot.cpu_list
+    if isinstance(args.gpu_quiet, _DefaultStr) and slot.gpu_mode:
+        args.gpu_quiet = slot.gpu_mode
+    if isinstance(args.role, _DefaultStr):
+        args.role = slot.default_role
+    args._slot_env = dict(slot.env)
+
+
+def _run(args: argparse.Namespace) -> int:
+    if getattr(args, "slot", None):
+        _apply_slot(args)
+    wt = getattr(args, "worktree", None)
+    if not wt:
+        return _run_inner(args)
+    mode = getattr(args, "worktree_mode", None) or ("mutate" if args.role == "build" else "exec")
+    try:
+        with worktree_lock(Path(wt), mode, args.timeout_s):
+            return _run_inner(args)
+    except WorktreeLockTimeout as e:
+        print(f"[region-lock] TIMEOUT acquiring worktree lock: {e}", file=sys.stderr)
+        return EX_TEMPFAIL
+    except OSError as e:
+        print(f"[region-lock] worktree {wt!r}: {e}", file=sys.stderr)
+        return EX_USAGE
+
+
+def _slots(args: argparse.Namespace) -> int:
+    rows = [
+        {"name": s.name, "cpu_list": s.cpu_list, "gpu_mode": s.gpu_mode, "port_band": s.port_band,
+         "pin_cmd": list(s.pin_cmd)}
+        for s in STATIC_SLOTS.values()
+    ]
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        print(f"{r['name']:<12} cpus={r['cpu_list']:<6} gpu={r['gpu_mode'] or '-':<10} "
+              f"ports={r['port_band']} pin={' '.join(r['pin_cmd']) or '-'}")
+    return 0
+
+
+def _port(args: argparse.Namespace) -> int:
+    try:
+        print(find_free_port(args.slot))
+    except RuntimeError as e:
+        print(f"[region-lock] {e}", file=sys.stderr)
+        return EX_TEMPFAIL
+    return 0
 
 
 def _run_receipted(args: argparse.Namespace) -> int:
@@ -594,7 +675,7 @@ def _run_receipted(args: argparse.Namespace) -> int:
             opened = open_receipt(prefix, grant, args.cpu_list, held, Path(__file__), Path(lock_module.__file__),
                                   lock_module._tmp_dir())
             print(f"[region-lock] held {sorted(held)}; provider open receipt {opened['path']}", file=sys.stderr)
-            child_rc = _spawn(args.command)
+            child_rc = _spawn_args(args)
         # Only after the context releases its locks may the provider write close.
         close_receipt(prefix, opened, child_rc)
         return child_rc
@@ -603,14 +684,14 @@ def _run_receipted(args: argparse.Namespace) -> int:
         return EX_TEMPFAIL
 
 
-def _spawn(command: list[str]) -> int:
+def _spawn(command: list[str], env: dict[str, str] | None = None) -> int:
     """Run the child, forwarding termination signals so drain works.
 
     Signals are forwarded rather than swallowed: a quiesce/drain SIGTERM must
     reach the benchmark so it can stop at its own boundary (fabric axiom 4 —
     no forcible mid-flight preemption).
     """
-    proc = subprocess.Popen(command)
+    proc = subprocess.Popen(command) if env is None else subprocess.Popen(command, env=env)
     forwarded: list[int] = []
 
     def _forward(signum, _frame):
@@ -734,7 +815,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--gpu-quiet",
         choices=(GPU_QUIET_NONE, *GPU_QUIET_MODES),
-        default=GPU_QUIET_NONE,
+        default=_DefaultStr(GPU_QUIET_NONE),
         help="host-wide gpu-quiet lock, OPT-IN (default: none). Only for rows classed "
         "decision-grade / quiet-host: 'exclusive' for a GPU timing bench (valid with no "
         "regions — GPU benches should take NO region claim), 'shared' for a CPU timing "
@@ -744,7 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--role",
-        default="bench",
+        default=_DefaultStr("bench"),
         help="attribution label for the per-role lock (default: bench). Not a real stack role.",
     )
     run.add_argument(
@@ -763,6 +844,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="skip the cross-role-flag preflight (deliberate override; exclusion may be one-sided)",
     )
+    run.add_argument("--slot", choices=sorted(STATIC_SLOTS),
+                     help="static hardware slot: supplies cpu list, gpu mode, role and env unless overridden")
+    run.add_argument("--pin", action="store_true",
+                     help="with --slot, prepend the slot's numactl/taskset command (if installed)")
+    run.add_argument("--worktree", help="hold <path>/.region-lock-exec.lock for the child's lifetime")
+    run.add_argument("--worktree-mode", choices=("exec", "mutate"), default=None,
+                     help="exec=shared, mutate=exclusive (default exec; mutate when role is build)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
     run.set_defaults(func=_run)
 
@@ -775,6 +863,14 @@ def build_parser() -> argparse.ArgumentParser:
         "region list (the table always shows the gpu-quiet row)",
     )
     st.set_defaults(func=_status)
+
+    sl = sub.add_parser("slots", help="list the static hardware slots")
+    sl.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    sl.set_defaults(func=_slots)
+
+    po = sub.add_parser("port", help="print one free TCP port in a slot's band")
+    po.add_argument("--slot", required=True, choices=sorted(STATIC_SLOTS))
+    po.set_defaults(func=_port)
     return p
 
 
