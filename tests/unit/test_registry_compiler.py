@@ -249,3 +249,44 @@ def test_load_or_compile_does_not_rewrite_equivalent_output_without_cache_key(
         master_path,
         active_roles,
     )
+
+
+def test_active_roles_from_launch_meta_unified_a3_17(monkeypatch) -> None:
+    """A3-17: active_roles_from_launch_meta options and model_descriptors delegation."""
+    import sys
+
+    from src.registry import model_descriptors
+    from src.registry.registry_compiler import active_roles_from_launch_meta
+
+    synthetic = {
+        "frontdoor": {"shared_with_first_n": ["worker_general", "worker_explore"]},
+        "eval_batch_frontdoor": {"launcher_only": True},
+        "tenant_host": {"launcher_only": True, "tenant_role": "shadow_tenant"},
+    }
+    assert active_roles_from_launch_meta(synthetic) == {
+        "frontdoor",
+        "worker_general",
+        "worker_explore",
+        "shadow_tenant",
+    }
+    assert active_roles_from_launch_meta(synthetic, include_tenants=False) == {
+        "frontdoor",
+        "worker_general",
+        "worker_explore",
+    }
+    assert active_roles_from_launch_meta(synthetic, include_launcher_only_keys=True) == {
+        "frontdoor",
+        "worker_general",
+        "worker_explore",
+        "eval_batch_frontdoor",
+        "tenant_host",
+        "shadow_tenant",
+    }
+
+    # model_descriptors._roles_from_stack_manifest must delegate without importing
+    # a duplicate top-level 'stack_manifest' module.
+    monkeypatch.delitem(sys.modules, "stack_manifest", raising=False)
+    roles = model_descriptors._roles_from_stack_manifest()
+    assert "stack_manifest" not in sys.modules
+    assert "eval_batch_frontdoor" not in roles
+    assert "frontdoor" in roles

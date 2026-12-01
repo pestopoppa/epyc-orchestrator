@@ -254,7 +254,12 @@ def launcher_tenant_roles(launch_meta: dict[str, Any]) -> set[str]:
     return tenants
 
 
-def active_roles_from_launch_meta(launch_meta: dict[str, Any]) -> set[str]:
+def active_roles_from_launch_meta(
+    launch_meta: dict[str, Any],
+    *,
+    include_launcher_only_keys: bool = False,
+    include_tenants: bool = True,
+) -> set[str]:
     """Return compile input roles from launcher metadata, including aliases.
 
     `ROLE_LAUNCH_META` keys are the primary launch targets. Some production
@@ -263,23 +268,26 @@ def active_roles_from_launch_meta(launch_meta: dict[str, Any]) -> set[str]:
     The lean registry still needs their `roles.X` / `server_mode.X` records for
     routing, timeout, descriptor, and attestation consumers.
 
-    ``launcher_only`` entries are skipped (process identities, not roles), but
-    a launcher-only entry may name a registry TENANT role via the optional
-    ``tenant_role`` key (``launcher_tenant_roles``); the tenant compiles
-    through like an active role WITHOUT joining the live stack start-set.
+    ``launcher_only`` entries are skipped by default (process identities, not
+    roles), unless ``include_launcher_only_keys=True``. A launcher-only entry
+    may name a registry TENANT role via the optional ``tenant_role`` key
+    (``launcher_tenant_roles``); when ``include_tenants=True`` (default), the
+    tenant compiles through like an active role WITHOUT joining the live stack
+    start-set.
     """
     active: set[str] = set()
     for role, meta in launch_meta.items():
         if not isinstance(meta, dict):
             active.add(str(role))
             continue
-        if meta.get("launcher_only") is True:
+        if meta.get("launcher_only") is True and not include_launcher_only_keys:
             continue
         active.add(str(role))
         aliases = meta.get("shared_with_first_n")
         if isinstance(aliases, list):
             active.update(str(alias) for alias in aliases)
-    active.update(launcher_tenant_roles(launch_meta))
+    if include_tenants:
+        active.update(launcher_tenant_roles(launch_meta))
     return active
 
 

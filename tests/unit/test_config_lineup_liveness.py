@@ -351,8 +351,9 @@ def test_bootstrap_runtime_facts_rejects_stale_or_dead_facts(tmp_path, monkeypat
 
     monkeypatch.setattr(models, "_bootstrap_port_listening", dead_probe)
     assert models._bootstrap_runtime_selected_servers() is None
-    assert len(probed) == 1
-    assert probed[0] in {8080, 8082, 8185}
+    assert probed
+    assert set(probed) <= {8080, 8082}
+    assert 8185 not in probed
 
 
 def test_runtime_selected_aliases_do_not_fall_back_to_dead_static_ports() -> None:
@@ -366,7 +367,6 @@ def test_runtime_selected_aliases_do_not_fall_back_to_dead_static_ports() -> Non
     aliases = models._RUNTIME_SELECTED_ROLE_ALIASES
     host_ports = {
         "frontdoor": [8080],
-        "worker_general": [8082, 8182],
         # 2026-09-27 ARCHITECT SWAP: the :8083 27B host is architect_critic.
         "architect_critic": [8083],
         "worker_vision": [8086],

@@ -419,12 +419,9 @@ def _telemetry_root() -> Path:
     explicit = os.environ.get("ORCHESTRATOR_LIVE_TELEMETRY_DIR")
     if explicit:
         return Path(explicit)
-    tmp_root = (
-        os.environ.get("ORCHESTRATOR_TMP_DIR")
-        or os.environ.get("ORCHESTRATOR_PATHS_TMP_DIR")
-        or "/mnt/raid0/llm/tmp"
-    )
-    return Path(tmp_root) / "live_telemetry_workers"
+    from src.runtime.paths import tmp_dir
+
+    return tmp_dir() / "live_telemetry_workers"
 
 
 def _process_start_id(pid: int) -> str:

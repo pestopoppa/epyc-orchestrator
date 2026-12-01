@@ -259,17 +259,11 @@ class TestREPLConfigData:
         assert cfg.max_output_len == 10000
         assert cfg.timeout_seconds == 30
 
-    def test_forbidden_modules_contains_dangerous(self) -> None:
+    def test_decoy_forbidden_lists_removed(self) -> None:
+        """A3-22: REPLConfigData no longer carries decoy forbidden lists."""
         cfg = REPLConfigData()
-        dangerous = {"os", "sys", "subprocess", "shutil", "socket", "pickle", "ctypes"}
-        assert dangerous.issubset(cfg.forbidden_modules)
-        assert isinstance(cfg.forbidden_modules, frozenset)
-
-    def test_forbidden_builtins_contains_dangerous(self) -> None:
-        cfg = REPLConfigData()
-        dangerous = {"__import__", "eval", "exec", "compile", "open"}
-        assert dangerous.issubset(cfg.forbidden_builtins)
-        assert isinstance(cfg.forbidden_builtins, frozenset)
+        assert not hasattr(cfg, "forbidden_modules")
+        assert not hasattr(cfg, "forbidden_builtins")
 
 
 # ============================================================================
@@ -647,28 +641,27 @@ class TestTimeoutsConfig:
         assert cfg.health_check > 0
 
     def test_every_timeout_field_honours_its_env_override(self, monkeypatch) -> None:
-        """A3-04: get_config() dropped TIMEOUTS_WORKER_CODER and had no ARCHITECT_CRITIC."""
+        """A3-04/A3-03: every TimeoutsConfig field is overlaid via ORCHESTRATOR_TIMEOUTS_*."""
         import dataclasses
 
-        from src.config import TimeoutsSettings, _load_from_env
-
         names = [f.name for f in dataclasses.fields(TimeoutsConfig)]
-        assert set(names) == set(TimeoutsSettings.model_fields)
         expected = {name: 1000 + i for i, name in enumerate(names)}
         for name, value in expected.items():
             monkeypatch.setenv(f"ORCHESTRATOR_TIMEOUTS_{name.upper()}", str(value))
         reset_config()
         try:
-            for timeouts in (get_config().timeouts, _load_from_env().timeouts):
-                assert {name: getattr(timeouts, name) for name in names} == expected
+            timeouts = get_config().timeouts
+            assert {name: getattr(timeouts, name) for name in names} == expected
         finally:
             reset_config()
 
-    def test_env_loader_default_request_matches_dataclass(self, monkeypatch) -> None:
-        from src.config import _load_from_env
-
+    def test_default_request_matches_dataclass(self, monkeypatch) -> None:
         monkeypatch.delenv("ORCHESTRATOR_TIMEOUTS_DEFAULT_REQUEST", raising=False)
-        assert _load_from_env().timeouts.default_request == TimeoutsConfig().default_request
+        reset_config()
+        try:
+            assert get_config().timeouts.default_request == TimeoutsConfig().default_request
+        finally:
+            reset_config()
 
 
 # ============================================================================
@@ -725,11 +718,11 @@ class TestGetConfig:
 
     @pytest.mark.parametrize("value", ["1", "true", "on"])
     def test_scalar_section_env_does_not_crash_config(self, monkeypatch, value) -> None:
-        """A3-M1: ORCHESTRATOR_<SECTION>=1 (e.g. the legacy REPL feature flag) must not fail get_config()."""
-        from src.config import OrchestratorSettings
+        """A3-M1/A3-03: ORCHESTRATOR_<SECTION>=1 (e.g. legacy REPL flag) must not fail get_config()."""
+        from src.config import SECTION_ENV_PREFIXES
 
-        sections = [n for n, f in OrchestratorSettings.model_fields.items() if f.default_factory]
-        assert {"repl", "chat", "server", "features"} <= set(sections)
+        sections = list(SECTION_ENV_PREFIXES)
+        assert {"repl", "chat", "server"} <= set(sections)
         for name in sections:
             monkeypatch.setenv(f"ORCHESTRATOR_{name.upper()}", value)
         monkeypatch.setenv("ORCHESTRATOR_REPL_TIMEOUT_SECONDS", "77")
@@ -747,6 +740,88 @@ class TestGetConfig:
             assert get_config().escalation.max_retries == 9
         finally:
             get_config.cache_clear()
+
+    def test_env_overlay_golden_asdict_and_malformed_raises(self, monkeypatch) -> None:
+        """A3-03: dataclass overlay matches defaults, honours sentinels, fails loud on bad values."""
+        import dataclasses
+
+        from src.config import ConfigError, OrchestratorConfigData, SECTION_ENV_PREFIXES, apply_env
+
+        # 1. Clean env matches OrchestratorConfigData() exactly
+        clean_cfg = apply_env(OrchestratorConfigData(), "ORCHESTRATOR_", environ={})
+        assert dataclasses.asdict(clean_cfg) == dataclasses.asdict(OrchestratorConfigData())
+        assert not hasattr(clean_cfg, "features")  # A3-22
+
+        # 2. Sentinel env vars override across sections + legacy aliases
+        env = {
+            "ORCHESTRATOR_MOCK_MODE": "false",
+            "ORCHESTRATOR_DEBUG": "yes",
+            "ORCHESTRATOR_LLM_OUTPUT_CAP": "1234",
+            "ORCHESTRATOR_ESCALATION_MAX_RETRIES": "7",
+            "ORCHESTRATOR_REPL_MAX_OUTPUT_LEN": "4321",
+            "ORCHESTRATOR_SERVER_NUM_SLOTS": "6",
+            "ORCHESTRATOR_MONITOR_ENTROPY_THRESHOLD": "2.75",
+            "ORCHESTRATOR_SERVER_URLS_FRONTDOOR": "http://sentinel:9999",
+            "ORCHESTRATOR_TIMEOUTS_FRONTDOOR": "777",
+            "ORCHESTRATOR_CHAT_TRY_CHEAP_FIRST_QUALITY_THRESHOLD": "0.88",
+            "DAR_COST_TAU": "2.5",
+            "ORCHESTRATOR_THINK_HARDER_MIN_SAMPLES": "11",
+            "ORCHESTRATOR_SESSION_PERSISTENCE_CHECKPOINT_TURN_INTERVAL": "9",
+            "ORCHESTRATOR_SESSION_LIFECYCLE_ACTIVE_TO_IDLE_HOURS": "3.5",
+            "ORCHESTRATOR_HEALTH_TRACKER_DEFAULT_FAILURE_THRESHOLD": "8",
+            "ORCHESTRATOR_VOICE_MAX_TOKENS": "512",
+        }
+        overlaid = apply_env(OrchestratorConfigData(), "ORCHESTRATOR_", environ=env)
+        assert overlaid.mock_mode is False
+        assert overlaid.debug is True
+        assert overlaid.llm.output_cap == 1234
+        assert overlaid.escalation.max_retries == 7
+        assert overlaid.repl.max_output_len == 4321
+        assert overlaid.server.num_slots == 6
+        assert overlaid.monitor.entropy_threshold == 2.75
+        assert overlaid.server_urls.frontdoor == "http://sentinel:9999"
+        assert overlaid.timeouts.frontdoor == 777
+        assert overlaid.chat.try_cheap_first_q_threshold == 0.88
+        assert overlaid.memrl_retrieval.cost_tau == 2.5
+        assert overlaid.think_harder.min_samples == 11
+        assert overlaid.session_persistence.checkpoint_turn_interval == 9
+        assert overlaid.session_lifecycle.active_to_idle_hours == 3.5
+        assert overlaid.health_tracker.default_failure_threshold == 8
+        assert overlaid.voice.max_tokens == 512
+        assert len(SECTION_ENV_PREFIXES) == 14
+
+        # 3. Malformed values fail loud with ConfigError naming the variable
+        with pytest.raises(ConfigError, match="ORCHESTRATOR_LLM_OUTPUT_CAP"):
+            apply_env(
+                OrchestratorConfigData(),
+                "ORCHESTRATOR_",
+                environ={"ORCHESTRATOR_LLM_OUTPUT_CAP": "not-an-int"},
+            )
+        with pytest.raises(ConfigError, match="ORCHESTRATOR_MOCK_MODE"):
+            apply_env(
+                OrchestratorConfigData(),
+                "ORCHESTRATOR_",
+                environ={"ORCHESTRATOR_MOCK_MODE": "maybe"},
+            )
+        with pytest.raises(ConfigError, match="ORCHESTRATOR_CHAT_REASONING_BUDGET_EASY"):
+            apply_env(
+                OrchestratorConfigData(),
+                "ORCHESTRATOR_",
+                environ={"ORCHESTRATOR_CHAT_REASONING_BUDGET_EASY": "-5"},
+            )
+
+    def test_runtime_selected_role_aliases_match_registry(self) -> None:
+        """A3-18: _RUNTIME_SELECTED_ROLE_ALIASES and _BOOTSTRAP_QUARTERABLE_HOST_ROLES are derived."""
+        from src.config import models as config_models
+        from src.registry.registry_loader import load_server_mode, serving_host_by_role
+
+        expected = {
+            role: host
+            for role, host in serving_host_by_role(load_server_mode()).items()
+            if role != host
+        }
+        assert config_models._RUNTIME_SELECTED_ROLE_ALIASES == expected
+        assert config_models._BOOTSTRAP_QUARTERABLE_HOST_ROLES == frozenset({"frontdoor"})
 
 
 def test_server_urls_bridge_survives_a_field_the_settings_model_lacks():

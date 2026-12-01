@@ -12,12 +12,6 @@ from unittest.mock import patch
 
 import pytest
 
-# Tests that assert /mnt/raid0/ paths only apply on the production machine
-_on_raid = pytest.mark.skipif(
-    not Path("/mnt/raid0").exists(),
-    reason="Path assertions require /mnt/raid0 (production machine only)",
-)
-
 from src.config import (
     ChatPipelineConfig,
     DelegationConfig,
@@ -597,8 +591,14 @@ class TestVisionDefaults:
         assert cfg.clip_model_name == "ViT-B/32"
         assert cfg.sentence_transformer_model == "all-MiniLM-L6-v2"
 
-    @_on_raid
-    def test_paths_on_raid(self):
+    def test_paths_on_raid(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(
+            "src.registry.kernel_paths.backend_dir",
+            lambda _b="cpu": Path("/mnt/raid0/llm/kernels/production/cpu"),
+        )
         cfg = VisionConfig()
         assert str(cfg.base_dir).startswith("/mnt/raid0/")
         assert str(cfg.llama_mtmd_cli).startswith("/mnt/raid0/")
@@ -636,8 +636,10 @@ class TestDelegationDefaults:
 
 
 class TestServicesDefaults:
-    @_on_raid
-    def test_ocr_model_paths_on_raid(self):
+    def test_ocr_model_paths_on_raid(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
         cfg = ServicesConfig()
         assert str(cfg.lightonocr_model).startswith("/mnt/raid0/")
         assert str(cfg.lightonocr_mmproj).startswith("/mnt/raid0/")
@@ -646,8 +648,10 @@ class TestServicesDefaults:
         cfg = ServicesConfig()
         assert cfg.lightonocr_max_tokens == 2048
 
-    @_on_raid
-    def test_draft_cache(self):
+    def test_draft_cache(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
         cfg = ServicesConfig()
         assert str(cfg.draft_cache_dir).startswith("/mnt/raid0/")
         assert cfg.draft_cache_ttl_hours == 24.0
@@ -663,8 +667,16 @@ class TestServicesDefaults:
 
 
 class TestPathsDefaults:
-    @_on_raid
-    def test_all_paths_on_raid(self):
+    def test_all_paths_on_raid(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_") or k == "ORCHESTRATOR_TMP_DIR":
+                monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(
+            "src.registry.kernel_paths.backend_dir",
+            lambda _b="cpu": Path("/mnt/raid0/llm/kernels/production/cpu"),
+        )
+        # Anchor default project_root to /mnt/raid0 so RAID policy holds hermetically off-host
+        monkeypatch.setenv("ORCHESTRATOR_PATHS_PROJECT_ROOT", "/mnt/raid0/llm/epyc-orchestrator")
         cfg = PathsConfig()
         for field_name in [
             "models_dir",
@@ -685,42 +697,62 @@ class TestPathsDefaults:
                 f"PathsConfig.{field_name} = {path} is NOT on /mnt/raid0/"
             )
 
-    @_on_raid
-    def test_raid_prefix(self):
+    def test_raid_prefix(self, monkeypatch):
+        monkeypatch.delenv("ORCHESTRATOR_PATHS_RAID_PREFIX", raising=False)
         cfg = PathsConfig()
         assert cfg.raid_prefix == "/mnt/raid0/"
 
-    @_on_raid
-    def test_specific_paths(self):
+    def test_specific_paths(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
         cfg = PathsConfig()
-        expected_project_root = Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_PROJECT_ROOT", str(Path(__file__).resolve().parents[2])
-            )
-        )
-        expected_llm_root = Path(
-            os.environ.get("ORCHESTRATOR_PATHS_LLM_ROOT", "/mnt/raid0/llm")
-        )
-        expected_models_dir = Path(
-            os.environ.get("ORCHESTRATOR_PATHS_MODEL_BASE", str(expected_llm_root / "models"))
-        )
-        expected_sessions_dir = Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_SESSIONS_DIR",
-                str(expected_project_root / "orchestration" / "repl_memory" / "sessions"),
-            )
+        expected_project_root = Path(__file__).resolve().parents[2]
+        expected_llm_root = Path("/mnt/raid0/llm")
+        expected_models_dir = expected_llm_root / "models"
+        expected_sessions_dir = (
+            expected_project_root / "orchestration" / "repl_memory" / "sessions"
         )
         assert cfg.project_root == expected_project_root
         assert cfg.models_dir == expected_models_dir
         assert cfg.sessions_dir == expected_sessions_dir
+
+    def test_paths_derive_from_env_roots(self, monkeypatch, tmp_path):
+        """A3-24: hermetic derivation test independent of host /mnt/raid0."""
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_") or k == "ORCHESTRATOR_TMP_DIR":
+                monkeypatch.delenv(k, raising=False)
+        llm_root = tmp_path / "llm"
+        proj_root = tmp_path / "proj"
+        monkeypatch.setenv("ORCHESTRATOR_PATHS_LLM_ROOT", str(llm_root))
+        monkeypatch.setenv("ORCHESTRATOR_PATHS_PROJECT_ROOT", str(proj_root))
+        reset_config()
+        try:
+            cfg = get_config().paths
+            assert cfg.models_dir == llm_root / "models"
+            assert cfg.cache_dir == llm_root / "cache"
+            assert cfg.tmp_dir == llm_root / "tmp"
+            assert cfg.project_root == proj_root
+            assert cfg.registry_path == proj_root / "orchestration" / "model_registry.yaml"
+            assert cfg.sessions_dir == proj_root / "orchestration" / "repl_memory" / "sessions"
+            assert cfg.log_dir == proj_root / "logs"
+        finally:
+            reset_config()
 
 
 # ── WorkerPoolPathsConfig defaults ───────────────────────────────────────
 
 
 class TestWorkerPoolPathsDefaults:
-    @_on_raid
-    def test_paths_on_raid(self):
+    def test_paths_on_raid(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(
+            "src.registry.kernel_paths.backend_dir",
+            lambda _b="cpu": Path("/mnt/raid0/llm/kernels/production/cpu"),
+        )
+        monkeypatch.setenv("ORCHESTRATOR_PATHS_PROJECT_ROOT", "/mnt/raid0/llm/epyc-orchestrator")
         cfg = WorkerPoolPathsConfig()
         assert str(cfg.llama_server_path).startswith("/mnt/raid0/")
         assert str(cfg.log_dir).startswith("/mnt/raid0/")
@@ -878,17 +910,15 @@ roles:
             assert cfg.chat.summarization_threshold_tokens == 24000
             assert cfg.chat.review_skip_q_threshold == 0.72
 
-    def test_manual_env_loader_reads_review_thresholds(self):
-        from src.config import _load_from_env
+    def test_env_overlay_reads_review_thresholds(self):
+        from src.config import apply_env
 
-        with patch.dict(
-            os.environ,
-            {
-                "ORCHESTRATOR_CHAT_REVIEW_SKIP_Q_THRESHOLD": "0.76",
-            },
-        ):
-            cfg = _load_from_env()
-            assert cfg.chat.review_skip_q_threshold == 0.76
+        cfg = apply_env(
+            OrchestratorConfigData(),
+            "ORCHESTRATOR_",
+            environ={"ORCHESTRATOR_CHAT_REVIEW_SKIP_Q_THRESHOLD": "0.76"},
+        )
+        assert cfg.chat.review_skip_q_threshold == 0.76
 
     def test_escalation_max_retries_override(self):
         with patch.dict(os.environ, {"ORCHESTRATOR_ESCALATION_MAX_RETRIES": "5"}):
@@ -976,38 +1006,43 @@ class TestWiringChatVision:
 class TestWiringRegistryLoader:
     """Verify registry_loader.py sources defaults from config."""
 
-    @_on_raid
-    def test_default_model_base_from_config(self):
+    def test_default_model_base_from_config(self, monkeypatch):
         """RegistryLoader._model_base_path should match config.paths.model_base."""
-        cfg = get_config()
-        # The default should match — we can't instantiate RegistryLoader without
-        # a valid YAML file, so we check the config value directly
-        expected_llm_root = Path(
-            os.environ.get("ORCHESTRATOR_PATHS_LLM_ROOT", "/mnt/raid0/llm")
-        )
-        expected_model_base = Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_MODEL_BASE",
-                str(expected_llm_root / "models"),
-            )
-        )
-        assert cfg.paths.model_base == expected_model_base
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
+        reset_config()
+        try:
+            cfg = get_config()
+            assert cfg.paths.model_base == Path("/mnt/raid0/llm/models")
+        finally:
+            reset_config()
 
-    @_on_raid
-    def test_default_registry_path_from_config(self):
-        cfg = get_config()
-        assert cfg.paths.registry_path == (
-            Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
-        )
+    def test_default_registry_path_from_config(self, monkeypatch):
+        for k in list(os.environ):
+            if k.startswith("ORCHESTRATOR_PATHS_"):
+                monkeypatch.delenv(k, raising=False)
+        reset_config()
+        try:
+            cfg = get_config()
+            assert cfg.paths.registry_path == (
+                Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+            )
+        finally:
+            reset_config()
 
 
 class TestWiringBuiltinTools:
     """Verify builtin_tools.py uses config for security prefix."""
 
-    @_on_raid
-    def test_raid_prefix_in_config(self):
-        cfg = get_config()
-        assert cfg.paths.raid_prefix == "/mnt/raid0/"
+    def test_raid_prefix_in_config(self, monkeypatch):
+        monkeypatch.delenv("ORCHESTRATOR_PATHS_RAID_PREFIX", raising=False)
+        reset_config()
+        try:
+            cfg = get_config()
+            assert cfg.paths.raid_prefix == "/mnt/raid0/"
+        finally:
+            reset_config()
 
     def test_write_json_security_check_uses_config(self):
         """write_json tool should reference config for raid_prefix."""

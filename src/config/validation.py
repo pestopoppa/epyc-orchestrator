@@ -236,3 +236,10 @@ def reset_validation_caches() -> None:
     _REGISTRY_RUNTIME_DEFAULTS_CACHE = None
     _REGISTRY_DIAGNOSTICS["runtime_defaults"] = {}
     _REGISTRY_DIAGNOSTICS["timeouts"] = {}
+
+
+# Public aliases (A3-25); underscore names remain for backward compatibility.
+env_optional_float = _env_optional_float
+env_str = _env_str
+registry_timeout = _registry_timeout
+registry_runtime_value = _registry_runtime_value

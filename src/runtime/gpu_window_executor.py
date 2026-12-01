@@ -164,11 +164,9 @@ def schedule_path(window: Path) -> Path:
 
 
 def _tmp_dir() -> Path:
-    for name in ("ORCHESTRATOR_TMP_DIR", "ORCHESTRATOR_PATHS_TMP_DIR"):
-        value = os.environ.get(name, "").strip()
-        if value:
-            return Path(value)
-    return Path("/mnt/raid0/llm/tmp")
+    from src.runtime.paths import tmp_dir
+
+    return tmp_dir()
 
 
 def pending_marker_path() -> Path:

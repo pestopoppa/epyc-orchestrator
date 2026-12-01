@@ -148,13 +148,9 @@ def hold_dir() -> Path:
     override = os.environ.get(HOLD_DIR_ENV, "").strip()
     if override:
         return Path(override)
-    try:
-        from src.config import get_config
+    from src.runtime.paths import tmp_dir
 
-        base = Path(get_config().paths.tmp_dir)
-    except Exception:
-        base = Path("/mnt/raid0/llm/tmp")
-    return base / "orchestrator_quiescence"
+    return tmp_dir() / "orchestrator_quiescence"
 
 
 def _safe_id(value: str) -> str:

@@ -1160,6 +1160,26 @@ def serving_host_by_role(server_mode: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+_SERVING_HOST_ALIASES_CACHE: dict[str, dict[str, str]] = {}
+
+
+def cached_serving_host_aliases(registry_path: Path | None = None) -> dict[str, str]:
+    """Return cached ``{alias_role: serving_host_role}`` derived from ``server_mode`` (A3-18)."""
+    key = str(registry_path) if registry_path is not None else ""
+    cached = _SERVING_HOST_ALIASES_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    host_map = serving_host_by_role(load_server_mode(registry_path))
+    aliases = {role: host for role, host in host_map.items() if role != host}
+    _SERVING_HOST_ALIASES_CACHE[key] = aliases
+    return dict(aliases)
+
+
+def reset_serving_host_aliases_cache() -> None:
+    """Clear the cached serving-host alias map (for tests)."""
+    _SERVING_HOST_ALIASES_CACHE.clear()
+
+
 if __name__ == "__main__":
     import sys
 

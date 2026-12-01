@@ -211,13 +211,9 @@ async def collect_served_runtime_identity(current: Features) -> dict[str, Any]:
 
 
 def attestation_dir() -> Path:
-    try:
-        from src.config import get_config
+    from src.runtime.paths import tmp_dir
 
-        root = get_config().paths.tmp_dir
-    except Exception:
-        root = Path("/mnt/raid0/llm/tmp")
-    return Path(root) / "orchestrator_config_attest"
+    return tmp_dir() / "orchestrator_config_attest"
 
 
 def attestation_payload(current: Features) -> dict[str, Any]:

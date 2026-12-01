@@ -595,3 +595,71 @@ class TestSharedNativeBatchOccupancy:
                         timeout_s=0.05,
                     ):
                         pytest.fail("cohort exceeded certified native slot capacity")
+
+
+class TestA321CleanupDefects:
+    """A3-21 defect-only regressions (no region_lock restructuring)."""
+
+    def test_clear_lock_payload_failure_still_closes_and_unlocks_fh(
+        self, monkeypatch, tmp_path
+    ):
+        """If _clear_lock_payload raises on exit, fh.close() must still run so flock is released."""
+        import fcntl
+        import src.runtime.cpu_region_lock as mod
+
+        monkeypatch.setenv("ORCHESTRATOR_TMP_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            mod,
+            "_clear_lock_payload",
+            lambda _fh: (_ for _ in ()).throw(OSError("disk hiccup")),
+        )
+        with cpu_region_lock("frontdoor", {"r0", "r1"}, timeout_s=1.0) as paths:
+            assert set(paths) == {"r0", "r1"}
+
+        # Both lock files must be unlocked immediately after context exit.
+        for r in ("r0", "r1"):
+            lp = mod.region_lock_path("frontdoor", r)
+            with open(lp, "a+b") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def test_cleanup_step_failure_still_removes_reservation_and_ticket(
+        self, monkeypatch, tmp_path
+    ):
+        """A failure in an earlier finally step must not leak reservation_token or FIFO ticket."""
+        import src.runtime.cpu_region_lock as mod
+
+        monkeypatch.setenv("ORCHESTRATOR_TMP_DIR", str(tmp_path))
+        monkeypatch.setenv("ORCHESTRATOR_CROSS_ROLE_DISJOINT_PLACEMENT", "1")
+        real_append = mod.append_event_log
+
+        def _fail_on_release(root, payload):
+            if isinstance(payload, dict) and payload.get("event") == "release":
+                raise OSError("event log full")
+            return real_append(root, payload)
+
+        monkeypatch.setattr(mod, "append_event_log", _fail_on_release)
+
+        with cpu_region_lock("frontdoor", {"r0"}, timeout_s=1.0):
+            assert len(read_region_occupancy()["entries"]) == 1
+
+        # Reservation must still be removed despite append_event_log failing on release.
+        assert read_region_occupancy()["entries"] == []
+
+    def test_telemetry_failure_logged_at_debug(self, monkeypatch, tmp_path, caplog):
+        """Telemetry errors must be logged at DEBUG rather than silently swallowed."""
+        import logging
+        import src.runtime.live_telemetry as lt
+
+        monkeypatch.setenv("ORCHESTRATOR_TMP_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            lt,
+            "emit_lifecycle_transition",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("telemetry down")),
+        )
+        with caplog.at_level(logging.DEBUG, logger="src.runtime.cpu_region_lock"):
+            with cpu_region_lock("frontdoor", {"r0"}, timeout_s=1.0):
+                pass
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert any("placement_lease_acquired" in m for m in messages)
+        assert any("placement_lease_released" in m for m in messages)

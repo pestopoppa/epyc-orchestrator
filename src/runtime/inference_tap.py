@@ -66,10 +66,13 @@ def _get_sentinel() -> str:
     if _SENTINEL is None:
         try:
             from src.config import get_config
+
             _SENTINEL = str(get_config().paths.tmp_dir / ".inference_tap_active")
         except Exception:
             # Not cached: the next read (rate-limited by _read_sentinel) retries.
-            return "/mnt/raid0/llm/tmp/.inference_tap_active"
+            from src.runtime.paths import tmp_dir
+
+            return str(tmp_dir() / ".inference_tap_active")
     return _SENTINEL
 
 # Module-level lock for serialising writes across threads

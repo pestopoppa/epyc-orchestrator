@@ -20,7 +20,7 @@ from src.registry.kernel_paths import (
     backend_dir as _kernel_backend_dir,
     server_binary as _kernel_server_binary,
 )
-from src.registry.stack_priors import live_stack_serving_url_values
+from src.registry.stack_priors_reader import live_stack_serving_url_values
 
 from .validation import _registry_runtime_value, _registry_timeout
 
@@ -97,66 +97,6 @@ class REPLConfigData:
 
     timeout_seconds: int = 30
     """Execution timeout."""
-
-    forbidden_modules: frozenset[str] = field(
-        default_factory=lambda: frozenset(
-            {
-                "os",
-                "sys",
-                "subprocess",
-                "shutil",
-                "pathlib",
-                "socket",
-                "http",
-                "urllib",
-                "ftplib",
-                "smtplib",
-                "pickle",
-                "marshal",
-                "shelve",
-                "dbm",
-                "ctypes",
-                "multiprocessing",
-                "threading",
-                "importlib",
-                "builtins",
-                "__builtins__",
-                "code",
-                "codeop",
-                "compile",
-                "exec",
-                "eval",
-            }
-        )
-    )
-    """Modules blocked from import."""
-
-    forbidden_builtins: frozenset[str] = field(
-        default_factory=lambda: frozenset(
-            {
-                "__import__",
-                "eval",
-                "exec",
-                "compile",
-                "open",
-                "input",
-                "breakpoint",
-                "globals",
-                "locals",
-                "vars",
-                "getattr",
-                "setattr",
-                "delattr",
-                "hasattr",
-                "type",
-                "object",
-                "__build_class__",
-                "memoryview",
-                "bytearray",
-            }
-        )
-    )
-    """Builtins blocked from use."""
 
 
 @dataclass
@@ -260,7 +200,9 @@ class MonitorConfigData:
 
 def _get_default_llm_root() -> str:
     """Get LLM root from environment or default."""
-    return os.environ.get("ORCHESTRATOR_PATHS_LLM_ROOT", "/mnt/raid0/llm")
+    from src.runtime.paths import llm_root
+
+    return str(llm_root())
 
 
 # The checkout this module was loaded from. Derived from __file__ rather than
@@ -271,10 +213,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _get_default_project_root() -> str:
     """Get project root from environment, else the checkout this module lives in."""
-    root = os.environ.get("ORCHESTRATOR_PATHS_PROJECT_ROOT")
-    if root is None:
-        return str(_REPO_ROOT)
-    _warn_if_no_registry(root)
+    from src.runtime.paths import project_root
+
+    root = str(project_root())
+    if os.environ.get("ORCHESTRATOR_PATHS_PROJECT_ROOT") is not None:
+        _warn_if_no_registry(root)
     return root
 
 
@@ -288,10 +231,9 @@ def _warn_if_no_registry(root: str) -> None:
 
 
 def _get_default_stack_priors_path() -> str:
-    return os.environ.get(
-        "ORCHESTRATOR_PATHS_STACK_PRIORS_PATH",
-        f"{_get_default_project_root()}/orchestration/derived/stack_priors.yaml",
-    )
+    from src.runtime.paths import stack_priors_path
+
+    return str(stack_priors_path())
 
 
 # 2026-07-30 HALF FLEET. Quarters retired; these last-resort literals dropped
@@ -385,28 +327,57 @@ _CANONICAL_SERVER_URL_ALIASES: dict[str, str] = {
     "coder": "coder_escalation",
     "worker": "worker_general",
 }
-# The runtime-facts writer records primary live roles.  Alias rows can retain a
-# stale PID after an API-only restart, so complete these stable same-process
-# aliases before static priors get a chance to reintroduce dead full ports.
-_RUNTIME_SELECTED_ROLE_ALIASES: dict[str, str] = {
-    # 2026-08-01 W1 CUTOVER: coder_escalation's host moved frontdoor -> architect_general.
-    # This table OVERRIDES the registry at runtime, so leaving it stale would land
-    # coder_escalation requests back on :8070 no matter what the registry declares.
-    # 2026-09-27 ARCHITECT SWAP: the :8083 27B process now serves architect_critic,
-    # so the host label is architect_critic (leaving it on architect_general would
-    # land coder_escalation on Flash-Next :8074).
-    # Kept in lockstep with the identical tables in src/api/routes/health.py and
-    # scripts/server/stack_env.py.
+# Degraded last-resort fallback if the lean registry cannot be read at import.
+_FALLBACK_RUNTIME_SELECTED_ROLE_ALIASES: dict[str, str] = {
     "coder_escalation": "architect_critic",
+    "ingest_long_context": "architect_critic",
     "vision_escalation": "worker_vision",
     "worker_summarize": "frontdoor",
-    "worker_explore": "worker_general",
-    "worker_math": "worker_general",
-    "toolrunner": "worker_general",
+    "worker_general": "frontdoor",
+    "worker_explore": "frontdoor",
+    "worker_math": "frontdoor",
+    "toolrunner": "frontdoor",
+    "worker": "frontdoor",
 }
-_BOOTSTRAP_QUARTERABLE_HOST_ROLES = frozenset(
-    {"frontdoor", "worker_general", "ingest_long_context"}
-)
+
+
+def _derive_runtime_selected_role_aliases() -> dict[str, str]:
+    """Derive same-process role aliases from ``server_mode`` in the lean registry (A3-18)."""
+    try:
+        from src.registry.registry_loader import cached_serving_host_aliases
+
+        aliases = cached_serving_host_aliases()
+        if aliases:
+            return aliases
+    except Exception:
+        pass
+    return dict(_FALLBACK_RUNTIME_SELECTED_ROLE_ALIASES)
+
+
+# The runtime-facts writer records primary live roles. Alias rows are derived
+# from the registry's ``serving_host_by_role(load_server_mode())`` rather than
+# hand-copied (A3-18).
+_RUNTIME_SELECTED_ROLE_ALIASES: dict[str, str] = _derive_runtime_selected_role_aliases()
+
+
+def _bootstrap_quarterable_host_roles() -> frozenset[str]:
+    """Return host roles with multi-instance / full+quarter topology from NUMA_CONFIG (A3-18)."""
+    try:
+        from scripts.server.stack_numa import NUMA_CONFIG
+
+        roles = frozenset(
+            role
+            for role, cfg in NUMA_CONFIG.items()
+            if isinstance(cfg, dict) and cfg.get("full_instance_idx") is not None
+        )
+        if roles:
+            return roles
+    except Exception:
+        pass
+    return frozenset({"frontdoor"})
+
+
+_BOOTSTRAP_QUARTERABLE_HOST_ROLES = _bootstrap_quarterable_host_roles()
 _BOOTSTRAP_RUNTIME_FACTS_SCHEMA_VERSION = 1
 _BOOTSTRAP_PORT_PROBE_TIMEOUT_S = 0.15
 
@@ -917,11 +888,7 @@ class PathsConfig:
     )
     """Cache directory."""
 
-    tmp_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("ORCHESTRATOR_PATHS_TMP_DIR", f"{_get_default_llm_root()}/tmp")
-        )
-    )
+    tmp_dir: Path = field(default_factory=lambda: __import__("src.runtime.paths", fromlist=["tmp_dir"]).tmp_dir())
     """Temporary files directory."""
 
     registry_path: Path = field(
@@ -1762,21 +1729,6 @@ class WorkerPoolPathsConfig:
     )
 
 
-# NOTE: FeaturesConfig is kept for backward compatibility but features
-# should be managed via src.features.Features (its own lifecycle/singleton).
-@dataclass
-class FeaturesConfig:
-    """Configuration for feature flags (DEPRECATED: use src.features instead)."""
-
-    memrl: bool = False
-    tools: bool = False
-    scripts: bool = False
-    streaming: bool = False
-    openai_compat: bool = False
-    repl: bool = True
-    caching: bool = True
-
-
 def _voice_routing_defaults() -> tuple[str, int]:
     try:
         from src.voice.routing_config import load_voice_routing_config
@@ -1816,7 +1768,6 @@ class OrchestratorConfigData:
     server: ServerConfigData = field(default_factory=ServerConfigData)
     monitor: MonitorConfigData = field(default_factory=MonitorConfigData)
     paths: PathsConfig = field(default_factory=PathsConfig)
-    features: FeaturesConfig = field(default_factory=FeaturesConfig)
 
     # New sections (Phase 3)
     server_urls: ServerURLsConfig = field(default_factory=ServerURLsConfig)

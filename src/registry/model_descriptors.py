@@ -2315,21 +2315,10 @@ def write_model_descriptors(
 
 
 def _roles_from_stack_manifest() -> set[str]:
-    sys.path.insert(0, str(_REPO_ROOT / "scripts/server"))
-    from stack_manifest import ROLE_LAUNCH_META  # type: ignore[import]
+    from scripts.server.stack_manifest import ROLE_LAUNCH_META
+    from src.registry.registry_compiler import active_roles_from_launch_meta
 
-    active: set[str] = set()
-    for role, meta in ROLE_LAUNCH_META.items():
-        if not isinstance(meta, dict):
-            active.add(str(role))
-            continue
-        if meta.get("launcher_only") is True:
-            continue
-        active.add(str(role))
-        aliases = meta.get("shared_with_first_n") if isinstance(meta, dict) else None
-        if isinstance(aliases, list):
-            active.update(str(alias) for alias in aliases)
-    return active
+    return active_roles_from_launch_meta(ROLE_LAUNCH_META)
 
 
 def main(argv: list[str] | None = None) -> int:

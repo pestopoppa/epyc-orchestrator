@@ -2042,3 +2042,93 @@ def _declared_backend_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     assert all(child.poll() == 0 for child in provenance_children)
     for directory in directories.values():
         assert not list(directory.iterdir()), "metadata fixture acquired a binary or output"
+
+
+def test_config_import_does_not_load_stack_priors_compiler_a3_12() -> None:
+    """A3-12: importing src.config must only load stack_priors_reader, not the compiler."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import src.config, sys; "
+            "assert 'src.registry.stack_priors_reader' in sys.modules; "
+            "assert 'src.registry.stack_priors_compiler' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_resolve_launch_spec_branches_distinct_a3_11() -> None:
+    """A3-11: worker-explore, external-drafter, and alias roles keep distinct spec semantics."""
+    from src.registry.stack_priors_compiler import _LaunchInputs, _resolve_launch_spec
+
+    base_kwargs = dict(
+        descriptor={},
+        server_cfg=None,
+        role_cfg=None,
+        launch={},
+        launch_cfg={},
+    )
+    # 1. Worker-explore gets fallback draft_max=2, draft_p_min=0.0, type='draft-mtp', threads_draft=16
+    explore_inputs = _LaunchInputs(
+        role="worker_explore",
+        primary_role="worker_explore",
+        mode="worker_pool",
+        worker_type="explore",
+        vision_type=None,
+        requirements={"draft_model_path": "/tmp/draft.gguf"},
+        acceleration={"draft_min": 1, "ngram_mod_n_min": 2},
+        **base_kwargs,
+    )
+    explore_spec = _resolve_launch_spec(explore_inputs, models_dir=None, no_spec_decode_roles=set())
+    assert explore_spec["enabled"] is True
+    assert explore_spec["type"] == "draft-mtp"
+    assert explore_spec["draft_max"] == 2
+    assert explore_spec["draft_p_min"] == 0.0
+    assert explore_spec["threads_draft"] == 16
+    assert explore_spec["draft_min"] == 1
+    assert explore_spec["ngram_mod_n_min"] == 2
+
+    # 2. Primary external drafter keeps draft_p_min=None when absent and preserves n_gpu_layers_draft
+    drafter_inputs = _LaunchInputs(
+        role="architect_critic",
+        primary_role="architect_critic",
+        mode="default",
+        worker_type=None,
+        vision_type=None,
+        requirements={"model_path": "/tmp/base.gguf", "draft_model_path": "/tmp/ext_draft.gguf"},
+        acceleration={
+            "spec_type": "draft-dflash",
+            "draft_max": 8,
+            "n_gpu_layers_draft": 99,
+            "draft_min": 1,
+        },
+        **base_kwargs,
+    )
+    drafter_spec = _resolve_launch_spec(drafter_inputs, models_dir=None, no_spec_decode_roles=set())
+    assert drafter_spec["enabled"] is True
+    assert drafter_spec["type"] == "draft-dflash"
+    assert drafter_spec["draft_max"] == 8
+    assert drafter_spec["draft_p_min"] is None
+    assert drafter_spec["n_gpu_layers_draft"] == 99
+
+    # 3. Alias role (role != primary_role) does NOT launch its own drafter
+    alias_inputs = _LaunchInputs(
+        role="coder_escalation",
+        primary_role="architect_critic",
+        mode="default",
+        worker_type=None,
+        vision_type=None,
+        requirements={"model_path": "/tmp/base.gguf", "draft_model_path": "/tmp/ext_draft.gguf"},
+        acceleration={"spec_type": "draft-dflash", "draft_max": 8},
+        **base_kwargs,
+    )
+    alias_spec = _resolve_launch_spec(alias_inputs, models_dir=None, no_spec_decode_roles=set())
+    assert alias_spec["enabled"] is False
+    assert alias_spec["type"] is None

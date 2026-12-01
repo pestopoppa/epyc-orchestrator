@@ -1,25 +1,21 @@
 """Cross-process per-CPU-region locking — replacement for the single
 global heavy_model.lock.
 
-Motivation: the orchestrator has multiple llama-server instances per role
-(e.g. frontdoor: 1×full + 4×quarter via `stack_numa.NUMA_CONFIG`). The
-"full" instance uses all of CPUs 0-47 (NUMA_NODE0); a "quarter" uses
-24 cores. Multiple non-overlapping instances *should* be able to run
-concurrently, but the existing `inference_lock` takes a single
-exclusive flock on `heavy_model.lock`, serializing every heavy
-inference globally. With multi-worker uvicorn, in-process state in
-`ConcurrencyAwareBackend._select` cannot coordinate across processes,
-so the global file lock was the only safe primitive.
+Motivation: the orchestrator runs multiple llama-server instances across
+NUMA regions via ``stack_numa.NUMA_CONFIG`` (e.g. a full-node instance plus
+half-node/disjoint instances). Multiple non-overlapping instances *should*
+be able to run concurrently, whereas a single global flock serializes every
+heavy inference. With multi-worker uvicorn, in-process state cannot coordinate
+across processes, so per-region file locks provide the cross-process primitive.
 
-This module adds per-atomic-region file locks. A given (role,
-instance_idx) maps to a set of atomic regions via
-`src.runtime.instance_topology`. To dispatch through an instance, the
-caller acquires LOCK_EX on the region file for *each* region the
-instance occupies — in lexicographic order to prevent deadlock.
+This module adds per-atomic-region file locks. A given ``(role, instance_idx)``
+maps to a set of atomic regions via ``src.runtime.instance_topology``. To
+dispatch through an instance, the caller acquires LOCK_EX (or certified-shared
+LOCK_SH) on the region file for *each* region the instance occupies — in
+lexicographic order to prevent deadlock.
 
-The "full" instance acquires multiple region locks; a "quarter" acquires
-exactly one. Two quarter instances on disjoint regions can run
-concurrently because their lock sets don't intersect.
+Instances spanning multiple regions acquire each region lock; disjoint
+instances can run concurrently because their lock sets do not intersect.
 
 Lock files live under `tmp_dir/cpu_region.{role}.{region}.lock` (the
 orchestrator's configured tmp_dir, defaulting to /mnt/raid0/llm/tmp).
@@ -40,9 +36,6 @@ Concurrency safety:
   state.
 - LIFO release on context exit: ensures fcntl's per-fd state stays
   consistent.
-
-2026-05-22: introduced for the full+quarter concurrency project; lives
-alongside the legacy `inference_lock` until phase-3 migration completes.
 """
 
 from __future__ import annotations
@@ -85,25 +78,10 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _tmp_dir() -> Path:
-    """Resolve the orchestrator's configured tmp_dir.
+    """Resolve the orchestrator's configured tmp_dir via stdlib-only src.runtime.paths."""
+    from src.runtime.paths import tmp_dir
 
-    Resolution order (env override wins so tests can redirect):
-      1. ORCHESTRATOR_TMP_DIR env var (explicit override)
-      2. ORCHESTRATOR_PATHS_TMP_DIR (the configured PathsConfig override)
-      3. /mnt/raid0/llm/tmp hard-coded fallback
-
-    This module is imported by the standalone ``region-lock`` CLI.  It must
-    not import ``src.config`` here: configuration startup reads runtime facts,
-    which imports the stack path helpers and can re-enter configuration while
-    the runtime-facts module is still initializing.  The paths configuration
-    is environment-backed, so the documented override preserves configurable
-    lock placement without that import cycle.
-    """
-    for name in ("ORCHESTRATOR_TMP_DIR", "ORCHESTRATOR_PATHS_TMP_DIR"):
-        env_override = os.environ.get(name)
-        if env_override:
-            return Path(env_override)
-    return Path("/mnt/raid0/llm/tmp")
+    return tmp_dir()
 
 
 def _lock_poll_s() -> float:
@@ -1022,7 +1000,7 @@ def cpu_region_lock(
     acquired_paths: dict[str, Path] = {}
     lock_type = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
 
-    def _acquire(lock_role: str, path: Path) -> None:
+    def _acquire(lock_role: str, region_name: str, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Open in 'a+b' so the file is created if missing and we have a
         # binary fd suitable for fcntl.flock.
@@ -1030,7 +1008,7 @@ def cpu_region_lock(
         try:
             _acquire_one_with_timeout(
                 fh,
-                region=region,
+                region=region_name,
                 role=lock_role,
                 timeout_s=timeout_s,
                 deadline_s=deadline_s,
@@ -1049,14 +1027,14 @@ def cpu_region_lock(
                 fh,
                 _lock_payload_for_region(
                     role=lock_role,
-                    region=region,
+                    region=region_name,
                     regions=sorted_regions,
                     instance_idx=instance_idx,
                     request_tag=request_tag,
                     started_at=started_at,
                 ),
             )
-        handles.append((region, path, fh))
+        handles.append((region_name, path, fh))
 
     cross_role_mutex = _cross_role_mutex_enabled()
     reservation_token: str | None = None
@@ -1179,15 +1157,16 @@ def cpu_region_lock(
         # (GLOBAL-all-then-role-all, each region-sorted) prevents deadlock.
         if cross_role_mutex and not shared:
             for region in sorted_regions:
-                _acquire(_GLOBAL_MUTEX_ROLE, global_region_lock_path(region))
+                _acquire(_GLOBAL_MUTEX_ROLE, region, global_region_lock_path(region))
         for region in sorted_regions:
             path = region_lock_path(role, region)
-            _acquire(role, path)
+            _acquire(role, region, path)
             acquired_paths[region] = path
         if fifo_ticket_path is not None:
             # The ticket's job (ordering the WAIT) ends the moment the flock
             # is actually held; the flock itself is now the liveness fact.
             _fifo_remove_ticket(fifo_ticket_path)
+            fifo_ticket_path = None
             append_event_log(
                 _tmp_dir(),
                 {
@@ -1202,7 +1181,6 @@ def cpu_region_lock(
                     "client_version": CLIENT_VERSION,
                 },
             )
-            fifo_ticket_path = None
         emitted_lease_token = reservation_token or (
             f"flock-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex}"
         )
@@ -1229,7 +1207,7 @@ def cpu_region_lock(
                 **identity,
             )
         except Exception:
-            pass
+            logger.debug("failed to emit placement_lease_acquired telemetry", exc_info=True)
         if reservation_token is not None:
             yield acquired_paths
         else:
@@ -1250,33 +1228,49 @@ def cpu_region_lock(
             try:
                 if not shared:
                     _clear_lock_payload(fh)
-                fh.close()
             except Exception:
-                pass
+                logger.debug("failed to clear lock payload for %s", _path, exc_info=True)
+            finally:
+                try:
+                    fh.close()
+                except Exception:
+                    logger.debug("failed to close lock handle for %s", _path, exc_info=True)
         if local_acquired:
-            _release_local_region_locks(local_keys, shared=shared)
+            try:
+                _release_local_region_locks(local_keys, shared=shared)
+            except Exception:
+                logger.debug("failed to release local region locks", exc_info=True)
         if fifo_prev_sigterm is not None:
-            _fifo_restore_sigterm_cleanup(fifo_prev_sigterm)
+            try:
+                _fifo_restore_sigterm_cleanup(fifo_prev_sigterm)
+            except Exception:
+                logger.debug("failed to restore SIGTERM cleanup handler", exc_info=True)
         # Covers every early-exit path (nesting refusal, admission timeout,
         # cancellation, or a mid-acquisition failure): the ticket must never
         # outlive the attempt it represents.
         if fifo_ticket_path is not None:
-            _fifo_remove_ticket(fifo_ticket_path)
+            try:
+                _fifo_remove_ticket(fifo_ticket_path)
+            except Exception:
+                logger.debug("failed to remove FIFO ticket %s", fifo_ticket_path, exc_info=True)
         if fifo_enabled and released_any_flock:
-            append_event_log(
-                _tmp_dir(),
-                {
-                    "event": "release",
-                    "lock": "cpu_region",
-                    "ts": time.time(),
-                    "pid": os.getpid(),
-                    "tag": request_tag,
-                    "regions": sorted_regions,
-                    "mode": "shared" if shared else "exclusive",
-                    "hold_s": time.perf_counter() - acquire_wall_start - fifo_wait_s,
-                    "client_version": CLIENT_VERSION,
-                },
-            )
+            try:
+                append_event_log(
+                    _tmp_dir(),
+                    {
+                        "event": "release",
+                        "lock": "cpu_region",
+                        "ts": time.time(),
+                        "pid": os.getpid(),
+                        "tag": request_tag,
+                        "regions": sorted_regions,
+                        "mode": "shared" if shared else "exclusive",
+                        "hold_s": time.perf_counter() - acquire_wall_start - fifo_wait_s,
+                        "client_version": CLIENT_VERSION,
+                    },
+                )
+            except Exception:
+                logger.debug("failed to append FIFO release event log", exc_info=True)
         if reservation_token is not None:
             try:
                 _update_region_occupancy(remove_token=reservation_token)
@@ -1304,7 +1298,7 @@ def cpu_region_lock(
                     **identity,
                 )
             except Exception:
-                pass
+                logger.debug("failed to emit placement_lease_released telemetry", exc_info=True)
 
 
 @contextmanager
