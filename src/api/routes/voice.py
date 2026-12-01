@@ -7,12 +7,12 @@ delivery remain injected voice-controller responsibilities.
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, nullcontext
 import json
 import math
 import threading
 import time
 import uuid
+from contextlib import aclosing, nullcontext
 from typing import Any, Literal
 
 import anyio
@@ -23,9 +23,9 @@ from starlette.background import BackgroundTask
 
 from src.api.dependencies import dep_app_state, dep_session_store
 from src.api.state import AppState
-from src.session.sqlite_store import SQLiteSessionStore
+from src.api.streaming_bridge import drain_thread_task as _drain_thread_task
 from src.security.control_tokens import neutralise_control_tokens
-
+from src.session.sqlite_store import SQLiteSessionStore
 
 router = APIRouter()
 
@@ -175,21 +175,6 @@ async def _thread_chunks(
         await _drain_thread_task(task, cancel_event)
 
 
-async def _drain_thread_task(task: asyncio.Task, cancel_event: threading.Event) -> None:
-    """Keep ownership until a to_thread worker exits, despite repeated cancel."""
-    drain = asyncio.ensure_future(asyncio.gather(task, return_exceptions=True))
-    interrupted = False
-    with anyio.CancelScope(shield=True):
-        while not drain.done():
-            try:
-                await asyncio.shield(drain)
-            except asyncio.CancelledError:
-                interrupted = True
-                cancel_event.set()
-    if interrupted:
-        raise asyncio.CancelledError
-
-
 def _event(turn_id: str, sequence: int, kind: str, **payload: Any) -> str:
     body = {"turn_id": turn_id, "sequence": sequence, **payload}
     return f"event: {kind}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
@@ -275,7 +260,7 @@ async def voice_turn(
         raise
 
     try:
-        from src.api.routes.openai_compat import _direct_call_prompt
+        from src.api.routes.openai_compat import direct_call_prompt as _direct_call_prompt
         from src.llm_primitives import LLMPrimitives
 
         cfg_urls = dict(cfg.server_urls.as_dict()) if hasattr(cfg, "server_urls") else {}
@@ -389,9 +374,13 @@ async def voice_turn(
         answer: list[str] = []
         full_answer: Any = None
         from src.api.routes.openai_compat import (
-            _LeadingReasoningChunkFilter,
-            _raise_admission_denied_text,
-            _split_leading_reasoning,
+            LeadingReasoningChunkFilter as _LeadingReasoningChunkFilter,
+        )
+        from src.api.routes.openai_compat import (
+            raise_admission_denied_text as _raise_admission_denied_text,
+        )
+        from src.api.routes.openai_compat import (
+            split_leading_reasoning as _split_leading_reasoning,
         )
         from src.autopilot_core.measurement_guards import inband_error_text
 

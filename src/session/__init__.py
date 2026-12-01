@@ -1,7 +1,7 @@
 """Session persistence module for conversation continuity.
 
 This module provides:
-- SessionStore protocol (ChromaDB-ready abstract interface)
+- SessionStore abstract interface (alias of BaseSessionStore)
 - SQLiteSessionStore implementation
 - Session, Finding, Checkpoint models
 - DocumentCache for OCR result caching

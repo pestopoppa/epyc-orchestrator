@@ -668,11 +668,13 @@ def gate(call: _Call, state: AppState):
             lock_error = exc
             raise
         finally:
-            with contextlib.suppress(Exception):
+            try:
                 if lock_error is None:
                     lock_ctx.__exit__(None, None, None)
                 else:
                     lock_ctx.__exit__(type(lock_error), lock_error, lock_error.__traceback__)
+            except Exception:
+                logger.warning("passthrough: inference lock release failed", exc_info=True)
     finally:
         if pool is not None and ticket is not None:
             if call.pool_exhausted:

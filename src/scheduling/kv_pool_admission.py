@@ -857,6 +857,7 @@ class SharedKVPoolAdmission:
         xp_stack = contextlib.ExitStack()
         xp_warned = False
         logged = False
+        cancel_check_failed = False
         waited_on_lease = False
         lease_wait_observed_s = 0.0
         admitted = False
@@ -1028,7 +1029,11 @@ class SharedKVPoolAdmission:
                             if cancel_check():
                                 return None
                         except Exception:
-                            pass
+                            if not cancel_check_failed:
+                                cancel_check_failed = True
+                                logger.warning(
+                                    "KV pool admission: cancel_check raised; cancellation "
+                                    "may be ineffective for this wait", exc_info=True)
                     if not logged:
                         logger.warning(
                             "KV pool admission: %s own=%d observed=%s pool=%d, %d queued ahead; "
@@ -1395,6 +1400,16 @@ class SharedKVPoolAdmission:
                 getattr(idx, method)(ticket)
         except Exception:
             logger.debug("KV pool admission: prefix index %s failed", method, exc_info=True)
+
+    def _ticket_state_sizes(self) -> dict[str, int]:
+        """Sizes of every per-ticket structure (leak check; all 0 when idle)."""
+        with self._cond:
+            return {
+                name: len(getattr(self, name))
+                for name in ("_waiting", "_lpm_score", "_lpm_skips", "_trunk_held",
+                             "_trunk_since", "_fork_source", "_busy_fork",
+                             "_admission_info")
+            }
 
     def release(self, url: str, ticket: int | None, *, success: bool = True) -> None:
         """Return a reservation. ``success`` = the request finished without pool

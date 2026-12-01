@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""Pytest configuration and fixtures for the orchestrator test suite.
-
-Memory Safety:
-    This file includes a memory guard that warns/exits if available RAM is below
-    a safe threshold. This prevents crashes from running tests with pytest-xdist
-    parallel workers that each load models.
-
-    The 192-thread EPYC system with 1.13TB RAM can still crash if pytest spawns
-    too many workers that each initialize the API (which loads the TaskEmbedder
-    model). The lazy loading in src/api.py prevents this for mock mode tests,
-    but this guard provides an additional safety net.
-
-    The memory check is SKIPPED in CI environments (detected via CI or
-    ORCHESTRATOR_MOCK_MODE env vars) since CI runners have limited RAM but
-    only run mock-mode tests that don't load models.
-
-Usage:
-    pytest tests/              # Normal test run with memory check
-    pytest tests/ -n 4         # Safe parallel execution (max 4 workers)
-    pytest tests/ -n auto      # DANGEROUS on this machine - avoid
-
-See also:
-    - CLAUDE.md for memory constraints
-    - research/ESCALATION_FLOW.md for memory pool architecture
-"""
+"""Pytest configuration, hermetic fixtures and memory guard. See tests/README.md."""
 
 import atexit
 import dataclasses
@@ -152,7 +128,6 @@ MEMORY_THRESHOLD_GB = 100
 _PROD_HOST_SENTINEL = Path("/mnt/raid0/llm")
 
 # Maximum safe parallel workers for this machine
-# -n 8 gives 4x speedup (67s → 17s), -n 4 gives 3x (67s → 23s)
 MAX_SAFE_WORKERS = 8
 
 

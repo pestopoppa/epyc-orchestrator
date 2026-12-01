@@ -7,7 +7,6 @@ clients to use our orchestrator backend for inference.
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing, nullcontext
 import json
 import logging
 import math
@@ -18,6 +17,7 @@ import time
 import uuid
 from base64 import b64decode
 from binascii import Error as Base64Error
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator
 
@@ -26,8 +26,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from src.api.dependencies import dep_app_state, dep_session_store
-from src.env_parsing import env_bool
-from src.security.control_tokens import neutralise_control_tokens
 from src.api.models import (
     OpenAIChatRequest,
     OpenAIChatResponse,
@@ -51,7 +49,6 @@ from src.api.routes.v1_escalation import (
     plan_v1_escalation,
     record_escalation,
 )
-from src.proactive_delegation.escalation_override import normalize_escalation_override
 from src.api.routes.v1_subagent_link import (
     SubagentLink,
     get_registry,
@@ -59,11 +56,15 @@ from src.api.routes.v1_subagent_link import (
     resolve_subagent_link,
 )
 from src.api.state import AppState
+from src.api.streaming_bridge import drain_thread_task
 from src.autopilot_core.measurement_guards import inband_error_text
+from src.env_parsing import env_bool
+from src.exceptions import AdmissionDenied, AdmissionDeniedText, ContextOverflowError
+from src.proactive_delegation.escalation_override import normalize_escalation_override
 from src.prompt_builders import (
+    auto_wrap_final,
     build_root_lm_prompt,
     extract_code_from_response,
-    auto_wrap_final,
     rescue_bare_name_final,
 )
 from src.registry.stack_priors import (
@@ -73,9 +74,9 @@ from src.registry.stack_priors import (
 )
 from src.repl_environment import REPLEnvironment
 from src.repl_environment.child_lane import closes_lanes
-from src.exceptions import AdmissionDenied, AdmissionDeniedText, ContextOverflowError
-from src.scheduling.contention_gate import ContentionDenied
 from src.roles import Role
+from src.scheduling.contention_gate import ContentionDenied
+from src.security.control_tokens import neutralise_control_tokens
 from src.tool_policy import tool_context_for
 
 logger = logging.getLogger(__name__)
@@ -166,18 +167,7 @@ async def _iter_thread_call_chunks(
         await _drain_thread_task(task, cancel_event)
 
 
-async def _drain_thread_task(task: asyncio.Task, cancel_event: threading.Event) -> None:
-    """Keep caller-owned state until the synchronous worker truly exits."""
-    drain = asyncio.ensure_future(asyncio.gather(task, return_exceptions=True))
-    interrupted = False
-    while not drain.done():
-        try:
-            await asyncio.shield(drain)
-        except asyncio.CancelledError:
-            interrupted = True
-            cancel_event.set()
-    if interrupted:
-        raise asyncio.CancelledError
+_drain_thread_task = drain_thread_task
 
 
 class _LeadingReasoningChunkFilter:
@@ -3454,3 +3444,10 @@ async def get_model(model_id: str) -> OpenAIModelInfo:
         raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found")
 
     return await asyncio.to_thread(_model_info, model_id)
+
+
+# Public names for helpers shared with other route modules (e.g. voice).
+direct_call_prompt = _direct_call_prompt
+LeadingReasoningChunkFilter = _LeadingReasoningChunkFilter
+raise_admission_denied_text = _raise_admission_denied_text
+split_leading_reasoning = _split_leading_reasoning

@@ -17,6 +17,8 @@ To run with live OCR server:
 
 import base64
 import pytest
+
+from tests.support.images import PNG_1X1_B64
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Mark all tests in this module as integration tests
@@ -72,81 +74,7 @@ def mock_ocr_result(mock_ocr_page_result):
 @pytest.fixture
 def sample_image_base64():
     """Create a minimal valid PNG image as base64."""
-    # 1x1 white PNG
-    png_data = bytes(
-        [
-            0x89,
-            0x50,
-            0x4E,
-            0x47,
-            0x0D,
-            0x0A,
-            0x1A,
-            0x0A,
-            0x00,
-            0x00,
-            0x00,
-            0x0D,
-            0x49,
-            0x48,
-            0x44,
-            0x52,
-            0x00,
-            0x00,
-            0x00,
-            0x01,
-            0x00,
-            0x00,
-            0x00,
-            0x01,
-            0x08,
-            0x02,
-            0x00,
-            0x00,
-            0x00,
-            0x90,
-            0x77,
-            0x53,
-            0xDE,
-            0x00,
-            0x00,
-            0x00,
-            0x0C,
-            0x49,
-            0x44,
-            0x41,
-            0x54,
-            0x08,
-            0xD7,
-            0x63,
-            0xF8,
-            0xFF,
-            0xFF,
-            0xFF,
-            0x00,
-            0x05,
-            0xFE,
-            0x02,
-            0xFE,
-            0xDC,
-            0xCC,
-            0x59,
-            0xE7,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x49,
-            0x45,
-            0x4E,
-            0x44,
-            0xAE,
-            0x42,
-            0x60,
-            0x82,
-        ]
-    )
-    return base64.b64encode(png_data).decode()
+    return PNG_1X1_B64
 
 
 # =============================================================================
@@ -1185,7 +1113,6 @@ class TestFigureAnalyzer:
         assert len(b64) > 0
 
         # Verify it's valid base64
-        import base64
 
         decoded = base64.b64decode(b64)
         assert len(decoded) > 0

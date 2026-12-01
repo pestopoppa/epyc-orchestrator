@@ -7,6 +7,7 @@ Phase 2 refactor. chat_delegation.py re-exports every public name here.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from src.delegation_reports import store_report
@@ -80,6 +81,47 @@ _DEFAULT_PREAMBLE = "You are {role}. Execute the delegated task.\n\n"
 
 
 
+_ROLE_CONTINUATION_REMINDER = "[Role instructions anchored in turn 0; stay within declared scope.]"
+_SCOPE_RE = re.compile(r"\[SCOPE\b([^\]]*)\]")
+_SCOPE_KV_RE = re.compile(r"(target|forbidden|accept)=(.*?)(?=\s+(?:target|forbidden|accept)=|$)")
+
+
+def _parse_inline_scope(brief: str) -> dict | None:
+    """Parse ``[SCOPE target=a,b forbidden=c accept=cmd]`` metadata from a brief."""
+    m = _SCOPE_RE.search(brief or "")
+    if not m:
+        return None
+    kv = {k: v.strip() for k, v in _SCOPE_KV_RE.findall(m.group(1).strip())}
+    split = lambda v: [x.strip() for x in v.split(",") if x.strip()]  # noqa: E731
+    return {
+        "target_files": split(kv.get("target", "")),
+        "forbidden_files": split(kv.get("forbidden", "")),
+        "acceptance_cmd": kv.get("accept", ""),
+    }
+
+
+def _render_scope_fence(fence: dict | None) -> str:
+    if not fence:
+        return ""
+
+    def _lst(v: object) -> str:
+        if isinstance(v, (list, tuple)):
+            return ", ".join(str(x) for x in v)
+        return str(v or "")
+
+    lines = ["Anti-Ceremony & File-Boundary Contract:"]
+    lines.append("- Work ONLY on target_files: " + (_lst(fence.get("target_files")) or "(as briefed)"))
+    forb = _lst(fence.get("forbidden_files"))
+    lines.append("- DO NOT read governance docs or touch forbidden_files" + (f": {forb}" if forb else ""))
+    lines.append("- <=6 locate calls (grep/ls/read) before your first edit")
+    if fence.get("acceptance_cmd"):
+        lines.append(f"- Acceptance: {fence['acceptance_cmd']}")
+    ag = _lst(fence.get("anti_goals"))
+    if ag:
+        lines.append(f"- Anti-goals: {ag}")
+    return "\n".join(lines) + "\n\n"
+
+
 def _build_compact_specialist_prompt(
     delegate_to: str,
     question: str,
@@ -87,8 +129,12 @@ def _build_compact_specialist_prompt(
     turn: int,
     last_output: str,
     last_error: str,
+    scope_fence: dict | None = None,
 ) -> str:
     """Compact specialist prompt for delegated mode to reduce prefill cost."""
+    from src.features import features as _features
+
+    fence_on = bool(_features().delegation_scope_fence)
     delegate_role = _normalize_delegate_role(delegate_to)
     # Load role-specific instructions if available (hot-swap)
     role_instructions = ""
@@ -100,6 +146,11 @@ def _build_compact_specialist_prompt(
             role_instructions = role_text.strip() + "\n\n"
     except Exception:
         pass
+    fence_block = ""
+    if fence_on:
+        if turn > 0:
+            role_instructions = _ROLE_CONTINUATION_REMINDER + "\n\n"
+        fence_block = _render_scope_fence(scope_fence or _parse_inline_scope(brief))
 
     # Role-appropriate preamble
     if delegate_role in _CODER_ROLES:
@@ -112,6 +163,7 @@ def _build_compact_specialist_prompt(
     prompt = (
         f"{preamble}"
         f"{role_instructions}"
+        f"{fence_block}"
         f"User question:\n{question}\n\n"
         f"Architect guidance:\n{brief}\n\n"
         "Output Python code only when computation is required. "
