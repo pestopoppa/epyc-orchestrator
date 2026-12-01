@@ -23,8 +23,17 @@ sidecars, ``.tsv`` mirrors, and unrelated ``.jsonl`` files).
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("autopilot.journal_shards")
+
+ORCH_ROOT = Path(__file__).resolve().parents[2]
+JOURNAL_PATH = ORCH_ROOT / "orchestration" / "autopilot_journal.jsonl"
+STATE_PATH = ORCH_ROOT / "orchestration" / "autopilot_state.json"
 
 DEFAULT_STEM = "autopilot_journal"
 DEFAULT_SUFFIX = ".jsonl"
@@ -99,3 +108,30 @@ def resolve_journal_paths(
         shards = journal_shards(path.parent, stem=stem, suffix=suffix)
         return shards or [path]
     return [path]
+
+
+def load_journal_rows(path: Path) -> list[dict[str, Any]]:
+    """Load JSONL rows from a journal file or directory across all rotated shards.
+
+    B4-07: Dependency-free reader extracted from ``preflight_audit._load_jsonl``
+    so read-only report CLIs do not pull in ``stack_manifest`` / ``kernel_paths``
+    at import time.
+    """
+    path = Path(path)
+    rows: list[dict[str, Any]] = []
+    if not path.exists():
+        return rows
+    paths = journal_shards(path) if path.is_dir() else resolve_journal_paths(path)
+    for jsonl_path in paths:
+        for line_num, line in enumerate(
+            jsonl_path.read_text(encoding="utf-8").splitlines(),
+            1,
+        ):
+            try:
+                row = json.loads(line)
+            except Exception:
+                log.debug("Skipping malformed JSONL line %d in %s", line_num, jsonl_path)
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows

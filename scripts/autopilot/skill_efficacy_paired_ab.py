@@ -64,7 +64,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -119,12 +118,24 @@ SKILL_EFFICACY_AB_INFERENCE_ENV = "AUTOPILOT_SKILL_EFFICACY_AB_INFERENCE"
 # The deployed decision-lib gate (referenced for provenance only; NOT set here).
 SKILL_EFFICACY_GATE_ENV = "AUTOPILOT_SKILL_EFFICACY_GATE"
 
-# Placement-queue transport (eval fan-out discipline). A paired arm rides the
-# SAME background/eval_batch path a normal autopilot eval fan-out uses — never a
-# foreground /chat request.
-PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
-PLACEMENT_REQUEST_PRIORITY = "background"
-PLACEMENT_WORKLOAD_CLASS = "eval_batch"
+try:
+    from scripts.autopilot.placement_runner_common import (
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        default_tower as _default_tower,
+        env_flag_enabled as _env_flag_enabled,
+    )
+except ImportError:  # pragma: no cover - bare-module import context
+    from placement_runner_common import (  # type: ignore[no-redef]
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        default_tower as _default_tower,
+        env_flag_enabled as _env_flag_enabled,
+    )
 
 # Canonical arm labels (match the manifest command: --arms with_artifact,no_artifact).
 ARM_SKILL_ON = "with_artifact"
@@ -141,9 +152,6 @@ DEFAULT_EVAL_ROLE = "frontdoor"
 DEFAULT_REGISTRY_PATH = ORCH_ROOT / "orchestration" / "model_registry.yaml"
 
 
-def _env_flag_enabled(name: str) -> bool:
-    """True iff env var ``name`` is a truthy flag (matches actions._env_flag_enabled)."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -837,13 +845,6 @@ def resolve_paired_plan(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def _default_tower() -> Any:  # pragma: no cover - inference path
-    """Import + construct EvalTower (deferred, exactly like bsv_paired_runner)."""
-    try:
-        from scripts.autopilot.eval_tower import EvalTower
-    except Exception:  # noqa: BLE001
-        from eval_tower import EvalTower  # type: ignore[no-redef]
-    return EvalTower()
 
 
 def _default_arm_eval(
@@ -967,10 +968,6 @@ def execute_paired_ab(
     return result
 
 
-def _append_jsonl(path: Path, row: dict[str, Any]) -> None:  # pragma: no cover
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

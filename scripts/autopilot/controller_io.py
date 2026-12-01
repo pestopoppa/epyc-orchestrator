@@ -416,6 +416,126 @@ def _summarize_event(line: str) -> str:
     return f"[{t}] {line.rstrip()[:200]}"
 
 
+_STALE_SESSION_PHRASES = (
+    "no conversation found",
+    "session expired",
+    "session not found",
+    "conversation not found",
+    "unknown session",
+    "invalid session",
+    "could not resume",
+    "session has been deleted",
+)
+
+
+def _is_stale_session_stderr(stderr: str) -> bool:
+    """Return True if Claude CLI stderr indicates an expired/pruned --resume session."""
+    low = (stderr or "").lower()
+    if any(p in low for p in _STALE_SESSION_PHRASES):
+        return True
+    return "session id" in low and any(
+        tok in low for tok in ("not found", "expired", "invalid", "no such")
+    )
+
+
+class _ClaudeRun:
+    """B3-14: Consolidates tap, subprocess-status, and archive bookkeeping for invoke_controller."""
+
+    def __init__(self, *, prompt: str, cmd: list[str], session_id: str | None) -> None:
+        self.prompt = prompt
+        self.cmd = cmd
+        self.session_id = session_id
+        self.final_session_id = session_id
+        self.result_text = ""
+        self.started_at = time.time()
+        self.archive_events: list[str] = []
+        self.archive_meta: dict[str, Any] = {}
+        self.disallowed_tool_uses: list[str] = []
+        self.tap = _open_planner_tap()
+
+    def tap_write(self, text: str) -> None:
+        if self.tap is None:
+            return
+        try:
+            self.tap.write(text)
+            self.tap.flush()
+        except Exception:
+            pass
+
+    def close_tap(self) -> None:
+        if self.tap is None:
+            return
+        try:
+            self.tap.close()
+        except Exception:
+            pass
+
+    def write_status(
+        self,
+        status: str,
+        *,
+        child_pid: int | None,
+        returncode: int | None = None,
+        error: str = "",
+    ) -> None:
+        _write_planner_subprocess_status(
+            status=status,
+            prompt=self.prompt,
+            cmd=self.cmd,
+            child_pid=child_pid,
+            started_at=self.started_at,
+            returncode=returncode,
+            error=error,
+        )
+
+    def archive(self, *, status: str, ok: bool, error: str = "") -> None:
+        import hashlib
+
+        _append_planner_archive(
+            {
+                "ts": self.started_at,
+                "ts_iso": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
+                "type": "planner_provider_call",
+                "provider": "claude",
+                "role": "draft",
+                "status": status,
+                "ok": ok,
+                "error": error,
+                "duration_s": time.time() - self.started_at,
+                "session_id": self.final_session_id,
+                "resume_session_id": self.session_id,
+                "prompt_chars": len(self.prompt),
+                "prompt_sha256_16": hashlib.sha256(self.prompt.encode()).hexdigest()[:16],
+                "result_chars": len(self.result_text),
+                "result_preview": (self.result_text or "")[:500],
+                "n_events": len(self.archive_events),
+                "events": self.archive_events[-200:],
+                **self.archive_meta,
+            }
+        )
+
+    def finalize(
+        self,
+        *,
+        status: str,
+        ok: bool,
+        child_pid: int | None,
+        returncode: int | None = None,
+        error: str = "",
+        tap_line: str | None = None,
+        archive_status: str | None = None,
+        archive_error: str | None = None,
+    ) -> None:
+        if tap_line is not None:
+            self.tap_write(tap_line)
+        self.write_status(status, child_pid=child_pid, returncode=returncode, error=error)
+        self.archive(
+            status=archive_status or status,
+            ok=ok,
+            error=error if archive_error is None else archive_error,
+        )
+
+
 def invoke_controller(
     prompt: str,
     session_id: str | None = None,
@@ -439,9 +559,7 @@ def invoke_controller(
         "stream-json",
         "--verbose",  # required by claude CLI for stream-json output
         # This is a JSON controller call, not Claude Code's interactive Plan
-        # Mode. Plan mode can steer the CLI toward writing ~/.claude/plans/*
-        # when it wants to escalate, which wastes a planner turn and returns an
-        # empty action. Keep the available tool surface explicitly read-only.
+        # Mode. Keep the available tool surface explicitly read-only.
         "--permission-mode",
         "default",
         "--safe-mode",
@@ -464,95 +582,36 @@ def invoke_controller(
     if session_id:
         cmd.extend(["--resume", session_id])
 
-    tap = _open_planner_tap()
-    if tap is not None:
-        try:
-            tap.write(
-                f"\n{'=' * 72}\n[{datetime.now().isoformat(timespec='seconds')}] PLANNER session start\n"
-            )
-            if session_id:
-                tap.write(f"resume_session: {session_id}\n")
-            tap.write(f"prompt_chars: {len(prompt)}\n")
-            tap.write(f"{'-' * 72}\n")
-            tap.flush()
-        except Exception:
-            pass
+    run = _ClaudeRun(prompt=prompt, cmd=cmd, session_id=session_id)
+    header = f"\n{'=' * 72}\n[{datetime.now().isoformat(timespec='seconds')}] PLANNER session start\n"
+    if session_id:
+        header += f"resume_session: {session_id}\n"
+    header += f"prompt_chars: {len(prompt)}\n{'-' * 72}\n"
+    run.tap_write(header)
 
-    result_text = ""
-    final_session_id = session_id
-    proc: subprocess.Popen | None = None
-    reader_thread: threading.Thread | None = None
-    # Captured events for the archive write at end. Each entry is the
-    # one-line summary; full raw JSON would bloat the JSONL too much for
-    # routine grep, and the user can always reconstruct via the live tap.
-    archive_events: list[str] = []
-    archive_meta: dict[str, Any] = {}
-    disallowed_tool_uses: list[str] = []
-    session_start_ts = time.time()
-
-    def _archive_controller_call(
-        *,
-        status: str,
-        ok: bool,
-        error: str = "",
-    ) -> None:
-        import hashlib
-
-        _append_planner_archive(
-            {
-                "ts": session_start_ts,
-                "ts_iso": datetime.fromtimestamp(session_start_ts).isoformat(timespec="seconds"),
-                "type": "planner_provider_call",
-                "provider": "claude",
-                "role": "draft",
-                "status": status,
-                "ok": ok,
-                "error": error,
-                "duration_s": time.time() - session_start_ts,
-                "session_id": final_session_id,
-                "resume_session_id": session_id,
-                "prompt_chars": len(prompt),
-                "prompt_sha256_16": hashlib.sha256(prompt.encode()).hexdigest()[:16],
-                "result_chars": len(result_text),
-                "result_preview": (result_text or "")[:500],
-                "n_events": len(archive_events),
-                "events": archive_events[-200:],
-                **archive_meta,
-            }
-        )
-
-    def _drain_stdout(p: subprocess.Popen):
+    def _drain_stdout(p: subprocess.Popen) -> None:
         """Read p.stdout line-by-line; tee each line to tap; capture result."""
-        nonlocal result_text, final_session_id
         assert p.stdout is not None
         try:
             for raw_line in p.stdout:
                 line = raw_line.rstrip("\n")
                 if not line:
                     continue
-                # Tee summarized + raw to tap, and also remember the
-                # summary for the archive write.
                 summary = _summarize_event(line)
-                archive_events.append(summary)
-                if tap is not None:
-                    try:
-                        tap.write(summary + "\n")
-                        tap.flush()
-                    except Exception:
-                        pass
-                # Capture the final result + session_id from the result event
+                run.archive_events.append(summary)
+                run.tap_write(summary + "\n")
                 try:
                     evt = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 if evt.get("type") == "result":
-                    result_text = evt.get("result", "") or result_text
-                    final_session_id = evt.get("session_id", final_session_id)
-                    archive_meta["total_cost_usd"] = evt.get("total_cost_usd")
-                    archive_meta["duration_ms"] = evt.get("duration_ms")
-                    archive_meta["subtype"] = evt.get("subtype")
+                    run.result_text = evt.get("result", "") or run.result_text
+                    run.final_session_id = evt.get("session_id", run.final_session_id)
+                    run.archive_meta["total_cost_usd"] = evt.get("total_cost_usd")
+                    run.archive_meta["duration_ms"] = evt.get("duration_ms")
+                    run.archive_meta["subtype"] = evt.get("subtype")
                 elif evt.get("type") == "system" and evt.get("subtype") == "init":
-                    final_session_id = evt.get("session_id", final_session_id)
+                    run.final_session_id = evt.get("session_id", run.final_session_id)
                 elif evt.get("type") == "assistant":
                     msg = evt.get("message") or {}
                     for content in msg.get("content", []):
@@ -560,7 +619,7 @@ def invoke_controller(
                             continue
                         name = str(content.get("name") or "")
                         if name and name not in PLANNER_ALLOWED_TOOLS:
-                            disallowed_tool_uses.append(name)
+                            run.disallowed_tool_uses.append(name)
         except Exception as exc:
             log.warning("Planner stdout drain failed: %s", exc)
 
@@ -574,13 +633,7 @@ def invoke_controller(
             cwd=str(cwd) if cwd else None,
             env={k: v for k, v in os.environ.items() if k != "CLAUDECODE"},
         )
-        _write_planner_subprocess_status(
-            status="running",
-            prompt=prompt,
-            cmd=cmd,
-            child_pid=proc.pid,
-            started_at=session_start_ts,
-        )
+        run.write_status("running", child_pid=proc.pid)
 
         reader_thread = threading.Thread(target=_drain_stdout, args=(proc,), daemon=True)
         reader_thread.start()
@@ -590,25 +643,13 @@ def invoke_controller(
         except subprocess.TimeoutExpired:
             proc.kill()
             log.error("Controller timed out after %ds", timeout)
-            _write_planner_subprocess_status(
-                status="timeout",
-                prompt=prompt,
-                cmd=cmd,
-                child_pid=proc.pid,
-                started_at=session_start_ts,
-                returncode=proc.returncode,
-                error=f"timeout after {timeout}s",
-            )
-            if tap is not None:
-                try:
-                    tap.write(f"[TIMEOUT after {timeout}s]\n{'=' * 72}\n")
-                    tap.flush()
-                except Exception:
-                    pass
-            _archive_controller_call(
+            run.finalize(
                 status="timeout",
                 ok=False,
+                child_pid=proc.pid,
+                returncode=proc.returncode,
                 error=f"timeout after {timeout}s",
+                tap_line=f"[TIMEOUT after {timeout}s]\n{'=' * 72}\n",
             )
             return "", session_id
 
@@ -617,134 +658,62 @@ def invoke_controller(
         if proc.returncode != 0:
             stderr = proc.stderr.read() if proc.stderr else ""
             log.error("Controller failed (rc=%d): %s", proc.returncode, stderr[:500])
-            _write_planner_subprocess_status(
-                status="process_failed",
-                prompt=prompt,
-                cmd=cmd,
-                child_pid=proc.pid,
-                started_at=session_start_ts,
-                returncode=proc.returncode,
-                error=stderr,
-            )
-            if tap is not None:
-                try:
-                    tap.write(f"[FAIL rc={proc.returncode}] {stderr[:400]}\n{'=' * 72}\n")
-                    tap.flush()
-                except Exception:
-                    pass
-            # 2026-05-23: detect stale --resume target. claude CLI emits
-            # various stderr patterns when the resumed session has been
-            # pruned / wasn't persisted; returning the same stale
-            # session_id back to the caller causes it to save it again
-            # into autopilot state, repeating the failure every trial.
-            # Clear it so the next call starts fresh. Broadened pattern
-            # set to catch CLI wording drift across versions.
-            _stderr_low = (stderr or "").lower()
-            _stale_session_phrases = (
-                "no conversation found",
-                "session expired",
-                "session not found",
-                "conversation not found",
-                "unknown session",
-                "invalid session",
-                "could not resume",
-                "session has been deleted",
-            )
-            _stale_id_combo = "session id" in _stderr_low and (
-                "not found" in _stderr_low
-                or "expired" in _stderr_low
-                or "invalid" in _stderr_low
-                or "no such" in _stderr_low
-            )
-            if _stale_id_combo or any(p in _stderr_low for p in _stale_session_phrases):
+            stale = _is_stale_session_stderr(stderr)
+            if stale:
                 log.warning(
                     "Clearing stale planner session_id=%s (CLI reports it no longer "
                     "exists / expired); next trial will start a fresh conversation",
                     (session_id or "")[:12],
                 )
-                _archive_controller_call(
-                    status="stale_session",
-                    ok=False,
-                    error=stderr[:1000],
-                )
-                return "", None
-            _archive_controller_call(
+            run.finalize(
                 status="process_failed",
                 ok=False,
-                error=stderr[:1000],
+                child_pid=proc.pid,
+                returncode=proc.returncode,
+                error=stderr,
+                tap_line=f"[FAIL rc={proc.returncode}] {stderr[:400]}\n{'=' * 72}\n",
+                archive_status="stale_session" if stale else "process_failed",
+                archive_error=stderr[:1000],
             )
-            return "", session_id
+            return "", (None if stale else session_id)
 
-        if disallowed_tool_uses:
-            tools = sorted(set(disallowed_tool_uses))
+        if run.disallowed_tool_uses:
+            tools = sorted(set(run.disallowed_tool_uses))
             error = "planner used disallowed tool(s): " + ", ".join(tools)
             log.error(error)
-            _write_planner_subprocess_status(
-                status="disallowed_tool_use",
-                prompt=prompt,
-                cmd=cmd,
-                child_pid=proc.pid,
-                started_at=session_start_ts,
-                returncode=proc.returncode,
-                error=error,
-            )
-            if tap is not None:
-                try:
-                    tap.write(f"[FAIL disallowed_tool_use] {error}\n{'=' * 72}\n")
-                    tap.flush()
-                except Exception:
-                    pass
-            _archive_controller_call(
+            run.finalize(
                 status="disallowed_tool_use",
                 ok=False,
+                child_pid=proc.pid,
+                returncode=proc.returncode,
                 error=error,
+                tap_line=f"[FAIL disallowed_tool_use] {error}\n{'=' * 72}\n",
             )
             return "", None
 
-        if tap is not None:
-            try:
-                tap.write(
-                    f"[END] result_chars={len(result_text)} session={(final_session_id or '')[:8]}…\n{'=' * 72}\n"
-                )
-                tap.flush()
-            except Exception:
-                pass
-
-        # Archive write (persistent JSONL, survives /tmp wipe)
-        _archive_controller_call(status="success", ok=True)
-        _write_planner_subprocess_status(
+        run.finalize(
             status="success",
-            prompt=prompt,
-            cmd=cmd,
+            ok=True,
             child_pid=proc.pid,
-            started_at=session_start_ts,
             returncode=proc.returncode,
+            tap_line=(
+                f"[END] result_chars={len(run.result_text)} "
+                f"session={(run.final_session_id or '')[:8]}…\n{'=' * 72}\n"
+            ),
         )
-
-        return result_text, final_session_id
+        return run.result_text, run.final_session_id
 
     except FileNotFoundError:
         log.error("Claude CLI not found")
-        _write_planner_subprocess_status(
-            status="missing_cli",
-            prompt=prompt,
-            cmd=cmd,
-            child_pid=None,
-            started_at=session_start_ts,
-            error="Claude CLI not found",
-        )
-        _archive_controller_call(
+        run.finalize(
             status="missing_cli",
             ok=False,
+            child_pid=None,
             error="Claude CLI not found",
         )
         return "", session_id
     finally:
-        if tap is not None:
-            try:
-                tap.close()
-            except Exception:
-                pass
+        run.close_tap()
 
 
 def _unwrap_action(data: Any) -> dict[str, Any] | None:

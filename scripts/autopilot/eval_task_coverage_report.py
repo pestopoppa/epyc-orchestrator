@@ -49,17 +49,14 @@ def _safe_pct(numerator: int | float, denominator: int | float) -> float:
     return round(float(numerator) * 100.0 / float(denominator), 4)
 
 
-def _jsonl_batch_key(path: Path) -> tuple[int, str]:
-    stem = path.stem
-    if stem == "autopilot_journal":
-        return (0, path.name)
-    prefix = "autopilot_journal_"
-    if stem.startswith(prefix):
-        try:
-            return (int(stem.removeprefix(prefix)), path.name)
-        except ValueError:
-            pass
-    return (10**9, path.name)
+def _shard_sort_key(path: Path) -> tuple[int, str]:
+    try:
+        from scripts.autopilot.journal_shards import shard_batch_index
+    except ImportError:
+        from journal_shards import shard_batch_index
+
+    idx = shard_batch_index(path)
+    return (idx if idx is not None else 10**9, path.name)
 
 
 def default_pool_path() -> Path | None:
@@ -70,15 +67,20 @@ def default_pool_path() -> Path | None:
 
 
 def resolve_journal_paths(paths: list[Path] | None, journal_dir: Path) -> list[Path]:
+    try:
+        from scripts.autopilot.journal_shards import journal_shards
+    except ImportError:
+        from journal_shards import journal_shards
+
     if paths:
         resolved: list[Path] = []
         for path in paths:
             if path.is_dir():
-                resolved.extend(sorted(path.glob("autopilot_journal*.jsonl"), key=_jsonl_batch_key))
+                resolved.extend(journal_shards(path))
             else:
                 resolved.append(path)
-        return sorted(dict.fromkeys(resolved), key=_jsonl_batch_key)
-    return sorted(journal_dir.glob("autopilot_journal*.jsonl"), key=_jsonl_batch_key)
+        return sorted(dict.fromkeys(resolved), key=_shard_sort_key)
+    return journal_shards(journal_dir)
 
 
 def load_jsonl(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], dict[str, Any]]:

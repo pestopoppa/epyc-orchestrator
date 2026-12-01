@@ -14,6 +14,7 @@ AUTOPILOT_DIR = ROOT / "scripts" / "autopilot"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(AUTOPILOT_DIR))
 
+actions = importlib.import_module("actions")
 autopilot = importlib.import_module("scripts.autopilot.autopilot")
 experiment_journal = importlib.import_module("scripts.autopilot.experiment_journal")
 numeric_swarm = importlib.import_module("scripts.autopilot.species.numeric_swarm")
@@ -193,7 +194,7 @@ def test_suggested_numeric_trial_env_restart_skips_without_marking_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        autopilot,
+        actions,
         "apply_params",
         lambda _params: {"status": "error", "errors": ["env_restart: reload failed"]},
     )
@@ -225,7 +226,7 @@ def test_suggested_numeric_trial_non_infra_apply_error_marks_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        autopilot,
+        actions,
         "apply_params",
         lambda _params: {"status": "error", "errors": ["hot_swap: rejected"]},
     )
@@ -255,7 +256,7 @@ def test_suggested_numeric_trial_non_infra_apply_error_marks_failed(
 
 def test_explicit_numeric_trial_failure_skips_eval(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        autopilot,
+        actions,
         "apply_params",
         lambda _params: {"status": "error", "errors": ["unknown_params: x"]},
     )
@@ -318,7 +319,7 @@ def test_native_dispatch_and_gate_tell_real_study(monkeypatch, tmp_path):
         def hybrid_eval(self):
             return result
 
-    monkeypatch.setattr(autopilot, 'apply_params', lambda _: {'status': 'ok'})
+    monkeypatch.setattr(actions, 'apply_params', lambda _: {'status': 'ok'})
     observed, _ = autopilot.dispatch_action(
         {'type': 'numeric_trial', 'surface': 'think_harder'}, seeder=None, swarm=swarm,
         forge=None, lab=None, tower=Tower(), gate=gate, archive=None, journal=None, state=state)
@@ -340,7 +341,7 @@ def test_native_dispatch_and_gate_tell_real_study(monkeypatch, tmp_path):
 
 def test_native_dispatch_infra_apply_is_terminal_pruned(monkeypatch, tmp_path):
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
-    monkeypatch.setattr(autopilot, 'apply_params', lambda _: {
+    monkeypatch.setattr(actions, 'apply_params', lambda _: {
         'status': 'error', 'errors': ['env_restart: reload failed']})
     autopilot.dispatch_action({'type': 'numeric_trial', 'surface': 'think_harder'},
         seeder=None, swarm=swarm, forge=None, lab=None, tower=FailingTower(),
@@ -352,7 +353,7 @@ def test_native_dispatch_infra_apply_is_terminal_pruned(monkeypatch, tmp_path):
 
 def test_native_dispatch_invalid_config_waits_then_flushes(monkeypatch, tmp_path):
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
-    monkeypatch.setattr(autopilot, 'apply_params', lambda _: {
+    monkeypatch.setattr(actions, 'apply_params', lambda _: {
         'status': 'error', 'unknown_params': ['think_harder.min_expected_roi'],
         'hot_swap_result': {'status': 'no_changes'},
         'errors': ['unknown_params: think_harder.min_expected_roi']})
@@ -420,7 +421,7 @@ def test_native_apply_exception_does_not_leave_running_trial(monkeypatch, tmp_pa
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
     def broken(_):
         raise OSError('endpoint unavailable')
-    monkeypatch.setattr(autopilot, 'apply_params', broken)
+    monkeypatch.setattr(actions, 'apply_params', broken)
     with pytest.raises(OSError):
         autopilot.dispatch_action({'type': 'numeric_trial', 'surface': 'think_harder'},
             seeder=None, swarm=swarm, forge=None, lab=None, tower=FailingTower(),
@@ -461,7 +462,7 @@ def test_task_failure_and_unmeasured_rate_are_nonanswer(monkeypatch, tmp_path):
     class Tower:
         def hybrid_eval(self):
             return result
-    monkeypatch.setattr(autopilot, 'apply_params', lambda _: {'status': 'ok'})
+    monkeypatch.setattr(actions, 'apply_params', lambda _: {'status': 'ok'})
     gate = SafetyGate(baseline_path=tmp_path / 'absent.yaml')
     actual, _ = autopilot.dispatch_action({'type': 'numeric_trial', 'surface': 'monitor'},
         seeder=None, swarm=swarm, forge=None, lab=None, tower=Tower(), gate=gate,
@@ -479,7 +480,7 @@ def test_native_eval_memory_error_records_infeasible(monkeypatch, tmp_path):
         def hybrid_eval(self):
             raise MemoryError('evaluation OOM')
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
-    monkeypatch.setattr(autopilot, 'apply_params', lambda _: {'status': 'ok'})
+    monkeypatch.setattr(actions, 'apply_params', lambda _: {'status': 'ok'})
     with pytest.raises(MemoryError):
         autopilot.dispatch_action({'type': 'numeric_trial', 'surface': 'monitor'},
             seeder=None, swarm=swarm, forge=None, lab=None, tower=Tower(),

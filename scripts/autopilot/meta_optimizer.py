@@ -56,23 +56,8 @@ class SpeciesBudget:
                 setattr(self, k, v / total)
 
 
-# Per-species token budget caps (prevent runaway cost per iteration)
-SPECIES_TOKEN_BUDGETS: dict[str, int] = {
-    "seeder": 50_000,  # API-bound, not token-bound
-    "numeric_swarm": 10_000,  # Optuna is cheap
-    "prompt_forge": 200_000,  # Claude CLI mutation is expensive
-    "structural_lab": 30_000,  # Moderate — training scripts
-    "evolution_manager": 100_000,  # LLM summarization
-}
-
-
-def get_token_budget(species: str) -> int:
-    """Return the token budget cap for a species."""
-    return SPECIES_TOKEN_BUDGETS.get(species, 50_000)
-
-
 class MetaOptimizer:
-    """Rebalances species budgets and detects optimization stagnation."""
+    """Rebalances species budgets based on effectiveness and stagnation."""
 
     def __init__(self, interval: int = DEFAULT_INTERVAL):
         self.interval = interval
@@ -87,6 +72,8 @@ class MetaOptimizer:
         hv_slope: float,
         memory_count: int,
         is_converged: bool,
+        *,
+        stagnation_floor: float = 0.001,
     ) -> SpeciesBudget:
         """Rebalance species budgets based on effectiveness and state.
 
@@ -98,6 +85,8 @@ class MetaOptimizer:
             hv_slope: Hypervolume trend slope (stagnation indicator)
             memory_count: Current routing memory count
             is_converged: Whether Q-values have converged
+            stagnation_floor: HV slope threshold below which exploration is boosted
+                (defaults to 0.001; callers may pass calibrated archive noise floor).
         """
         old = self.budget.as_dict()
 
@@ -137,8 +126,12 @@ class MetaOptimizer:
                     self.budget.evolution_manager = max(0.03, 0.05 + rate * 0.1)
 
         # Stagnation boost: increase exploration
-        if hv_slope < 0.001:
-            log.info("Meta: stagnation detected (hv_slope=%.6f), boosting exploration", hv_slope)
+        if hv_slope < stagnation_floor:
+            log.info(
+                "Meta: stagnation detected (hv_slope=%.6f < %.6f), boosting exploration",
+                hv_slope,
+                stagnation_floor,
+            )
             # Boost less-used species
             self.budget.prompt_forge = min(0.35, self.budget.prompt_forge + 0.10)
             self.budget.structural_lab = min(0.30, self.budget.structural_lab + 0.10)
@@ -160,19 +153,6 @@ class MetaOptimizer:
         species = list(b.as_dict().keys())
         weights = list(b.as_dict().values())
         return random.choices(species, weights=weights, k=1)[0]
-
-    def detect_stagnation(self, hv_slope: float, threshold: float = 0.001) -> bool:
-        """True if hypervolume improvement is below threshold."""
-        return hv_slope < threshold
-
-    def parameter_importance(self, numeric_swarm) -> dict[str, dict[str, float]]:
-        """Get parameter importance across all surfaces."""
-        result = {}
-        for surface in numeric_swarm.SURFACES:
-            importance = numeric_swarm.importance(surface)
-            if importance:
-                result[surface] = importance
-        return result
 
     def summary(self) -> dict[str, Any]:
         return {

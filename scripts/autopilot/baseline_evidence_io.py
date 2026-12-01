@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
 import json
 import math
 import os
@@ -96,6 +97,12 @@ def _write_immutable(path: Path, payload: dict[str, Any]) -> None:
     except Exception:
         path.unlink(missing_ok=True)
         raise
+
+
+def canonical_json_sha256(value: Any) -> str:
+    """Return the SHA-256 hex digest of the canonical (sorted-keys, compact) JSON encoding."""
+    encoded = json.dumps(_json_safe(value), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 utc_now = _utc_now

@@ -396,6 +396,133 @@ def _write_trial_planning_banner(trial_id: int | None) -> None:
             pass
 
 
+@dataclass
+class _PlanningContext:
+    """B3-13: Shared planning-turn context passed across draft/critique helpers."""
+
+    prompt: str
+    timeout: int
+    cwd: Path | str | None
+    settings: PlannerSettings
+    planner_state: dict[str, Any]
+    provider_factory: ProviderFactory
+    allowed_actions: frozenset[str] | None
+    action_feedback_state: dict[str, Any]
+    repair_complete: Any
+    provider_trace: list[dict[str, Any]]
+    proposal_menu: list[dict[str, Any]] | None
+
+
+@dataclass
+class _DraftAttempt:
+    result: Any
+    provider: Any
+    action: dict[str, Any] | None
+    parse_status: str
+    repair_calls: int
+    unusable_reason: str
+    deterministic_block_reason: str
+
+
+def _attempt_draft(
+    ctx: _PlanningContext,
+    *,
+    provider_name: str,
+    stage: str,
+    session_id: str | None,
+) -> _DraftAttempt:
+    """Invoke one draft provider, repair/validate its action, and record trace/menu."""
+    provider = ctx.provider_factory(provider_name)
+    resume_id = session_id if provider.supports_resume else None
+    result = provider.invoke(
+        ctx.prompt,
+        role="draft",
+        session_id=resume_id,
+        timeout=ctx.timeout,
+        cwd=ctx.cwd,
+    )
+    repair = extract_action_with_repair(result.text, complete=ctx.repair_complete)
+    action = repair.value
+    unusable = _draft_unusable_reason(
+        result,
+        action,
+        allowed_action_types=ctx.allowed_actions,
+        action_feedback_state=ctx.action_feedback_state,
+    )
+    det_block = unusable if _is_deterministic_action_block_reason(unusable) else ""
+    _menu_add(
+        ctx.proposal_menu,
+        stage,
+        result.provider,
+        action,
+        unusable_reason=unusable,
+    )
+    ctx.provider_trace.append(
+        _draft_provider_event(
+            stage=stage,
+            result=result,
+            action=action,
+            unusable_reason=unusable,
+            parse_status=repair.status,
+            repair_calls=repair.repair_calls,
+        )
+    )
+    return _DraftAttempt(
+        result=result,
+        provider=provider,
+        action=action,
+        parse_status=repair.status,
+        repair_calls=repair.repair_calls,
+        unusable_reason=unusable,
+        deterministic_block_reason=det_block,
+    )
+
+
+def _recover_with_fallback_critic(
+    ctx: _PlanningContext,
+    *,
+    failed_provider: str,
+    critic_fallback_name: str,
+    critique_prompt: str,
+    draft_text: str,
+    action: dict[str, Any],
+    rationale: str,
+    canonical_text: str,
+    active_critique: bool,
+    primary_critique: PlannerCritique,
+) -> tuple[PlannerCritique, bool, dict[str, Any], str, str]:
+    """Handle primary critic failure (parse error or invoke failure) with fallback critic."""
+    _mark_failure(ctx.planner_state, failed_provider, ctx.settings)
+    fallback_critique = _try_fallback_critic(
+        provider_factory=ctx.provider_factory,
+        fallback_name=critic_fallback_name,
+        failed_provider=failed_provider,
+        critique_prompt=critique_prompt,
+        timeout=ctx.timeout,
+        cwd=ctx.cwd,
+        planner_state=ctx.planner_state,
+        settings=ctx.settings,
+        provider_trace=ctx.provider_trace,
+        complete=ctx.repair_complete,
+    )
+    if fallback_critique and not fallback_critique.parse_error:
+        action, rationale, canonical_text = _reconcile(
+            action,
+            rationale,
+            draft_text,
+            fallback_critique,
+            active=active_critique,
+            allowed_action_types=ctx.allowed_actions,
+            planner_prompt=ctx.prompt,
+            action_feedback_state=ctx.action_feedback_state,
+        )
+        return fallback_critique, False, action, rationale, canonical_text
+    critique = fallback_critique or primary_critique
+    if active_critique:
+        critique.decision = "unavailable"
+    return critique, True, action, rationale, canonical_text
+
+
 def plan_with_providers(
     prompt: str,
     *,
@@ -436,9 +563,7 @@ def plan_with_providers(
     primary_name = _normalize_provider(settings.primary)
     critic_name = _normalize_provider(settings.critic)
     # Compare MODELS, not provider names: the failover draft MUST target a
-    # different underlying model. With PRIMARY=codex + CRITIC=codex_critic the
-    # names differ but both resolve to the codex binary — a name-based fallback
-    # would re-hit codex when codex is offline → "no usable draft action".
+    # different underlying model.
     fallback_name = _draft_fallback_provider_name(
         primary_name,
         critic_name,
@@ -453,109 +578,70 @@ def plan_with_providers(
         draft_provider_name = fallback_name
         fallback_reason = f"{primary_name} circuit open"
 
-    draft_provider = provider_factory(draft_provider_name)
-    draft_resume_id = session_id if draft_provider.supports_resume else None
-    draft = draft_provider.invoke(
-        prompt,
-        role="draft",
-        session_id=draft_resume_id,
-        timeout=timeout,
-        cwd=cwd,
-    )
-    if draft_provider.supports_resume:
-        session_update = draft.session_id
-
-    # Track whether ANY attempted model produced a usable RESPONSE (result.ok),
-    # regardless of whether its content parsed. Distinguishes "both planner models
-    # unavailable" (deterministic fallback / pause) from "models reachable but
-    # drafted bad content" (keep the seed_batch default). (2026-06-12)
-    any_response_ok = bool(draft.ok)
     provider_trace: list[dict[str, Any]] = []
     # AP-DGM-PROV option C (default off): None means capture is disabled and every _menu_add no-ops.
     proposal_menu: list[dict[str, Any]] | None = [] if proposal_menu_capture_enabled() else None
-
-    # TD-21.2/.3: the completer is only BUILT here (no network call yet -- it
-    # only fires if `extract_action`/`extract_rationale` misses and a repair
-    # turn is actually attempted). Built once per planning cycle and reused
-    # across the primary draft, the fallback draft, and the rationale sidecar.
     repair_complete = action_repair_completer()
 
-    draft_action_repair = extract_action_with_repair(draft.text, complete=repair_complete)
-    action = draft_action_repair.value
-    action_parse_status = draft_action_repair.status
-    action_repair_calls = draft_action_repair.repair_calls
-    deterministic_block_reason = ""
-    draft_unusable = _draft_unusable_reason(
-        draft,
-        action,
-        allowed_action_types=allowed_actions,
+    ctx = _PlanningContext(
+        prompt=prompt,
+        timeout=timeout,
+        cwd=cwd,
+        settings=settings,
+        planner_state=planner_state,
+        provider_factory=provider_factory,
+        allowed_actions=allowed_actions,
         action_feedback_state=action_feedback_state,
+        repair_complete=repair_complete,
+        provider_trace=provider_trace,
+        proposal_menu=proposal_menu,
     )
-    if _is_deterministic_action_block_reason(draft_unusable):
-        deterministic_block_reason = draft_unusable
-    _menu_add(proposal_menu, "draft_primary", draft.provider, action,
-              unusable_reason=draft_unusable)
-    provider_trace.append(
-        _draft_provider_event(
-            stage="draft_primary",
-            result=draft,
-            action=action,
-            unusable_reason=draft_unusable,
-            parse_status=action_parse_status,
-            repair_calls=action_repair_calls,
-        )
+
+    primary_attempt = _attempt_draft(
+        ctx,
+        provider_name=draft_provider_name,
+        stage="draft_primary",
+        session_id=session_id,
     )
+    draft = primary_attempt.result
+    if primary_attempt.provider.supports_resume:
+        session_update = draft.session_id
+    any_response_ok = bool(draft.ok)
+    action = primary_attempt.action
+    action_parse_status = primary_attempt.parse_status
+    action_repair_calls = primary_attempt.repair_calls
+    deterministic_block_reason = primary_attempt.deterministic_block_reason
+    draft_unusable = primary_attempt.unusable_reason
+
     if draft_unusable:
         _mark_failure(planner_state, draft.provider, settings)
         if (
             allow_fallback
             and draft_provider_name != fallback_name
-            and not _circuit_is_open(
-                planner_state,
-                fallback_name,
-            )
+            and not _circuit_is_open(planner_state, fallback_name)
         ):
-            fallback_provider = provider_factory(fallback_name)
-            fallback = fallback_provider.invoke(
-                prompt,
-                role="draft",
-                session_id=session_update if fallback_provider.supports_resume else None,
-                timeout=timeout,
-                cwd=cwd,
+            fallback_attempt = _attempt_draft(
+                ctx,
+                provider_name=fallback_name,
+                stage="draft_fallback",
+                session_id=session_update,
             )
+            fallback = fallback_attempt.result
             any_response_ok = any_response_ok or bool(fallback.ok)
-            fallback_action_repair = extract_action_with_repair(fallback.text, complete=repair_complete)
-            fallback_action = fallback_action_repair.value
-            fallback_unusable = _draft_unusable_reason(
-                fallback,
-                fallback_action,
-                allowed_action_types=allowed_actions,
-                action_feedback_state=action_feedback_state,
-            )
-            if _is_deterministic_action_block_reason(fallback_unusable):
-                deterministic_block_reason = fallback_unusable
-            _menu_add(proposal_menu, "draft_fallback", fallback.provider, fallback_action,
-                      unusable_reason=fallback_unusable)
-            provider_trace.append(
-                _draft_provider_event(
-                    stage="draft_fallback",
-                    result=fallback,
-                    action=fallback_action,
-                    unusable_reason=fallback_unusable,
-                    parse_status=fallback_action_repair.status,
-                    repair_calls=fallback_action_repair.repair_calls,
+            if fallback_attempt.deterministic_block_reason:
+                deterministic_block_reason = fallback_attempt.deterministic_block_reason
+            if not fallback_attempt.unusable_reason:
+                session_update = (
+                    fallback.session_id if fallback_attempt.provider.supports_resume else None
                 )
-            )
-            if not fallback_unusable:
-                session_update = fallback.session_id if fallback_provider.supports_resume else None
                 fallback_reason = (
                     fallback_reason or f"{draft.provider} draft failed: {draft_unusable}"
                 )
                 _mark_success(planner_state, fallback.provider)
                 draft = fallback
-                action = fallback_action
-                action_parse_status = fallback_action_repair.status
-                action_repair_calls = fallback_action_repair.repair_calls
+                action = fallback_attempt.action
+                action_parse_status = fallback_attempt.parse_status
+                action_repair_calls = fallback_attempt.repair_calls
                 deterministic_block_reason = ""
             else:
                 _mark_failure(planner_state, fallback.provider, settings)
@@ -578,10 +664,6 @@ def plan_with_providers(
     draft_action = dict(action) if isinstance(action, dict) else action
 
     if not action:
-        # providers_unavailable iff NO attempted model produced a usable response
-        # at all (every attempt was an availability failure / circuit-open). If any
-        # model responded ok but with bad content, this is a CONTENT failure → leave
-        # it False (the loop keeps its seed_batch default). (2026-06-12)
         providers_unavailable = not any_response_ok
         no_action_reason = (
             "both planner models unavailable (no usable response from any attempted model)"
@@ -618,9 +700,6 @@ def plan_with_providers(
         critique_provider_name = critic_name
         allow_primary_fallback_critique = False
         if draft.provider == critic_name:
-            # A fallback draft from the configured critic provider is not
-            # independently reviewed yet. Try the original primary as the
-            # reviewer if it is available; otherwise keep fail-closed behavior.
             allow_primary_fallback_critique = (
                 fallback_reason
                 and primary_name != draft.provider
@@ -651,12 +730,6 @@ def plan_with_providers(
                 _circuit_is_open(planner_state, critique_provider_name)
                 and not allow_primary_fallback_critique
             ):
-                # Critic circuit is open (it failed repeatedly and is cooling down),
-                # but the PRIMARY draft succeeded. Treat as critic-unavailable on a
-                # TRUSTED draft: keep the draft and let the dispatch gate proceed for
-                # low/medium-risk actions (pause only for HIGH risk) rather than
-                # discarding a good primary draft for a stale seed_batch fallback.
-                # (2026-06-10)
                 degraded = True
                 critique = PlannerCritique(
                     decision="unavailable",
@@ -680,14 +753,6 @@ def plan_with_providers(
                     cwd=cwd,
                 )
                 if critique_result.ok:
-                    # TD-21.16: `extract_critique` fish first (unchanged, 0 calls
-                    # on a clean verdict); on a miss, ONE constrained repair turn
-                    # via the SAME `repair_complete` the draft ACTION/RATIONALE
-                    # already use, before ever spending the fallback-critic call
-                    # below. A RECOVERED verdict's `parse_error` is empty, so it
-                    # falls straight into the `else` branch below exactly like a
-                    # clean parse -- no `_mark_failure`, no fallback-critic call,
-                    # no circuit-breaker trip for a parse that was recoverable.
                     critique = extract_critique_with_repair(
                         critique_result.text, complete=repair_complete
                     )
@@ -700,58 +765,21 @@ def plan_with_providers(
                         )
                     )
                     if critique.parse_error:
-                        # The critic invoke "succeeded" (nonzero text) and the TD-21.16
-                        # repair turn above ALSO could not recover a valid verdict --
-                        # e.g. Codex emitted prose or an error message instead of the
-                        # json:autopilot_critique fence, and no evidence-checked repair
-                        # was possible. This is an UNRECOVERABLE FAILED REVIEW, not a
-                        # rejection of the draft. Mark failure (feeds circuit breaker)
-                        # and degrade. In binding (draft_critique) mode flag the verdict
-                        # "unavailable" and KEEP the trusted-primary draft: the dispatch
-                        # gate then proceeds for low/medium-risk actions and pauses only
-                        # for HIGH-risk ones. We deliberately do NOT force a `reject` →
-                        # seed_batch fallback: a critic *failure* must not discard a good
-                        # primary draft, and the stale-seed substitution is what
-                        # re-triggered the critic_reject_loop halt @708. A genuine parsed
-                        # `reject` (no parse_error) still routes to the safe fallback
-                        # below. (2026-06-10; repair turn added 2026-09-24)
-                        _mark_failure(planner_state, critique_result.provider, settings)
-                        fallback_critique = _try_fallback_critic(
-                            provider_factory=provider_factory,
-                            fallback_name=critic_fallback_name,
-                            failed_provider=critique_result.provider,
-                            critique_prompt=critique_prompt,
-                            timeout=timeout,
-                            cwd=cwd,
-                            planner_state=planner_state,
-                            settings=settings,
-                            provider_trace=provider_trace,
-                            complete=repair_complete,
-                        )
-                        if fallback_critique and not fallback_critique.parse_error:
-                            critique = fallback_critique
-                            action, rationale, canonical_text = _reconcile(
-                                action,
-                                rationale,
-                                draft.text,
-                                critique,
-                                active=active_critique,
-                                allowed_action_types=allowed_actions,
-                                planner_prompt=prompt,
-                                action_feedback_state=action_feedback_state,
+                        critique, degraded, action, rationale, canonical_text = (
+                            _recover_with_fallback_critic(
+                                ctx,
+                                failed_provider=critique_result.provider,
+                                critic_fallback_name=critic_fallback_name,
+                                critique_prompt=critique_prompt,
+                                draft_text=draft.text,
+                                action=action,
+                                rationale=rationale,
+                                canonical_text=canonical_text,
+                                active_critique=active_critique,
+                                primary_critique=critique,
                             )
-                        else:
-                            degraded = True
-                            if fallback_critique:
-                                critique = fallback_critique
-                            if active_critique:
-                                critique.decision = "unavailable"
-                            # keep draft action/rationale/canonical_text (no _reconcile)
+                        )
                     else:
-                        # Reached by BOTH a clean fish AND a TD-21.16 REPAIRED verdict
-                        # (`critique.parse_status` distinguishes the two in the archive/
-                        # provider_trace) -- a recovered parse is treated as a successful
-                        # review, never a failure.
                         _mark_success(planner_state, critique_result.provider)
                         action, rationale, canonical_text = _reconcile(
                             action,
@@ -764,13 +792,6 @@ def plan_with_providers(
                             action_feedback_state=action_feedback_state,
                         )
                 else:
-                    # The critic invoke FAILED outright (timeout / empty / nonzero rc).
-                    # Same principle as the parse_error branch: a failed *review* must
-                    # not discard the trusted-primary draft. Binding mode → verdict
-                    # "unavailable" + KEEP the draft (gate proceeds for low/medium risk,
-                    # pauses for HIGH risk). Shadow mode → non-binding, fail-open to the
-                    # draft. Neither substitutes the stale seed_batch fallback. (2026-06-10)
-                    _mark_failure(planner_state, critique_result.provider, settings)
                     provider_trace.append(
                         _critique_provider_event(
                             stage="critique_primary",
@@ -778,41 +799,26 @@ def plan_with_providers(
                             critique=None,
                         )
                     )
-                    fallback_critique = _try_fallback_critic(
-                        provider_factory=provider_factory,
-                        fallback_name=critic_fallback_name,
-                        failed_provider=critique_result.provider,
-                        critique_prompt=critique_prompt,
-                        timeout=timeout,
-                        cwd=cwd,
-                        planner_state=planner_state,
-                        settings=settings,
-                        provider_trace=provider_trace,
-                        complete=repair_complete,
+                    failed_critique = PlannerCritique(
+                        decision="unavailable" if active_critique else "approve",
+                        raw_text=critique_result.text,
+                        provider=critique_result.provider,
+                        parse_error=critique_result.error or "critique failed",
                     )
-                    if fallback_critique and not fallback_critique.parse_error:
-                        critique = fallback_critique
-                        action, rationale, canonical_text = _reconcile(
-                            action,
-                            rationale,
-                            draft.text,
-                            critique,
-                            active=active_critique,
-                            allowed_action_types=allowed_actions,
-                            planner_prompt=prompt,
-                            action_feedback_state=action_feedback_state,
+                    critique, degraded, action, rationale, canonical_text = (
+                        _recover_with_fallback_critic(
+                            ctx,
+                            failed_provider=critique_result.provider,
+                            critic_fallback_name=critic_fallback_name,
+                            critique_prompt=critique_prompt,
+                            draft_text=draft.text,
+                            action=action,
+                            rationale=rationale,
+                            canonical_text=canonical_text,
+                            active_critique=active_critique,
+                            primary_critique=failed_critique,
                         )
-                    else:
-                        degraded = True
-                        critique = fallback_critique or PlannerCritique(
-                            decision="unavailable" if active_critique else "approve",
-                            raw_text=critique_result.text,
-                            provider=critique_result.provider,
-                            parse_error=critique_result.error or "critique failed",
-                        )
-                        if active_critique:
-                            critique.decision = "unavailable"
-                        # keep draft action/rationale/canonical_text (no _reconcile)
+                    )
 
     decision = PlannerDecision(
         action=action,

@@ -196,22 +196,9 @@ def _jsonl_paths(path: Path) -> list[Path]:
 
 
 def _load_jsonl(path: Path) -> list[dict]:
-    rows: list[dict] = []
-    if not path.exists():
-        return rows
-    for jsonl_path in _jsonl_paths(path):
-        for line_num, line in enumerate(
-            jsonl_path.read_text(encoding="utf-8").splitlines(),
-            1,
-        ):
-            try:
-                row = json.loads(line)
-            except Exception:
-                log.debug("Skipping malformed JSONL line %d in %s", line_num, jsonl_path)
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
+    from journal_shards import load_journal_rows
+
+    return load_journal_rows(path)
 
 
 def _trial_id(row: dict) -> int | None:

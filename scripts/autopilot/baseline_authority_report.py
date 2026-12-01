@@ -14,7 +14,7 @@ ORCH_ROOT = SCRIPT_DIR.parents[1]
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(ORCH_ROOT))
 
-from preflight_audit import JOURNAL_PATH, STATE_PATH, _load_jsonl  # noqa: E402
+from journal_shards import JOURNAL_PATH, STATE_PATH, load_journal_rows as _load_jsonl  # noqa: E402
 from src.autopilot_core.baseline_ledger import (  # noqa: E402
     BaselineLedgerReconciliation,
     baseline_ledger_authority_enabled,

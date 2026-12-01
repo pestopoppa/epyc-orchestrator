@@ -1334,10 +1334,10 @@ def pareto_archive_from_journal_rows(
 def _hypervolume_4d(
     points: list[tuple[float, ...]], ref: tuple[float, ...]
 ) -> float:
-    """Exact hypervolume via inclusion-exclusion (memoized in pareto_math).
+    """Exact hypervolume via inclusion-exclusion below 100 front points (memoized in pareto_math).
 
-    Exponential: roughly doubles per frontier point (~1 s at 18, ~5 s at 20). Only above
-    100 points does it fall back to a deterministic Monte Carlo estimate.
+    Exponential: roughly doubles per frontier point (~1 s at 18, ~5 s at 20). Above
+    100 points it falls back to a seeded N-D Monte Carlo estimate (seed=42).
     """
     return pareto_hypervolume(points, ref, exact_limit=100, samples=10000)
 

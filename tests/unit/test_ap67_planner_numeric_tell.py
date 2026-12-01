@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 
+actions = importlib.import_module("actions")
 autopilot = importlib.import_module("scripts.autopilot.autopilot")
 numeric_swarm = importlib.import_module("scripts.autopilot.species.numeric_swarm")
 
@@ -109,7 +110,7 @@ def _dispatch(monkeypatch, tmp_path, flag, params=None, surface=ONE_SURFACE):
         def hybrid_eval(self):
             return result
 
-    monkeypatch.setattr(autopilot, "apply_params", lambda _: {"status": "ok"})
+    monkeypatch.setattr(actions, "apply_params", lambda _: {"status": "ok"})
     state: dict = {}
     autopilot.dispatch_action(
         {"type": "numeric_trial", "surface": surface, "params": dict(params or ONE)},

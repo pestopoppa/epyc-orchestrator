@@ -23,15 +23,21 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+from config_applicator import apply_params
 from controller_io import suppressed_numeric_surfaces, validate_single_variable
 import harness_layers
+from multitier_state import MultitierState
 import rejected_mutation_ledger
 from mutation_author_capture import author_capture_kwargs
 from safety_gate import EvalResult, SafetyGate
 from species.prompt_forge import diversity_coverage_penalty
-from src.autopilot_core.tier_specs import UnmeasuredObjectiveError, objectives_from
+from src.autopilot_core.tier_specs import (
+    UnmeasuredObjectiveError,
+    objectives_from,
+    seq_task_rate_qph_from,
+)
 
 ORCH_ROOT = Path(__file__).resolve().parents[2]
 
@@ -259,29 +265,13 @@ SEQ_PROMOTION_RECENT_QID_DAYS = int(os.environ.get("AUTOPILOT_SEQ_PROMOTION_RECE
 
 
 def _apply_params(*args, **kwargs):
-    """Call apply_params via the autopilot module so tests' monkeypatches stick.
+    """Apply numeric parameters via config_applicator.apply_params.
 
-    Tests historically monkeypatch `autopilot.apply_params`; importing the
-    function directly here would bypass that. Lazy lookup through sys.modules
-    avoids a circular import (actions.py is imported by autopilot.py at the
-    bottom of autopilot's imports, by which time `apply_params` is bound).
+    B5-04: Direct import replaces the historical sys.modules lookup across
+    ('scripts.autopilot.autopilot', 'autopilot', '__main__'). Tests should
+    patch ``actions.apply_params`` or ``actions._apply_params``.
     """
-    import sys
-
-    # autopilot is imported as either 'autopilot' (normal load mode),
-    # 'scripts.autopilot.autopilot' (package-path tests), or '__main__'
-    # (direct script execution). Prefer the package path when both aliases are
-    # present so tests that monkeypatch that module cannot leak into real
-    # config application.
-    for module_name in ("scripts.autopilot.autopilot", "autopilot", "__main__"):
-        mod = sys.modules.get(module_name)
-        if mod is not None and hasattr(mod, "apply_params"):
-            return mod.apply_params(*args, **kwargs)
-
-    # Fallback: import config_applicator directly (no monkeypatch in play).
-    from config_applicator import apply_params as _ap
-
-    return _ap(*args, **kwargs)
+    return apply_params(*args, **kwargs)
 
 
 def _capture_param_preimage(params: dict[str, Any]) -> dict[str, Any]:
@@ -1755,13 +1745,13 @@ def _action_gate_check(
     # SEQ-B: the paired rate measurement, not the Pareto/goodput one. Must match the
     # incumbent comparator `_seq_inputs_for_trial` builds or an unchanged config scores a
     # rate regression on every trial.
-    seq_task_rate_qph_from = _autopilot_attr("seq_task_rate_qph_from")
+    _seq_rate_fn = seq_task_rate_qph_from
     quality_cutoff = _autopilot_attr("_quality_exclude_before_ts_from_state")
     speed_cutoff = _autopilot_attr("_seq_speed_cutoff_from_state")
     prepare_cache = _autopilot_attr("_seq_prepare_cached_verdict")
     attach_witness = _autopilot_attr("_seq_attach_rate_era_witness")
     if any(helper is None for helper in (
-        seq_inputs_for_trial, seq_task_rate_qph_from, quality_cutoff, speed_cutoff,
+        seq_inputs_for_trial, _seq_rate_fn, quality_cutoff, speed_cutoff,
         prepare_cache, attach_witness,
     )):
         _record_seq_action_gate(
@@ -2121,6 +2111,116 @@ def _bsv2_accepts(
     return accept
 
 
+@dataclass
+class MutationTrial:
+    """Parameters for the shared 4-gate mutation acceptance ladder (B3-10)."""
+
+    ctx: "_ActionContext"
+    action: dict[str, Any]
+    mutation: Any
+    target: str
+    mutation_type: str
+    artifact_kind: str
+    description: str
+    revert: Callable[[], None]
+    skill_without: EvalResult | None
+    bsv2_baseline: EvalResult | None
+    record_coverage: bool = True
+    simplicity_label: str = "Simplicity criterion:"
+    safety_log_label: str = "Prompt mutation"
+
+
+def _run_acceptance_ladder(trial: MutationTrial, eval_result: EvalResult) -> str | None:
+    """Run safety -> simplicity -> skill-efficacy -> BSV2 gates for a mutation.
+
+    On rejection, records diversity coverage (when ``trial.record_coverage`` is
+    True), writes the rejected-mutation ledger row, invokes ``trial.revert()``,
+    sets the shrinkage deficiency marker when triggered, and returns the
+    rejecting gate name. Returns ``None`` when all four gates accept.
+    """
+
+    def _reject(gate_name: str, *, coverage_decision: str, gate_detail: str = "") -> str:
+        if trial.record_coverage:
+            _record_mutation_diversity_coverage(
+                eval_result,
+                trial.ctx,
+                artifact_kind=trial.artifact_kind,
+                target=trial.target,
+                mutation_type=trial.mutation_type,
+                decision=coverage_decision,
+            )
+        _record_rejected_mutation(
+            trial.ctx,
+            mutation=trial.mutation,
+            target=trial.target,
+            mutation_type=trial.mutation_type,
+            artifact_kind=trial.artifact_kind,
+            rejecting_gate=gate_name,
+            eval_result=eval_result,
+            description=trial.description,
+            gate_detail=gate_detail,
+        )
+        trial.revert()
+        return gate_name
+
+    # Gate 1: Safety gate
+    verdict = _action_gate_check(trial.action, trial.ctx, eval_result)
+    if not verdict:
+        log.warning("%s failed safety gate, reverting", trial.safety_log_label)
+        return _reject(
+            "safety_gate",
+            coverage_decision="reverted_safety_gate",
+            gate_detail=_verdict_detail(verdict),
+        )
+
+    # Gate 2: AP-10 simplicity criterion
+    passed, deficiency = _simplicity_check(
+        trial.mutation,
+        eval_result,
+        trial.ctx,
+        kind=trial.artifact_kind,
+        log_label=trial.simplicity_label,
+    )
+    if not passed:
+        gate_name = _reject(
+            "simplicity",
+            coverage_decision=f"reverted_simplicity:{deficiency or 'unknown'}",
+            gate_detail=str(deficiency or ""),
+        )
+        if deficiency == "shrinkage":
+            trial.ctx.state["_dispatch_deficiency"] = "shrinkage"  # AP-14
+        return gate_name
+
+    # Gate 3: EV-10a / K-SKILL-1 skill efficacy
+    if not _skill_efficacy_accepts(
+        without_result=trial.skill_without,
+        with_result=eval_result,
+        artifact_kind=trial.artifact_kind,
+        target=trial.target,
+        mutation_type=trial.mutation_type,
+    ):
+        return _reject(
+            "skill_efficacy",
+            coverage_decision="reverted_skill_efficacy",
+        )
+
+    # Gate 4: BSV-2 acceptance gate
+    if not _bsv2_accepts(
+        baseline_result=trial.bsv2_baseline,
+        candidate_result=eval_result,
+        artifact_kind=trial.artifact_kind,
+        target=trial.target,
+        mutation_type=trial.mutation_type,
+        ctx=trial.ctx,
+    ):
+        return _reject(
+            "bsv2_accept_gate",
+            coverage_decision="reverted_bsv2_accept_gate",
+        )
+
+    return None
+
+
 def _action_prompt_mutation(action: dict[str, Any], ctx: _ActionContext):
     target = action.get("file", "frontdoor.md")
     mutation_type = action.get("mutation", "targeted_fix")
@@ -2175,98 +2275,22 @@ def _action_prompt_mutation(action: dict[str, Any], ctx: _ActionContext):
         except Exception as exc:
             log.warning("Crossover donor reset unavailable (%s)", type(exc).__name__)
 
-    # Revert if quality drops
-    verdict = _action_gate_check(action, ctx, eval_result)
-    if not verdict:
-        _record_mutation_diversity_coverage(
-            eval_result,
-            ctx,
-            artifact_kind="prompt",
-            target=target,
-            mutation_type=mutation_type,
-            decision="reverted_safety_gate",
-        )
-        log.warning("Prompt mutation failed safety gate, reverting")
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-            artifact_kind="prompt", rejecting_gate="safety_gate",
-            eval_result=eval_result, description=description, gate_detail=_verdict_detail(verdict),
-        )
-        ctx.forge.revert_mutation(mutation)
-        return eval_result, "prompt_forge"
-
-    # AP-10 simplicity criterion
-    passed, deficiency = _simplicity_check(
-        mutation,
-        eval_result,
-        ctx,
-        kind="prompt",
-        log_label="Simplicity criterion:",
-    )
-    if not passed:
-        _record_mutation_diversity_coverage(
-            eval_result,
-            ctx,
-            artifact_kind="prompt",
-            target=target,
-            mutation_type=mutation_type,
-            decision=f"reverted_simplicity:{deficiency or 'unknown'}",
-        )
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-            artifact_kind="prompt", rejecting_gate="simplicity",
-            eval_result=eval_result, description=description, gate_detail=str(deficiency or ""),
-        )
-        ctx.forge.revert_mutation(mutation)
-        if deficiency == "shrinkage":
-            ctx.state["_dispatch_deficiency"] = "shrinkage"  # AP-14
-        return eval_result, "prompt_forge"
-
-    if not _skill_efficacy_accepts(
-        without_result=skill_without,
-        with_result=eval_result,
-        artifact_kind="prompt",
-        target=target,
-        mutation_type=mutation_type,
-    ):
-        _record_mutation_diversity_coverage(
-            eval_result,
-            ctx,
-            artifact_kind="prompt",
-            target=target,
-            mutation_type=mutation_type,
-            decision="reverted_skill_efficacy",
-        )
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-            artifact_kind="prompt", rejecting_gate="skill_efficacy",
-            eval_result=eval_result, description=description, gate_detail="",
-        )
-        ctx.forge.revert_mutation(mutation)
-        return eval_result, "prompt_forge"
-
-    if not _bsv2_accepts(
-        baseline_result=bsv2_baseline,
-        candidate_result=eval_result,
-        artifact_kind="prompt",
-        target=target,
-        mutation_type=mutation_type,
+    trial = MutationTrial(
         ctx=ctx,
-    ):
-        _record_mutation_diversity_coverage(
-            eval_result,
-            ctx,
-            artifact_kind="prompt",
-            target=target,
-            mutation_type=mutation_type,
-            decision="reverted_bsv2_accept_gate",
-        )
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-            artifact_kind="prompt", rejecting_gate="bsv2_accept_gate",
-            eval_result=eval_result, description=description, gate_detail="",
-        )
-        ctx.forge.revert_mutation(mutation)
+        action=action,
+        mutation=mutation,
+        target=target,
+        mutation_type=mutation_type,
+        artifact_kind="prompt",
+        description=description,
+        revert=lambda: ctx.forge.revert_mutation(mutation),
+        skill_without=skill_without,
+        bsv2_baseline=bsv2_baseline,
+        record_coverage=True,
+        simplicity_label="Simplicity criterion:",
+        safety_log_label="Prompt mutation",
+    )
+    if _run_acceptance_ladder(trial, eval_result) is not None:
         return eval_result, "prompt_forge"
 
     _record_mutation_diversity_coverage(
@@ -2336,66 +2360,22 @@ def _action_gepa_optimize(action: dict[str, Any], ctx: _ActionContext):
         _record_served_content(ctx, [served_path], restore=_mutation_restore("prompt", mutation))
     eval_result = ctx.tower.hybrid_eval()
 
-    # Safety gate check
-    verdict = _action_gate_check(action, ctx, eval_result)
-    if not verdict:
-        log.warning("GEPA mutation failed safety gate, reverting")
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type="gepa",
-            artifact_kind="prompt", rejecting_gate="safety_gate",
-            eval_result=eval_result, description=description, gate_detail=_verdict_detail(verdict),
-        )
-        ctx.forge.revert_mutation(mutation)
-        return eval_result, "prompt_forge"
-
-    # AP-10 simplicity criterion
-    passed, deficiency = _simplicity_check(
-        mutation,
-        eval_result,
-        ctx,
-        kind="prompt",
-        log_label="GEPA",
-    )
-    if not passed:
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type="gepa",
-            artifact_kind="prompt", rejecting_gate="simplicity",
-            eval_result=eval_result, description=description, gate_detail=str(deficiency or ""),
-        )
-        ctx.forge.revert_mutation(mutation)
-        if deficiency == "shrinkage":
-            ctx.state["_dispatch_deficiency"] = "shrinkage"
-        return eval_result, "prompt_forge"
-
-    if not _skill_efficacy_accepts(
-        without_result=skill_without,
-        with_result=eval_result,
-        artifact_kind="prompt",
-        target=target,
-        mutation_type="gepa",
-    ):
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type="gepa",
-            artifact_kind="prompt", rejecting_gate="skill_efficacy",
-            eval_result=eval_result, description=description, gate_detail="",
-        )
-        ctx.forge.revert_mutation(mutation)
-        return eval_result, "prompt_forge"
-
-    if not _bsv2_accepts(
-        baseline_result=bsv2_baseline,
-        candidate_result=eval_result,
-        artifact_kind="prompt",
-        target=target,
-        mutation_type="gepa",
+    trial = MutationTrial(
         ctx=ctx,
-    ):
-        _record_rejected_mutation(
-            ctx, mutation=mutation, target=target, mutation_type="gepa",
-            artifact_kind="prompt", rejecting_gate="bsv2_accept_gate",
-            eval_result=eval_result, description=description, gate_detail="",
-        )
-        ctx.forge.revert_mutation(mutation)
+        action=action,
+        mutation=mutation,
+        target=target,
+        mutation_type="gepa",
+        artifact_kind="prompt",
+        description=description,
+        revert=lambda: ctx.forge.revert_mutation(mutation),
+        skill_without=skill_without,
+        bsv2_baseline=bsv2_baseline,
+        record_coverage=False,
+        simplicity_label="GEPA",
+        safety_log_label="GEPA mutation",
+    )
+    if _run_acceptance_ladder(trial, eval_result) is not None:
         return eval_result, "prompt_forge"
 
     _record_accepted_warrant_telemetry(action, ctx, eval_result)
@@ -2480,97 +2460,22 @@ def _action_code_mutation(action: dict[str, Any], ctx: _ActionContext):
             )
             eval_result = ctx.tower.hybrid_eval()
 
-            verdict = _action_gate_check(action, ctx, eval_result)
-            if not verdict:
-                _record_mutation_diversity_coverage(
-                    eval_result,
-                    ctx,
-                    artifact_kind="code",
-                    target=target,
-                    mutation_type=mutation_type,
-                    decision="reverted_safety_gate",
-                )
-                log.warning("Code mutation failed safety gate, reverting")
-                _record_rejected_mutation(
-                    ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-                    artifact_kind="code", rejecting_gate="safety_gate",
-                    eval_result=eval_result, description=description, gate_detail=_verdict_detail(verdict),
-                )
-                mutation.accepted = False
-                return eval_result, "prompt_forge"
-
-            # AP-10 simplicity check (for code)
-            passed, deficiency = _simplicity_check(
-                mutation,
-                eval_result,
-                ctx,
-                kind="code",
-                log_label="Simplicity criterion:",
-            )
-            if not passed:
-                _record_mutation_diversity_coverage(
-                    eval_result,
-                    ctx,
-                    artifact_kind="code",
-                    target=target,
-                    mutation_type=mutation_type,
-                    decision=f"reverted_simplicity:{deficiency or 'unknown'}",
-                )
-                _record_rejected_mutation(
-                    ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-                    artifact_kind="code", rejecting_gate="simplicity",
-                    eval_result=eval_result, description=description, gate_detail=str(deficiency or ""),
-                )
-                mutation.accepted = False
-                if deficiency == "shrinkage":
-                    ctx.state["_dispatch_deficiency"] = "shrinkage"  # AP-14
-                return eval_result, "prompt_forge"
-
-            if not _skill_efficacy_accepts(
-                without_result=skill_without,
-                with_result=eval_result,
-                artifact_kind="code",
-                target=target,
-                mutation_type=mutation_type,
-            ):
-                _record_mutation_diversity_coverage(
-                    eval_result,
-                    ctx,
-                    artifact_kind="code",
-                    target=target,
-                    mutation_type=mutation_type,
-                    decision="reverted_skill_efficacy",
-                )
-                _record_rejected_mutation(
-                    ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-                    artifact_kind="code", rejecting_gate="skill_efficacy",
-                    eval_result=eval_result, description=description, gate_detail="",
-                )
-                mutation.accepted = False
-                return eval_result, "prompt_forge"
-
-            if not _bsv2_accepts(
-                baseline_result=bsv2_baseline,
-                candidate_result=eval_result,
-                artifact_kind="code",
-                target=target,
-                mutation_type=mutation_type,
+            trial = MutationTrial(
                 ctx=ctx,
-            ):
-                _record_mutation_diversity_coverage(
-                    eval_result,
-                    ctx,
-                    artifact_kind="code",
-                    target=target,
-                    mutation_type=mutation_type,
-                    decision="reverted_bsv2_accept_gate",
-                )
-                _record_rejected_mutation(
-                    ctx, mutation=mutation, target=target, mutation_type=mutation_type,
-                    artifact_kind="code", rejecting_gate="bsv2_accept_gate",
-                    eval_result=eval_result, description=description, gate_detail="",
-                )
-                mutation.accepted = False
+                action=action,
+                mutation=mutation,
+                target=target,
+                mutation_type=mutation_type,
+                artifact_kind="code",
+                description=description,
+                revert=lambda: setattr(mutation, "accepted", False),
+                skill_without=skill_without,
+                bsv2_baseline=bsv2_baseline,
+                record_coverage=True,
+                simplicity_label="Simplicity criterion:",
+                safety_log_label="Code mutation",
+            )
+            if _run_acceptance_ladder(trial, eval_result) is not None:
                 return eval_result, "prompt_forge"
 
             experiment_ctx.accept(
@@ -3229,15 +3134,12 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
 
 def _count_rollback_failure(ctx: "_ActionContext", reason: str) -> None:
     """Fix 6: bound the rollback retry loop; past the cap, stall loudly instead of spinning."""
-    failures = int(ctx.state.get("multitier_rollback_failures") or 0) + 1
-    ctx.state["multitier_rollback_failures"] = failures
-    if failures < MULTITIER_ROLLBACK_MAX_FAILURES or ctx.state.get("multitier_rollback_stalled"):
+    mt_state = MultitierState(ctx.state)
+    failures, newly_stalled = mt_state.record_failure(
+        reason, max_failures=MULTITIER_ROLLBACK_MAX_FAILURES
+    )
+    if not newly_stalled:
         return
-    ctx.state["multitier_rollback_stalled"] = {
-        "failures": failures,
-        "reason": reason[:500],
-        "at": datetime.now(timezone.utc).isoformat(),
-    }
     log.error(
         "MULTITIER ROLLBACK STALLED after %d failures: %s. Rollback is no longer re-forced "
         "and no new candidate is staged until an operator resolves it (remove "
@@ -3254,87 +3156,113 @@ def _count_rollback_failure(ctx: "_ActionContext", reason: str) -> None:
     )
 
 
+def _restore_numeric_candidate(
+    ctx: "_ActionContext", pending: dict[str, Any], candidate_action: dict[str, Any]
+) -> dict[str, Any]:
+    preimage = candidate_action.get("_multitier_restore_preimage")
+    if isinstance(preimage, dict):
+        return _restore_param_preimage(preimage)
+    return {"status": "error", "error": "numeric candidate lacks restore preimage"}
+
+
+def _restore_mutation_candidate(
+    ctx: "_ActionContext", pending: dict[str, Any], candidate_action: dict[str, Any]
+) -> dict[str, Any]:
+    return _restore_mutation_preimage(
+        ctx, pending.get("candidate_restore"), pending.get("candidate_served_content")
+    )
+
+
+def _restore_structural_candidate(
+    ctx: "_ActionContext", pending: dict[str, Any], candidate_action: dict[str, Any]
+) -> dict[str, Any]:
+    restore_flags = candidate_action.get("_multitier_restore_flags")
+    runtime_restore = (
+        ctx.lab.apply_flag_experiment(restore_flags)
+        if isinstance(restore_flags, dict) and restore_flags
+        else {"status": "error", "error": "structural candidate lacks restore flags"}
+    )
+    attestation = (
+        runtime_restore.get("attestation")
+        if isinstance(runtime_restore, dict)
+        else None
+    )
+    if (
+        isinstance(runtime_restore, dict)
+        and runtime_restore.get("status") == "ok"
+        and (not isinstance(attestation, dict) or attestation.get("status") != "ok")
+    ):
+        return {
+            **runtime_restore,
+            "status": "error",
+            "error": "structural restore attestation failed",
+        }
+    return runtime_restore
+
+
+_MUTATION_CANDIDATE_TYPES = frozenset({"prompt_mutation", "code_mutation", "gepa_optimize"})
+_ROLLBACK_RESTORE_HANDLERS: dict[
+    str, Callable[["_ActionContext", dict[str, Any], dict[str, Any]], dict[str, Any]]
+] = {
+    "numeric_trial": _restore_numeric_candidate,
+    "prompt_mutation": _restore_mutation_candidate,
+    "code_mutation": _restore_mutation_candidate,
+    "gepa_optimize": _restore_mutation_candidate,
+    "structural_experiment": _restore_structural_candidate,
+}
+
+
 def _action_rollback(action: dict[str, Any], ctx: _ActionContext):
     to_cp = action.get("to_checkpoint", "production_best")
+    mt_state = MultitierState(ctx.state)
     runtime_restore: dict[str, Any] | None = None
-    pending = ctx.state.get("multitier_pending_validation")
-    if ctx.state.get("multitier_rollback_pending") and isinstance(pending, dict):
+    pending = mt_state.pending_validation
+    if mt_state.rollback_pending and isinstance(pending, dict):
         candidate_action = pending.get("candidate_action") or {}
         candidate_type = str(candidate_action.get("type") or "")
-        if candidate_type == "numeric_trial":
-            preimage = candidate_action.get("_multitier_restore_preimage")
-            runtime_restore = _restore_param_preimage(preimage) if isinstance(preimage, dict) else {
-                "status": "error",
-                "error": "numeric candidate lacks restore preimage",
-            }
-        elif candidate_type in {"prompt_mutation", "code_mutation", "gepa_optimize"}:
-            runtime_restore = _restore_mutation_preimage(
-                ctx, pending.get("candidate_restore"), pending.get("candidate_served_content")
-            )
-            if runtime_restore.get("status") == "external_change":
-                # Fix 2: the file no longer holds the candidate's content, so there is
-                # nothing of the candidate to undo and someone else's change must survive.
-                # Touch nothing (no preimage write, no checkpoint restore) and retire the
-                # candidate loudly.
-                reason = "rejected_external_change: " + str(runtime_restore.get("error"))
-                pending["status"] = "rejected_external_change"
-                pending["blocked_reason"] = reason
-                ctx.state["multitier_last_rejected"] = _public_pending_copy(pending)
-                ctx.state.pop("multitier_rollback_pending", None)
-                ctx.state.pop("multitier_pending_validation", None)
-                ctx.state.pop("multitier_rollback_failures", None)
-                ctx.state["multitier_last_event"] = {
-                    "event": "rollback_skipped_external_change",
-                    "candidate": pending.get("candidate"),
-                    "runtime_restore": runtime_restore,
-                }
-                log.error(
-                    "MULTITIER ROLLBACK NOT APPLIED — %s. The candidate is retired as "
-                    "rejected_external_change; inspect the file and its history before "
-                    "re-running anything.",
-                    reason,
-                )
-                _raise_rollback_alarm(
-                    ROLLBACK_EXTERNAL_CHANGE_ALARM_KEY,
-                    "warning",
-                    f"AutoPilot multitier rollback skipped: {runtime_restore.get('error')}. "
-                    "The rejected mutation candidate was NOT restored because its file was "
-                    "changed by someone else. Review the file, then clear this alarm.",
-                    {
-                        "file": runtime_restore.get("file"),
-                        "served_sha256": runtime_restore.get("served_sha256"),
-                        "current_sha256": runtime_restore.get("current_sha256"),
-                        "candidate": pending.get("candidate"),
-                    },
-                )
-                return SkipOutcome("skipped", reason, "rollback"), "structural_lab"
-        elif candidate_type == "structural_experiment":
-            restore_flags = candidate_action.get("_multitier_restore_flags")
-            runtime_restore = (
-                ctx.lab.apply_flag_experiment(restore_flags)
-                if isinstance(restore_flags, dict) and restore_flags
-                else {"status": "error", "error": "structural candidate lacks restore flags"}
-            )
-            attestation = (
-                runtime_restore.get("attestation")
-                if isinstance(runtime_restore, dict)
-                else None
-            )
-            if (
-                isinstance(runtime_restore, dict)
-                and runtime_restore.get("status") == "ok"
-                and (not isinstance(attestation, dict) or attestation.get("status") != "ok")
-            ):
-                runtime_restore = {
-                    **runtime_restore,
-                    "status": "error",
-                    "error": "structural restore attestation failed",
-                }
-        else:
+        restore_handler = _ROLLBACK_RESTORE_HANDLERS.get(candidate_type)
+        if restore_handler is None:
             runtime_restore = {
                 "status": "error",
                 "error": f"unsupported multitier rollback candidate type: {candidate_type}",
             }
+        else:
+            runtime_restore = restore_handler(ctx, pending, candidate_action)
+        if (
+            candidate_type in _MUTATION_CANDIDATE_TYPES
+            and runtime_restore.get("status") == "external_change"
+        ):
+            # Fix 2: the file no longer holds the candidate's content, so there is
+            # nothing of the candidate to undo and someone else's change must survive.
+            # Touch nothing (no preimage write, no checkpoint restore) and retire the
+            # candidate loudly.
+            reason = "rejected_external_change: " + str(runtime_restore.get("error"))
+            mt_state.retire_external_change(
+                pending,
+                runtime_restore,
+                public_pending=_public_pending_copy(pending),
+                reason=reason,
+            )
+            log.error(
+                "MULTITIER ROLLBACK NOT APPLIED — %s. The candidate is retired as "
+                "rejected_external_change; inspect the file and its history before "
+                "re-running anything.",
+                reason,
+            )
+            _raise_rollback_alarm(
+                ROLLBACK_EXTERNAL_CHANGE_ALARM_KEY,
+                "warning",
+                f"AutoPilot multitier rollback skipped: {runtime_restore.get('error')}. "
+                "The rejected mutation candidate was NOT restored because its file was "
+                "changed by someone else. Review the file, then clear this alarm.",
+                {
+                    "file": runtime_restore.get("file"),
+                    "served_sha256": runtime_restore.get("served_sha256"),
+                    "current_sha256": runtime_restore.get("current_sha256"),
+                    "candidate": pending.get("candidate"),
+                },
+            )
+            return SkipOutcome("skipped", reason, "rollback"), "structural_lab"
         if runtime_restore.get("status") != "ok":
             reason = f"multitier runtime rollback failed: {runtime_restore}"
             _count_rollback_failure(ctx, reason)
@@ -3349,10 +3277,10 @@ def _action_rollback(action: dict[str, Any], ctx: _ActionContext):
                 "structural_lab",
             )
     mutation_candidate = (
-        ctx.state.get("multitier_rollback_pending")
+        mt_state.rollback_pending
         and isinstance(pending, dict)
         and str((pending.get("candidate_action") or {}).get("type") or "")
-        in {"prompt_mutation", "code_mutation", "gepa_optimize"}
+        in _MUTATION_CANDIDATE_TYPES
     )
     # Fix 1: a mutation candidate's rollback restores only its own file (above). The
     # checkpoint's prompt copy would overwrite EVERY prompt, including unrelated operator
@@ -3368,7 +3296,7 @@ def _action_rollback(action: dict[str, Any], ctx: _ActionContext):
         runtime_restore = {**(runtime_restore or {}), "final_attestation": final}
         if final.get("status") != "ok":
             restore_result = {"status": "error", "error": final.get("error")}
-    if ctx.state.get("multitier_rollback_pending"):
+    if mt_state.rollback_pending:
         if not isinstance(restore_result, dict) or restore_result.get("status") != "ok":
             reason = f"multitier rollback failed: {restore_result}"
             _count_rollback_failure(ctx, reason)
@@ -3382,15 +3310,7 @@ def _action_rollback(action: dict[str, Any], ctx: _ActionContext):
                 ),
                 "structural_lab",
             )
-        ctx.state.pop("multitier_rollback_pending", None)
-        ctx.state.pop("multitier_pending_validation", None)
-        ctx.state.pop("multitier_rollback_failures", None)
-        ctx.state.pop("multitier_rollback_stalled", None)
-        ctx.state["multitier_last_event"] = {
-            "event": "rollback_applied",
-            "result": restore_result,
-            "runtime_restore": runtime_restore,
-        }
+        mt_state.clear_after_rollback(restore_result, runtime_restore)
     ctx.gate.reset_failures()
     eval_result = ctx.tower.hybrid_eval()
     return eval_result, "structural_lab"
@@ -3997,20 +3917,21 @@ def validate_restart_class_dispatch(
 
 def dispatch_action(
     action: dict[str, Any],
-    seeder: "Seeder",
-    swarm: "NumericSwarm",
-    forge: "PromptForge",
-    lab: "StructuralLab",
-    tower: "EvalTower",
-    gate: SafetyGate,
-    archive: "ParetoArchive",
-    journal: "ExperimentJournal",
-    state: dict[str, Any],
+    seeder: "Seeder | None" = None,
+    swarm: "NumericSwarm | None" = None,
+    forge: "PromptForge | None" = None,
+    lab: "StructuralLab | None" = None,
+    tower: "EvalTower | None" = None,
+    gate: SafetyGate | None = None,
+    archive: "ParetoArchive | None" = None,
+    journal: "ExperimentJournal | None" = None,
+    state: dict[str, Any] | None = None,
     strategy_store: "StrategyStore | None" = None,
     evo: "EvolutionManager | None" = None,
     watcher: Any | None = None,
     allowed_action_types: Iterable[str] | None = None,
     *,
+    ctx: "_ActionContext | None" = None,
     capability_registry: list[dict[str, Any]] | None = None,
     restart_smoke_check: Any | None = None,
     restart_affected_roles: list[str] | None = None,
@@ -4026,11 +3947,16 @@ def dispatch_action(
     dispatcher guard (so the main loop gets the reason as residue), or ``None``
     for a handler that ran a side effect but collected no metrics (meta no-op).
 
+    B3-11: Callers may pass a pre-built ``ctx=_ActionContext(...)`` instead of
+    the 12 individual species/state arguments.
+
     `watcher`: OrchestratorWatcher (Phase 5). When non-None, action handlers
     that issue /chat traffic (seed_batch + variants) use it to detect operator
     reloads of the orchestrator or llama-servers and retry inline. None
     preserves pre-Phase-5 behavior exactly.
     """
+    if ctx is not None:
+        state = ctx.state
     action_type = action.get("type", "")
     if allowed_action_types is not None:
         allowed = {str(item) for item in allowed_action_types if str(item)}
@@ -4093,21 +4019,24 @@ def dispatch_action(
         log.warning("Unknown action type: %s", action_type)
         return SkipOutcome("skipped", f"unknown action type: {action_type}", action_type), "unknown"
 
-    ctx = _ActionContext(
-        seeder=seeder,
-        swarm=swarm,
-        forge=forge,
-        lab=lab,
-        tower=tower,
-        gate=gate,
-        archive=archive,
-        journal=journal,
-        state=state,
-        strategy_store=strategy_store,
-        evo=evo,
-        watcher=watcher,
-        restart_protocol=restart_protocol,
-    )
+    if ctx is None:
+        ctx = _ActionContext(
+            seeder=seeder,
+            swarm=swarm,
+            forge=forge,
+            lab=lab,
+            tower=tower,
+            gate=gate,
+            archive=archive,
+            journal=journal,
+            state=state,
+            strategy_store=strategy_store,
+            evo=evo,
+            watcher=watcher,
+            restart_protocol=restart_protocol,
+        )
+    else:
+        ctx = replace(ctx, restart_protocol=restart_protocol)
     if hasattr(ctx.tower, "set_trial_context"):
         ctx.tower.set_trial_context(ctx.state.get("trial_counter"))
     rigor_on = _bsv2_rigor_prepare(ctx)

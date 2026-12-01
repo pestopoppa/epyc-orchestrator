@@ -14,7 +14,7 @@ import logging
 import math
 import os
 import re
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -27,8 +27,10 @@ from src.autopilot_core.tier_specs import DEFAULT_FRONTIER_TIER
 # bare ``experiment_journal`` module (autopilot.py inserts scripts/autopilot on
 # sys.path). Resolve the shard iterator under both contexts.
 try:
+    from scripts.autopilot.durable_io import json_sanitize, strict_dumps
     from scripts.autopilot.journal_shards import journal_shards, shard_batch_index
 except ModuleNotFoundError:  # pragma: no cover - bare-module import context
+    from durable_io import json_sanitize, strict_dumps
     from journal_shards import journal_shards, shard_batch_index
 
 log = logging.getLogger(__name__)
@@ -163,30 +165,7 @@ ROLE_RESTART_BOUNDARY_EVENT_TYPES = (
     ROLE_RESTART_BOUNDARY_EVENT_TYPE,
     EXOGENOUS_ROLE_RESTART_EVENT_TYPE,
 )
-
-
-def json_sanitize(obj: Any) -> Any:
-    """Recursively replace non-finite floats (NaN / ±Inf) with None for strict JSON.
-
-    D2: ``json.dumps`` with the default ``allow_nan=True`` emits bare ``NaN`` /
-    ``Infinity`` tokens, which are invalid JSON — they break ``jq`` and every
-    strict parser that reads the journal, RLVR export, and autopilot state files.
-    Sanitizing at each serialization boundary lets those writers pass
-    ``allow_nan=False`` safely: the only reachable floats are finite, so encoding
-    never raises.
-
-    Containers are rebuilt (``dict`` values sanitized, ``list``/``tuple`` elements
-    sanitized with tuples collapsed to lists, matching JSON array semantics);
-    every other value (str, int, bool, None, and non-JSON objects handled by the
-    encoder's ``default=str``) is returned unchanged.
-    """
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {key: json_sanitize(value) for key, value in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [json_sanitize(value) for value in obj]
-    return obj
+# B3-19: json_sanitize is imported from durable_io above and re-exported here.
 
 
 def has_legacy_scale_failure_analysis(text: str) -> bool:
@@ -620,6 +599,52 @@ class JournalEntry:
     def effective_parent_id(self) -> int | None:
         """Return explicit ``parent_id`` when present, else fall back to legacy ``parent_trial``."""
         return resolve_parent_id(self)
+
+    @classmethod
+    def from_row(cls, data: dict[str, Any]) -> "JournalEntry":
+        """Construct a ``JournalEntry`` from a raw JSONL row dict (B3-21).
+
+        Preserves exact legacy-row semantics:
+        - Seeds the six required non-default fields with their historical loader defaults.
+        - Overlays every known ``JournalEntry`` dataclass field present in ``data``.
+        - Applies the three ``eval_details`` fallbacks when absent at top level.
+        - Coerces ``None``/falsy to ``{}`` only on the seven provenance dict fields
+          that historically used ``or {}`` (leaving e.g. explicit ``config_snapshot=None``
+          untouched).
+        """
+        kwargs: dict[str, Any] = {
+            "tier": 0,
+            "quality": 0.0,
+            "speed": 0.0,
+            "cost": 0.0,
+            "reliability": 0.0,
+            "pareto_status": "dominated",
+        }
+        for f in fields(cls):
+            if f.name in data:
+                kwargs[f.name] = data[f.name]
+        eval_details = data.get("eval_details")
+        if isinstance(eval_details, dict):
+            if "metric_schema_version" not in data:
+                kwargs["metric_schema_version"] = eval_details.get("metric_schema_version", 1)
+            if "harness_metrics" not in data:
+                kwargs["harness_metrics"] = eval_details.get("harness_metrics", {})
+            if "oracle_adequacy" not in data:
+                kwargs["oracle_adequacy"] = eval_details.get("oracle_adequacy", {})
+        for dict_field in (
+            "measurement",
+            "baseline_pin",
+            "infra_fingerprint",
+            "comparability",
+            "run_manifest",
+            "lineage",
+            "belief_scope",
+        ):
+            if dict_field in kwargs and not kwargs[dict_field]:
+                kwargs[dict_field] = {}
+        if "run_manifest_sha256" in kwargs:
+            kwargs["run_manifest_sha256"] = str(kwargs["run_manifest_sha256"] or "")
+        return cls(**kwargs)
 
 
 def resolve_parent_id(entry: JournalEntry) -> int | None:
@@ -1317,79 +1342,7 @@ class ExperimentJournal:
                 if data.get("type") and "trial_id" not in data:
                     self._ledger_events_by_batch.setdefault(batch, []).append(data)
                     continue
-                entry = JournalEntry(
-                    trial_id=data["trial_id"],
-                    timestamp=data["timestamp"],
-                    species=data["species"],
-                    action_type=data["action_type"],
-                    tier=data.get("tier", 0),
-                    quality=data.get("quality", 0.0),
-                    speed=data.get("speed", 0.0),
-                    cost=data.get("cost", 0.0),
-                    reliability=data.get("reliability", 0.0),
-                    pareto_status=data.get("pareto_status", "dominated"),
-                    git_tag=data.get("git_tag", ""),
-                    reasoning_hash=data.get("reasoning_hash", ""),
-                    config_snapshot=data.get("config_snapshot", {}),
-                    config_diff=data.get("config_diff", {}),
-                    reasoning=data.get("reasoning", ""),
-                    parent_trial=data.get("parent_trial"),
-                    memory_count=data.get("memory_count", 0),
-                    active_flags=data.get("active_flags", []),
-                    eval_details=data.get("eval_details", {}),
-                    metric_schema_version=data.get(
-                        "metric_schema_version",
-                        data.get("eval_details", {}).get("metric_schema_version", 1),
-                    ),
-                    harness_metrics=data.get(
-                        "harness_metrics",
-                        data.get("eval_details", {}).get("harness_metrics", {}),
-                    ),
-                    oracle_adequacy=data.get(
-                        "oracle_adequacy",
-                        data.get("eval_details", {}).get("oracle_adequacy", {}),
-                    ),
-                    seq=data.get("seq", {}),
-                    failure_analysis=data.get("failure_analysis", ""),
-                    error_signature=data.get("error_signature"),
-                    error_scope=data.get("error_scope"),
-                    repeated_failures_prior=data.get("repeated_failures_prior"),
-                    hypothesis=data.get("hypothesis", ""),
-                    expected_mechanism=data.get("expected_mechanism", ""),
-                    deficiency_category=data.get("deficiency_category", ""),
-                    instruction_token_count=data.get("instruction_token_count", 0),
-                    instruction_token_ratio=data.get("instruction_token_ratio", 0.0),
-                    self_criticism=data.get("self_criticism", ""),
-                    keep_revert_decision=data.get("keep_revert_decision", ""),
-                    optimization_directions=data.get("optimization_directions", ""),
-                    predicted_objectives=data.get("predicted_objectives", {}),
-                    surprise_score=data.get("surprise_score", None),
-                    bug_corrupted_by=data.get("bug_corrupted_by", ""),
-                    bug_corrupted_reason=data.get("bug_corrupted_reason", ""),
-                    falsifier=data.get("falsifier", ""),
-                    rubric_scores=data.get("rubric_scores", {}),
-                    stagnation_signal=data.get("stagnation_signal", ""),
-                    outcome_status=data.get("outcome_status", "ok"),
-                    # Rows written before 2026-08-10 carry no tuple. They default to empty rather
-                    # than being back-filled: a tuple invented on load would claim provenance the
-                    # original run never recorded.
-                    measurement=data.get("measurement", {}) or {},
-                    # EV-14e: absent on every row written before 2026-09-14. Defaults to
-                    # empty (never reconstructed from prose here) so a legacy shard loads
-                    # unchanged and `baseline_pin_for()` is the one place that decides to
-                    # fall back — and marks it.
-                    baseline_pin=data.get("baseline_pin", {}) or {},
-                    # AP-55: absent on rows written before 2026-09-16; never back-filled.
-                    infra_fingerprint=data.get("infra_fingerprint", {}) or {},
-                    comparability=data.get("comparability", {}) or {},
-                    # AP-63(a): absent on rows written before 2026-09-17; never back-filled.
-                    run_manifest=data.get("run_manifest", {}) or {},
-                    run_manifest_sha256=str(data.get("run_manifest_sha256") or ""),
-                    parent_id=data.get("parent_id"),
-                    lineage=data.get("lineage", {}) or {},
-                    belief_scope=data.get("belief_scope", {}) or {},
-                )
-                self._entries.append(entry)
+                self._entries.append(JournalEntry.from_row(data))
 
     def _emit_trace_event(self, entry: JournalEntry) -> None:
         """Push this trial into the live trace store as well as the journal.
@@ -1514,6 +1467,19 @@ class ExperimentJournal:
             log.warning("W3 segment snapshot for shard %d failed: %s", closing_batch, exc)
             return None
 
+    def _append_jsonl_row(self, jsonl: Path, payload: dict[str, Any]) -> None:
+        """Durable JSONL append (A5 / D2 / B3-19): repair tail, strict-JSON dump, flock + fsync."""
+        self._repair_torn_tail(jsonl)
+        line = strict_dumps(payload, default=str) + "\n"
+        with open(jsonl, "a") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
     def record(self, entry: JournalEntry) -> None:
         """Append a trial entry to both TSV and JSONL."""
         # Native snapshot at append; reads recount folded supersessions independently.
@@ -1532,11 +1498,6 @@ class ExperimentJournal:
                 writer.writeheader()
             writer.writerow({col: getattr(entry, col) for col in TSV_COLUMNS})
 
-        # JSONL (full detail) — durable append (A5): repair any torn tail from a
-        # prior crash, serialize the full line up front, then write under an
-        # exclusive flock with fsync so a crash can only ever tear THIS trailing
-        # line (never a mid-file record), and concurrent writers can't interleave.
-        self._repair_torn_tail(jsonl)
         # 2026-08-10: capture the measurement constitution's claim tuple before serializing, so a
         # trial is born attested instead of being retrofitted later. Never overwrite a tuple a
         # caller already supplied, and never let this fail a trial — a provenance annotation that
@@ -1548,17 +1509,7 @@ class ExperimentJournal:
                     entry, locator=f"{jsonl.name}#trial-{entry.trial_id}")
             except Exception as exc:  # noqa: BLE001 - see comment above
                 entry.measurement = {"capture_error": f"{type(exc).__name__}: {exc}"[:200]}
-        # D2: sanitize non-finite floats → null and forbid bare NaN/Infinity tokens
-        # so every written line is strict, jq-parseable JSON.
-        line = json.dumps(json_sanitize(asdict(entry)), default=str, allow_nan=False) + "\n"
-        with open(jsonl, "a") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                f.write(line)
-                f.flush()
-                os.fsync(f.fileno())
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        self._append_jsonl_row(jsonl, asdict(entry))
 
         self._entries.append(entry)
         self._emit_trace_event(entry)
@@ -1573,21 +1524,14 @@ class ExperimentJournal:
         event.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
         batch = self._current_batch()
         jsonl = self._jsonl_path(batch)
-        # Durable append (A5): mirror record()'s repair → serialize → locked
-        # fsync'd write so ledger events survive a crash the same way trials do.
-        self._repair_torn_tail(jsonl)
-        # D2: strict JSON (non-finite floats → null, no bare NaN/Infinity tokens).
-        line = json.dumps(json_sanitize(event), default=str, allow_nan=False) + "\n"
-        with open(jsonl, "a") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                f.write(line)
-                f.flush()
-                os.fsync(f.fileno())
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        self._append_jsonl_row(jsonl, event)
         self._ledger_events_by_batch.setdefault(batch, []).append(event)
         return event
+
+    def append_event(self, event: Any) -> dict[str, Any]:
+        """Append a typed ledger event dataclass or dict to the journal (B3-11)."""
+        payload = asdict(event) if is_dataclass(event) and not isinstance(event, type) else dict(event)
+        return self.append_ledger_event(payload)
 
     def append_supersession_event(
         self,

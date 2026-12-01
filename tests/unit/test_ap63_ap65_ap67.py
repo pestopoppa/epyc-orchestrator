@@ -282,13 +282,10 @@ def test_ap67_single_param_and_multi_param_with_complete_preimage(tmp_path: Path
             )
 
     def _patch_apply_and_preimage(monkeypatch, preimage_payload):
-        for name in ("scripts.autopilot.autopilot", "autopilot"):
-            mod = sys.modules.get(name)
-            if mod is not None:
-                monkeypatch.setattr(mod, "apply_params", lambda _p: {"status": "ok"})
         for name in ("scripts.autopilot.actions", "actions"):
             mod = sys.modules.get(name)
             if mod is not None:
+                monkeypatch.setattr(mod, "apply_params", lambda _p: {"status": "ok"})
                 monkeypatch.setattr(mod, "_capture_param_preimage", lambda _p: dict(preimage_payload))
 
     _patch_apply_and_preimage(monkeypatch, THINK_HARDER_ENV_PREIMAGE)
@@ -370,13 +367,10 @@ def test_ap67_fail_closed_on_incomplete_preimage_no_zero_fill(tmp_path: Path, mo
                 details={"cost_tier_observed_count": 1, "reliability_observed_count": 1},
             )
 
-    for name in ("scripts.autopilot.autopilot", "autopilot"):
-        mod = sys.modules.get(name)
-        if mod is not None:
-            monkeypatch.setattr(mod, "apply_params", lambda _p: {"status": "ok"})
     for name in ("scripts.autopilot.actions", "actions"):
         mod = sys.modules.get(name)
         if mod is not None:
+            monkeypatch.setattr(mod, "apply_params", lambda _p: {"status": "ok"})
             monkeypatch.setattr(mod, "_capture_param_preimage", lambda _p: incomplete)
     state: dict = {}
     res, _ = autopilot.dispatch_action(

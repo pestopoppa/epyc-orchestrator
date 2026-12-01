@@ -1579,7 +1579,7 @@ def test_action_gate_check_threads_seq_inputs(monkeypatch) -> None:
     # batch's wall clock, which does not match the incumbent comparator
     # `_seq_inputs_for_trial` builds — that mismatch scored an unchanged config as a 15%
     # throughput regression on every trial and froze the rate e-process.
-    monkeypatch.setattr(autopilot, "seq_task_rate_qph_from", lambda _result: 42.0)
+    monkeypatch.setattr(actions, "seq_task_rate_qph_from", lambda _result: 42.0)
     monkeypatch.setattr(
         autopilot,
         "task_rate_qph_from",

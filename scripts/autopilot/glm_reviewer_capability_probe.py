@@ -62,7 +62,6 @@ import argparse
 import dataclasses
 import hashlib
 import json
-import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -82,13 +81,24 @@ RUNNER_VERSION = "glm-reviewer-capability-probe-v1"
 INFERENCE_ENV = "AUTOPILOT_GLM_REVIEWER_CAPABILITY_INFERENCE"
 GLM_ADMISSION_ENV = "AUTOPILOT_GLM52_ADMITTED"  # COORD-glm52-admission checkpoint
 
-# ── placement-queue transport constants (RM-3 discipline) ──────────────────────
-# Identical to the screening runner: a capability probe rides the SAME
-# background/eval_batch placement-queue path a normal autopilot eval fan-out uses,
-# and is NEVER a foreground /chat request.
-PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
-PLACEMENT_REQUEST_PRIORITY = "background"
-PLACEMENT_WORKLOAD_CLASS = "eval_batch"
+try:
+    from scripts.autopilot.placement_runner_common import (
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
+except ImportError:  # pragma: no cover - bare-module import context
+    from placement_runner_common import (  # type: ignore[no-redef]
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
 
 PROBE_MODES = ("strict_if", "rubric_authoring", "why_diagnosis")
 
@@ -169,11 +179,6 @@ _DEFECT_KEYWORDS = (
 # Default K-of-M gate for strict_if when the caller does not pin one.
 DEFAULT_STRICT_IF_M = 11
 DEFAULT_STRICT_IF_K = 8
-
-
-def _env_flag_enabled(name: str) -> bool:
-    """True iff env var ``name`` is a truthy flag (matches actions._env_flag_enabled)."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _sha256(text: str) -> str:
@@ -630,12 +635,7 @@ class ResolvedCapabilityProbe:
     inference_required: bool = True
 
     def transport_summary(self) -> dict[str, Any]:
-        return {
-            "transport": PLACEMENT_QUEUE_TRANSPORT,
-            "request_priority": PLACEMENT_REQUEST_PRIORITY,
-            "workload_class": PLACEMENT_WORKLOAD_CLASS,
-            "uses_chat_endpoint": False,
-        }
+        return _placement_transport_summary()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -920,10 +920,6 @@ def execute_capability_probe(
     return summary
 
 
-def _append_jsonl(path: Path, row: dict[str, Any]) -> None:  # pragma: no cover
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

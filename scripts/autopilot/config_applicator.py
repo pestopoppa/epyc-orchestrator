@@ -22,18 +22,18 @@ from typing import Any
 import httpx
 
 try:  # H4: cross-process single-writer lock on autopilot_state.json
-    from scripts.autopilot.state_lock import (
-        PAUSE_OWNER_FIELD,
-        claim_pause_lease,
-        release_pause_lease,
-        state_write_lock,
+    from scripts.autopilot.durable_io import atomic_write_text
+    from scripts.autopilot.state_lock import state_write_lock
+    from scripts.autopilot.state_store import (
+        claim_dispatch_pause_state,
+        release_dispatch_pause_state,
     )
 except ImportError:  # pragma: no cover - path-dependent import
-    from state_lock import (
-        PAUSE_OWNER_FIELD,
-        claim_pause_lease,
-        release_pause_lease,
-        state_write_lock,
+    from durable_io import atomic_write_text
+    from state_lock import state_write_lock
+    from state_store import (
+        claim_dispatch_pause_state,
+        release_dispatch_pause_state,
     )
 
 #: Lease owner stamped on ``autopilot_state.json`` while this applicator holds the
@@ -745,153 +745,201 @@ _AP3_ROLE_RESTART_BY_APPLY_KEY: dict[str, RoleRestartKnob] = {
 }
 
 
-def load_review_plane_knob_manifest(
+@dataclass(frozen=True)
+class _KnobFamily:
+    """B3-18: Declarative descriptor unifying the 3 guarded knob families."""
+
+    section: str
+    specs: dict[str, Any]
+    by_apply_key: dict[str, Any]
+    default_manifest: Path
+    manifest_list_key: str
+    legacy_prefix: str
+    log_label: str
+    accept_mapping_root: bool = False
+    extra_manifest_fields: tuple[str, ...] = ()
+    extra_validate: Callable[[Any, Any], str | None] | None = None
+
+
+def _validate_axa3_extra(spec: Any, value: Any) -> str | None:
+    if spec.name == "teleport_enabled" and spec.coerce(value) is True:
+        # Keep the registered gate default-off. NumericSwarm never sweeps this
+        # bool, and explicit true requires a separate operator/debug env.
+        gate = os.environ.get("AUTOPILOT_AXA3_TELEPORT_ENABLE", "").strip().lower()
+        if gate not in {"1", "true", "yes", "on"}:
+            return "teleport_enabled: true requires AUTOPILOT_AXA3_TELEPORT_ENABLE=1"
+    return None
+
+
+def _load_knob_manifest(
+    family: _KnobFamily,
     path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load the W2c numeric-surface manifest, overlaying built-in knob specs.
+    """Load a knob-family YAML manifest, overlaying built-in knob specs (read-only).
 
-    Graceful missing-file behavior: when the manifest does not exist (the common
-    case while W2c is still authoring it) the built-in ``REVIEW_PLANE_KNOB_SPECS``
-    are returned verbatim. When it exists, per-knob ``lo``/``hi``/``default``/
-    ``restart_cost`` overrides are overlaid onto the built-ins. Unknown manifest
-    knobs are surfaced under their name so the caller can see drift, but never
-    crash the loader. The manifest is READ-ONLY here — W2c owns the file.
-
-    Accepts the W2c list convention (``{"knobs": [{"name": "review_plane.X",
-    "low": .., "high": .., "param_type": ..}]}`` — ParamSpec field names, the
-    ``review_plane.`` name prefix stripped to the bare knob name), as well as the
-    simpler ``{"knobs": {name: {...}}}`` / bare ``{name: {...}}`` mapping forms.
+    Note (B3-18): Apply-time validation enforces the built-in Python spec tables;
+    this loader overlays YAML bounds/defaults for drift auditing and tests.
     """
-    resolved = path or DEFAULT_REVIEW_PLANE_KNOB_MANIFEST
+    resolved = path or family.default_manifest
     merged: dict[str, dict[str, Any]] = {
-        name: knob.to_dict() for name, knob in REVIEW_PLANE_KNOB_SPECS.items()
+        name: knob.to_dict() for name, knob in family.specs.items()
     }
     try:
         if not resolved.exists():
             return merged
         raw = _load_yaml_mapping(resolved)
     except Exception as exc:  # noqa: BLE001 — never let a bad manifest break apply
-        log.warning("review_plane knob manifest unreadable (%s); using built-ins", exc)
+        log.warning("%s unreadable (%s); using built-ins", family.log_label, exc)
         return merged
 
-    entries = raw.get("knobs", raw) if isinstance(raw, dict) else raw
     items: list[tuple[str, dict[str, Any]]] = []
-    if isinstance(entries, dict):
-        items = [(str(k), v) for k, v in entries.items() if isinstance(v, dict)]
-    elif isinstance(entries, list):
-        for entry in entries:
+    if family.accept_mapping_root:
+        entries = raw.get(family.manifest_list_key, raw) if isinstance(raw, dict) else raw
+        if isinstance(entries, dict):
+            items = [(str(k), v) for k, v in entries.items() if isinstance(v, dict)]
+        elif isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("name"):
+                    items.append((str(entry["name"]), entry))
+    else:
+        raw_entries: list[Any] = []
+        explicit = raw.get(family.manifest_list_key) if isinstance(raw, dict) else None
+        if isinstance(explicit, list):
+            raw_entries.extend(explicit)
+        legacy = raw.get("knobs") if isinstance(raw, dict) else None
+        if isinstance(legacy, list):
+            raw_entries.extend(
+                item
+                for item in legacy
+                if isinstance(item, dict)
+                and str(item.get("name", "")).startswith(family.legacy_prefix)
+            )
+        for entry in raw_entries:
             if isinstance(entry, dict) and entry.get("name"):
                 items.append((str(entry["name"]), entry))
 
     for raw_name, override in items:
-        name = raw_name.split(".", 1)[1] if raw_name.startswith("review_plane.") else raw_name
+        name = (
+            raw_name.split(".", 1)[1]
+            if raw_name.startswith(family.legacy_prefix)
+            else raw_name
+        )
         base = merged.get(name, {"name": name, "manifest_only": True})
         for spec_field, value in _normalize_manifest_knob_fields(override).items():
             base[spec_field] = value
+        for extra_field in family.extra_manifest_fields:
+            if extra_field in override:
+                val = override[extra_field]
+                if extra_field == "allowed_values":
+                    if isinstance(val, list):
+                        base[extra_field] = [str(v) for v in val]
+                else:
+                    base[extra_field] = str(val)
         merged[name] = base
     return merged
+
+
+def _normalize_knob_family(family: _KnobFamily, params: dict[str, Any]) -> dict[str, Any]:
+    if not any(key in family.specs for key in params):
+        return params
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        spec = family.specs.get(key)
+        out[spec.apply_key if spec is not None else key] = value
+    return out
+
+
+def _validate_knob_family(family: _KnobFamily, params: dict[str, Any]) -> str | None:
+    errors: list[str] = []
+    for key, value in params.items():
+        spec = family.specs.get(key) or family.by_apply_key.get(key)
+        if spec is None:
+            continue
+        err = spec.validate(value)
+        if err:
+            errors.append(err)
+            continue
+        if family.extra_validate is not None:
+            extra_err = family.extra_validate(spec, value)
+            if extra_err:
+                errors.append(extra_err)
+    return "; ".join(errors) if errors else None
+
+
+_REVIEW_PLANE_FAMILY = _KnobFamily(
+    section=_REVIEW_PLANE_SECTION,
+    specs=REVIEW_PLANE_KNOB_SPECS,
+    by_apply_key=_REVIEW_PLANE_BY_APPLY_KEY,
+    default_manifest=DEFAULT_REVIEW_PLANE_KNOB_MANIFEST,
+    manifest_list_key="knobs",
+    legacy_prefix="review_plane.",
+    log_label="review_plane knob manifest",
+    accept_mapping_root=True,
+)
+_AXA3_POLICY_FAMILY = _KnobFamily(
+    section=_AXA3_POLICY_SECTION,
+    specs=AXA3_POLICY_KNOB_SPECS,
+    by_apply_key=_AXA3_POLICY_BY_APPLY_KEY,
+    default_manifest=DEFAULT_AXA3_POLICY_KNOB_MANIFEST,
+    manifest_list_key="placement_policy_knobs",
+    legacy_prefix="placement_policy.",
+    log_label="AXA-3 policy knob manifest",
+    extra_validate=_validate_axa3_extra,
+)
+_AP3_ROLE_RESTART_FAMILY = _KnobFamily(
+    section=_AP3_ROLE_RESTART_SECTION,
+    specs=AP3_ROLE_RESTART_KNOB_SPECS,
+    by_apply_key=_AP3_ROLE_RESTART_BY_APPLY_KEY,
+    default_manifest=DEFAULT_AP3_ROLE_RESTART_KNOB_MANIFEST,
+    manifest_list_key="role_restart_knobs",
+    legacy_prefix="role_restart.",
+    log_label="AP-3 role-restart knob manifest",
+    extra_manifest_fields=("allowed_values", "role", "registry_path"),
+)
+KNOB_FAMILIES: tuple[_KnobFamily, ...] = (
+    _REVIEW_PLANE_FAMILY,
+    _AXA3_POLICY_FAMILY,
+    _AP3_ROLE_RESTART_FAMILY,
+)
+
+
+def normalize_knob_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Translate bare knob names across all guarded families to dotted apply keys."""
+    out = params
+    for family in KNOB_FAMILIES:
+        out = _normalize_knob_family(family, out)
+    return out
+
+
+def validate_knob_params(params: dict[str, Any]) -> str | None:
+    """Bounds-check knobs across all guarded families (bare or dotted)."""
+    errors: list[str] = []
+    for family in KNOB_FAMILIES:
+        err = _validate_knob_family(family, params)
+        if err:
+            errors.append(err)
+    return "; ".join(errors) if errors else None
+
+
+def load_review_plane_knob_manifest(
+    path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load the W2c numeric-surface manifest, overlaying built-in knob specs."""
+    return _load_knob_manifest(_REVIEW_PLANE_FAMILY, path)
 
 
 def load_axa3_policy_knob_manifest(
     path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load AXA-3 class-3 GPU placement/teleport policy knob declarations.
-
-    The manifest lives beside the AP-1 review-plane manifest because both are
-    guarded control-plane numeric surfaces. This loader reads the dedicated
-    ``placement_policy_knobs`` list first, and also tolerates entries under the
-    historical ``knobs`` list when their name starts with ``placement_policy.``.
-    """
-    resolved = path or DEFAULT_AXA3_POLICY_KNOB_MANIFEST
-    merged: dict[str, dict[str, Any]] = {
-        name: knob.to_dict() for name, knob in AXA3_POLICY_KNOB_SPECS.items()
-    }
-    try:
-        if not resolved.exists():
-            return merged
-        raw = _load_yaml_mapping(resolved)
-    except Exception as exc:  # noqa: BLE001 — never let a bad manifest break apply
-        log.warning("AXA-3 policy knob manifest unreadable (%s); using built-ins", exc)
-        return merged
-
-    entries: list[Any] = []
-    explicit = raw.get("placement_policy_knobs") if isinstance(raw, dict) else None
-    if isinstance(explicit, list):
-        entries.extend(explicit)
-    legacy = raw.get("knobs") if isinstance(raw, dict) else None
-    if isinstance(legacy, list):
-        entries.extend(
-            item
-            for item in legacy
-            if isinstance(item, dict)
-            and str(item.get("name", "")).startswith("placement_policy.")
-        )
-
-    for entry in entries:
-        if not isinstance(entry, dict) or not entry.get("name"):
-            continue
-        raw_name = str(entry["name"])
-        name = (
-            raw_name.split(".", 1)[1]
-            if raw_name.startswith("placement_policy.")
-            else raw_name
-        )
-        base = merged.get(name, {"name": name, "manifest_only": True})
-        for spec_field, value in _normalize_manifest_knob_fields(entry).items():
-            base[spec_field] = value
-        merged[name] = base
-    return merged
+    """Load AXA-3 class-3 GPU placement/teleport policy knob declarations."""
+    return _load_knob_manifest(_AXA3_POLICY_FAMILY, path)
 
 
 def load_ap3_role_restart_knob_manifest(
     path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load AP-3 role-restart launch knob declarations."""
-    resolved = path or DEFAULT_AP3_ROLE_RESTART_KNOB_MANIFEST
-    merged: dict[str, dict[str, Any]] = {
-        name: knob.to_dict() for name, knob in AP3_ROLE_RESTART_KNOB_SPECS.items()
-    }
-    try:
-        if not resolved.exists():
-            return merged
-        raw = _load_yaml_mapping(resolved)
-    except Exception as exc:  # noqa: BLE001 — never let a bad manifest break apply
-        log.warning("AP-3 role-restart knob manifest unreadable (%s); using built-ins", exc)
-        return merged
-
-    entries: list[Any] = []
-    explicit = raw.get("role_restart_knobs") if isinstance(raw, dict) else None
-    if isinstance(explicit, list):
-        entries.extend(explicit)
-    legacy = raw.get("knobs") if isinstance(raw, dict) else None
-    if isinstance(legacy, list):
-        entries.extend(
-            item
-            for item in legacy
-            if isinstance(item, dict)
-            and str(item.get("name", "")).startswith("role_restart.")
-        )
-
-    for entry in entries:
-        if not isinstance(entry, dict) or not entry.get("name"):
-            continue
-        raw_name = str(entry["name"])
-        name = (
-            raw_name.split(".", 1)[1]
-            if raw_name.startswith("role_restart.")
-            else raw_name
-        )
-        base = merged.get(name, {"name": name, "manifest_only": True})
-        for spec_field, value in _normalize_manifest_knob_fields(entry).items():
-            base[spec_field] = value
-        if "allowed_values" in entry and isinstance(entry["allowed_values"], list):
-            base["allowed_values"] = [str(value) for value in entry["allowed_values"]]
-        if "role" in entry:
-            base["role"] = str(entry["role"])
-        if "registry_path" in entry:
-            base["registry_path"] = str(entry["registry_path"])
-        merged[name] = base
-    return merged
+    return _load_knob_manifest(_AP3_ROLE_RESTART_FAMILY, path)
 
 
 # W2c ParamSpec field aliases -> ReviewPlaneKnob field names.
@@ -925,96 +973,33 @@ def _normalize_manifest_knob_fields(override: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_review_plane_params(params: dict[str, Any]) -> dict[str, Any]:
-    """Translate bare review-plane knob names to their dotted apply keys.
-
-    Additive + regression-safe: if ``params`` contains no bare review-plane knob
-    name the input dict is returned unchanged (same object), so every existing
-    ``apply_params`` caller is unaffected.
-    """
-    if not any(key in REVIEW_PLANE_KNOB_SPECS for key in params):
-        return params
-    out: dict[str, Any] = {}
-    for key, value in params.items():
-        spec = REVIEW_PLANE_KNOB_SPECS.get(key)
-        out[spec.apply_key if spec is not None else key] = value
-    return out
+    """Translate bare review-plane knob names to their dotted apply keys."""
+    return _normalize_knob_family(_REVIEW_PLANE_FAMILY, params)
 
 
 def normalize_axa3_policy_params(params: dict[str, Any]) -> dict[str, Any]:
     """Translate bare AXA-3 policy knob names to dotted apply keys."""
-    if not any(key in AXA3_POLICY_KNOB_SPECS for key in params):
-        return params
-    out: dict[str, Any] = {}
-    for key, value in params.items():
-        spec = AXA3_POLICY_KNOB_SPECS.get(key)
-        out[spec.apply_key if spec is not None else key] = value
-    return out
+    return _normalize_knob_family(_AXA3_POLICY_FAMILY, params)
 
 
 def normalize_ap3_role_restart_params(params: dict[str, Any]) -> dict[str, Any]:
     """Translate bare AP-3 role-restart knob names to dotted apply keys."""
-    if not any(key in AP3_ROLE_RESTART_KNOB_SPECS for key in params):
-        return params
-    out: dict[str, Any] = {}
-    for key, value in params.items():
-        spec = AP3_ROLE_RESTART_KNOB_SPECS.get(key)
-        out[spec.apply_key if spec is not None else key] = value
-    return out
+    return _normalize_knob_family(_AP3_ROLE_RESTART_FAMILY, params)
 
 
 def validate_review_plane_params(params: dict[str, Any]) -> str | None:
-    """Bounds-check any review-plane knobs in ``params`` (bare or dotted).
-
-    Returns a ``"; "``-joined error string, or ``None`` when every review-plane
-    knob is in range (or none are present). Non-review keys are ignored so the
-    validator is a no-op for legacy callers.
-    """
-    errors: list[str] = []
-    for key, value in params.items():
-        spec = REVIEW_PLANE_KNOB_SPECS.get(key) or _REVIEW_PLANE_BY_APPLY_KEY.get(key)
-        if spec is None:
-            continue
-        err = spec.validate(value)
-        if err:
-            errors.append(err)
-    return "; ".join(errors) if errors else None
+    """Bounds-check any review-plane knobs in ``params`` (bare or dotted)."""
+    return _validate_knob_family(_REVIEW_PLANE_FAMILY, params)
 
 
 def validate_axa3_policy_params(params: dict[str, Any]) -> str | None:
     """Bounds-check AXA-3 GPU placement/teleport policy knobs."""
-    errors: list[str] = []
-    for key, value in params.items():
-        spec = AXA3_POLICY_KNOB_SPECS.get(key) or _AXA3_POLICY_BY_APPLY_KEY.get(key)
-        if spec is None:
-            continue
-        err = spec.validate(value)
-        if err:
-            errors.append(err)
-            continue
-        if spec.name == "teleport_enabled" and spec.coerce(value) is True:
-            # Keep the registered gate default-off. NumericSwarm never sweeps this
-            # bool, and explicit true requires a separate operator/debug env.
-            import os
-
-            gate = os.environ.get("AUTOPILOT_AXA3_TELEPORT_ENABLE", "").strip().lower()
-            if gate not in {"1", "true", "yes", "on"}:
-                errors.append(
-                    "teleport_enabled: true requires AUTOPILOT_AXA3_TELEPORT_ENABLE=1"
-                )
-    return "; ".join(errors) if errors else None
+    return _validate_knob_family(_AXA3_POLICY_FAMILY, params)
 
 
 def validate_ap3_role_restart_params(params: dict[str, Any]) -> str | None:
     """Bounds-check AP-3 role-restart launch knobs."""
-    errors: list[str] = []
-    for key, value in params.items():
-        spec = AP3_ROLE_RESTART_KNOB_SPECS.get(key) or _AP3_ROLE_RESTART_BY_APPLY_KEY.get(key)
-        if spec is None:
-            continue
-        err = spec.validate(value)
-        if err:
-            errors.append(err)
-    return "; ".join(errors) if errors else None
+    return _validate_knob_family(_AP3_ROLE_RESTART_FAMILY, params)
 
 
 # Tier 2 (2026-05-20): KV compression knobs applied at runtime via
@@ -2009,15 +1994,10 @@ def _pause_autopilot_dispatch(
 ) -> dict[str, Any]:
     """Set AutoPilot paused=True so the loop stops dispatching new trials.
 
-    Stamps a pause LEASE (``pause_owner``/``pause_token``) whenever this call is
-    the one that transitions paused False->True, so the matching restore can tell
-    "still my pause" from "the operator paused during my apply window". Nothing is
-    stamped when AutoPilot was already paused — that pause belongs to someone else
-    and the restore leaves it alone (``already_paused``) exactly as before.
+    B3-19: Delegates the locked RMW to ``state_store.claim_dispatch_pause_state``
+    so the write passes through the ``save_state`` funnel (per-PID tmp, fsync,
+    strict JSON, single-writer ownership).
     """
-    import json
-    import os
-
     resolved = _resolve_autopilot_state_path(state_path)
     result: dict[str, Any] = {
         "status": "ok",
@@ -2031,21 +2011,9 @@ def _pause_autopilot_dispatch(
     try:
         # H4: set paused=True under a BRIEF locked read-modify-write, then RELEASE
         # the lock BEFORE the grace sleep — never hold the state lock across a sleep.
-        token: str | None = None
-        with state_write_lock(resolved):
-            with open(resolved, encoding="utf-8") as handle:
-                state = json.load(handle)
-            paused_pre = bool(state.get("paused", False))
-            if paused_pre:
-                # Someone else's pause. Do NOT take the lease off them.
-                state["paused"] = True
-            else:
-                token = claim_pause_lease(state, DISPATCH_PAUSE_OWNER)
-            tmp = resolved.with_suffix(resolved.suffix + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, indent=2)
-                handle.write("\n")
-            os.replace(tmp, resolved)
+        paused_pre, token = claim_dispatch_pause_state(
+            resolved, DISPATCH_PAUSE_OWNER, lock_cm=state_write_lock
+        )
         result["paused_pre"] = paused_pre
         result["paused_set"] = True
         if token is not None:
@@ -2061,20 +2029,8 @@ def _pause_autopilot_dispatch(
 def _restore_autopilot_dispatch_pause(pause_result: dict[str, Any]) -> dict[str, Any]:
     """Restore paused=False only while this applicator still holds the pause lease.
 
-    THE INTERLOCK. The apply window (stack reload + health + smoke + rollback) is
-    tens of seconds to minutes long; an operator ``autopilot.py pause`` can land
-    inside it. Before the lease existed, that operator pause was indistinguishable
-    from this applicator's own (both just ``"paused": true``) and this function
-    resumed AutoPilot anyway — honouring the pause, then silently undoing it.
-
-    Now the resume is refused unless our token is still on disk, and the refusal is
-    REPORTED (``status="superseded"``, plus the observed owner) rather than being a
-    quiet no-op: the result rides into the apply payload and the journalled restart
-    boundary event, so the collision is legible after the fact.
+    B3-19: Delegates the locked RMW to ``state_store.release_dispatch_pause_state``.
     """
-    import json
-    import os
-
     state_path = Path(str(pause_result.get("state_path") or DEFAULT_AUTOPILOT_STATE_PATH))
     result: dict[str, Any] = {
         "status": "skipped",
@@ -2089,36 +2045,15 @@ def _restore_autopilot_dispatch_pause(pause_result: dict[str, Any]) -> dict[str,
         return result
     token = pause_result.get("pause_token")
     try:
-        # H4: restore paused=False under a BRIEF locked read-modify-write.
-        with state_write_lock(state_path):
-            with open(state_path, encoding="utf-8") as handle:
-                state = json.load(handle)
-            if state.get("paused") is not True:
-                result.update({"status": "skipped", "reason": "pause_already_cleared"})
-            elif release_pause_lease(state, token):
-                tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-                with open(tmp, "w", encoding="utf-8") as handle:
-                    json.dump(state, handle, indent=2)
-                    handle.write("\n")
-                os.replace(tmp, state_path)
-                result.update({"status": "ok", "restored": True})
-            else:
-                observed_owner = state.get(PAUSE_OWNER_FIELD)
-                result.update(
-                    {
-                        "status": "superseded",
-                        "reason": "pause_superseded",
-                        "expected_token": token,
-                        "observed_owner": observed_owner,
-                        "observed_token": state.get("pause_token"),
-                    }
-                )
-                log.warning(
-                    "Refusing to resume AutoPilot: the dispatch pause was superseded "
-                    "during the config apply (now held by %s). Leaving paused=True; "
-                    "an operator resume is required.",
-                    observed_owner or "an unknown owner",
-                )
+        rel = release_dispatch_pause_state(state_path, token, lock_cm=state_write_lock)
+        result.update(rel)
+        if rel.get("status") == "superseded":
+            log.warning(
+                "Refusing to resume AutoPilot: the dispatch pause was superseded "
+                "during the config apply (now held by %s). Leaving paused=True; "
+                "an operator resume is required.",
+                rel.get("observed_owner") or "an unknown owner",
+            )
     except Exception as exc:
         result.update({"status": "error", "error": str(exc)})
     return result
@@ -2134,16 +2069,13 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
 
 
 def _write_yaml_mapping_atomic(path: Path, data: dict[str, Any]) -> None:
-    import os
-
     import yaml
 
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(
+    atomic_write_text(
+        path,
         yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
+        fsync=True,
     )
-    os.replace(tmp, path)
 
 
 def _resolve_dotted_parent(
@@ -2475,8 +2407,70 @@ def _invoke_reload_runner(
     }
 
 
+@dataclass(frozen=True)
+class RestartBoundary:
+    """B3-11: Parameter object for role-restart boundary journal events."""
+
+    journal: Any | None
+    role: str
+    affected_roles: list[str]
+    env_keys: list[str]
+    registry_override_keys: list[str]
+    trial_id: int | None = None
+    reason: str = "intentional role restart"
+    evidence: dict[str, Any] | None = None
+    actor: str = "config_applicator.restart_role"
+
+    def attach(
+        self,
+        result: dict[str, Any],
+        *,
+        smoke_check: dict[str, Any] | None,
+        started_at: str,
+        finished_at: str,
+    ) -> None:
+        _attach_restart_boundary_event(
+            result,
+            journal=self.journal,
+            role=self.role,
+            affected_roles=self.affected_roles,
+            env_keys=self.env_keys,
+            registry_override_keys=self.registry_override_keys,
+            trial_id=self.trial_id,
+            reason=self.reason,
+            evidence=_restart_boundary_evidence(self.evidence, smoke_check),
+            actor=self.actor,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+
+@dataclass(frozen=True)
+class RoleRestartRequest:
+    """B3-11: Structured request object for ``restart_role``."""
+
+    role: str
+    env_overrides: dict[str, str] | None = None
+    registry_overrides: dict[str, Any] | None = None
+    url: str = ORCHESTRATOR_URL
+    affected_roles: list[str] | None = None
+    smoke_check: RoleSmokeCheck | None = None
+    require_smoke_check: bool = False
+    require_explicit_affected_roles: bool = False
+    pause_dispatch: bool | None = None
+    autopilot_state_path: Path | None = None
+    dispatch_pause_grace_s: float = 11.0
+    registry_path: Path = DEFAULT_MODEL_REGISTRY_PATH
+    env_unset: list[str] | None = None
+    reload_runner: Callable[..., Any] | None = None
+    wait_for_health_fn: Callable[..., bool] | None = None
+    health_timeout_s: int = 120
+    strict: bool = False
+    stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH
+
+
 def restart_role(
-    role: str,
+    role: str | RoleRestartRequest,
     env_overrides: dict[str, str] | None = None,
     registry_overrides: dict[str, Any] | None = None,
     url: str = ORCHESTRATOR_URL,
@@ -2503,16 +2497,29 @@ def restart_role(
 ) -> dict[str, Any]:
     """Reload one stack role with dispatch pause, health/smoke gates, and rollback.
 
-    This is the W3 safe role-restart applicator primitive:
-    1. Strictly validates scope/smoke hooks when strict or required flags are set.
-    2. Pauses AutoPilot dispatch via the lease-interlocked state path (failing closed).
-    3. Captures prior env + byte-level registry snapshot and applies overrides.
-    4. Invokes ``orchestrator_stack.py reload <role>`` (or injectable ``reload_runner``).
-    5. Runs ``wait_for_health`` / ``health_check`` + one canned ``smoke_check``.
-    6. On failure or exception, restores byte-identical prior registry + env, reloads
-       prior state, journals ``role_restart_boundary`` / ``exogenous_role_restart``,
-       and cleanly restores AutoPilot dispatch in ``finally:``.
+    B3-11: Accepts either a ``RoleRestartRequest`` as the first argument or the
+    legacy keyword/positional parameters (kept as a compatibility shim).
     """
+    if isinstance(role, RoleRestartRequest):
+        req = role
+        role = req.role
+        env_overrides = req.env_overrides
+        registry_overrides = req.registry_overrides
+        url = req.url
+        affected_roles = req.affected_roles
+        smoke_check = req.smoke_check
+        require_smoke_check = req.require_smoke_check
+        require_explicit_affected_roles = req.require_explicit_affected_roles
+        pause_dispatch = req.pause_dispatch
+        autopilot_state_path = req.autopilot_state_path
+        dispatch_pause_grace_s = req.dispatch_pause_grace_s
+        registry_path = req.registry_path
+        env_unset = req.env_unset
+        reload_runner = req.reload_runner
+        wait_for_health_fn = req.wait_for_health_fn
+        health_timeout_s = req.health_timeout_s
+        strict = req.strict
+        stack_priors_path = req.stack_priors_path
     if strict:
         require_explicit_affected_roles = True
         require_smoke_check = True
@@ -2602,6 +2609,17 @@ def restart_role(
                 }
 
         started_at = datetime.now(timezone.utc).isoformat()
+        boundary = RestartBoundary(
+            journal=journal,
+            role=role,
+            affected_roles=resolved_affected_roles,
+            env_keys=all_env_keys,
+            registry_override_keys=sorted(registry_overrides),
+            trial_id=trial_id,
+            reason=boundary_reason,
+            evidence=boundary_evidence,
+            actor=actor,
+        )
 
         def _do_reload(
             *,
@@ -2666,19 +2684,9 @@ def restart_role(
                         first.update(smoke.to_dict())
                     else:
                         finished_at = datetime.now(timezone.utc).isoformat()
-                        _attach_restart_boundary_event(
+                        boundary.attach(
                             first,
-                            journal=journal,
-                            role=role,
-                            affected_roles=resolved_affected_roles,
-                            env_keys=all_env_keys,
-                            registry_override_keys=sorted(registry_overrides),
-                            trial_id=trial_id,
-                            reason=boundary_reason,
-                            evidence=_restart_boundary_evidence(
-                                boundary_evidence, smoke.to_dict()
-                            ),
-                            actor=actor,
+                            smoke_check=smoke.to_dict(),
                             started_at=started_at,
                             finished_at=finished_at,
                         )
@@ -2728,19 +2736,9 @@ def restart_role(
         if registry_rollback is not None:
             first["rollback"]["registry"] = registry_rollback
         finished_at = datetime.now(timezone.utc).isoformat()
-        _attach_restart_boundary_event(
+        boundary.attach(
             first,
-            journal=journal,
-            role=role,
-            affected_roles=resolved_affected_roles,
-            env_keys=all_env_keys,
-            registry_override_keys=sorted(registry_overrides),
-            trial_id=trial_id,
-            reason=boundary_reason,
-            evidence=_restart_boundary_evidence(
-                boundary_evidence, first.get("smoke_check")
-            ),
-            actor=actor,
+            smoke_check=first.get("smoke_check"),
             started_at=started_at,
             finished_at=finished_at,
         )

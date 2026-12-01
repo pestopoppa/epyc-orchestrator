@@ -41,18 +41,16 @@ from src.registry.stack_priors import (
 )
 
 try:  # H4: cross-process single-writer lock on autopilot_state.json
-    from scripts.autopilot.state_lock import (
-        PAUSE_OWNER_FIELD,
-        claim_pause_lease,
-        release_pause_lease,
-        state_write_lock,
+    from scripts.autopilot.state_lock import state_write_lock
+    from scripts.autopilot.state_store import (
+        claim_dispatch_pause_state,
+        release_dispatch_pause_state,
     )
 except ImportError:  # pragma: no cover - path-dependent import
-    from state_lock import (
-        PAUSE_OWNER_FIELD,
-        claim_pause_lease,
-        release_pause_lease,
-        state_write_lock,
+    from state_lock import state_write_lock
+    from state_store import (
+        claim_dispatch_pause_state,
+        release_dispatch_pause_state,
     )
 
 #: Lease owner stamped on ``autopilot_state.json`` while the cache flush holds the
@@ -634,7 +632,6 @@ def flush_cache_with_pause(
     the autopilot module locates it (env override `AUTOPILOT_STATE`, then
     default under orchestration/).
     """
-    import json
 
     if state_path is None:
         # Resolve via the same path the autopilot CLI uses, without importing
@@ -669,18 +666,9 @@ def flush_cache_with_pause(
     pause_token: str | None = None
     try:
         if state_path.exists():
-            with state_write_lock(state_path):
-                with open(state_path) as f:
-                    state = json.load(f)
-                paused_pre = state.get("paused", False)
-                if paused_pre:
-                    state["paused"] = True
-                else:
-                    pause_token = claim_pause_lease(state, CACHE_FLUSH_PAUSE_OWNER)
-                tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-                with open(tmp, "w") as f:
-                    json.dump(state, f, indent=2)
-                os.replace(tmp, state_path)
+            paused_pre, pause_token = claim_dispatch_pause_state(
+                state_path, CACHE_FLUSH_PAUSE_OWNER, lock_cm=state_write_lock
+            )
             result["pause_token"] = pause_token
             log.info("autopilot paused via state.json (pre=%s)", paused_pre)
         else:
@@ -715,25 +703,21 @@ def flush_cache_with_pause(
     # pause, so it was resumed away silently. The lease token is what makes the
     # two distinguishable — and the refusal is reported, not swallowed.
     try:
-        with state_write_lock(state_path):
-            with open(state_path) as f:
-                state = json.load(f)
-            if state.get("paused") is True and paused_pre is False:
-                if release_pause_lease(state, pause_token):
-                    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-                    with open(tmp, "w") as f:
-                        json.dump(state, f, indent=2)
-                    os.replace(tmp, state_path)
-                    log.info("autopilot resume (paused=False)")
-                else:
-                    result["pause_superseded"] = True
-                    result["pause_superseded_by"] = state.get(PAUSE_OWNER_FIELD)
-                    log.warning(
-                        "Refusing to resume AutoPilot after cache flush: the pause was "
-                        "superseded mid-flush (now held by %s). Leaving paused=True; an "
-                        "operator resume is required.",
-                        state.get(PAUSE_OWNER_FIELD) or "an unknown owner",
-                    )
+        if paused_pre is False:
+            rel = release_dispatch_pause_state(
+                state_path, pause_token, lock_cm=state_write_lock
+            )
+            if rel.get("status") == "ok":
+                log.info("autopilot resume (paused=False)")
+            elif rel.get("status") == "superseded":
+                result["pause_superseded"] = True
+                result["pause_superseded_by"] = rel.get("observed_owner")
+                log.warning(
+                    "Refusing to resume AutoPilot after cache flush: the pause was "
+                    "superseded mid-flush (now held by %s). Leaving paused=True; an "
+                    "operator resume is required.",
+                    rel.get("observed_owner") or "an unknown owner",
+                )
     except Exception as exc:
         log.error("could not restore paused state: %s", exc)
 

@@ -1,8 +1,9 @@
 # AutoResearch Program — EPYC Orchestrator Optimization
 
-> Strategy document for autonomous experimentation.
-> The controller reads this file every trial and follows it.
-> Human steers by editing this file. Agent executes experiments autonomously.
+> **Historical document (not read by the live controller).**
+> The live AutoPilot controller loads `scripts/autopilot/constitution.md` plus the
+> runtime-generated system card (`gen_system_card.py`). This file is kept for
+> historical reference and `stack_change_guard` compatibility.
 
 ---
 

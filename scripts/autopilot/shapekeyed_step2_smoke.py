@@ -56,7 +56,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 from dataclasses import dataclass, field
@@ -75,14 +74,22 @@ SHAPEKEYED_STEP2_INFERENCE_ENV = "AUTOPILOT_SHAPEKEYED_STEP2_SMOKE"
 
 RUNNER_VERSION = "shapekeyed-step2-smoke-v1"
 
-# Placement-queue transport constants — a Step-2 smoke request rides the SAME
-# background/eval_batch placement path a normal autopilot eval fan-out uses; it is
-# never a foreground /chat request. (The within-role handoff's J1 finding F3: the
-# placement-SM queue is only reachable via the eval-batch path, not rate-limited
-# external /chat.)
-PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
-PLACEMENT_REQUEST_PRIORITY = "background"
-PLACEMENT_WORKLOAD_CLASS = "eval_batch"
+try:
+    from scripts.autopilot.placement_runner_common import (
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
+except ImportError:  # pragma: no cover - bare-module import context
+    from placement_runner_common import (  # type: ignore[no-redef]
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
 
 # Shape-keyed Step-2 gate contract: a placement whose region set is DISJOINT from
 # the held set is EXPECTED to admit; an OVERLAPPING one is EXPECTED to queue
@@ -203,11 +210,6 @@ _VISION_J5_PRIORS: dict[str, dict[str, float]] = {
     "q0+q2q3": {"ratio": 0.580, "cv": 0.024},  # full+q0 (full = node1-half {q2,q3})
     "q1+q2q3": {"ratio": 0.619, "cv": 0.124},  # full+q1
 }
-
-
-def _env_flag_enabled(name: str) -> bool:
-    """True iff env var ``name`` is a truthy flag."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # ── canonical region helpers (region sets are the ONLY overlap authority) ─────
@@ -366,12 +368,7 @@ class Step2SmokePlan:
     )
 
     def transport_summary(self) -> dict[str, Any]:
-        return {
-            "transport": PLACEMENT_QUEUE_TRANSPORT,
-            "request_priority": PLACEMENT_REQUEST_PRIORITY,
-            "workload_class": PLACEMENT_WORKLOAD_CLASS,
-            "uses_chat_endpoint": False,
-        }
+        return _placement_transport_summary()
 
     def to_dict(self) -> dict[str, Any]:
         return {

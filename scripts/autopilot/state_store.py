@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import os
 import re
 import shutil
 import sys
@@ -31,12 +29,32 @@ LEGACY_BLACKLIST_PATH = SCRIPT_DIR / "failure_blacklist.yaml"
 # caller can `except state_store.DaemonOwnedStateWriteError` without reaching past
 # the writer it is already using.
 try:  # bare-module and package import both work, matching this module's callers
+    from durable_io import (  # noqa: F401
+        atomic_write_json,
+        json_sanitize as _json_sanitize,
+    )
+    from state_lock import (
+        PAUSE_OWNER_FIELD,
+        claim_pause_lease,
+        release_pause_lease,
+        state_write_lock,
+    )
     from state_ownership import (  # noqa: F401
         DaemonOwnedStateWriteError,
         enforce_state_write,
         record_write as _record_state_ownership_write,
     )
 except ImportError:  # pragma: no cover - package-relative fallback
+    from scripts.autopilot.durable_io import (  # type: ignore[no-redef]  # noqa: F401
+        atomic_write_json,
+        json_sanitize as _json_sanitize,
+    )
+    from scripts.autopilot.state_lock import (  # type: ignore[no-redef]
+        PAUSE_OWNER_FIELD,
+        claim_pause_lease,
+        release_pause_lease,
+        state_write_lock,
+    )
     from scripts.autopilot.state_ownership import (  # type: ignore[no-redef]  # noqa: F401
         DaemonOwnedStateWriteError,
         enforce_state_write,
@@ -116,25 +134,6 @@ def load_state(state_path: Path, default_factory) -> dict[str, Any]:
     return default_factory()
 
 
-def _json_sanitize(obj: Any) -> Any:
-    """Recursively replace non-finite floats (NaN / ±Inf) with None for strict JSON.
-
-    D2: a local duplicate of ``experiment_journal.json_sanitize``. state_store is
-    deliberately decoupled (its module docstring notes "no implicit
-    autopilot-module coupling"); importing experiment_journal here would pull in
-    that module's ``src.autopilot_core.tier_specs`` / ``fcntl`` / ``csv`` chain and
-    add bare-vs-package import fragility for a six-line pure helper — so we copy it
-    rather than import it. (No import cycle exists; the choice is about coupling.)
-    """
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {key: _json_sanitize(value) for key, value in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_sanitize(value) for value in obj]
-    return obj
-
-
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
     """Atomically persist autopilot state JSON to `state_path`.
 
@@ -163,18 +162,69 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     instead of on anything the caller says about itself.
     """
     enforce_state_write(state_path, state)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(state_path.suffix + f".tmp.{os.getpid()}")
-    payload = json.dumps(_json_sanitize(state), indent=2, default=str, allow_nan=False)
-    with open(tmp, "w") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, state_path)
+    atomic_write_json(state_path, state, indent=2, default=str, fsync=True)
     # Baseline for the victim-side detector: what THIS process last committed.
     # Without it "disk differs from memory" cannot separate the daemon's own
     # pending change from a third party's committed one.
     _record_state_ownership_write(state_path, state)
+
+
+def claim_dispatch_pause_state(
+    state_path: Path,
+    owner: str,
+    *,
+    lock_cm: Any = None,
+) -> tuple[bool, str | None]:
+    """Locked RMW claiming a pause lease on ``state_path`` via the ``save_state`` funnel.
+
+    B3-19: Replaces hand-rolled ``.tmp`` + ``json.dump`` + ``os.replace`` blocks in
+    ``config_applicator`` and ``host_health`` so pause-lease writes inherit per-PID
+    temp files, fsync, strict-JSON sanitization, and single-writer ownership checks.
+
+    Returns ``(paused_pre, pause_token)``. When ``paused_pre`` is True, the existing
+    pause belongs to someone else and ``pause_token`` is ``None``.
+    """
+    token: str | None = None
+    lock = state_write_lock if lock_cm is None else lock_cm
+    with lock(state_path):
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        paused_pre = bool(state.get("paused", False))
+        if paused_pre:
+            state["paused"] = True
+        else:
+            token = claim_pause_lease(state, owner)
+        save_state(state_path, state)
+    return paused_pre, token
+
+
+def release_dispatch_pause_state(
+    state_path: Path,
+    token: str | None,
+    *,
+    lock_cm: Any = None,
+) -> dict[str, Any]:
+    """Locked RMW releasing a pause lease on ``state_path`` via the ``save_state`` funnel.
+
+    Returns a status dict with ``status`` in ``{"ok", "skipped", "superseded"}``.
+    """
+    lock = state_write_lock if lock_cm is None else lock_cm
+    with lock(state_path):
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if state.get("paused") is not True:
+            return {"status": "skipped", "reason": "pause_already_cleared", "restored": False}
+        if release_pause_lease(state, token):
+            save_state(state_path, state)
+            return {"status": "ok", "restored": True}
+        return {
+            "status": "superseded",
+            "reason": "pause_superseded",
+            "restored": False,
+            "expected_token": token,
+            "observed_owner": state.get(PAUSE_OWNER_FIELD),
+            "observed_token": state.get("pause_token"),
+        }
 
 
 def load_blacklist(

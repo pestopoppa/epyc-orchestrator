@@ -61,7 +61,6 @@ import argparse
 import dataclasses
 import hashlib
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,12 +78,26 @@ SCREENING_TIER_INFERENCE_ENV = "AUTOPILOT_SCREENING_TIER_INFERENCE"
 
 RUNNER_VERSION = "screening-tier-runner-v1"
 
-# Placement-queue transport constants (RM-3 plan discipline). Dry-run queue specs
-# stay pinned to placement_queue so future wiring can be checked without running
-# inference.
-PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
-PLACEMENT_REQUEST_PRIORITY = "background"
-PLACEMENT_WORKLOAD_CLASS = "eval_batch"
+try:
+    from scripts.autopilot.placement_runner_common import (
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        default_tower as _default_tower,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
+except ImportError:  # pragma: no cover - bare-module import context
+    from placement_runner_common import (  # type: ignore[no-redef]
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        default_tower as _default_tower,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
 
 # Current live execution bridge. The probe still uses call_orchestrator_forced
 # with force_mode=direct, so result metadata must not claim actual placement-queue
@@ -118,11 +131,6 @@ def _load_review_policy_trials():
     except Exception:  # noqa: BLE001
         import review_policy_trials as rpt  # type: ignore[no-redef]
     return rpt
-
-
-def _env_flag_enabled(name: str) -> bool:
-    """True iff env var ``name`` is a truthy flag (matches actions._env_flag_enabled)."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_row_ids(path: Path) -> list[str]:
@@ -252,12 +260,7 @@ class ResolvedScreeningQueue:
     inference_required: bool = True
 
     def transport_summary(self) -> dict[str, Any]:
-        return {
-            "transport": PLACEMENT_QUEUE_TRANSPORT,
-            "request_priority": PLACEMENT_REQUEST_PRIORITY,
-            "workload_class": PLACEMENT_WORKLOAD_CLASS,
-            "uses_chat_endpoint": False,
-        }
+        return _placement_transport_summary()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -703,15 +706,6 @@ def select_rows_for_job(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def _default_tower() -> Any:  # pragma: no cover - inference path
-    """Import + construct EvalTower (deferred, exactly like bsv_paired_runner)."""
-    try:
-        from scripts.autopilot.eval_tower import EvalTower
-    except Exception:  # noqa: BLE001
-        from eval_tower import EvalTower  # type: ignore[no-redef]
-    return EvalTower()
-
-
 def _default_reviewer_probe(
     job: TrialJobSpec,
     row: dict[str, Any],
@@ -832,12 +826,6 @@ def execute_screening_queue(
         if output_path is not None:
             _append_jsonl(Path(output_path), result)
     return results
-
-
-def _append_jsonl(path: Path, row: dict[str, Any]) -> None:  # pragma: no cover
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════

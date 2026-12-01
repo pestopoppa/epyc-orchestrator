@@ -92,21 +92,13 @@ def iter_jsonl(paths: list[Path]) -> list[dict[str, Any]]:
     return rows
 
 
-def _jsonl_batch_key(path: Path) -> tuple[int, str]:
-    stem = path.stem
-    if stem == "autopilot_journal":
-        return (0, path.name)
-    prefix = "autopilot_journal_"
-    if stem.startswith(prefix):
-        try:
-            return (int(stem.removeprefix(prefix)), path.name)
-        except ValueError:
-            pass
-    return (10**9, path.name)
-
-
 def _jsonl_batches(journal_dir: Path) -> list[Path]:
-    return sorted(journal_dir.glob("autopilot_journal*.jsonl"), key=_jsonl_batch_key)
+    try:
+        from scripts.autopilot.journal_shards import journal_shards
+    except ImportError:
+        from journal_shards import journal_shards
+
+    return journal_shards(journal_dir)
 
 
 def _row_timestamp(row: Mapping[str, Any]) -> float | None:

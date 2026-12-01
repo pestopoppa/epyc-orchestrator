@@ -6220,7 +6220,7 @@ def _autopilot_logging_handlers(
 # ── Controller Prompt Template ───────────────────────────────────
 
 CONSTITUTION_PATH = SCRIPT_DIR / "constitution.md"
-SYSTEM_CARD_PATH = SCRIPT_DIR / "system_card.md"
+# B4-14: SYSTEM_CARD_PATH removed (unused; live controller renders system card dynamically).
 STACK_PRIORS_PATH = ORCH_ROOT / "orchestration" / "derived" / "stack_priors.yaml"
 REPO_READINESS_PICKUP_ENV = "AUTOPILOT_REPO_READINESS_PICKUP"
 STARTUP_ATTESTATION_PATHS = (
@@ -12592,10 +12592,15 @@ def _archive_for_read_command(
 ) -> tuple[ParetoArchive, str]:
     """Archive view for operator read commands.
 
-    Journal reconstruction is the default read path. The explicit ``state``
-    source remains a legacy fallback for one release.
+    Journal reconstruction is the authoritative read path. The retired ``state``
+    source no longer stores a live archive and returns an empty archive with a
+    warning.
     """
     if source == ARCHIVE_SOURCE_STATE:
+        log.warning(
+            "Archive source %r is retired (state no longer holds an archive); returning empty archive",
+            ARCHIVE_SOURCE_STATE,
+        )
         return ParetoArchive(), ARCHIVE_SOURCE_STATE
     if source not in ARCHIVE_SOURCE_CHOICES:
         raise ValueError(f"unknown archive source: {source}")

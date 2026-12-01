@@ -27,6 +27,15 @@ import yaml
 SCRIPT_DIR = Path(__file__).resolve().parent
 ORCH_ROOT = SCRIPT_DIR.parents[1]
 SERVER_DIR = ORCH_ROOT / "scripts" / "server"
+# B4-17: Canonical operator-facing repo paths for copy-pasted recovery commands.
+CANONICAL_ORCH_DIR = Path("/mnt/raid0/llm/epyc-orchestrator")
+CANONICAL_RESEARCH_DIR = Path("/mnt/raid0/llm/epyc-inference-research")
+
+
+def _repo_cd(root: Path, command: str = "") -> str:
+    """Format an operator-facing ``cd <root> && <command>`` prefix."""
+    prefix = f"cd {root} &&"
+    return f"{prefix} {command}" if command else prefix
 
 # Single home for the AutoPilot launcher's path. These strings are OPERATOR-FACING
 # recovery commands, so a stale one sends the operator to a file that does not exist.
@@ -53,7 +62,7 @@ from scripts.graph_router.offline_reward_pairwise_collection_status import (  # 
     build_status as build_a9_collection_status,
 )
 from phase_status import PHASE_PATH, build_phase_health_report  # noqa: E402
-from preflight_audit import JOURNAL_PATH, STATE_PATH, _load_jsonl  # noqa: E402
+from journal_shards import JOURNAL_PATH, STATE_PATH, load_journal_rows as _load_jsonl  # noqa: E402
 from restart_readiness_report import build_restart_readiness_report  # noqa: E402
 from validate_xmas_winner_table import (  # noqa: E402
     DEFAULT_CLASSIFIER_CONFIG,
@@ -149,10 +158,10 @@ XMAS_QUIET_WINDOW_PROCESS_PATTERNS: tuple[tuple[str, str], ...] = (
     ("migration probe", "migration_probe.py"),
     ("placement fanout probe", "placement_fanout_probe.py"),
 )
-STRICT_RESTART_READINESS_COMMAND = (
-    "cd /mnt/raid0/llm/epyc-orchestrator && "
+STRICT_RESTART_READINESS_COMMAND = _repo_cd(
+    CANONICAL_ORCH_DIR,
     "uv run python scripts/autopilot/restart_readiness_report.py "
-    "--json --strict --require-seq-cutover --require-w6-audit --require-current-code"
+    "--json --strict --require-seq-cutover --require-w6-audit --require-current-code",
 )
 STRICT_MODEL_GATE_COMMAND = (
     "uv run python scripts/autopilot/model_gate_report.py --json --strict"
@@ -1898,7 +1907,7 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
         details = restart.details
         if details.get("baseline_seed_append_required"):
             command_parts = [
-                "cd /mnt/raid0/llm/epyc-orchestrator &&",
+                _repo_cd(CANONICAL_ORCH_DIR),
                 "uv run python scripts/autopilot/baseline_authority_seed.py",
                 "--append",
             ]
@@ -2121,10 +2130,10 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                             else None
                         ),
                     },
-                    "command": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
+                    "command": _repo_cd(
+                        CANONICAL_ORCH_DIR,
                         "uv run python scripts/autopilot/w8_promotion_trajectory_report.py "
-                        "--journal orchestration"
+                        "--journal orchestration",
                     ),
                     "follow_up": STRICT_MODEL_GATE_COMMAND,
                 }
@@ -2234,12 +2243,12 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                     "reason": "DS-E1 cannot decide DS-7/DS-6 profiles until direct production KV-size rows exist.",
                     "requires": "attested clean window with AutoPilot and live llama-server processes stopped/coordinated",
                     "blocked_by": details.get("clean_window_blockers") or [],
-                    "command": (
-                        "cd /mnt/raid0/llm/epyc-inference-research && "
-                        "scripts/benchmark/ds_e1_kv_measurements.sh --execute"
+                    "command": _repo_cd(
+                        CANONICAL_RESEARCH_DIR,
+                        "scripts/benchmark/ds_e1_kv_measurements.sh --execute",
                     ),
                     "follow_up": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
+                        f"{_repo_cd(CANONICAL_ORCH_DIR)} "
                         "uv run python scripts/server/dynamic_stack_evidence_packet.py "
                         "--output orchestration/reports/"
                         "ds_e1_evidence_packet_$(date -u +%Y%m%dT%H%M%SZ).md "
@@ -2305,7 +2314,7 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                         "changes."
                     ),
                     "command": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
+                        f"{_repo_cd(CANONICAL_ORCH_DIR)} "
                         "uv run python scripts/benchmark/xmas_live_ab.py "
                         f"--summarize-results {latest_results_path or '<results.jsonl>'} "
                         "--output /tmp/xmas-constrained-policy-diagnostics"
@@ -2339,7 +2348,7 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                         "latest_ab_latency_ratio"
                     ),
                     "command": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
+                        f"{_repo_cd(CANONICAL_ORCH_DIR)} "
                         "uv run python scripts/benchmark/xmas_live_ab.py "
                         f"--summarize-results {latest_results_path or '<results.jsonl>'} "
                         "--output /tmp/xmas-constrained-policy-diagnostics"
@@ -2368,7 +2377,7 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                     "prompt_manifest": DEFAULT_XMAS_HELDOUT_PROMPTS_ARG,
                     "required_policy": REQUIRED_XMAS_AB_POLICY,
                     "command": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
+                        f"{_repo_cd(CANONICAL_ORCH_DIR)} "
                         "uv run python scripts/benchmark/xmas_live_ab.py "
                         f"--prompts {DEFAULT_XMAS_HELDOUT_PROMPTS_ARG} "
                         "--reps 2 --host-quiet-confirmed "
@@ -2605,13 +2614,13 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                         "post_collection_step_count"
                     ),
                     "source_plan_decision": a9.details.get("source_plan_decision"),
-                    "command": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
-                        f"{DEFAULT_A9_COLLECTION_SCRIPT.relative_to(ORCH_ROOT)}"
+                    "command": _repo_cd(
+                        CANONICAL_ORCH_DIR,
+                        f"{DEFAULT_A9_COLLECTION_SCRIPT.relative_to(ORCH_ROOT)}",
                     ),
-                    "follow_up": (
-                        "cd /mnt/raid0/llm/epyc-orchestrator && "
-                        "uv run python scripts/graph_router/offline_reward_pairwise_collection_status.py"
+                    "follow_up": _repo_cd(
+                        CANONICAL_ORCH_DIR,
+                        "uv run python scripts/graph_router/offline_reward_pairwise_collection_status.py",
                     ),
                 }
             )
@@ -2637,9 +2646,9 @@ def build_next_actions(sections: list[GateSection]) -> list[dict[str, Any]]:
                     if audit_target_collection_status.get("ready")
                     else "blocked"
                 )
-                audit_target_command = (
-                    "cd /mnt/raid0/llm/epyc-orchestrator && "
-                    f"{DEFAULT_A9_AUDIT_TARGET_COLLECTION_SCRIPT.relative_to(ORCH_ROOT)}"
+                audit_target_command = _repo_cd(
+                    CANONICAL_ORCH_DIR,
+                    f"{DEFAULT_A9_AUDIT_TARGET_COLLECTION_SCRIPT.relative_to(ORCH_ROOT)}",
                 )
             else:
                 audit_target_action_status = "active"

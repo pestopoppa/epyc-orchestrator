@@ -73,7 +73,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -90,14 +89,24 @@ MIGRATION_PROBE_INFERENCE_ENV = "AUTOPILOT_MIGRATION_PROBE_INFERENCE"
 
 RUNNER_VERSION = "migration-probe-v1"
 
-# Placement-queue transport constants. These mirror the kwargs eval_tower's
-# eval fan-out already sets (request_priority=background + workload_class=eval_batch,
-# see eval_tower._eval_question) so a probe request rides the SAME background/
-# eval_batch placement path the placement state machine was built for (handoff
-# J1 finding F3) -- it is never a foreground /chat request.
-PLACEMENT_QUEUE_TRANSPORT = "placement_queue"
-PLACEMENT_REQUEST_PRIORITY = "background"
-PLACEMENT_WORKLOAD_CLASS = "eval_batch"
+try:
+    from scripts.autopilot.placement_runner_common import (
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
+except ImportError:  # pragma: no cover - bare-module import context
+    from placement_runner_common import (  # type: ignore[no-redef]
+        PLACEMENT_QUEUE_TRANSPORT,
+        PLACEMENT_REQUEST_PRIORITY,
+        PLACEMENT_WORKLOAD_CLASS,
+        append_jsonl as _append_jsonl,
+        env_flag_enabled as _env_flag_enabled,
+        transport_summary as _placement_transport_summary,
+    )
 
 # WP-4 reverse-migration guard defaults (mirror the handoff Phase 4 defaults).
 DEFAULT_COOLDOWN_MS = 2000
@@ -120,11 +129,6 @@ DEFAULT_REGISTRY = ORCH_ROOT / "orchestration" / "model_registry.yaml"
 SKIP_COOLDOWN = "cooldown"
 SKIP_SESSION_CAP = "session_cap"
 SKIP_STALE_WINDOW = "stale_window"
-
-
-def _env_flag_enabled(name: str) -> bool:
-    """True iff env var ``name`` is a truthy flag (matches actions._env_flag_enabled)."""
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -362,12 +366,7 @@ class MigrationProbePlan:
     inference_required: bool = True
 
     def transport_summary(self) -> dict[str, Any]:
-        return {
-            "transport": PLACEMENT_QUEUE_TRANSPORT,
-            "request_priority": PLACEMENT_REQUEST_PRIORITY,
-            "workload_class": PLACEMENT_WORKLOAD_CLASS,
-            "uses_chat_endpoint": False,
-        }
+        return _placement_transport_summary()
 
     def model_index(self) -> dict[str, Any]:
         """The model/quant identity results are keyed on (never role)."""
@@ -843,10 +842,6 @@ def execute_migration_probe(  # pragma: no cover - inference path
     return row
 
 
-def _append_jsonl(path: Path, row: dict[str, Any]) -> None:  # pragma: no cover
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
