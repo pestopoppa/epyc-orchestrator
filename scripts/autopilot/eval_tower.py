@@ -1942,10 +1942,33 @@ def _promotion_excluded_suites_from_health() -> tuple[set[str], dict[str, Any]]:
     }
 
 
+_MODEL_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+_MODEL_REGISTRY_CACHE: dict[tuple[str, int], Any] = {}
+_MODEL_REGISTRY_LOCK = threading.Lock()
+
+
+def _load_model_registry() -> Any:
+    """Parse model_registry.yaml, memoized on (path, st_mtime_ns) (B2-04).
+
+    Raises OSError/YAMLError like a direct read; callers keep their fallbacks.
+    Keying on mtime preserves hot-edit semantics.
+    """
+    path = _MODEL_REGISTRY_PATH
+    key = (str(path), path.stat().st_mtime_ns)
+    with _MODEL_REGISTRY_LOCK:
+        if key in _MODEL_REGISTRY_CACHE:
+            return _MODEL_REGISTRY_CACHE[key]
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=loader) or {}
+    with _MODEL_REGISTRY_LOCK:
+        _MODEL_REGISTRY_CACHE.clear()
+        _MODEL_REGISTRY_CACHE[key] = data
+    return data
+
+
 def _read_registry_timeout(category: str, key: str, fallback: int) -> int:
-    registry_path = Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
     try:
-        data = yaml.safe_load(registry_path.read_text()) or {}
+        data = _load_model_registry()
         timeouts = data.get("runtime_defaults", {}).get("timeouts", {})
         cat_data = timeouts.get(category, {})
         return int(cat_data.get(key, timeouts.get("default", fallback)))
@@ -2394,9 +2417,8 @@ def _eval_batch_placement_mode(question: Mapping[str, Any]) -> str:
 
 def _eval_server_mode() -> dict[str, dict[str, Any]]:
     """Lean serving declarations used to collapse roles onto physical lanes."""
-    path = Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = _load_model_registry()
     except (OSError, ValueError, TypeError, yaml.YAMLError):
         return {}
     mode = raw.get("server_mode") if isinstance(raw, dict) else None
@@ -2871,7 +2893,10 @@ def _eval_resource_lane(
         units = 1
         device = "cpu-native-batch"
     else:
-        capacity = _eval_concurrency([physical_role])
+        # B2-05: the live probe is discarded whenever a full-shape geometry
+        # exists (capacity is overwritten with native_group_capacity below).
+        has_full_shape = isinstance(by_shape, dict) and int(by_shape.get("full", 0) or 0) > 0
+        capacity = 1 if has_full_shape else _eval_concurrency([physical_role])
         units = 1
         device = "cpu-placement"
 
@@ -6655,8 +6680,7 @@ class EvalTower:
         # A row with no disposition is treated as `scored` — the pre-existing
         # `error` check below still excludes it if it errored, so an old row
         # keeps exactly its previous accounting.
-        def _disposition_of(row: Any) -> str:
-            return str(getattr(row, "disposition", "") or DISPOSITION_SCORED)
+        _disposition_of = _row_disposition
 
         # ── ETR-1 quality-denominator policy (operator ruling 2026-09-23) ──
         # Agent/config-caused failures (`task_failed`: an error that is
@@ -6843,7 +6867,7 @@ class EvalTower:
         for r in results:
             if r.tokens_generated > 0 and r.elapsed_s > 0 and not r.error:
                 speeds.append(r.tokens_generated / r.elapsed_s)
-        median_request_speed = sorted(speeds)[len(speeds) // 2] if speeds else 0.0
+        median_request_speed = _upper_median(speeds)
         total_tokens_generated = sum(r.tokens_generated for r in results if not r.error)
         eval_wall_s = max((r.eval_wall_s for r in results), default=0.0)
         sum_request_elapsed_s = sum(r.elapsed_s for r in results if r.elapsed_s > 0)
