@@ -510,6 +510,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # hand-offs (src/repl_environment/routing.py:303-319), and consult events as their own
     # EventTypes. Default OFF in test and prod; off = zero-overhead no-op.
     FeatureSpec("rtg_ask_telemetry", False, False, "RTG_ASK_TELEMETRY", "RTG-ASK-TELEMETRY: log per-episode generation_monitor avg/current entropy at the ask point, model-initiated escalate() hand-offs, and consult events as their own progress-log event types (default off)"),
+    # TOC-SUPERSEDE-REPL-LOG (2026-12-01): record per-turn REPL tool calls and tool-output text
+    # (plus sha256 + char/byte lengths) in the existing trajectory artifact sink so
+    # scripts/analysis/toc_supersede_replay.py can replay the orchestrator REPL class.
+    # Default OFF in test and prod; off = zero overhead and byte-identical trajectory schema.
+    FeatureSpec("toc_supersede_repl_log", False, False, "TOC_SUPERSEDE_REPL_LOG", "TOC-SUPERSEDE-REPL-LOG: record per-turn REPL tool calls and tool-output text (with sha256 + char/byte lengths) in the existing trajectory artifact sink in toc_supersede_replay.py-compatible form (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1091,6 +1096,7 @@ class Features:
     special_token_defang: bool = False  # ORCH-SPECIAL-TOKEN-DEFANG-1: dynamic llama-server /props + /tokenize control-token defanger for untrusted tool outputs (default off)
     prefix_len_router: bool = False  # RTG-W27-PREFIX-LEN-ROUTER: pre-call fit check + ordered fallback + SMG prefix-hash cache-affinity routing (default off)
     rtg_ask_telemetry: bool = False  # RTG-ASK-TELEMETRY: log ask-point entropy, model-initiated escalate() hand-offs, and consult events into progress log (default off)
+    toc_supersede_repl_log: bool = False  # TOC-SUPERSEDE-REPL-LOG: record per-turn REPL tool calls and tool-output text (sha256 + length) in trajectory sink (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

@@ -500,6 +500,8 @@ class _ContextMixin:
         _ok = True
         _result: Any = None
         _steps = getattr(self, "_step_events", None)
+        _supersede_log = getattr(self, "_supersede_tool_log", None)
+        _supersede_before = len(_supersede_log) if _supersede_log is not None else 0
         if _steps is not None:  # HIL-13a, default off
             _steps.enter()
         try:
@@ -564,6 +566,22 @@ class _ContextMixin:
                     _dep.observe(
                         tool_name, kwargs, getattr(_result, "output", _result),
                         ok=bool(getattr(_result, "ok", _ok)),
+                    )
+                except Exception:  # telemetry must never fail a tool call
+                    pass
+            if _supersede_log is not None and len(_supersede_log) == _supersede_before:
+                # TOC-SUPERSEDE-REPL-LOG: capture registry/TOOL/CALL invocations that
+                # did not already record through ExplorationLog.add_event().
+                try:
+                    from src.repl_environment.types import record_supersede_tool_call
+
+                    _s_ok = _ok
+                    _s_res = _result
+                    if hasattr(_result, "ok") and hasattr(_result, "output"):
+                        _s_ok = bool(getattr(_result, "ok", _ok))
+                        _s_res = getattr(_result, "output", _result)
+                    record_supersede_tool_call(
+                        _supersede_log, tool_name, kwargs, _s_res, is_error=not _s_ok,
                     )
                 except Exception:  # telemetry must never fail a tool call
                     pass

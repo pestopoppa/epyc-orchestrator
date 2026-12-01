@@ -109,6 +109,8 @@ class ExplorationLog:
     dependency_log: Any = None
     # HIL-13a: optional step-event recorder (src/trace/step_events.py). None == off.
     step_events: Any = None
+    # TOC-SUPERSEDE-REPL-LOG: optional per-call tool-output capture list. None == off (zero overhead).
+    supersede_log: list[dict[str, Any]] | None = None
 
     def add_event(
         self,
@@ -143,6 +145,8 @@ class ExplorationLog:
             self.dependency_log.observe(function, args, result, ok=(result != "refused"))
         if self.step_events is not None and not self.step_events.in_call():   # HIL-13a, default off
             self.step_events.observe_builtin(function, args, result)
+        if self.supersede_log is not None:  # TOC-SUPERSEDE-REPL-LOG, default off
+            record_supersede_tool_call(self.supersede_log, function, args, result)
 
     def get_strategy_summary(self) -> dict[str, Any]:
         """Get a summary of the exploration strategy used."""
@@ -192,6 +196,104 @@ class ExplorationLog:
         if counts.get("peek", 0) > 0:
             return "scan"  # Primarily used peek
         return "mixed"
+
+
+def _stringify_tool_result(result: Any) -> str:
+    """Convert a REPL tool result to deterministic UTF-8 text for supersession logging."""
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    if isinstance(result, list) and all(isinstance(x, str) for x in result):
+        return "\n".join(result)
+    try:
+        import json
+
+        return json.dumps(result, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:
+        return str(result)
+
+
+def _infer_tool_error(result: Any, is_error: bool | None = None) -> bool:
+    if is_error is not None:
+        return bool(is_error)
+    if result == "refused":
+        return True
+    if isinstance(result, str) and result.lstrip().startswith(("[ERROR", "[REGEX ERROR")):
+        return True
+    if isinstance(result, list) and result and isinstance(result[0], str) and result[0].lstrip().startswith(("[ERROR", "[REGEX ERROR")):
+        return True
+    if isinstance(result, dict) and result.get("success") is False:
+        return True
+    ok = getattr(result, "ok", None)
+    if ok is False:
+        return True
+    return False
+
+
+def _normalize_supersede_args(args: dict[str, Any] | None) -> dict[str, Any]:
+    """Canonicalize file paths relative to active task_root so Read/Edit/Bash match."""
+    if not isinstance(args, dict):
+        return {}
+    out = dict(args)
+    try:
+        import os
+        from src.repl_environment.task_root import get_task_root, request_scope, task_root_active
+
+        scope = request_scope()
+        root: str | None = None
+        if scope is not None:
+            root = os.path.realpath(str(scope.root))
+        elif task_root_active():
+            root = os.path.realpath(str(get_task_root()))
+        if root:
+            for key in ("file_path", "path"):
+                val = out.get(key)
+                if isinstance(val, str) and val and os.path.isabs(val):
+                    real = os.path.realpath(val)
+                    try:
+                        if os.path.commonpath((root, real)) == root:
+                            rel = os.path.relpath(real, root)
+                            out[key] = rel
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    return out
+
+
+def record_supersede_tool_call(
+    log_sink: list[dict[str, Any]],
+    function: str,
+    args: dict[str, Any] | None,
+    result: Any,
+    *,
+    is_error: bool | None = None,
+) -> dict[str, Any]:
+    """Append a normalized REPL tool-call + output record for TOC-SUPERSEDE-REPL-LOG."""
+    import hashlib
+    import time
+
+    text = _stringify_tool_result(result)
+    try:
+        from src.repl_environment.redaction import redact_if_enabled
+
+        text = redact_if_enabled(text)
+    except Exception:
+        pass
+    raw_bytes = text.encode("utf-8", "replace")
+    entry: dict[str, Any] = {
+        "function": str(function or ""),
+        "args": _normalize_supersede_args(args),
+        "output_text": text,
+        "output_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "output_chars": len(text),
+        "output_bytes": len(raw_bytes),
+        "is_error": _infer_tool_error(result, is_error),
+        "timestamp": time.time(),
+    }
+    log_sink.append(entry)
+    return entry
 
 
 @dataclass

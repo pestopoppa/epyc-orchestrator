@@ -184,6 +184,9 @@ class OrchestratorState(TypedDict, total=False):
     history_invalid_reason: str
     history_token_count_source: str
     history_log_write_wall_s: float
+    history_frozen_segments: list[dict[str, Any]]
+    history_frozen_cursor: int
+    history_prose_frozen_irc: list[dict[str, Any]]
     compaction_quality_monitor: dict[str, int] | None
 
     # --- Two-level condensation (CF Phase 1) ---

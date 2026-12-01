@@ -161,6 +161,9 @@ class TaskState:
     history_digest_catalog: str = ""  # CTE-CFAB-A8 digest catalog text (frozen at the last boundary)
     history_digest_stats: dict[str, Any] = field(default_factory=dict)
     history_unfolded: list[int] = field(default_factory=list)  # turn ids the agent unfolded (pinned in the compressor arm)
+    history_frozen_segments: list[dict[str, Any]] = field(default_factory=list)  # TOC-CMP-ARM-PROSE-FROZEN append-only segment index
+    history_frozen_cursor: int = 0  # char offset in session.verbatim.md covered by history_frozen_segments
+    history_prose_frozen_irc: list[dict[str, Any]] = field(default_factory=list)  # IRC 10%-ratio calibration telemetry per closed prose segment
 
     # Session scratchpad (model-extracted semantic insights)
     scratchpad_entries: list[Any] = field(default_factory=list)

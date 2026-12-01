@@ -62,9 +62,19 @@ log = logging.getLogger(__name__)
 
 SCHEMA = "epyc.orchestrator.trajectory_event.v1"
 DIR_ENV = "ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR"
+MAX_SUPERSEDE_OUTPUT_CHARS_ENV = "ORCHESTRATOR_TOC_SUPERSEDE_MAX_OUTPUT_CHARS"
+DEFAULT_MAX_SUPERSEDE_OUTPUT_CHARS = 65536
 TERMINAL_STATES = ("finished", "context-exhausted", "turn-exhausted", "killed")
 # Exploration tools that fetch evidence (retrieval); every other recorded tool call is execution.
 RETRIEVAL_TOOLS = frozenset({"peek", "grep", "list_dir", "file_info", "read_file", "file_read"})
+_SUPERSEDE_READ_TOOLS = frozenset({"peek", "read_file", "file_read", "outline_file", "file_info"})
+_SUPERSEDE_EDIT_TOOLS = frozenset({
+    "file_write_safe", "write_file", "edit_file", "patch_file", "apply_patch",
+    "str_replace", "multi_edit", "prepare_patch",
+})
+_SUPERSEDE_SHELL_TOOLS = frozenset({"run_shell", "bash", "shell", "exec_shell"})
+_SUPERSEDE_GREP_TOOLS = frozenset({"grep", "code_search", "search_code", "search_files", "archive_search"})
+_SUPERSEDE_GLOB_TOOLS = frozenset({"list_dir", "glob", "find_files"})
 _FOLLOW_RE = re.compile(r"\b(peek|grep)\s*\([^)]*?file_path\s*=\s*['\"]([^'\"]+)['\"]")
 _SPILL_MARKER = "chars truncated; exact"
 _REASON_CHARS = 80
@@ -86,9 +96,164 @@ def enabled() -> bool:
             return False
         from src.features import features
 
-        return bool(features().trajectory_artifact)
+        flags = features()
+        return bool(flags.trajectory_artifact or flags.toc_supersede_repl_log)
     except Exception:
         return False
+
+
+def supersede_log_enabled() -> bool:
+    """TOC-SUPERSEDE-REPL-LOG flag AND directory; False on any failure."""
+    try:
+        if not os.environ.get(DIR_ENV, "").strip():
+            return False
+        from src.features import features
+
+        return bool(features().toc_supersede_repl_log)
+    except Exception:
+        return False
+
+
+def _max_supersede_output_chars() -> int:
+    raw = os.environ.get(MAX_SUPERSEDE_OUTPUT_CHARS_ENV, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_SUPERSEDE_OUTPUT_CHARS
+
+
+def map_repl_call_for_supersede(
+    call: Mapping[str, Any],
+    *,
+    max_output_chars: int | None = None,
+) -> dict[str, Any]:
+    """Normalize a REPL tool-call record into the schema expected by toc_supersede_replay.py."""
+    fn = str(call.get("function") or call.get("tool") or "").strip()
+    raw_args = call.get("args")
+    args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+    text = str(call.get("output_text") or "")
+    raw_bytes = text.encode("utf-8", "replace")
+    sha = str(call.get("output_sha256") or "")
+    if len(sha) != 64:
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+    out_chars = int(call.get("output_chars", len(text)))
+    out_bytes = int(call.get("output_bytes", len(raw_bytes)))
+    cap = _max_supersede_output_chars() if max_output_chars is None else int(max_output_chars)
+    if cap > 0 and len(text) > cap:
+        recorded_text = text[:cap]
+        truncated = True
+    else:
+        recorded_text = text
+        truncated = bool(call.get("output_truncated", False))
+
+    if fn in _SUPERSEDE_READ_TOOLS:
+        fp = str(args.get("file_path") or args.get("path") or ("__repl_context__" if fn == "peek" else ""))
+        cc_name = "Read"
+        cc_input: dict[str, Any] = {"file_path": fp}
+    elif fn in _SUPERSEDE_EDIT_TOOLS:
+        files = args.get("files")
+        fp = str(
+            args.get("file_path")
+            or args.get("path")
+            or (files[0] if isinstance(files, list) and files else "")
+        )
+        cc_name = "Edit"
+        cc_input = {"file_path": fp}
+    elif fn in _SUPERSEDE_SHELL_TOOLS:
+        cc_name = "Bash"
+        cc_input = {"command": str(args.get("cmd") or args.get("command") or "")}
+    elif fn == "run_python_code":
+        code_sha = str(args.get("code_sha256") or "")
+        cmd = f"python3 -c {code_sha}" if code_sha else f"python3 -c len:{args.get('code_len', 0)}"
+        cc_name = "Bash"
+        cc_input = {"command": cmd}
+    elif fn in _SUPERSEDE_GREP_TOOLS:
+        cc_name = "Grep"
+        cc_input = {str(k): str(v) for k, v in sorted(args.items()) if v is not None}
+    elif fn in _SUPERSEDE_GLOB_TOOLS:
+        cc_name = "Glob"
+        cc_input = {"path": str(args.get("path") or args.get("dir") or ".")}
+    else:
+        cc_name = fn or "unknown"
+        cc_input = {str(k): str(v)[:512] for k, v in sorted(args.items()) if v is not None}
+
+    return {
+        "tool": fn or "unknown",
+        "cc_name": cc_name,
+        "cc_input": cc_input,
+        "output_text": recorded_text,
+        "output_sha256": sha,
+        "output_chars": out_chars,
+        "output_bytes": out_bytes,
+        "output_truncated": truncated,
+        "is_error": bool(call.get("is_error", False)),
+    }
+
+
+def _emit_supersede_turn_events(
+    t: _Task,
+    *,
+    turn: int,
+    code: str,
+    supersede_calls: Sequence[Mapping[str, Any]],
+) -> None:
+    """Emit toc_supersede_replay.py-compatible assistant/user tool events for one REPL turn."""
+    ts_now = datetime.now(timezone.utc).isoformat()
+    mapped = [map_repl_call_for_supersede(c) for c in supersede_calls]
+    assistant_content: list[dict[str, Any]] = []
+    if code:
+        assistant_content.append({"type": "text", "text": code})
+    result_blocks: list[dict[str, Any]] = []
+    meta_blocks: list[dict[str, Any]] = []
+    base_seq = t.seq
+    for idx, mc in enumerate(mapped):
+        call_id = f"{t.task_id}:t{turn}:s{base_seq}:c{idx}"
+        assistant_content.append({
+            "type": "tool_use",
+            "id": call_id,
+            "name": mc["cc_name"],
+            "input": mc["cc_input"],
+        })
+        result_blocks.append({
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": mc["output_text"],
+            "is_error": mc["is_error"],
+        })
+        meta_blocks.append({
+            "tool_use_id": call_id,
+            "tool": mc["tool"],
+            "cc_name": mc["cc_name"],
+            "output_sha256": mc["output_sha256"],
+            "output_chars": mc["output_chars"],
+            "output_bytes": mc["output_bytes"],
+            "output_truncated": mc["output_truncated"],
+            "is_error": mc["is_error"],
+        })
+    if assistant_content:
+        _emit(t, "repl_tool_use", {
+            "type": "assistant",
+            "timestamp": ts_now,
+            "turn": turn,
+            "message": {
+                "id": f"{t.task_id}:t{turn}:s{base_seq}",
+                "content": assistant_content,
+            },
+        })
+    if result_blocks:
+        _emit(t, "repl_tool_result", {
+            "type": "user",
+            "timestamp": ts_now,
+            "turn": turn,
+            "tool_results_meta": meta_blocks,
+            "message": {
+                "content": result_blocks,
+            },
+        })
 
 
 class _Task:
@@ -217,7 +382,8 @@ def note_call(state: Any, *, role: Any, prompt: str, meta: Mapping[str, Any] | N
 
 def note_turn(state: Any, *, role: Any, code: str = "", output: str = "", error: str | None = None,
               is_final: bool = False, tool_calls: Sequence[str] | None = None,
-              log_events: Sequence[Mapping[str, str]] | None = None, blocked: bool = False) -> None:
+              log_events: Sequence[Mapping[str, str]] | None = None, blocked: bool = False,
+              supersede_calls: Sequence[Mapping[str, Any]] | None = None) -> None:
     """The turn ended: write its event (merging the stashed call counts)."""
     try:
         if not enabled():
@@ -259,7 +425,8 @@ def note_turn(state: Any, *, role: Any, code: str = "", output: str = "", error:
                 "shell_compaction_seen": t.shell_compaction_seen,
             }
             from src.features import features
-            if features().context_arm_ab is True:
+            flags = features()
+            if flags.context_arm_ab is True:
                 log_paths = set(getattr(state, "context_file_paths", []))
                 if getattr(state, "history_log_path", ""):
                     log_paths.add(state.history_log_path)
@@ -276,6 +443,13 @@ def note_turn(state: Any, *, role: Any, code: str = "", output: str = "", error:
                     "turn_wall_s": max(0.0, time.monotonic() - started) if started else None,
                     "probe_literals_present": pend.get("probe_literals_present")})
             _emit(t, "turn", body)
+            if flags.toc_supersede_repl_log is True:
+                _emit_supersede_turn_events(
+                    t,
+                    turn=turn,
+                    code=code or "",
+                    supersede_calls=supersede_calls or (),
+                )
     except Exception:
         log.debug("trajectory note_turn failed", exc_info=True)
 
@@ -399,8 +573,18 @@ def note_context_boundary(state: Any, *, before: int, after: int, summary_tokens
                 # following rendered-history observation establishes a new baseline.
                 t.last_history_sha = None
                 t.last_history_len = 0
-                _emit(t, "boundary", {"turn": state.turns, "history_tokens_before": before,
-                    "history_tokens_after": after, "summary_tokens": summary_tokens, "wall_s": wall_s})
+                body: dict[str, Any] = {
+                    "turn": state.turns,
+                    "history_tokens_before": before,
+                    "history_tokens_after": after,
+                    "summary_tokens": summary_tokens,
+                    "wall_s": wall_s,
+                }
+                from src.features import features
+                if features().toc_supersede_repl_log is True:
+                    body["type"] = "system"
+                    body["subtype"] = "compact_boundary"
+                _emit(t, "boundary", body)
     except Exception:
         log.debug("trajectory boundary failed", exc_info=True)
 

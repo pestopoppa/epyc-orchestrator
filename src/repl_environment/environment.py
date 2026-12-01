@@ -281,6 +281,11 @@ class REPLEnvironment(
 
             self._dependency_log = DependencyLog(str(self._session_id), sink=trace_store_sink())
             self._exploration_log.dependency_log = self._dependency_log
+        # TOC-SUPERSEDE-REPL-LOG: per-turn tool-call + tool-output capture (default OFF; None == zero overhead).
+        self._supersede_tool_log: list[dict[str, Any]] | None = None
+        if getattr(self._features, "toc_supersede_repl_log", False):
+            self._supersede_tool_log = []
+            self._exploration_log.supersede_log = self._supersede_tool_log
         # HIL-13a: step-level tool events for the L2 scan (default OFF; nothing is constructed when off).
         self._step_events = None
         self._replay_recorder = None
@@ -1778,8 +1783,6 @@ class REPLEnvironment(
     def execute(self, code: str) -> ExecutionResult:
         """Execute model code. Refuses re-entrant calls: a nested ``execute`` would
         reset the outer call's SIGALRM deadline (``signal.alarm(0)`` in its ``finally``)."""
-        import time as _time
-
         if getattr(self, "_in_execute", False):
             return ExecutionResult(
                 output="",

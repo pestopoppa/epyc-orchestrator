@@ -510,6 +510,13 @@ def test_persistence_floor_keeps_only_the_common_tail(case, monkeypatch):
 
 
 def test_unimplemented_v2_arm_is_refused_with_reason(case, monkeypatch):
+    # TOC-CMP-ARM-PROSE-FROZEN: prose_only_frozen_append is now implemented and accepted.
     monkeypatch.setenv('ORCHESTRATOR_CONTEXT_ARM', 'prose_only_frozen_append')
+    assert ab.settings()[0] == 'prose_only_frozen_append'
+    assert 'prose_only_frozen_append' in ab.ARMS
+    assert 'prose_only_frozen_append' not in ab.UNIMPLEMENTED_ARMS
+    # Any future arm placed in UNIMPLEMENTED_ARMS is still refused with a named reason.
+    monkeypatch.setattr(ab, 'UNIMPLEMENTED_ARMS', frozenset({'future_unimplemented_arm'}))
+    monkeypatch.setenv('ORCHESTRATOR_CONTEXT_ARM', 'future_unimplemented_arm')
     with pytest.raises(ValueError, match='not implemented yet'):
         ab.settings()

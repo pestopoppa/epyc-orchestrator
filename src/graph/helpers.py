@@ -1280,6 +1280,42 @@ def _trajectory_log_events(deps: Any, baseline: int) -> list[dict[str, str]]:
         return []
 
 
+def _prepare_supersede_baseline(deps: Any) -> int | None:
+    """TOC-SUPERSEDE-REPL-LOG: attach per-call capture when flag is ON; None when OFF."""
+    try:
+        from src.features import features as _get_features
+
+        if _get_features().toc_supersede_repl_log is not True:
+            return None
+        repl = getattr(deps, "repl", None)
+        if repl is None:
+            return None
+        log_list = getattr(repl, "_supersede_tool_log", None)
+        if log_list is None:
+            log_list = []
+            repl._supersede_tool_log = log_list
+        elog = repl.get_exploration_log() if callable(getattr(repl, "get_exploration_log", None)) else None
+        if elog is not None and getattr(elog, "supersede_log", None) is None:
+            elog.supersede_log = log_list
+        return len(log_list)
+    except Exception:
+        return None
+
+
+def _trajectory_supersede_calls(deps: Any, baseline: int | None) -> list[dict[str, Any]] | None:
+    """TOC-SUPERSEDE-REPL-LOG: return captured tool calls since baseline, or None when OFF."""
+    if baseline is None:
+        return None
+    try:
+        repl = getattr(deps, "repl", None)
+        log_list = getattr(repl, "_supersede_tool_log", None)
+        if not isinstance(log_list, list):
+            return []
+        return [dict(item) for item in log_list[baseline:]]
+    except Exception:
+        return []
+
+
 def _trajectory_note_rendered_history(state: Any, block: str) -> None:
     """TOC-WRITER-HOOKS-1: report the rendered session-log block (history-rewrite producer)."""
     try:
@@ -2272,6 +2308,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             _exploration_baseline = len(elog.events)
     except Exception:
         pass
+    _supersede_baseline = _prepare_supersede_baseline(deps)
 
     # Emit before execution so REPL timeout/exception paths retain the model turn.
     # Post-execution nudge branch is not observed yet and remains explicitly unknown.
@@ -2397,6 +2434,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             state, role=str(role), code=code, error=result.error, nudge=nudge,
             trajectory_tool_calls=_trajectory_tool_calls(deps, _exploration_baseline),
             trajectory_log_events=_trajectory_log_events(deps, _exploration_baseline),
+            trajectory_supersede_calls=_trajectory_supersede_calls(deps, _supersede_baseline),
             **_verbatim_result,
         )
         return "", None, False, {"_nudge": nudge}
@@ -2426,6 +2464,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             state, role=str(role), code=code, nudge=nudge,
             tool_calls=_get_exploration_tool_calls(deps, _exploration_baseline),
             trajectory_log_events=_trajectory_log_events(deps, _exploration_baseline),
+            trajectory_supersede_calls=_trajectory_supersede_calls(deps, _supersede_baseline),
             **_verbatim_result,
         )
         return "", None, False, {"_nudge": nudge}
@@ -2472,6 +2511,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
                 state, role=str(role), code=code, nudge=nudge,
                 trajectory_tool_calls=_trajectory_tool_calls(deps, _exploration_baseline),
                 trajectory_log_events=_trajectory_log_events(deps, _exploration_baseline),
+                trajectory_supersede_calls=_trajectory_supersede_calls(deps, _supersede_baseline),
                 **_verbatim_result,
             )
             return "", None, False, {"_nudge": nudge}
@@ -2502,6 +2542,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         is_final=result.is_final,
         tool_calls=_get_exploration_tool_calls(deps, _exploration_baseline),
         trajectory_log_events=_trajectory_log_events(deps, _exploration_baseline),
+        trajectory_supersede_calls=_trajectory_supersede_calls(deps, _supersede_baseline),
         **_verbatim_result,
     )
     if result.error and not result.is_final:

@@ -57,6 +57,7 @@ def _record_session_turn(
     tool_calls: list[str] | None = None,
     trajectory_tool_calls: list[str] | None = None,
     trajectory_log_events: list[dict[str, str]] | None = None,
+    trajectory_supersede_calls: list[dict] | None = None,
     verbatim_output: str | None = None,
     verbatim_error: str | None = None,
 ) -> None:
@@ -107,6 +108,7 @@ def _record_session_turn(
             is_final=is_final,
             tool_calls=tool_calls if trajectory_tool_calls is None else trajectory_tool_calls,
             log_events=trajectory_log_events, blocked=blocked,
+            supersede_calls=trajectory_supersede_calls,
         )
     except Exception:
         pass
@@ -114,7 +116,14 @@ def _record_session_turn(
     if _get_features().session_log_verbatim is True:
         from src.graph.context_arm_ab import record_turn
         try:
-            record_turn(state, role=role, code=code, output=observed_output, error=observed_error)
+            record_turn(
+                state,
+                role=role,
+                code=code,
+                output=observed_output,
+                error=observed_error,
+                tool_calls=tool_calls if trajectory_tool_calls is None else trajectory_tool_calls,
+            )
         except Exception as exc:
             state.history_valid = False
             state.history_invalid_reason = type(exc).__name__

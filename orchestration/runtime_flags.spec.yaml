@@ -200,6 +200,7 @@ flags:
   thinking_budget_headroom: baseline
   thinking_roles_chat_lane: baseline
   timeout_contention_class: baseline
+  toc_supersede_repl_log: baseline
   tool_call_arg_leak_guard: baseline
   tool_call_parse_error_retry: baseline
   tool_denial_names_allowed: baseline

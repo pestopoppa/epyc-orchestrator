@@ -354,6 +354,10 @@ class _ExternalAccessMixin:
                 output = output[:8000] + "\n[... truncated at 8000 chars]"
 
             self._exploration_log.add_event("run_shell", {"cmd": cmd}, output)
+            if self._exploration_log.supersede_log is not None and self._exploration_log.supersede_log:
+                self._exploration_log.supersede_log[-1]["exit_code"] = result.returncode
+                if result.returncode != 0:
+                    self._exploration_log.supersede_log[-1]["is_error"] = True
             return output
 
         except subprocess.TimeoutExpired:
@@ -521,6 +525,16 @@ class _ExternalAccessMixin:
                 {"code_len": len(code), "has_stdin": bool(stdin_data)},
                 output,
             )
+            if self._exploration_log.supersede_log is not None and self._exploration_log.supersede_log:
+                import hashlib
+
+                last_rec = self._exploration_log.supersede_log[-1]
+                last_rec["exit_code"] = result.returncode
+                last_rec["args"]["code_sha256"] = hashlib.sha256(
+                    code.encode("utf-8", "replace")
+                ).hexdigest()
+                if result.returncode != 0:
+                    last_rec["is_error"] = True
             return output
 
         except subprocess.TimeoutExpired:
