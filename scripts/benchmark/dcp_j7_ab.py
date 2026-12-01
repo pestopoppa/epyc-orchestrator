@@ -27,6 +27,31 @@ RESULTS_ROOT = ORCH / "benchmarks" / "results" / "runs" / "dcp_j7"
 MIN_ROWS_PER_ARM = 3
 MIN_LATENCY_IMPROVEMENT = 0.10
 
+_REACTIVE_SEARCH_READ_TOOLS: frozenset[str] = frozenset({
+    "code_search",
+    "doc_search",
+    "grep",
+    "peek",
+    "peek_grep",
+    "read_file",
+    "open",
+    "list_dir",
+    "list_files",
+    "file_info",
+    "outline_file",
+    "search_files",
+    "find_files",
+    "workspace_scan",
+    "read_json",
+})
+
+_SEED_DISCOVERY_TOOL_MARKERS: frozenset[str] = frozenset({
+    "_dcp_seed_discovery",
+    "dcp_seed_discovery",
+    "_dcp_prior_decisions",
+    "_dcp_seed_telemetry",
+})
+
 PROMPTS: list[dict[str, str]] = [
     {
         "id": "trace_callers",
@@ -125,6 +150,29 @@ def _chat(
     return data, elapsed, status
 
 
+def _count_reactive_search_read_calls(
+    tools: list[Any],
+    diagnostics: dict[str, Any],
+) -> int:
+    """Count reactive search/read calls separately, excluding DCP seed discovery."""
+    diag_count = diagnostics.get("reactive_search_read_calls")
+    if diag_count is not None:
+        return int(diag_count)
+    count = 0
+    for item in tools:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = str(item.get("tool_name") or item.get("name") or "")
+        else:
+            name = ""
+        if not name or name in _SEED_DISCOVERY_TOOL_MARKERS or name.startswith("_dcp_"):
+            continue
+        if name in _REACTIVE_SEARCH_READ_TOOLS:
+            count += 1
+    return count
+
+
 def _summarize_response(data: dict[str, Any], elapsed_s: float, status: int) -> dict[str, Any]:
     events = data.get("delegation_events") or []
     diagnostics = data.get("delegation_diagnostics") or {}
@@ -156,6 +204,17 @@ def _summarize_response(data: dict[str, Any], elapsed_s: float, status: int) -> 
         "delegation_inference_hops": diagnostics.get("delegation_inference_hops"),
         "delegation_event_tokens": sum(event_tokens),
         "delegation_event_prompt_ms": round(sum(event_prompt_ms), 3),
+        "dcp_seed_status": diagnostics.get("dcp_seed_status"),
+        "dcp_seed_duration_ms": diagnostics.get("dcp_seed_duration_ms"),
+        "dcp_assembly_ms": diagnostics.get("dcp_assembly_ms"),
+        "dcp_render_ms": diagnostics.get("dcp_render_ms"),
+        "dcp_total_ms": diagnostics.get("dcp_total_ms"),
+        "dcp_seed_tokens": diagnostics.get("dcp_seed_tokens"),
+        "dcp_seed_files_count": diagnostics.get("dcp_seed_files_count"),
+        "dcp_seed_discovery_calls": diagnostics.get("dcp_seed_discovery_calls"),
+        "reactive_search_read_calls": _count_reactive_search_read_calls(tools, diagnostics),
+        "top_up_count": None,
+        "top_up_observable": False,
         "quality_score": data.get("quality_score"),
         "quality_pass": data.get("quality_pass"),
         "error_code": data.get("error_code"),
@@ -190,6 +249,17 @@ def _stub_row(block: int, arm: str, prompt: dict[str, str]) -> dict[str, Any]:
             "delegation_inference_hops": 0,
             "delegation_event_tokens": 0,
             "delegation_event_prompt_ms": 0.0,
+            "dcp_seed_status": "succeeded" if arm == "on" else "disabled",
+            "dcp_seed_duration_ms": 0.0,
+            "dcp_assembly_ms": 0.0,
+            "dcp_render_ms": 0.0,
+            "dcp_total_ms": 0.0,
+            "dcp_seed_tokens": 0,
+            "dcp_seed_files_count": 0,
+            "dcp_seed_discovery_calls": 0,
+            "reactive_search_read_calls": 0,
+            "top_up_count": None,
+            "top_up_observable": False,
             "quality_score": None,
             "quality_pass": None,
             "error_code": None,

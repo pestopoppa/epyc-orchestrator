@@ -83,6 +83,49 @@ def _delegation_diagnostics(
         "avg_prompt_ms": avg_prompt_ms,
         "avg_gen_ms": avg_gen_ms,
     }
+    dcp_seed = delegation_stats.get("dcp_seed")
+    dcp_seed = dcp_seed if isinstance(dcp_seed, dict) else {}
+    diag["dcp_seed_status"] = str(
+        dcp_seed.get("dcp_seed_status")
+        or delegation_stats.get("dcp_seed_status")
+        or "disabled"
+    )
+    diag["dcp_seed_duration_ms"] = float(
+        dcp_seed.get("dcp_seed_duration_ms", delegation_stats.get("dcp_seed_duration_ms", 0.0))
+        or 0.0
+    )
+    diag["dcp_assembly_ms"] = float(
+        dcp_seed.get("dcp_assembly_ms", delegation_stats.get("dcp_assembly_ms", 0.0)) or 0.0
+    )
+    diag["dcp_render_ms"] = float(
+        dcp_seed.get("dcp_render_ms", delegation_stats.get("dcp_render_ms", 0.0)) or 0.0
+    )
+    diag["dcp_total_ms"] = float(
+        dcp_seed.get("dcp_total_ms", delegation_stats.get("dcp_total_ms", 0.0)) or 0.0
+    )
+    diag["dcp_seed_tokens"] = int(
+        dcp_seed.get("dcp_seed_tokens", delegation_stats.get("dcp_seed_tokens", 0)) or 0
+    )
+    diag["dcp_seed_files_count"] = int(
+        dcp_seed.get("dcp_seed_files_count", delegation_stats.get("dcp_seed_files_count", 0))
+        or 0
+    )
+    diag["dcp_seed_discovery_calls"] = int(
+        dcp_seed.get(
+            "dcp_seed_discovery_calls",
+            delegation_stats.get("dcp_seed_discovery_calls", 0),
+        )
+        or 0
+    )
+    diag["reactive_search_read_calls"] = int(
+        dcp_seed.get(
+            "reactive_search_read_calls",
+            delegation_stats.get("reactive_search_read_calls", 0),
+        )
+        or 0
+    )
+    diag["top_up_count"] = None
+    diag["top_up_observable"] = False
     prior_decisions = delegation_stats.get("dcp_prior_decisions")
     if isinstance(prior_decisions, dict) and prior_decisions:
         diag["prior_decisions_source"] = prior_decisions.get("prior_decisions_source")
@@ -165,6 +208,17 @@ def _execute_delegated(
                 "delegation_inference_hops": 0,
                 "avg_prompt_ms": None,
                 "avg_gen_ms": None,
+                "dcp_seed_status": "disabled",
+                "dcp_seed_duration_ms": 0.0,
+                "dcp_assembly_ms": 0.0,
+                "dcp_render_ms": 0.0,
+                "dcp_total_ms": 0.0,
+                "dcp_seed_tokens": 0,
+                "dcp_seed_files_count": 0,
+                "dcp_seed_discovery_calls": 0,
+                "reactive_search_read_calls": 0,
+                "top_up_count": None,
+                "top_up_observable": False,
             }
             return ChatResponse(
                 answer=f"[ERROR: Delegated inference timed out/cancelled before execution: {e}]",

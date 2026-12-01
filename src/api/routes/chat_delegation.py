@@ -263,6 +263,129 @@ def _run_architect_decision(
 
 
 
+_REACTIVE_SEARCH_READ_TOOLS: frozenset[str] = frozenset({
+    "code_search",
+    "doc_search",
+    "grep",
+    "peek",
+    "peek_grep",
+    "read_file",
+    "open",
+    "list_dir",
+    "list_files",
+    "file_info",
+    "outline_file",
+    "search_files",
+    "find_files",
+    "workspace_scan",
+    "read_json",
+})
+
+_DCP_SEED_STATUS_PRIORITY: dict[str, int] = {
+    "disabled": 0,
+    "empty": 1,
+    "failed": 2,
+    "succeeded": 3,
+}
+
+
+def _emit_dcp_seed_telemetry(
+    seed_telemetry_out: dict[str, Any] | None,
+    *,
+    status: str,
+    assembly_ms: float,
+    render_ms: float,
+    total_ms: float,
+    seed_tokens: int,
+    seed_files_count: int,
+) -> None:
+    """Populate request-scoped DCP-6 seed telemetry when a dict sink is provided."""
+    if not isinstance(seed_telemetry_out, dict):
+        return
+    asm_r = round(max(0.0, float(assembly_ms)), 3)
+    ren_r = round(max(0.0, float(render_ms)), 3)
+    tot_r = max(round(max(0.0, float(total_ms)), 3), round(asm_r + ren_r, 3))
+    seed_telemetry_out.update(
+        {
+            "dcp_seed_status": status,
+            "dcp_seed_duration_ms": tot_r,
+            "dcp_assembly_ms": asm_r,
+            "dcp_render_ms": ren_r,
+            "dcp_total_ms": tot_r,
+            "dcp_seed_tokens": int(max(0, seed_tokens)),
+            "dcp_seed_files_count": int(max(0, seed_files_count)),
+        }
+    )
+
+
+def _count_reactive_search_read_calls(deleg_repl: Any, *, post_seed_exp_idx: int) -> int:
+    """Count reactive search/read calls on `deleg_repl`, excluding pre-loop seed discovery."""
+    if deleg_repl is None:
+        return 0
+    invoked = list(getattr(deleg_repl, "_invoked_tools", None) or [])
+    exp_all = list(getattr(getattr(deleg_repl, "_exploration_log", None), "events", None) or [])
+    exp_events = exp_all[max(0, post_seed_exp_idx):]
+
+    invoked_sr = 0
+    invoked_read_file = 0
+    for inv in invoked:
+        name = getattr(inv, "tool_name", "") or ""
+        if name in _REACTIVE_SEARCH_READ_TOOLS:
+            invoked_sr += 1
+            if name == "read_file":
+                invoked_read_file += 1
+
+    exp_sr = 0
+    exp_read_file = 0
+    for ev in exp_events:
+        fn_name = getattr(ev, "function", "") or ""
+        if fn_name in _REACTIVE_SEARCH_READ_TOOLS:
+            exp_sr += 1
+            if fn_name == "read_file":
+                exp_read_file += 1
+
+    # `_read_session_file` logs `read_file` to `_invoked_tools` and optionally `_exploration_log`.
+    return invoked_sr + exp_sr - min(invoked_read_file, exp_read_file)
+
+
+def _accumulate_dcp_seed_stats(stats: dict[str, Any], seed_tele: dict[str, Any]) -> None:
+    """Merge per-specialist-loop DCP-6 seed telemetry into request-scoped `stats`."""
+    cur = stats.setdefault(
+        "dcp_seed",
+        {
+            "dcp_seed_status": "disabled",
+            "dcp_seed_duration_ms": 0.0,
+            "dcp_assembly_ms": 0.0,
+            "dcp_render_ms": 0.0,
+            "dcp_total_ms": 0.0,
+            "dcp_seed_tokens": 0,
+            "dcp_seed_files_count": 0,
+            "dcp_seed_discovery_calls": 0,
+            "reactive_search_read_calls": 0,
+            "top_up_count": None,
+            "top_up_observable": False,
+        },
+    )
+    incoming_status = str(seed_tele.get("dcp_seed_status") or "disabled")
+    cur_status = str(cur.get("dcp_seed_status") or "disabled")
+    if _DCP_SEED_STATUS_PRIORITY.get(incoming_status, -1) >= _DCP_SEED_STATUS_PRIORITY.get(cur_status, -1):
+        cur["dcp_seed_status"] = incoming_status
+    for ms_key in ("dcp_seed_duration_ms", "dcp_assembly_ms", "dcp_render_ms", "dcp_total_ms"):
+        cur[ms_key] = round(
+            float(cur.get(ms_key, 0.0) or 0.0) + float(seed_tele.get(ms_key, 0.0) or 0.0),
+            3,
+        )
+    for int_key in (
+        "dcp_seed_tokens",
+        "dcp_seed_files_count",
+        "dcp_seed_discovery_calls",
+        "reactive_search_read_calls",
+    ):
+        cur[int_key] = int(cur.get(int_key, 0) or 0) + int(seed_tele.get(int_key, 0) or 0)
+    cur["top_up_count"] = None
+    cur["top_up_observable"] = False
+
+
 def _maybe_dcp_seed_context(
     query: str,
     *,
@@ -273,6 +396,7 @@ def _maybe_dcp_seed_context(
     prior_decisions_budget: int = 400,
     prior_decisions_timeout_ms: float = 250.0,
     telemetry_out: dict[str, Any] | None = None,
+    seed_telemetry_out: dict[str, Any] | None = None,
 ) -> str:
     """DCP-4 (J7): advisory delegation context pre-assembly (flag-gated, default off).
 
@@ -283,18 +407,34 @@ def _maybe_dcp_seed_context(
     When both ``dcp_pre_assembly`` and ``dcp_colbert_prior_decisions`` are enabled
     (TOC-CMP-13), also retrieves bounded ColBERT KB prior decisions within the shared
     token budget and records structured telemetry in ``telemetry_out``.
+    When ``seed_telemetry_out`` is provided (DCP-6), records request-scoped assembly/render
+    timings, status (``disabled`` / ``empty`` / ``failed`` / ``succeeded``), tokens, and
+    file count without mutating shared worker primitives.
     Handoff: handoffs/active/delegation-context-preassembly.md (DCP-4).
     """
     from src.features import features as _get_features
 
     flags = _get_features()
     if not getattr(flags, "dcp_pre_assembly", False):
+        _emit_dcp_seed_telemetry(
+            seed_telemetry_out,
+            status="disabled",
+            assembly_ms=0.0,
+            render_ms=0.0,
+            total_ms=0.0,
+            seed_tokens=0,
+            seed_files_count=0,
+        )
         return base_ctx
 
     prior_decisions_enabled = bool(getattr(flags, "dcp_colbert_prior_decisions", False))
+    t_total_0 = time.monotonic()
+    assembly_ms = 0.0
+    render_ms = 0.0
     try:
         from pathlib import Path as _Path
 
+        from src.context_assembly import conservative_char_estimator
         from src.context_discovery import (
             assemble_delegation_bundle,
             assemble_prior_decisions_context,
@@ -314,8 +454,10 @@ def _maybe_dcp_seed_context(
                 return None
 
         prior_seed = ""
+        prior_tokens = 0
         code_budget = budget
         if prior_decisions_enabled:
+            t_pd_0 = time.monotonic()
             try:
                 pd_res = assemble_prior_decisions_context(
                     query,
@@ -325,7 +467,8 @@ def _maybe_dcp_seed_context(
                     neutralise_fn=neutralise_control_tokens,
                 )
                 prior_seed = pd_res.rendered
-                code_budget = max(0, int(budget) - pd_res.tokens)
+                prior_tokens = int(getattr(pd_res, "tokens", 0) or 0)
+                code_budget = max(0, int(budget) - prior_tokens)
                 meta = pd_res.telemetry_dict()
             except Exception as exc:  # noqa: BLE001 — fail closed on prior decisions
                 log.debug("DCP-13 prior decisions skipped: %s", exc)
@@ -336,6 +479,8 @@ def _maybe_dcp_seed_context(
                     "prior_decisions_ms": 0.0,
                     "prior_decisions_status": "error",
                 }
+            finally:
+                assembly_ms += (time.monotonic() - t_pd_0) * 1000.0
             if isinstance(telemetry_out, dict):
                 telemetry_out.update(meta)
             log.info(
@@ -347,16 +492,27 @@ def _maybe_dcp_seed_context(
                 meta["prior_decisions_status"],
             )
 
+        bundle = None
         seed = ""
         if code_budget > 0:
-            bundle = assemble_delegation_bundle(
-                query,
-                budget=code_budget,
-                code_search_fn=code_search_fn,
-                file_reader_fn=_file_reader_fn,
-            )
-            # CT-12.3c: the rendered bundle is raw repository file content.
-            seed = neutralise_control_tokens(render_bundle(bundle, file_reader_fn=_file_reader_fn))
+            t_asm_0 = time.monotonic()
+            try:
+                bundle = assemble_delegation_bundle(
+                    query,
+                    budget=code_budget,
+                    code_search_fn=code_search_fn,
+                    file_reader_fn=_file_reader_fn,
+                )
+            finally:
+                assembly_ms += (time.monotonic() - t_asm_0) * 1000.0
+            t_ren_0 = time.monotonic()
+            try:
+                # CT-12.3c: the rendered bundle is raw repository file content.
+                seed = neutralise_control_tokens(
+                    render_bundle(bundle, file_reader_fn=_file_reader_fn)
+                )
+            finally:
+                render_ms = (time.monotonic() - t_ren_0) * 1000.0
 
         combined_parts: list[str] = []
         if seed:
@@ -364,14 +520,49 @@ def _maybe_dcp_seed_context(
         if prior_seed:
             combined_parts.append(f"[DCP prior decisions]\n{prior_seed}")
         combined_seed = "\n\n".join(combined_parts)
+        total_ms = (time.monotonic() - t_total_0) * 1000.0
 
         if combined_seed:
+            seed_files_count = len(bundle.included()) if (bundle is not None and seed) else 0
+            code_tokens = bundle.total_tokens() if (bundle is not None and seed) else 0
+            seed_tokens = int(code_tokens) + (prior_tokens if prior_seed else 0)
+            if seed_tokens == 0:
+                seed_tokens = conservative_char_estimator(combined_seed)
+            _emit_dcp_seed_telemetry(
+                seed_telemetry_out,
+                status="succeeded",
+                assembly_ms=assembly_ms,
+                render_ms=render_ms,
+                total_ms=total_ms,
+                seed_tokens=seed_tokens,
+                seed_files_count=seed_files_count,
+            )
             return (
                 f"{base_ctx}\n\n[DCP pre-assembled context]\n{combined_seed}".strip()
                 if base_ctx
                 else combined_seed
             )
+
+        _emit_dcp_seed_telemetry(
+            seed_telemetry_out,
+            status="empty",
+            assembly_ms=assembly_ms,
+            render_ms=render_ms,
+            total_ms=total_ms,
+            seed_tokens=0,
+            seed_files_count=0,
+        )
     except Exception as e:  # noqa: BLE001 — advisory; never block delegation
+        total_ms = (time.monotonic() - t_total_0) * 1000.0
+        _emit_dcp_seed_telemetry(
+            seed_telemetry_out,
+            status="failed",
+            assembly_ms=assembly_ms,
+            render_ms=render_ms,
+            total_ms=total_ms,
+            seed_tokens=0,
+            seed_files_count=0,
+        )
         log.debug("DCP-4 pre-assembly skipped: %s", e)
     return base_ctx
 
@@ -442,6 +633,11 @@ def _run_specialist_loop(
     brief_for_specialist = _trim_block(brief, cfg.specialist_brief_chars)
     ctx_for_specialist = _trim_block(context, cfg.specialist_context_chars)
     specialist_started = time.perf_counter()
+    deleg_repl: Any = None
+    _dcp_prior_telemetry: dict[str, Any] = {}
+    _dcp_seed_telemetry: dict[str, Any] = {}
+    _post_seed_exp_events = 0
+    _seed_discovery_calls = 0
     try:
         deleg_repl = REPLEnvironment(
             context=(
@@ -479,12 +675,20 @@ def _run_specialist_loop(
         # DCP-4 (J7): advisory pre-assembled code bundle (flag-gated, default off).
         # No-op (returns corpus_ctx unchanged) when dcp_pre_assembly is off; otherwise seeds
         # the specialist with relevant code via the same ColGREP the REPL uses reactively.
-        _dcp_prior_telemetry: dict[str, Any] = {}
+        def _dcp_code_search(q: str, limit: int = 20):
+            nonlocal _seed_discovery_calls
+            _seed_discovery_calls += 1
+            return deleg_repl._code_search(q, limit=limit)  # noqa: SLF001
+
         corpus_ctx = _maybe_dcp_seed_context(
             q_for_specialist,
-            code_search_fn=lambda q, limit=20: deleg_repl._code_search(q, limit=limit),  # noqa: SLF001
+            code_search_fn=_dcp_code_search,
             base_ctx=corpus_ctx,
             telemetry_out=_dcp_prior_telemetry,
+            seed_telemetry_out=_dcp_seed_telemetry,
+        )
+        _post_seed_exp_events = len(
+            getattr(getattr(deleg_repl, "_exploration_log", None), "events", None) or []
         )
         if _dcp_prior_telemetry:
             phase_tool_timings.append(
@@ -763,6 +967,21 @@ def _run_specialist_loop(
     except Exception as e:
         report = f"[Delegation failed (unexpected): {e}]"
         return report, 0, tools_called, phase_tool_timings, timed_out, report_rescued, infer_meta_last, repl_turn_errors
+    finally:
+        if _dcp_seed_telemetry:
+            _dcp_seed_telemetry["reactive_search_read_calls"] = (
+                _count_reactive_search_read_calls(
+                    deleg_repl,
+                    post_seed_exp_idx=_post_seed_exp_events,
+                )
+            )
+            _dcp_seed_telemetry["dcp_seed_discovery_calls"] = _seed_discovery_calls
+            phase_tool_timings.append(
+                {
+                    "tool_name": "_dcp_seed_telemetry",
+                    "dcp_seed_telemetry": _dcp_seed_telemetry,
+                }
+            )
 
     return (
         report,
@@ -1200,6 +1419,12 @@ def _architect_delegated_answer_inner(
                 and isinstance(timing_entry.get("dcp_prior_decisions"), dict)
             ):
                 stats["dcp_prior_decisions"] = dict(timing_entry["dcp_prior_decisions"])
+            elif (
+                isinstance(timing_entry, dict)
+                and timing_entry.get("tool_name") == "_dcp_seed_telemetry"
+                and isinstance(timing_entry.get("dcp_seed_telemetry"), dict)
+            ):
+                _accumulate_dcp_seed_stats(stats, timing_entry["dcp_seed_telemetry"])
             else:
                 filtered_tool_timings.append(timing_entry)
         stats["tool_timings"].extend(filtered_tool_timings)
