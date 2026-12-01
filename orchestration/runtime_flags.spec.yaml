@@ -240,6 +240,7 @@ flags:
   typed_decisions_validate_first: baseline
   unified_streaming: baseline
   untrusted_tool_text: baseline
+  ure_uncertainty_escalation: baseline
   ure_uncertainty_shadow_log: baseline
   usage_root_capture: baseline
   user_modeling: baseline

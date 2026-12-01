@@ -660,6 +660,20 @@ def routing_meta(
             emit_uncertainty_shadow(meta, request_id=getattr(request, "session_id", None))
     except Exception:
         pass
+    try:
+        from src.features import features
+        if features().ure_uncertainty_escalation:
+            from src.routing.uncertainty_escalation import (
+                emit_uncertainty_escalation_shadow,
+            )
+            ure_rec = emit_uncertainty_escalation_shadow(
+                meta,
+                request_id=getattr(request, "session_id", None),
+            )
+            if ure_rec is not None:
+                meta["ure_escalation_shadow"] = ure_rec
+    except Exception:
+        pass
 
     # ── Vision capture ────────────────────────────────────────────────────
     # A request carrying image data must leave a DURABLE reference in the

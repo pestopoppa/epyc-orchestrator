@@ -299,6 +299,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("deep_research_mode", False, False, "DEEP_RESEARCH_MODE", "NIB2-45 MindDR Phase 1: three-agent research pipeline"),
     # intake-607 harness cluster (default-off; shadow/observe only)
     FeatureSpec("ure_uncertainty_shadow_log", False, False, "URE_UNCERTAINTY_SHADOW_LOG", "URE-1: shadow-log routing decision-uncertainty (J10); changes no routing behavior"),
+    FeatureSpec("ure_uncertainty_escalation", False, False, "URE_UNCERTAINTY_ESCALATION", "URE-1: calibrated uncertainty-quantified escalation signal (shadow telemetry only when on; default off)"),
     FeatureSpec("batch_edit_mode", False, False, "BATCH_EDIT_MODE", "BEP-1: coder emits one structured patch set after reasoning instead of interleaved REPL (J8)"),
     FeatureSpec("interleaved_edit_rider", False, False, "INTERLEAVED_EDIT_RIDER", "BEP-2 baseline: per-turn rider instructing coder/architect to apply interleaved file edits (vs answering in prose); experiment-only, default-off"),
     FeatureSpec("dcp_pre_assembly", False, False, "DCP_PRE_ASSEMBLY", "DCP-4 (J7): advisory delegation context pre-assembly — seed the specialist with a budget-bounded code bundle; reactive discovery stays on; default-off"),
@@ -992,6 +993,7 @@ class Features:
 
     # intake-607 harness cluster (default-off; shadow/observe only)
     ure_uncertainty_shadow_log: bool = False  # URE-1 (J10): shadow-log routing uncertainty; no behavior change
+    ure_uncertainty_escalation: bool = False  # URE-1: calibrated uncertainty-quantified escalation shadow telemetry (default off)
     batch_edit_mode: bool = False  # BEP-1 (J8): coder emits one structured patch set after reasoning
     interleaved_edit_rider: bool = False  # BEP-2 baseline: per-turn interleaved-edit rider (experiment-only)
     dcp_pre_assembly: bool = False  # DCP-4 (J7): advisory delegation context pre-assembly (seed bundle)

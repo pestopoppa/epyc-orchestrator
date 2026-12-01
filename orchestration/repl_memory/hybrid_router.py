@@ -266,6 +266,15 @@ class HybridRouter:
                 emit_uncertainty_shadow(self.last_decision_meta)
         except Exception:
             logger.debug("URE-1 uncertainty shadow hook failed", exc_info=True)
+        try:
+            from src.features import features as _features
+            if _features().ure_uncertainty_escalation:
+                from src.routing.uncertainty_escalation import assess_routing_uncertainty
+                self.last_decision_meta["ure_uncertainty"] = assess_routing_uncertainty(
+                    self.last_decision_meta
+                )
+        except Exception:
+            logger.debug("URE-1 uncertainty escalation shadow hook failed", exc_info=True)
 
     def _get_adaptive_graph_weight(self) -> float:
         """Compute adaptive blend weight based on episodic store size.
