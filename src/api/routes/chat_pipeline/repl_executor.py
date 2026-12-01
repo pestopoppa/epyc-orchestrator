@@ -705,6 +705,7 @@ async def _execute_repl_body(
         _render_schema_preamble,
         _validate_final_answer,
         _format_validation_failure_message,
+        select_provisional_answer,
     )
     _schema = (
         request.output_schema
@@ -771,6 +772,7 @@ async def _execute_repl_body(
     graph_result = None
     _schema_valid: bool | None = None
     _schema_invalid_reason: str | None = None
+    _provisional_telemetry: dict | None = None
     # Each schema retry re-enters the graph with task_state.turns reset to 0 (a fresh turn
     # budget), so graph_result.turns only counts the LAST attempt. Sum them for the reported
     # `turns` (INF-78 OAB-2 found retried calls undercounted).
@@ -781,6 +783,50 @@ async def _execute_repl_body(
         with request_budget_scope(request, routing):
             graph_result = await run_task(task_state, task_deps, start_role=initial_role)
         _turns_all_attempts += int(getattr(graph_result, "turns", 0) or 0)
+        if getattr(_get_features(), "provisional_answer", False) is True:
+            _prov_candidates = list(getattr(task_state, "provisional_answers", None) or [])
+            if not _prov_candidates:
+                _repl_prov = getattr(repl, "_provisional_answers", None)
+                if isinstance(_repl_prov, list):
+                    _prov_candidates = list(_repl_prov)
+                    task_state.provisional_answers = _prov_candidates
+            _ans_str = str(getattr(graph_result, "answer", "") or "")
+            _hit_max_turns = (
+                not _ans_str
+                or (
+                    not getattr(graph_result, "success", False)
+                    and _ans_str.startswith("[Max turns")
+                )
+            )
+            if _hit_max_turns:
+                _prov_sel = select_provisional_answer(
+                    _prov_candidates,
+                    output_schema=request.output_schema,
+                )
+                _provisional_telemetry = {
+                    "provisional_count": _prov_sel["provisional_count"],
+                    "provisional_rescued": _prov_sel["provisional_rescued"],
+                    "provisional_rejected_count": _prov_sel["provisional_rejected_count"],
+                }
+                task_state.artifacts["_provisional_telemetry"] = dict(_provisional_telemetry)
+                if _prov_sel["provisional_rescued"] and _prov_sel["answer"] is not None:
+                    log.info(
+                        "Provisional max-turns rescue: selected valid answer "
+                        "(count=%d, rejected=%d)",
+                        _prov_sel["provisional_count"],
+                        _prov_sel["provisional_rejected_count"],
+                    )
+                    graph_result.answer = _prov_sel["answer"]
+                    graph_result.success = True
+                elif _ans_str.startswith("[Max turns"):
+                    break
+            else:
+                _provisional_telemetry = {
+                    "provisional_count": len(_prov_candidates),
+                    "provisional_rescued": False,
+                    "provisional_rejected_count": 0,
+                }
+                task_state.artifacts["_provisional_telemetry"] = dict(_provisional_telemetry)
         if not _schema or not graph_result.answer:
             break
         _ok, _err, _ = _validate_final_answer(graph_result.answer, _schema)
@@ -916,6 +962,7 @@ async def _execute_repl_body(
                     answer=answer,
                     tokens_generated=primitives.total_tokens_generated,
                 ),
+                **(_provisional_telemetry if _provisional_telemetry is not None else {}),
             },
         )
         score_completed_task(
@@ -1157,6 +1204,7 @@ async def _execute_repl_body(
         web_research_results=web_research_results,
         # Scratchpad insights (Search-R1 Step 5)
         scratchpad_insights=scratchpad_insights,
+        provisional_telemetry=_provisional_telemetry,
         **finish_reason_fields(primitives),
         # INF-78 OAB-7: bundle pull accounting (None without a bundle)
         context_pulls=context_pulls,

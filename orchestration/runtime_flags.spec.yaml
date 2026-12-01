@@ -131,6 +131,7 @@ flags:
   process_reward_telemetry: baseline
   progress_aware_retry_cap: baseline
   prompt_stable_prefix: baseline
+  provisional_answer: baseline
   react_mode: baseline
   reasoning_length_alarm: baseline
   reasoning_runaway_retry: baseline

@@ -164,6 +164,8 @@ class OrchestratorState(TypedDict, total=False):
     # UFH14-B1 F2: wall-time forced-answer turn
     answer_force_at_s: float | None
     answer_forced_turns: int
+    # UFH14-B1e: non-terminal PROVISIONAL(answer) records
+    provisional_answers: list[dict[str, Any]]
     session_log_path: str
     session_summary_cache: str
     session_summary_turn: int

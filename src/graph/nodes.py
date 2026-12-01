@@ -64,6 +64,7 @@ from src.graph.helpers import (  # noqa: F401 — re-exported for backward compa
     _resolve_answer,
     _should_escalate,
     _should_retry,
+    _should_skip_last_output_rescue_at_max_turns,
     _should_think_harder,
     _timeout_skip,
 )
@@ -199,7 +200,11 @@ class FrontdoorNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (frontdoor): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)
@@ -322,7 +327,11 @@ class WorkerNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (worker): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)
@@ -426,7 +435,11 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (coder): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)
@@ -564,7 +577,11 @@ class CoderEscalationNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (coder_escalation): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)
@@ -674,7 +691,11 @@ class IngestNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (ingest): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)
@@ -780,7 +801,11 @@ class ArchitectNode(BaseNode[TaskState, TaskDeps, TaskResult]):
         state = ctx.state
 
         if state.turns >= state.max_turns:
-            rescued = _rescue_from_last_output(state.last_output)
+            rescued = (
+                None
+                if _should_skip_last_output_rescue_at_max_turns(state)
+                else _rescue_from_last_output(state.last_output)
+            )
             if rescued:
                 log.info("Max-turns rescue (architect): %r", rescued[:100])
                 return _make_end_result(ctx, rescued, True)

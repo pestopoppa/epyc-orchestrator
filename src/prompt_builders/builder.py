@@ -236,8 +236,17 @@ class PromptBuilder:
             return DEFAULT_ROOT_LM_TOOLS
 
         if self.config.style == PromptStyle.MINIMAL:
-            return COMPACT_ROOT_LM_TOOLS
-        return DEFAULT_ROOT_LM_TOOLS
+            tools_text = COMPACT_ROOT_LM_TOOLS
+        else:
+            tools_text = DEFAULT_ROOT_LM_TOOLS
+        from src.features import features as _get_features
+
+        if getattr(_get_features(), "provisional_answer", False) is True:
+            tools_text = (
+                tools_text
+                + "\n- `PROVISIONAL(answer)`: Save a non-terminal candidate answer (JSON/dict/value) without ending the loop; if max turns is reached without `FINAL()`, the last valid provisional answer is used."
+            )
+        return tools_text
 
     def _resolve_rules(self) -> str:
         """Resolve rules prompt text from file or default.

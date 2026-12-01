@@ -226,6 +226,9 @@ class REPLEnvironment(
 
         # Execution state
         self._final_answer: str | None = None
+        self._provisional_answers: list[dict[str, Any]] = []
+        self._provisional_seq: int = 0
+        self._provisional_turn: int = 0
         self._execution_count = 0
         self._turn_counter = 0
         self._session_id = task_id or uuid.uuid4().hex[:8]
@@ -615,6 +618,12 @@ class REPLEnvironment(
         from src.repl_environment.codemode_tools import install as _install_codemode_tools
 
         _install_codemode_tools(self, globals_dict)
+
+        # UFH14-B1e: flag-gated non-terminal PROVISIONAL(answer) primitive (default off)
+        from src.features import features as _get_features
+
+        if getattr(_get_features(), "provisional_answer", False) is True:
+            globals_dict["PROVISIONAL"] = self._provisional
 
         # Add script registry functions if available
         if self.script_registry is not None:
@@ -1324,6 +1333,8 @@ class REPLEnvironment(
             "summarize_chunks",
             "context_len",
         }
+        if "PROVISIONAL" in self._globals:
+            tool_functions.add("PROVISIONAL")
 
         # Count tool function calls using AST, so comments/strings do not
         # trigger false positives.

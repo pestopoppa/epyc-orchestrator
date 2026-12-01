@@ -82,6 +82,11 @@ class _StateMixin:
             context_line,
             f"artifacts: {artifact_keys if artifact_keys else '{}'}",
         ]
+        if getattr(self, "_provisional_answers", None):
+            from src.features import features as _get_features
+
+            if getattr(_get_features(), "provisional_answer", False) is True:
+                state_lines.append(f"provisional_answers: {len(self._provisional_answers)} recorded")
 
         # Show artifact previews
         for key, value in self.artifacts.items():
@@ -529,6 +534,7 @@ class _StateMixin:
             "code_log": self.get_code_log(),
             "code_log_metrics": self.code_log_metrics(),
             **({"handle_store": self._handle_store.snapshot()} if getattr(self, "_handle_store", None) is not None else {}),
+            **({"provisional_answers": list(self._provisional_answers), "provisional_seq": int(getattr(self, "_provisional_seq", 0))} if getattr(self, "_provisional_answers", None) else {}),
             "user_globals": user_globals,
             "pickled_globals": pickled_globals,
             "variable_lineage": variable_lineage,
@@ -593,6 +599,10 @@ class _StateMixin:
 
         # Restore findings buffer
         self._findings_buffer = checkpoint.get("findings_buffer", [])
+        self._provisional_answers = list(checkpoint.get("provisional_answers", []) or [])
+        self._provisional_seq = int(
+            checkpoint.get("provisional_seq", len(self._provisional_answers)) or 0
+        )
 
         # Restore research context if available
         if hasattr(self, "_research_context") and checkpoint.get("research_context"):
@@ -699,10 +709,17 @@ class _StateMixin:
             "findings_count": len(self._findings_buffer),
         }
 
+    def get_provisional_answers(self) -> list[dict[str, Any]]:
+        """Return recorded non-terminal PROVISIONAL(answer) entries in insertion order."""
+        return list(getattr(self, "_provisional_answers", []) or [])
+
     def reset(self) -> None:
         """Reset the REPL state (clear artifacts, keep context)."""
         self.artifacts.clear()
         self._final_answer = None
+        self._provisional_answers = []
+        self._provisional_seq = 0
+        self._provisional_turn = 0
         self._execution_count = 0
         self._exploration_calls = 0
         self._exploration_log = ExplorationLog()  # Reset exploration log

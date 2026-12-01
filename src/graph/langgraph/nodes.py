@@ -43,6 +43,7 @@ from src.graph.helpers import (
     _resolve_answer,
     _should_escalate,
     _should_retry,
+    _should_skip_last_output_rescue_at_max_turns,
     _should_think_harder,
 )
 from src.graph.langgraph.state import (
@@ -156,7 +157,11 @@ async def frontdoor_node(state: dict[str, Any], config: RunnableConfig) -> dict[
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)
@@ -253,7 +258,11 @@ async def worker_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)
@@ -342,7 +351,11 @@ async def coder_node(state: dict[str, Any], config: RunnableConfig) -> dict[str,
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)
@@ -462,7 +475,11 @@ async def coder_escalation_node(state: dict[str, Any], config: RunnableConfig) -
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)
@@ -563,7 +580,11 @@ async def ingest_node(state: dict[str, Any], config: RunnableConfig) -> dict[str
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)
@@ -652,7 +673,11 @@ async def architect_node(state: dict[str, Any], config: RunnableConfig) -> dict[
     ctx, task_state, deps, snap = _build_ctx(state, config)
 
     if task_state.turns >= task_state.max_turns:
-        rescued = _rescue_from_last_output(task_state.last_output)
+        rescued = (
+            None
+            if _should_skip_last_output_rescue_at_max_turns(task_state)
+            else _rescue_from_last_output(task_state.last_output)
+        )
         if rescued:
             return _handle_end(ctx, rescued, True, task_state, snap)
         return _handle_end(ctx, f"[Max turns ({task_state.max_turns}) reached]", False, task_state, snap)

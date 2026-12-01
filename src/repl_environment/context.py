@@ -16,6 +16,7 @@ from src.security.control_tokens import neutralise_control_tokens, neutralise_ll
 log = logging.getLogger(__name__)
 
 _MISSING = object()
+MAX_PROVISIONAL_ANSWERS = 64
 
 
 class _ContextMixin:
@@ -284,6 +285,103 @@ class _ContextMixin:
                 detail_text=str(self.artifacts[var_name]),
             )
         raise FinalSignal(str(self.artifacts[var_name]))
+
+    def _provisional(self, answer: Any = _MISSING, **kwargs: Any) -> str:
+        """Record a non-terminal provisional candidate answer (UFH14-B1e).
+
+        Unlike FINAL(), PROVISIONAL() does NOT terminate execution; subsequent
+        code and turns continue normally, and a later FINAL() still wins.
+        At max turns without FINAL(), the last schema-valid provisional answer
+        is selected.
+        """
+        import json as _json
+
+        from src.features import features as _get_features
+
+        if getattr(_get_features(), "provisional_answer", False) is not True:
+            raise PermissionError(
+                "PROVISIONAL() is disabled (provisional_answer feature flag is off)."
+            )
+
+        if answer is _MISSING:
+            for key in ("answer", "result", "value", "response"):
+                if key in kwargs:
+                    answer = kwargs.pop(key)
+                    break
+        if answer is _MISSING:
+            raise ValueError(
+                "PROVISIONAL() requires an answer. "
+                "Use PROVISIONAL(answer) or PROVISIONAL(result=answer)."
+            )
+        if kwargs:
+            keys = ", ".join(sorted(kwargs))
+            raise ValueError(f"PROVISIONAL() got unsupported keyword argument(s): {keys}")
+        if callable(answer):
+            raise ValueError(
+                f"PROVISIONAL() received a {type(answer).__name__} object, not an answer value."
+            )
+
+        raw_type = type(answer).__name__
+        payload = answer
+        if hasattr(payload, "model_dump") and callable(payload.model_dump):
+            try:
+                payload = payload.model_dump(mode="json")
+            except Exception:
+                pass
+
+        if isinstance(payload, str):
+            raw_text = payload
+            try:
+                _json.loads(raw_text)
+                is_json = True
+            except (_json.JSONDecodeError, TypeError, ValueError):
+                is_json = False
+        else:
+            try:
+                raw_text = _json.dumps(payload, allow_nan=False)
+                is_json = True
+            except (TypeError, ValueError):
+                raw_text = str(payload)
+                is_json = False
+
+        turn = int(getattr(self, "_provisional_turn", 0) or getattr(self, "_execution_count", 0) or 0)
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                seq = int(getattr(self, "_provisional_seq", 0)) + 1
+                self._provisional_seq = seq
+                buf = getattr(self, "_provisional_answers", None)
+                if buf is None:
+                    buf = self._provisional_answers = []
+                buf.append({
+                    "turn": turn,
+                    "seq": seq,
+                    "raw": raw_text,
+                    "raw_type": raw_type,
+                    "is_json": is_json,
+                })
+                if len(buf) > MAX_PROVISIONAL_ANSWERS:
+                    del buf[: len(buf) - MAX_PROVISIONAL_ANSWERS]
+        else:
+            seq = int(getattr(self, "_provisional_seq", 0)) + 1
+            self._provisional_seq = seq
+            buf = getattr(self, "_provisional_answers", None)
+            if buf is None:
+                buf = self._provisional_answers = []
+            buf.append({
+                "turn": turn,
+                "seq": seq,
+                "raw": raw_text,
+                "raw_type": raw_type,
+                "is_json": is_json,
+            })
+            if len(buf) > MAX_PROVISIONAL_ANSWERS:
+                del buf[: len(buf) - MAX_PROVISIONAL_ANSWERS]
+
+        return (
+            f"Recorded provisional answer #{seq} ({len(raw_text)} chars). "
+            "Continue working or call FINAL() when ready."
+        )
 
     # ------------------------------------------------------------------
     # Stuck signal (non-terminating recovery aid)

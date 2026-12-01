@@ -2467,6 +2467,11 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
                          task_id=getattr(state, "task_id", None) or None)
 
     # REPL execution
+    if getattr(_get_features(), "provisional_answer", False) is True:
+        try:
+            deps.repl._provisional_turn = int(getattr(state, "turns", 0) or 0)
+        except Exception:
+            pass
     timeout_terminal = False
     try:
         repl_execute = deps.repl.execute
@@ -2511,6 +2516,14 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
 
     # Track REPL execution count (Fast-RLM budget control)
     state.repl_executions += 1
+
+    if (
+        getattr(_get_features(), "provisional_answer", False) is True
+        and hasattr(deps.repl, "get_provisional_answers")
+    ):
+        _repl_prov = deps.repl.get_provisional_answers()
+        if isinstance(_repl_prov, list):
+            state.provisional_answers = list(_repl_prov)
 
     # Write execution result to inference tap
     if _get_features().autopilot_lh_whole_trajectory_capture is True:
@@ -2762,6 +2775,135 @@ def _format_validation_failure_message(
         f"Rejected value: {rejected_trunc}\n"
         "Fix the value and call FINAL again. State is preserved."
     )
+
+
+def _should_skip_last_output_rescue_at_max_turns(state: Any) -> bool:
+    """When UFH14-B1e is ON and provisional answers exist, defer max-turns rescue
+    to repl_executor so schema-validated provisional selection runs instead."""
+    from src.features import features as _get_features
+
+    return bool(
+        getattr(_get_features(), "provisional_answer", False) is True
+        and getattr(state, "provisional_answers", None)
+    )
+
+
+def select_provisional_answer(
+    provisional_answers: list[Any] | tuple[Any, ...],
+    output_schema: Any = None,
+) -> dict[str, Any]:
+    """Select the last valid provisional answer ("JSON-first and last-complete").
+
+    Iterates ``reversed(provisional_answers)``:
+    - When ``output_schema`` is given (JSON Schema dict or Pydantic model class),
+      validates each candidate as JSON + against the schema using
+      ``_validate_final_answer`` and returns the canonical JSON string of the
+      last matching entry.
+    - When ``output_schema`` is None, returns the last non-empty candidate.
+    - If no entry validates (or list is empty), returns ``answer=None`` and
+      ``provisional_rescued=False`` (fail-closed).
+    """
+    import json as _json
+    from collections.abc import Mapping
+
+    entries = list(provisional_answers or ())
+    total = len(entries)
+    if total == 0:
+        return {
+            "answer": None,
+            "selected_record": None,
+            "provisional_count": 0,
+            "provisional_rejected_count": 0,
+            "provisional_rescued": False,
+        }
+
+    schema: dict[str, Any] | None = None
+    if output_schema is not None:
+        if hasattr(output_schema, "model_json_schema") and callable(output_schema.model_json_schema):
+            schema = output_schema.model_json_schema()
+        elif isinstance(output_schema, Mapping):
+            schema = dict(output_schema)
+        else:
+            return {
+                "answer": None,
+                "selected_record": None,
+                "provisional_count": total,
+                "provisional_rejected_count": total,
+                "provisional_rescued": False,
+            }
+
+    rejected = 0
+    for entry in reversed(entries):
+        is_record = (
+            isinstance(entry, Mapping)
+            and {"turn", "seq", "raw", "is_json"} <= entry.keys()
+        )
+        candidate = entry["raw"] if is_record else entry
+
+        if hasattr(candidate, "model_dump") and callable(candidate.model_dump):
+            try:
+                candidate = candidate.model_dump(mode="json")
+            except Exception:
+                rejected += 1
+                continue
+
+        if schema is None:
+            if candidate is None:
+                rejected += 1
+                continue
+            if isinstance(candidate, str):
+                if not candidate.strip() or candidate.strip() == "null":
+                    rejected += 1
+                    continue
+                return {
+                    "answer": candidate,
+                    "selected_record": dict(entry) if is_record else None,
+                    "provisional_count": total,
+                    "provisional_rejected_count": rejected,
+                    "provisional_rescued": True,
+                }
+            try:
+                serialized = _json.dumps(candidate, allow_nan=False)
+            except (TypeError, ValueError):
+                serialized = str(candidate)
+            if not serialized.strip() or serialized.strip() == "null":
+                rejected += 1
+                continue
+            return {
+                "answer": serialized,
+                "selected_record": dict(entry) if is_record else None,
+                "provisional_count": total,
+                "provisional_rejected_count": rejected,
+                "provisional_rescued": True,
+            }
+
+        if isinstance(candidate, str):
+            candidate_str = candidate
+        else:
+            try:
+                candidate_str = _json.dumps(candidate, allow_nan=False)
+            except (TypeError, ValueError):
+                rejected += 1
+                continue
+
+        ok, _err, parsed = _validate_final_answer(candidate_str, schema)
+        if ok:
+            return {
+                "answer": _json.dumps(parsed),
+                "selected_record": dict(entry) if is_record else None,
+                "provisional_count": total,
+                "provisional_rejected_count": rejected,
+                "provisional_rescued": True,
+            }
+        rejected += 1
+
+    return {
+        "answer": None,
+        "selected_record": None,
+        "provisional_count": total,
+        "provisional_rejected_count": rejected,
+        "provisional_rescued": False,
+    }
 
 
 #: UFH14-LB3.1: characters of the raw turn-1 output kept next to ``grammar_enforced``.

@@ -531,6 +531,10 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # coder_escalation dispatch logs a pre-gate skip on a provably-broken patch; off =
     # 100% byte-identical legacy dispatch with zero pre-gate calls.
     FeatureSpec("patch_pre_gate_dispatch", False, False, "PATCH_PRE_GATE_DISPATCH", "EV-21 (EV-12): run execution-free static patch_pre_gate before coder_escalation inference; skip escalation LLM call with structured rejection and log record on provably-broken patches (default off)"),
+    # UFH14-B1e (2026-12-01): non-terminal PROVISIONAL(answer) REPL primitive ("JSON-first
+    # and last-complete") storing state.provisional_answers; at max turns, selects the last
+    # provisional validating against output_schema. Default OFF in test and prod.
+    FeatureSpec("provisional_answer", False, False, "PROVISIONAL_ANSWER", "UFH14-B1e: expose non-terminal PROVISIONAL(answer) REPL primitive and rescue last schema-valid provisional answer at max turns (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1116,6 +1120,7 @@ class Features:
     broker_v6_kernel_floor: bool = False  # HARNESS-KERNEL-FLOOR-EBPF-1: broker-v6 Landlock+seccomp+exact-endpoint SCM_RIGHTS+cgroup v2 taint floor beneath tool_policy.py (default off)
     ri25_delegation_record_capture: bool = False  # RI-25a: persist replayable per-delegate() JSONL records for RI-25 fold replay (default off)
     patch_pre_gate_dispatch: bool = False  # EV-21 (EV-12): execution-free patch pre-gate before coder_escalation inference (default off)
+    provisional_answer: bool = False  # UFH14-B1e: non-terminal PROVISIONAL(answer) primitive + max-turns last-complete rescue (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

@@ -341,6 +341,14 @@ class ChatResponse(BaseModel):
         default_factory=list,
         description="Model-extracted semantic insights from session scratchpad (turn, category, insight, confidence)",
     )
+    provisional_telemetry: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "UFH14-B1e diagnostic telemetry when provisional_answer is enabled: "
+            "provisional_count, provisional_rescued, provisional_rejected_count."
+        ),
+        **_omit_when_none(),
+    )
 
     @model_validator(mode="after")
     def normalize_nonfinite_floats(self) -> "ChatResponse":

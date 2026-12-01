@@ -135,6 +135,8 @@ class TaskState:
     # UFH14-B1 F2: wall-time forced-answer turn (perf_counter time; None = off)
     answer_force_at_s: float | None = None
     answer_forced_turns: int = 0
+    # UFH14-B1e: non-terminal PROVISIONAL(answer) records (flag-gated, default off)
+    provisional_answers: list[dict[str, Any]] = field(default_factory=list)
 
     # Session log tracking (append-only processing journal)
     session_log_path: str = ""
