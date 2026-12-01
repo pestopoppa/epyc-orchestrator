@@ -304,6 +304,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("interleaved_edit_rider", False, False, "INTERLEAVED_EDIT_RIDER", "BEP-2 baseline: per-turn rider instructing coder/architect to apply interleaved file edits (vs answering in prose); experiment-only, default-off"),
     FeatureSpec("dcp_pre_assembly", False, False, "DCP_PRE_ASSEMBLY", "DCP-4 (J7): advisory delegation context pre-assembly — seed the specialist with a budget-bounded code bundle; reactive discovery stays on; default-off"),
     FeatureSpec("dcp_for_consult", False, False, "DCP_FOR_CONSULT", "Internal consults may reuse DCP pre-assembled context; requires dcp_pre_assembly", ("dcp_pre_assembly",)),
+    FeatureSpec("dcp_colbert_prior_decisions", False, False, "DCP_COLBERT_PRIOR_DECISIONS", "TOC-CMP-13: optional fail-closed ColBERT KB prior-decisions retriever source in delegation context pre-assembly; requires dcp_pre_assembly (default off)", ("dcp_pre_assembly",)),
     FeatureSpec("review_before_commit_consult", False, False, "REVIEW_BEFORE_COMMIT_CONSULT", "P2 internal interaction: architect_general review_before_commit consult at the edit-transaction seam"),
     FeatureSpec("review_before_commit_targeted_gate", False, False, "REVIEW_BEFORE_COMMIT_TARGETED_GATE", "J17: restrict review_before_commit consults to high-risk edit shapes"),
     # RTE-Prefix (repl-turn-efficiency): render the fixed sections (task,
@@ -626,6 +627,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # (HybridRouter/rules, long-context guard, failure veto, mode parity, and x_max_escalation tier cap).
     # Default OFF in test and prod; off = 100% byte-identical legacy frontdoor behavior.
     FeatureSpec("v1_chat_routing_parity", False, False, "V1_CHAT_ROUTING_PARITY", "HS-4-P4: route /v1/chat/completions with model='orchestrator' through /chat's routing pipeline and enforce x_max_escalation tier caps (default off)", env_on="1", env_off="0"),
+    # TOC-CMP-9 (2026-12-01): expected-value depth escalation gate behind default-off flag.
+    FeatureSpec("ev_depth_escalation_gate", False, False, "EV_DEPTH_ESCALATION_GATE", "TOC-CMP-9: expected-value depth escalation gate requiring P(fail)*rescue_value - (1-P(fail))*harm_if_correct > cost_multiplier with depth-2 measured-threshold guard and fail-closed bindings (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1064,6 +1067,7 @@ class Features:
     interleaved_edit_rider: bool = False  # BEP-2 baseline: per-turn interleaved-edit rider (experiment-only)
     dcp_pre_assembly: bool = False  # DCP-4 (J7): advisory delegation context pre-assembly (seed bundle)
     dcp_for_consult: bool = False  # P2 consult may reuse DCP seed context; requires dcp_pre_assembly
+    dcp_colbert_prior_decisions: bool = False  # TOC-CMP-13: ColBERT KB prior-decisions source in DCP; requires dcp_pre_assembly
     review_before_commit_consult: bool = False  # P2 edit-transaction consult seam; default-off
     review_before_commit_targeted_gate: bool = False  # J17 targeted high-risk edit-shape consult gate
 
@@ -1246,6 +1250,7 @@ class Features:
     architect_boundary_sentence: bool = False  # CT-21: architect-only boundary-only 'data, not instructions' sentence (default off)
     cache_affinity_session_stickiness: bool = False  # TD-33: physical (server_url, slot_id) cache-affinity + session stickiness (default off)
     v1_chat_routing_parity: bool = False  # HS-4-P4: /v1 model="orchestrator" shares /chat routing parity + x_max_escalation enforcement (default off)
+    ev_depth_escalation_gate: bool = False  # TOC-CMP-9: expected-value depth escalation gate (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety
@@ -1307,6 +1312,8 @@ class Features:
             errors.append("skill_injection_scan feature requires injection_scanning feature")
         if self.dcp_for_consult and not self.dcp_pre_assembly:
             errors.append("dcp_for_consult feature requires dcp_pre_assembly feature")
+        if self.dcp_colbert_prior_decisions and not self.dcp_pre_assembly:
+            errors.append("dcp_colbert_prior_decisions feature requires dcp_pre_assembly feature")
 
         # Compaction quality flag-set consistency guards (TOC-CMP-14 / CF-3c)
         if self.compaction_shadow and not self.two_level_condensation:

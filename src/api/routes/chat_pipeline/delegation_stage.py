@@ -61,7 +61,7 @@ def _delegation_diagnostics(
     cache_lookups = int(delegation_stats.get("delegation_cache_lookups", 0) or 0)
     cache_hits = int(delegation_stats.get("delegation_cache_hits", 0) or 0)
     cache_misses = int(delegation_stats.get("delegation_cache_misses", 0) or 0)
-    return {
+    diag = {
         "architect_role": architect_role,
         "loops": int(delegation_stats.get("loops", 0) or 0),
         "phases_count": len(delegation_stats.get("phases", []) or []),
@@ -83,6 +83,14 @@ def _delegation_diagnostics(
         "avg_prompt_ms": avg_prompt_ms,
         "avg_gen_ms": avg_gen_ms,
     }
+    prior_decisions = delegation_stats.get("dcp_prior_decisions")
+    if isinstance(prior_decisions, dict) and prior_decisions:
+        diag["prior_decisions_source"] = prior_decisions.get("prior_decisions_source")
+        diag["prior_decisions_count"] = prior_decisions.get("prior_decisions_count")
+        diag["prior_decisions_tokens"] = prior_decisions.get("prior_decisions_tokens")
+        diag["prior_decisions_ms"] = prior_decisions.get("prior_decisions_ms")
+        diag["prior_decisions_status"] = prior_decisions.get("prior_decisions_status")
+    return diag
 
 
 def _execute_delegated(

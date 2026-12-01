@@ -36,9 +36,10 @@ class InclusionMode:
 class SourceKind:
     GITNEXUS = "gitnexus"
     COLGREP = "colgrep"
+    COLBERT_KB = "colbert_kb"
     DIRECT_READ = "direct_read"
     MANUAL_SEED = "manual_seed"
-    ALL = ("gitnexus", "colgrep", "direct_read", "manual_seed")
+    ALL = ("gitnexus", "colgrep", "colbert_kb", "direct_read", "manual_seed")
 
 
 # ─── line ranges (1-indexed, inclusive) ──────────────────────────────────────────

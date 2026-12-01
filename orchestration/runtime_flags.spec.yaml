@@ -84,6 +84,7 @@ flags:
   dar4_bilinear_predictor: baseline
   datafilter_tool_sanitizer: baseline
   dc1_resume_preamble_telemetry: baseline
+  dcp_colbert_prior_decisions: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
   deep_research_mode: baseline
@@ -100,6 +101,7 @@ flags:
   episodic_source_filter: baseline
   episodic_source_label: baseline
   escalation_compression: baseline
+  ev_depth_escalation_gate: baseline
   eval_batch_serving: baseline
   exec_containment: baseline
   exec_write_flags: baseline

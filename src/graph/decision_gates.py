@@ -28,6 +28,29 @@ log = logging.getLogger(__name__)
 Ctx = GraphRunContext[TaskState, TaskDeps]
 
 
+def _check_ev_depth_escalation_gate(ctx: Ctx, next_tier: Role | None = None) -> bool:
+    """TOC-CMP-9: expected-value depth escalation gate hook (default off).
+
+    Zero behavior change and zero artifact mutations when
+    ``features().ev_depth_escalation_gate`` is False.
+    """
+    from src.features import features as _get_features
+
+    if not getattr(_get_features(), "ev_depth_escalation_gate", False):
+        return True
+
+    resolved_tier = next_tier
+    if resolved_tier is None:
+        raw_role = getattr(ctx.state, "current_role", None)
+        role_obj = raw_role if isinstance(raw_role, Role) else Role.from_string(str(raw_role or ""))
+        if role_obj is not None:
+            resolved_tier = role_obj.escalates_to()
+
+    from src.graph.depth_escalation_gate import evaluate_ctx_depth_escalation_gate
+
+    return evaluate_ctx_depth_escalation_gate(ctx, next_tier=resolved_tier).admitted
+
+
 def _admit_early_abort_escalation(ctx: Ctx) -> bool:
     """Apply the shared budget and role-cycle gate for first-strike aborts.
 
@@ -44,7 +67,9 @@ def _admit_early_abort_escalation(ctx: Ctx) -> bool:
 
     if _get_features().harness_failure_ratio_guard and _harness_failure_ratio_tripped(state):
         return False
-    return not _detect_role_cycle_impl(state.role_history)
+    if _detect_role_cycle_impl(state.role_history):
+        return False
+    return _check_ev_depth_escalation_gate(ctx)
 
 
 def _is_infra_failure(artifacts: dict) -> bool:
@@ -146,7 +171,9 @@ def _should_escalate(
             "anyof",
             "allof",
         )
-        return any(p in lower for p in capability_patterns)
+        if not any(p in lower for p in capability_patterns):
+            return False
+        return _check_ev_depth_escalation_gate(ctx, next_tier)
 
     # No target to escalate to
     if next_tier is None:
@@ -165,7 +192,9 @@ def _should_escalate(
         return False
 
     # Retries exhausted → escalate
-    return state.consecutive_failures >= cfg.max_retries
+    if state.consecutive_failures < cfg.max_retries:
+        return False
+    return _check_ev_depth_escalation_gate(ctx, next_tier)
 
 
 def _should_retry(ctx: Ctx, error_category: ErrorCategory) -> bool:

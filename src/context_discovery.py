@@ -22,10 +22,15 @@ dispatcher) is DCP-4 — a reviewed hook, since it touches the live delegation p
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import hashlib
 import json
+import logging
 import math
+import os
+import time
 from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from src.context_assembly import (
     Candidate,
@@ -498,3 +503,296 @@ def render_bundle(
             continue
         blocks.append(f"### {e.path} ({e.mode})\n{text}")
     return "\n\n".join(blocks)
+
+
+# ─── TOC-CMP-13: ColBERT KB optional prior-decisions source ─────────────────────
+
+_log = logging.getLogger(__name__)
+_DEFAULT_COLBERT_KB_URL = "http://localhost:8089"
+
+
+@dataclass(frozen=True)
+class PriorDecisionHit:
+    """Normalized prior-decision snippet retrieved from ColBERT KB."""
+
+    doc_id: str
+    title: str
+    snippet: str
+    score: float = 0.0
+    line_range: tuple[int, int] | None = None
+
+
+@dataclass
+class PriorDecisionsResult:
+    """Bounded, fail-closed prior-decisions retrieval + packing result."""
+
+    hits: list[PriorDecisionHit] = field(default_factory=list)
+    bundle: ContextBundle | None = None
+    rendered: str = ""
+    source: str = SourceKind.COLBERT_KB
+    count: int = 0
+    tokens: int = 0
+    elapsed_ms: float = 0.0
+    status: str = "empty"
+
+    def telemetry_dict(self) -> dict[str, Any]:
+        """Return structured TOC-CMP-13 telemetry fields."""
+        return {
+            "prior_decisions_source": self.source,
+            "prior_decisions_count": self.count,
+            "prior_decisions_tokens": self.tokens,
+            "prior_decisions_ms": round(self.elapsed_ms, 3),
+            "prior_decisions_status": self.status,
+        }
+
+
+def _normalize_prior_decision_hits(raw: Any) -> list[PriorDecisionHit]:
+    """Normalize heterogeneous ColBERT KB hits (kb_rag or NextPLAID) into PriorDecisionHit."""
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        raw = raw.get("results") or raw.get("matches") or []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    hits: list[PriorDecisionHit] = []
+    seen: set[tuple[str, str]] = set()
+    for idx, item in enumerate(raw):
+        if isinstance(item, PriorDecisionHit):
+            if not item.snippet.strip():
+                continue
+            key = (item.doc_id, item.snippet)
+            if key not in seen:
+                seen.add(key)
+                hits.append(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        snippet = str(
+            item.get("snippet") or item.get("text") or item.get("content") or ""
+        ).strip()
+        if not snippet:
+            continue
+        doc_id = str(
+            item.get("file") or item.get("path") or item.get("doc_id") or f"kb_decision_{idx}"
+        ).strip()
+        raw_heading = item.get("heading_path")
+        if isinstance(raw_heading, (list, tuple)):
+            title = " > ".join(str(p) for p in raw_heading if str(p).strip())
+        else:
+            title = str(item.get("title") or raw_heading or "").strip()
+        lr_raw = item.get("line_range")
+        line_range: tuple[int, int] | None = None
+        if (
+            isinstance(lr_raw, (list, tuple))
+            and len(lr_raw) == 2
+            and isinstance(lr_raw[0], int)
+            and isinstance(lr_raw[1], int)
+        ):
+            line_range = (lr_raw[0], lr_raw[1])
+        score = _finite_score_or_zero(item.get("score", item.get("relevance", 0.0)))
+        key = (doc_id, snippet)
+        if key in seen:
+            continue
+        seen.add(key)
+        hits.append(
+            PriorDecisionHit(
+                doc_id=doc_id,
+                title=title,
+                snippet=snippet,
+                score=score,
+                line_range=line_range,
+            )
+        )
+    hits.sort(key=lambda h: (-h.score, h.doc_id, h.title))
+    return hits
+
+
+def _default_colbert_kb_query(query: str, top_k: int) -> list[dict[str, Any]]:
+    """Query the live ColBERT docs server (:8089) or local ``kb_rag`` index.
+
+    Raises ConnectionError/RuntimeError when unavailable so the bounded wrapper
+    records ``status="unavailable"`` and fails closed to an empty list.
+    """
+    docs_url = os.environ.get("ORCHESTRATOR_DCP_COLBERT_KB_URL", _DEFAULT_COLBERT_KB_URL)
+    try:
+        from next_plaid_client import NextPlaidClient  # type: ignore[import-not-found]
+        from next_plaid_client.models import SearchParams  # type: ignore[import-not-found]
+
+        client = NextPlaidClient(docs_url)
+        health = client.health()
+        if getattr(health, "status", None) == "healthy":
+            res = client.search_with_encoding(
+                "docs", queries=[query], params=SearchParams(top_k=max(1, int(top_k)))
+            )
+            hits: list[dict[str, Any]] = []
+            if getattr(res, "results", None):
+                qr = res.results[0]
+                for _doc_id, score, meta in zip(qr.document_ids, qr.scores, qr.metadata):
+                    snippet = str(meta.get("snippet") or meta.get("text") or "").strip()
+                    if not snippet:
+                        continue
+                    hits.append(
+                        {
+                            "file": meta.get("file", "docs"),
+                            "heading_path": meta.get("heading_path") or meta.get("unit_name") or [],
+                            "snippet": snippet,
+                            "score": float(score),
+                        }
+                    )
+            return hits
+    except ImportError:
+        pass
+    except (ConnectionError, TimeoutError, OSError):
+        pass
+    except Exception as exc:
+        _log.debug("NextPLAID docs query unavailable (%s): %s", type(exc).__name__, exc)
+
+    from src.retrieval import kb_rag
+
+    catalog_path = kb_rag.DEFAULT_INDEX_DIR / "catalog.sqlite"
+    if not catalog_path.exists() and kb_rag.query.__module__ == "src.retrieval.kb_rag":
+        raise ConnectionError(f"ColBERT KB unavailable (no NextPLAID or index at {kb_rag.DEFAULT_INDEX_DIR})")
+    return kb_rag.query(query, top_k=max(1, int(top_k)))
+
+
+def _format_prior_decision_block(
+    hit: PriorDecisionHit,
+    *,
+    neutralise_fn: Callable[[str], str] | None = None,
+) -> str:
+    header = f"### [prior_decision] {hit.doc_id}"
+    if hit.title:
+        header = f"{header} ({hit.title})"
+    body = neutralise_fn(hit.snippet) if neutralise_fn is not None else hit.snippet
+    return f"{header}\n{body}"
+
+
+def retrieve_colbert_prior_decisions(
+    query: str,
+    *,
+    top_k: int = 4,
+    timeout_ms: float = 250.0,
+    kb_query_fn: Callable[[str, int], Any] | None = None,
+) -> tuple[list[PriorDecisionHit], str, float]:
+    """Retrieve prior decisions from ColBERT KB under a strict latency cap.
+
+    Never raises: timeouts, connection failures, and malformed payloads fail
+    closed to ``([], status, elapsed_ms)``.
+    """
+    started = time.perf_counter()
+    if not isinstance(query, str) or not query.strip() or top_k <= 0 or timeout_ms <= 0:
+        return [], "empty", (time.perf_counter() - started) * 1000.0
+
+    fn = kb_query_fn if kb_query_fn is not None else _default_colbert_kb_query
+    ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dcp_colbert_kb")
+    fut = None
+    try:
+        fut = ex.submit(fn, query, int(top_k))
+        raw = fut.result(timeout=max(0.001, float(timeout_ms) / 1000.0))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if raw is None:
+            return [], "unavailable", elapsed_ms
+        hits = _normalize_prior_decision_hits(raw)
+        return hits, ("ok" if hits else "empty"), elapsed_ms
+    except FuturesTimeoutError:
+        if fut is not None:
+            fut.cancel()
+        return [], "timeout", (time.perf_counter() - started) * 1000.0
+    except (ConnectionError, TimeoutError, OSError, FileNotFoundError):
+        return [], "unavailable", (time.perf_counter() - started) * 1000.0
+    except Exception as exc:  # noqa: BLE001 — fail-closed advisory retriever
+        _log.debug("DCP-13 ColBERT KB prior-decisions retrieval failed: %s", exc)
+        return [], "error", (time.perf_counter() - started) * 1000.0
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def pack_prior_decisions(
+    hits: list[PriorDecisionHit],
+    budget: int,
+    *,
+    token_estimator=conservative_char_estimator,
+    neutralise_fn: Callable[[str], str] | None = None,
+) -> tuple[ContextBundle, str]:
+    """Pack prior-decision hits using the existing DCP ``pack_to_budget`` packer."""
+    effective_budget = max(0, int(budget))
+    if not hits or effective_budget <= 0:
+        return ContextBundle(budget=effective_budget), ""
+
+    candidates: list[Candidate] = []
+    rendered_by_path: dict[str, str] = {}
+    for idx, hit in enumerate(hits):
+        block = _format_prior_decision_block(hit, neutralise_fn=neutralise_fn)
+        entry_path = f"prior_decision/{idx}:{hit.doc_id}"
+        cost = token_estimator(block + "\n\n")
+        rendered_by_path[entry_path] = block
+        candidates.append(
+            Candidate(
+                path=entry_path,
+                priority=hit.score,
+                cost_full=cost,
+                cost_slices=cost,
+                cost_codemap=cost,
+                desired_mode=InclusionMode.FULL,
+                content_sha256=hashlib.sha256(block.encode("utf-8")).hexdigest(),
+                source=SourceKind.COLBERT_KB,
+            )
+        )
+
+    bundle = pack_to_budget(candidates, effective_budget)
+    blocks = [
+        rendered_by_path[e.path]
+        for e in bundle.included()
+        if e.path in rendered_by_path
+    ]
+    return bundle, "\n\n".join(blocks)
+
+
+def assemble_prior_decisions_context(
+    query: str,
+    *,
+    budget: int = 400,
+    top_k: int = 4,
+    timeout_ms: float = 250.0,
+    kb_query_fn: Callable[[str, int], Any] | None = None,
+    token_estimator=conservative_char_estimator,
+    neutralise_fn: Callable[[str], str] | None = None,
+) -> PriorDecisionsResult:
+    """Retrieve and budget-pack ColBERT KB prior decisions (fail-closed)."""
+    hits, status, elapsed_ms = retrieve_colbert_prior_decisions(
+        query,
+        top_k=top_k,
+        timeout_ms=timeout_ms,
+        kb_query_fn=kb_query_fn,
+    )
+    if not hits:
+        return PriorDecisionsResult(
+            hits=[],
+            bundle=ContextBundle(budget=max(0, int(budget))),
+            rendered="",
+            source=SourceKind.COLBERT_KB,
+            count=0,
+            tokens=0,
+            elapsed_ms=elapsed_ms,
+            status=status,
+        )
+
+    bundle, rendered = pack_prior_decisions(
+        hits,
+        budget,
+        token_estimator=token_estimator,
+        neutralise_fn=neutralise_fn,
+    )
+    included_count = len(bundle.included())
+    used_tokens = bundle.total_tokens()
+    final_status = "ok" if included_count > 0 else "budget_exhausted"
+    return PriorDecisionsResult(
+        hits=hits,
+        bundle=bundle,
+        rendered=rendered,
+        source=SourceKind.COLBERT_KB,
+        count=included_count,
+        tokens=used_tokens,
+        elapsed_ms=elapsed_ms,
+        status=final_status,
+    )

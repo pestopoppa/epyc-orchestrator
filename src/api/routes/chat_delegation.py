@@ -269,6 +269,10 @@ def _maybe_dcp_seed_context(
     code_search_fn,
     base_ctx: str,
     budget: int = 2000,
+    prior_decisions_fn=None,
+    prior_decisions_budget: int = 400,
+    prior_decisions_timeout_ms: float = 250.0,
+    telemetry_out: dict[str, Any] | None = None,
 ) -> str:
     """DCP-4 (J7): advisory delegation context pre-assembly (flag-gated, default off).
 
@@ -276,16 +280,26 @@ def _maybe_dcp_seed_context(
     `query` (so the specialist sees it upfront → fewer reactive top-ups), or `base_ctx`
     unchanged when the flag is off OR assembly fails. Advisory only: reactive discovery in
     the specialist REPL stays fully enabled; this is a seed, not a context firewall.
+    When both ``dcp_pre_assembly`` and ``dcp_colbert_prior_decisions`` are enabled
+    (TOC-CMP-13), also retrieves bounded ColBERT KB prior decisions within the shared
+    token budget and records structured telemetry in ``telemetry_out``.
     Handoff: handoffs/active/delegation-context-preassembly.md (DCP-4).
     """
     from src.features import features as _get_features
 
-    if not _get_features().dcp_pre_assembly:
+    flags = _get_features()
+    if not getattr(flags, "dcp_pre_assembly", False):
         return base_ctx
+
+    prior_decisions_enabled = bool(getattr(flags, "dcp_colbert_prior_decisions", False))
     try:
         from pathlib import Path as _Path
 
-        from src.context_discovery import assemble_delegation_bundle, render_bundle
+        from src.context_discovery import (
+            assemble_delegation_bundle,
+            assemble_prior_decisions_context,
+            render_bundle,
+        )
         from src.repl_environment.task_root import get_task_root
 
         # BEP/DCP harness (Phase 1, #10): DCP bundle bodies come from the scratch task-root when
@@ -299,19 +313,63 @@ def _maybe_dcp_seed_context(
             except Exception:
                 return None
 
-        bundle = assemble_delegation_bundle(
-            query,
-            budget=budget,
-            code_search_fn=code_search_fn,
-            file_reader_fn=_file_reader_fn,
-        )
-        # CT-12.3c: the rendered bundle is raw repository file content.
-        seed = neutralise_control_tokens(render_bundle(bundle, file_reader_fn=_file_reader_fn))
+        prior_seed = ""
+        code_budget = budget
+        if prior_decisions_enabled:
+            try:
+                pd_res = assemble_prior_decisions_context(
+                    query,
+                    budget=min(max(0, int(prior_decisions_budget)), max(0, int(budget))),
+                    timeout_ms=prior_decisions_timeout_ms,
+                    kb_query_fn=prior_decisions_fn,
+                    neutralise_fn=neutralise_control_tokens,
+                )
+                prior_seed = pd_res.rendered
+                code_budget = max(0, int(budget) - pd_res.tokens)
+                meta = pd_res.telemetry_dict()
+            except Exception as exc:  # noqa: BLE001 — fail closed on prior decisions
+                log.debug("DCP-13 prior decisions skipped: %s", exc)
+                meta = {
+                    "prior_decisions_source": "colbert_kb",
+                    "prior_decisions_count": 0,
+                    "prior_decisions_tokens": 0,
+                    "prior_decisions_ms": 0.0,
+                    "prior_decisions_status": "error",
+                }
+            if isinstance(telemetry_out, dict):
+                telemetry_out.update(meta)
+            log.info(
+                "DCP-13 prior_decisions source=%s count=%s tokens=%s ms=%s status=%s",
+                meta["prior_decisions_source"],
+                meta["prior_decisions_count"],
+                meta["prior_decisions_tokens"],
+                meta["prior_decisions_ms"],
+                meta["prior_decisions_status"],
+            )
+
+        seed = ""
+        if code_budget > 0:
+            bundle = assemble_delegation_bundle(
+                query,
+                budget=code_budget,
+                code_search_fn=code_search_fn,
+                file_reader_fn=_file_reader_fn,
+            )
+            # CT-12.3c: the rendered bundle is raw repository file content.
+            seed = neutralise_control_tokens(render_bundle(bundle, file_reader_fn=_file_reader_fn))
+
+        combined_parts: list[str] = []
         if seed:
+            combined_parts.append(seed)
+        if prior_seed:
+            combined_parts.append(f"[DCP prior decisions]\n{prior_seed}")
+        combined_seed = "\n\n".join(combined_parts)
+
+        if combined_seed:
             return (
-                f"{base_ctx}\n\n[DCP pre-assembled context]\n{seed}".strip()
+                f"{base_ctx}\n\n[DCP pre-assembled context]\n{combined_seed}".strip()
                 if base_ctx
-                else seed
+                else combined_seed
             )
     except Exception as e:  # noqa: BLE001 — advisory; never block delegation
         log.debug("DCP-4 pre-assembly skipped: %s", e)
@@ -421,11 +479,20 @@ def _run_specialist_loop(
         # DCP-4 (J7): advisory pre-assembled code bundle (flag-gated, default off).
         # No-op (returns corpus_ctx unchanged) when dcp_pre_assembly is off; otherwise seeds
         # the specialist with relevant code via the same ColGREP the REPL uses reactively.
+        _dcp_prior_telemetry: dict[str, Any] = {}
         corpus_ctx = _maybe_dcp_seed_context(
             q_for_specialist,
             code_search_fn=lambda q, limit=20: deleg_repl._code_search(q, limit=limit),  # noqa: SLF001
             base_ctx=corpus_ctx,
+            telemetry_out=_dcp_prior_telemetry,
         )
+        if _dcp_prior_telemetry:
+            phase_tool_timings.append(
+                {
+                    "tool_name": "_dcp_prior_decisions",
+                    "dcp_prior_decisions": _dcp_prior_telemetry,
+                }
+            )
 
         for _turn in range(max_delegate_turns):
             elapsed_s = time.perf_counter() - specialist_started
@@ -1125,7 +1192,17 @@ def _architect_delegated_answer_inner(
                 "delegate_mode": delegate_mode,
             }
         )
-        stats["tool_timings"].extend(phase_tool_timings)
+        filtered_tool_timings: list[dict] = []
+        for timing_entry in phase_tool_timings:
+            if (
+                isinstance(timing_entry, dict)
+                and timing_entry.get("tool_name") == "_dcp_prior_decisions"
+                and isinstance(timing_entry.get("dcp_prior_decisions"), dict)
+            ):
+                stats["dcp_prior_decisions"] = dict(timing_entry["dcp_prior_decisions"])
+            else:
+                filtered_tool_timings.append(timing_entry)
+        stats["tool_timings"].extend(filtered_tool_timings)
         # Delegation telemetry
         report_text = final_report or ""
         failed_prefixes = (
