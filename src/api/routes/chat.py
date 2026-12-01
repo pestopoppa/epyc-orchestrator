@@ -354,6 +354,28 @@ async def chat(
                 parked = parse_parked_sentinel(response.error_detail)
                 if parked is not None:
                     headers["Retry-After"] = str(parked["retry_after_s"])
+                elif features().dynamic_queue_backpressure:
+                    from src.scheduling.queue_backpressure import (
+                        DEFAULT_CHAT_503_FALLBACK_S,
+                        record_backpressure_bounce,
+                        resolve_backpressure_decision,
+                    )
+
+                    bp_decision = resolve_backpressure_decision(
+                        admission=getattr(state, "admission", None),
+                        role=str(response.routed_to or ""),
+                        fallback_delay_s=DEFAULT_CHAT_503_FALLBACK_S,
+                        for_bounce=True,
+                    )
+                    headers.update(bp_decision.headers())
+                    record_backpressure_bounce(
+                        bp_decision,
+                        route="/chat",
+                        error_kind="chat_503",
+                        role=str(response.routed_to or ""),
+                        task_id=str(request.request_id or ""),
+                        progress_logger=getattr(state, "progress_logger", None),
+                    )
             return JSONResponse(
                 status_code=response.error_code,
                 content=response.model_dump(),
@@ -871,9 +893,35 @@ async def _handle_chat(
     # Stage 2: Input formalization
     _preprocess(request, state, routing)
 
+    # HS-TD-1: Pre-dispatch typed risk/intent classification (non-gating, default off).
+    predispatch_telemetry: dict[str, Any] | None = None
+    if features().predispatch_risk_classifier:
+        from src.typed_decisions.predispatch_classifier import (
+            classify_predispatch,
+            record_predispatch_telemetry,
+        )
+
+        _pd_result = classify_predispatch(
+            prompt=request.prompt,
+            context=request.context or "",
+            tools=None,
+            disable_repl=False,
+        )
+        predispatch_telemetry = _pd_result.telemetry()
+        record_predispatch_telemetry(
+            _pd_result,
+            route="/chat",
+            session_id=str(request.session_id or ""),
+            turn_id=str(routing.task_id or ""),
+            progress_logger=getattr(state, "progress_logger", None),
+        )
+
     # Stage 3: Mock mode (early return)
     if routing.use_mock:
-        return _execute_mock(request, routing, state, start_time)
+        mock_resp = _execute_mock(request, routing, state, start_time)
+        if predispatch_telemetry is not None:
+            mock_resp.predispatch_classification = predispatch_telemetry
+        return mock_resp
 
     # Stage 4: Initialize LLM backends
     primitives = _init_primitives(request, state)
@@ -931,6 +979,8 @@ async def _handle_chat(
         def _finalize(resp: ChatResponse) -> ChatResponse:
             if scout_holder.get("report") is not None:
                 resp.scouts = scout_holder["report"]
+            if predispatch_telemetry is not None:
+                resp.predispatch_classification = predispatch_telemetry
             get_request_prompt_tokens = getattr(
                 primitives, "get_request_prompt_tokens", None
             )

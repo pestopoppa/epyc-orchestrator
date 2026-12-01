@@ -78,6 +78,7 @@ flags:
   deploy_ancestry_guard: baseline
   depth_model_overrides: baseline
   derived_prefill_timeout: baseline
+  dynamic_queue_backpressure: baseline
   empty_output_vacuity_guard: baseline
   episodic_routing_lookups: baseline
   episodic_source_label: baseline
@@ -133,6 +134,7 @@ flags:
     since: 2026-11-17
   personas: baseline
   plan_review: baseline
+  predispatch_risk_classifier: baseline
   prefix_len_router: baseline
   prefix_stable_order: baseline
   process_reward_telemetry: baseline

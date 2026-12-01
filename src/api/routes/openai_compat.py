@@ -1828,6 +1828,141 @@ async def openai_chat_completions(
     use_real_mode = (
         state.registry is not None and not f.mock_mode  # Respect mock_mode feature flag
     )
+    # HS-TD-1: Pre-dispatch closed-set risk/intent classification (non-gating, default off).
+    predispatch_telemetry: dict[str, Any] | None = None
+    if bool(getattr(f, "predispatch_risk_classifier", False)):
+        from src.typed_decisions.predispatch_classifier import (
+            classify_predispatch,
+            record_predispatch_telemetry,
+        )
+
+        _pd_result = classify_predispatch(
+            prompt=prompt,
+            context=context or "",
+            tools=request.tools,
+            tool_mode=request.x_tool_mode,
+            disable_repl=disable_repl,
+            tool_choice=request.tool_choice,
+        )
+        predispatch_telemetry = _pd_result.telemetry()
+        record_predispatch_telemetry(
+            _pd_result,
+            route="/v1/chat/completions",
+            session_id=str(request.x_session_id or http_request.headers.get("x-session-id") or ""),
+            turn_id=chat_id,
+            progress_logger=getattr(state, "progress_logger", None),
+        )
+
+    # HS-OD-9: Pre-dispatch dynamic queue-state backpressure (default off).
+    dynamic_bp_enabled = bool(getattr(f, "dynamic_queue_backpressure", False))
+    bp_telemetry: dict[str, Any] | None = None
+    resolved_role_name = _role_name(role)
+    resolved_backend_url = ""
+    if dynamic_bp_enabled and use_real_mode:
+        from src.scheduling.queue_backpressure import (
+            DEFAULT_CONTENTION_FALLBACK_S,
+            evaluate_predispatch_backpressure,
+            hold_in_queue_if_budget_fits,
+            record_backpressure_bounce,
+        )
+
+        try:
+            _urls = get_config().server_urls.as_dict()
+            _candidate_url = _urls.get(resolved_role_name, "")
+            if isinstance(_candidate_url, str) and "," not in _candidate_url:
+                resolved_backend_url = _candidate_url
+        except Exception:
+            resolved_backend_url = ""
+
+        wait_budget_s: float | None = None
+        raw_budget_ms = http_request.headers.get("x-wait-budget-ms")
+        if raw_budget_ms is not None:
+            try:
+                parsed_ms = float(raw_budget_ms)
+                if math.isfinite(parsed_ms) and parsed_ms >= 0.0:
+                    wait_budget_s = parsed_ms / 1000.0
+            except ValueError:
+                wait_budget_s = None
+        if wait_budget_s is None:
+            raw_env_budget = os.environ.get("ORCHESTRATOR_V1_BACKPRESSURE_HOLD_BUDGET_S", "").strip()
+            if raw_env_budget:
+                try:
+                    parsed_s = float(raw_env_budget)
+                    if math.isfinite(parsed_s) and parsed_s >= 0.0:
+                        wait_budget_s = parsed_s
+                except ValueError:
+                    wait_budget_s = None
+
+        bp_decision = evaluate_predispatch_backpressure(
+            admission=getattr(state, "admission", None),
+            role=resolved_role_name,
+            backend_url=resolved_backend_url,
+            fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+            wait_budget_s=wait_budget_s,
+        )
+        if bp_decision.should_hold:
+            admitted, bp_decision, _waited_s = await hold_in_queue_if_budget_fits(
+                bp_decision,
+                wait_budget_s=wait_budget_s,
+                recheck=lambda: evaluate_predispatch_backpressure(
+                    admission=getattr(state, "admission", None),
+                    role=resolved_role_name,
+                    backend_url=resolved_backend_url,
+                    fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                    wait_budget_s=0.0,
+                ),
+            )
+            if not admitted:
+                record_backpressure_bounce(
+                    bp_decision,
+                    route="/v1/chat/completions",
+                    error_kind="predispatch_backpressure",
+                    role=resolved_role_name,
+                    task_id=chat_id,
+                    progress_logger=getattr(state, "progress_logger", None),
+                )
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": {
+                            "message": f"503 service unavailable: queue saturated for {resolved_role_name}",
+                            "type": "admission_denied",
+                            "code": 503,
+                        },
+                        "detail": f"Queue saturated for {resolved_role_name}",
+                        "retry_after_s": bp_decision.retry_after_s,
+                        "retry_after_ms": bp_decision.retry_after_ms,
+                        "retry_after_basis": bp_decision.retry_after_basis,
+                        "backpressure": bp_decision.telemetry(),
+                    },
+                    headers=bp_decision.headers(),
+                )
+        elif bp_decision.should_bounce:
+            record_backpressure_bounce(
+                bp_decision,
+                route="/v1/chat/completions",
+                error_kind="predispatch_backpressure",
+                role=resolved_role_name,
+                task_id=chat_id,
+                progress_logger=getattr(state, "progress_logger", None),
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": {
+                        "message": f"503 service unavailable: queue saturated for {resolved_role_name}",
+                        "type": "admission_denied",
+                        "code": 503,
+                    },
+                    "detail": f"Queue saturated for {resolved_role_name}",
+                    "retry_after_s": bp_decision.retry_after_s,
+                    "retry_after_ms": bp_decision.retry_after_ms,
+                    "retry_after_basis": bp_decision.retry_after_basis,
+                    "backpressure": bp_decision.telemetry(),
+                },
+                headers=bp_decision.headers(),
+            )
+        bp_telemetry = bp_decision.telemetry()
     # TE-1: None (nothing changes) unless flag v1_escalation is on or x_escalation was sent.
     escalation_plan = _plan_escalation(
         request,
@@ -2556,6 +2691,10 @@ async def openai_chat_completions(
                     )
                 if escalation_receipt is not None:
                     meta["escalation"] = escalation_receipt
+                if bp_telemetry is not None:
+                    meta["backpressure"] = bp_telemetry
+                if predispatch_telemetry is not None:
+                    meta["predispatch_classification"] = predispatch_telemetry
                 _apply_request_key_metadata(meta, request_keys)
                 final_chunk["x_orchestrator_metadata"] = meta
             yield f"data: {json.dumps(final_chunk)}\n\n"
@@ -2600,6 +2739,40 @@ async def openai_chat_completions(
                         _clear_request_trace_keys(primitives, request_keys)
                     finally:
                         await _release_v1_lease()
+                if dynamic_bp_enabled:
+                    from src.scheduling.queue_backpressure import (
+                        DEFAULT_CONTENTION_FALLBACK_S,
+                        record_backpressure_bounce,
+                        resolve_backpressure_decision,
+                    )
+
+                    bounce_decision = resolve_backpressure_decision(
+                        admission=getattr(state, "admission", None),
+                        role=resolved_role_name,
+                        backend_url=resolved_backend_url,
+                        fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                        for_bounce=True,
+                    )
+                    record_backpressure_bounce(
+                        bounce_decision,
+                        route="/v1/chat/completions",
+                        error_kind=str(error.get("type") or "admission_denied"),
+                        role=resolved_role_name,
+                        task_id=chat_id,
+                        progress_logger=getattr(state, "progress_logger", None),
+                    )
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": error,
+                            "detail": error["message"],
+                            "retry_after_s": bounce_decision.retry_after_s,
+                            "retry_after_ms": bounce_decision.retry_after_ms,
+                            "retry_after_basis": bounce_decision.retry_after_basis,
+                            "backpressure": bounce_decision.telemetry(),
+                        },
+                        headers=bounce_decision.headers(),
+                    )
                 return JSONResponse(
                     status_code=503,
                     content={"error": error, "detail": error["message"]},
@@ -2823,6 +2996,33 @@ async def openai_chat_completions(
                     # `except Exception` swallowed into a 200.
                     raise
                 except AdmissionDenied as e:
+                    if dynamic_bp_enabled:
+                        from src.scheduling.queue_backpressure import (
+                            DEFAULT_CONTENTION_FALLBACK_S,
+                            record_backpressure_bounce,
+                            resolve_backpressure_decision,
+                        )
+
+                        bounce_decision = resolve_backpressure_decision(
+                            admission=getattr(state, "admission", None),
+                            role=resolved_role_name,
+                            backend_url=resolved_backend_url,
+                            fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                            for_bounce=True,
+                        )
+                        record_backpressure_bounce(
+                            bounce_decision,
+                            route="/v1/chat/completions",
+                            error_kind="admission_denied",
+                            role=resolved_role_name,
+                            task_id=chat_id,
+                            progress_logger=getattr(state, "progress_logger", None),
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail=str(e),
+                            headers=bounce_decision.headers(),
+                        ) from e
                     raise HTTPException(
                         status_code=503, detail=str(e),
                         headers={"Retry-After": "5", "retry-after-ms": "5000"},
@@ -2896,6 +3096,10 @@ async def openai_chat_completions(
                 )
             if escalation_receipt is not None:
                 response_meta["escalation"] = escalation_receipt
+            if bp_telemetry is not None:
+                response_meta["backpressure"] = bp_telemetry
+            if predispatch_telemetry is not None:
+                response_meta["predispatch_classification"] = predispatch_telemetry
             _apply_request_key_metadata(response_meta, request_keys)
         else:
             response_meta = None

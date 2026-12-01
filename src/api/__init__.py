@@ -394,6 +394,48 @@ def create_app() -> FastAPI:
         # introspect the request priority from here without re-parsing, so
         # use a conservative middle-ground default.
         _log_contention_denied(request, exc)
+        from src.features import features as _features
+
+        if _features().dynamic_queue_backpressure:
+            from src.scheduling.queue_backpressure import (
+                DEFAULT_CONTENTION_FALLBACK_S,
+                record_backpressure_bounce,
+                resolve_backpressure_decision,
+            )
+
+            state = get_state()
+            provenance = exc.provenance()
+            role = str(provenance.get("role", ""))
+            decision = resolve_backpressure_decision(
+                admission=getattr(state, "admission", None),
+                role=role,
+                fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                for_bounce=True,
+            )
+            record_backpressure_bounce(
+                decision,
+                route=request.url.path,
+                error_kind="contention_denied",
+                role=role,
+                task_id=request.headers.get("x-task-id") or "",
+                failure_provenance=provenance,
+                progress_logger=getattr(state, "progress_logger", None),
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "contention_denied",
+                    "detail": str(exc),
+                    "retry_after_s": decision.retry_after_s,
+                    "retry_after_ms": decision.retry_after_ms,
+                    "retry_after_basis": decision.retry_after_basis,
+                    "backpressure": decision.telemetry(),
+                    "error_code": 503,
+                    "error_detail": str(exc),
+                    "failure_provenance": provenance,
+                },
+                headers=decision.headers(),
+            )
         return JSONResponse(
             status_code=503,
             content={
@@ -430,6 +472,40 @@ def create_app() -> FastAPI:
         # an explicit typed error — never a truncated or empty answer.
         status = 503 if exc.retryable else 413
         headers = {"Retry-After": "10"} if exc.retryable else None
+        extra_body: dict[str, object] = {}
+        if exc.retryable:
+            from src.features import features as _features
+
+            if _features().dynamic_queue_backpressure:
+                from src.scheduling.queue_backpressure import (
+                    DEFAULT_OVERFLOW_FALLBACK_S,
+                    record_backpressure_bounce,
+                    resolve_backpressure_decision,
+                )
+
+                state = get_state()
+                decision = resolve_backpressure_decision(
+                    admission=getattr(state, "admission", None),
+                    role=exc.role,
+                    backend_url=exc.backend_url,
+                    fallback_delay_s=DEFAULT_OVERFLOW_FALLBACK_S,
+                    for_bounce=True,
+                )
+                record_backpressure_bounce(
+                    decision,
+                    route=request.url.path,
+                    error_kind="context_overflow",
+                    role=exc.role,
+                    task_id=request.headers.get("x-task-id") or "",
+                    progress_logger=getattr(state, "progress_logger", None),
+                )
+                headers = decision.headers()
+                extra_body = {
+                    "retry_after_s": decision.retry_after_s,
+                    "retry_after_ms": decision.retry_after_ms,
+                    "retry_after_basis": decision.retry_after_basis,
+                    "backpressure": decision.telemetry(),
+                }
         logger.warning(
             "Context overflow for %s %s: kind=%s role=%s n_prompt=%s n_ctx=%s",
             request.method, request.url.path, exc.kind, exc.role,
@@ -443,6 +519,7 @@ def create_app() -> FastAPI:
                 "error_code": status,
                 "error_detail": str(exc),
                 "context_overflow": exc.to_dict(),
+                **extra_body,
             },
             headers=headers,
         )

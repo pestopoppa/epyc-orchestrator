@@ -39,7 +39,9 @@ Usage:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
+import math
 from pathlib import Path
 import threading
 import time
@@ -49,6 +51,35 @@ from src.registry.stack_priors import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SlotCapacity:
+    """DAR-LAT-1 compatible admission-ledger capacity snapshot for one backend."""
+
+    role: str
+    backend_url: str
+    queued: int
+    waiting_interactive: int
+    waiting_background: int
+    running: int
+    limit: int
+    kv_occupancy: float | None = None
+    expected_latency_s: float | None = None
+    observed_at_monotonic: float | None = None
+    source: str = "admission_ledger"
+    basis: str = "admission_ledger"
+
+
+@dataclass(frozen=True)
+class WaitEstimate:
+    """DAR-LAT-1 compatible expected wait estimate with provenance."""
+
+    expected_wait_s: float | None
+    basis: str
+    source: str
+    snapshot: SlotCapacity | None = None
+    stale: bool = False
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -148,6 +179,7 @@ class AdmissionController:
             url: {"interactive": 0, "background": 0}
             for url in self._limits
         }
+        self._latency_ema_s: dict[str, tuple[float, float]] = {}
 
     @classmethod
     def from_defaults(cls) -> AdmissionController:
@@ -259,6 +291,141 @@ class AdmissionController:
                 "waiting_background": int(waiting.get("background", 0)),
             }
         return status
+
+    def record_latency(
+        self,
+        backend_url: str,
+        latency_s: float,
+        *,
+        alpha: float = 0.3,
+        now: float | None = None,
+    ) -> None:
+        """Record an observed service latency sample (seconds) for EMA estimation."""
+        if (
+            isinstance(latency_s, bool)
+            or not isinstance(latency_s, (int, float))
+            or not math.isfinite(latency_s)
+            or latency_s < 0.0
+        ):
+            return
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(alpha)
+            or not (0.0 < alpha <= 1.0)
+        ):
+            alpha = 0.3
+        sample_ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            prev = self._latency_ema_s.get(backend_url)
+            if prev is None:
+                ema = float(latency_s)
+            else:
+                ema = float(alpha) * float(latency_s) + (1.0 - float(alpha)) * prev[0]
+            self._latency_ema_s[backend_url] = (ema, sample_ts)
+
+    def slot_capacity(
+        self,
+        backend_url: str,
+        *,
+        role: str = "",
+        kv_occupancy: float | None = None,
+        expected_latency_s: float | None = None,
+        now: float | None = None,
+    ) -> SlotCapacity | None:
+        """Return a DAR-LAT-1 ``SlotCapacity`` snapshot for ``backend_url``."""
+        sem = self._semaphores.get(backend_url)
+        if sem is None:
+            return None
+        limit = int(self._limits.get(backend_url, 0))
+        available = int(sem._value)  # type: ignore[attr-defined]
+        running = max(0, limit - available)
+        with self._lock:
+            waiting = dict(self._waiting.get(backend_url, {}))
+            ema_entry = self._latency_ema_s.get(backend_url)
+        waiting_interactive = int(waiting.get("interactive", 0))
+        waiting_background = int(waiting.get("background", 0))
+        queued = waiting_interactive + waiting_background
+        resolved_latency = expected_latency_s
+        observed_at = time.monotonic() if now is None else float(now)
+        source = "admission_ledger"
+        if resolved_latency is None and ema_entry is not None:
+            resolved_latency, observed_at = ema_entry
+            source = "admission_ledger_ema"
+        return SlotCapacity(
+            role=role,
+            backend_url=backend_url,
+            queued=queued,
+            waiting_interactive=waiting_interactive,
+            waiting_background=waiting_background,
+            running=running,
+            limit=limit,
+            kv_occupancy=kv_occupancy,
+            expected_latency_s=resolved_latency,
+            observed_at_monotonic=observed_at,
+            source=source,
+            basis="admission_ledger",
+        )
+
+    def expected_wait_s(
+        self,
+        backend_url: str,
+        priority: str = "interactive",
+        *,
+        role: str = "",
+        kv_occupancy: float | None = None,
+        expected_latency_s: float | None = None,
+        now: float | None = None,
+    ) -> WaitEstimate:
+        """Estimate expected queue wait in seconds from the single admission ledger."""
+        snapshot = self.slot_capacity(
+            backend_url,
+            role=role,
+            kv_occupancy=kv_occupancy,
+            expected_latency_s=expected_latency_s,
+            now=now,
+        )
+        if snapshot is None:
+            return WaitEstimate(
+                expected_wait_s=None,
+                basis="absent",
+                source="admission_ledger",
+                snapshot=None,
+            )
+        if snapshot.limit > 0 and snapshot.running < snapshot.limit and snapshot.queued == 0:
+            return WaitEstimate(
+                expected_wait_s=0.0,
+                basis="free_slot",
+                source=snapshot.source,
+                snapshot=snapshot,
+            )
+        lat = snapshot.expected_latency_s
+        if (
+            lat is None
+            or isinstance(lat, bool)
+            or not isinstance(lat, (int, float))
+            or not math.isfinite(lat)
+            or lat < 0.0
+        ):
+            return WaitEstimate(
+                expected_wait_s=None,
+                basis="no_latency_prior",
+                source=snapshot.source,
+                snapshot=snapshot,
+            )
+        prio = self._norm_priority(priority)
+        ahead_waiters = (
+            snapshot.waiting_interactive if prio == "interactive" else snapshot.queued
+        )
+        effective_limit = max(1, snapshot.limit)
+        in_flight_ahead = 1 if snapshot.running >= effective_limit else 0
+        wait_s = float(lat) * ((ahead_waiters + in_flight_ahead) / effective_limit)
+        return WaitEstimate(
+            expected_wait_s=max(0.0, wait_s),
+            basis="dar_lat_1_ledger",
+            source=snapshot.source,
+            snapshot=snapshot,
+        )
 
 
 # Shared (unified) KV pool admission lives in src/scheduling/kv_pool_admission.py

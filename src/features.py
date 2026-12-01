@@ -574,6 +574,15 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # orchestrator tool-output path (src/security/datafilter_sanitizer.py).
     # Default OFF in test and prod; off = zero-overhead no-op.
     FeatureSpec("datafilter_tool_sanitizer", False, False, "DATAFILTER_TOOL_SANITIZER", "DATAFILTER-8B-PREP: DataFilter-8B short-instruction extractor + Llama-3.1 special-token round-trip guard running in shadow mode in front of the orchestrator tool-output path (default off)"),
+    # HS-OD-9 (2026-12-01): derive backpressure Retry-After delay and pre-dispatch queue hold
+    # dynamically from live admission-ledger / DAR-LAT-1 queue state with bounded smoothing,
+    # hysteresis, zero-delay pass-through below threshold, and safe fallback to constants.
+    # Default OFF in test and prod; off = 100% unchanged legacy constant backpressure.
+    FeatureSpec("dynamic_queue_backpressure", False, False, "DYNAMIC_QUEUE_BACKPRESSURE", "HS-OD-9: derive backpressure delay dynamically from live admission-ledger / DAR-LAT-1 queue state with bounded smoothing and constant fallback (default off)", env_on="1", env_off="0"),
+    # HS-TD-1 (2026-12-01): pre-dispatch typed risk/intent classification over explicit closed
+    # enum sets (risk tier, intent category, confidence, rationale) with fail-closed fallback
+    # and structured shadow/telemetry emission. Default OFF in test and prod; off = zero-overhead no-op.
+    FeatureSpec("predispatch_risk_classifier", False, False, "PREDISPATCH_RISK_CLASSIFIER", "HS-TD-1: pre-dispatch typed risk/intent classification over closed sets with fail-closed fallback and telemetry emission (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1173,6 +1182,8 @@ class Features:
     dar4_bilinear_predictor: bool = False  # DAR-4: descriptor-conditioned bilinear Q(prompt, model) predictor (default off)
     explicit_repl_max_tokens_contract: bool = False  # HS-OD-4: cumulative request.max_tokens budget + explicit metadata in default text REPL mode (default off)
     datafilter_tool_sanitizer: bool = False  # DATAFILTER-8B-PREP: shadow-mode DataFilter-8B tool-output sanitizer (default off)
+    dynamic_queue_backpressure: bool = False  # HS-OD-9: dynamic queue-state backpressure delay from admission-ledger / DAR-LAT-1 (default off)
+    predispatch_risk_classifier: bool = False  # HS-TD-1: pre-dispatch typed risk/intent classification over closed sets (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

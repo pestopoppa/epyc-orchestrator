@@ -349,6 +349,14 @@ class ChatResponse(BaseModel):
         ),
         **_omit_when_none(),
     )
+    predispatch_classification: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "HS-TD-1 pre-dispatch closed-set risk/intent classification telemetry "
+            "(present only when predispatch_risk_classifier is enabled)."
+        ),
+        **_omit_when_none(),
+    )
 
     @model_validator(mode="after")
     def normalize_nonfinite_floats(self) -> "ChatResponse":
