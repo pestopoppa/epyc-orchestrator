@@ -1178,3 +1178,10 @@ async def summarize_session_with_worker(
 
     fallback = build_session_summary_deterministic(records)
     return (fallback, []) if extract_scratchpad else fallback
+
+
+from src.graph.compaction_telemetry import (  # noqa: E402, F401
+    CompactionTelemetrySink,
+    emit_compaction_quality_record,
+    summarize_compaction_telemetry,
+)

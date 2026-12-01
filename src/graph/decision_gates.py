@@ -421,6 +421,16 @@ def _make_end_result(ctx: Ctx, answer: str, success: bool) -> End[TaskResult]:
             answer,
             repl_mode=ctx.state.repl_executions > 0,
         )
+        from src.graph.compaction_telemetry import emit_compaction_quality_record
+
+        emit_compaction_quality_record(
+            quality_monitor,
+            event="task_outcome",
+            task_id=ctx.state.task_id,
+            session_id=getattr(ctx.state, "session_id", "") or ctx.state.task_id,
+            turn=ctx.state.turns,
+            role=getattr(ctx.state, "current_role", "") or "",
+        )
 
     try:  # TOC-SP-6 trajectory artifact finalize (default off; no-op and never raises)
         from src.graph import trajectory_artifact

@@ -366,9 +366,13 @@ async def _refresh_two_level_summary(state: TaskState, deps: TaskDeps) -> None:
                     ]
 
                 if to_compact:
+                    pre_texts: list[str] = []
+                    post_texts: list[str] = []
                     for seg in to_compact:
+                        pre_texts.append(seg.consolidated or " ".join(seg.granular_blocks))
                         first_sentence = seg.consolidated.split(". ")[0] + "."
                         stub = f"[Compacted] {first_sentence}"
+                        post_texts.append(stub)
                         if shadow:
                             state.compaction_shadow_stubs[f"{seg.turn_range[0]}-{seg.turn_range[1]}"] = stub
                         else:
@@ -377,6 +381,22 @@ async def _refresh_two_level_summary(state: TaskState, deps: TaskDeps) -> None:
                     if state.compaction_quality_monitor is None:
                         state.compaction_quality_monitor = CompactionQualityMonitor()
                     state.compaction_quality_monitor.record_compaction(len(to_compact))
+                    from src.graph.compaction_telemetry import emit_compaction_quality_record
+
+                    emit_compaction_quality_record(
+                        state.compaction_quality_monitor,
+                        event="compaction",
+                        mode="shadow" if shadow else "live",
+                        task_id=state.task_id,
+                        session_id=getattr(state, "session_id", "") or state.task_id,
+                        turn=state.turns,
+                        role=role_str,
+                        trigger=trigger or "",
+                        pre_text="\n".join(pre_texts),
+                        post_text="\n".join(post_texts),
+                        segments_evaluated=len(compactable),
+                        segments_targeted=len(to_compact),
+                    )
 
     # CF Phase 3c: Check if any compacted segment's identifiers appear in
     # the current turn's content (reference miss = compacted content was needed)
@@ -410,6 +430,21 @@ async def _refresh_two_level_summary(state: TaskState, deps: TaskDeps) -> None:
                 overlap = current_ids & lost_ids
                 if overlap:
                     state.compaction_quality_monitor.record_reference_miss()
+                    from src.graph.compaction_telemetry import emit_compaction_quality_record
+
+                    emit_compaction_quality_record(
+                        state.compaction_quality_monitor,
+                        event="reference_miss",
+                        mode="shadow" if _get_features().compaction_shadow else "live",
+                        task_id=state.task_id,
+                        session_id=getattr(state, "session_id", "") or state.task_id,
+                        turn=state.turns,
+                        role=getattr(state, "current_role", "") or "",
+                        pre_text=" ".join(seg.granular_blocks) or seg.consolidated,
+                        post_text=surviving,
+                        segments_evaluated=len(state.consolidated_segments),
+                        segments_targeted=1,
+                    )
                     log.info(
                         "CF-3c quality monitor: compacted segment referenced "
                         "(turn_range=%s, overlap=%s, miss_rate=%.1f%%)",

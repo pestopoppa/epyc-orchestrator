@@ -1257,6 +1257,28 @@ class Features:
         if self.dcp_for_consult and not self.dcp_pre_assembly:
             errors.append("dcp_for_consult feature requires dcp_pre_assembly feature")
 
+        # Compaction quality flag-set consistency guards (TOC-CMP-14 / CF-3c)
+        if self.compaction_shadow and not self.two_level_condensation:
+            errors.append(
+                "compaction_shadow feature requires two_level_condensation feature "
+                "(otherwise _refresh_two_level_summary is never reached)"
+            )
+        if self.two_level_condensation and self.context_arm_ab:
+            errors.append(
+                "two_level_condensation feature conflicts with context_arm_ab feature "
+                "(confounder in TOC-CMP-4 3-arm runs)"
+            )
+        if self.two_level_condensation and not self.session_log:
+            errors.append(
+                "two_level_condensation feature requires session_log feature "
+                "(_init_session_log is disabled when session_log=False)"
+            )
+        if self.compaction_shadow and not self.session_log:
+            errors.append(
+                "compaction_shadow feature requires session_log feature "
+                "(_init_session_log is disabled when session_log=False)"
+            )
+
         # RestrictedPython requires the library
         if self.restricted_python:
             try:
