@@ -96,7 +96,7 @@ def test_first_call_arms_and_writes_no_window(tmp_path):
     j = _journal(tmp_path, 3)
     assert rr.record_closed_windows(j, window=4) == []
     lines = rr.read_lines(rr.rate_path(tmp_path))
-    assert [(l["record"], l["armed_from_trial"]) for l in lines] == [("armed", 4)]
+    assert [(line["record"], line["armed_from_trial"]) for line in lines] == [("armed", 4)]
 
 
 def test_closed_windows_are_written_once_with_stated_denominators(tmp_path):
@@ -107,8 +107,8 @@ def test_closed_windows_are_written_once_with_stated_denominators(tmp_path):
         over = fail if tid == 4 else {}
         j.record(_entry(tid, FLAG if tid % 2 == 0 else OTHER, **over))
         rr.record_closed_windows(j, window=4)
-    lines = [l for l in rr.read_lines(rr.rate_path(tmp_path)) if l["record"] == "window"]
-    assert [l["window"]["start"] for l in lines] == [4, 8]
+    lines = [line for line in rr.read_lines(rr.rate_path(tmp_path)) if line["record"] == "window"]
+    assert [line["window"]["start"] for line in lines] == [4, 8]
     assert rr.record_closed_windows(j, window=4) == []   # idempotent
     w8 = lines[1]
     assert w8["retrospective"] is False and w8["armed_from_trial"] == 4
@@ -139,7 +139,7 @@ def test_ledger_records_add_the_diff_repeat_rate(tmp_path):
     for tid in range(1, 8):
         j.record(_entry(tid, OTHER))
     assert rr.record_closed_windows(j, window=4) == [4]
-    line = [l for l in rr.read_lines(rr.rate_path(tmp_path)) if l["record"] == "window"][0]
+    line = [row for row in rr.read_lines(rr.rate_path(tmp_path)) if row["record"] == "window"][0]
     row = {r["metric"]: r for r in line["belief_measurements"]}[rr.METRIC_DIFF_REPEAT]
     assert (row["extra"]["numerator"], row["extra"]["denominator"]) == (1, 2)
 
@@ -150,7 +150,7 @@ def test_zero_keyed_window_writes_no_keyed_row(tmp_path):
     for tid in range(2):
         j.record(_entry(tid, {"type": "seed_batch"}))
     assert rr.record_closed_windows(j, window=2) == [0]
-    line = [l for l in rr.read_lines(rr.rate_path(tmp_path)) if l["record"] == "window"][0]
+    line = [row for row in rr.read_lines(rr.rate_path(tmp_path)) if row["record"] == "window"][0]
     assert [r["metric"] for r in line["belief_measurements"]] == [rr.METRIC_ALL]
 
 
@@ -181,9 +181,9 @@ def test_backfill_is_retrospective_with_zero_belief_rows(tmp_path):
     assert report["retrospective_lines"] == 2 and report["belief_rows"] == 0
     assert report["totals"] == {"all_trials": 8, "keyed_trials": 8, "reproposals": 3}
     lines = rr.read_lines(out)
-    assert all(l["retrospective"] is True and l["record"] == "retrospective_window"
-               and l["belief_measurements"] == [] and "4.7" in l["no_warrant_reason"]
-               for l in lines)
+    assert all(line["retrospective"] is True and line["record"] == "retrospective_window"
+               and line["belief_measurements"] == [] and "4.7" in line["no_warrant_reason"]
+               for line in lines)
     assert not rr.rate_path(tmp_path).exists()
     with pytest.raises(FileExistsError):
         rr.backfill(tmp_path, out, window=4)
@@ -200,10 +200,15 @@ def test_backfill_stops_at_the_armed_boundary(tmp_path):
     assert report["windows_before_trial"] == 6 and report["retrospective_lines"] == 3
 
 
-def test_autopilot_trial_paths_call_the_hook():
-    src = (ROOT / "scripts" / "autopilot" / "autopilot.py").read_text()
-    assert src.count("_record_reproposal_rate_windows(journal)") == 2
+def test_autopilot_trial_paths_call_the_hook(monkeypatch):
+    from tests.unit.autopilot_loop_harness import fresh_state, measured_result, run_loop_inner
+
     autopilot = importlib.import_module("autopilot")
+    skip = autopilot.SkipOutcome("skipped", "handler no-op", "numeric_trial")
+    for outcome in (measured_result(), skip):  # the metric trial and the skip-trial paths
+        run = run_loop_inner(monkeypatch, state=fresh_state(), dispatch_results=[outcome])
+        assert run.names.count("reproposal_rate") == 1
+        assert run.index("record") < run.index("reproposal_rate")
 
     class Broken:
         journal_dir = None
@@ -229,7 +234,7 @@ def test_journal_rewind_rotates_the_rate_file_and_rearms(tmp_path, caplog):
         j.record(_entry(tid, FLAG))
         rr.record_closed_windows(j, window=4)
     path = rr.rate_path(tmp_path)
-    assert [l["window"]["start"] for l in rr.read_lines(path) if l["record"] == "window"] == [4]
+    assert [line["window"]["start"] for line in rr.read_lines(path) if line["record"] == "window"] == [4]
 
     # Rewind: keep trials 0-2 only, then re-run ids 3.. with different content.
     shard = tmp_path / "autopilot_journal.jsonl"
@@ -240,17 +245,17 @@ def test_journal_rewind_rotates_the_rate_file_and_rearms(tmp_path, caplog):
     with caplog.at_level("WARNING", logger="autopilot"):
         assert rr.record_closed_windows(j2, window=4) == []
     [rotated] = list(tmp_path.glob(rr.RATE_FILENAME + ".rewound-*"))
-    assert [l["window"]["start"] for l in rr.read_lines(rotated) if l["record"] == "window"] == [4]
+    assert [line["window"]["start"] for line in rr.read_lines(rotated) if line["record"] == "window"] == [4]
     assert "rotated" in caplog.text
     fresh = rr.read_lines(path)
-    assert [(l["record"], l["armed_from_trial"]) for l in fresh] == [("armed", 4)]
+    assert [(line["record"], line["armed_from_trial"]) for line in fresh] == [("armed", 4)]
 
     for tid in range(4, 8):
         j2.record(_entry(tid, OTHER))
         rr.record_closed_windows(j2, window=4)
-    windows = [l for l in rr.read_lines(path) if l["record"] == "window"]
+    windows = [line for line in rr.read_lines(path) if line["record"] == "window"]
     assert [w["window"]["start"] for w in windows] == [4]    # the re-run window is written
-    old = [l for l in rr.read_lines(rotated) if l["record"] == "window"][0]
+    old = [line for line in rr.read_lines(rotated) if line["record"] == "window"][0]
     assert windows[0]["counts"]["fold_sha256"] != old["counts"]["fold_sha256"]   # new trials
     assert len(list(tmp_path.glob(rr.RATE_FILENAME + ".rewound-*"))) == 1
 
