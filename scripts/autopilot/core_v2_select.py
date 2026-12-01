@@ -10,7 +10,6 @@ load with ``AUTOPILOT_T1_CORE_ID``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from dataclasses import asdict, dataclass, field, is_dataclass
@@ -18,9 +17,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from experiment_journal import DEFAULT_JOURNAL_DIR, ExperimentJournal
-
 ORCH_ROOT = Path(__file__).resolve().parents[2]
+if str(ORCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(ORCH_ROOT))
+
+from experiment_journal import DEFAULT_JOURNAL_DIR, ExperimentJournal  # noqa: E402
+from src.autopilot_core.question_identity import (  # noqa: E402
+    stable_question_qid as _stable_question_qid,
+)
+
 DEFAULT_JOURNAL = ORCH_ROOT / "orchestration" / "autopilot_journal.jsonl"
 DEFAULT_STATE = ORCH_ROOT / "orchestration" / "autopilot_state.json"
 DEFAULT_CORE_OUT = ORCH_ROOT / "benchmarks" / "prompts" / "core_v2.jsonl"
@@ -58,11 +63,6 @@ class ItemStats:
             "p_correct": round(self.p_correct, 6),
             "partitions": sorted(self.partitions),
         }
-
-
-def _stable_question_qid(suite: str, prompt_text: str) -> str:
-    payload = f"{suite}\x00{prompt_text}".encode("utf-8", errors="replace")
-    return hashlib.sha1(payload).hexdigest()[:16]
 
 
 def _safe_bool(value: Any) -> bool:

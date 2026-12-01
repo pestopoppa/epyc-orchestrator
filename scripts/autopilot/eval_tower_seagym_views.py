@@ -81,6 +81,74 @@ def _explicit_view(value: Any) -> str | None:
     return _EXPLICIT_VIEW_ALIASES.get(key)
 
 
+def _classify_seagym_view(
+    question: Mapping[str, Any],
+    *,
+    tier: int | None = None,
+    details: Mapping[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    """Return ``(view, unknown_label)`` for one EvalTower question result.
+
+    ``unknown_label`` is ``None`` when the row matched a recognized explicit
+    view, partition, suite hint, or tier. Otherwise it carries the unrecognized
+    partition/view/tier label so ``build_seagym_view_summary`` accounts for
+    fallback classifications explicitly (SEA-1) instead of hiding them inside
+    ``"validation"``.
+    """
+    details = details or {}
+    unknown_label: str | None = None
+
+    for key in ("seagym_view", "eval_view", "view"):
+        raw = str(question.get(key) or "").strip()
+        if not raw:
+            continue
+        view = _explicit_view(raw)
+        if view:
+            return view, None
+        unknown_label = f"view:{raw.lower().replace('-', '_')}"
+
+    partition = str(question.get("partition") or "").strip().lower()
+    if partition:
+        view = _explicit_view(partition)
+        if view and not (view in {"validation", "test"} and partition == "core"):
+            return view, unknown_label
+
+    suite = str(question.get("suite") or "").strip().lower()
+    if partition == "core":
+        promotion_policy = _mapping(details.get("promotion_eval_policy"))
+        if promotion_policy.get("enabled"):
+            return "test", unknown_label
+        if tier == 0:
+            return "replay", unknown_label
+        if tier == 1:
+            return "validation", unknown_label
+        if tier == 3:
+            return "ood", unknown_label
+        if tier is not None and tier >= 2:
+            return "test", unknown_label
+        return "validation", unknown_label or f"core_unknown_tier:{tier}"
+    if partition in {"audit", "w6_audit"}:
+        return "ood", unknown_label
+    if partition in {"tool_sentinel", "sentinel"}:
+        return "replay", unknown_label
+    if partition:
+        unknown_label = unknown_label or f"partition:{partition}"
+
+    if suite.startswith("sentinel_"):
+        return "replay", unknown_label
+    if "ood" in suite or "out_of_distribution" in suite:
+        return "ood", unknown_label
+    if suite.endswith("_replay") or "replay" in suite:
+        return "replay", unknown_label
+    if tier == 3:
+        return "ood", unknown_label
+    if tier is not None and tier >= 2:
+        return "test", unknown_label
+    if tier == 1:
+        return "validation", unknown_label
+    return "validation", unknown_label or f"unknown_tier:{tier}"
+
+
 def seagym_view_for_question(
     question: Mapping[str, Any],
     *,
@@ -88,46 +156,8 @@ def seagym_view_for_question(
     details: Mapping[str, Any] | None = None,
 ) -> str:
     """Classify one compact EvalTower question result into a SEAGym view."""
-    details = details or {}
-    for key in ("seagym_view", "eval_view", "view", "partition"):
-        view = _explicit_view(question.get(key))
-        if view:
-            if (
-                key == "partition"
-                and view in {"validation", "test"}
-                and question.get(key) == "core"
-            ):
-                break
-            return view
-
-    partition = str(question.get("partition") or "").strip().lower()
-    suite = str(question.get("suite") or "").strip().lower()
-    if partition == "core":
-        promotion_policy = _mapping(details.get("promotion_eval_policy"))
-        if promotion_policy.get("enabled"):
-            return "test"
-        if tier == 0:
-            return "replay"
-        if tier == 1:
-            return "validation"
-        if tier == 3:
-            return "ood"
-        if tier is not None and tier >= 2:
-            return "test"
-        return "validation"
-    if partition in {"audit", "w6_audit"}:
-        return "ood"
-    if partition in {"tool_sentinel", "sentinel"} or suite.startswith("sentinel_"):
-        return "replay"
-    if "ood" in suite or "out_of_distribution" in suite:
-        return "ood"
-    if suite.endswith("_replay") or "replay" in suite:
-        return "replay"
-    if tier == 3:
-        return "ood"
-    if tier is not None and tier >= 2:
-        return "test"
-    return "validation"
+    view, _unknown = _classify_seagym_view(question, tier=tier, details=details)
+    return view
 
 
 def build_seagym_view_summary(payload: Any) -> dict[str, Any]:
@@ -151,10 +181,15 @@ def build_seagym_view_summary(payload: Any) -> dict[str, Any]:
     }
 
     suite_counts: dict[str, Counter[str]] = {view: Counter() for view in SEAGYM_VIEWS}
+    unknown_partitions: Counter[str] = Counter()
     for question in questions:
         view = seagym_view_for_question(question, tier=tier, details=details)
+        _, unknown_label = _classify_seagym_view(question, tier=tier, details=details)
         if view not in by_view:
+            unknown_partitions[f"view:{view}"] += 1
             view = "validation"
+        elif unknown_label is not None:
+            unknown_partitions[unknown_label] += 1
         bucket = by_view[view]
         bucket["n"] += 1
         if bool(question.get("correct")):
@@ -170,11 +205,14 @@ def build_seagym_view_summary(payload: Any) -> dict[str, Any]:
         bucket["quality"] = (float(bucket["correct"]) / n) * 3.0 if n else 0.0
         bucket["suite_counts"] = dict(sorted(suite_counts[view].items()))
 
+    unknown_partition_count = sum(unknown_partitions.values())
     return {
         "schema_version": SEAGYM_VIEW_SCHEMA_VERSION,
         "views": by_view,
         "view_counts": {view: by_view[view]["n"] for view in SEAGYM_VIEWS},
         "total_questions": len(questions),
+        "unknown_partition_count": unknown_partition_count,
+        "unknown_partitions": dict(sorted(unknown_partitions.items())),
         "tier": tier,
         "observe_only": True,
         "scoring_effect": "none",
@@ -183,16 +221,28 @@ def build_seagym_view_summary(payload: Any) -> dict[str, Any]:
 
 def render_seagym_view_summary(summary: Mapping[str, Any]) -> str:
     views = _mapping(summary.get("views"))
+    unknown_count = int(summary.get("unknown_partition_count") or 0)
+    unknown_map = _mapping(summary.get("unknown_partitions"))
     lines = [
         "# EvalTower SEAGym View Summary",
         "",
         f"- schema: `{summary.get('schema_version', SEAGYM_VIEW_SCHEMA_VERSION)}`",
         f"- observe_only: `{bool(summary.get('observe_only', True))}`",
         f"- total_questions: `{int(summary.get('total_questions') or 0)}`",
-        "",
-        "| view | n | correct | quality | suites |",
-        "|---|---:|---:|---:|---|",
     ]
+    if unknown_count > 0:
+        unknown_text = ", ".join(f"{k}={v}" for k, v in sorted(unknown_map.items()))
+        lines.append(
+            f"- unknown_partition_count: `{unknown_count}`"
+            + (f" ({unknown_text})" if unknown_text else "")
+        )
+    lines.extend(
+        [
+            "",
+            "| view | n | correct | quality | suites |",
+            "|---|---:|---:|---:|---|",
+        ]
+    )
     for view in SEAGYM_VIEWS:
         bucket = _mapping(views.get(view))
         suites = _mapping(bucket.get("suite_counts"))

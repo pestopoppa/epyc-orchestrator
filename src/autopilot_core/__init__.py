@@ -1,5 +1,8 @@
 """Shared autopilot-core abstractions importable by scripts/autopilot and src/api."""
 
+from importlib import import_module
+from typing import Any
+
 from src.autopilot_core.action_identity import (
     EPHEMERAL_ACTION_KEYS,
     action_signature,
@@ -27,13 +30,6 @@ from src.autopilot_core.multitier_decision import (
     evaluate_tier_validation,
 )
 from src.autopilot_core.pareto_math import dominates, hypervolume, median_objectives
-from src.autopilot_core.rlvr_tiers import (
-    RLVR_REWARD_POLICY,
-    RLVRReward,
-    RLVRTierSpec,
-    rlvr_reward_from_result,
-    spec_for_rlvr_tier,
-)
 from src.autopilot_core.sequential_verdict import (
     AXIS_QUALITY,
     AXIS_RATE,
@@ -139,3 +135,30 @@ __all__ = [
     "task_rate_qph_from_row",
     "DEFAULT_MAX_ATTEMPTS_PER_TIER",
 ]
+
+# DRIFT-4: lazily expose rlvr_tiers facade symbols via PEP 562 __getattr__ so
+# importing unrelated src.autopilot_core.* submodules never eagerly imports
+# rlvr_tiers at package-import time.
+_LAZY_RLVR_EXPORTS: frozenset[str] = frozenset(
+    {
+        "RLVR_REWARD_POLICY",
+        "RLVRReward",
+        "RLVRTierSpec",
+        "rlvr_reward_from_result",
+        "spec_for_rlvr_tier",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_RLVR_EXPORTS:
+        module = import_module("src.autopilot_core.rlvr_tiers")
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _LAZY_RLVR_EXPORTS)
+

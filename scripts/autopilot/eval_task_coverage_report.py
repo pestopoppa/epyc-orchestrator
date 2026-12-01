@@ -11,18 +11,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+ORCH_ROOT = Path(__file__).resolve().parents[2]
+if str(ORCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(ORCH_ROOT))
+
 try:
     from src.autopilot_core.journal_reconstruction import fold_supersession_events
 except Exception:  # pragma: no cover - import guard for standalone diagnostics
     fold_supersession_events = None  # type: ignore[assignment]
 
-ORCH_ROOT = Path(__file__).resolve().parents[2]
+from src.autopilot_core.question_identity import (  # noqa: E402
+    stable_question_qid as _stable_question_qid,
+)
+
 DEFAULT_JOURNAL_DIR = ORCH_ROOT / "orchestration"
 DEFAULT_POOL_CANDIDATES = (
     ORCH_ROOT / "benchmarks" / "prompts" / "question_pool.jsonl",
@@ -39,11 +47,6 @@ def _safe_pct(numerator: int | float, denominator: int | float) -> float:
     if not denominator:
         return 0.0
     return round(float(numerator) * 100.0 / float(denominator), 4)
-
-
-def _stable_question_qid(suite: str, prompt_text: str) -> str:
-    payload = f"{suite}\x00{prompt_text}".encode("utf-8", errors="replace")
-    return hashlib.sha1(payload).hexdigest()[:16]
 
 
 def _jsonl_batch_key(path: Path) -> tuple[int, str]:

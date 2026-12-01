@@ -88,6 +88,7 @@ PROMOTION_EVAL_MIN_N = 200
 PROMOTION_EVAL_MAX_N = 500
 PROMOTION_EVAL_DEFAULT_N = 500
 PROMOTION_EVAL_SUITE_HEALTH_GLOB = "item_analytics*.json"
+PROMOTION_EVAL_SUITE_HEALTH_MAX_AGE_DAYS = 14.0
 _EXPECTED_FREE_SCORERS = {"programmatic"}
 _CORE_METADATA_KEY = "__core_metadata__"
 _SPEED_ANALYTICS_MIN_TOKENS = 128
@@ -430,7 +431,11 @@ def _compact_oversized_eval_prompt(prompt: str) -> tuple[str, dict[str, Any]]:
 
 
 def _eval_no_progress_timeout_s(request_timeout_s: int) -> float:
-    """Max wall-clock gap between completed eval futures before failing closed."""
+    """Max wall-clock gap between completed eval futures before failing closed.
+
+    ET-8: an explicit ``0`` (or negative clamped to ``0.0``) means immediate
+    fail-fast (``timeout=0.0``), NEVER an unbounded wait.
+    """
     raw = os.environ.get("AUTOPILOT_EVAL_NO_PROGRESS_TIMEOUT_S", "").strip()
     if raw:
         try:
@@ -795,13 +800,10 @@ def _sample_scoreable_questions(
         return sample
 
     seen = {id(q) for q in sample}
-    replacements = []
-    for q in suite_qs:
-        if id(q) in seen or not _is_scoreable_question(q):
-            continue
-        replacements.append(q)
-        if len(replacements) == len(dead):
-            break
+    # ET-9: draw replacements via the caller's seeded RNG instead of taking
+    # head-of-file pool order, which over-represented leading pool items.
+    candidates = [q for q in suite_qs if id(q) not in seen and _is_scoreable_question(q)]
+    replacements = rng.sample(candidates, min(len(dead), len(candidates)))
 
     log.warning(
         "Excised %d structurally unscorable %s eval item(s); replacements=%d",
@@ -1138,8 +1140,13 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _stable_question_qid(suite: str, prompt_text: str) -> str:
-    payload = f"{suite}\x00{prompt_text}".encode("utf-8", errors="replace")
-    return hashlib.sha1(payload).hexdigest()[:16]
+    """Delegate to the single canonical ``src.autopilot_core.question_identity`` helper (QID-2).
+
+    See ``src.autopilot_core.question_identity.stable_question_qid`` for the
+    id-mutability contract (prompt-edit drift on content hashes vs upstream
+    renumbering drift on positional dataset ids).
+    """
+    return _shared_stable_question_qid(suite, prompt_text)
 
 
 def _question_result_qid(q: dict[str, Any]) -> str:
@@ -1754,19 +1761,42 @@ def _promotion_eval_n(default: int = PROMOTION_EVAL_DEFAULT_N) -> int:
     return min(PROMOTION_EVAL_MAX_N, max(PROMOTION_EVAL_MIN_N, raw))
 
 
-def _latest_promotion_suite_health_path() -> Path | None:
+def _promotion_suite_health_max_age_days() -> float:
+    """Freshness bound (days) for promotion suite-health reports (ET-15)."""
+    raw = os.environ.get("AUTOPILOT_SEQ_PROMOTION_SUITE_HEALTH_MAX_AGE_DAYS", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            log.warning(
+                "Invalid AUTOPILOT_SEQ_PROMOTION_SUITE_HEALTH_MAX_AGE_DAYS=%r; using default",
+                raw,
+            )
+        else:
+            return max(0.0, value)
+    return PROMOTION_EVAL_SUITE_HEALTH_MAX_AGE_DAYS
+
+
+def _latest_promotion_suite_health_path(
+    *,
+    max_age_days: float | None = None,
+) -> Path | None:
     override = os.environ.get("AUTOPILOT_SEQ_PROMOTION_SUITE_HEALTH_PATH", "").strip()
     if override:
         path = Path(override)
         return path if path.exists() else None
     reports_dir = Path(__file__).resolve().parents[2] / "orchestration" / "reports"
+    now = time.time()
     candidates = []
     for path in reports_dir.glob(PROMOTION_EVAL_SUITE_HEALTH_GLOB):
         try:
-            candidates.append((path.stat().st_mtime, path))
+            mtime = path.stat().st_mtime
         except OSError:
             # A report may disappear or become inaccessible during discovery.
             continue
+        if max_age_days is not None and max(0.0, (now - mtime) / 86400.0) > max_age_days:
+            continue
+        candidates.append((mtime, path))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
@@ -1775,12 +1805,41 @@ def _promotion_excluded_suites_from_health() -> tuple[set[str], dict[str, Any]]:
     if path is None:
         return set(), {"path": None, "status": "missing", "excluded_suites": []}
     try:
+        st = path.stat()
         data = json.loads(path.read_text())
     except Exception as exc:  # noqa: BLE001
         return set(), {
             "path": str(path),
             "status": "unreadable",
             "error": str(exc),
+            "excluded_suites": [],
+        }
+    now = time.time()
+    age_days = max(0.0, (now - st.st_mtime) / 86400.0)
+    if isinstance(data, dict):
+        raw_generated_at = str(data.get("generated_at") or "").strip()
+        if raw_generated_at:
+            try:
+                parsed = datetime.fromisoformat(raw_generated_at.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                gen_age_days = max(0.0, (now - parsed.timestamp()) / 86400.0)
+                age_days = max(age_days, gen_age_days)
+            except ValueError:
+                pass
+    max_age_days = _promotion_suite_health_max_age_days()
+    if age_days > max_age_days:
+        log.warning(
+            "Ignoring stale promotion suite health report %s (age=%.2fd > max=%.2fd)",
+            path,
+            age_days,
+            max_age_days,
+        )
+        return set(), {
+            "path": str(path),
+            "status": "stale",
+            "age_days": round(age_days, 3),
+            "max_age_days": max_age_days,
             "excluded_suites": [],
         }
     windows = data.get("windows") if isinstance(data, dict) else {}
@@ -3256,6 +3315,9 @@ from src.autopilot_core.instrument_era_guard import (  # noqa: E402
     active_eval_quality_era,
     designed_core_activation_guard,
 )
+from src.autopilot_core.question_identity import (  # noqa: E402
+    stable_question_qid as _shared_stable_question_qid,
+)
 from src.behavior_signature import normalized_answer_hash  # noqa: E402
 from src.llm_primitives.stat_tests import (  # noqa: E402
     CALIBRATION_METRIC_KEYS,
@@ -3598,6 +3660,7 @@ class _GenOutcome:
 from src.autopilot_core.verification_families import (  # noqa: E402
     VERIFICATION_FAMILIES as VERIFICATION_FAMILIES,
     cross_family_status as _cross_family_status,
+    resolve_family_input as _resolve_family_input,
 )
 
 
@@ -3851,7 +3914,31 @@ def _loader_error_eval_result(
 # statistically grounded instead of raw-delta.
 
 
-def _arm_outcome_excluded(outcomes: "Mapping[str, Any]") -> dict[str, int]:
+def _iter_arm_outcome_entries(
+    outcomes: "Mapping[Any, Any] | Sequence[Any]",
+) -> list[tuple[str, Any]]:
+    """Normalize a mapping or row sequence of arm outcomes into ``(qid, value)`` pairs."""
+    if isinstance(outcomes, Mapping):
+        return [(str(qid), value) for qid, value in outcomes.items()]
+    entries: list[tuple[str, Any]] = []
+    for item in outcomes:
+        if isinstance(item, QuestionOutcome):
+            qid = str(item.qid or "").strip()
+        elif isinstance(item, Mapping):
+            qid = str(item.get("qid") or item.get("question_id") or item.get("id") or "").strip()
+        else:
+            qid = str(
+                getattr(item, "qid", None)
+                or getattr(item, "question_id", None)
+                or getattr(item, "id", None)
+                or ""
+            ).strip()
+        if qid:
+            entries.append((qid, item))
+    return entries
+
+
+def _arm_outcome_excluded(outcomes: "Mapping[str, Any] | Sequence[Any]") -> dict[str, int]:
     """Count, by disposition, the rows :func:`_arm_outcome_vector` dropped.
 
     Reported alongside the screen so a shrinking ``n`` is readable as an
@@ -3859,7 +3946,7 @@ def _arm_outcome_excluded(outcomes: "Mapping[str, Any]") -> dict[str, int]:
     denominator is indistinguishable from one that was never asserted.
     """
     counts: dict[str, int] = {}
-    for value in outcomes.values():
+    for _qid, value in _iter_arm_outcome_entries(outcomes):
         if isinstance(value, QuestionOutcome):
             continue
         if isinstance(value, Mapping):
@@ -3872,23 +3959,24 @@ def _arm_outcome_excluded(outcomes: "Mapping[str, Any]") -> dict[str, int]:
     return counts
 
 
-def _arm_outcome_vector(outcomes: "Mapping[str, Any]") -> dict[str, QuestionOutcome]:
-    """Coerce a ``{qid: correct}`` mapping into paired_stats QuestionOutcome form.
+def _arm_outcome_vector_with_duplicates(
+    outcomes: "Mapping[Any, Any] | Sequence[Any]",
+) -> tuple[dict[str, QuestionOutcome], dict[str, int]]:
+    """Coerce arm outcomes into ``(vector, duplicate_qids)`` (QID-3).
 
-    Accepts bare booleans or objects exposing ``.correct``/``["correct"]`` so an
-    arm can be fed either raw per-question correctness or richer result records.
-
-    CJ-8: when the value CARRIES a ``disposition``, a non-quality one
-    (``infra_failed`` / ``scoring_failed``) is EXCLUDED from the vector rather
-    than coerced to ``correct=False``. ``QuestionOutcome`` has no disposition
-    field, so this boundary was where the stamp died and an infra row became
-    indistinguishable from a real wrong answer inside McNemar. A bare bool
-    carries no disposition and is admitted unchanged — absent means ``scored``.
+    Accepts either a ``{qid: value}`` mapping (catching stringified key
+    collisions such as ``1`` vs ``"1"``) or a sequence of row objects/mappings.
+    Every duplicate qid collision is counted explicitly in ``duplicate_qids``
+    (extra occurrences beyond the first) instead of silently collapsing
+    last-write-wins.
     """
     vector: dict[str, QuestionOutcome] = {}
-    for qid, value in outcomes.items():
+    duplicates: dict[str, int] = {}
+    for qid, value in _iter_arm_outcome_entries(outcomes):
         if isinstance(value, QuestionOutcome):
-            vector[str(qid)] = value
+            if qid in vector:
+                duplicates[qid] = duplicates.get(qid, 0) + 1
+            vector[qid] = value
             continue
         if isinstance(value, Mapping):
             disposition = value.get("disposition")
@@ -3904,7 +3992,26 @@ def _arm_outcome_vector(outcomes: "Mapping[str, Any]") -> dict[str, QuestionOutc
             suite = ""
         if not is_quality_admissible(disposition):
             continue
-        vector[str(qid)] = QuestionOutcome(qid=str(qid), suite=suite, correct=correct, trial_id=-1)
+        if qid in vector:
+            duplicates[qid] = duplicates.get(qid, 0) + 1
+        vector[qid] = QuestionOutcome(qid=qid, suite=suite, correct=correct, trial_id=-1)
+    return vector, duplicates
+
+
+def _arm_outcome_vector(outcomes: "Mapping[str, Any] | Sequence[Any]") -> dict[str, QuestionOutcome]:
+    """Coerce a ``{qid: correct}`` mapping (or row sequence) into paired_stats QuestionOutcome form.
+
+    Accepts bare booleans or objects exposing ``.correct``/``["correct"]`` so an
+    arm can be fed either raw per-question correctness or richer result records.
+
+    CJ-8: when the value CARRIES a ``disposition``, a non-quality one
+    (``infra_failed`` / ``scoring_failed``) is EXCLUDED from the vector rather
+    than coerced to ``correct=False``. ``QuestionOutcome`` has no disposition
+    field, so this boundary was where the stamp died and an infra row became
+    indistinguishable from a real wrong answer inside McNemar. A bare bool
+    carries no disposition and is admitted unchanged — absent means ``scored``.
+    """
+    vector, _duplicates = _arm_outcome_vector_with_duplicates(outcomes)
     return vector
 
 
@@ -3951,20 +4058,43 @@ def screen_paired_arms(
     prepared: list[dict[str, Any]] = []
     for arm in arms:
         label = str(arm.get("label", f"arm{len(prepared)}"))
-        raw = arm.get("outcomes") or {}
-        vector = _arm_outcome_vector(raw)
+        raw = arm.get("outcomes")
+        if raw is None:
+            raw = {}
+        vector, duplicate_qids = _arm_outcome_vector_with_duplicates(raw)
+        # Merge any upstream duplicate-qid accounting recorded when constructing
+        # a dict-keyed arm payload (e.g. eval_math_rebaseline).
+        upstream_dups = arm.get("duplicate_qids")
+        if isinstance(upstream_dups, Mapping):
+            for dup_qid, count in upstream_dups.items():
+                try:
+                    c = int(count)
+                except (TypeError, ValueError):
+                    continue
+                if c > 0:
+                    duplicate_qids[str(dup_qid)] = duplicate_qids.get(str(dup_qid), 0) + c
+        rerun_raw = arm.get("rerun_outcomes")
+        rerun_vector: dict[str, QuestionOutcome] | None = None
+        rerun_duplicate_qids: dict[str, int] = {}
+        if rerun_raw:
+            rerun_vector, rerun_duplicate_qids = _arm_outcome_vector_with_duplicates(rerun_raw)
+        if duplicate_qids or rerun_duplicate_qids:
+            log.warning(
+                "QID-3: paired arm %r had duplicate qid collisions (outcomes=%d, rerun=%d)",
+                label,
+                sum(duplicate_qids.values()),
+                sum(rerun_duplicate_qids.values()),
+            )
         prepared.append(
             {
                 "label": label,
                 "vector": vector,
+                "duplicate_qids": duplicate_qids,
+                "rerun_duplicate_qids": rerun_duplicate_qids,
                 "profile": arm.get("profile"),
                 # Rerun arm R (second run of THIS arm as baseline), same shape as
                 # ``outcomes``; None when not supplied.
-                "rerun_vector": (
-                    _arm_outcome_vector(arm["rerun_outcomes"])
-                    if arm.get("rerun_outcomes")
-                    else None
-                ),
+                "rerun_vector": rerun_vector,
                 # CJ-9. Rows excluded for a non-quality disposition, by disposition.
                 "excluded": _arm_outcome_excluded(raw),
             }
@@ -3976,13 +4106,19 @@ def screen_paired_arms(
         total = len(vector)
         correct = sum(1 for o in vector.values() if o.correct)
         lo, hi = wilson_interval(correct, total, z=z)
+        dup_map = dict(sorted(arm["duplicate_qids"].items()))
+        dup_count = sum(dup_map.values())
         per_arm[arm["label"]] = {
             "n": total,
             "correct": correct,
             # CJ-9. `n` is the DECIDED count; these rows were excluded because
             # they carry no quality signal, and were never scored as wrong.
             "excluded_non_quality": arm["excluded"],
-            "asserted_n": total + sum(arm["excluded"].values()),
+            # QID-3: explicit duplicate-qid accounting so colliding qids never
+            # silently shrink the McNemar shared-set denominator.
+            "duplicate_qid_count": dup_count,
+            "duplicate_qids": dup_map,
+            "asserted_n": total + sum(arm["excluded"].values()) + dup_count,
             "accuracy": (correct / total) if total else None,
             "wilson_lower": round(lo, 6),
             "wilson_upper": round(hi, 6),
@@ -4387,6 +4523,17 @@ class EvalTower:
         on_question: "Callable[[str], None] | None" = None,
         on_progress: "Callable[[dict[str, Any]], None] | None" = None,
     ):
+        """Initialize the tiered evaluator.
+
+        Thread-safety contract (ET-14):
+            ``on_question`` may be triggered from multiple worker threads when
+            ``_eval_batch`` runs with ``workers > 1``. Callers MUST provide a
+            thread-safe callback (for example, ``AutoPilotTUI.set_prompt`` holds
+            its internal lock around prompt tap writes). As defense-in-depth,
+            ``EvalTower`` also serializes ``on_question`` invocations under
+            ``self._on_question_lock`` so concurrent worker threads cannot
+            interleave callback writes.
+        """
         self.url = url
         self.timeout = timeout
         self._sentinel_path = sentinel_path or SENTINEL_PATH
@@ -4412,6 +4559,7 @@ class EvalTower:
         # Kept on the evaluator only for the duration of eval_t1_observation(); ordinary
         # eval_t1 call signatures and behavior remain unchanged.
         self._core_rotation_observation_context: dict[str, Any] | None = None
+        self._on_question_lock = threading.Lock()
         self.on_question = on_question
         self.on_progress = on_progress
 
@@ -4688,38 +4836,76 @@ class EvalTower:
         if not items:
             raise ValueError(f"{path}: designed core contains no questions")
 
-        lookup: dict[str, dict[str, Any]] = {}
+        qualified_lookup: dict[str, list[dict[str, Any]]] = {}
+        bare_lookup: dict[str, list[dict[str, Any]]] = {}
         if any(kind == "id" for kind, _ in items):
             pool = self._load_pool()
             if not pool:
                 raise ValueError(f"{path}: question pool unavailable for id references")
-            for suite_qs in pool.values():
+            for suite_key, suite_qs in pool.items():
                 for question in suite_qs:
                     qid = str(question.get("id", "")).strip()
                     if not qid:
                         continue
-                    lookup.setdefault(qid, question)
-                    suite = str(question.get("suite", "")).strip()
+                    bare_lookup.setdefault(qid, []).append(question)
+                    suite = str(question.get("suite") or suite_key or "").strip()
                     if suite:
-                        lookup.setdefault(f"{suite}/{qid}", question)
+                        qualified_lookup.setdefault(f"{suite}/{qid}", []).append(question)
 
         questions: list[dict] = []
         missing_ids: list[str] = []
+        ambiguous_ids: dict[str, list[str]] = {}
         for kind, value in items:
             if kind == "question":
                 questions.append(value)
                 continue
             qid = str(value)
-            bare_id = qid.split("/", 1)[1] if "/" in qid else qid
-            question = lookup.get(qid) or lookup.get(bare_id)
-            if question is None:
+            # QID-3: never resolve a qualified "suite/id" onto a different
+            # suite's bare id, and never resolve an ambiguous bare id via
+            # first-suite-iterated wins.
+            if "/" in qid:
+                matches = qualified_lookup.get(qid) or bare_lookup.get(qid) or []
+            else:
+                matches = bare_lookup.get(qid) or []
+            if not matches:
                 missing_ids.append(qid)
                 continue
-            questions.append(question)
+            if len(matches) > 1:
+                ambiguous_ids[qid] = sorted(
+                    {str(m.get("suite") or "<no-suite>") for m in matches}
+                )
+                continue
+            questions.append(matches[0])
 
         if missing_ids:
             raise ValueError(
                 f"{path}: {len(missing_ids)} core question id(s) not found: {missing_ids[:5]}"
+            )
+        if ambiguous_ids:
+            details = ", ".join(
+                f"{qid!r} in suites {suites}"
+                for qid, suites in sorted(ambiguous_ids.items())[:5]
+            )
+            raise ValueError(
+                f"{path}: {len(ambiguous_ids)} ambiguous/duplicate core question id(s) "
+                f"(disambiguate with 'suite/id'): {details}"
+            )
+
+        # QID-3: fail closed if the designed core itself contains duplicate qids,
+        # which would otherwise silently collapse in paired outcome vectors.
+        seen_core_qids: dict[str, int] = {}
+        duplicate_core_qids: list[str] = []
+        for q in questions:
+            resolved_qid = _question_result_qid(q)
+            seen_core_qids[resolved_qid] = seen_core_qids.get(resolved_qid, 0) + 1
+            if seen_core_qids[resolved_qid] == 2:
+                duplicate_core_qids.append(
+                    str(q.get("id") or q.get("qid") or resolved_qid)
+                )
+        if duplicate_core_qids:
+            raise ValueError(
+                f"{path}: designed core contains {len(duplicate_core_qids)} duplicate "
+                f"question id(s): {duplicate_core_qids[:5]}"
             )
 
         unscoreable = [q.get("id", "") for q in questions if not _is_scoreable_question(q)]
@@ -4858,9 +5044,16 @@ class EvalTower:
         scorer_for_judge = _load_orchestrator_debug_scorer()
         constrain_judge_output = bool(getattr(scorer_for_judge, "CONSTRAIN_JUDGE_OUTPUT", False))
         arm_key = str(q.get("_eval_batch_id") or "") or None
+        resolved_generator_model = _resolve_family_input(generator_model)
         judge_scores: list[dict[str, float]] = []
         for role in judge_roles:
-            independent, family_status = check_cross_family_status(generator_model, role)
+            # SCORE-22: resolve judge & generator roles to physical model names
+            # before invoking the cross-family gate so downstream checks/hooks
+            # never see opaque role strings like "reviewer".
+            resolved_judge_model = _resolve_family_input(role)
+            independent, family_status = check_cross_family_status(
+                resolved_generator_model, resolved_judge_model
+            )
             if not independent:
                 # EV-6b: `family_status` distinguishes a real same-family
                 # rejection from an "unverified" (unresolvable/unknown model
@@ -4868,10 +5061,11 @@ class EvalTower:
                 # judge), but only the former is a confirmed same-family
                 # finding.
                 log.warning(
-                    "Skipping rubric judge role %s (%s); not verified cross-family with %s",
+                    "Skipping rubric judge role %s (model=%s, %s); not verified cross-family with %s",
                     role,
+                    resolved_judge_model,
                     family_status,
-                    generator_model,
+                    resolved_generator_model,
                 )
                 continue
             resp = call_orchestrator_forced(
@@ -5016,7 +5210,12 @@ class EvalTower:
         eval_partition = str(q.get("eval_partition") or "core")
 
         if self.on_question:
-            self.on_question(prompt)
+            lock = getattr(self, "_on_question_lock", None)
+            if lock is not None:
+                with lock:
+                    self.on_question(prompt)
+            else:
+                self.on_question(prompt)
 
         start = time.time()
         try:
@@ -5309,8 +5508,10 @@ class EvalTower:
                     # mirrors debug_scorer's own precedence rather than
                     # duplicating it).
                     _independent, judge_independence = check_cross_family_status(
-                        str(resp.get("model") or resp.get("routed_to") or ""),
-                        _llm_judge_verifier_identity(scoring_config),
+                        _resolve_family_input(
+                            str(resp.get("model") or resp.get("routed_to") or "")
+                        ),
+                        _resolve_family_input(_llm_judge_verifier_identity(scoring_config)),
                     )
                 verdict, scoring_error = score_answer_or_error(
                     answer=answer,
@@ -5650,7 +5851,7 @@ class EvalTower:
                     fut = ex.submit(self._eval_question, q, client)
                     completed, not_done = wait(
                         {fut},
-                        timeout=no_progress_timeout_s or None,
+                        timeout=no_progress_timeout_s,
                         return_when=FIRST_COMPLETED,
                     )
                     if not completed:
@@ -5980,7 +6181,7 @@ class EvalTower:
                     break
                 completed, _ = wait(
                     pending,
-                    timeout=no_progress_timeout_s or None,
+                    timeout=no_progress_timeout_s,
                     return_when=FIRST_COMPLETED,
                 )
                 if not completed:
@@ -8194,6 +8395,27 @@ class EvalTower:
                 # the stable qid so the same question aligns across arms (only the
                 # forced role differs). Errored questions are dropped, matching the
                 # accuracy denominator above.
+                # QID-3: account for duplicate qids explicitly instead of silently
+                # overwriting last-write-wins in a dict comprehension.
+                arm_outcomes: dict[str, dict[str, Any]] = {}
+                arm_duplicate_qids: dict[str, int] = {}
+                for r in scored:
+                    if not r.qid:
+                        continue
+                    if r.qid in arm_outcomes:
+                        arm_duplicate_qids[r.qid] = arm_duplicate_qids.get(r.qid, 0) + 1
+                    arm_outcomes[r.qid] = {
+                        "correct": r.correct,
+                        "suite": getattr(r, "suite", "") or "",
+                        "disposition": getattr(r, "disposition", "") or "",
+                    }
+                if arm_duplicate_qids:
+                    log.warning(
+                        "QID-3: math_rebaseline arm %r had %d duplicate qid collision(s): %s",
+                        arm_label,
+                        sum(arm_duplicate_qids.values()),
+                        sorted(arm_duplicate_qids)[:5],
+                    )
                 arm_screens.append(
                     {
                         "label": arm_label,
@@ -8208,15 +8430,8 @@ class EvalTower:
                         # evidence. Replacing it changes which rows enter a
                         # published statistic, so it is a separate, measured
                         # change and not a side effect of this one.
-                        "outcomes": {
-                            r.qid: {
-                                "correct": r.correct,
-                                "suite": getattr(r, "suite", "") or "",
-                                "disposition": getattr(r, "disposition", "") or "",
-                            }
-                            for r in scored
-                            if r.qid
-                        },
+                        "outcomes": arm_outcomes,
+                        "duplicate_qids": arm_duplicate_qids,
                     }
                 )
         # Paired-significance screen over the arms: exact/normal McNemar p on the
@@ -8718,15 +8933,47 @@ class EvalTower:
         log.info("Hybrid eval: T1 result q=%.3f r=%.2f", t1.quality, t1.reliability)
         return t1
 
-    def progressive_eval(self, seed: int = 42) -> tuple[EvalResult, int]:
-        """Progressive evaluation: T0 → T1 if passed → T2 if Pareto candidate.
+    def progressive_eval(
+        self,
+        seed: int = 42,
+        *,
+        t0_min_quality: float = 2.5,
+        t1_n: int = EVAL_T1_SPEC_N,
+        t2_n: int = EVAL_T2_SPEC_N,
+        trial_id: int | None = None,
+        is_pareto_candidate: "Callable[[EvalResult], bool] | None" = None,
+    ) -> tuple[EvalResult, int]:
+        """Progressive evaluation: T0 → T1 (if T0 passes) → T2 (if Pareto candidate).
 
-        Returns (result, max_tier_reached).
+        ET-12: aligns the T0 gate with ``hybrid_eval`` (default ``2.5`` plus
+        ``quality_measured`` guard) and actually executes the documented T2
+        escalation when ``is_pareto_candidate(t1)`` holds for a measured T1
+        result. Returns ``(result, max_tier_reached)``.
         """
         t0 = self.eval_t0()
-        if t0.quality < 1.5:  # T0 binary gate
-            log.warning("T0 failed (quality=%.3f), skipping T1/T2", t0.quality)
+        if not getattr(t0, "quality_measured", True) or t0.quality < t0_min_quality:
+            log.warning(
+                "Progressive eval: T0 failed (quality=%.3f measured=%s threshold=%.3f), skipping T1/T2",
+                t0.quality,
+                getattr(t0, "quality_measured", True),
+                t0_min_quality,
+            )
             return t0, 0
 
-        t1 = self.eval_t1(seed=seed)
+        if trial_id is None:
+            t1 = self.eval_t1(n=t1_n, seed=seed)
+        else:
+            t1 = self.eval_t1(n=t1_n, seed=seed, trial_id=trial_id)
+
+        if (
+            is_pareto_candidate is not None
+            and getattr(t1, "quality_measured", True)
+            and bool(is_pareto_candidate(t1))
+        ):
+            if trial_id is None:
+                t2 = self.eval_t2(n=t2_n, seed=seed)
+            else:
+                t2 = self.eval_t2(n=t2_n, seed=seed, trial_id=trial_id)
+            return t2, 2
+
         return t1, 1

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import sys
 from collections import Counter, defaultdict
@@ -24,6 +25,7 @@ from src.autopilot_core.journal_reconstruction import fold_supersession_events
 from scripts.autopilot.journal_shards import journal_shards
 
 DEFAULT_JOURNAL_DIR = Path(__file__).resolve().parents[2] / "orchestration"
+log = logging.getLogger("autopilot.paired_stats")
 
 
 @dataclass(frozen=True)
@@ -120,14 +122,44 @@ def row_fingerprint(row: dict[str, Any]) -> str:
     return "sha1:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
-def trial_vectors(rows: Iterable[dict[str, Any]]) -> dict[int, dict[str, QuestionOutcome]]:
-    """Return trial_id -> qid -> outcome for vector-bearing rows."""
+def trial_vectors_with_duplicates(
+    rows: Iterable[dict[str, Any]],
+) -> tuple[dict[int, dict[str, QuestionOutcome]], dict[int, dict[str, int]]]:
+    """Return ``(vectors, duplicate_qids_by_trial)`` for vector-bearing rows (QID-3).
+
+    Duplicate qids within a trial are counted explicitly in
+    ``duplicate_qids_by_trial[trial_id][qid]`` (number of extra occurrences
+    beyond the first) and logged instead of silently collapsing last-write-wins.
+    """
     vectors: dict[int, dict[str, QuestionOutcome]] = {}
+    duplicates: dict[int, dict[str, int]] = {}
     for row in rows:
         outcomes = extract_question_outcomes(row)
         if not outcomes:
             continue
-        vectors[int(row["trial_id"])] = {outcome.qid: outcome for outcome in outcomes}
+        tid = int(row["trial_id"])
+        vec: dict[str, QuestionOutcome] = {}
+        dup_counts: dict[str, int] = {}
+        for outcome in outcomes:
+            if outcome.qid in vec:
+                dup_counts[outcome.qid] = dup_counts.get(outcome.qid, 0) + 1
+            vec[outcome.qid] = outcome
+        if dup_counts:
+            duplicates[tid] = dup_counts
+            log.warning(
+                "QID-3: trial %d had %d duplicate qid occurrence(s) across %d qid(s): %s",
+                tid,
+                sum(dup_counts.values()),
+                len(dup_counts),
+                sorted(dup_counts)[:5],
+            )
+        vectors[tid] = vec
+    return vectors, duplicates
+
+
+def trial_vectors(rows: Iterable[dict[str, Any]]) -> dict[int, dict[str, QuestionOutcome]]:
+    """Return trial_id -> qid -> outcome for vector-bearing rows."""
+    vectors, _duplicates = trial_vectors_with_duplicates(rows)
     return vectors
 
 

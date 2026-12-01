@@ -179,6 +179,15 @@ def roc_auc(
     n = len(scores)
     if len(labels) != n:
         raise ValueError(f"scores/labels length mismatch: {n} != {len(labels)}")
+    if n == 0:
+        return None
+    # SCORE-20: reject non-finite scores/labels and out-of-range non-binary
+    # labels cleanly instead of letting NaN/multiclass values fall into a class
+    # bucket or emit a bogus rank statistic.
+    if not all(math.isfinite(s) for s in scores):
+        return None
+    if not all(math.isfinite(y) and 0.0 <= y <= 1.0 for y in labels):
+        return None
 
     pos = sum(1 for y in labels if y >= 0.5)
     neg = n - pos
@@ -282,11 +291,20 @@ def compute_calibration_metrics(
         )
     n = len(conf)
     ece = expected_calibration_error(conf, lab, n_bins=10) if n else None
-    # AUROC is only meaningful with both classes present and enough distinct
-    # confidences for the confidence signal to rank examples.
+    # SCORE-20: align AUROC class-presence guard with roc_auc()'s `y >= 0.5`
+    # binary rule (not banker's round(), where round(0.5) == 0), reject
+    # non-finite / out-of-[0, 1] labels cleanly, and allow >= 2 distinct
+    # confidences (constant confidence remains undefined).
     auroc: float | None = None
-    if n and len({round(c, 6) for c in conf}) > 2 and len({round(y) for y in lab}) > 1:
-        auroc = roc_auc(conf, lab)
+    if (
+        n
+        and all(math.isfinite(c) for c in conf)
+        and all(math.isfinite(y) and 0.0 <= y <= 1.0 for y in lab)
+        and len({round(c, 6) for c in conf}) >= 2
+    ):
+        pos_count = sum(1 for y in lab if y >= 0.5)
+        if 0 < pos_count < n:
+            auroc = roc_auc(conf, lab)
     mae = (sum(abs(c - y) for c, y in zip(conf, lab)) / n) if n else None
     return {
         "n": n,
