@@ -7,6 +7,7 @@ Tests the main /chat and /chat/stream endpoints including:
 - SSE streaming
 """
 
+from contextlib import ExitStack, contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,6 +15,52 @@ from fastapi.responses import StreamingResponse
 
 from src.api.models import ChatRequest, ChatResponse, RewardRequest
 from src.api.routes.chat import _handle_chat, chat, chat_stream, inject_reward
+
+
+@contextmanager
+def _chat_stage_stubs(
+    stubs: dict,
+    *,
+    routing: list,
+    architect_delegation: bool,
+    fallback_answer: str,
+    mode: str | None = None,
+):
+    """Stub every collaborator of ``_handle_chat``; fill ``stubs`` with the mocks by name.
+
+    Stages before REPL return None (fall through); ``_execute_repl`` returns a response
+    carrying ``fallback_answer``.
+    """
+    response = ChatResponse(
+        answer=fallback_answer,
+        turns=1,
+        tokens_used=100,
+        elapsed_seconds=1.0,
+        mock_mode=False,
+        real_mode=True,
+    )
+    routing_obj = MagicMock(use_mock=False, routing_decision=routing, document_result=None)
+    base = "src.api.routes.chat."
+    with ExitStack() as es:
+        es.enter_context(patch(base + "_route_request", return_value=routing_obj))
+        for name in ("_preprocess", "_init_primitives", "_plan_review_gate"):
+            es.enter_context(patch(base + name))
+        for name in (
+            "_execute_vision",
+            "_execute_proactive",
+            "_execute_delegated",
+            "_execute_react",
+        ):
+            stubs[name] = es.enter_context(patch(base + name, return_value=None))
+        stubs["_execute_repl"] = es.enter_context(
+            patch(base + "_execute_repl", return_value=response)
+        )
+        es.enter_context(patch(base + "_annotate_error", return_value=response))
+        if mode is not None:
+            es.enter_context(patch(base + "_select_mode", return_value=mode))
+        feats = es.enter_context(patch(base + "features"))
+        feats.return_value.architect_delegation = architect_delegation
+        yield stubs
 
 
 class _FakeRequest:
@@ -634,106 +681,33 @@ class TestChatEdgeCases:
     async def test_delegated_mode_returns_none_fallthrough(self, mock_app_state):
         """Delegated mode returning None falls through to next mode."""
         request = ChatRequest(prompt="Task", real_mode=True)
+        stubs = {}
+        with _chat_stage_stubs(
+            stubs,
+            routing=["architect_general"],
+            mode="delegated",
+            architect_delegation=True,
+            fallback_answer="REPL fallback",
+        ):
+            result = await _handle_chat(request, mock_app_state)
 
-        with patch("src.api.routes.chat._route_request") as mock_route:
-            mock_routing = MagicMock()
-            mock_routing.use_mock = False
-            mock_routing.routing_decision = ["architect_general"]
-            mock_routing.document_result = None
-            mock_route.return_value = mock_routing
-
-            with patch("src.api.routes.chat._preprocess"):
-                with patch("src.api.routes.chat._init_primitives"):
-                    with patch("src.api.routes.chat._plan_review_gate"):
-                        with patch("src.api.routes.chat._execute_vision") as mock_vision:
-                            mock_vision.return_value = None
-
-                            with patch("src.api.routes.chat._execute_proactive") as mock_proactive:
-                                mock_proactive.return_value = None
-
-                                with patch("src.api.routes.chat._select_mode") as mock_mode:
-                                    mock_mode.return_value = "delegated"
-
-                                    with patch("src.api.routes.chat.features") as mock_features:
-                                        mock_features.return_value.architect_delegation = True
-
-                                        with patch(
-                                            "src.api.routes.chat._execute_delegated"
-                                        ) as mock_deleg:
-                                            mock_deleg.return_value = None  # Falls through
-
-                                            with patch(
-                                                "src.api.routes.chat._execute_react"
-                                            ) as mock_react:
-                                                mock_react.return_value = None
-
-                                                with patch(
-                                                    "src.api.routes.chat._execute_repl"
-                                                ) as mock_repl:
-                                                    mock_response = ChatResponse(
-                                                        answer="REPL fallback",
-                                                        turns=1,
-                                                        tokens_used=100,
-                                                        elapsed_seconds=1.0,
-                                                        mock_mode=False,
-                                                        real_mode=True,
-                                                    )
-                                                    mock_repl.return_value = mock_response
-
-                                                    with patch(
-                                                        "src.api.routes.chat._annotate_error"
-                                                    ) as mock_annotate:
-                                                        mock_annotate.return_value = mock_response
-                                                        result = await _handle_chat(
-                                                            request, mock_app_state
-                                                        )
-
-                                                        assert result.answer == "REPL fallback"
+        assert result.answer == "REPL fallback"
+        stubs["_execute_delegated"].assert_called_once()
+        stubs["_execute_repl"].assert_called_once()
 
     @pytest.mark.asyncio
     async def test_react_mode_returns_none_fallthrough(self, mock_app_state):
         """React mode returning None falls through to REPL."""
         request = ChatRequest(prompt="Task", real_mode=True, force_mode="react")
+        stubs = {}
+        with _chat_stage_stubs(
+            stubs,
+            routing=["frontdoor"],
+            architect_delegation=False,
+            fallback_answer="REPL fallback after react",
+        ):
+            result = await _handle_chat(request, mock_app_state)
 
-        with patch("src.api.routes.chat._route_request") as mock_route:
-            mock_routing = MagicMock()
-            mock_routing.use_mock = False
-            mock_routing.routing_decision = ["frontdoor"]
-            mock_routing.document_result = None
-            mock_route.return_value = mock_routing
-
-            with patch("src.api.routes.chat._preprocess"):
-                with patch("src.api.routes.chat._init_primitives"):
-                    with patch("src.api.routes.chat._plan_review_gate"):
-                        with patch("src.api.routes.chat._execute_vision") as mock_vision:
-                            mock_vision.return_value = None
-
-                            with patch("src.api.routes.chat._execute_proactive") as mock_proactive:
-                                mock_proactive.return_value = None
-
-                                with patch("src.api.routes.chat.features") as mock_features:
-                                    mock_features.return_value.architect_delegation = False
-
-                                    with patch("src.api.routes.chat._execute_react") as mock_react:
-                                        mock_react.return_value = None  # Falls through
-
-                                        with patch(
-                                            "src.api.routes.chat._execute_repl"
-                                        ) as mock_repl:
-                                            mock_response = ChatResponse(
-                                                answer="REPL fallback after react",
-                                                turns=1,
-                                                tokens_used=100,
-                                                elapsed_seconds=1.0,
-                                                mock_mode=False,
-                                                real_mode=True,
-                                            )
-                                            mock_repl.return_value = mock_response
-
-                                            with patch(
-                                                "src.api.routes.chat._annotate_error"
-                                            ) as mock_annotate:
-                                                mock_annotate.return_value = mock_response
-                                                result = await _handle_chat(request, mock_app_state)
-
-                                                assert result.answer == "REPL fallback after react"
+        assert result.answer == "REPL fallback after react"
+        stubs["_execute_react"].assert_called_once()
+        stubs["_execute_repl"].assert_called_once()
