@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
@@ -131,13 +132,30 @@ class ParallelEmbedderClient:
             config: Pool configuration. Uses defaults if not provided.
         """
         self.config = config or EmbedderPoolConfig()
-        self._http_client: Optional["httpx.AsyncClient"] = None
+        self._client_local = threading.local()
+        self._health_lock = threading.RLock()
+        self._sync_pool_lock = threading.RLock()
         self._server_health: dict[str, float] = {}  # url -> last_failure_time
-        self._closed = False
         self._sync_pool: Optional["concurrent.futures.ThreadPoolExecutor"] = None
 
+    @property
+    def _http_client(self) -> Optional["httpx.AsyncClient"]:
+        return getattr(self._client_local, "http_client", None)
+
+    @_http_client.setter
+    def _http_client(self, value: Optional["httpx.AsyncClient"]) -> None:
+        self._client_local.http_client = value
+
+    @property
+    def _closed(self) -> bool:
+        return bool(getattr(self._client_local, "closed", False))
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._client_local.closed = bool(value)
+
     async def _get_client(self) -> "httpx.AsyncClient":
-        """Get or create the async HTTP client (lazy initialization)."""
+        """Get or create the thread/loop-local async HTTP client."""
         if self._http_client is None or self._closed:
             import httpx
 
@@ -154,7 +172,8 @@ class ParallelEmbedderClient:
 
     def _is_server_healthy(self, url: str) -> bool:
         """Check if a server should be tried (not in backoff period)."""
-        last_failure = self._server_health.get(url)
+        with self._health_lock:
+            last_failure = self._server_health.get(url)
         if last_failure is None:
             return True
         # Exponential backoff: skip server for increasing time after failures
@@ -163,11 +182,13 @@ class ParallelEmbedderClient:
 
     def _mark_server_failed(self, url: str) -> None:
         """Mark a server as failed (enters backoff period)."""
-        self._server_health[url] = time.time()
+        with self._health_lock:
+            self._server_health[url] = time.time()
 
     def _mark_server_healthy(self, url: str) -> None:
         """Mark a server as healthy (exits backoff period)."""
-        self._server_health.pop(url, None)
+        with self._health_lock:
+            self._server_health.pop(url, None)
 
     async def _probe_server(
         self, client: "httpx.AsyncClient", url: str
@@ -367,11 +388,12 @@ class ParallelEmbedderClient:
 
     def _get_sync_pool(self) -> "concurrent.futures.ThreadPoolExecutor":
         """Get or create a reusable thread pool for sync wrappers."""
-        if self._sync_pool is None:
-            import concurrent.futures
+        with self._sync_pool_lock:
+            if self._sync_pool is None:
+                import concurrent.futures
 
-            self._sync_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        return self._sync_pool
+                self._sync_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            return self._sync_pool
 
     async def _embed_and_close(self, text: str, side: Optional[str] = None) -> np.ndarray:
         """Run one embed request and always close async HTTP resources."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 from src.embedding_dims import LEGACY_EMBEDDING_DIM, check_store_marker
 import logging
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -118,6 +119,7 @@ class FAISSEmbeddingStore:
             ) from e
 
         self._faiss = faiss
+        self._lock = threading.RLock()
         self.path = Path(path)
         self.dim = dim
         # REPL-EMB-2.10 B-4: a migrated directory pins its dimension in embedding_model.json.
@@ -335,6 +337,10 @@ class FAISSEmbeddingStore:
         Returns:
             Index position in FAISS index
         """
+        with self._lock:
+            return self._add_locked(memory_id, embedding)
+
+    def _add_locked(self, memory_id: str, embedding: np.ndarray) -> int:
         # Ensure correct shape and type
         embedding = embedding.astype(np.float32).reshape(1, -1)
 
@@ -395,15 +401,16 @@ class FAISSEmbeddingStore:
 
     def reload_if_changed(self, *, force: bool = False) -> bool:
         """Reload persisted FAISS files when another process updated them."""
-        if self._dirty and not force:
-            return False
-        current = self._current_disk_signature()
-        if current == self._disk_signature:
-            return False
-        if current[0] is None or current[1] is None:
-            return False
-        self._load()
-        return True
+        with self._lock:
+            if self._dirty and not force:
+                return False
+            current = self._current_disk_signature()
+            if current == self._disk_signature:
+                return False
+            if current[0] is None or current[1] is None:
+                return False
+            self._load()
+            return True
 
     def search(self, query: np.ndarray, k: int = 20) -> list[tuple[str, float]]:
         """
@@ -416,35 +423,36 @@ class FAISSEmbeddingStore:
         Returns:
             List of (memory_id, similarity_score) tuples, sorted by score descending
         """
-        if self.index.ntotal == 0:
-            return []
+        with self._lock:
+            if self.index.ntotal == 0:
+                return []
 
-        # Ensure correct shape and type
-        query = query.astype(np.float32).reshape(1, -1)
+            # Ensure correct shape and type
+            query = query.astype(np.float32).reshape(1, -1)
 
-        # Validate dimension
-        if query.shape[1] != self.dim:
-            raise ValueError(
-                f"Query dimension mismatch: got {query.shape[1]}, expected {self.dim}"
-            )
+            # Validate dimension
+            if query.shape[1] != self.dim:
+                raise ValueError(
+                    f"Query dimension mismatch: got {query.shape[1]}, expected {self.dim}"
+                )
 
-        # L2 normalize for cosine similarity
-        self._faiss.normalize_L2(query)
+            # L2 normalize for cosine similarity
+            self._faiss.normalize_L2(query)
 
-        # Clamp k to available entries
-        k = min(k, self.index.ntotal)
+            # Clamp k to available entries
+            k = min(k, self.index.ntotal)
 
-        # Search
-        scores, indices = self.index.search(query, k)
+            # Search
+            scores, indices = self.index.search(query, k)
 
-        # Build results
-        results = []
-        for score, idx in zip(scores[0], indices[0]):
-            # FAISS returns -1 for invalid indices
-            if idx >= 0 and idx < len(self.id_map):
-                results.append((self.id_map[idx], float(score)))
+            # Build results
+            results = []
+            for score, idx in zip(scores[0], indices[0]):
+                # FAISS returns -1 for invalid indices
+                if idx >= 0 and idx < len(self.id_map):
+                    results.append((self.id_map[idx], float(score)))
 
-        return results
+            return results
 
     def get_embedding(self, idx: int) -> np.ndarray | None:
         """
@@ -458,15 +466,20 @@ class FAISSEmbeddingStore:
         Returns:
             Embedding vector or None if invalid index
         """
-        if idx < 0 or idx >= self.index.ntotal:
-            return None
+        with self._lock:
+            if idx < 0 or idx >= self.index.ntotal:
+                return None
 
-        embedding = np.zeros((1, self.dim), dtype=np.float32)
-        self.index.reconstruct(idx, embedding[0])
-        return embedding[0]
+            embedding = np.zeros((1, self.dim), dtype=np.float32)
+            self.index.reconstruct(idx, embedding[0])
+            return embedding[0]
 
     def save(self) -> None:
         """Persist index and id_map to disk."""
+        with self._lock:
+            self._save_locked()
+
+    def _save_locked(self) -> None:
         if not self._dirty:
             return
         current = self._current_disk_signature()
@@ -529,17 +542,20 @@ class FAISSEmbeddingStore:
     @property
     def count(self) -> int:
         """Number of stored embeddings."""
-        return self.index.ntotal
+        with self._lock:
+            return self.index.ntotal
 
     def get_memory_id(self, idx: int) -> str | None:
         """Get memory_id for a given index."""
-        if idx < 0 or idx >= len(self.id_map):
-            return None
-        return self.id_map[idx]
+        with self._lock:
+            if idx < 0 or idx >= len(self.id_map):
+                return None
+            return self.id_map[idx]
 
     def get_index(self, memory_id: str) -> int | None:
         """Get index for a given memory_id. O(1) lookup."""
-        return self.id_to_idx.get(memory_id)
+        with self._lock:
+            return self.id_to_idx.get(memory_id)
 
 
 class NumpyEmbeddingStore:

@@ -118,6 +118,7 @@ def _validated_output_usage(
 # Phase 1b: Pipeline stage functions (extracted from _handle_chat)
 from src.api.routes.chat_pipeline import (
     _route_request,
+    _route_request_async,
     _preprocess,
     _init_primitives,
     _execute_mock,
@@ -911,7 +912,7 @@ async def _handle_chat(
             )
 
     # Stage 1: Routing
-    routing = _route_request(request, state)
+    routing = await _route_request_async(request, state, route_fn=_route_request)
 
     # Stage 2: Input formalization
     _preprocess(request, state, routing)
@@ -1153,7 +1154,8 @@ async def _handle_chat(
         elif forced_mode:
             execution_mode = forced_mode
         else:
-            execution_mode = _select_mode(
+            execution_mode = await asyncio.to_thread(
+                _select_mode,
                 mode_prompt,
                 request.context or "",
                 state,
@@ -1633,7 +1635,7 @@ async def chat_stream(
             return
 
         # Real mode - initialize MemRL components on first real use (lazy loading)
-        ensure_memrl_initialized(state)
+        await asyncio.to_thread(ensure_memrl_initialized, state)
 
         server_urls = request.server_urls or get_config().server_urls.as_dict()
         try:
@@ -1735,7 +1737,8 @@ async def chat_stream(
                     corpus_ctx = ""
                     if turn == 0:
                         if state.hybrid_router:
-                            routing_ctx = build_routing_context(
+                            routing_ctx = await asyncio.to_thread(
+                                build_routing_context,
                                 role=current_role,
                                 hybrid_router=state.hybrid_router,
                                 task_description=request.prompt,

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 import urllib.request
 import uuid
+from typing import Callable
 
 from fastapi import HTTPException
 
@@ -288,6 +290,9 @@ def _route_request(
     route_start = time.perf_counter()
     task_id = f"chat-{uuid.uuid4().hex[:8]}"
     routing_stage_timing.begin(task_id, routing_path)
+    router = getattr(state, "hybrid_router", None)
+    if router is not None and callable(getattr(type(router), "_clear_thread_decision_meta", None)):
+        router._clear_thread_decision_meta()
     task_ir = canonicalize_task_ir(
         {
             "task_type": "chat",
@@ -495,6 +500,38 @@ def _route_request(
         assigned_role=_assigned_role,
         xmas_meta=xmas_meta,
     )
+
+
+async def _route_request_async(
+    request: ChatRequest,
+    state,
+    routing_path: str | None = None,
+    *,
+    route_fn: Callable[..., RoutingResult] | None = None,
+) -> RoutingResult:
+    """Run synchronous Stage-1 routing off the asyncio event loop.
+
+    Preserves caller patch points (``route_fn`` defaults to ``_route_request``)
+    and propagates the worker thread's ``RoutingStageTiming`` instance back to
+    the awaiting task's ``ContextVar`` so downstream ``_select_mode`` and
+    response telemetry observe the request-local timings.
+    """
+    fn = route_fn or _route_request
+
+    def _run() -> tuple[RoutingResult, routing_stage_timing.RoutingStageTiming | None]:
+        if routing_path is None:
+            result = fn(request, state)
+        else:
+            result = fn(request, state, routing_path=routing_path)
+        return result, routing_stage_timing.current()
+
+    result, thread_timing = await asyncio.to_thread(_run)
+    if (
+        thread_timing is not None
+        and getattr(thread_timing, "task_id", None) == getattr(result, "task_id", None)
+    ):
+        routing_stage_timing._CURRENT.set(thread_timing)
+    return result
 
 
 # ── Stage 2: Preprocessing ──────────────────────────────────────────────

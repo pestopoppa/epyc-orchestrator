@@ -6,20 +6,28 @@ intake-1169 vectors. EV-15a remains open until those original vectors are found.
 
 from __future__ import annotations
 
+import math
 from math import sqrt
 
 import numpy as np
 import pytest
 
 from src.typed_decisions.distributional_readout import (
+    GenerationTemplateMisalignmentError,
+    ReasoningTokenAtScorePositionError,
+    ScorePositionError,
+    assert_score_readout_position,
     first_percentile,
+    is_reasoning_token,
     mean,
     median,
     mode,
     probability_of_superiority,
     quantile_integral,
+    readout_with_score_position_guard,
     risk_averse_mean,
     rounded_mean,
+    validate_score_position,
 )
 
 READOUTS = (
@@ -185,3 +193,196 @@ def test_sum_tolerance_is_bounded_for_large_k_and_rejects_bad_mass():
     # needs O(K²) pair support and the fixture is deliberately large.
     assert first_percentile(near_simplex, valid).dtype == np.dtype(np.float32)
     assert first_percentile(near_simplex, valid).item() == 1.0
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "<think>",
+        "</think>",
+        " <think>\n",
+        "<|thought|>",
+        "<thought>",
+        "<|begin_of_thought|>",
+        "<|thinking|>",
+        "<reasoning>",
+        "<|channel|>thought",
+    ],
+)
+def test_ev15c_guard_rejects_reasoning_token_at_position_zero(token):
+    assert is_reasoning_token(token) is True
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        validate_score_position(
+            position=0,
+            observed_token=token,
+            expected_score_tokens=("1", "2", "3", "4", "5"),
+        )
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        assert_score_readout_position(
+            position=0,
+            top_logprobs=[
+                {"token": token, "logprob": -0.01},
+                {"token": "3", "logprob": -5.0},
+            ],
+            expected_score_tokens=("1", "2", "3", "4", "5"),
+        )
+
+
+def test_ev15c_guard_rejects_reasoning_token_id_and_missing_score_support():
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        assert_score_readout_position(
+            position=0,
+            observed_token_id=151667,
+            reasoning_token_ids=(151667, 151668),
+            expected_score_token_ids=(16, 17, 18, 19, 20),
+        )
+
+    # Non-score token emitted at position 0 (even when not a <think> marker)
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        validate_score_position(
+            position=0,
+            observed_token="Sure",
+            expected_score_tokens=("1", "2", "3", "4", "5"),
+        )
+
+    # Top-logprobs head contains zero score-token support
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        assert_score_readout_position(
+            position=0,
+            top_logprobs=[{"token": "Here", "prob": 0.9}, {"token": "The", "prob": 0.1}],
+            expected_score_tokens=("1", "2", "3", "4", "5"),
+        )
+
+    # Retained score mass below required floor
+    with pytest.raises(ReasoningTokenAtScorePositionError, match="below floor"):
+        assert_score_readout_position(
+            position=0,
+            top_logprobs=[{"token": "The", "prob": 0.7}, {"token": "5", "prob": 0.3}],
+            expected_score_tokens=("1", "2", "3", "4", "5"),
+            min_score_mass=0.8,
+        )
+
+
+def test_ev15c_guard_rejects_generation_chat_templates_and_missing_suffix():
+    # Empty no-op call refuses
+    with pytest.raises(ScorePositionError, match="evidence is required"):
+        validate_score_position()
+
+    # Non-zero readout position refuses unless explicitly expected
+    with pytest.raises(ScorePositionError, match="position 0"):
+        validate_score_position(position=2, observed_token="5")
+
+    # enable_thinking=True refuses
+    with pytest.raises(GenerationTemplateMisalignmentError):
+        assert_score_readout_position(
+            enable_thinking=True,
+            prompt="Rate 1-5\nScore:",
+            expected_prompt_suffix="Score:",
+        )
+
+    # Generation template modes refuse
+    for mode_name in ("generation", "chat", "conversational"):
+        with pytest.raises(GenerationTemplateMisalignmentError):
+            validate_score_position(template_mode=mode_name)
+
+    # Chat template applied without explicit score-aligned opt-in refuses
+    with pytest.raises(GenerationTemplateMisalignmentError):
+        validate_score_position(
+            chat_template_applied=True,
+            prompt="Rate 1-5\nScore:",
+            expected_prompt_suffix="Score:",
+        )
+
+    # Generation chat-template markers in prompt refuse
+    with pytest.raises(GenerationTemplateMisalignmentError):
+        assert_score_readout_position(
+            prompt="<|im_start|>user\nRate<|im_end|>\n<|im_start|>assistant\nScore:",
+            expected_prompt_suffix="Score:",
+        )
+
+    # Unclosed <think> block in prompt or assistant prefix refuses
+    with pytest.raises(GenerationTemplateMisalignmentError, match="unclosed reasoning block"):
+        assert_score_readout_position(
+            prompt="<|im_start|>assistant\n<think>\n",
+            allow_chat_template=True,
+            template_mode="systemone",
+        )
+    with pytest.raises(GenerationTemplateMisalignmentError, match="unclosed reasoning block"):
+        validate_score_position(assistant_prefix="<|thought|>Let me think")
+
+    # Missing score prompt suffix refuses
+    with pytest.raises(GenerationTemplateMisalignmentError, match="expected score suffix"):
+        assert_score_readout_position(
+            prompt="Rate this response from 1 to 5.",
+            expected_prompt_suffix="Score:",
+            template_mode="direct",
+        )
+
+
+def test_ev15c_guard_accepts_direct_and_closed_systemone_templates_and_gates_readouts():
+    # Direct completion prompt with valid score suffix and position-0 score head
+    direct_res = assert_score_readout_position(
+        position=0,
+        template_mode="direct",
+        enable_thinking=False,
+        prompt="Rate the response from 1 to 5.\nScore:",
+        expected_prompt_suffix="Score:",
+        top_logprobs=[
+            {"token": "5", "logprob": -0.2},
+            {"token": "1", "logprob": -2.0},
+        ],
+        expected_score_tokens=("1", "2", "3", "4", "5"),
+        min_score_mass=0.8,
+    )
+    assert direct_res.valid is True
+    assert direct_res.observed_token == "5"
+    assert direct_res.prompt_suffix_verified is True
+    assert direct_res.retained_score_mass == pytest.approx(math.exp(-0.2) + math.exp(-2.0))
+
+    # Closed empty <think>\n\n</think>\n\n template (enable_thinking=False systemone) passes
+    systemone_res = validate_score_position(
+        position=0,
+        template_mode="systemone",
+        enable_thinking=False,
+        chat_template_applied=True,
+        allow_chat_template=True,
+        prompt="<|im_start|>assistant\n<think>\n\n</think>\n\nScore:",
+        expected_prompt_suffix="Score:",
+        observed_token="4",
+        expected_score_tokens=("1", "2", "3", "4", "5"),
+    )
+    assert systemone_res.valid is True
+    assert systemone_res.template_mode == "systemone"
+
+    # Guarded readout executes K=5 RAM sign-flip and K=9 quantile-vs-PS checks cleanly
+    valid_pos = {
+        "position": 0,
+        "template_mode": "direct",
+        "enable_thinking": False,
+        "prompt": "Score:",
+        "expected_prompt_suffix": "Score:",
+        "observed_token": "5",
+        "expected_score_tokens": ("1", "2", "3", "4", "5", "6", "7", "8", "9"),
+    }
+    p1_k5 = _f64([0.5, 0.0, 0.0, 0.0, 0.5])
+    p2_k5 = _f64([0.0, 1.0, 0.0, 0.0, 0.0])
+    assert readout_with_score_position_guard(
+        "mean", p1_k5, p2_k5, position_left=valid_pos, position_right=valid_pos
+    ).item() > 0.0 > readout_with_score_position_guard(
+        "risk_averse_mean", p1_k5, p2_k5, position_left=valid_pos, position_right=valid_pos
+    ).item()
+
+    p1_k9 = _f64([0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.7])
+    p2_k9 = _f64([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8])
+    assert readout_with_score_position_guard(
+        quantile_integral, p1_k9, p2_k9, position_left=valid_pos, position_right=valid_pos
+    ).item() > 0.0 > readout_with_score_position_guard(
+        probability_of_superiority, p1_k9, p2_k9, position_left=valid_pos, position_right=valid_pos
+    ).item()
+
+    # Guarded readout fails loudly when either side emits <think> at position 0
+    bad_pos = {**valid_pos, "observed_token": "<think>"}
+    with pytest.raises(ReasoningTokenAtScorePositionError):
+        readout_with_score_position_guard(
+            "mean", p1_k5, p2_k5, position_left=valid_pos, position_right=bad_pos
+        )

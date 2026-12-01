@@ -545,6 +545,9 @@ def _build_graph_retriever(state: "AppState", embedder, retrieval_config):
     return retriever
 
 
+_MEMRL_INIT_LOCK = threading.RLock()
+
+
 def ensure_memrl_initialized(state: "AppState") -> bool:
     """Lazy-load MemRL components on first real use.
 
@@ -565,6 +568,12 @@ def ensure_memrl_initialized(state: "AppState") -> bool:
     if not features().memrl:
         return False
 
+    with _MEMRL_INIT_LOCK:
+        return _ensure_memrl_initialized_locked(state)
+
+
+def _ensure_memrl_initialized_locked(state: "AppState") -> bool:
+    """Initialize MemRL components while holding ``_MEMRL_INIT_LOCK``."""
     if state._memrl_initialized:
         return state.q_scorer is not None
 

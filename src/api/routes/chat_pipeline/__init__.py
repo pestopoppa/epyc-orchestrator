@@ -32,6 +32,7 @@ Module layout:
 
 from src.api.routes.chat_pipeline.routing import (
     _route_request,
+    _route_request_async,
     _preprocess,
     _init_primitives,
     _plan_review_gate,
@@ -60,6 +61,7 @@ from src.api.routes.chat_vision import (  # noqa: F401
 
 __all__ = [
     "_route_request",
+    "_route_request_async",
     "_preprocess",
     "_init_primitives",
     "_plan_review_gate",

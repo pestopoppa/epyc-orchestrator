@@ -12,6 +12,7 @@ Enhanced with failure anti-memory and hypothesis tracking from Graphiti-inspired
 from __future__ import annotations
 
 import logging
+import threading
 from numbers import Real
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -96,6 +97,7 @@ class TwoPhaseRetriever:
         self.store = store
         self.embedder = embedder
         self.config = config or RetrievalConfig()
+        self._state_lock = threading.RLock()
         self._last_role_used: Optional[str] = None
         self._risk_budget_stats: Dict[str, int] = {"events": 0, "abstains": 0}
 
@@ -115,7 +117,9 @@ class TwoPhaseRetriever:
         """Estimate (p_warm, warm_cost_s, cold_cost_s) for an action."""
         context = memory.context or {}
         role = self._extract_role_from_memory(memory)
-        if role and self._last_role_used and role == self._last_role_used:
+        with self._state_lock:
+            last_role = self._last_role_used
+        if role and last_role and role == last_role:
             p_warm = self.config.warm_probability_hit
         else:
             p_warm = self.config.warm_probability_miss
@@ -381,7 +385,8 @@ class TwoPhaseRetriever:
         Call this after each routing decision to enable Phase 2.5
         cache affinity bonus on the next retrieval.
         """
-        self._last_role_used = role
+        with self._state_lock:
+            self._last_role_used = role
 
     def should_use_learned(
         self,
@@ -488,9 +493,11 @@ class TwoPhaseRetriever:
             }
 
         confidence = float(results[0].q_confidence)
-        self._risk_budget_stats["events"] += 1
+        with self._state_lock:
+            self._risk_budget_stats["events"] += 1
+            if confidence < threshold:
+                self._risk_budget_stats["abstains"] += 1
         if confidence < threshold:
-            self._risk_budget_stats["abstains"] += 1
             return {
                 "enforced": True,
                 "passed": False,
@@ -517,7 +524,9 @@ class TwoPhaseRetriever:
 
     def _guardrail_blocks_gate(self) -> bool:
         """Disable strict gate when abstain rate breaches configured budget guardrail."""
-        return _routing_risk.guardrail_blocks_gate(self.config, self._risk_budget_stats)
+        with self._state_lock:
+            stats_snapshot = dict(self._risk_budget_stats)
+        return _routing_risk.guardrail_blocks_gate(self.config, stats_snapshot)
 
 
 # HybridRouter moved to hybrid_router.py (2026-05-22 Tranche-6 refactor).

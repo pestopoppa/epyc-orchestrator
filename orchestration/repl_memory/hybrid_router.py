@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -92,7 +93,9 @@ class HybridRouter:
         self.exploration_epsilon = float(
             os.environ.get("SPO_PLUS_EPSILON", str(exploration_epsilon))
         )
-        self.last_decision_meta: Dict[str, Any] = {}
+        self._decision_meta_lock = threading.RLock()
+        self._decision_meta_local = threading.local()
+        self._last_decision_meta: Dict[str, Any] = {}
 
         # Serving routes and control-plane actions share the episodic store but
         # must never share an action namespace. Cache the realized serving
@@ -141,6 +144,38 @@ class HybridRouter:
             except Exception as e:
                 logger.warning("DAR-4 bilinear scorer init failed: %s", e)
                 self._bilinear_scorer = None
+
+    @property
+    def last_decision_meta(self) -> Dict[str, Any]:
+        """Thread-isolated decision metadata for the active routing call."""
+        local_meta = getattr(self._decision_meta_local, "value", None)
+        if local_meta is not None:
+            return local_meta
+        with self._decision_meta_lock:
+            return dict(self._last_decision_meta)
+
+    @last_decision_meta.setter
+    def last_decision_meta(self, value: Dict[str, Any]) -> None:
+        meta = dict(value) if value is not None else {}
+        self._decision_meta_local.value = meta
+        with self._decision_meta_lock:
+            self._last_decision_meta = dict(meta)
+
+    def _clear_thread_decision_meta(self) -> None:
+        """Reset only the calling worker thread's request-local decision metadata."""
+        self._decision_meta_local.value = {}
+
+    def _set_decision_meta_field(self, key: str, value: Any) -> None:
+        """Update one field on the thread-local metadata without mutating shared dicts."""
+        current = dict(self.last_decision_meta)
+        current[key] = value
+        self.last_decision_meta = current
+
+    def _merge_decision_meta(self, updates: Dict[str, Any]) -> None:
+        """Merge fields into the thread-local metadata without mutating shared dicts."""
+        current = dict(self.last_decision_meta)
+        current.update(updates)
+        self.last_decision_meta = current
 
     @staticmethod
     def _normalize_action(action: Optional[str]) -> str:
@@ -272,8 +307,9 @@ class HybridRouter:
             from src.features import features as _features
             if _features().ure_uncertainty_escalation:
                 from src.routing.uncertainty_escalation import assess_routing_uncertainty
-                self.last_decision_meta["ure_uncertainty"] = assess_routing_uncertainty(
-                    self.last_decision_meta
+                self._set_decision_meta_field(
+                    "ure_uncertainty",
+                    assess_routing_uncertainty(self.last_decision_meta),
                 )
         except Exception:
             logger.debug("URE-1 uncertainty escalation shadow hook failed", exc_info=True)
@@ -651,7 +687,7 @@ class HybridRouter:
                     risk_gate=risk_gate,
                 )
                 if verifier_meta:
-                    self.last_decision_meta.update(verifier_meta)
+                    self._merge_decision_meta(verifier_meta)
             return role
         except Exception:
             logger.debug("outcome routing abstained", exc_info=True)
@@ -859,9 +895,10 @@ class HybridRouter:
                 from orchestration.repl_memory.bilinear_scorer import extract_prompt_features
                 prompt_features = extract_prompt_features(task_ir)
                 bilinear_scores = self._bilinear_scorer.predict_all(prompt_features)
-                self.last_decision_meta["bilinear_scores"] = {
-                    k: round(v, 4) for k, v in list(bilinear_scores.items())[:5]
-                }
+                self._set_decision_meta_field(
+                    "bilinear_scores",
+                    {k: round(v, 4) for k, v in list(bilinear_scores.items())[:5]},
+                )
             except Exception:
                 pass
 
@@ -943,7 +980,7 @@ class HybridRouter:
                     risk_gate=risk_gate,
                 )
                 if dar4_scores_meta is not None:
-                    self.last_decision_meta["dar4_bilinear_scores"] = dar4_scores_meta
+                    self._set_decision_meta_field("dar4_bilinear_scores", dar4_scores_meta)
                 return (routing, strategy)
 
         # Fall back to rule-based routing
@@ -958,7 +995,7 @@ class HybridRouter:
             risk_gate=risk_gate,
         )
         if dar4_scores_meta is not None:
-            self.last_decision_meta["dar4_bilinear_scores"] = dar4_scores_meta
+            self._set_decision_meta_field("dar4_bilinear_scores", dar4_scores_meta)
         return (routing, "rules")
 
     def route_with_mode(

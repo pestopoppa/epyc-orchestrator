@@ -9,6 +9,7 @@ Gated behind features().unified_streaming flag.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -52,6 +53,7 @@ from src.api.routes.chat_pipeline.routing import (
     _plan_review_gate,
     _preprocess,
     _route_request,
+    _route_request_async,
 )
 from src.api.routes.chat_pipeline.telemetry import llm_completion_meta
 from src.api.routes.chat_review import (
@@ -196,7 +198,8 @@ async def _stream_repl(
             corpus_ctx = ""
             if turn == 0:
                 if state.hybrid_router:
-                    routing_ctx = build_routing_context(
+                    routing_ctx = await asyncio.to_thread(
+                        build_routing_context,
                         role=current_role,
                         hybrid_router=state.hybrid_router,
                         task_description=request.prompt,
@@ -480,8 +483,11 @@ async def generate_stream(
     start_time = time.perf_counter()
 
     # Stage 1: Routing (shared with _handle_chat)
-    routing = _route_request(
-        request, state, routing_path=routing_stage_timing.PATH_UNIFIED_STREAM
+    routing = await _route_request_async(
+        request,
+        state,
+        routing_path=routing_stage_timing.PATH_UNIFIED_STREAM,
+        route_fn=_route_request,
     )
 
     # Stage 2: Preprocessing (shared with _handle_chat)

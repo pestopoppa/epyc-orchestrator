@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -199,6 +200,7 @@ class TaskEmbedder:
 
     def __init__(self, config: Optional[EmbeddingConfig] = None):
         self.config = config or EmbeddingConfig()
+        self._client_lock = threading.RLock()
         self._model_available = self._check_model()
         self._server_available: Optional[bool] = None  # Lazy check
         self._http_client = None  # Lazy httpx client
@@ -210,37 +212,39 @@ class TaskEmbedder:
 
     def _check_server(self) -> bool:
         """Check if embedding server is available (lazy, cached)."""
-        if self._server_available is not None:
+        with self._client_lock:
+            if self._server_available is not None:
+                return self._server_available
+
+            if not self.config.use_server:
+                self._server_available = False
+                return False
+
+            try:
+                import httpx
+
+                with httpx.Client(timeout=2.0) as client:
+                    resp = client.get(f"{self.config.server_url}/health")
+                    self._server_available = resp.status_code == 200
+            except Exception as e:
+                logger.debug("Embedding server health check failed: %s", e)
+                self._server_available = False
+
+            if self._server_available:
+                logger.debug("Embedding server available at %s", self.config.server_url)
+            else:
+                logger.debug("Embedding server not available")
+
             return self._server_available
-
-        if not self.config.use_server:
-            self._server_available = False
-            return False
-
-        try:
-            import httpx
-
-            with httpx.Client(timeout=2.0) as client:
-                resp = client.get(f"{self.config.server_url}/health")
-                self._server_available = resp.status_code == 200
-        except Exception as e:
-            logger.debug("Embedding server health check failed: %s", e)
-            self._server_available = False
-
-        if self._server_available:
-            logger.debug("Embedding server available at %s", self.config.server_url)
-        else:
-            logger.debug("Embedding server not available")
-
-        return self._server_available
 
     def _get_http_client(self):
         """Get or create httpx client (lazy initialization)."""
-        if self._http_client is None:
-            import httpx
+        with self._client_lock:
+            if self._http_client is None:
+                import httpx
 
-            self._http_client = httpx.Client(timeout=float(self.config.timeout))
-        return self._http_client
+                self._http_client = httpx.Client(timeout=float(self.config.timeout))
+            return self._http_client
 
     def _generate_embedding_http(self, text: str) -> np.ndarray:
         """Generate embedding using HTTP server (2-5ms)."""
@@ -529,18 +533,19 @@ class TaskEmbedder:
 
     def _get_parallel_client(self):
         """Get or create parallel embedder client (lazy initialization)."""
-        if self._parallel_client is None:
-            from orchestration.repl_memory.parallel_embedder import ParallelEmbedderClient
+        with self._client_lock:
+            if self._parallel_client is None:
+                from orchestration.repl_memory.parallel_embedder import ParallelEmbedderClient
 
-            if self.config.truncate_dim:
-                from orchestration.repl_memory.parallel_embedder import EmbedderPoolConfig
+                if self.config.truncate_dim:
+                    from orchestration.repl_memory.parallel_embedder import EmbedderPoolConfig
 
-                self._parallel_client = ParallelEmbedderClient(
-                    EmbedderPoolConfig(truncate_dim=self.config.truncate_dim)
-                )
-            else:
-                self._parallel_client = ParallelEmbedderClient()
-        return self._parallel_client
+                    self._parallel_client = ParallelEmbedderClient(
+                        EmbedderPoolConfig(truncate_dim=self.config.truncate_dim)
+                    )
+                else:
+                    self._parallel_client = ParallelEmbedderClient()
+            return self._parallel_client
 
     def _generate_embedding(self, text: str, side: Optional[str] = None) -> np.ndarray:
         """Generate embedding using available method (parallel > single HTTP > subprocess > hash).
@@ -622,9 +627,10 @@ class TaskEmbedder:
 
     def close(self) -> None:
         """Close HTTP client connections."""
-        if self._http_client is not None:
-            self._http_client.close()
-            self._http_client = None
-        if self._parallel_client is not None:
-            self._parallel_client.close_sync()
-            self._parallel_client = None
+        with self._client_lock:
+            if self._http_client is not None:
+                self._http_client.close()
+                self._http_client = None
+            if self._parallel_client is not None:
+                self._parallel_client.close_sync()
+                self._parallel_client = None
