@@ -22,63 +22,135 @@ Packages:
     vision: Image/video analysis with CLIP embeddings and batch processing
 """
 
-# --- src.inference_lock compat-alias bootstrap (TD-21) ----------------------
+# --- Compat-alias bootstrap (TD-21; A3-16/A4-08; LOOP-62/RESUME-7) -----------
 #
-# `src/inference_lock.py` is a backward-compatible alias for
-# `src.runtime.inference_lock`. A naive shim body that does
-# `sys.modules[__name__] = _real` from inside its own module exec is unsafe
-# under concurrent first import: a concurrent importer's fast path can read
-# this name's `__spec__._initializing` off the wrong (already fully loaded)
-# target spec and skip CPython's own module lock, intermittently observing a
-# half-swapped placeholder (`ImportError: cannot import name 'inference_lock'
-# from 'src.inference_lock'`, confirmed at ~1% frequency under 24-way
-# concurrency; see tests/unit/test_inference_lock_concurrent_import.py).
+# Each key in ``_COMPAT_ALIASES`` is a backward-compatible top-level name for a
+# module that now lives in a subpackage. Three CPython import-machinery hazards
+# must be closed together for concurrent cold-start safety:
 #
-# Fix: resolve "src.inference_lock" through a MetaPathFinder, installed here
-# ahead of the standard path finder, whose Loader implements
-# create_module() to return the already-imported target module object
-# directly. importlib then inserts that FINAL object into
-# sys.modules["src.inference_lock"] the one and only time anything is ever
-# inserted under that key -- there is no placeholder-then-swap window for a
-# concurrent importer to observe. This also keeps
-# `sys.modules["src.inference_lock"] is sys.modules["src.runtime.inference_lock"]`
-# (required so `monkeypatch.setattr("src.inference_lock.X", ...)` stays
-# visible to code that reads `X` from inside src.runtime.inference_lock).
+# 1. Abandoned-placeholder race (TD-21): a naive shim body that executes
+#    ``sys.modules[__name__] = _real`` without first populating its placeholder
+#    leaves concurrent ``from <alias> import X`` callers holding the empty
+#    placeholder across ``_lock_unlock_module`` -> ``ImportError``.
+# 2. Parent-init bypass window (LOOP-62/RESUME-7): CPython's
+#    ``importlib._bootstrap._find_and_load_unlocked`` checks
+#    ``if parent not in sys.modules:`` without waiting for
+#    ``parent.__spec__._initializing`` to clear. While Thread A is still inside
+#    ``src/__init__.py``, Threads B..N importing *different* aliases bypass
+#    ``_CompatAliasFinder`` and execute the on-disk ``src/<alias>.py`` shims.
+#    We therefore install ``_CompatAliasFinder`` with zero non-builtin imports
+#    (no cold ``importlib.abc`` / ``importlib.util`` import delay) *and* keep
+#    every on-disk shim independently race-safe using the same pre-populate ->
+#    bind-parent -> publish protocol.
+# 3. Canonical ``__spec__`` mutation race: returning the target module directly
+#    from ``Loader.create_module()`` causes ``_init_module_attrs()`` to
+#    temporarily overwrite ``target.__spec__ = alias_spec`` before
+#    ``exec_module()`` can restore it, which concurrent readers of
+#    ``target.__spec__.name`` can observe. Returning a freshly created staging
+#    module pre-populated with ``target``'s attributes keeps ``target.__spec__``
+#    and ``target.__name__`` strictly immutable while ``exec_module()`` binds
+#    ``src.<attr> = target`` and publishes ``sys.modules[alias] = target``.
 #
-# This registration only teaches the import system how to resolve one
-# specific dotted name; it does not import the (lazily-loaded) target
-# module eagerly, and it has no effect on any other import.
+# This only teaches the import system how to resolve these 16 dotted names; no
+# target module is imported eagerly.
 import sys as _sys
-from importlib.abc import Loader as _Loader, MetaPathFinder as _MetaPathFinder
-from importlib.util import spec_from_loader as _spec_from_loader
 
-_INFERENCE_LOCK_ALIAS = "src.inference_lock"
-_INFERENCE_LOCK_TARGET = "src.runtime.inference_lock"
+_COMPAT_ALIASES = {
+    "src.concurrency": "src.runtime.concurrency",
+    "src.delegation_cache": "src.orchestration.delegation_cache",
+    "src.delegation_reports": "src.orchestration.delegation_reports",
+    "src.dispatcher": "src.orchestration.dispatcher",
+    "src.escalation": "src.orchestration.escalation",
+    "src.executor": "src.runtime.executor",
+    "src.inference_lock": "src.runtime.inference_lock",
+    "src.inference_tap": "src.runtime.inference_tap",
+    "src.llm_cache": "src.inference.llm_cache",
+    "src.model_server": "src.inference.model_server",
+    "src.prefix_cache": "src.inference.prefix_cache",
+    "src.registry_loader": "src.registry.registry_loader",
+    "src.script_registry": "src.registry.script_registry",
+    "src.task_ir": "src.orchestration.task_ir",
+    "src.tool_loader": "src.registry.tool_loader",
+    "src.tool_registry": "src.registry.tool_registry",
+}
+
+_self_spec = getattr(_sys.modules.get(__name__), "__spec__", None)
+_ModuleSpec = (
+    _self_spec.__class__
+    if _self_spec is not None
+    else _sys.modules["_frozen_importlib"].ModuleSpec
+)
+_ModuleType = type(_sys)
+_SHIM_PRESERVED_ATTRS = frozenset({
+    "__name__",
+    "__loader__",
+    "__package__",
+    "__spec__",
+    "__file__",
+    "__cached__",
+    "__builtins__",
+})
 
 
-class _InferenceLockAliasLoader(_Loader):
-    """``create_module()`` hands back the already-imported target module."""
+class _AlwaysRedirectSpec(_ModuleSpec):
+    """``ModuleSpec`` subclass whose ``_initializing`` property stays ``True``.
+
+    ``importlib._bootstrap._find_and_load`` executes two separate steps outside
+    ``_ModuleLockManager``: ``module = sys.modules.get(name)`` followed by
+    ``getattr(getattr(module, "__spec__", None), "_initializing", False)``.
+    If a concurrent thread loads the staging module and its ``__spec__`` onto
+    its evaluation stack right before ``sys.modules[alias]`` is swapped to
+    ``target``, and the loader exits ``_load_unlocked``'s ``finally`` block
+    (setting ``spec._initializing = False``) before that thread reads
+    ``_initializing``, CPython would return the abandoned staging module.
+    Making ``_initializing`` a read-only ``True`` data descriptor on the
+    staging spec itself ensures ``finally: spec._initializing = False`` is a
+    no-op, forcing every thread that ever saw the staging module to enter
+    ``_ModuleLockManager`` and re-read ``sys.modules[alias]`` (receiving
+    ``target``) without ever mutating ``target.__spec__``.
+    """
+
+    @property
+    def _initializing(self):
+        return True
+
+    @_initializing.setter
+    def _initializing(self, _value):
+        pass
+
+
+class _CompatAliasLoader:
+    """Resolve an alias to its canonical target without mutating target metadata."""
 
     def create_module(self, spec):
         import importlib
 
-        return importlib.import_module(_INFERENCE_LOCK_TARGET)
+        target = importlib.import_module(_COMPAT_ALIASES[spec.name])
+        self._alias = spec.name
+        self._attr = spec.name.rpartition(".")[2]
+        self._target = target
+        staging = _ModuleType(spec.name)
+        staging_dict = staging.__dict__
+        for key, value in target.__dict__.items():
+            if key not in _SHIM_PRESERVED_ATTRS:
+                staging_dict[key] = value
+        return staging
 
     def exec_module(self, module):
-        # Target module is already fully initialized; nothing to execute.
-        pass
+        parent = _sys.modules.get("src")
+        if parent is not None:
+            setattr(parent, self._attr, self._target)
+        _sys.modules[self._alias] = self._target
 
 
-class _InferenceLockAliasFinder(_MetaPathFinder):
-    """Resolves only "src.inference_lock"; defers everything else."""
+class _CompatAliasFinder:
+    """Resolves only the names in ``_COMPAT_ALIASES``; defers everything else."""
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != _INFERENCE_LOCK_ALIAS:
+        if fullname not in _COMPAT_ALIASES:
             return None
-        return _spec_from_loader(fullname, _InferenceLockAliasLoader())
+        return _AlwaysRedirectSpec(fullname, _CompatAliasLoader())
 
 
-if not any(
-    isinstance(_finder, _InferenceLockAliasFinder) for _finder in _sys.meta_path
-):
-    _sys.meta_path.insert(0, _InferenceLockAliasFinder())
+if not any(isinstance(_finder, _CompatAliasFinder) for _finder in _sys.meta_path):
+    _sys.meta_path.insert(0, _CompatAliasFinder())

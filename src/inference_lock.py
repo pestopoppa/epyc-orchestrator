@@ -1,33 +1,48 @@
 """Backward-compatible shim — actual module at src/runtime/inference_lock.py.
 
-Resolution normally never reaches this file's body: `src/__init__.py`
-installs a MetaPathFinder (ahead of the standard path finder) that resolves
-"src.inference_lock" straight to the already-imported
-`src.runtime.inference_lock` module object via ``Loader.create_module()``,
-so ``sys.modules["src.inference_lock"]`` is set to its FINAL value the one
-and only time it is ever inserted -- no concurrent importer can ever
-observe a half-swapped placeholder for this name.
+Normally resolved via ``_CompatAliasFinder`` in ``src/__init__.py`` (TD-21 /
+LOOP-62). This body is the concurrency-safe fallback if a thread enters
+``_find_spec`` for this alias during CPython's cold-start window after
+``sys.modules["src"]`` is published but before ``src/__init__.py`` installs
+``_CompatAliasFinder``.
 
-Why this file used to be unsafe (TD-21): the previous version of this shim
-did ``sys.modules[__name__] = _real`` from inside its own module body. That
-pattern creates a window, protected only by CPython's own per-module import
-lock, during which a concurrent first-time importer's fast path can read
-this name's ``__spec__._initializing`` flag off the WRONG (already-loaded)
-target spec and skip the lock entirely. Empirically this produced
-intermittent ``ImportError: cannot import name 'inference_lock' from
-'src.inference_lock'`` at roughly 1% frequency under 24-way concurrent
-first import (confirmed via a subprocess stress harness; see
-tests/unit/test_inference_lock_concurrent_import.py, which fails on the old
-shim body and passes on the alias-finder fix).
-
-The code below is a defense-in-depth fallback for the
-(should-not-happen) case where this file's ``exec_module()`` runs
-directly -- e.g. the alias finder in ``src/__init__.py`` failed to
-install for some reason. It reproduces the pre-fix shim behavior; under
-normal operation it is never reached (the finder wins first).
+Unlike the pre-TD-21 shim (which wrote ``_real.__name__ = __name__`` and
+swapped ``sys.modules[__name__] = _real`` leaving an empty placeholder), this
+fallback populates the placeholder namespace with all attributes of ``_real``
+before binding ``src.inference_lock`` and publishing ``sys.modules[__name__]``
+without mutating ``_real.__name__`` or ``_real.__spec__``.
 """
 import importlib as _il
 import sys as _sys
 
-_real = _il.import_module("src.runtime.inference_lock")
-_sys.modules[__name__] = _real
+_shim_real = _il.import_module("src.runtime.inference_lock")
+_shim_keep = frozenset({
+    "__name__",
+    "__loader__",
+    "__package__",
+    "__spec__",
+    "__file__",
+    "__cached__",
+    "__builtins__",
+})
+_shim_g = globals()
+for _shim_k, _shim_v in _shim_real.__dict__.items():
+    if _shim_k not in _shim_keep:
+        _shim_g[_shim_k] = _shim_v
+_shim_parent = _sys.modules.get("src")
+if _shim_parent is not None:
+    setattr(_shim_parent, "inference_lock", _shim_real)
+_shim_spec = _shim_g.get("__spec__")
+if _shim_spec is not None:
+
+    class _AlwaysRedirectSpec(_shim_spec.__class__):
+        @property
+        def _initializing(self):
+            return True
+
+        @_initializing.setter
+        def _initializing(self, _value):
+            pass
+
+    _shim_spec.__class__ = _AlwaysRedirectSpec
+_sys.modules[__name__] = _shim_real
