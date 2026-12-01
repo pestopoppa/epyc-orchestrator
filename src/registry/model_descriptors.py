@@ -2128,9 +2128,12 @@ def migrate_descriptors_add_variants(
     return migrated
 
 
+_UNSET_RESEARCH_REGISTRY: Any = object()
+
+
 def compile_model_descriptors(
     lean_registry_path: Path = DEFAULT_LEAN_REGISTRY,
-    research_registry_path: Path | None = DEFAULT_RESEARCH_REGISTRY,
+    research_registry_path: Path | None = _UNSET_RESEARCH_REGISTRY,
     *,
     active_roles: set[str] | None = None,
     allow_incomplete: bool = False,
@@ -2151,118 +2154,138 @@ def compile_model_descriptors(
     pinned stack-change artifacts remain untouched until an operator stack-change
     refresh.
 
+    When ``research_registry_path`` is omitted, resolves via
+    :func:`src.registry.research_origin.resolve_research_registry` (``origin/main``,
+    never the stale shared clone). Pass ``None`` to skip research enrichment or an
+    explicit :class:`Path` to override.
+
     The current W2 compiler is intentionally conservative: it derives model identity,
     role bindings, serving, acceleration, and registry-carried quality/speed evidence
     from the lean registry. It records research registry provenance in the metadata so
     W2 follow-up work can promote richer benchmark artifacts without rewriting source
     registries in place.
     """
-    registry = _load_yaml(lean_registry_path)
-    research_registry: dict[str, Any] | None = None
-    if research_registry_path is not None and research_registry_path.exists():
-        research_registry = _load_yaml(research_registry_path)
-    enrichment_index = _build_enrichment_index(research_registry)
+    resolved_research = None
+    if research_registry_path is _UNSET_RESEARCH_REGISTRY:
+        from src.registry.research_origin import resolve_research_registry
 
-    roles = registry.get("roles") or {}
-    server_mode = registry.get("server_mode") or {}
-    if not isinstance(roles, dict) or not isinstance(server_mode, dict):
-        raise ValueError("registry must contain mapping-valued roles and server_mode sections")
+        resolved_research = resolve_research_registry()
+        effective_research_path: Path | None = resolved_research.path
+    elif research_registry_path is None:
+        effective_research_path = None
+    else:
+        effective_research_path = Path(research_registry_path)
 
-    descriptors: dict[str, dict[str, Any]] = {}
-    for role in sorted(_expanded_active_roles(active_roles, registry)):
-        role_cfg = roles.get(role)
-        server_role, server_cfg, binding_kind = _server_for_role(role, server_mode)
-        alias_override: dict[str, str] | None = None
-        if binding_kind == "shared_with" and isinstance(server_cfg, dict):
-            role_model_id = _model_id_from_configs(role_cfg if isinstance(role_cfg, dict) else None)
-            server_model_id = _model_id_from_configs(server_cfg)
-            model_role = server_cfg.get("model_role")
-            primary_role_cfg = roles.get(model_role) if model_role else None
-            if role_model_id and server_model_id and role_model_id != server_model_id:
-                if isinstance(primary_role_cfg, dict):
-                    role_cfg = primary_role_cfg
-                else:
-                    role_cfg = {}
-                primary = str(model_role) if model_role else str(server_role)
-                alias_override = {
-                    "role": role,
-                    "served_by": primary,
-                    "ignored_model_id": role_model_id,
-                    "reason": "server_mode.shared_with runtime takes precedence",
-                }
-        if not isinstance(role_cfg, dict) and isinstance(server_cfg, dict):
-            model_role = server_cfg.get("model_role")
-            role_cfg = roles.get(model_role) if model_role else {}
-        if not isinstance(role_cfg, dict):
-            role_cfg = {}
+    try:
+        registry = _load_yaml(lean_registry_path)
+        research_registry: dict[str, Any] | None = None
+        if effective_research_path is not None and effective_research_path.exists():
+            research_registry = _load_yaml(effective_research_path)
+        enrichment_index = _build_enrichment_index(research_registry)
 
-        descriptor = _descriptor_for_role(
-            role,
-            role_cfg,
-            server_role,
-            server_cfg,
-            binding_kind,
-            enrichment_index,
-        )
-        if descriptor is None:
-            continue
-        if alias_override:
-            descriptor["role_bindings"].setdefault("alias_overrides", []).append(alias_override)
-        existing = descriptors.get(descriptor["model_id"])
-        if existing:
-            _merge_descriptor(existing, descriptor)
-        else:
-            descriptors[descriptor["model_id"]] = descriptor
+        roles = registry.get("roles") or {}
+        server_mode = registry.get("server_mode") or {}
+        if not isinstance(roles, dict) or not isinstance(server_mode, dict):
+            raise ValueError("registry must contain mapping-valued roles and server_mode sections")
 
-    for descriptor in descriptors.values():
-        manual_gaps = [gap for gap in descriptor["known_gaps"] if not gap.startswith("Missing ")]
-        descriptor["known_gaps"] = sorted(set(manual_gaps + _descriptor_gaps(descriptor)))
+        descriptors: dict[str, dict[str, Any]] = {}
+        for role in sorted(_expanded_active_roles(active_roles, registry)):
+            role_cfg = roles.get(role)
+            server_role, server_cfg, binding_kind = _server_for_role(role, server_mode)
+            alias_override: dict[str, str] | None = None
+            if binding_kind == "shared_with" and isinstance(server_cfg, dict):
+                role_model_id = _model_id_from_configs(role_cfg if isinstance(role_cfg, dict) else None)
+                server_model_id = _model_id_from_configs(server_cfg)
+                model_role = server_cfg.get("model_role")
+                primary_role_cfg = roles.get(model_role) if model_role else None
+                if role_model_id and server_model_id and role_model_id != server_model_id:
+                    if isinstance(primary_role_cfg, dict):
+                        role_cfg = primary_role_cfg
+                    else:
+                        role_cfg = {}
+                    primary = str(model_role) if model_role else str(server_role)
+                    alias_override = {
+                        "role": role,
+                        "served_by": primary,
+                        "ignored_model_id": role_model_id,
+                        "reason": "server_mode.shared_with runtime takes precedence",
+                    }
+            if not isinstance(role_cfg, dict) and isinstance(server_cfg, dict):
+                model_role = server_cfg.get("model_role")
+                role_cfg = roles.get(model_role) if model_role else {}
+            if not isinstance(role_cfg, dict):
+                role_cfg = {}
 
-    missing_by_model = {
-        model_id: descriptor["known_gaps"]
-        for model_id, descriptor in descriptors.items()
-        if descriptor["known_gaps"]
-    }
-    if missing_by_model and not allow_incomplete:
-        raise DescriptorCompileError(missing_by_model)
+            descriptor = _descriptor_for_role(
+                role,
+                role_cfg,
+                server_role,
+                server_cfg,
+                binding_kind,
+                enrichment_index,
+            )
+            if descriptor is None:
+                continue
+            if alias_override:
+                descriptor["role_bindings"].setdefault("alias_overrides", []).append(alias_override)
+            existing = descriptors.get(descriptor["model_id"])
+            if existing:
+                _merge_descriptor(existing, descriptor)
+            else:
+                descriptors[descriptor["model_id"]] = descriptor
 
-    status = "compiled_with_gaps" if missing_by_model else "compiled"
-    metadata: dict[str, Any] = {
-        "descriptor_version": 3,
-        "compiled_at": _timestamp(),
-        "status": status,
-        "coverage_scope": "active_roles_from_stack_manifest",
-        "source_registries": {"lean": _source_metadata(lean_registry_path)},
-        "model_id_policy": {
-            "canonical_shape": "family-params-active-quant",
-            "invariant": "model records are keyed by physical model identity, never by role name",
-        },
-        "known_global_gaps": [
-            "Research registry and bench-artifact enrichment is provenance-recorded but not yet field-promoted.",
-            "Source registry comments remain the measurement witness; do not reformat them in place.",
-        ],
-        "models": [descriptors[key] for key in sorted(descriptors)],
-    }
-    if research_registry_path is not None:
-        metadata["source_registries"]["research"] = _source_metadata(research_registry_path)
-    if host_capabilities_path is not None:
-        from src.registry.host_capabilities import load_host_capabilities
+        for descriptor in descriptors.values():
+            manual_gaps = [gap for gap in descriptor["known_gaps"] if not gap.startswith("Missing ")]
+            descriptor["known_gaps"] = sorted(set(manual_gaps + _descriptor_gaps(descriptor)))
 
-        metadata["host_capabilities"] = load_host_capabilities(host_capabilities_path)
-    if include_variants:
-        metadata = migrate_descriptors_add_variants(
-            metadata,
-            lean_registry=registry,
-            ledger_path=ledger_path,
-        )
-    return metadata
+        missing_by_model = {
+            model_id: descriptor["known_gaps"]
+            for model_id, descriptor in descriptors.items()
+            if descriptor["known_gaps"]
+        }
+        if missing_by_model and not allow_incomplete:
+            raise DescriptorCompileError(missing_by_model)
+
+        status = "compiled_with_gaps" if missing_by_model else "compiled"
+        metadata: dict[str, Any] = {
+            "descriptor_version": 3,
+            "compiled_at": _timestamp(),
+            "status": status,
+            "coverage_scope": "active_roles_from_stack_manifest",
+            "source_registries": {"lean": _source_metadata(lean_registry_path)},
+            "model_id_policy": {
+                "canonical_shape": "family-params-active-quant",
+                "invariant": "model records are keyed by physical model identity, never by role name",
+            },
+            "known_global_gaps": [
+                "Research registry and bench-artifact enrichment is provenance-recorded but not yet field-promoted.",
+                "Source registry comments remain the measurement witness; do not reformat them in place.",
+            ],
+            "models": [descriptors[key] for key in sorted(descriptors)],
+        }
+        if effective_research_path is not None:
+            metadata["source_registries"]["research"] = _source_metadata(effective_research_path)
+        if host_capabilities_path is not None:
+            from src.registry.host_capabilities import load_host_capabilities
+
+            metadata["host_capabilities"] = load_host_capabilities(host_capabilities_path)
+        if include_variants:
+            metadata = migrate_descriptors_add_variants(
+                metadata,
+                lean_registry=registry,
+                ledger_path=ledger_path,
+            )
+        return metadata
+    finally:
+        if resolved_research is not None:
+            resolved_research.cleanup()
 
 
 def write_model_descriptors(
     output_path: Path,
     *,
     lean_registry_path: Path = DEFAULT_LEAN_REGISTRY,
-    research_registry_path: Path | None = DEFAULT_RESEARCH_REGISTRY,
+    research_registry_path: Path | None = _UNSET_RESEARCH_REGISTRY,
     active_roles: set[str] | None = None,
     allow_incomplete: bool = False,
     host_capabilities_path: Path | None = None,

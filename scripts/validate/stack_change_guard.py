@@ -251,14 +251,16 @@ def _registry_role_names(path: Path, label: str) -> set[str]:
 
 def derive_retired_live_roles(
     *,
-    master_registry_path: Path = DEFAULT_MASTER_REGISTRY,
+    master_registry_path: Path | None = None,
     lean_registry_path: Path = DEFAULT_REGISTRY,
     floor: frozenset[str] = RETIRED_LIVE_ROLE_FLOOR,
 ) -> frozenset[str]:
     """Derive "historic roles minus live roles" instead of restating it by hand.
 
     Historic names come from the MASTER registry, where a decommissioned entry
-    keeps its row and gains a retirement marker. Live names come from the
+    keeps its row and gains a retirement marker. When ``master_registry_path`` is
+    omitted, resolves via :func:`src.registry.research_origin.resolve_research_registry`
+    (``origin/main``, never the stale shared clone). Live names come from the
     COMPILED lean registry — deliberately not from the stack priors under
     validation, because the priors are the artifact being checked: sourcing
     "live" from them would make "a retired role reappeared in the priors"
@@ -268,20 +270,36 @@ def derive_retired_live_roles(
     wrong. Falling back to the floor would hand back a guard that looks like it
     is checking 40+ names while actually checking one.
     """
+    resolved = None
+    if master_registry_path is None:
+        from src.registry.research_origin import ResearchOriginError, resolve_research_registry
+
+        try:
+            resolved = resolve_research_registry()
+        except ResearchOriginError as exc:
+            raise RetiredRoleDerivationError(str(exc)) from exc
+        effective_master = resolved.path
+    else:
+        effective_master = Path(master_registry_path)
+
     try:
-        master = _load_yaml(master_registry_path)
-    except FileNotFoundError as exc:
-        raise RetiredRoleDerivationError(
-            f"master registry is missing: {master_registry_path}"
-        ) from exc
-    except (OSError, ValueError, yaml.YAMLError) as exc:
-        raise RetiredRoleDerivationError(
-            f"master registry is unreadable ({master_registry_path}): {exc}"
-        ) from exc
+        try:
+            master = _load_yaml(effective_master)
+        except FileNotFoundError as exc:
+            raise RetiredRoleDerivationError(
+                f"master registry is missing: {effective_master}"
+            ) from exc
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise RetiredRoleDerivationError(
+                f"master registry is unreadable ({effective_master}): {exc}"
+            ) from exc
+    finally:
+        if resolved is not None:
+            resolved.cleanup()
     master_roles = master.get("roles")
     if not isinstance(master_roles, dict) or not master_roles:
         raise RetiredRoleDerivationError(
-            f"master registry has no mapping-valued 'roles' section: {master_registry_path}"
+            f"master registry has no mapping-valued 'roles' section: {effective_master}"
         )
 
     live_roles = _registry_role_names(lean_registry_path, "compiled lean")
@@ -299,7 +317,7 @@ def derive_retired_live_roles(
 _RETIRED_LIVE_ROLES_CACHE: frozenset[str] | None = None
 # Set by a caller that has already resolved the research master (the stack-change
 # pipeline CLI, which the start-time launch gate runs, materializes origin/main).
-# None keeps DEFAULT_MASTER_REGISTRY for standalone use.
+# None routes standalone derivation through research_origin.resolve_research_registry().
 _RETIRED_ROLES_MASTER_OVERRIDE: Path | None = None
 
 

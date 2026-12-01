@@ -284,22 +284,39 @@ def active_roles_from_launch_meta(launch_meta: dict[str, Any]) -> set[str]:
 
 
 def compile_lean(
-    master_path: Path,
+    master_path: Path | None,
     active_roles: set[str],
     topology_path: Path | None = None,
 ) -> dict:
     """Project master registry through the active stack manifest AND the topology's
     drafter selection.
 
+    When ``master_path`` is ``None``, resolves via
+    :func:`src.registry.research_origin.resolve_research_registry` (``origin/main``,
+    never the stale shared clone).
+
     Returns a dict in the same shape RegistryLoader expects. Raises
     DrafterSelectionError when the master/topology pair does not determine exactly
     one drafter for every launching server whose model declares `drafters`
     (src/registry/drafter_selection.py has the rules).
     """
-    with master_path.open("r", encoding="utf-8") as f:
-        master = yaml.safe_load(f)
+    resolved = None
+    if master_path is None:
+        from src.registry.research_origin import resolve_research_registry
+
+        resolved = resolve_research_registry()
+        effective_master = resolved.path
+    else:
+        effective_master = Path(master_path)
+
+    try:
+        with effective_master.open("r", encoding="utf-8") as f:
+            master = yaml.safe_load(f)
+    finally:
+        if resolved is not None:
+            resolved.cleanup()
     if not isinstance(master, dict):
-        raise ValueError(f"master registry at {master_path} did not parse to a dict")
+        raise ValueError(f"master registry at {effective_master} did not parse to a dict")
 
     needed = _resolve_role_dependencies(master, active_roles)
 
@@ -396,7 +413,7 @@ def _format_header_banner(
 
 
 def load_or_compile(
-    master_path: Path,
+    master_path: Path | None,
     active_roles: set[str],
     output_path: Path,
     cache_key_path: Path,
@@ -406,6 +423,8 @@ def load_or_compile(
 
     On cache hit (key matches) returns the existing `output_path` parsed.
     On miss, recompiles, writes `output_path`, updates `cache_key_path`.
+    When ``master_path`` is ``None``, resolves via
+    :func:`src.registry.research_origin.resolve_research_registry`.
     """
     if os.environ.get("ORCHESTRATOR_REGISTRY_NO_COMPILE") == "1":
         # Escape hatch — read whatever's on disk, no compile.
@@ -416,50 +435,63 @@ def load_or_compile(
             f"ORCHESTRATOR_REGISTRY_NO_COMPILE=1 set but {output_path} does not exist"
         )
 
-    if not master_path.exists():
-        raise FileNotFoundError(f"master registry not found: {master_path}")
+    resolved = None
+    if master_path is None:
+        from src.registry.research_origin import resolve_research_registry
 
-    current_key = cache_key(master_path, active_roles, topology_path)
-    cached_key = (
-        cache_key_path.read_text().strip()
-        if cache_key_path.exists()
-        else None
-    )
+        resolved = resolve_research_registry()
+        effective_master = resolved.path
+    else:
+        effective_master = Path(master_path)
 
-    if cached_key == current_key and output_path.exists():
-        with output_path.open("r", encoding="utf-8") as f:
-            cached = yaml.safe_load(f)
-        if isinstance(cached, dict):
-            return cached
-        # Cached file unparseable — fall through to recompile.
+    try:
+        if not effective_master.exists():
+            raise FileNotFoundError(f"master registry not found: {effective_master}")
 
-    # Compile, then avoid rewriting an already-current generated file when only
-    # the external cache-key file is missing or stale. This keeps default-on
-    # startup from dirtying the tracked registry via timestamp-only banner churn.
-    compiled = compile_lean(master_path, active_roles, topology_path)
-    if output_path.exists():
-        with output_path.open("r", encoding="utf-8") as f:
-            existing = yaml.safe_load(f)
-        if existing == compiled:
-            cache_key_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_key_path.write_text(current_key)
-            return compiled
-
-    banner = _format_header_banner(master_path, active_roles, current_key, topology_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as f:
-        f.write(banner)
-        yaml.safe_dump(
-            compiled,
-            f,
-            sort_keys=False,
-            default_flow_style=False,
-            allow_unicode=True,
-            width=200,
+        current_key = cache_key(effective_master, active_roles, topology_path)
+        cached_key = (
+            cache_key_path.read_text().strip()
+            if cache_key_path.exists()
+            else None
         )
-    cache_key_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_key_path.write_text(current_key)
-    return compiled
+
+        if cached_key == current_key and output_path.exists():
+            with output_path.open("r", encoding="utf-8") as f:
+                cached = yaml.safe_load(f)
+            if isinstance(cached, dict):
+                return cached
+            # Cached file unparseable — fall through to recompile.
+
+        # Compile, then avoid rewriting an already-current generated file when only
+        # the external cache-key file is missing or stale. This keeps default-on
+        # startup from dirtying the tracked registry via timestamp-only banner churn.
+        compiled = compile_lean(effective_master, active_roles, topology_path)
+        if output_path.exists():
+            with output_path.open("r", encoding="utf-8") as f:
+                existing = yaml.safe_load(f)
+            if existing == compiled:
+                cache_key_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_key_path.write_text(current_key)
+                return compiled
+
+        banner = _format_header_banner(effective_master, active_roles, current_key, topology_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as f:
+            f.write(banner)
+            yaml.safe_dump(
+                compiled,
+                f,
+                sort_keys=False,
+                default_flow_style=False,
+                allow_unicode=True,
+                width=200,
+            )
+        cache_key_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_key_path.write_text(current_key)
+        return compiled
+    finally:
+        if resolved is not None:
+            resolved.cleanup()
 
 
 # --- CLI for diagnostic / dry-run inspection -------------------------------

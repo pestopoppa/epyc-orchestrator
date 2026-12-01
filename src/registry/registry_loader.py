@@ -25,24 +25,20 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-# Default registry locations (static fallback; config preferred in __init__).
+# Default registry location (static fallback for lean mode; full fallback resolves via
+# `src.registry.research_origin.resolve_research_registry` from `origin/main`).
 #
-# 2026-08-01: both constants used to resolve to `src/orchestration/model_registry*.yaml`
+# 2026-08-01: used to resolve to `src/orchestration/model_registry*.yaml`
 # — `parent.parent` from `src/registry/` is `src/`, which is a Python package with no
 # `orchestration/` directory. Neither file has ever existed, so
 # `ORCHESTRATOR_REGISTRY_MODE=lean` raised RegistryError on every start.
 #
-# The real artifacts, and the single source of truth for their locations, live in
-# `src/registry/model_descriptors.py` (also imported by
-# `scripts/registry/stack_change_pipeline.py`):
-#   * DEFAULT_RESEARCH_REGISTRY — the MASTER registry in epyc-inference-research.
-#   * DEFAULT_LEAN_REGISTRY     — `<repo>/orchestration/model_registry.yaml`, the
+# The lean artifact lives in `src/registry/model_descriptors.py`:
+#   * DEFAULT_LEAN_REGISTRY — `<repo>/orchestration/model_registry.yaml`, the
 #     lean runtime view that `src/registry/registry_compiler.py` compiles from the
-#     master at every stack start.
-# Re-exported here rather than restated so there is no fourth copy to drift.
+#     research `origin/main` master at every stack start.
 from src.registry.model_descriptors import (  # noqa: E402
     DEFAULT_LEAN_REGISTRY as DEFAULT_LEAN_REGISTRY_PATH,
-    DEFAULT_RESEARCH_REGISTRY as DEFAULT_REGISTRY_PATH,
 )
 
 
@@ -304,11 +300,26 @@ class RegistryLoader:
             allow_missing: If True, don't error if registry file doesn't exist.
         """
         self._allow_missing = allow_missing
+        self._raw: dict[str, Any] = {}
+        self._roles: dict[str, RoleConfig] = {}
+        self._routing_hints: list[RoutingHint] = []
+        self._command_templates: dict[str, str] = {}
+        self._escalation_chains: dict[str, EscalationChain] = {}
+        self._runtime_defaults: dict[str, Any] = {}
+        self._missing_models: list[str] = []
+        self.registry_origin: str | None = None
+        try:
+            from src.config import get_config
+
+            self._model_base_path: Path = get_config().paths.model_base
+        except Exception as e:
+            logger.debug("Config unavailable, using default model base path: %s", e)
+            self._model_base_path = Path("/mnt/raid0/llm/models")
+
+        resolved = None
         if registry_path is not None:
             self.registry_path = Path(registry_path)
         else:
-            import os
-
             registry_mode = os.environ.get("ORCHESTRATOR_REGISTRY_MODE", "full")
             if registry_mode == "lean":
                 self.registry_path = DEFAULT_LEAN_REGISTRY_PATH
@@ -319,24 +330,34 @@ class RegistryLoader:
 
                     self.registry_path = get_config().paths.registry_path
                 except Exception as e:
-                    logger.debug("Config unavailable, using default registry path: %s", e)
-                    self.registry_path = DEFAULT_REGISTRY_PATH
-        self._raw: dict[str, Any] = {}
-        self._roles: dict[str, RoleConfig] = {}
-        self._routing_hints: list[RoutingHint] = []
-        self._command_templates: dict[str, str] = {}
-        self._escalation_chains: dict[str, EscalationChain] = {}
+                    logger.debug(
+                        "Config unavailable, resolving research origin/main registry: %s",
+                        e,
+                    )
+                    from src.registry.research_origin import (
+                        ResearchOriginError,
+                        resolve_research_registry,
+                    )
+
+                    try:
+                        resolved = resolve_research_registry(warn=logger.warning)
+                    except ResearchOriginError as origin_exc:
+                        if self._allow_missing:
+                            self.registry_path = DEFAULT_LEAN_REGISTRY_PATH
+                            logger.warning(
+                                "Research origin unavailable (%s); returning empty registry",
+                                origin_exc,
+                            )
+                            return
+                        raise RegistryError(str(origin_exc)) from origin_exc
+                    self.registry_path = resolved.path
+                    self.registry_origin = resolved.description
+
         try:
-            from src.config import get_config
-
-            self._model_base_path: Path = get_config().paths.model_base
-        except Exception as e:
-            logger.debug("Config unavailable, using default model base path: %s", e)
-            self._model_base_path: Path = Path("/mnt/raid0/llm/models")
-        self._runtime_defaults: dict[str, Any] = {}
-        self._missing_models: list[str] = []
-
-        self._load(validate_paths)
+            self._load(validate_paths)
+        finally:
+            if resolved is not None:
+                resolved.cleanup()
 
     def _load(self, validate_paths: bool) -> None:
         """Load and parse the registry YAML."""
