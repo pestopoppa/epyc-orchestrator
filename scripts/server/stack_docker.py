@@ -11,9 +11,34 @@ from __future__ import annotations
 
 import subprocess
 from datetime import datetime
+from pathlib import Path
 
 from scripts.server.stack_health import wait_for_health
 from scripts.server.stack_state import ProcessInfo
+
+
+def _ensure_bind_mount_dirs(volumes: list[str]) -> None:
+    """Pre-create missing writable host bind-mount directories as the calling user.
+
+    Prevents dockerd from auto-creating missing bind-mount paths owned by root
+    under /mnt/raid0/llm (PM-ROOT-OWNED-SOURCE). Read-only (`:ro`) mounts and
+    non-writable host paths are left untouched.
+    """
+    for vol in volumes:
+        parts = vol.split(":")
+        if len(parts) < 2:
+            continue
+        if len(parts) >= 3 and "ro" in parts[2].split(","):
+            continue
+        host_src = parts[0]
+        if not host_src.startswith("/"):
+            continue
+        p = Path(host_src)
+        if not p.exists():
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
 
 
 def _docker_available() -> bool:
@@ -58,7 +83,9 @@ def start_docker_container(service: dict) -> ProcessInfo | None:
     cmd.extend(["-p", f"{port}:{container_port}"])
     for key, value in sorted(service.get("env", {}).items()):
         cmd.extend(["-e", f"{key}={value}"])
-    for vol in service.get("volumes", []):
+    volumes = service.get("volumes", [])
+    _ensure_bind_mount_dirs(volumes)
+    for vol in volumes:
         cmd.extend(["-v", vol])
     cmd.append(service["image"])
     cmd.extend(service.get("args", []))

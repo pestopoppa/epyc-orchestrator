@@ -233,3 +233,25 @@ def test_start_docker_container_cleans_up_on_health_timeout(monkeypatch) -> None
     assert info is None
     # Verify the cleanup rm -f happened (last call)
     assert calls[-1] == ["docker", "rm", "-f", "y"]
+
+
+def test_ensure_bind_mount_dirs_precreates_missing_absolute_dirs(tmp_path) -> None:
+    import os
+    from pathlib import Path
+    from scripts.server.stack_docker import _ensure_bind_mount_dirs
+
+    missing_dir = tmp_path / "next-plaid" / "code-indices"
+    existing_file = tmp_path / "config.yaml"
+    existing_file.write_text("ok: true\n")
+
+    _ensure_bind_mount_dirs([
+        f"{missing_dir}:/data/indices:rw",
+        f"{existing_file}:/etc/config.yaml:ro",
+        "named_docker_vol:/var/lib/data",
+        "malformed_no_colon",
+    ])
+
+    assert missing_dir.is_dir()
+    assert missing_dir.stat().st_uid == os.getuid()
+    assert existing_file.is_file()
+    assert not (Path.cwd() / "named_docker_vol").exists()
