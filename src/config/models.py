@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from src.env_parsing import env_bool as _env_bool_rp
 from src.env_parsing import env_float as _env_float_rp
 from src.env_parsing import env_int as _env_int_rp
 from src.roles import Role
@@ -1408,6 +1409,25 @@ class DelegationConfig:
     )
     review_near_band_width: float = field(
         default_factory=lambda: _review_plane_float("REVIEW_NEAR_BAND_WIDTH", 0.5, 0.0, 0.5)
+    )
+    # LB-3 sampling, quick_mode tiering, and fan-out effort-scaling knobs
+    review_sample_rate: float = field(
+        default_factory=lambda: _review_plane_float("REVIEW_SAMPLE_RATE", 1.0, 0.0, 1.0)
+    )
+    review_sampling_seed: int = field(
+        default_factory=lambda: _review_plane_int("REVIEW_SAMPLING_SEED", 0, 0, 2**31 - 1)
+    )
+    quick_mode_tiering_enabled: bool = field(
+        default_factory=lambda: _env_bool_rp("ORCHESTRATOR_DELEGATION_QUICK_MODE_TIERING_ENABLED", False)
+    )
+    quick_mode_max_complexity: int = field(
+        default_factory=lambda: _review_plane_int("QUICK_MODE_MAX_COMPLEXITY", 2, 0, 3)
+    )
+    fanout_effort_scaling_enabled: bool = field(
+        default_factory=lambda: _env_bool_rp("ORCHESTRATOR_DELEGATION_FANOUT_EFFORT_SCALING_ENABLED", False)
+    )
+    fanout_max_calls_ceiling: int = field(
+        default_factory=lambda: _review_plane_int("FANOUT_MAX_CALLS_CEILING", 24, 1, 100)
     )
 
 

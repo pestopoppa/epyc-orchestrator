@@ -57,6 +57,14 @@ from src.proactive_delegation.review_service import (
     AggregationService,
     ArchitectReviewService,
 )
+from src.proactive_delegation.sampling_policy import (
+    FanoutBudget,
+    ReviewSamplingConfig,
+    ReviewSamplingDecision,
+    evaluate_review_sampling_policy,
+    resolve_fanout_budget,
+    validate_fanout_allocation,
+)
 from src.task_ir import canonicalize_task_ir
 
 if TYPE_CHECKING:
@@ -67,16 +75,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MISSING = object()
-
-# Ordinal rank for the complexity-gated review threshold (RD-10b). Reuses the
-# existing TaskComplexity enum — a subtask is reviewed per-subtask only when its
-# rank is >= review_trigger_complexity_threshold.
-_COMPLEXITY_RANK: dict[TaskComplexity, int] = {
-    TaskComplexity.TRIVIAL: 0,
-    TaskComplexity.SIMPLE: 1,
-    TaskComplexity.MODERATE: 2,
-    TaskComplexity.COMPLEX: 3,
-}
 
 
 class DelegationMode(Enum):
@@ -153,6 +151,13 @@ class ReviewPlaneKnobs:
     rubric_authoring_latency_budget_ms: int = 45000
     rubric_grading_token_budget: int = 180
     rubric_grading_latency_budget_ms: int = 5000
+    # LB-3 — k% sampling, quick_mode tiering, fan-out effort-scaling
+    review_sample_rate: float = 1.0  # [0.0, 1.0]; 1.0 = review 100% (current behavior)
+    review_sampling_seed: int = 0
+    quick_mode_tiering_enabled: bool = False
+    quick_mode_max_complexity: int = 2
+    fanout_effort_scaling_enabled: bool = False
+    fanout_max_calls_ceiling: int = 24
 
     @classmethod
     def from_config(cls) -> "ReviewPlaneKnobs":
@@ -369,6 +374,33 @@ class ProactiveDelegator:
         # complexity gate; if so, a single final-aggregate review runs below.
         # Default knobs never gate anything → stays False → no aggregate pass.
         skipped_any = False
+        fanout_budget: FanoutBudget | None = None
+
+        if self._review_knobs.fanout_effort_scaling_enabled:
+            fanout_budget = self.resolve_fanout_budget(task_ir)
+            requested_parallel = plan.get("parallelism", {}).get("max_concurrent_steps", 2)
+            planned_agents = max(
+                1,
+                min(len(steps), int(requested_parallel))
+                if (_get_features().parallel_execution and len(steps) > 1)
+                else 1,
+            )
+            validation = validate_fanout_allocation(
+                fanout_budget,
+                planned_agents=min(planned_agents, fanout_budget.max_agents),
+                planned_calls=len(steps),
+                fail_closed=False,
+            )
+            result.fanout_policy = validation.to_dict()
+            if not validation.allowed:
+                logger.warning(
+                    "Fan-out effort-scaling cap exceeded for %s: %s",
+                    task_id,
+                    validation.reason,
+                )
+                result.aggregated_output = f"[ERROR: Fan-out cap exceeded: {validation.reason}]"
+                result.all_approved = False
+                return result
 
         if _get_features().parallel_execution and len(steps) > 1:
             from src.parallel_step_executor import compute_waves, StepExecutor
@@ -379,21 +411,30 @@ class ProactiveDelegator:
                 "max_concurrent_steps",
                 2,
             )
+            if fanout_budget is not None:
+                max_concurrent = min(int(max_concurrent), fanout_budget.max_agents)
             executor = StepExecutor(
                 primitives=self.primitives,
                 review_service=self.review_service,
                 iteration_context=self.iteration_context,
                 hybrid_router=self.hybrid_router,
                 max_burst_concurrent=max_concurrent,
-                # RD-10b/RD-10c: parallel waves honor the same review gate + sticky
-                # cache (default predicate reviews every step → behavior preserved).
+                # RD-10b/RD-10c/LB-3: parallel waves honor the sampling gate,
+                # quick_mode tiering, and sticky cache.
                 should_review=self._should_review_subtask,
+                resolve_review_policy=(
+                    self.evaluate_step_review_policy
+                    if self._sampling_policy_active()
+                    else None
+                ),
             )
             subtask_results = await executor.execute_plan(
                 task_ir,
                 waves,
                 ROLE_MAPPING,
             )
+            if getattr(executor, "sampling_decisions", None):
+                result.sampling_decisions.extend(executor.sampling_decisions)
             if getattr(executor, "reviews_skipped", 0):
                 skipped_any = True
             for sr in subtask_results:
@@ -402,11 +443,35 @@ class ProactiveDelegator:
                     result.roles_used.append(sr.role)
         else:
             reminder = ""
+            sampling_active = self._sampling_policy_active()
             for step_index, step in enumerate(steps):
                 # RD-9 plan-reminder call-site (default cadence 0 → no-op).
+                prev_reminder = reminder
                 reminder = self._maybe_plan_reminder(task_ir, steps, step_index, reminder)
-                # RD-10b complexity-gated per-subtask review placement.
-                review_enabled = self._should_review_subtask(step)
+                reminder_fired = bool(reminder) and (
+                    reminder != prev_reminder
+                    or (
+                        self._review_knobs.reminder_cadence > 0
+                        and step_index > 0
+                        and step_index % self._review_knobs.reminder_cadence == 0
+                    )
+                )
+                if sampling_active:
+                    decision = self.evaluate_step_review_policy(
+                        task_ir,
+                        step,
+                        step_index=step_index,
+                        reminder_substituted=reminder_fired,
+                    )
+                    result.sampling_decisions.append(decision.to_metadata())
+                    review_enabled = decision.should_review
+                    quick_mode = decision.quick_mode
+                    sampling_meta: dict[str, Any] | None = decision.to_metadata()
+                else:
+                    # RD-10b complexity-gated per-subtask review placement.
+                    review_enabled = self._should_review_subtask(step)
+                    quick_mode = False
+                    sampling_meta = None
                 if not review_enabled:
                     skipped_any = True
                 subtask_result = await self._execute_with_review(
@@ -414,6 +479,8 @@ class ProactiveDelegator:
                     step,
                     review_enabled=review_enabled,
                     reminder=reminder,
+                    quick_mode=quick_mode,
+                    sampling_metadata=sampling_meta,
                 )
                 result.subtask_results.append(subtask_result)
                 if subtask_result.role not in result.roles_used:
@@ -463,11 +530,15 @@ class ProactiveDelegator:
             strategy="concatenate",
         )
 
-        # RD-10b: single final-aggregate review when the complexity gate routed
+        # RD-10b: single final-aggregate review when the complexity/sampling gate routed
         # one or more subtasks around per-subtask review. Dormant by default
         # (skipped_any stays False under default knobs → this block never runs).
         aggregate_rejected = False
-        if skipped_any and self.review_service is not None:
+        if (
+            skipped_any
+            and self.review_service is not None
+            and self.iteration_context.total_iterations < self.iteration_context.max_total_iterations
+        ):
             try:
                 aggregate_review = self.review_service.review(
                     spec=task_ir,
@@ -510,6 +581,8 @@ class ProactiveDelegator:
         *,
         review_enabled: bool = True,
         reminder: str = "",
+        quick_mode: bool = False,
+        sampling_metadata: dict[str, Any] | None = None,
     ) -> SubtaskResult:
         """Execute a subtask in AS-TOOL mode (manager keeps control).
 
@@ -625,12 +698,17 @@ class ProactiveDelegator:
             # iterations already recorded for this step (0-based). The aggregate
             # review and the parallel executor run one review with no loop, so they
             # pass nothing and their ordinal stays NULL rather than an invented 0.
-            review = self.review_service.review(
-                spec=task_ir,
-                subtask=step,
-                output=current_output,
-                turn_ordinal=ctx.subtask_iterations.get(subtask_id, 0),
-            )
+            review_kwargs: dict[str, Any] = {
+                "spec": task_ir,
+                "subtask": step,
+                "output": current_output,
+                "turn_ordinal": ctx.subtask_iterations.get(subtask_id, 0),
+            }
+            if quick_mode:
+                review_kwargs["quick_mode"] = True
+            if sampling_metadata is not None:
+                review_kwargs["sampling_metadata"] = sampling_metadata
+            review = self.review_service.review(**review_kwargs)
 
             # RA-6 / RPK-CONSUMER: on REQUEST_EVIDENCE, up to N evidence rounds re-review
             # the SAME output (no regeneration); after N, one re-review that must return
@@ -638,20 +716,12 @@ class ProactiveDelegator:
             budget = self._review_knobs.request_evidence_round_budget
             if budget > 0 and review.decision == ReviewDecision.REQUEST_EVIDENCE:
                 for _ in range(budget):
-                    review = self.review_service.review(
-                        spec=task_ir,
-                        subtask=step,
-                        output=current_output,
-                        turn_ordinal=ctx.subtask_iterations.get(subtask_id, 0),
-                    )
+                    review = self.review_service.review(**review_kwargs)
                     if review.decision != ReviewDecision.REQUEST_EVIDENCE:
                         break
                 else:
                     review = self.review_service.review(
-                        spec=task_ir,
-                        subtask=step,
-                        output=current_output,
-                        turn_ordinal=ctx.subtask_iterations.get(subtask_id, 0),
+                        **review_kwargs,
                         force_verdict=True,
                     )
 
@@ -786,23 +856,68 @@ class ProactiveDelegator:
             return role.value
         return target.value
 
-    def _should_review_subtask(self, step: dict[str, Any]) -> bool:
-        """Complexity-gated per-subtask review placement (RD-10b).
+    def _sampling_policy_active(self) -> bool:
+        """True when LB-3 k% sampling or quick_mode tiering is enabled."""
+        knobs = self._review_knobs
+        return (
+            knobs.review_sample_rate < 1.0
+            or knobs.quick_mode_tiering_enabled
+        )
+
+    def _sampling_config(self) -> ReviewSamplingConfig:
+        knobs = self._review_knobs
+        return ReviewSamplingConfig(
+            sample_rate=knobs.review_sample_rate,
+            sampling_seed=knobs.review_sampling_seed,
+            complexity_threshold=knobs.review_trigger_complexity_threshold,
+            per_subtask_review_enabled=knobs.per_subtask_review_enabled,
+            quick_mode_tiering_enabled=knobs.quick_mode_tiering_enabled,
+            quick_mode_max_complexity=knobs.quick_mode_max_complexity,
+            max_session_iterations=self.iteration_context.max_total_iterations,
+        )
+
+    def evaluate_step_review_policy(
+        self,
+        task_ir: dict[str, Any] | None,
+        step: dict[str, Any],
+        *,
+        step_index: int = 0,
+        reminder_substituted: bool = False,
+    ) -> ReviewSamplingDecision:
+        """Evaluate LB-3 complexity gate + session cap + k% sampling + quick_mode tier."""
+        _ = step_index  # reserved for future step-indexed policies
+        return evaluate_review_sampling_policy(
+            task_ir,
+            step,
+            config=self._sampling_config(),
+            session_iterations_used=self.iteration_context.total_iterations,
+            reminder_substituted=reminder_substituted,
+        )
+
+    def resolve_fanout_budget(self, task_ir: dict[str, Any] | None) -> FanoutBudget:
+        """Resolve LB-3 task-type-gated fan-out agent/call budget."""
+        return resolve_fanout_budget(
+            task_ir,
+            max_calls_ceiling=self._review_knobs.fanout_max_calls_ceiling,
+        )
+
+    def _should_review_subtask(
+        self,
+        step: dict[str, Any],
+        task_ir: dict[str, Any] | None = None,
+    ) -> bool:
+        """Complexity-gated + sampled per-subtask review placement (RD-10b / LB-3).
 
         Default knobs (``per_subtask_review_enabled=True``,
-        ``review_trigger_complexity_threshold=0``) → always True → review every
-        subtask (current behavior; the threshold short-circuits *before* any
-        complexity classification, so the default path is unchanged). Raising the
-        threshold reviews only subtasks whose complexity rank meets it; the rest
-        are routed to the single final-aggregate review in ``delegate()``.
+        ``review_trigger_complexity_threshold=0``, ``review_sample_rate=1.0``)
+        → always True → review every subtask (current behavior).
         """
         knobs = self._review_knobs
         if not knobs.per_subtask_review_enabled:
             return False
-        if knobs.review_trigger_complexity_threshold <= 0:
+        if knobs.review_trigger_complexity_threshold <= 0 and knobs.review_sample_rate >= 1.0:
             return True
-        complexity, _signals = classify_task_complexity(step.get("action", ""))
-        return _COMPLEXITY_RANK.get(complexity, 0) >= knobs.review_trigger_complexity_threshold
+        return self.evaluate_step_review_policy(task_ir, step).should_review
 
     def _maybe_plan_reminder(
         self,

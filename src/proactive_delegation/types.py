@@ -287,6 +287,8 @@ class ArchitectReview:
     tripwire: bool = False
     evidence: list[dict[str, Any]] = field(default_factory=list)
     verifier_requests: list[dict[str, Any]] = field(default_factory=list)
+    # LB-3 review tier / sampling telemetry metadata (empty by default):
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization.
@@ -294,7 +296,7 @@ class ArchitectReview:
         Legacy keys are preserved verbatim; the new keys are additive so existing
         readers of the dict are unaffected.
         """
-        return {
+        out = {
             "subtask_id": self.subtask_id,
             "decision": self.decision.value,
             "feedback": self.feedback,
@@ -306,6 +308,9 @@ class ArchitectReview:
             "evidence": self.evidence,
             "verifier_requests": self.verifier_requests,
         }
+        if self.metadata:
+            out["metadata"] = dict(self.metadata)
+        return out
 
 
 @dataclass
@@ -333,10 +338,12 @@ class AggregatedResult:
     total_iterations: int = 0
     roles_used: list[str] = field(default_factory=list)
     delegation_events: list[dict[str, Any]] = field(default_factory=list)
+    sampling_decisions: list[dict[str, Any]] = field(default_factory=list)
+    fanout_policy: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
-        return {
+        out: dict[str, Any] = {
             "task_id": self.task_id,
             "objective": self.objective,
             "subtask_results": [
@@ -355,6 +362,11 @@ class AggregatedResult:
             "roles_used": self.roles_used,
             "delegation_events": self.delegation_events,
         }
+        if self.sampling_decisions:
+            out["sampling_decisions"] = list(self.sampling_decisions)
+        if self.fanout_policy is not None:
+            out["fanout_policy"] = dict(self.fanout_policy)
+        return out
 
 
 @dataclass

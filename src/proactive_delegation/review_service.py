@@ -25,9 +25,15 @@ from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
 
 from src.config import get_config
 from src.config import _registry_timeout
+from src.proactive_delegation.complexity import classify_task_complexity
 from src.proactive_delegation.review_grammar import (
     parse_review_decision,
     review_decision_response_schema,
+)
+from src.proactive_delegation.sampling_policy import (
+    ReviewTier,
+    is_critical_or_escalated,
+    select_review_tier,
 )
 from src.proactive_delegation.types import (
     ArchitectReview,
@@ -637,6 +643,15 @@ Rules:
         self.review_output_max_chars = int(
             getattr(deleg_cfg, "review_output_max_chars", 4000)
         )
+        # LB-3: quick_mode tiering (default False preserves full architect review).
+        self.quick_mode_tiering_enabled = bool(
+            getattr(deleg_cfg, "quick_mode_tiering_enabled", False)
+        )
+        self.quick_mode_max_complexity = int(
+            getattr(deleg_cfg, "quick_mode_max_complexity", 2)
+            if getattr(deleg_cfg, "quick_mode_max_complexity", None) is not None
+            else 2
+        )
         # RD-5: warn-only shadow downgrade (env-gated; default ON, mirrors safety_gate).
         if warn_only is None:
             warn_only = os.environ.get(REVIEW_WARN_ONLY_ENV, "1").strip().lower() in (
@@ -792,18 +807,48 @@ Rules:
                     break
         return {"tokens_in": int(tokens_in), "tokens_out": int(tokens_out), "chars_out": len(text)}
 
+    def _resolve_quick_mode_tier(
+        self,
+        spec: dict[str, Any],
+        subtask: dict[str, Any],
+        quick_mode: bool | None,
+    ) -> tuple[bool, ReviewTier, str]:
+        """Resolve effective ``quick_mode`` bool, ``ReviewTier``, and reason (LB-3)."""
+        if quick_mode is True:
+            return True, ReviewTier.QUICK_MODE, "explicit_quick_mode"
+        if quick_mode is False:
+            return False, ReviewTier.FULL_ARCHITECT, "explicit_full_architect"
+        if not self.quick_mode_tiering_enabled:
+            return False, ReviewTier.FULL_ARCHITECT, "quick_mode_tiering_disabled"
+
+        text = str((subtask or {}).get("action") or (spec or {}).get("objective") or "")
+        complexity, signals = classify_task_complexity(text)
+        crit_or_esc, _ = is_critical_or_escalated(spec, subtask, signals=signals)
+        risk_class = str(
+            (subtask or {}).get("risk_class") or (spec or {}).get("risk_class") or ""
+        ).strip() or None
+        tier, tier_reason = select_review_tier(
+            complexity,
+            quick_mode_tiering_enabled=True,
+            quick_mode_max_complexity=self.quick_mode_max_complexity,
+            critical_or_escalated=crit_or_esc,
+            risk_class=risk_class,
+        )
+        return tier is ReviewTier.QUICK_MODE, tier, tier_reason
+
     def review(
         self,
         spec: dict[str, Any],
         subtask: dict[str, Any],
         output: str,
-        quick_mode: bool = False,
+        quick_mode: bool | None = None,
         *,
         session_id: Any | None = None,
         trial_id: int | None = None,
         executor_model_id: str | None = None,
         turn_ordinal: Any | None = None,
         force_verdict: bool = False,
+        sampling_metadata: dict[str, Any] | None = None,
     ) -> ArchitectReview:
         """Grade ``output``; with ``review_majority_k > 1`` take the majority of k passes.
 
@@ -821,6 +866,7 @@ Rules:
             executor_model_id=executor_model_id,
             turn_ordinal=turn_ordinal,
             force_verdict=force_verdict,
+            sampling_metadata=sampling_metadata,
         )
         k = min(self.review_majority_k, max(1, math.floor(self.review_token_multiplier)))
         if k <= 1:
@@ -845,13 +891,14 @@ Rules:
         spec: dict[str, Any],
         subtask: dict[str, Any],
         output: str,
-        quick_mode: bool = False,
+        quick_mode: bool | None = None,
         *,
         session_id: Any | None = None,
         trial_id: int | None = None,
         executor_model_id: str | None = None,
         turn_ordinal: Any | None = None,
         force_verdict: bool = False,
+        sampling_metadata: dict[str, Any] | None = None,
     ) -> ArchitectReview:
         """Have architect review a specialist's output.
 
@@ -871,6 +918,12 @@ Rules:
         """
         subtask_id = subtask.get("id", "unknown")
         action = subtask.get("action", "")
+        effective_quick_mode, resolved_tier, tier_reason = self._resolve_quick_mode_tier(
+            spec, subtask, quick_mode
+        )
+        prompt_template_name = (
+            "QUICK_REVIEW_PROMPT" if effective_quick_mode else "REVIEW_PROMPT_TEMPLATE"
+        )
 
         # EVL-42 1c-fix (b): head+tail condensation with an explicit elision marker
         # (was a silent output[:500] prefix cut — see condense_output()).
@@ -879,7 +932,7 @@ Rules:
         # Build concise review prompt - only include objective, not full spec
         objective = spec.get("objective", "")[:200]
 
-        if quick_mode:
+        if effective_quick_mode:
             prompt = self.QUICK_REVIEW_PROMPT.format(
                 action=action[:50],
                 output_preview=self.condense_output(output, self.QUICK_REVIEW_MAX_CHARS),
@@ -1000,29 +1053,46 @@ Rules:
                     confidence=0.0,
                 )
 
+        # LB-3: attach decision/tier metadata on returned review & trace event.
+        review_meta: dict[str, Any] = {
+            "review_tier": resolved_tier.value,
+            "quick_mode": effective_quick_mode,
+            "prompt_template": prompt_template_name,
+            "tier_reason": tier_reason,
+        }
+        if sampling_metadata:
+            review_meta["sampling_policy"] = dict(sampling_metadata)
+        review.metadata = review_meta
+
         # TM-3: always-on shadow emission (side effect only; return is unchanged).
         latency_ms = (time.perf_counter() - start) * 1000.0
+        detail: dict[str, Any] = {
+            "mode": "review",
+            "phase": "review",
+            "subtask_id": subtask_id,
+            "decision": review.decision.value,
+            "score": review.score,
+            "confidence": review.confidence,
+            "tripwire": review.tripwire,
+            "quick_mode": effective_quick_mode,
+            "review_tier": resolved_tier.value,
+            "prompt_template": prompt_template_name,
+            "tier_reason": tier_reason,
+            "parse_ok": parse_ok,
+            "parse_failure": parse_failure,
+            "repaired": repaired,
+            "model_call_failed": model_call_failed,
+            "executor_model_id": executor_model_id or subtask.get("role"),
+            "latency_ms": latency_ms,
+            "tokens": tokens,
+        }
+        if sampling_metadata:
+            detail["sampling_policy"] = dict(sampling_metadata)
         self._emit_review_event(
             category=CAT_REVIEW_DECISION,
             summary=f"review {subtask_id}: {review.decision.value}",
             status=review.decision.value,
-            detail={
-                "mode": "review",
-                "phase": "review",
-                "subtask_id": subtask_id,
-                "decision": review.decision.value,
-                "score": review.score,
-                "confidence": review.confidence,
-                "tripwire": review.tripwire,
-                "quick_mode": quick_mode,
-                "parse_ok": parse_ok,
-                "parse_failure": parse_failure,
-                "repaired": repaired,
-                "model_call_failed": model_call_failed,
-                "executor_model_id": executor_model_id or subtask.get("role"),
-                "latency_ms": latency_ms,
-                "tokens": tokens,
-            },
+            detail=detail,
             session_id=session_id,
             trial_id=trial_id,
             # UTM-P1a: the TaskIR's own task identity, passed through when the caller

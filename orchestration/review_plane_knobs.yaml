@@ -228,6 +228,75 @@ knobs:
     enforcement_seam: IterationContext.check_token_budget
     provenance: LB-5 / H3 shadow-only posture (proposed)
 
+  # ── LB-3 — k% sampling, quick_mode tiering, fan-out effort-scaling ──────
+  - name: review_plane.review_sample_rate
+    dtype: float
+    param_type: float
+    low: 0.0
+    high: 1.0
+    default: 1.0      # 100% sampled (current behavior)
+    proposed: 0.25    # deterministic hash-seeded k% review sampling
+    restart_cost: none
+    application: runtime
+    enforcement_seam: ProactiveDelegator.evaluate_step_review_policy
+    provenance: LB-3 sampling policy (proposed)
+
+  - name: review_plane.review_sampling_seed
+    dtype: int
+    param_type: int
+    low: 0
+    high: 2147483647
+    default: 0
+    proposed: 0
+    restart_cost: none
+    application: runtime
+    enforcement_seam: sampling_policy.deterministic_sample_draw
+    provenance: LB-3 sampling policy (proposed)
+
+  - name: review_plane.quick_mode_tiering_enabled
+    dtype: bool
+    param_type: bool
+    default: false    # full architect prompt (current behavior)
+    proposed: true    # route low-risk/medium-complexity sampled items to QUICK_REVIEW_PROMPT
+    restart_cost: none
+    application: runtime
+    enforcement_seam: sampling_policy.select_review_tier / ArchitectReviewService.review
+    provenance: LB-3 sampling policy (proposed)
+
+  - name: review_plane.quick_mode_max_complexity
+    dtype: int
+    param_type: int
+    low: 0
+    high: 3
+    default: 2        # MODERATE (TRIVIAL/SIMPLE/MODERATE -> quick_mode when tiering enabled)
+    proposed: 2
+    restart_cost: none
+    application: runtime
+    enforcement_seam: sampling_policy.select_review_tier
+    provenance: LB-3 sampling policy (proposed)
+
+  - name: review_plane.fanout_effort_scaling_enabled
+    dtype: bool
+    param_type: bool
+    default: false    # legacy concurrency defaults (current behavior)
+    proposed: true    # task-type-gated fan-out caps (1 agent simple .. 2-4 comparison/complex)
+    restart_cost: none
+    application: runtime
+    enforcement_seam: sampling_policy.resolve_fanout_budget / ProactiveDelegator.delegate
+    provenance: LB-3 sampling policy (proposed)
+
+  - name: review_plane.fanout_max_calls_ceiling
+    dtype: int
+    param_type: int
+    low: 1
+    high: 100
+    default: 24       # explicit call ceiling for complex/comparison fan-out
+    proposed: 24
+    restart_cost: none
+    application: runtime
+    enforcement_seam: sampling_policy.resolve_fanout_budget
+    provenance: LB-3 sampling policy (proposed)
+
 # ── AXA-3 — GPU placement / teleport policy (class 3) ───────────────────────
 # These knobs are declaration/application plumbing only. They do NOT enable
 # teleport or alter serving by default. v1 policy remains re-prefill cutover only;

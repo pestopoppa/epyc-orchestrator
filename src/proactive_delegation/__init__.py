@@ -45,14 +45,28 @@ from src.proactive_delegation.review_service import (
     ArchitectReviewService,
 )
 
-# Delegator
-from src.proactive_delegation.delegator import ProactiveDelegator
+# Delegator & sampling policies
+from src.proactive_delegation.delegator import ProactiveDelegator, ReviewPlaneKnobs
+from src.proactive_delegation.sampling_policy import (
+    FanoutBudget,
+    FanoutCapError,
+    FanoutCapValidation,
+    ReviewSamplingConfig,
+    ReviewSamplingDecision,
+    ReviewTier,
+    deterministic_sample_draw,
+    evaluate_review_sampling_policy,
+    resolve_fanout_budget,
+    resolve_sample_rate,
+    validate_fanout_allocation,
+)
 
 __all__ = [
     # Exceptions
     "DelegationError",
     "ArchitectPlanError",
     "StepExecutionError",
+    "FanoutCapError",
     # Types
     "ReviewDecision",
     "TaskComplexity",
@@ -72,6 +86,17 @@ __all__ = [
     # Services
     "AggregationService",
     "ArchitectReviewService",
-    # Delegator
+    # Delegator & LB-3 sampling policies
     "ProactiveDelegator",
+    "ReviewPlaneKnobs",
+    "ReviewTier",
+    "ReviewSamplingConfig",
+    "ReviewSamplingDecision",
+    "FanoutBudget",
+    "FanoutCapValidation",
+    "deterministic_sample_draw",
+    "evaluate_review_sampling_policy",
+    "resolve_fanout_budget",
+    "resolve_sample_rate",
+    "validate_fanout_allocation",
 ]

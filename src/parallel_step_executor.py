@@ -265,6 +265,9 @@ class StepExecutor:
     # delegator decide whether a final-aggregate review is warranted.
     should_review: Callable[[dict[str, Any]], bool] | None = None
     reviews_skipped: int = 0
+    # LB-3: optional sampling + quick_mode policy resolver (task_ir, step) -> ReviewSamplingDecision
+    resolve_review_policy: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None
+    sampling_decisions: list[dict[str, Any]] = field(default_factory=list)
 
     async def execute_plan(
         self,
@@ -451,10 +454,22 @@ class StepExecutor:
 
         elapsed = time.monotonic() - start
 
-        # Optional architect review (single pass, no iteration loop). RD-10b/RD-10c:
-        # honor the complexity gate + sticky decision cache. Defaults
-        # (should_review=None, cache disabled) review every step → behavior preserved.
-        review_allowed = self.should_review(step) if self.should_review is not None else True
+        # Optional architect review (single pass, no iteration loop). RD-10b/RD-10c/LB-3:
+        # honor the sampling/complexity gate + quick_mode tier + sticky decision cache.
+        # Defaults (should_review=None, resolve_review_policy=None, cache disabled)
+        # review every step -> behavior preserved.
+        review_kwargs: dict[str, Any] = {}
+        if self.resolve_review_policy is not None:
+            policy_decision = self.resolve_review_policy(task_ir, step)
+            if hasattr(policy_decision, "to_metadata"):
+                meta = policy_decision.to_metadata()
+                self.sampling_decisions.append(meta)
+                review_kwargs["sampling_metadata"] = meta
+            review_allowed = bool(getattr(policy_decision, "should_review", True))
+            if getattr(policy_decision, "quick_mode", False):
+                review_kwargs["quick_mode"] = True
+        else:
+            review_allowed = self.should_review(step) if self.should_review is not None else True
         if self.review_service is not None and not review_allowed:
             self.reviews_skipped += 1
         if self.review_service is not None and review_allowed:
@@ -475,6 +490,7 @@ class StepExecutor:
                     spec=task_ir,
                     subtask=step,
                     output=output,
+                    **review_kwargs,
                 )
                 if review.decision == ReviewDecision.APPROVE:
                     output = review.approved_output or output
