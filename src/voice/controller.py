@@ -42,6 +42,7 @@ from src.voice.language import (
     normalize_supported_languages,
     primary_language_tag,
 )
+from src.voice.vad import TurnBoundaryEvent, TurnDetector
 
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,7 @@ class VoiceController:
         d5_decision_logger: D5RoutingDecisionLogger | None = None,
         d5_local_responder: Callable[[VoiceTurn, D5RoutingDecision], Iterable[VoiceEvent]] | None = None,
         d5_transcribe_missing: bool = True,
+        turn_detector: TurnDetector | None = None,
         owns_cascade: bool = False,
     ) -> None:
         if context_manager is not None and not isinstance(
@@ -193,6 +195,8 @@ class VoiceController:
             raise TypeError("d5_local_responder must be callable or None")
         if not isinstance(d5_transcribe_missing, bool):
             raise TypeError("d5_transcribe_missing must be a bool")
+        if turn_detector is not None and not isinstance(turn_detector, TurnDetector):
+            raise TypeError("turn_detector must be a TurnDetector or None")
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
@@ -218,6 +222,7 @@ class VoiceController:
         )
         self._d5_local_responder = d5_local_responder
         self._d5_transcribe_missing = d5_transcribe_missing
+        self._turn_detector = turn_detector
         self._circuit = _InterlocutorCircuit(
             failure_threshold=interlocutor_failure_threshold,
             cooldown_s=interlocutor_cooldown_s,
@@ -246,6 +251,9 @@ class VoiceController:
         self._barge_in_count = 0
         self._barge_in_retained_count = 0
         self._barge_in_partial_failures = 0
+        self._last_vad_event: TurnBoundaryEvent | None = None
+        self._vad_detections = 0
+        self._vad_semantic_extensions = 0
 
     @property
     def last_routing_decision(self) -> VoiceRoutingDecision | None:
@@ -280,6 +288,40 @@ class VoiceController:
         if self._d5_decision_logger is None:
             return None
         return self._d5_decision_logger.last_decision()
+
+    @property
+    def turn_detector(self) -> TurnDetector | None:
+        return self._turn_detector
+
+    @property
+    def last_vad_event(self) -> TurnBoundaryEvent | None:
+        with self._state_lock:
+            return self._last_vad_event
+
+    def detect_turn_boundary(
+        self,
+        pcm_chunks: Iterable[bytes],
+        *,
+        partial_transcript: str | None = None,
+        language: str | None = None,
+        partial_transcripts_by_frame: dict[int, str] | None = None,
+    ) -> TurnBoundaryEvent:
+        """Run streaming VAD / end-of-turn detection using the configured ``TurnDetector``."""
+        if self._turn_detector is None:
+            raise ValueError("turn_detector is not configured")
+        event = self._turn_detector.detect_turn_boundary(
+            pcm_chunks,
+            partial_transcript=partial_transcript,
+            language=language,
+            partial_transcripts_by_frame=partial_transcripts_by_frame,
+        )
+        with self._state_lock:
+            self._last_vad_event = event
+            if event.boundary_detected:
+                self._vad_detections += 1
+            if event.semantic_extended:
+                self._vad_semantic_extensions += 1
+        return event
 
     def prepare_turn_context(
         self,
@@ -407,6 +449,26 @@ class VoiceController:
                     if self._last_barge_in is not None
                     else None
                 ),
+                "vad": {
+                    "configured": self._turn_detector is not None,
+                    "vad_mode": (
+                        self._turn_detector.vad_mode
+                        if self._turn_detector is not None
+                        else None
+                    ),
+                    "detections": self._vad_detections,
+                    "semantic_extensions": self._vad_semantic_extensions,
+                    "last_event": (
+                        self._last_vad_event.to_dict()
+                        if self._last_vad_event is not None
+                        else None
+                    ),
+                    "detector_telemetry": (
+                        self._turn_detector.telemetry()
+                        if self._turn_detector is not None
+                        else None
+                    ),
+                },
                 "cascade_telemetry": (
                     self._cascade.telemetry()
                     if callable(getattr(self._cascade, "telemetry", None))

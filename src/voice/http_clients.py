@@ -38,6 +38,7 @@ from src.voice.language import (
     normalize_supported_languages,
     primary_language_tag,
 )
+from src.voice.vad import WhisperBuiltInVadConfig
 
 
 WHISPER_BASE_URL = "http://127.0.0.1:9000"
@@ -142,21 +143,40 @@ class WhisperHttpTranscriber:
         *,
         base_url: str = WHISPER_BASE_URL,
         timeout_s: float = 90.0,
+        vad_config: WhisperBuiltInVadConfig | None = None,
     ) -> None:
         if not isinstance(client, httpx.Client):
             raise TypeError("client must be an httpx.Client")
+        if vad_config is not None and not isinstance(vad_config, WhisperBuiltInVadConfig):
+            raise TypeError("vad_config must be a WhisperBuiltInVadConfig or None")
         self._client = client
         self._url = base_url.rstrip("/") + WHISPER_PATH
         self._health_url = base_url.rstrip("/") + "/health"
         self._timeout = httpx.Timeout(timeout_s)
+        self._vad_config = vad_config
 
-    def transcribe(self, audio: bytes, *, language: str | None = None) -> str:
+    @property
+    def vad_config(self) -> WhisperBuiltInVadConfig | None:
+        return self._vad_config
+
+    def transcribe(
+        self,
+        audio: bytes,
+        *,
+        language: str | None = None,
+        vad_config: WhisperBuiltInVadConfig | None = None,
+    ) -> str:
         _require_wav(audio)
         if language is not None and (not isinstance(language, str) or not language.strip()):
             raise ValueError("language must be None or a non-empty string")
+        if vad_config is not None and not isinstance(vad_config, WhisperBuiltInVadConfig):
+            raise TypeError("vad_config must be a WhisperBuiltInVadConfig or None")
         form = {"response_format": "json"}
         if language is not None:
             form["language"] = primary_language_tag(language)
+        effective_vad = vad_config if vad_config is not None else self._vad_config
+        if effective_vad is not None and effective_vad.enabled:
+            form.update(effective_vad.to_multipart_fields())
         try:
             with self._client.stream(
                 "POST", self._url,
@@ -847,6 +867,7 @@ class CascadeBackendConfig:
     tts_respell: bool | None = None
     tts_language: str | None = None
     cascade_languages: tuple[str, ...] = tuple(sorted(DEFAULT_CASCADE_LANGUAGES))
+    whisper_vad_config: WhisperBuiltInVadConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -902,6 +923,10 @@ class CascadeBackendConfig:
         if not normalized:
             raise ValueError("cascade_languages must contain at least one language")
         object.__setattr__(self, "cascade_languages", normalized)
+        if self.whisper_vad_config is not None and not isinstance(
+            self.whisper_vad_config, WhisperBuiltInVadConfig
+        ):
+            raise TypeError("whisper_vad_config must be a WhisperBuiltInVadConfig or None")
 
 
 class InMemoryAudioQueue:
@@ -970,6 +995,7 @@ def build_cascade_backend(
             whisper_client,
             base_url=cfg.whisper_url,
             timeout_s=cfg.whisper_timeout_s,
+            vad_config=cfg.whisper_vad_config,
         )
         voice_turn = VoiceTurnSseClient(
             voice_turn_client,
