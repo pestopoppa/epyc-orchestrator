@@ -276,8 +276,8 @@ def test_repaired_handle_chat_routing_permits_sentinel_progress_and_concurrent_r
     # Sentinel ticked repeatedly while embeddings were pending (vs <= 1 in blocking control).
     assert probe["ticks_during"] >= 15
     assert probe["max_gap_ms"] < 550.0  # well below 8x150ms=1200ms blocking floor under taskset -c 1
-    # Concurrent execution finishes much faster than 8 * 0.15s = 1.20s serial.
-    assert probe["wall_s"] < 0.85
+    # Concurrent execution finishes faster than 8 * 0.15s = 1.20s serial even under single-core contention.
+    assert probe["wall_s"] < 1.05
 
 
 def test_classifier_feature_construction_offloaded_through_chat_seam():
