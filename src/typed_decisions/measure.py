@@ -141,7 +141,6 @@ def _live_primitives(server_url_overrides: Mapping[str, str] | None = None) -> A
     return live_primitives(MeasurementError, server_url_overrides)
 
 
-
 def _validate_unique_ids(questions: Sequence[Question]) -> None:
     seen: set[str] = set()
     for question in questions:
@@ -474,6 +473,9 @@ def run_calibration_study(
     decision_backend: Mapping[str, Any] | None = None,
     receipt_upgrade: bool = False,
     model_pin: Mapping[str, Any] | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    per_row_audit: Sequence[Mapping[str, Any]] | None = None,
+    adapter: Any = None,
 ) -> dict[str, Any]:
     """Calibrate the local confidence statistic against labeled outcomes.
 
@@ -499,6 +501,13 @@ def run_calibration_study(
     into direct localhost /completion with listener and GGUF custody; it bypasses
     the normal LLMPrimitives routing, cache and prompt shaping and is a distinct
     measurement path. It is not a /v1/systemone calibration.
+
+    TD-18 amendment (all default ``None``; omitting them leaves the receipt
+    unchanged): ``provenance`` (see ``calibration_receipt.Provenance``),
+    ``per_row_audit`` and ``adapter`` add provenance, per-row audit fields and a
+    ``report_digest`` to ``results["upgrade"]`` (and imply ``receipt_upgrade``).
+    ``model_pin`` is resolved from the caller, then the decision backend, then
+    backend/runner metadata (``model_pin`` / ``resolved_model_pin`` attributes).
     """
     validated_binding = _validate_calibration_input_binding(
         input_binding,
@@ -517,6 +526,9 @@ def run_calibration_study(
         decision_backend=decision_backend,
         receipt_upgrade=receipt_upgrade,
         model_pin=model_pin,
+        provenance=provenance,
+        per_row_audit=per_row_audit,
+        adapter=adapter,
     )
 
 
@@ -534,6 +546,9 @@ def _run_calibration_study(
     decision_backend: Mapping[str, Any] | None = None,
     receipt_upgrade: bool = False,
     model_pin: Mapping[str, Any] | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    per_row_audit: Sequence[Mapping[str, Any]] | None = None,
+    adapter: Any = None,
 ) -> dict[str, Any]:
     """Internal calibration runner; CLI passes binding from its one-read buffers."""
     questions = list(questions)
@@ -561,12 +576,17 @@ def _run_calibration_study(
 
     decision_backend_pin = None
     if decision_backend is not None:
-        from src.typed_decisions.decision_backend_pin import capture_running_backend_pin, PinnedCompletionClient
+        from src.typed_decisions.decision_backend_pin import (
+            capture_running_backend_pin,
+            PinnedCompletionClient,
+        )
 
         if set(decision_backend) != {"model_path", "pid", "base_url"}:
             raise ValueError("decision backend requires model_path, pid and base_url")
         decision_backend_pin = capture_running_backend_pin(**decision_backend)
-        primitives = PinnedCompletionClient(decision_backend["pid"], decision_backend["base_url"], decision_backend_pin)
+        primitives = PinnedCompletionClient(
+            decision_backend["pid"], decision_backend["base_url"], decision_backend_pin
+        )
     else:
         _require_primitives(primitives, "calibration")
     result = run_typed_decisions(
@@ -665,15 +685,48 @@ def _run_calibration_study(
     }
     if decision_backend_pin is not None:
         receipt["decision_backend_pin"] = decision_backend_pin
-    if receipt_upgrade:
+    amended = provenance is not None or per_row_audit is not None or adapter is not None
+    if receipt_upgrade or amended:
         # TD-18, default off: noise floor, clustered CI, selective metrics, NLL/T
         # sensitivity, endpoints, OOF temperature, model pin. Pure post-processing.
         from src.typed_decisions.calibration_receipt import build_receipt_upgrade
 
         pin = model_pin if model_pin is not None else decision_backend_pin
-        receipt["results"]["upgrade"] = build_receipt_upgrade(scored_rows, model_pin=pin)
+        if pin is None:
+            pin = _runner_metadata(primitives, "model_pin", "resolved_model_pin")
+        prov = dict(provenance) if provenance is not None else None
+        if amended:
+            prov = prov or {}
+            if prov.get("resolved_model_build") is None:
+                build = _runner_metadata(primitives, "resolved_model_build")
+                if build is not None:
+                    prov["resolved_model_build"] = build
+        receipt["results"]["upgrade"] = build_receipt_upgrade(
+            scored_rows,
+            model_pin=pin,
+            provenance=prov,
+            per_row_audit=per_row_audit,
+            adapter=adapter,
+        )
     _write_receipt(receipt, receipt_path=receipt_path, artifacts_dir=artifacts_dir)
     return receipt
+
+
+def _runner_metadata(primitives: Any, *names: str) -> Any:
+    """First Mapping/str metadata attribute (value or zero-arg callable) on the runner/backend."""
+    for holder in (primitives, getattr(primitives, "backend", None)):
+        if holder is None:
+            continue
+        for name in names:
+            value = getattr(holder, name, None)
+            if callable(value):
+                try:
+                    value = value()
+                except Exception:
+                    continue
+            if isinstance(value, (Mapping, str)) and value:
+                return dict(value) if isinstance(value, Mapping) else value
+    return None
 
 
 def _reliability_bins(
@@ -1399,7 +1452,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="confidence calibration study (TD-2)",
     )
     _add_common_options(calibration)
-    calibration.add_argument("--decision-backend-pid", type=int, help="PID of direct localhost llama-server")
+    calibration.add_argument(
+        "--decision-backend-pid", type=int, help="PID of direct localhost llama-server"
+    )
     calibration.add_argument("--decision-backend-url", help="direct localhost HTTP origin")
     calibration.add_argument("--decision-model-path", help="GGUF path served by that process")
     calibration.add_argument("--state-file", required=True, help="JSON file with the state string")
@@ -1474,9 +1529,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("fanout requires --questions-per-state or --questions-file")
 
     if args.study == "calibration":
-        backend_values = (args.decision_backend_pid, args.decision_backend_url, args.decision_model_path)
-        if any(v is not None for v in backend_values) and not all(v is not None for v in backend_values):
-            parser.error("all three --decision-backend-pid, --decision-backend-url and --decision-model-path are required")
+        backend_values = (
+            args.decision_backend_pid,
+            args.decision_backend_url,
+            args.decision_model_path,
+        )
+        if any(v is not None for v in backend_values) and not all(
+            v is not None for v in backend_values
+        ):
+            parser.error(
+                "all three --decision-backend-pid, --decision-backend-url and --decision-model-path are required"
+            )
 
     if not args.live and not args.dry_run:
         print(
@@ -1497,10 +1560,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source_bytes = {name: path.read_bytes() for name, path in source_paths.items()}
             calibration_binding = _validate_calibration_input_binding(
                 _calibration_source_binding_from_bytes(
-                    {
-                        name: (source_bytes[name], path)
-                        for name, path in source_paths.items()
-                    }
+                    {name: (source_bytes[name], path) for name, path in source_paths.items()}
                 ),
                 method="cli_read_once",
             )
@@ -1539,7 +1599,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 artifacts_dir=args.artifacts_dir,
                 dry_run=args.dry_run,
                 input_binding=calibration_binding,
-                decision_backend=({"pid": args.decision_backend_pid, "base_url": args.decision_backend_url, "model_path": args.decision_model_path} if pinned else None),
+                decision_backend=(
+                    {
+                        "pid": args.decision_backend_pid,
+                        "base_url": args.decision_backend_url,
+                        "model_path": args.decision_model_path,
+                    }
+                    if pinned
+                    else None
+                ),
             )
         elif args.study == "parallel":
             receipt = run_parallel_fanout_study(
