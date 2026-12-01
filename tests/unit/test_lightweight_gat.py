@@ -10,11 +10,13 @@ import pytest
 
 from orchestration.repl_memory.lightweight_gat import (
     GATConfig,
+    GATDimensionMismatch,
     LightweightGAT,
     _elu,
     _leaky_relu,
     _softmax_by_group,
 )
+from src.embedding_dims import EG2_SERVED_DIM, LEGACY_EMBEDDING_DIM, TRUNCATE_DIM_ENV
 
 
 class TestActivations:
@@ -222,3 +224,94 @@ class TestLightweightGATSaveLoad:
         gat = LightweightGAT()
         with pytest.raises(FileNotFoundError):
             gat.load(Path("/nonexistent/weights.npz"))
+
+    def test_default_input_dim_derives_from_embedding_dims(self, monkeypatch):
+        """REPL-EMB-R3: GATConfig.input_dim follows src.embedding_dims.effective_embedding_dim()."""
+        monkeypatch.delenv(TRUNCATE_DIM_ENV, raising=False)
+        gat_legacy = LightweightGAT()
+        assert gat_legacy.config.input_dim == LEGACY_EMBEDDING_DIM
+        assert gat_legacy._weights["l1_W_task_type"].shape == (LEGACY_EMBEDDING_DIM, 32)
+
+        monkeypatch.setenv(TRUNCATE_DIM_ENV, str(EG2_SERVED_DIM))
+        gat_eg2 = LightweightGAT()
+        assert gat_eg2.config.input_dim == EG2_SERVED_DIM
+        assert gat_eg2._weights["l1_W_task_type"].shape == (EG2_SERVED_DIM, 32)
+
+    def test_load_rejects_mismatched_input_dim_and_leaves_weights_untouched(self, tmp_path):
+        """REPL-EMB-R3: fail-closed load() refuses 1024-d weights into a 256-d GAT atomically."""
+        gat_1024 = LightweightGAT(GATConfig(input_dim=1024, hidden_dim=8, output_dim=8, num_heads=2))
+        path = tmp_path / "gat_1024.npz"
+        gat_1024.save(path)
+
+        gat_256 = LightweightGAT(GATConfig(input_dim=256, hidden_dim=8, output_dim=8, num_heads=2))
+        before = {k: v.copy() for k, v in gat_256._weights.items()}
+
+        with pytest.raises(GATDimensionMismatch, match="config_input_dim=1024.*input_dim=256"):
+            gat_256.load(path)
+
+        # Atomic: no weights mutated on failed load
+        for k, v in before.items():
+            np.testing.assert_array_equal(gat_256._weights[k], v)
+
+    def test_load_rejects_mismatched_weight_shape_without_config_metadata(self, tmp_path):
+        """REPL-EMB-R3: even if config_input_dim is absent, l1_W_* shape mismatch fails closed."""
+        gat_1024 = LightweightGAT(GATConfig(input_dim=1024, hidden_dim=8, output_dim=8, num_heads=2))
+        path = tmp_path / "legacy_no_config.npz"
+        np.savez(str(path), **gat_1024._weights)
+
+        gat_256 = LightweightGAT(GATConfig(input_dim=256, hidden_dim=8, output_dim=8, num_heads=2))
+        with pytest.raises(GATDimensionMismatch, match="l1_W_.*shape"):
+            gat_256.load(path)
+
+    def test_load_rejects_corrupted_archive_with_matching_config_but_wrong_tensor_shape(self, tmp_path):
+        """REPL-EMB-R3: lying config_input_dim=256 with 1024-d l1_W_* still fails closed."""
+        gat_1024 = LightweightGAT(GATConfig(input_dim=1024, hidden_dim=8, output_dim=8, num_heads=2))
+        path = tmp_path / "lying_config.npz"
+        np.savez(
+            str(path),
+            **gat_1024._weights,
+            config_input_dim=np.array(256),
+            config_hidden_dim=np.array(8),
+            config_output_dim=np.array(8),
+            config_num_heads=np.array(2),
+        )
+
+        gat_256 = LightweightGAT(GATConfig(input_dim=256, hidden_dim=8, output_dim=8, num_heads=2))
+        with pytest.raises(GATDimensionMismatch, match="l1_W_"):
+            gat_256.load(path)
+
+    def test_load_rejects_archive_missing_both_config_and_l1_weights(self, tmp_path):
+        """REPL-EMB-R3: archive with no config_input_dim and no l1_W_* fails closed."""
+        path = tmp_path / "incomplete.npz"
+        np.savez(str(path), l2_a_belongs_to=np.zeros((16,), dtype=np.float32))
+
+        gat = LightweightGAT(GATConfig(input_dim=256, hidden_dim=8, output_dim=8, num_heads=2))
+        with pytest.raises(GATDimensionMismatch, match="cannot verify input_dim"):
+            gat.load(path)
+
+    def test_save_load_roundtrip_256_dim(self, tmp_path, monkeypatch):
+        """REPL-EMB-R3: 256-dim EG2 GAT saves, loads, and runs forward cleanly."""
+        monkeypatch.setenv(TRUNCATE_DIM_ENV, str(EG2_SERVED_DIM))
+        gat1 = LightweightGAT()
+        assert gat1.config.input_dim == EG2_SERVED_DIM
+        path = tmp_path / "gat_256.npz"
+        gat1.save(path)
+
+        gat2 = LightweightGAT()
+        gat2.load(path)
+        for k in gat1._weights:
+            np.testing.assert_array_equal(gat2._weights[k], gat1._weights[k])
+
+        rng = np.random.default_rng(7)
+        node_features = {
+            "task_type": rng.normal(size=(2, EG2_SERVED_DIM)).astype(np.float32),
+            "query_cluster": rng.normal(size=(4, EG2_SERVED_DIM)).astype(np.float32),
+            "llm_role": rng.normal(size=(3, EG2_SERVED_DIM)).astype(np.float32),
+        }
+        edge_index = {
+            "belongs_to": np.array([[0, 1, 2, 3], [0, 0, 1, 1]], dtype=np.int64),
+            "performance_on": np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64),
+        }
+        out = gat2.forward(node_features, edge_index)
+        assert out["query_cluster"].shape == (4, gat2.config.output_dim)
+        assert out["llm_role"].shape == (3, gat2.config.output_dim)

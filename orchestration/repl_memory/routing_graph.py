@@ -19,6 +19,7 @@ Reference: GraphRouter (ICLR 2025, arxiv 2410.03834)
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,11 +27,38 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from src.embedding_dims import check_store_marker, effective_embedding_dim
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_KUZU_PATH = _REPO_ROOT / "orchestration/repl_memory/kuzu_db/routing_graph"
+
+EMBEDDING_NODE_TABLES: Tuple[str, ...] = ("TaskType", "QueryCluster", "LLMRole")
+REL_TABLES: Tuple[str, ...] = ("PERFORMANCE_ON", "BELONGS_TO")
+_ARRAY_DIM_RE = re.compile(r"^DOUBLE\[(\d+)\]$", re.IGNORECASE)
+
+
+def _parse_embedding_array_dim(type_str: Any) -> Optional[int]:
+    """Parse ``DOUBLE[<N>]`` Kuzu column type into integer ``N``, or ``None``."""
+    if not isinstance(type_str, str):
+        return None
+    m = _ARRAY_DIM_RE.match(type_str.strip())
+    return int(m.group(1)) if m else None
+
+
+class RoutingGraphSchemaMismatch(ValueError):
+    """Existing Kuzu routing_graph node tables have a different DOUBLE[N] embedding dim (REPL-EMB-R4).
+
+    ``CREATE NODE TABLE IF NOT EXISTS`` never alters existing fixed-size array columns.
+    Raised fail-closed before mutating any database state.
+    """
+
+    def __init__(self, message: str, *, mismatches: Dict[str, int], expected_dim: int):
+        super().__init__(message)
+        self.mismatches = dict(mismatches)
+        self.expected_dim = int(expected_dim)
 
 
 class BipartiteRoutingGraph:
@@ -43,41 +71,60 @@ class BipartiteRoutingGraph:
     - PERFORMANCE_ON edges: (role, cluster) with success_rate, avg_q, avg_latency
     """
 
-    def __init__(self, path: Path = DEFAULT_KUZU_PATH):
+    def __init__(
+        self,
+        path: Path = DEFAULT_KUZU_PATH,
+        embedding_dim: Optional[int] = None,
+        *,
+        allow_schema_recreate: bool = False,
+    ):
+        dim = int(embedding_dim) if embedding_dim is not None else effective_embedding_dim()
+        if dim <= 0:
+            raise ValueError(f"embedding_dim must be positive, got {dim}")
+        self.embedding_dim = dim
+        self.path = Path(path)
+
+        # Fail-closed check against any store-level embedding_model.json marker
+        check_store_marker(self.path.parent, self.embedding_dim, consumer="BipartiteRoutingGraph")
+
         try:
             import kuzu
         except ImportError as e:
             raise ImportError("kuzu not installed. Run: pip install 'epyc-orchestrator[graph]'") from e
 
         self._kuzu = kuzu
-        self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
         self.db = kuzu.Database(str(self.path))
         self.conn = kuzu.Connection(self.db)
-        self._init_schema()
+        try:
+            self._init_schema(allow_schema_recreate=allow_schema_recreate)
+        except Exception:
+            self.close()
+            raise
 
-    def _init_schema(self) -> None:
-        """Initialize graph schema if not exists."""
+    def _create_tables(self) -> None:
+        """Create node and relation tables with ``DOUBLE[self.embedding_dim]``."""
+        dim = self.embedding_dim
         node_schemas = [
-            """CREATE NODE TABLE IF NOT EXISTS TaskType(
+            f"""CREATE NODE TABLE IF NOT EXISTS TaskType(
                 id STRING,
                 description STRING,
-                embedding DOUBLE[1024],
+                embedding DOUBLE[{dim}],
                 PRIMARY KEY(id)
             )""",
-            """CREATE NODE TABLE IF NOT EXISTS QueryCluster(
+            f"""CREATE NODE TABLE IF NOT EXISTS QueryCluster(
                 id STRING,
                 representative_text STRING,
-                embedding DOUBLE[1024],
+                embedding DOUBLE[{dim}],
                 task_type_id STRING,
                 sample_count INT64,
                 PRIMARY KEY(id)
             )""",
-            """CREATE NODE TABLE IF NOT EXISTS LLMRole(
+            f"""CREATE NODE TABLE IF NOT EXISTS LLMRole(
                 id STRING,
                 description STRING,
-                embedding DOUBLE[1024],
+                embedding DOUBLE[{dim}],
                 port INT64,
                 tokens_per_second DOUBLE,
                 memory_tier STRING,
@@ -106,6 +153,98 @@ class BipartiteRoutingGraph:
             except Exception as e:
                 if "already exists" not in str(e).lower():
                     logger.warning("Schema creation warning: %s", e)
+
+    def _init_schema(self, *, allow_schema_recreate: bool = False) -> None:
+        """Initialize graph schema and verify fixed-size array dimensions."""
+        self._create_tables()
+        try:
+            self.check_schema_dims()
+        except RoutingGraphSchemaMismatch:
+            if not allow_schema_recreate:
+                raise
+            logger.warning(
+                "routing_graph at %s schema mismatch detected; recreating tables at DOUBLE[%d] "
+                "(allow_schema_recreate=True)",
+                self.path,
+                self.embedding_dim,
+            )
+            self.recreate_schema(confirm_drop=True)
+
+    def inspect_embedding_dims(self) -> Dict[str, Optional[int]]:
+        """Inspect the stored ``DOUBLE[N]`` embedding column dimension of each node table."""
+        dims: Dict[str, Optional[int]] = {}
+        for table in EMBEDDING_NODE_TABLES:
+            parsed: Optional[int] = None
+            try:
+                result = self.conn.execute(f"CALL table_info('{table}') RETURN *")
+                rows = result.get_as_df()
+                if len(rows) > 0 and "name" in rows.columns and "type" in rows.columns:
+                    emb_rows = rows[rows["name"] == "embedding"]
+                    if len(emb_rows) > 0:
+                        parsed = _parse_embedding_array_dim(emb_rows.iloc[0]["type"])
+            except Exception as exc:
+                logger.debug("table_info(%s) unavailable: %s", table, exc)
+            dims[table] = parsed
+        return dims
+
+    def check_schema_dims(self) -> Dict[str, Optional[int]]:
+        """Verify all node tables' ``embedding`` column matches ``self.embedding_dim``.
+
+        Raises:
+            RoutingGraphSchemaMismatch: If any table has a different ``DOUBLE[N]`` dim.
+        """
+        actual = self.inspect_embedding_dims()
+        mismatches = {
+            table: dim
+            for table, dim in actual.items()
+            if dim is not None and dim != self.embedding_dim
+        }
+        if mismatches:
+            detail = ", ".join(f"{t}=DOUBLE[{d}]" for t, d in mismatches.items())
+            raise RoutingGraphSchemaMismatch(
+                f"routing_graph at {self.path} has mismatched embedding array columns "
+                f"({detail}); expected DOUBLE[{self.embedding_dim}]. "
+                f"CREATE NODE TABLE IF NOT EXISTS does not alter fixed-size array columns. "
+                f"Migrate explicitly with migrate_routing_graph_schema(path, target_dim={self.embedding_dim}, "
+                f"confirm_drop=True) (or recreate_schema(confirm_drop=True)) and repopulate via "
+                f"scripts/graph_router/train_graph_router.py.",
+                mismatches=mismatches,
+                expected_dim=self.embedding_dim,
+            )
+        return actual
+
+    def recreate_schema(self, *, confirm_drop: bool = False) -> Dict[str, Any]:
+        """Drop and recreate all routing_graph tables at ``DOUBLE[self.embedding_dim]``.
+
+        Requires explicit ``confirm_drop=True`` so live production DBs are never
+        mutated implicitly. Caller must repopulate nodes/edges afterwards
+        (e.g. via ``scripts/graph_router/train_graph_router.py``).
+        """
+        if not confirm_drop:
+            raise ValueError(
+                "Refusing to drop routing_graph tables without confirm_drop=True. "
+                "Dropping tables discards existing graph nodes and edges."
+            )
+
+        dropped: List[str] = []
+        # Kuzu requires dropping referencing REL tables before NODE tables.
+        for table in (*REL_TABLES, "QueryCluster", "TaskType", "LLMRole"):
+            self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+            dropped.append(table)
+
+        self._create_tables()
+        verified = self.check_schema_dims()
+        logger.info(
+            "Recreated routing_graph schema at %s with DOUBLE[%d] (dropped=%s)",
+            self.path,
+            self.embedding_dim,
+            dropped,
+        )
+        return {
+            "dropped_tables": dropped,
+            "embedding_dim": self.embedding_dim,
+            "verified_dims": verified,
+        }
 
     def sync_from_episodic_store(
         self,
@@ -154,7 +293,7 @@ class BipartiteRoutingGraph:
             try:
                 emb = embedder.embed_text(desc, side="document")
             except Exception:
-                emb = np.zeros(1024, dtype=np.float64)
+                emb = np.zeros(self.embedding_dim, dtype=np.float64)
             self._create_task_type(task_type, desc, emb)
             task_types_created += 1
 
@@ -203,7 +342,7 @@ class BipartiteRoutingGraph:
                 try:
                     centroid = embedder.embed_text(desc, side="document")
                 except Exception:
-                    centroid = np.zeros(1024, dtype=np.float64)
+                    centroid = np.zeros(self.embedding_dim, dtype=np.float64)
                 self._create_query_cluster(
                     cluster_id, desc, centroid, task_type, len(mems)
                 )
@@ -436,9 +575,9 @@ class BipartiteRoutingGraph:
 
         Returns:
             {
-                "task_type": (N_tt, 1024),
-                "query_cluster": (N_qc, 1024),
-                "llm_role": (N_llm, 1024),
+                "task_type": (N_tt, embedding_dim),
+                "query_cluster": (N_qc, embedding_dim),
+                "llm_role": (N_llm, embedding_dim),
                 "task_type_ids": [id1, ...],
                 "query_cluster_ids": [id1, ...],
                 "llm_role_ids": [id1, ...],
@@ -455,7 +594,7 @@ class BipartiteRoutingGraph:
             )
             rows = result.get_as_df()
             if len(rows) == 0:
-                features[node_type] = np.zeros((0, 1024), dtype=np.float64)
+                features[node_type] = np.zeros((0, self.embedding_dim), dtype=np.float64)
                 features[f"{node_type}_ids"] = []
             else:
                 embs = []
@@ -536,3 +675,59 @@ class BipartiteRoutingGraph:
         from .graph_backend import close_kuzu_handles
 
         close_kuzu_handles(self)
+
+
+def migrate_routing_graph_schema(
+    path: Path = DEFAULT_KUZU_PATH,
+    target_dim: Optional[int] = None,
+    *,
+    confirm_drop: bool = False,
+) -> Dict[str, Any]:
+    """Explicit opt-in migration helper for ``routing_graph`` fixed-size array tables (REPL-EMB-R4).
+
+    Inspects the Kuzu DB at ``path``. If all three node tables already match
+    ``target_dim`` (default: ``src.embedding_dims.effective_embedding_dim()``),
+    nothing is dropped. If any table differs, drops and recreates the schema at
+    ``DOUBLE[target_dim]`` (only when ``confirm_drop=True``).
+
+    Never mutates a database unless ``confirm_drop=True`` is explicitly passed.
+    """
+    if not confirm_drop:
+        raise ValueError(
+            "Refusing to migrate routing_graph schema without confirm_drop=True. "
+            "Pass confirm_drop=True to allow dropping and recreating tables if dimensions differ."
+        )
+
+    dim = int(target_dim) if target_dim is not None else effective_embedding_dim()
+    if dim <= 0:
+        raise ValueError(f"target_dim must be positive, got {dim}")
+
+    path = Path(path)
+    try:
+        graph = BipartiteRoutingGraph(path=path, embedding_dim=dim, allow_schema_recreate=False)
+    except RoutingGraphSchemaMismatch as exc:
+        previous_dims = dict(exc.mismatches)
+        graph = BipartiteRoutingGraph(path=path, embedding_dim=dim, allow_schema_recreate=True)
+        try:
+            verified = graph.inspect_embedding_dims()
+        finally:
+            graph.close()
+        return {
+            "path": str(path),
+            "previous_dims": previous_dims,
+            "target_dim": dim,
+            "migrated": True,
+            "verified_dims": verified,
+        }
+
+    try:
+        verified = graph.inspect_embedding_dims()
+    finally:
+        graph.close()
+    return {
+        "path": str(path),
+        "previous_dims": verified,
+        "target_dim": dim,
+        "migrated": False,
+        "verified_dims": verified,
+    }

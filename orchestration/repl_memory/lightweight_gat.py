@@ -4,7 +4,7 @@ Implements a simplified GAT for routing prediction on small graphs (~130 nodes).
 No PyG/DGL dependency — pure numpy with scatter aggregation via np.add.at.
 
 Architecture:
-    Layer 1: MultiHeadGAT(1024 -> 32, heads=4) + ELU -> 128-dim (concat)
+    Layer 1: MultiHeadGAT(input_dim -> 32, heads=4) + ELU -> 128-dim (concat)
     Layer 2: MultiHeadGAT(128 -> 32, heads=1) + ELU -> 32-dim
     Edge prediction: sigmoid(dot(query_emb, llm_emb))
 
@@ -19,18 +19,24 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import numpy as np
 
+from src.embedding_dims import effective_embedding_dim
+
 logger = logging.getLogger(__name__)
+
+
+class GATDimensionMismatch(ValueError):
+    """Stored GAT weights do not match the configured model dimensions (REPL-EMB-R3)."""
 
 
 @dataclass
 class GATConfig:
     """Configuration for the lightweight GAT."""
 
-    input_dim: int = 1024  # BGE-large embedding dimension
+    input_dim: int = field(default_factory=effective_embedding_dim)
     hidden_dim: int = 32  # Hidden dimension per head
     output_dim: int = 32  # Final output dimension
     num_heads: int = 4  # Multi-head attention (layer 1)
@@ -180,7 +186,6 @@ class LightweightGAT:
 
         # === Layer 2: Single-head attention ===
         projected_l2 = {}
-        concat_dim = cfg.num_heads * cfg.hidden_dim
         for nt in NODE_TYPES:
             feat = layer1_out[nt]
             if feat.shape[0] == 0:
@@ -435,27 +440,80 @@ class LightweightGAT:
         logger.info("GAT weights saved to %s (%d parameters)", path, len(self._weights))
 
     def load(self, path: Path) -> None:
-        """Load weights from .npz file.
+        """Load weights from .npz file with fail-closed dimension validation.
+
+        Validates stored ``config_*`` metadata and every weight tensor shape
+        against ``self.config`` BEFORE mutating ``self._weights`` (atomic).
 
         Args:
             path: Input path
+
+        Raises:
+            FileNotFoundError: If ``path`` does not exist.
+            GATDimensionMismatch: If stored ``input_dim`` (or any weight shape)
+                does not match ``self.config``, or if the archive lacks both
+                ``config_input_dim`` and layer-1 projection weights needed to
+                verify ``input_dim``.
         """
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"GAT weights not found: {path}")
 
-        data = np.load(str(path))
-        loaded = 0
-        for name in data.files:
-            if name.startswith("config_"):
-                continue
-            if name in self._weights:
-                self._weights[name] = data[name].astype(np.float32)
-                loaded += 1
-            else:
-                logger.debug("Skipping unknown weight: %s", name)
+        with np.load(str(path)) as data:
+            files = set(data.files)
 
-        logger.info("GAT weights loaded from %s (%d/%d parameters)", path, loaded, len(self._weights))
+            # 1. Fail-closed config metadata check (especially config_input_dim)
+            config_checks = (
+                ("config_input_dim", self.config.input_dim),
+                ("config_hidden_dim", self.config.hidden_dim),
+                ("config_output_dim", self.config.output_dim),
+                ("config_num_heads", self.config.num_heads),
+            )
+            has_config_input_dim = "config_input_dim" in files
+            for key, expected_val in config_checks:
+                if key not in files:
+                    continue
+                try:
+                    stored_val = int(np.asarray(data[key]).item())
+                except (TypeError, ValueError) as exc:
+                    raise GATDimensionMismatch(
+                        f"GAT weights {path}: invalid {key} metadata"
+                    ) from exc
+                if stored_val != expected_val:
+                    raise GATDimensionMismatch(
+                        f"GAT weights {path}: stored {key}={stored_val} does not match "
+                        f"configured {key.removeprefix('config_')}={expected_val}. "
+                        f"Retrain weights or align EPYC_EMBEDDING_TRUNCATE_DIM."
+                    )
+
+            # 2. Verify layer-1 input dimension from weight matrices even if config_input_dim is absent
+            l1_keys_present = [f"l1_W_{nt}" for nt in NODE_TYPES if f"l1_W_{nt}" in files]
+            if not has_config_input_dim and not l1_keys_present:
+                raise GATDimensionMismatch(
+                    f"GAT weights {path}: cannot verify input_dim (missing both "
+                    f"config_input_dim and layer-1 projection weights l1_W_*)."
+                )
+
+            staged: Dict[str, np.ndarray] = {}
+            for name in data.files:
+                if name.startswith("config_"):
+                    continue
+                if name in self._weights:
+                    arr = data[name].astype(np.float32)
+                    expected_shape = self._weights[name].shape
+                    if arr.shape != expected_shape:
+                        raise GATDimensionMismatch(
+                            f"GAT weights {path}: weight {name!r} has shape {arr.shape}, "
+                            f"expected {expected_shape} (configured input_dim={self.config.input_dim}). "
+                            f"Retrain weights or align EPYC_EMBEDDING_TRUNCATE_DIM."
+                        )
+                    staged[name] = arr
+                else:
+                    logger.debug("Skipping unknown weight: %s", name)
+
+        # 3. Commit atomically only after all checks pass
+        self._weights.update(staged)
+        logger.info("GAT weights loaded from %s (%d/%d parameters)", path, len(staged), len(self._weights))
 
     @property
     def param_count(self) -> int:
