@@ -1087,17 +1087,48 @@ class _ContextMixin:
 
         return search(self, pattern, context_lines, offset, count, page_size)
 
-    def _ms_search(self, text: str, scope: str = "session") -> dict[str, Any]:
-        """UTM-B1 (flag ``trace_navigation_tools``): search THIS session's trace store."""
+    def _ms_search(
+        self,
+        text: str,
+        scope: str = "session",
+        *,
+        from_ts: str | None = None,
+        to_ts: str | None = None,
+        exclude_seen_sessions: bool = False,
+        count_only: bool = False,
+        group_by_session: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+        snippet_max_chars: int | None = None,
+    ) -> dict[str, Any] | int:
+        """UTM-B1/B2 (flag ``trace_navigation_tools``): search THIS session's trace store."""
         from src.repl_environment.trace_navigation_tools import ms_search
 
-        return ms_search(self, text, scope)
+        return ms_search(
+            self,
+            text,
+            scope,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            exclude_seen_sessions=exclude_seen_sessions,
+            count_only=count_only,
+            group_by_session=group_by_session,
+            limit=limit,
+            offset=offset,
+            snippet_max_chars=snippet_max_chars,
+        )
 
-    def _ms_expand(self, event_ids: list[int], scope: str = "session") -> dict[str, Any]:
-        """UTM-B1 (flag ``trace_navigation_tools``): expand exact trace event ids of THIS session."""
+    def _ms_expand(
+        self,
+        event_ids: list[int],
+        scope: str = "session",
+        *,
+        window: int = 0,
+    ) -> dict[str, Any]:
+        """UTM-B1/B2 (flag ``trace_navigation_tools``): expand exact trace event ids of THIS session."""
         from src.repl_environment.trace_navigation_tools import ms_expand
 
-        return ms_expand(self, event_ids, scope)
+        return ms_expand(self, event_ids, scope, window=window)
 
     def _invoke_script(self, script_id: str, **kwargs) -> Any:
         """Invoke a prepared script by ID.

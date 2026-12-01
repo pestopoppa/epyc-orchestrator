@@ -35,7 +35,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from src.trace.store import (
     DEFAULT_DB_PATH,
@@ -72,6 +72,100 @@ def _select_columns(conn: sqlite3.Connection, prefix: str) -> str:
     return ", ".join(cols)
 
 
+def _normalize_bound_ts(ts: str) -> str:
+    """Normalize full ISO-8601 bounds to canonical UTC ``+00:00`` strings."""
+    raw = str(ts).strip()
+    if "T" in raw or " " in raw:
+        parsed = _parse_ts(raw)
+        if parsed is not None:
+            return _format_ts(parsed)
+    return raw
+
+
+def _build_where(
+    conn: sqlite3.Connection,
+    *,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+    session_id: str | None = None,
+    exclude_session_ids: Iterable[str] | None = None,
+    trial_id: int | None = None,
+    role: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    text: str | None = None,
+    harness: str | None = None,
+    seed: int | None = None,
+    turn_ordinal: int | None = None,
+    task_key: str | None = None,
+) -> tuple[str, list[Any], str] | None:
+    """Build shared FROM/WHERE SQL clause (applied BEFORE scoring, ranking, and LIMIT)."""
+    pairing_filters = {
+        "harness": harness,
+        "seed": seed,
+        "turn_ordinal": turn_ordinal,
+        "task_key": task_key,
+    }
+    if any(v is not None for v in pairing_filters.values()):
+        missing = [n for n in _PAIRING_COLUMN_NAMES if n not in event_columns(conn)]
+        if missing:
+            return None
+
+    if text:
+        # FTS5 path: join so bm25() is available for ranking; filters apply to event
+        # in the WHERE clause BEFORE scoring and LIMIT/OFFSET.
+        from_where = (
+            "FROM event_fts JOIN event e ON e.id = event_fts.rowid "
+            "WHERE event_fts MATCH ?"
+        )
+        params: list[Any] = [text]
+        prefix = "e."
+    else:
+        from_where = "FROM event WHERE 1=1"
+        params = []
+        prefix = ""
+
+    if from_ts is not None:
+        from_where += f" AND {prefix}ts_utc >= ?"
+        params.append(_normalize_bound_ts(from_ts))
+    if to_ts is not None:
+        from_where += f" AND {prefix}ts_utc <= ?"
+        params.append(_normalize_bound_ts(to_ts))
+    if session_id is not None:
+        from_where += f" AND {prefix}session_id = ?"
+        params.append(session_id)
+    if exclude_session_ids is not None:
+        excluded = sorted({str(s) for s in exclude_session_ids if isinstance(s, str) and s})
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            from_where += (
+                f" AND ({prefix}session_id IS NULL OR {prefix}session_id NOT IN ({placeholders}))"
+            )
+            params.extend(excluded)
+    if trial_id is not None:
+        from_where += f" AND {prefix}trial_id = ?"
+        params.append(trial_id)
+    if role is not None:
+        from_where += f" AND {prefix}role = ?"
+        params.append(role)
+    if category is not None:
+        from_where += f" AND {prefix}category = ?"
+        params.append(category)
+    if status is not None:
+        from_where += f" AND {prefix}status = ?"
+        params.append(status)
+    if source is not None:
+        from_where += f" AND {prefix}source = ?"
+        params.append(source)
+    for name, value in pairing_filters.items():
+        if value is not None:
+            from_where += f" AND {prefix}{name} = ?"
+            params.append(value)
+
+    return from_where, params, prefix
+
+
 def query(
     db_path: Path | str = DEFAULT_DB_PATH,
     from_ts: str | None = None,
@@ -83,18 +177,22 @@ def query(
     status: str | None = None,
     source: str | None = None,
     text: str | None = None,
-    limit: int = 50,
+    limit: int | None = 50,
     order: str | None = None,
     harness: str | None = None,
     seed: int | None = None,
     turn_ordinal: int | None = None,
     task_key: str | None = None,
+    offset: int = 0,
+    exclude_session_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Query the trace store. Returns a list of row-dicts.
 
     See the module docstring for ``order`` semantics. ``harness`` / ``seed`` /
     ``turn_ordinal`` / ``task_key`` filter on the UTM-P1 pairing keys; against a
-    v1 store (columns absent) a pairing filter matches nothing.
+    v1 store (columns absent) a pairing filter matches nothing. ``from_ts``,
+    ``to_ts``, and ``exclude_session_ids`` are applied in the SQL ``WHERE``
+    clause BEFORE bm25 ranking and ``LIMIT``/``OFFSET``.
     """
     if order is None:
         order = ORDER_RELEVANCE if text else ORDER_RECENCY
@@ -102,6 +200,10 @@ def query(
         raise ValueError(f"order must be one of {sorted(_ORDERS)}, got {order!r}")
     if order == ORDER_RELEVANCE and not text:
         raise ValueError("order='relevance' requires text= (bm25 needs an FTS match)")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"offset must be a non-negative integer, got {offset!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise ValueError(f"limit must be a non-negative integer or None, got {limit!r}")
 
     db_path = Path(db_path)
     if not db_path.exists():
@@ -109,73 +211,107 @@ def query(
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-
-    pairing_filters = {
-        "harness": harness,
-        "seed": seed,
-        "turn_ordinal": turn_ordinal,
-        "task_key": task_key,
-    }
-    if any(v is not None for v in pairing_filters.values()):
-        missing = [n for n in _PAIRING_COLUMN_NAMES if n not in event_columns(conn)]
-        if missing:
-            conn.close()
-            return []
-
-    if text:
-        # FTS5 path: join so bm25() is available for ranking; filters apply to event.
-        cols = _select_columns(conn, "e.")
-        sql = (
-            f"SELECT {cols} "
-            "FROM event_fts JOIN event e ON e.id = event_fts.rowid "
-            "WHERE event_fts MATCH ?"
+    try:
+        built = _build_where(
+            conn,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            session_id=session_id,
+            exclude_session_ids=exclude_session_ids,
+            trial_id=trial_id,
+            role=role,
+            category=category,
+            status=status,
+            source=source,
+            text=text,
+            harness=harness,
+            seed=seed,
+            turn_ordinal=turn_ordinal,
+            task_key=task_key,
         )
-        params: list[Any] = [text]
-        prefix = "e."
-    else:
-        sql = f"SELECT {_select_columns(conn, '')} FROM event WHERE 1=1"
-        params = []
-        prefix = ""
+        if built is None:
+            return []
+        from_where, params, prefix = built
+        cols = _select_columns(conn, prefix)
+        sql = f"SELECT {cols} {from_where}"
 
-    if from_ts is not None:
-        sql += f" AND {prefix}ts_utc >= ?"
-        params.append(from_ts)
-    if to_ts is not None:
-        sql += f" AND {prefix}ts_utc <= ?"
-        params.append(to_ts)
-    if session_id is not None:
-        sql += f" AND {prefix}session_id = ?"
-        params.append(session_id)
-    if trial_id is not None:
-        sql += f" AND {prefix}trial_id = ?"
-        params.append(trial_id)
-    if role is not None:
-        sql += f" AND {prefix}role = ?"
-        params.append(role)
-    if category is not None:
-        sql += f" AND {prefix}category = ?"
-        params.append(category)
-    if status is not None:
-        sql += f" AND {prefix}status = ?"
-        params.append(status)
-    if source is not None:
-        sql += f" AND {prefix}source = ?"
-        params.append(source)
-    for name, value in pairing_filters.items():
-        if value is not None:
-            sql += f" AND {prefix}{name} = ?"
-            params.append(value)
+        if order == ORDER_RELEVANCE:
+            # bm25() is lower-is-better in SQLite FTS5; (ts_utc DESC, id DESC) gives
+            # a strict deterministic total order for stable offset continuation.
+            sql += " ORDER BY bm25(event_fts) ASC, e.ts_utc DESC, e.id DESC"
+        else:
+            sql += f" ORDER BY {prefix}ts_utc DESC, {prefix}id DESC"
 
-    if order == ORDER_RELEVANCE:
-        # bm25() is lower-is-better in SQLite FTS5.
-        sql += " ORDER BY bm25(event_fts) ASC, e.ts_utc DESC, e.id DESC LIMIT ?"
-    else:
-        sql += f" ORDER BY {prefix}ts_utc DESC LIMIT ?"
-    params.append(int(limit))
+        if limit is not None:
+            if offset > 0:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([int(limit), int(offset)])
+            else:
+                sql += " LIMIT ?"
+                params.append(int(limit))
+        elif offset > 0:
+            sql += " LIMIT -1 OFFSET ?"
+            params.append(int(offset))
 
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def count_query(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    from_ts: str | None = None,
+    to_ts: str | None = None,
+    session_id: str | None = None,
+    trial_id: int | None = None,
+    role: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    text: str | None = None,
+    harness: str | None = None,
+    seed: int | None = None,
+    turn_ordinal: int | None = None,
+    task_key: str | None = None,
+    exclude_session_ids: Iterable[str] | None = None,
+    distinct_sessions: bool = False,
+) -> int:
+    """Count matching trace rows (or distinct sessions) using the exact same WHERE predicates."""
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return 0
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        built = _build_where(
+            conn,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            session_id=session_id,
+            exclude_session_ids=exclude_session_ids,
+            trial_id=trial_id,
+            role=role,
+            category=category,
+            status=status,
+            source=source,
+            text=text,
+            harness=harness,
+            seed=seed,
+            turn_ordinal=turn_ordinal,
+            task_key=task_key,
+        )
+        if built is None:
+            return 0
+        from_where, params, prefix = built
+        if distinct_sessions:
+            sql = f"SELECT COUNT(*) FROM (SELECT DISTINCT {prefix}session_id {from_where})"
+        else:
+            sql = f"SELECT COUNT(*) {from_where}"
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
 
 
 def paired_runs(

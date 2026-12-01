@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from pathlib import Path
 from typing import Any, Sequence
 
 from src.features import features as _get_features
 from src.trace import scoped
+
+_SERVER_SEEN_SESSIONS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+
+
+def get_seen_sessions(server: Any) -> frozenset[str]:
+    """Return a snapshot of the stateful seen-sessions set registered for ``server``."""
+    try:
+        seen = _SERVER_SEEN_SESSIONS.get(server)
+    except TypeError:
+        seen = None
+    return frozenset(seen) if seen is not None else frozenset()
+
+
+def reset_seen_sessions(server: Any) -> None:
+    """Clear the stateful exclude-seen-sessions set registered for ``server``."""
+    try:
+        seen = _SERVER_SEEN_SESSIONS.get(server)
+    except TypeError:
+        seen = None
+    if seen is not None:
+        seen.clear()
 
 
 def trace_navigation_tools_enabled() -> bool:
@@ -134,8 +156,9 @@ def register_trace_navigation_tools(
     navigation: Any | None = None,
     bound_session_id: str | None = None,
     citation_allowed_roots: Sequence[Path | str] | None = None,
+    seen_sessions: set[str] | None = None,
 ) -> None:
-    """Register the two UTM-B1 lookup tools over the existing navigation API.
+    """Register the UTM-B1/UTM-B2 lookup tools over the existing navigation API.
 
     The session is bound SERVER-side (``bound_session_id``, default the launcher-set
     ``ORCHESTRATOR_MCP_SESSION_ID``, read once at registration). The client-supplied
@@ -144,6 +167,15 @@ def register_trace_navigation_tools(
     unless the ``trace_navigation_cross_session`` setting is on. No database path, write
     operation, embedding source, or retrieval policy is a model-controlled argument.
 
+    UTM-B2 search controls (all opt-in with default-off values so default calls are
+    stateless and byte-identical):
+    - ``ms.search``: ``from_ts``/``to_ts`` (applied in SQL WHERE before BM25 scoring),
+      ``exclude_seen_sessions`` (per-server stateful set, cleared via ``reset_seen_sessions``),
+      ``count_only`` (returns only an integer), ``group_by_session`` (groups ranked hits by
+      ``session_id``), ``limit``/``offset`` (deterministic continuation), ``snippet_max_chars``.
+    - ``ms.expand``: ``window`` (up to ``N`` neighbouring events before/after each target within
+      the same session, strictly clipped at session boundaries).
+
     When ``features().sag_citation_and_fts_expand`` is enabled (default off),
     ``ms.search`` runs SAG2 1-hop rare-term interleaved FTS5 expansion within the
     same session scope and ``ms.expand`` verifies/relocates citation anchors with
@@ -151,19 +183,66 @@ def register_trace_navigation_tools(
     both tools execute with zero overhead and byte-identical output.
     """
     bound = (bound_session_id if bound_session_id is not None else bound_session_from_env()).strip()
+    seen = seen_sessions if seen_sessions is not None else set()
+    try:
+        _SERVER_SEEN_SESSIONS[server] = seen
+    except TypeError:
+        pass
 
     @server.tool(name="ms.search")
-    def ms_search(text: str, session_id: str = "", scope: str = "session") -> str:
+    def ms_search(
+        text: str,
+        session_id: str = "",
+        scope: str = "session",
+        from_ts: str | None = None,
+        to_ts: str | None = None,
+        exclude_seen_sessions: bool = False,
+        count_only: bool = False,
+        group_by_session: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+        snippet_max_chars: int | None = None,
+    ) -> str:
         """Search this server-bound session's trace FTS store and return ranked event rows (scope="all" needs the cross-session setting)."""
-        out = _check_session(bound, session_id) or scoped.search(text, bound, scope, navigation=navigation)
-        if sag_citation_and_fts_expand_enabled() and "error" not in out and out.get("records"):
+        err = _check_session(bound, session_id)
+        if err is not None:
+            return json.dumps(err, ensure_ascii=False, sort_keys=True)
+        out = scoped.search(
+            text,
+            bound,
+            scope,
+            navigation=navigation,
+            from_ts=from_ts,
+            to_ts=to_ts,
+            exclude_seen_sessions=exclude_seen_sessions,
+            seen_sessions=seen,
+            count_only=count_only,
+            group_by_session=group_by_session,
+            limit=limit,
+            offset=offset,
+            snippet_max_chars=snippet_max_chars,
+        )
+        if (
+            isinstance(out, dict)
+            and sag_citation_and_fts_expand_enabled()
+            and "error" not in out
+            and out.get("records")
+        ):
             out = _apply_sag2_search_expansion(text, out, bound, scope, navigation=navigation)
         return json.dumps(out, ensure_ascii=False, sort_keys=True)
 
     @server.tool(name="ms.expand")
-    def ms_expand(event_ids: list[int], session_id: str = "", scope: str = "session") -> str:
+    def ms_expand(
+        event_ids: list[int],
+        session_id: str = "",
+        scope: str = "session",
+        window: int = 0,
+    ) -> str:
         """Expand exact trace event IDs of this server-bound session in caller-supplied order (scope="all" needs the cross-session setting)."""
-        out = _check_session(bound, session_id) or scoped.expand(event_ids, bound, scope, navigation=navigation)
+        err = _check_session(bound, session_id)
+        if err is not None:
+            return json.dumps(err, ensure_ascii=False, sort_keys=True)
+        out = scoped.expand(event_ids, bound, scope, navigation=navigation, window=window)
         if sag_citation_and_fts_expand_enabled() and "error" not in out and out.get("records"):
             out = _apply_sag_citation_verification(out, allowed_roots=citation_allowed_roots)
         return json.dumps(out, ensure_ascii=False, sort_keys=True)

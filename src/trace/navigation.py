@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from src.trace.query import query, trial_context
+from src.trace.query import count_query, query, trial_context
 from src.trace.store import DEFAULT_DB_PATH
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +37,8 @@ def search_records(
     text: str,
     *,
     db_path: Path | str = DEFAULT_DB_PATH,
-    limit: int = 20,
+    limit: int | None = 20,
+    offset: int = 0,
     vector_rows: Sequence[dict[str, Any]] | None = None,
     rrf_k: int = 60,
     order: str | None = None,
@@ -54,13 +55,52 @@ def search_records(
     """
 
     normalized = _require_text(text, "text")
-    lexical_rows = query(db_path=db_path, text=normalized, limit=limit, order=order, **filters)
+    norm_offset = _require_nonnegative_int(offset, "offset")
+    norm_limit = None if limit is None else _require_nonnegative_int(limit, "limit")
     if vector_rows is None:
+        lexical_rows = query(
+            db_path=db_path,
+            text=normalized,
+            limit=norm_limit,
+            offset=norm_offset,
+            order=order,
+            **filters,
+        )
         return _with_rank_source(lexical_rows, "fts")
-    return rrf_fuse(
+    fetch_limit = None if norm_limit is None else norm_limit + norm_offset
+    lexical_rows = query(
+        db_path=db_path,
+        text=normalized,
+        limit=fetch_limit,
+        offset=0,
+        order=order,
+        **filters,
+    )
+    fuse_limit = fetch_limit if fetch_limit is not None else len(lexical_rows) + len(vector_rows)
+    fused = rrf_fuse(
         [_with_rank_source(lexical_rows, "fts"), _with_rank_source(vector_rows, "vector")],
         k=rrf_k,
-        limit=limit,
+        limit=fuse_limit,
+    )
+    if norm_offset > 0:
+        return fused[norm_offset:]
+    return fused
+
+
+def count_records(
+    text: str,
+    *,
+    db_path: Path | str = DEFAULT_DB_PATH,
+    distinct_sessions: bool = False,
+    **filters: Any,
+) -> int:
+    """Count trace records (or distinct sessions) matching FTS text and filters."""
+    normalized = _require_text(text, "text")
+    return count_query(
+        db_path=db_path,
+        text=normalized,
+        distinct_sessions=distinct_sessions,
+        **filters,
     )
 
 
@@ -93,9 +133,20 @@ def get_records(
     event_ids: Iterable[int],
     *,
     db_path: Path | str = DEFAULT_DB_PATH,
+    window: int = 0,
+    session_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch exact trace records by event ``id`` in caller-supplied order."""
+    """Fetch exact trace records by event ``id`` in caller-supplied order.
 
+    When ``window > 0``, each resolved event is expanded to include up to
+    ``window`` neighbouring events before and after it within the **same
+    session** in chronological ``(ts_utc, id)`` order, strictly clipped at
+    session boundaries (never crossing into another session). Overlapping
+    windows are deduplicated in first-seen order. When ``session_id`` is given,
+    seed rows from any other session are discarded before window expansion.
+    """
+
+    win = _require_nonnegative_int(window, "window")
     ids = _normalize_event_ids(event_ids)
     if not ids:
         return []
@@ -104,14 +155,53 @@ def get_records(
         return []
     conn = _connect_readonly(path)
     conn.row_factory = sqlite3.Row
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"SELECT {_BASE_COLUMNS} FROM event WHERE id IN ({placeholders})",
-        ids,
-    ).fetchall()
-    conn.close()
-    by_id = {int(row["id"]): dict(row) for row in rows}
-    return [by_id[event_id] for event_id in ids if event_id in by_id]
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT {_BASE_COLUMNS} FROM event WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        by_id = {int(row["id"]): dict(row) for row in rows}
+        seeds = [by_id[event_id] for event_id in ids if event_id in by_id]
+        if session_id is not None:
+            seeds = [row for row in seeds if row.get("session_id") == session_id]
+        if win == 0:
+            return seeds
+
+        expanded: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for seed in seeds:
+            row_sid = seed.get("session_id")
+            if isinstance(row_sid, str) and row_sid:
+                ts = str(seed.get("ts_utc") or "")
+                eid = int(seed["id"])
+                before_rows = conn.execute(
+                    f"SELECT {_BASE_COLUMNS} FROM event "
+                    "WHERE session_id = ? "
+                    "AND (ts_utc < ? OR (ts_utc = ? AND id < ?)) "
+                    "ORDER BY ts_utc DESC, id DESC LIMIT ?",
+                    (row_sid, ts, ts, eid, win),
+                ).fetchall()
+                after_rows = conn.execute(
+                    f"SELECT {_BASE_COLUMNS} FROM event "
+                    "WHERE session_id = ? "
+                    "AND (ts_utc > ? OR (ts_utc = ? AND id > ?)) "
+                    "ORDER BY ts_utc ASC, id ASC LIMIT ?",
+                    (row_sid, ts, ts, eid, win),
+                ).fetchall()
+                segment = [dict(r) for r in reversed(before_rows)] + [seed] + [dict(r) for r in after_rows]
+            else:
+                # Fail closed: unattributed rows never pull neighbours across sessions.
+                segment = [seed]
+            for item in segment:
+                item_id = int(item["id"])
+                if item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                expanded.append(item)
+        return expanded
+    finally:
+        conn.close()
 
 
 def get_conversation(
