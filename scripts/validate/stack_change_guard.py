@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 from src.registry.stack_priors import (  # noqa: E402
+    StackPriorsCompileError,
     _launch_runtime_record,
     _server_mode_launch_requirement_overrides,
     stack_prior_default_launched,
@@ -1353,6 +1354,7 @@ def _launch_manifest_targets_or_error(
     requirements_unavailable: str | None = None
     context_unavailable: str | None = None
     shape_unavailable: str | None = None
+    runtime_unavailable: str | None = None
 
     targets: dict[str, dict[str, Any]] = {}
     for tier, servers in (
@@ -1443,13 +1445,17 @@ def _launch_manifest_targets_or_error(
         target["launch_requirements"].update(
             _server_mode_launch_requirement_overrides(role, server_cfg, role_cfg)
         )
-        target["launch_runtime"] = _launch_runtime_record(
-            role,
-            descriptor,
-            server_cfg,
-            role_cfg,
-            _launch_cfg_from_target(target),
-        )
+        try:
+            target["launch_runtime"] = _launch_runtime_record(
+                role,
+                descriptor,
+                server_cfg,
+                role_cfg,
+                _launch_cfg_from_target(target),
+            )
+        except StackPriorsCompileError as exc:
+            target["launch_runtime"] = {}
+            runtime_unavailable = runtime_unavailable or str(exc)
 
     # The target COUNT is unchanged when these fail, which is what made the
     # 2026-07-31 reproduction invisible: 22 targets reported, 0 of 22 context
@@ -1471,6 +1477,11 @@ def _launch_manifest_targets_or_error(
             f"{COULD_NOT_CHECK}: launch requirements unavailable for all {len(targets)} "
             f"launch target(s) — {requirements_unavailable}; every "
             "serving.launch.requirements assertion was skipped"
+        )
+    if runtime_unavailable:
+        errors.append(
+            f"{COULD_NOT_CHECK}: launch runtime unavailable for launch targets — "
+            f"{runtime_unavailable}; serving.launch.runtime assertion was skipped"
         )
     return targets, errors
 

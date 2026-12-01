@@ -452,6 +452,51 @@ _ALLOWED_OPT_IN = {
 _NEEDLE = re.compile(r"bitwise_scope|bitwise_n_max|bitwise_call_kwargs|_bitwise_spec|speculative_n_max|spec_off_bitwise_roles")
 
 
+def _code_text_without_comments_or_docstrings(src: str) -> str:
+    """Return executable token text, excluding `#` comments and AST docstrings.
+
+    Non-docstring string literals (e.g. ``payload["speculative_n_max"]``) remain
+    in the output so dict/getattr opt-ins cannot slip past the structural guard;
+    syntax/tokenize failures fail closed by returning the raw source text.
+    """
+    import ast
+    import io
+    import tokenize
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return src
+
+    doc_spans: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+                and first.end_lineno is not None
+                and first.end_col_offset is not None
+            ):
+                doc_spans.append(((first.lineno, first.col_offset), (first.end_lineno, first.end_col_offset)))
+
+    def _in_docstring(start: tuple[int, int], end: tuple[int, int]) -> bool:
+        return any(s <= start and end <= e for s, e in doc_spans)
+
+    kept: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                continue
+            if tok.type == tokenize.STRING and _in_docstring(tok.start, tok.end):
+                continue
+            kept.append(tok.string)
+    except tokenize.TokenError:
+        return src
+    return " ".join(kept)
+
+
 def test_no_serving_path_opts_in():
     hits = set()
     for root in ("src", "scripts"):
@@ -459,11 +504,18 @@ def test_no_serving_path_opts_in():
             if "deprecated" in path.parts:
                 continue
             try:
-                if _NEEDLE.search(path.read_text()):
+                if _NEEDLE.search(_code_text_without_comments_or_docstrings(path.read_text())):
                     hits.add(str(path.relative_to(REPO_ROOT)))
             except (OSError, UnicodeDecodeError):
                 continue
     assert hits <= _ALLOWED_OPT_IN, sorted(hits - _ALLOWED_OPT_IN)
+
+
+def test_serving_guard_ignores_docstrings_but_catches_code_opt_ins():
+    doc_only = 'def f():\n    """Mentions speculative_n_max in docs only."""\n    return 1\n'
+    assert not _NEEDLE.search(_code_text_without_comments_or_docstrings(doc_only))
+    code_dict_opt_in = 'def f(payload):\n    payload["speculative_n_max"] = 0\n'
+    assert _NEEDLE.search(_code_text_without_comments_or_docstrings(code_dict_opt_in))
 
 
 # ── caller table proofs for call_orchestrator_forced (AST) ─────────────────

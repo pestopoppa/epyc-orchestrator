@@ -3556,6 +3556,25 @@ def test_shape_class_import_failure_is_could_not_check(
     )
 
     assert any("cpu_shape_class unavailable" in e for e in _could_not_check(errors))
+    assert any("launch runtime unavailable" in e for e in _could_not_check(errors))
+
+
+def test_launch_runtime_compile_error_is_could_not_check_and_wrapper_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """StackPriorsCompileError in _launch_runtime_record degrades to COULD-NOT-CHECK, never silent clean."""
+    from src.registry.stack_priors import StackPriorsCompileError
+
+    def _boom(*args, **kwargs):
+        raise StackPriorsCompileError({"frontdoor": ["launch runtime unavailable: probe"]})
+
+    monkeypatch.setattr(stack_change_guard, "_launch_runtime_record", _boom)
+    targets, errors = stack_change_guard._launch_manifest_targets_or_error(launch_numa_mode="both")
+    assert targets
+    assert all(target["launch_runtime"] == {} for target in targets.values())
+    assert any("launch runtime unavailable" in e for e in _could_not_check(errors))
+    with pytest.raises(stack_change_guard.LaunchViewUnavailableError):
+        stack_change_guard._launch_manifest_targets(launch_numa_mode="both")
 
 
 def test_launch_entry_without_error_channel_raises_on_shape_failure(
