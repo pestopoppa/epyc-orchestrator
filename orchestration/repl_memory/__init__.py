@@ -28,6 +28,11 @@ from .embedder import TaskEmbedder
 from .retriever import TwoPhaseRetriever, GraphEnhancedRetriever, RetrievalConfig, RetrievalResult
 from .progress_logger import ProgressLogger, ProgressEntry
 from .q_scorer import QScorer
+from .q_reward import (
+    CONSULT_REWARD_ACTION_TYPE,
+    compute_consult_reward,
+    consult_reward_head_enabled,
+)
 from .progress_logger import ProgressReader
 
 # Replay evaluation harness (optional — all deps are local)
@@ -148,6 +153,9 @@ __all__ = [
     "ProgressEntry",
     # Q-learning
     "QScorer",
+    "CONSULT_REWARD_ACTION_TYPE",
+    "compute_consult_reward",
+    "consult_reward_head_enabled",
     "ProgressReader",
     # Replay harness
     "Trajectory",

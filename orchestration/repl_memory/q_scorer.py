@@ -1595,7 +1595,12 @@ class QScorer:
         disposition = str(data.get(FAILURE_DISPOSITION_KEY) or "").strip().lower()
         return disposition if disposition in NON_QUALITY_DISPOSITIONS else None
 
-    def _score_task(self, task_id: str) -> Dict[str, Any]:
+    def _score_task(
+        self,
+        task_id: str,
+        *,
+        consult_records: Optional[List[Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Score a single task.
 
@@ -1779,6 +1784,27 @@ class QScorer:
             )
             result["memories_updated"] += esc_result.get("memories_updated", 0)
             result["memories_created"] += esc_result.get("memories_created", 0)
+
+        # P4-2 (RTG-09): Optional separate `consult_reward` head.
+        # Strictly gated behind `features().consult_reward_head` (default False)
+        # and NEVER blended into `result["reward"]`, `reward_for_update`, or
+        # routing/escalation episodic memories.
+        if consult_records and _consult_reward_head_enabled():
+            task_desc = ""
+            if task_started and isinstance(task_started.data, dict):
+                task_desc = str(
+                    task_started.data.get("objective")
+                    or task_started.data.get("task_description")
+                    or ""
+                )
+            result["consult_reward_head"] = [
+                self.score_consult_reward(
+                    rec,
+                    task_description=task_desc or None,
+                    enabled=True,
+                )
+                for rec in consult_records
+            ]
 
         return result
 
@@ -2614,6 +2640,110 @@ class QScorer:
 
         return result
 
+    def score_consult_reward(
+        self,
+        record: Any,
+        *,
+        task_description: Optional[str] = None,
+        embedding: Optional[List[float]] = None,
+        config: Optional[Any] = None,
+        enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """P4-2 (RTG-09): Score a P4-1 consult record into the isolated ``consult_reward`` head.
+
+        Strictly gated behind ``features().consult_reward_head`` (default ``False``):
+        - When disabled, performs zero computation and zero store/embedder/logger writes.
+        - When enabled, computes the separate ``consult_reward`` scalar from P4-1
+          integration-quality metrics and persists it exclusively under
+          ``action_type="consult_reward"``.
+        - NEVER blends with or modifies delegation/routing reward or memories.
+        """
+        is_enabled = _consult_reward_head_enabled() if enabled is None else bool(enabled)
+        if not is_enabled:
+            return {
+                "enabled": False,
+                "valid": False,
+                "head_name": "consult_reward",
+                "action_type": _CONSULT_REWARD_ACTION_TYPE,
+                "consult_reward": None,
+                "unclamped_reward": None,
+                "observed_metrics": [],
+                "components": {},
+                "blended_with_delegation": False,
+                "delegation_reward_untouched": True,
+                "memories_updated": 0,
+                "memories_created": 0,
+            }
+
+        consult_res = _compute_consult_reward_impl(record, config=config, enabled=True)
+        if consult_res is None or not consult_res.valid or consult_res.consult_reward is None:
+            return {
+                "enabled": True,
+                "valid": False,
+                "head_name": "consult_reward",
+                "action_type": _CONSULT_REWARD_ACTION_TYPE,
+                "consult_reward": None,
+                "unclamped_reward": None,
+                "observed_metrics": list(consult_res.observed_metrics) if consult_res else [],
+                "components": {},
+                "blended_with_delegation": False,
+                "delegation_reward_untouched": True,
+                "error": consult_res.error if consult_res else "consult_reward_disabled",
+                "memories_updated": 0,
+                "memories_created": 0,
+            }
+
+        join_keys = dict(consult_res.join_keys)
+        consult_role = join_keys.get("consult_role") or "unknown"
+        requester_role = join_keys.get("requester_role") or "unknown"
+        skill = join_keys.get("skill") or "default"
+        action = f"consult:{consult_role}:{skill}"
+        desc = (
+            str(task_description).strip()
+            if task_description is not None and str(task_description).strip()
+            else f"consult {requester_role}->{consult_role} skill={skill} task={join_keys.get('task_id') or 'none'}"
+        )
+        ctx: Dict[str, Any] = {
+            "task_type": "consult",
+            "head_name": "consult_reward",
+            "requester_role": join_keys.get("requester_role"),
+            "consult_role": join_keys.get("consult_role"),
+            "skill": join_keys.get("skill"),
+            "task_id": join_keys.get("task_id"),
+            "session_id": join_keys.get("session_id"),
+            "observed_metrics": list(consult_res.observed_metrics),
+            "components": dict(consult_res.components),
+            "blended_with_delegation": False,
+            "delegation_reward_untouched": True,
+        }
+
+        store_res = self.score_external_result(
+            task_description=desc,
+            action=action,
+            reward=float(consult_res.consult_reward),
+            context=ctx,
+            embedding=embedding,
+            action_type=_CONSULT_REWARD_ACTION_TYPE,
+        )
+        return {
+            "enabled": True,
+            "valid": True,
+            "head_name": "consult_reward",
+            "action_type": _CONSULT_REWARD_ACTION_TYPE,
+            "action": action,
+            "consult_reward": float(consult_res.consult_reward),
+            "unclamped_reward": float(consult_res.unclamped_reward)
+            if consult_res.unclamped_reward is not None
+            else None,
+            "observed_metrics": list(consult_res.observed_metrics),
+            "components": dict(consult_res.components),
+            "blended_with_delegation": False,
+            "delegation_reward_untouched": True,
+            "join_keys": join_keys,
+            "memories_updated": int(store_res.get("memories_updated", 0)),
+            "memories_created": int(store_res.get("memories_created", 0)),
+        }
+
 
 
 
@@ -2622,4 +2752,9 @@ class QScorer:
 from .q_judge import ClaudeAsJudge  # noqa: E402,F401
 
 # Pure reward computation moved to q_reward.py (2026-05-22 Task-G refactor).
-from .q_reward import compute_reward as _compute_reward_impl  # noqa: E402
+from .q_reward import (  # noqa: E402
+    CONSULT_REWARD_ACTION_TYPE as _CONSULT_REWARD_ACTION_TYPE,
+    compute_consult_reward as _compute_consult_reward_impl,
+    compute_reward as _compute_reward_impl,
+    consult_reward_head_enabled as _consult_reward_head_enabled,
+)

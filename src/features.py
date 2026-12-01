@@ -611,6 +611,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("dc1_resume_preamble_telemetry", False, False, "DC1_RESUME_PREAMBLE_TELEMETRY", "D-c1: emit paired prose-vs-code-log resume preamble sizing and post-resume re-derivation attribution telemetry to JSONL (default off)"),
     # P4-1 (routing-program.md:215): consult integration-quality metrics emitted into harness_schema (default OFF).
     FeatureSpec("consult_integration_metrics", False, False, "CONSULT_INTEGRATION_METRICS", "P4-1: emit consult integration-quality metrics (advice_adopted_correctly, issue_catch_rate, false_block_rate, downstream_answer_quality_delta, contention_impact_tax) via harness_schema; zero writes when off (default off)", env_on="1", env_off="0"),
+    # P4-2 (routing-program.md:227, RTG-09): separate consult_reward MemRL head; strictly isolated from delegation reward until calibrated (default OFF).
+    FeatureSpec("consult_reward_head", False, False, "CONSULT_REWARD_HEAD", "P4-2 (RTG-09): wire consult integration-quality metrics into MemRL as a separate consult_reward head; strictly isolated from delegation reward until calibrated; no-op when off (default off)", env_on="1", env_off="0"),
     # EV-16 / S3-EV-02 (eval-tower-program.md:208): fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default OFF).
     FeatureSpec("autopilot_rubric_judge_validity_gate", False, False, "RUBRIC_JUDGE_VALIDITY_GATE", "EV-16 (S3-EV-02): fail-closed gate requiring a passing fine-grained/swapped-pairwise controlled-perturbation validity receipt before AUTOPILOT_RUBRIC_JUDGE_ROLES scores quality-axis items (default off)", env_name="AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", env_on="1", env_off="0"),
     # CT-12.3(a) & CT-21 (2026-12-01): orchestrator control-token neutraliser (off/warn/neutralise;
@@ -1262,6 +1264,7 @@ class Features:
     codemode_effect_wal: bool = False  # CODEMODE-EFFECT (intake-2790): durable fsynced WAL before external dispatch & unknown on resume (default off)
     dc1_resume_preamble_telemetry: bool = False  # D-c1: paired resume-preamble sizing & post-resume re-derivation telemetry (default off)
     consult_integration_metrics: bool = False  # P4-1: emit consult integration-quality metrics via harness_schema (default off)
+    consult_reward_head: bool = False  # P4-2 (RTG-09): separate consult_reward MemRL head, strictly isolated from delegation reward (default off)
     autopilot_rubric_judge_validity_gate: bool = False  # EV-16: fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default off)
     autopilot_surrogate_verifier: bool = False  # EV-10b: cross-family surrogate-verifier scoring producer wiring (default off)
     control_token_neutraliser: bool = False  # CT-12.3(a): orchestrator control-token neutraliser with off/warn/neutralise modes (default off)

@@ -74,6 +74,7 @@ flags:
   compaction_failed_action_ledger: baseline
   compaction_shadow: baseline
   consult_integration_metrics: baseline
+  consult_reward_head: baseline
   content_cache: baseline
   context_arm_ab: baseline
   context_compression: baseline

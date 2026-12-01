@@ -360,3 +360,64 @@ def record_consult_integration_quality(
         skill=skill,
         metadata=metadata,
     )
+
+
+def emit_consult_reward_head(
+    record: Any = None,
+    *,
+    q_scorer: Any = None,
+    task_description: str | None = None,
+    embedding: list[float] | None = None,
+    config: Any = None,
+    requester_role: str | None = None,
+    consult_role: str | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    skill: str | None = None,
+    advice_adopted_correctly: bool | None = None,
+    issue_catch_rate: float | None = None,
+    false_block_rate: float | None = None,
+    downstream_answer_quality_delta: float | None = None,
+    contention_impact_tax: float | None = None,
+):
+    """P4-2 (RTG-09) helper: wire consult integration metrics into the separate ``consult_reward`` head.
+
+    Inert (returns ``None``, zero writes) unless ``features().consult_reward_head`` is True.
+    Strictly isolated from delegation reward — never blends with delegation reward
+    or updates ``routing``/``escalation`` memories.
+    """
+    from orchestration.repl_memory.q_reward import (
+        compute_consult_reward,
+        consult_reward_head_enabled,
+    )
+
+    if not consult_reward_head_enabled():
+        return None
+
+    payload = record
+    if payload is None:
+        from src.trace.harness_schema import ConsultIntegrationQualityRecord
+
+        payload = ConsultIntegrationQualityRecord(
+            requester_role=requester_role,
+            consult_role=consult_role,
+            task_id=task_id,
+            session_id=session_id,
+            skill=skill,
+            advice_adopted_correctly=advice_adopted_correctly,
+            issue_catch_rate=issue_catch_rate,
+            false_block_rate=false_block_rate,
+            downstream_answer_quality_delta=downstream_answer_quality_delta,
+            contention_impact_tax=contention_impact_tax,
+        )
+
+    if q_scorer is not None:
+        return q_scorer.score_consult_reward(
+            payload,
+            task_description=task_description,
+            embedding=embedding,
+            config=config,
+            enabled=True,
+        )
+
+    return compute_consult_reward(payload, config=config, enabled=True)

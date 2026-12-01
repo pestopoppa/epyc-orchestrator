@@ -337,3 +337,46 @@ def compute_reward(
 
     # Final reward (clamped to [-1, 1])
     return max(-1.0, min(1.0, reward))
+
+
+# ── P4-2 (RTG-09): Separate consult_reward MemRL head ─────────────────────
+# Strictly isolated from delegation/routing reward (`compute_reward` above).
+# Never blended with delegation reward until P3-3 calibration completes.
+CONSULT_REWARD_ACTION_TYPE: str = "consult_reward"
+
+
+def consult_reward_head_enabled() -> bool:
+    """Return True iff the P4-2 ``consult_reward_head`` feature flag is enabled."""
+    from src.features import features as _get_features
+
+    return bool(getattr(_get_features(), "consult_reward_head", False))
+
+
+def compute_consult_reward(
+    record: Any,
+    *,
+    config: Optional[Any] = None,
+    enabled: Optional[bool] = None,
+) -> Optional[Any]:
+    """Compute the separate P4-2 ``consult_reward`` MemRL head from P4-1 metrics.
+
+    Accepts a ``ConsultIntegrationQualityRecord`` (or compatible mapping) with
+    ``advice_adopted_correctly``, ``issue_catch_rate``, ``false_block_rate``,
+    ``downstream_answer_quality_delta``, and ``contention_impact_tax``.
+
+    Flag-gated behind ``features().consult_reward_head`` (default ``False``):
+    - When disabled (the default), returns ``None`` immediately (zero side effects).
+    - When enabled, delegates to ``compute_consult_reward_head`` in
+      ``src.routing.p3_p4_routing_guards`` and returns a ``ConsultRewardResult``
+      whose ``blended_with_delegation`` is ``False`` and
+      ``delegation_reward_untouched`` is ``True``.
+    - Never touches or modifies delegation/routing reward (``compute_reward``).
+    """
+    is_enabled = consult_reward_head_enabled() if enabled is None else bool(enabled)
+    if not is_enabled:
+        return None
+
+    from src.routing.p3_p4_routing_guards import compute_consult_reward_head
+
+    return compute_consult_reward_head(record, config=config)
+
