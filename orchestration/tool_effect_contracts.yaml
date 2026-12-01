@@ -22,6 +22,7 @@ contracts:
   run_shell: {effect_class: unknown, destination: "unknown", principal: "unknown", basis: "not declared read_only or mutating in the registry; no inference", reuse_allowed: false}
   git_status: {effect_class: unknown, destination: "unknown", principal: "unknown", basis: "not declared read_only or mutating in the registry; no inference", reuse_allowed: false}
   lint_python: {effect_class: unknown, destination: "unknown", principal: "unknown", basis: "not declared read_only or mutating in the registry; no inference", reuse_allowed: false}
+  deterministic_compute: {effect_class: read-only, destination: "none (in-process / local read)", principal: "requesting role", basis: "declared side_effects=['read_only']", reuse_allowed: true}
   calculate: {effect_class: unknown, destination: "unknown", principal: "unknown", basis: "not declared read_only or mutating in the registry; no inference", reuse_allowed: false}
   statistics: {effect_class: read-only, destination: "none (in-process / local read)", principal: "requesting role", basis: "declared side_effects=['read_only']", reuse_allowed: true}
   monte_carlo: {effect_class: unknown, destination: "unknown", principal: "unknown", basis: "not declared read_only or mutating in the registry; no inference", reuse_allowed: false}

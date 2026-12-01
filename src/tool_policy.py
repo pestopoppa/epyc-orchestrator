@@ -49,7 +49,7 @@ TOOL_GROUPS: dict[str, frozenset[str]] = {
         "web_fetch", "web_search", "web_research",
     }),
     "group:math": frozenset({
-        "calculate", "plot",
+        "calculate", "deterministic_compute", "plot",
     }),
     "group:all": frozenset(),  # Special: expanded to all_tools at resolution time
 }

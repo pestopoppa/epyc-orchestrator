@@ -34,6 +34,7 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
     _register_code_tools(registry)
     _register_data_tools(registry)
     _register_file_tools(registry)
+    _register_compute_tools(registry)
     _register_compatibility_tools(registry)
     # Eval-only opaque-secret tool — registered ONLY when the tool-use eval
     # contract is armed, so production stays minimal. See eval_secret.py.
@@ -46,6 +47,14 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
 def _tool_registered(registry: ToolRegistry, name: str) -> bool:
     """Return whether a tool is already registered on this registry."""
     return name in getattr(registry, "_tools", {})
+
+
+def _register_compute_tools(registry: ToolRegistry) -> None:
+    """Register the deterministic AST-sandboxed compute tool if absent."""
+    from src.tools.compute import TOOL_NAME, register_compute_tools
+
+    if not _tool_registered(registry, TOOL_NAME):
+        register_compute_tools(registry, grant_permissions=False, update=False)
 
 
 def _register_eval_tools(registry: ToolRegistry) -> None:

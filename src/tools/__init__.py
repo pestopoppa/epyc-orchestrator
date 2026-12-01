@@ -5,6 +5,7 @@ This package provides tools that orchestrator models can invoke:
 - file/    File operations (read, write, list)
 - code/    Code execution (run_tests, lint, format)
 - data/    Data processing (json_ops, yaml_ops, text)
+- compute  Deterministic sandboxed arithmetic/math evaluation
 
 Usage:
     from src.tools import register_all_tools
@@ -73,5 +74,13 @@ def register_all_tools(registry: ToolRegistry) -> int:
         count += register_knowledge_tools(registry)
     except ImportError as e:
         logger.debug("Knowledge tools not available: %s", e)
+
+    # Import and register deterministic compute tools (with worker-role permissions)
+    try:
+        from src.tools.compute import register_compute_tools
+
+        count += register_compute_tools(registry)
+    except ImportError as e:
+        logger.debug("Compute tools not available: %s", e)
 
     return count

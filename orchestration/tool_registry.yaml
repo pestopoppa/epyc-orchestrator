@@ -323,6 +323,29 @@ tools:
     allowed_callers: ["direct", "chain"]
 
   # ============ MATH TOOLS (Python) ============
+  deterministic_compute:
+    category: math
+    description: "Evaluate a numeric or mathematical expression deterministically in a strict zero-eval AST sandbox (exact integer/Fraction/Decimal and IEEE-754 float arithmetic plus whitelisted pure math functions)"
+    parameters:
+      expression: {type: string, required: true, description: "Numeric/math expression to evaluate (e.g. '17 * 23', '3 * 4 * 6', 'Fraction(1, 3) + Fraction(2, 3)', 'sqrt(144)')"}
+      decimal_places: {type: integer, required: false, description: "Optional decimal places (0-50) for deterministic rounding of the decimal field"}
+      exact_floats: {type: boolean, required: false, default: false, description: "If true, parse float literals as exact base-10 Decimal values"}
+    returns: {type: object, fields: [success, expression, value, exact, decimal, result_type, error]}
+    implementation:
+      type: python
+      module: src.tools.compute
+      function: deterministic_compute
+    side_effects: ["read_only"]
+    permissions: [compute]
+    allowed_callers: ["direct", "chain"]
+    examples:
+      - input: {expression: "17 * 23"}
+        description: "Exact integer multiplication"
+      - input: {expression: "3 * 4 * 6"}
+        description: "Multi-step integer product"
+      - input: {expression: "Fraction(1, 3) + Fraction(2, 3)"}
+        description: "Exact rational arithmetic"
+
   calculate:
     category: math
     description: "Evaluate mathematical expression"

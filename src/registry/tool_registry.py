@@ -395,6 +395,16 @@ class ToolRegistry:
                 )
                 self.set_role_permissions(role_name, permissions)
 
+        # EVL-02: Ensure worker and orchestrator roles can invoke the
+        # read-only AST-sandboxed deterministic_compute tool (least-privilege;
+        # explicit forbidden_tools always wins).
+        try:
+            from src.tools.compute import grant_compute_permissions
+
+            grant_compute_permissions(self)
+        except Exception as exc:
+            logger.debug("Could not grant deterministic_compute permissions: %s", exc)
+
     def add_global_policy(self, layer: Any) -> None:
         """Add a global policy layer (applies to all roles).
 
