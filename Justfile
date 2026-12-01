@@ -17,13 +17,16 @@ default: gates
 # ── Main Targets ──────────────────────────────────────────────────────────────
 
 # Run all verification gates
-gates: schema shellcheck lint pylint-scripts
+gates: schema shellcheck lint pylint-scripts size-ratchet
     @echo ""
     @echo "✅ All gates passed"
 
 # Lint scripts/autopilot (B1-M3)
 pylint-scripts:
     ruff check scripts/autopilot
+
+size-ratchet:
+    .venv/bin/pytest -q -p no:cacheprovider tests/unit/test_autopilot_loop_phases.py -k size_ratchet
 
 # Show available recipes
 help:

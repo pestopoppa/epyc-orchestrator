@@ -8,13 +8,13 @@
 # Run specific:  make shellcheck
 
 SHELL := /usr/bin/env bash
-.PHONY: pylint-scripts test test-ci all gates schema shellcheck shfmt shfmt-check mdlint format lint typecheck coverage coverage-orchestrator-slice warnings-orchestrator-slice integration-sanity unit integration security security-check health docs docs-check bench clean help setup bootstrap download-models validate-paths docker-build docker-build-dev docker-run docker-dev docker-test docker-lint docker-clean nix-develop nix-build nix-shell nextplaid-reindex check-agent-config
+.PHONY: pylint-scripts size-ratchet test test-ci all gates schema shellcheck shfmt shfmt-check mdlint format lint typecheck coverage coverage-orchestrator-slice warnings-orchestrator-slice integration-sanity unit integration security security-check health docs docs-check bench clean help setup bootstrap download-models validate-paths docker-build docker-build-dev docker-run docker-dev docker-test docker-lint docker-clean nix-develop nix-build nix-shell nextplaid-reindex check-agent-config
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 PY ?= python3
 
-GATES_DEPS := schema shellcheck format lint pylint-scripts
+GATES_DEPS := schema shellcheck format lint pylint-scripts size-ratchet
 ifneq ($(CI),)
 GATES_DEPS += integration-sanity
 endif
@@ -185,6 +185,10 @@ pylint:
 pylint-scripts:
 	@echo "==> pylint-scripts (ruff, scripts/autopilot)"
 	@ruff check scripts/autopilot && echo "  ✓ ruff scripts/autopilot passed"
+
+size-ratchet:
+	@echo "==> size-ratchet (autopilot.py LOC / function length)"
+	@nice -n 19 .venv/bin/pytest -q -p no:cacheprovider tests/unit/test_autopilot_loop_phases.py -k size_ratchet && echo "  ✓ size ratchet passed"
 
 pyformat:
 	@echo "==> pyformat (ruff)"

@@ -3,17 +3,27 @@
 
 Main controller loop: observe → reason → act → evaluate → record → meta-learn.
 
-Usage:
-    python autopilot.py start [--dry-run] [--max-trials N]
-    python autopilot.py status
+Launch (production): ``python scripts/autopilot/start_authority_daemon.py``. It pins the
+authority env (``AUTHORITY_ENV``) and then runs ``start``. A direct ``autopilot.py start`` is
+refused by ``_enforce_startup_gate_env`` (exit 2) unless the gated env matches.
+
+Usage (``autopilot.py`` subcommands):
+    python autopilot.py start [--dry-run] [--max-trials N] [--no-controller] [--tui]
+                              [--belief-root-repo ...] [--belief-ledger PATH]
+                              [--belief-known-good ...] [--belief-escalate-after-s S]
+                              [--belief-reader-timeout-s S]   # via the launcher only
+    python autopilot.py status [--archive-source SRC]
     python autopilot.py pause
     python autopilot.py resume
     python autopilot.py report
     python autopilot.py plot
     python autopilot.py checkpoint [--production-best]
     python autopilot.py restore [--checkpoint PATH]
-    python autopilot.py digest [--no-state-update]
+    python autopilot.py monitor            # standalone read-only TUI
+    python autopilot.py reset-memory       # clear short-term memory
+    python autopilot.py digest [--no-state-update] [--archive-source SRC] [--output-root DIR]
     python autopilot.py peaf [--min-n N]   # PEAF cheap-kill report (intake-571 spike)
+    python autopilot.py calibrate-baseline [--tier T] [--n N]
 
 Environment flags:
     EPYC_AUTOPILOT_PEAF=0   Disable PEAF (Prediction-Error-As-Feature). Default ON: the
@@ -9495,7 +9505,9 @@ def _pareto_geometry_text(archive: ParetoArchive) -> str:
     # Stepping-stone lane (intake-772 Darwin Gödel Machine): a diverse sample of
     # dominated-but-novel configs so the planner sees exploration seeds beyond the
     # frontier. Gated by AUTOPILOT_STEPPING_STONES (default on); "0" is the
-    # frontier-only arm of scripts/autopilot/STEPPING_STONE_ABLATION_PROTOCOL.md.
+    # frontier-only arm of scripts/autopilot/STEPPING_STONE_ABLATION_PROTOCOL.md. The launcher
+    # pins this key via start_authority_daemon.AUTHORITY_ENV (and cmd_start refuses a
+    # mismatch), so select the arm by flipping it there and restarting via the launcher.
     if os.environ.get("AUTOPILOT_STEPPING_STONES", "1") != "0":
         try:
             _stepping_text = archive.stepping_stones_text(tier=DEFAULT_FRONTIER_TIER, limit=8)
@@ -10839,7 +10851,7 @@ def _run_loop_inner(
         # getattr(self, "watcher", None)).
         tower.watcher = watcher
         log.info(
-            "OrchestratorWatcher attached (disabled=%s, marker dir=/mnt/raid0/llm/tmp)",
+            "OrchestratorWatcher attached (disabled=%s)",
             watcher.disabled,
         )
     except Exception as exc:
@@ -10909,7 +10921,8 @@ def _run_loop_inner(
     # Check for an in_flight_trial marker left by a prior crashed instance.
     # Recovery handles two cases (handoff Section 5.7):
     #   (a) journal_max >= prior_in_flight.trial_id → trial DID get recorded;
-    #       we died between journal.record (line 837) and save_state (line 930).
+    #       we died between ``journal.record`` and the trial-final
+    #       ``_save_state_with_journal_archive_authority`` call.
     #       Re-sync trial_counter + attempt Pareto re-import from the journal.
     #   (b) journal_max <  prior_in_flight.trial_id → trial died BEFORE
     #       journal.record. Write a placeholder JournalEntry tagged

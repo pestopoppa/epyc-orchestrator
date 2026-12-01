@@ -776,3 +776,31 @@ def test_patched_gate_env_global_is_what_attestation_reads(monkeypatch) -> None:
 )
 def test_dead_definitions_are_gone(name: str) -> None:
     assert name not in autopilot.__dict__
+
+
+# ── B1-18: size ratchet on autopilot.py ─────────────────────────────────────
+# Ceilings start at today's values. Lower them whenever the loop is split further;
+# never raise them without an operator decision.
+
+AUTOPILOT_LOC_CEILING = 13_960
+DEFAULT_FUNCTION_LIMIT = 210
+FUNCTION_LIMITS = {"_run_loop_inner": 2_170}
+
+
+def test_size_ratchet_autopilot_module_and_functions() -> None:
+    import ast
+    from pathlib import Path
+
+    src = Path(autopilot.__file__).read_text()
+    loc = len(src.splitlines())
+    assert loc <= AUTOPILOT_LOC_CEILING, (
+        f"autopilot.py grew to {loc} lines (ceiling {AUTOPILOT_LOC_CEILING}); extract code"
+    )
+    over = {}
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            length = node.end_lineno - node.lineno + 1
+            limit = FUNCTION_LIMITS.get(node.name, DEFAULT_FUNCTION_LIMIT)
+            if length > limit:
+                over[node.name] = (length, limit)
+    assert not over, f"functions over their length limit (length, limit): {over}"
