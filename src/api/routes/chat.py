@@ -1448,6 +1448,8 @@ async def chat_stream(
     falls back to manual SSE formatting for backward compatibility.
     """
     request = _request_with_source_header(request, http_request)
+    if not request.request_id:
+        request.request_id = f"api-{uuid.uuid4().hex[:12]}"
     # INF-78 review fix F2: neither streaming path below installs a task scope or a
     # quiescence carrier (compare /chat's `begin_request_scope` / `quiescence.begin` in the
     # `try` block above) — a caller that sends task_root/read_roots/quiescent_after/edit_mode
@@ -1594,318 +1596,333 @@ async def chat_stream(
         if request.context:
             combined_context += f"\n\nContext:\n{request.context}"
 
-        repl = REPLEnvironment(
-            context=combined_context,
-            llm_primitives=primitives,
-            tool_registry=state.tool_registry,
-            script_registry=state.script_registry,
-            role=request.role or Role.FRONTDOOR,
-            # MemRL components for model self-routing
-            retriever=state.hybrid_router.retriever if state.hybrid_router else None,
-            hybrid_router=state.hybrid_router,
-        )
-
-        # Root LM loop with streaming + escalation support
-        last_output = ""
-        last_error = ""
-        result = None
-        prev_tool_count = 0
-
-        # Escalation tracking (parity with main endpoint)
-        current_role = request.role or Role.FRONTDOOR
-        from types import SimpleNamespace
-
-        from src.backends.repl_thinking_budget import assess_request_budgets
-
-        _legacy_reasoning_budget, _legacy_generation_cap = assess_request_budgets(
-            request, str(current_role), task_id, get_config().chat
-        )
-        _legacy_budget_routing = SimpleNamespace(
-            reasoning_budget=_legacy_reasoning_budget,
-            generation_max_tokens=_legacy_generation_cap,
-        )
-        consecutive_failures = 0
-        role_history = [current_role]
-        escalation_prompt = ""
-
-        for turn in range(request.max_turns):
-            turn_start_time_inner = time.perf_counter()
-
-            # Emit turn start with current role
-            yield turn_start_event(turn=turn + 1, role=str(current_role))
-
-            # Get state and build prompt
-            repl_state = repl.get_state()
-            if escalation_prompt:
-                root_prompt = escalation_prompt
-                escalation_prompt = ""
-            else:
-                # Inject routing context on turn 0
-                routing_ctx = ""
-                corpus_ctx = ""
-                if turn == 0:
-                    if state.hybrid_router:
-                        routing_ctx = build_routing_context(
-                            role=current_role,
-                            hybrid_router=state.hybrid_router,
-                            task_description=request.prompt,
-                        )
-                    corpus_ctx = build_corpus_context(
-                        role=current_role,
-                        task_description=request.prompt,
+        with contextlib.ExitStack() as _usage_stack:
+            req_ctx_fn = getattr(primitives, "request_context", None)
+            if callable(req_ctx_fn):
+                _usage_stack.enter_context(
+                    req_ctx_fn(
                         task_id=task_id,
+                        session_id=request.session_id,
                         request_id=request.request_id,
+                        trial_id=request.trial_id,
+                        batch_id=request.batch_id,
                     )
-                root_prompt = build_root_lm_prompt(
-                    state=repl_state,
-                    original_prompt=request.prompt,
-                    last_output=last_output,
-                    last_error=last_error,
-                    turn=turn,
-                    routing_context=routing_ctx,
-                    corpus_context=corpus_ctx,
                 )
+            from src.llm_primitives.usage_root import record_stream_root
 
-            # Call Root LM with current role
-            try:
-                from src.backends.repl_thinking_budget import request_budget_scope
+            _usage_stack.callback(record_stream_root, request.request_id, primitives)
+            repl = REPLEnvironment(
+                context=combined_context,
+                llm_primitives=primitives,
+                tool_registry=state.tool_registry,
+                script_registry=state.script_registry,
+                role=request.role or Role.FRONTDOOR,
+                # MemRL components for model self-routing
+                retriever=state.hybrid_router.retriever if state.hybrid_router else None,
+                hybrid_router=state.hybrid_router,
+            )
 
-                with request_budget_scope(request, _legacy_budget_routing):
-                    code = primitives.llm_call(root_prompt, role=current_role, n_tokens=1024)
-            except Exception as e:
-                # Log failure (MemRL)
-                if state.progress_logger:
-                    state.progress_logger.log_task_completed(
-                        task_id,
-                        success=False,
-                        details=f"Root LM failed: {e}",
-                        completion_meta={
-                            "producer_role": str(current_role),
-                            "delegation_lineage": [str(r) for r in role_history],
-                            "final_answer_role": str(current_role),
-                            **llm_completion_meta(primitives),
-                            # Transport failure → no answer to judge. An
-                            # application bug is a task failure and still scores.
-                            **failure_disposition_meta(error=e),
-                        },
-                    )
-                    score_completed_task(state, task_id)
-                yield error_event(f"Root LM call failed: {e}")
-                yield done_event()
-                return
+            # Root LM loop with streaming + escalation support
+            last_output = ""
+            last_error = ""
+            result = None
+            prev_tool_count = 0
 
-            # Stream the generated code tokens
-            code = extract_code_from_response(code)
-            # Auto-wrap in FINAL() if code looks like a complete answer
-            code = auto_wrap_final(code)
-            for line in code.split("\n"):
-                yield token_event(line + "\n")
+            # Escalation tracking (parity with main endpoint)
+            current_role = request.role or Role.FRONTDOOR
+            from types import SimpleNamespace
 
-            # Execute in REPL
-            result = repl.execute(code)
+            from src.backends.repl_thinking_budget import assess_request_budgets
 
-            # Emit tool events for any tool invocations in this turn.
-            # REQUEST-LOCAL: repl._invoked_tools, not
-            # repl.tool_registry.get_invocation_log() — the registry is
-            # process-global, so the cursor-slice idiom below streamed OTHER
-            # concurrent requests' tool events to this client (and, now that the
-            # registry ring is bounded, eviction would make the cursor slice wrong).
-            # _invoked_tools is append-only for the life of this one REPL, so the
-            # cursor is exact.
-            inv_log = list(getattr(repl, "_invoked_tools", None) or [])
-            for inv in inv_log[prev_tool_count:]:
-                yield tool_start_event(inv.tool_name)
-                yield tool_end_event(inv.tool_name, int(inv.elapsed_ms), inv.success)
-            prev_tool_count = len(inv_log)
+            _legacy_reasoning_budget, _legacy_generation_cap = assess_request_budgets(
+                request, str(current_role), task_id, get_config().chat
+            )
+            _legacy_budget_routing = SimpleNamespace(
+                reasoning_budget=_legacy_reasoning_budget,
+                generation_max_tokens=_legacy_generation_cap,
+            )
+            consecutive_failures = 0
+            role_history = [current_role]
+            escalation_prompt = ""
 
-            # Check model-initiated routing artifacts
-            if repl.artifacts.get("_escalation_requested"):
-                target = repl.artifacts.pop("_escalation_target", None)
-                reason = repl.artifacts.pop("_escalation_reason", "Model requested")
-                repl.artifacts.pop("_escalation_requested", None)
-                already_logged = bool(repl.artifacts.pop("_escalation_handoff_logged", False))
+            for turn in range(request.max_turns):
+                turn_start_time_inner = time.perf_counter()
 
-                new_role = None
-                if target:
-                    resolved = Role.from_string(target)
-                    if resolved:
-                        new_role = str(resolved)
+                # Emit turn start with current role
+                yield turn_start_event(turn=turn + 1, role=str(current_role))
+
+                # Get state and build prompt
+                repl_state = repl.get_state()
+                if escalation_prompt:
+                    root_prompt = escalation_prompt
+                    escalation_prompt = ""
                 else:
+                    # Inject routing context on turn 0
+                    routing_ctx = ""
+                    corpus_ctx = ""
+                    if turn == 0:
+                        if state.hybrid_router:
+                            routing_ctx = build_routing_context(
+                                role=current_role,
+                                hybrid_router=state.hybrid_router,
+                                task_description=request.prompt,
+                            )
+                        corpus_ctx = build_corpus_context(
+                            role=current_role,
+                            task_description=request.prompt,
+                            task_id=task_id,
+                            request_id=request.request_id,
+                        )
+                    root_prompt = build_root_lm_prompt(
+                        state=repl_state,
+                        original_prompt=request.prompt,
+                        last_output=last_output,
+                        last_error=last_error,
+                        turn=turn,
+                        routing_context=routing_ctx,
+                        corpus_context=corpus_ctx,
+                    )
+
+                # Call Root LM with current role
+                try:
+                    from src.backends.repl_thinking_budget import request_budget_scope
+
+                    with request_budget_scope(request, _legacy_budget_routing):
+                        code = primitives.llm_call(root_prompt, role=current_role, n_tokens=1024)
+                except Exception as e:
+                    # Log failure (MemRL)
+                    if state.progress_logger:
+                        state.progress_logger.log_task_completed(
+                            task_id,
+                            success=False,
+                            details=f"Root LM failed: {e}",
+                            completion_meta={
+                                "producer_role": str(current_role),
+                                "delegation_lineage": [str(r) for r in role_history],
+                                "final_answer_role": str(current_role),
+                                **llm_completion_meta(primitives),
+                                # Transport failure → no answer to judge. An
+                                # application bug is a task failure and still scores.
+                                **failure_disposition_meta(error=e),
+                            },
+                        )
+                        score_completed_task(state, task_id)
+                    yield error_event(f"Root LM call failed: {e}")
+                    yield done_event()
+                    return
+
+                # Stream the generated code tokens
+                code = extract_code_from_response(code)
+                # Auto-wrap in FINAL() if code looks like a complete answer
+                code = auto_wrap_final(code)
+                for line in code.split("\n"):
+                    yield token_event(line + "\n")
+
+                # Execute in REPL
+                result = repl.execute(code)
+
+                # Emit tool events for any tool invocations in this turn.
+                # REQUEST-LOCAL: repl._invoked_tools, not
+                # repl.tool_registry.get_invocation_log() — the registry is
+                # process-global, so the cursor-slice idiom below streamed OTHER
+                # concurrent requests' tool events to this client (and, now that the
+                # registry ring is bounded, eviction would make the cursor slice wrong).
+                # _invoked_tools is append-only for the life of this one REPL, so the
+                # cursor is exact.
+                inv_log = list(getattr(repl, "_invoked_tools", None) or [])
+                for inv in inv_log[prev_tool_count:]:
+                    yield tool_start_event(inv.tool_name)
+                    yield tool_end_event(inv.tool_name, int(inv.elapsed_ms), inv.success)
+                prev_tool_count = len(inv_log)
+
+                # Check model-initiated routing artifacts
+                if repl.artifacts.get("_escalation_requested"):
+                    target = repl.artifacts.pop("_escalation_target", None)
+                    reason = repl.artifacts.pop("_escalation_reason", "Model requested")
+                    repl.artifacts.pop("_escalation_requested", None)
+                    already_logged = bool(repl.artifacts.pop("_escalation_handoff_logged", False))
+
+                    new_role = None
+                    if target:
+                        resolved = Role.from_string(target)
+                        if resolved:
+                            new_role = str(resolved)
+                    else:
+                        esc_ctx = EscalationContext(
+                            current_role=current_role,
+                            error_category="early_abort",
+                            error_message=reason,
+                            failure_count=1,
+                            task_id=task_id,
+                        )
+                        esc_decision = EscalationPolicy().decide(esc_ctx)
+                        if esc_decision.should_escalate and esc_decision.target_role:
+                            new_role = str(esc_decision.target_role)
+
+                    if new_role and new_role != current_role:
+                        # Emit turn end before role switch
+                        turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
+                        yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
+
+                        current_role = new_role
+                        role_history.append(current_role)
+                        consecutive_failures = 0
+                        escalation_prompt = build_escalation_prompt(
+                            original_prompt=request.prompt,
+                            state=repl_state,
+                            failure_context=EscalationContext(
+                                current_role=role_history[-2],
+                                error_message=reason,
+                                error_category="early_abort",
+                                task_id=task_id,
+                            ),
+                            decision=EscalationPolicy().decide(
+                                EscalationContext(
+                                    current_role=role_history[-2],
+                                    error_category="early_abort",
+                                    error_message=reason,
+                                    task_id=task_id,
+                                )
+                            ),
+                        )
+                        from src.trace.approval_live import record_live_escalation
+
+                        record_live_escalation(
+                            request_id=request.request_id or task_id,
+                            prompt=request.prompt,
+                            from_role=str(role_history[-2]),
+                            to_role=str(current_role),
+                            reason=f"Model-initiated: {reason}",
+                            primitives=primitives,
+                        )
+                        if not already_logged:
+                            from src.orchestration.ask_telemetry import (
+                                ask_telemetry_enabled,
+                                emit_escalate_handoff,
+                            )
+
+                            if ask_telemetry_enabled():
+                                emit_escalate_handoff(
+                                    progress_logger=state.progress_logger,
+                                    task_id=task_id,
+                                    from_role=str(role_history[-2]),
+                                    target_role=str(current_role),
+                                    reason=str(reason),
+                                    source="stream_handoff",
+                                    primitives=primitives,
+                                )
+                        if state.progress_logger:
+                            state.progress_logger.log_escalation(
+                                task_id=task_id,
+                                from_tier=role_history[-2],
+                                to_tier=current_role,
+                                reason=f"Model-initiated: {reason}",
+                            )
+                        state.record_escalation(str(role_history[-2]), str(current_role))
+                        continue  # Next turn with new role
+
+                # Log delegation outcomes
+                if repl.artifacts.get("_delegations"):
+                    for deleg in repl.artifacts["_delegations"]:
+                        if state.progress_logger:
+                            state.progress_logger.log_exploration(
+                                task_id=task_id,
+                                query=deleg.get("prompt_preview", ""),
+                                strategy_used=f"delegate:{deleg.get('to_role', 'unknown')}",
+                                success=deleg.get("success", False),
+                            )
+                    repl.artifacts["_delegations"] = []
+
+                # Emit turn end
+                turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
+                yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
+
+                # Check for completion
+                if result.is_final:
+                    tool_outputs = repl.artifacts.get("_tool_outputs", [])
+                    stream_answer = _resolve_answer(result, tool_outputs=tool_outputs)
+
+                    yield final_event(stream_answer)
+                    break
+
+                # Handle errors with escalation policy
+                if result.error:
+                    consecutive_failures += 1
+                    last_error = result.error
+                    last_output = result.output
+
+                    error_category = classify_error(result.error)
                     esc_ctx = EscalationContext(
                         current_role=current_role,
-                        error_category="early_abort",
-                        error_message=reason,
-                        failure_count=1,
+                        error_message=result.error,
+                        error_category=error_category.value,
+                        failure_count=consecutive_failures,
                         task_id=task_id,
                     )
-                    esc_decision = EscalationPolicy().decide(esc_ctx)
-                    if esc_decision.should_escalate and esc_decision.target_role:
-                        new_role = str(esc_decision.target_role)
+                    decision = EscalationPolicy().decide(esc_ctx)
 
-                if new_role and new_role != current_role:
-                    # Emit turn end before role switch
-                    turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
-                    yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
-
-                    current_role = new_role
-                    role_history.append(current_role)
-                    consecutive_failures = 0
-                    escalation_prompt = build_escalation_prompt(
-                        original_prompt=request.prompt,
-                        state=repl_state,
-                        failure_context=EscalationContext(
-                            current_role=role_history[-2],
-                            error_message=reason,
-                            error_category="early_abort",
-                            task_id=task_id,
-                        ),
-                        decision=EscalationPolicy().decide(
-                            EscalationContext(
-                                current_role=role_history[-2],
-                                error_category="early_abort",
-                                error_message=reason,
-                                task_id=task_id,
-                            )
-                        ),
-                    )
-                    from src.trace.approval_live import record_live_escalation
-
-                    record_live_escalation(
-                        request_id=request.request_id or task_id,
-                        prompt=request.prompt,
-                        from_role=str(role_history[-2]),
-                        to_role=str(current_role),
-                        reason=f"Model-initiated: {reason}",
-                        primitives=primitives,
-                    )
-                    if not already_logged:
-                        from src.orchestration.ask_telemetry import (
-                            ask_telemetry_enabled,
-                            emit_escalate_handoff,
+                    if decision.should_think_harder and decision.config_override:
+                        cot_prefix = decision.config_override.get("cot_prefix", "")
+                        if cot_prefix:
+                            escalation_prompt = cot_prefix + root_prompt
+                        log.info("Think-harder in legacy stream: %s", decision.reason)
+                    elif decision.should_escalate and decision.target_role:
+                        current_role = str(decision.target_role)
+                        role_history.append(current_role)
+                        consecutive_failures = 0
+                        escalation_prompt = build_escalation_prompt(
+                            original_prompt=request.prompt,
+                            state=repl_state,
+                            failure_context=esc_ctx,
+                            decision=decision,
                         )
+                        from src.trace.approval_live import record_live_escalation
 
-                        if ask_telemetry_enabled():
-                            emit_escalate_handoff(
-                                progress_logger=state.progress_logger,
-                                task_id=task_id,
-                                from_role=str(role_history[-2]),
-                                target_role=str(current_role),
-                                reason=str(reason),
-                                source="stream_handoff",
-                                primitives=primitives,
-                            )
-                    if state.progress_logger:
-                        state.progress_logger.log_escalation(
-                            task_id=task_id,
-                            from_tier=role_history[-2],
-                            to_tier=current_role,
-                            reason=f"Model-initiated: {reason}",
-                        )
-                    state.record_escalation(str(role_history[-2]), str(current_role))
-                    continue  # Next turn with new role
-
-            # Log delegation outcomes
-            if repl.artifacts.get("_delegations"):
-                for deleg in repl.artifacts["_delegations"]:
-                    if state.progress_logger:
-                        state.progress_logger.log_exploration(
-                            task_id=task_id,
-                            query=deleg.get("prompt_preview", ""),
-                            strategy_used=f"delegate:{deleg.get('to_role', 'unknown')}",
-                            success=deleg.get("success", False),
-                        )
-                repl.artifacts["_delegations"] = []
-
-            # Emit turn end
-            turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
-            yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
-
-            # Check for completion
-            if result.is_final:
-                tool_outputs = repl.artifacts.get("_tool_outputs", [])
-                stream_answer = _resolve_answer(result, tool_outputs=tool_outputs)
-
-                yield final_event(stream_answer)
-                break
-
-            # Handle errors with escalation policy
-            if result.error:
-                consecutive_failures += 1
-                last_error = result.error
-                last_output = result.output
-
-                error_category = classify_error(result.error)
-                esc_ctx = EscalationContext(
-                    current_role=current_role,
-                    error_message=result.error,
-                    error_category=error_category.value,
-                    failure_count=consecutive_failures,
-                    task_id=task_id,
-                )
-                decision = EscalationPolicy().decide(esc_ctx)
-
-                if decision.should_think_harder and decision.config_override:
-                    cot_prefix = decision.config_override.get("cot_prefix", "")
-                    if cot_prefix:
-                        escalation_prompt = cot_prefix + root_prompt
-                    log.info("Think-harder in legacy stream: %s", decision.reason)
-                elif decision.should_escalate and decision.target_role:
-                    current_role = str(decision.target_role)
-                    role_history.append(current_role)
-                    consecutive_failures = 0
-                    escalation_prompt = build_escalation_prompt(
-                        original_prompt=request.prompt,
-                        state=repl_state,
-                        failure_context=esc_ctx,
-                        decision=decision,
-                    )
-                    from src.trace.approval_live import record_live_escalation
-
-                    record_live_escalation(
-                        request_id=request.request_id or task_id,
-                        prompt=request.prompt,
-                        from_role=str(role_history[-2]),
-                        to_role=str(current_role),
-                        reason=f"{decision.reason} (failures: {consecutive_failures})",
-                        primitives=primitives,
-                    )
-                    if state.progress_logger:
-                        state.progress_logger.log_escalation(
-                            task_id=task_id,
-                            from_tier=role_history[-2],
-                            to_tier=current_role,
+                        record_live_escalation(
+                            request_id=request.request_id or task_id,
+                            prompt=request.prompt,
+                            from_role=str(role_history[-2]),
+                            to_role=str(current_role),
                             reason=f"{decision.reason} (failures: {consecutive_failures})",
+                            primitives=primitives,
                         )
-                    state.record_escalation(str(role_history[-2]), str(current_role))
-                elif decision.action == EscalationAction.FAIL:
-                    yield error_event(f"[FAILED: {decision.reason}]")
-                    break
-            else:
-                consecutive_failures = 0
-                last_error = ""
-                last_output = result.output
+                        if state.progress_logger:
+                            state.progress_logger.log_escalation(
+                                task_id=task_id,
+                                from_tier=role_history[-2],
+                                to_tier=current_role,
+                                reason=f"{decision.reason} (failures: {consecutive_failures})",
+                            )
+                        state.record_escalation(str(role_history[-2]), str(current_role))
+                    elif decision.action == EscalationAction.FAIL:
+                        yield error_event(f"[FAILED: {decision.reason}]")
+                        break
+                else:
+                    consecutive_failures = 0
+                    last_error = ""
+                    last_output = result.output
 
-        # Log completion (MemRL) - success if we got a final answer
-        if state.progress_logger:
-            success = result is not None and result.is_final
-            role_info = (
-                f", roles: {' -> '.join(str(r) for r in role_history)}"
-                if len(role_history) > 1
-                else ""
-            )
-            state.progress_logger.log_task_completed(
-                task_id,
-                success=success,
-                details=f"Stream complete{role_info}",
-                completion_meta={
-                    "producer_role": str(current_role),
-                    "delegation_lineage": [str(r) for r in role_history],
-                    "final_answer_role": str(current_role),
-                    **llm_completion_meta(primitives),
-                },
-            )
-            score_completed_task(state, task_id)
-        yield done_event()
+            # Log completion (MemRL) - success if we got a final answer
+            if state.progress_logger:
+                success = result is not None and result.is_final
+                role_info = (
+                    f", roles: {' -> '.join(str(r) for r in role_history)}"
+                    if len(role_history) > 1
+                    else ""
+                )
+                state.progress_logger.log_task_completed(
+                    task_id,
+                    success=success,
+                    details=f"Stream complete{role_info}",
+                    completion_meta={
+                        "producer_role": str(current_role),
+                        "delegation_lineage": [str(r) for r in role_history],
+                        "final_answer_role": str(current_role),
+                        **llm_completion_meta(primitives),
+                    },
+                )
+                score_completed_task(state, task_id)
+            yield done_event()
 
-    # Use SSE utilities for response (handles sse-starlette vs manual fallback)
+        # Use SSE utilities for response (handles sse-starlette vs manual fallback)
     return create_sse_response(source_stream(generate(), request.x_request_source))

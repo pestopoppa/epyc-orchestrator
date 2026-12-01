@@ -9,6 +9,7 @@ Gated behind features().unified_streaming flag.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from typing import AsyncGenerator
@@ -521,37 +522,66 @@ async def generate_stream(
         yield done_event()
         return
 
-    # Stage 5: Plan review gate (shared with _handle_chat)
-    plan_review_result = _plan_review_gate(request, routing, primitives, state)
-    if _plan_review_should_abort(plan_review_result):
-        assert plan_review_result is not None
-        answer = _plan_review_abort_message(plan_review_result)
-        if state.progress_logger:
-            state.progress_logger.log_task_completed(
-                routing.task_id,
-                success=False,
-                details=answer,
-                completion_meta={
-                    "producer_role": "architect_general",
-                    "delegation_lineage": ["architect_general"],
-                    "final_answer_role": "architect_general",
-                },
-            )
-            score_completed_task(
-                state,
-                routing.task_id,
-                force_role=request.force_role,
-                real_mode=request.real_mode,
-            )
-        yield error_event(answer)
-        yield final_event(answer)
-        yield done_event()
-        return
+    effective_request_id = (
+        request.request_id
+        if isinstance(getattr(request, "request_id", None), str) and request.request_id
+        else routing.task_id
+    )
+    raw_session_id = getattr(request, "session_id", None)
+    effective_session_id = raw_session_id if isinstance(raw_session_id, str) and raw_session_id else None
+    raw_trial_id = getattr(request, "trial_id", None)
+    effective_trial_id = raw_trial_id if isinstance(raw_trial_id, (str, int)) else None
+    raw_batch_id = getattr(request, "batch_id", None)
+    effective_batch_id = raw_batch_id if isinstance(raw_batch_id, (str, int)) else None
 
-    # Real-mode REPL streaming
-    async for event in _stream_repl(request, routing, primitives, state, start_time):
-        yield event
-    # AEI-TOKEN-ROOT-CAPTURE: root totals for the finished stream (flag off: no-op).
-    from src.llm_primitives.usage_root import record_stream_root
+    req_ctx_fn = getattr(primitives, "request_context", None)
+    req_ctx = (
+        req_ctx_fn(
+            task_id=routing.task_id,
+            session_id=effective_session_id,
+            request_id=effective_request_id,
+            trial_id=effective_trial_id,
+            batch_id=effective_batch_id,
+        )
+        if callable(req_ctx_fn)
+        else contextlib.nullcontext()
+    )
 
-    record_stream_root(request.request_id, primitives)
+    with req_ctx:
+        try:
+            # Stage 5: Plan review gate (shared with _handle_chat)
+            plan_review_result = _plan_review_gate(request, routing, primitives, state)
+            if _plan_review_should_abort(plan_review_result):
+                assert plan_review_result is not None
+                answer = _plan_review_abort_message(plan_review_result)
+                if state.progress_logger:
+                    state.progress_logger.log_task_completed(
+                        routing.task_id,
+                        success=False,
+                        details=answer,
+                        completion_meta={
+                            "producer_role": "architect_general",
+                            "delegation_lineage": ["architect_general"],
+                            "final_answer_role": "architect_general",
+                        },
+                    )
+                    score_completed_task(
+                        state,
+                        routing.task_id,
+                        force_role=request.force_role,
+                        real_mode=request.real_mode,
+                    )
+                yield error_event(answer)
+                yield final_event(answer)
+                yield done_event()
+                return
+
+            # Real-mode REPL streaming
+            async for event in _stream_repl(request, routing, primitives, state, start_time):
+                yield event
+        finally:
+            # AEI-TOKEN-ROOT-CAPTURE: root totals for the finished stream inside
+            # request_context before ContextVars reset (flag off: no-op).
+            from src.llm_primitives.usage_root import record_stream_root
+
+            record_stream_root(effective_request_id, primitives)

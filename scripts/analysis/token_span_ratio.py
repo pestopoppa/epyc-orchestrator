@@ -26,7 +26,26 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-FIELDS = {"completion_tokens": "output_tokens_reported", "prompt_tokens": "prompt_tokens"}
+FIELDS = {
+    "completion_tokens": "output_tokens_reported",
+    "prompt_tokens": "prompt_tokens",
+    "total_tokens": "total_tokens",
+}
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _call_tokens(call: Mapping[str, Any], field: str) -> int | None:
+    if call.get("pending") or call.get("censored"):
+        return None
+    if field == "total_tokens":
+        pt = call.get("prompt_tokens")
+        ct = call.get("completion_tokens")
+        return (pt + ct) if (_is_int(pt) and _is_int(ct)) else None
+    val = call.get(field)
+    return val if _is_int(val) else None
 
 
 def settled_calls(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Mapping[str, Any]]]:
@@ -46,18 +65,15 @@ def span_ratio(
 ) -> dict[str, Any]:
     """Ratio for one request. ``calls`` is call_id -> settled call; ``root_tokens`` the root total."""
     counted = [
-        c[field]
+        val
         for c in calls.values()
-        if not c.get("pending")
-        and not c.get("censored")
-        and isinstance(c.get(field), int)
-        and not isinstance(c.get(field), bool)
+        if (val := _call_tokens(c, field)) is not None
     ]
     result: dict[str, Any] = {
         "n_calls": len(calls),
         "n_calls_counted": len(counted),
         "all_span_tokens": sum(counted) if counted else None,
-        "root_tokens": root_tokens if isinstance(root_tokens, int) and not isinstance(root_tokens, bool) else None,
+        "root_tokens": root_tokens if _is_int(root_tokens) else None,
         "ratio": None,
     }
     if result["root_tokens"] is None:
@@ -81,12 +97,30 @@ def check(
     """Per-request ratios for every request that has ledger rows; ``summary`` counts by status."""
     per_request: dict[str, dict[str, Any]] = {}
     for rid, calls in sorted(settled_calls(ledger_rows).items()):
-        root = (roots.get(rid) or {}).get(FIELDS[field])
+        root_entry = roots.get(rid) or {}
+        if field == "total_tokens":
+            rp = root_entry.get("prompt_tokens")
+            ro = root_entry.get("output_tokens_reported")
+            root = (rp + ro) if (_is_int(rp) and _is_int(ro)) else None
+        else:
+            root = root_entry.get(FIELDS[field])
         per_request[rid] = span_ratio(calls, root, field=field)
     summary: dict[str, int] = defaultdict(int)
     for r in per_request.values():
         summary[r["status"]] += 1
     return {"field": field, "n_requests": len(per_request), "summary": dict(summary), "requests": per_request}
+
+
+def check_all_fields(
+    ledger_rows: Iterable[Mapping[str, Any]],
+    roots: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute span-ratio reports across prompt, completion, and total tokens."""
+    rows_list = list(ledger_rows)
+    return {
+        field: check(rows_list, roots, field=field)
+        for field in ("prompt_tokens", "completion_tokens", "total_tokens")
+    }
 
 
 ROOT_SCHEMA = "epyc.request_root_usage.v1"
