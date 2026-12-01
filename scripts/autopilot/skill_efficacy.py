@@ -62,6 +62,8 @@ __all__ = [
     "SurrogateFeedback",
     "surrogate_feedback",
     "require_cross_family",
+    "PrefilterGatedEfficacyResult",
+    "prefilter_and_gate_ev10a",
 ]
 
 
@@ -498,3 +500,88 @@ def require_cross_family(
             f"verifier '{verifier_model}' are the same family; pick a cross-family verifier"
         )
     return True
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# EV-10c — single-artifact admission prefilter before EV-10a (CORE, intake-888)
+# ──────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class PrefilterGatedEfficacyResult:
+    """Combined EV-10c prefilter + EV-10a authoritative gate outcome.
+
+    ``accepted`` is True ONLY when BOTH EV-10c admitted the single artifact AND
+    the authoritative EV-10a paired per-suite gate evaluated and accepted it.
+    """
+
+    accepted: bool
+    prefilter_decision: Any
+    ev10a_verdict: EfficacyVerdict | None = None
+    ev10a_skipped: bool = False
+    awaiting_ev10a: bool = False
+    authoritative_gate: str = "EV-10a"
+
+
+def prefilter_and_gate_ev10a(
+    candidate: Any,
+    prefilter_runner: Callable[[Any], Any],
+    *,
+    without_artifact: Mapping[str, float] | None = None,
+    with_artifact: Mapping[str, float] | None = None,
+    prefilter: Any | None = None,
+    regress_threshold: float = 0.10,
+    require_aggregate_gain: bool = True,
+    per_task_without: Mapping[str, Any] | None = None,
+    per_task_with: Mapping[str, Any] | None = None,
+    per_task_incumbent: Sequence[Mapping[str, Any]] | None = None,
+    per_task_errored: str = "pairwise_drop",
+    min_incumbent_replicates: int = 2,
+) -> PrefilterGatedEfficacyResult:
+    """Run EV-10c single-artifact prefilter first; gate acceptance strictly via EV-10a."""
+    from src.autopilot_core.artifact_admission_prefilter import (
+        SingleArtifactAdmissionPrefilter,
+    )
+
+    active_prefilter = prefilter or SingleArtifactAdmissionPrefilter()
+    decision = active_prefilter.evaluate(candidate, prefilter_runner)
+
+    if not decision.admitted_to_ev10a:
+        return PrefilterGatedEfficacyResult(
+            accepted=False,
+            prefilter_decision=decision,
+            ev10a_verdict=None,
+            ev10a_skipped=True,
+            awaiting_ev10a=False,
+            authoritative_gate="EV-10a",
+        )
+
+    if without_artifact is None or with_artifact is None:
+        return PrefilterGatedEfficacyResult(
+            accepted=False,
+            prefilter_decision=decision,
+            ev10a_verdict=None,
+            ev10a_skipped=False,
+            awaiting_ev10a=True,
+            authoritative_gate="EV-10a",
+        )
+
+    verdict = evaluate_skill_efficacy(
+        without_artifact,
+        with_artifact,
+        regress_threshold=regress_threshold,
+        require_aggregate_gain=require_aggregate_gain,
+        per_task_without=per_task_without,
+        per_task_with=per_task_with,
+        per_task_incumbent=per_task_incumbent,
+        per_task_errored=per_task_errored,
+        min_incumbent_replicates=min_incumbent_replicates,
+    )
+    return PrefilterGatedEfficacyResult(
+        accepted=verdict.accept,
+        prefilter_decision=decision,
+        ev10a_verdict=verdict,
+        ev10a_skipped=False,
+        awaiting_ev10a=False,
+        authoritative_gate="EV-10a",
+    )

@@ -16,9 +16,7 @@ Based on: SkillRL §3.1 (Experience-based Skill Distillation)
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import json
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -324,12 +322,14 @@ class DistillationPipeline:
         batch_size: int = DEFAULT_BATCH_SIZE,
         *,
         allow_fixture_sources: bool = False,
+        admission_prefilter: Any = None,
     ):
         self.teacher = teacher
         self.skill_bank = skill_bank
         self.embedder = embedder
         self.batch_size = batch_size
         self.allow_fixture_sources = allow_fixture_sources
+        self.admission_prefilter = admission_prefilter
 
     async def run(
         self,
@@ -644,9 +644,27 @@ class DistillationPipeline:
             report.skills_rejected += 1
             return False
 
+        # Optional EV-10c single-artifact admission prefilter hook (default-off).
+        if not self._passes_admission_prefilter(skill):
+            report.skills_rejected += 1
+            return False
+
         self._warn_scan(skill)
         self.skill_bank.store(skill, embedding=embedding)
         return True
+
+    def _passes_admission_prefilter(self, skill: Skill) -> bool:
+        """Optional fail-closed EV-10c prefilter hook when configured."""
+        if self.admission_prefilter is None:
+            return True
+        try:
+            verdict = self.admission_prefilter(skill)
+        except Exception as exc:
+            logger.warning("Admission prefilter failed closed for skill %s: %s", skill.id, exc)
+            return False
+        if hasattr(verdict, "admitted_to_ev10a"):
+            return bool(verdict.admitted_to_ev10a)
+        return bool(verdict)
 
     def _warn_scan(self, skill: Skill) -> None:
         """CT-19b: flag-gated, warn-only injection scan of the teacher-authored skill text."""
