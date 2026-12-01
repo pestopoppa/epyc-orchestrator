@@ -59,6 +59,7 @@ from src.autopilot_core.measurement_guards import (
     NON_QUALITY_DISPOSITIONS,
 )
 from src.classifiers.role_taxonomy import VALID_TRINITY_ROLES
+from src.classifiers.subdecision_taxonomy import derive_sub_decision
 from src.roles import Role
 
 from .reward_provenance import reward_journal_provenance
@@ -420,6 +421,23 @@ def _assigned_role_from_entry(entry: Optional[ProgressEntry]) -> Optional[str]:
         return None
     candidate = raw.strip().lower()
     return candidate if candidate in VALID_TRINITY_ROLES else None
+
+
+def _sub_decision_from_entry(
+    action: Optional[str],
+    action_type: Optional[str],
+    entry: Optional[ProgressEntry] = None,
+) -> Optional[str]:
+    """Derive canonical `sub_decision` for an episodic write from entry + action.
+
+    Uses `derive_sub_decision`, which validates any explicit `data["sub_decision"]`
+    without laundering foreign values and otherwise applies the exact same
+    token-map + escalation-action-type rules as `backfill_sub_decision.py`.
+    Returns None for non-sub-decision events (preserving NULL polarity).
+    """
+    data = getattr(entry, "data", None) if entry is not None else None
+    ctx = data if isinstance(data, Mapping) else None
+    return derive_sub_decision(action, action_type, context=ctx)
 
 
 def _baseline_quality_by_role(priors: dict | None = None) -> Dict[str, float]:
@@ -2019,7 +2037,20 @@ class QScorer:
                     memory_id, reward, self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
-                self._merge_update_metadata(memory_id, routing_decision, task_outcome)
+                routing = (
+                    routing_decision.data.get("routing", [])
+                    if isinstance(routing_decision.data, dict)
+                    else []
+                )
+                action = ",".join(routing) if isinstance(routing, list) else str(routing)
+                self._merge_update_metadata(
+                    memory_id,
+                    routing_decision,
+                    task_outcome,
+                    sub_decision=_sub_decision_from_entry(
+                        action, "routing", routing_decision
+                    ),
+                )
                 self.logger.log_memory_update(memory_id, old_q, new_q, reward, task_id)
                 result["memories_updated"] = 1
         else:
@@ -2044,6 +2075,9 @@ class QScorer:
                 # Store new memory
                 routing = routing_decision.data.get("routing", [])
                 action = ",".join(routing) if isinstance(routing, list) else str(routing)
+                sub_decision = _sub_decision_from_entry(
+                    action, "routing", routing_decision
+                )
 
                 if self._q_td_write_enabled:
                     existing_id = self._find_existing_memory(
@@ -2059,7 +2093,10 @@ class QScorer:
                                 temporal_decay_rate=self.config.temporal_decay_rate,
                             )
                             self._merge_update_metadata(
-                                existing_id, routing_decision, task_outcome,
+                                existing_id,
+                                routing_decision,
+                                task_outcome,
+                                sub_decision=sub_decision,
                             )
                             self.logger.log_memory_update(
                                 existing_id, old_q, new_q, reward, task_id,
@@ -2124,6 +2161,7 @@ class QScorer:
                     # the last hop of classifier -> progress JSONL -> episodic
                     # store; without it the column was NULL on every row.
                     assigned_role=_assigned_role_from_entry(routing_decision),
+                    sub_decision=sub_decision,
                     context=record.to_context(),
                     outcome=outcome_from_reward(reward),
                     initial_q=initial_q,
@@ -2146,16 +2184,17 @@ class QScorer:
         memory_id: str,
         routing_decision: Optional[ProgressEntry],
         task_outcome: Optional[ProgressEntry],
+        *,
+        sub_decision: Optional[str] = None,
     ) -> bool:
-        """Carry `assigned_role` and `work` onto a row taken by the UPDATE path.
+        """Carry `assigned_role`, `sub_decision`, and `work` onto a row taken by the UPDATE path.
 
-        `store()` is the only site that ever wrote these two fields, and every
+        `store()` is the only site that ever wrote these fields, and every
         update branch (pre-linked `memory_id`, and the ORCHESTRATOR_Q_TD_WRITE
         find-or-update branch) returns before reaching it. Since the update
-        branch fires ~11x more often than create, both fields were effectively
-        never populated: 0 / 59,337 rows carried `assigned_role`, 0 carried a
-        top-level `work` key. The values were available on the very entries
-        already passed in — they were computed and then dropped.
+        branch fires ~11x more often than create, these fields were effectively
+        never populated on updated rows. The values were available on the very
+        entries already passed in — they were computed and then dropped.
 
         The payload is built ONCE here via `build_work_payload` (the single
         producer) and merged by the store without re-sanitizing, so the policy
@@ -2177,10 +2216,19 @@ class QScorer:
             merge = getattr(self.store, "merge_row_metadata", None)
             if merge is None:
                 return False
-            return bool(merge(memory_id, assigned_role=role, work=work))
+            return bool(
+                merge(
+                    memory_id,
+                    assigned_role=role,
+                    work=work,
+                    sub_decision=sub_decision,
+                )
+            )
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(
-                "assigned_role/work merge skipped for memory %s: %s", memory_id, exc,
+                "assigned_role/sub_decision/work merge skipped for memory %s: %s",
+                memory_id,
+                exc,
             )
             return False
 
@@ -2240,6 +2288,9 @@ class QScorer:
         result = {"memories_updated": 0, "memories_created": 0}
 
         memory_id = escalation.memory_id
+        esc_data = escalation.data if isinstance(escalation.data, dict) else {}
+        esc_action = f"escalate:{esc_data.get('from_tier')}->{esc_data.get('to_tier')}"
+        sub_decision = _sub_decision_from_entry(esc_action, "escalation", escalation)
 
         if memory_id:
             # Update existing memory
@@ -2250,9 +2301,15 @@ class QScorer:
                     memory_id, reward, self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
-                # Escalation rows carry no `work` payload; the tri-role is the
-                # only field store() wrote that the update path dropped.
-                self._merge_update_metadata(memory_id, routing_decision, None)
+                # Escalation rows carry no `work` payload; the tri-role and
+                # sub-decision are the metadata fields store() wrote that the
+                # update path dropped.
+                self._merge_update_metadata(
+                    memory_id,
+                    routing_decision,
+                    None,
+                    sub_decision=sub_decision,
+                )
                 self.logger.log_memory_update(memory_id, old_q, new_q, reward, task_id)
                 result["memories_updated"] = 1
         else:
@@ -2269,7 +2326,7 @@ class QScorer:
             embedding = self.embedder.embed_failure_context(
                 failure_context, side=embedding_side
             )
-            action = f"escalate:{escalation.data.get('from_tier')}->{escalation.data.get('to_tier')}"
+            action = esc_action
 
             # Same append-only defect the routing path had: the sole production
             # emitter never populates memory_id, so this branch blind-appended a
@@ -2291,7 +2348,12 @@ class QScorer:
                             existing_id, reward, self.config.learning_rate,
                             temporal_decay_rate=self.config.temporal_decay_rate,
                         )
-                        self._merge_update_metadata(existing_id, routing_decision, None)
+                        self._merge_update_metadata(
+                            existing_id,
+                            routing_decision,
+                            None,
+                            sub_decision=sub_decision,
+                        )
                         self.logger.log_memory_update(
                             existing_id, old_q, new_q, reward, task_id,
                         )
@@ -2330,6 +2392,7 @@ class QScorer:
                 action_type="escalation",
                 model_id=_model_id_for_action(action),
                 assigned_role=_assigned_role_from_entry(routing_decision),
+                sub_decision=sub_decision,
                 context=record.to_context(),
                 outcome=outcome_from_reward(reward),
                 initial_q=initial_q,
@@ -2435,6 +2498,8 @@ class QScorer:
             normalized(task_type),
             normalized(action),
         )
+        sub_decision = derive_sub_decision(action, action_type, context=context)
+
         updated = False
         for mem in similar:
             memory_context = mem.context if isinstance(mem.context, dict) else {}
@@ -2449,6 +2514,17 @@ class QScorer:
                     mem.id, reward, self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
+                if sub_decision is not None:
+                    merge = getattr(self.store, "merge_row_metadata", None)
+                    if merge is not None:
+                        try:
+                            merge(mem.id, sub_decision=sub_decision)
+                        except Exception as exc:  # pragma: no cover - defensive
+                            logger.warning(
+                                "sub_decision merge skipped for memory %s: %s",
+                                mem.id,
+                                exc,
+                            )
                 self.logger.log(
                     ProgressEntry(
                         event_type=EventType.Q_VALUE_UPDATED,
@@ -2515,6 +2591,7 @@ class QScorer:
                 action=action,
                 action_type=action_type,
                 model_id=_model_id_for_action(action),
+                sub_decision=sub_decision,
                 context=record.to_context(),
                 outcome=outcome_from_reward(reward),
                 initial_q=initial_q,

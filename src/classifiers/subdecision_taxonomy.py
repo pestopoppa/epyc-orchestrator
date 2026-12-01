@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 from enum import Enum
+from typing import Any, Mapping
 
 
 class OrchestrationSubDecision(str, Enum):
@@ -85,3 +86,105 @@ def normalise_subdecision(value: str | None) -> str | None:
     if candidate in VALID_SUBDECISIONS:
         return candidate
     return None
+
+
+# Substring rules shared between live writers and `scripts/memory/backfill_sub_decision.py`.
+# Order matters — first match wins, and DELEGATE wins over SPAWN because "delegate"
+# implies both the spawn decision AND the routing decision (in practice an EPYC action
+# like "delegate:worker_general" encodes both).
+DELEGATE_TOKENS = (
+    "delegate",
+    "subagent_spawn",
+    "child_kani_spawn",
+    "redel_delegate",
+)
+SPAWN_TOKENS = (
+    "spawn",
+)
+AGGREGATE_TOKENS = (
+    "aggregate",
+    "merge_results",
+    "consolidate",
+    "wait_complete",
+    "child_return",
+    "subagent_return",
+)
+STOP_TOKENS = (
+    "terminate",
+    "stop_iteration",
+    "repl_done",
+    "final_answer",
+    "round_complete",
+)
+COMMUNICATE_TOKENS = (
+    "tool_response",
+    "inter_agent_msg",
+    "delegate_message",
+    "communicate",
+)
+
+# The "escalation" action_type captures parent-asking-architect events.
+# Maps to SPAWN unless the action string also names a specific delegation.
+ESCALATION_ACTION_TYPE = "escalation"
+
+
+def classify_sub_decision(
+    action: str | None,
+    action_type: str | None,
+) -> str | None:
+    """Return one of OrchestrationSubDecision.* or None.
+
+    None means "this event is not a labelled sub-decision". Do NOT change this
+    to a sentinel string — the column's polarity treats NULL as absence, not
+    as a default.
+    """
+    text = " ".join(filter(None, [action, action_type])).lower()
+    if not text:
+        return None
+    for tok in DELEGATE_TOKENS:
+        if tok in text:
+            return OrchestrationSubDecision.DELEGATE.value
+    for tok in AGGREGATE_TOKENS:
+        if tok in text:
+            return OrchestrationSubDecision.AGGREGATE.value
+    for tok in STOP_TOKENS:
+        if tok in text:
+            return OrchestrationSubDecision.STOP.value
+    for tok in COMMUNICATE_TOKENS:
+        if tok in text:
+            return OrchestrationSubDecision.COMMUNICATE.value
+    for tok in SPAWN_TOKENS:
+        if tok in text:
+            return OrchestrationSubDecision.SPAWN.value
+    if action_type and action_type.strip().lower() == ESCALATION_ACTION_TYPE:
+        return OrchestrationSubDecision.SPAWN.value
+    return None
+
+
+def derive_sub_decision(
+    action: str | None,
+    action_type: str | None,
+    *,
+    explicit: object = None,
+    context: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Derive canonical `sub_decision` for a live episodic write.
+
+    1. Explicit `explicit` or `context["sub_decision"]` (when non-None and
+       non-blank): validated via `normalise_subdecision()` without laundering
+       unrecognised values (returns None for invalid strings/non-strings).
+    2. Otherwise delegates to `classify_sub_decision(action, action_type)`,
+       matching `scripts/memory/backfill_sub_decision.py` 100%.
+    """
+    raw = explicit
+    if raw is None and isinstance(context, Mapping):
+        raw = context.get("sub_decision")
+    if raw is not None:
+        if isinstance(raw, OrchestrationSubDecision):
+            return raw.value
+        if isinstance(raw, str):
+            if raw.strip():
+                return normalise_subdecision(raw)
+        else:
+            return None
+    return classify_sub_decision(action, action_type)

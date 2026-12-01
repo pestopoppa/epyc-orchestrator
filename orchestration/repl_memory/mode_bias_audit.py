@@ -23,6 +23,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
+from src.classifiers.subdecision_taxonomy import derive_sub_decision
+
 from .episodic_store import EpisodicStore
 from .memory_record import build_memory_record
 from .q_scorer import ScoringConfig
@@ -362,6 +364,10 @@ def evaluate_episodic_specificity(
                             context=rec.to_context(),
                             outcome="success",
                             initial_q=ep.correct_memory_q,
+                            sub_decision=derive_sub_decision(
+                                ep.correct_memory_action,
+                                "routing",
+                            ),
                         )
                     elif arm_name == "swapped":
                         rec = build_memory_record(
@@ -377,6 +383,10 @@ def evaluate_episodic_specificity(
                             context=rec.to_context(),
                             outcome="success",
                             initial_q=ep.partner_memory_q,
+                            sub_decision=derive_sub_decision(
+                                ep.partner_memory_action,
+                                "routing",
+                            ),
                         )
                     retriever = TwoPhaseRetriever(
                         store=store,

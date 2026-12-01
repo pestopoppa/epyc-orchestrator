@@ -17,12 +17,10 @@ from __future__ import annotations
 import glob
 import json
 import logging
-import os
 import re
 import shlex
 import subprocess
 import time
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -46,10 +44,12 @@ except ImportError:
 try:
     from orchestration.repl_memory.episodic_store import EpisodicStore
     from orchestration.repl_memory.embedder import TaskEmbedder
+    from src.classifiers.subdecision_taxonomy import derive_sub_decision
     MEMORY_AVAILABLE = True
 except ImportError:
     EpisodicStore = None
     TaskEmbedder = None
+    derive_sub_decision = None
     MEMORY_AVAILABLE = False
 
 
@@ -538,7 +538,7 @@ class ProcedureRegistry:
 
         # Log to episodic memory if enabled
         if self._enable_memory:
-            self._log_to_memory(procedure, result, kwargs)
+            self._log_to_memory(procedure, result, resolved_inputs)
 
         return result
 
@@ -580,13 +580,19 @@ class ProcedureRegistry:
             }
 
             # Store to memory
+            action_name = f"procedure:{procedure.id}"
             self._episodic_store.store(
                 embedding=embedding,
-                action=f"procedure:{procedure.id}",
+                action=action_name,
                 action_type="procedure_execution",
                 context=context,
                 outcome=outcome,
                 initial_q=initial_q,
+                sub_decision=(
+                    derive_sub_decision(action_name, "procedure_execution")
+                    if derive_sub_decision is not None
+                    else None
+                ),
             )
         except Exception as e:
             logger.warning("Failed to log procedure to memory: %s", e)

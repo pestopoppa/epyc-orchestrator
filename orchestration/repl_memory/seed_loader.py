@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from orchestration.repl_memory.embedder import TaskEmbedder
 from orchestration.repl_memory.episodic_store import EpisodicStore
 from orchestration.repl_memory.memory_record import record_from_legacy_context
+from src.classifiers.subdecision_taxonomy import derive_sub_decision
 
 logger = logging.getLogger(__name__)
 
@@ -511,6 +512,11 @@ def seed_memory(force: bool = False, init: bool = False) -> dict:
                 context=record.to_context(),
                 outcome=seed.get("outcome", "success"),
                 initial_q=seed["initial_q"],
+                sub_decision=derive_sub_decision(
+                    action,
+                    action_type,
+                    context=context if isinstance(context, dict) else None,
+                ),
             )
 
             stats["loaded"] += 1

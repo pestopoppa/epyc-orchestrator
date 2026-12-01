@@ -29,6 +29,7 @@ from src.classifiers.subdecision_taxonomy import (
     DEFAULT_SUBDECISION,
     OrchestrationSubDecision,
     VALID_SUBDECISIONS,
+    derive_sub_decision,
     normalise_subdecision,
     subdecision_labelling_enabled,
 )
@@ -310,3 +311,30 @@ class TestBackfillScript:
     def test_backfill_missing_db_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             backfill(tmp_path / "does_not_exist.db", dry_run=False)
+
+
+class TestDeriveSubDecision:
+    def test_explicit_enum_and_string_validated(self):
+        assert derive_sub_decision("frontdoor", "routing", explicit=OrchestrationSubDecision.DELEGATE) == "delegate"
+        assert derive_sub_decision("frontdoor", "routing", explicit="  STOP ") == "stop"
+
+    def test_invalid_explicit_not_laundered(self):
+        assert derive_sub_decision("delegate:worker", "routing", explicit="frontdoor") is None
+        assert derive_sub_decision("delegate:worker", "routing", explicit=7) is None
+
+    def test_context_sub_decision_used_when_present(self):
+        assert derive_sub_decision("frontdoor", "routing", context={"sub_decision": "communicate"}) == "communicate"
+        assert derive_sub_decision("frontdoor", "routing", context={"sub_decision": "unknown"}) is None
+
+    def test_falls_back_to_classify_sub_decision(self):
+        cases = [
+            ("frontdoor", "routing"),
+            ("delegate:worker_general", "routing"),
+            ("escalate:frontdoor->architect_general", "escalation"),
+            ("aggregate:children", "routing"),
+            ("repl_done", "routing"),
+            ("tool_response:llm_query", "routing"),
+            ("spawn:tier1", "routing"),
+        ]
+        for action, action_type in cases:
+            assert derive_sub_decision(action, action_type) == classify_sub_decision(action, action_type)

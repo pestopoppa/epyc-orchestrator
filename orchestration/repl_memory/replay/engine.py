@@ -13,16 +13,16 @@ import logging
 import shutil
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from src.classifiers.subdecision_taxonomy import derive_sub_decision
 from src.llm_primitives.stat_tests import expected_calibration_error as _stat_ece
 
 from ..episodic_store import EpisodicStore
-from ..progress_logger import EventType
 from ..q_scorer import QScorer, ScoringConfig
 from ..retriever import RetrievalConfig, TwoPhaseRetriever
 from .metrics import ReplayMetrics
@@ -353,6 +353,10 @@ class ReplayEngine:
                 context=record.to_context(),
                 outcome=trajectory.outcome,
                 initial_q=q_value,
+                sub_decision=derive_sub_decision(
+                    trajectory.routing_decision,
+                    "routing",
+                ),
             )
 
         return ReplayStepResult(
@@ -533,7 +537,7 @@ class ReplayEngine:
 
 def _make_fake_outcome(outcome: str):
     """Create a minimal fake ProgressEntry for reward computation."""
-    from ..progress_logger import ProgressEntry, EventType
+    from ..progress_logger import EventType, ProgressEntry
     evt = EventType.TASK_COMPLETED if outcome != "failure" else EventType.TASK_FAILED
     return ProgressEntry(
         event_type=evt,

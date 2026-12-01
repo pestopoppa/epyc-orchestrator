@@ -41,80 +41,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from src.classifiers.subdecision_taxonomy import OrchestrationSubDecision  # noqa: E402
-
-# Substring rules. Order matters — first match wins, and DELEGATE wins over
-# SPAWN because "delegate" implies both the spawn decision AND the routing
-# decision (the survey treats them as separate, but in practice an EPYC
-# action like "delegate:worker_general" encodes both).
-DELEGATE_TOKENS = (
-    "delegate",
-    "subagent_spawn",
-    "child_kani_spawn",
-    "redel_delegate",
-)
-SPAWN_TOKENS = (
-    "spawn",
-)
-AGGREGATE_TOKENS = (
-    "aggregate",
-    "merge_results",
-    "consolidate",
-    "wait_complete",
-    "child_return",
-    "subagent_return",
-)
-STOP_TOKENS = (
-    "terminate",
-    "stop_iteration",
-    "repl_done",
-    "final_answer",
-    "round_complete",
-)
-COMMUNICATE_TOKENS = (
-    "tool_response",
-    "inter_agent_msg",
-    "delegate_message",
-    "communicate",
+from src.classifiers.subdecision_taxonomy import (  # noqa: E402
+    AGGREGATE_TOKENS,
+    COMMUNICATE_TOKENS,
+    DELEGATE_TOKENS,
+    ESCALATION_ACTION_TYPE,
+    SPAWN_TOKENS,
+    STOP_TOKENS,
+    OrchestrationSubDecision,
+    classify_sub_decision,
 )
 
-# The "escalation" action_type was added by an earlier handoff to capture
-# parent-asking-architect events. It maps to SPAWN unless the action string
-# also names a specific child (which would push it to DELEGATE above).
-ESCALATION_ACTION_TYPE = "escalation"
-
-
-def classify_sub_decision(
-    action: str | None,
-    action_type: str | None,
-) -> str | None:
-    """Return one of OrchestrationSubDecision.* or None.
-
-    None means "this event is not a labelled sub-decision". Do NOT change this
-    to a sentinel string — the column's polarity treats NULL as absence, not
-    as a default.
-    """
-    text = " ".join(filter(None, [action, action_type])).lower()
-    if not text:
-        return None
-    for tok in DELEGATE_TOKENS:
-        if tok in text:
-            return OrchestrationSubDecision.DELEGATE.value
-    for tok in AGGREGATE_TOKENS:
-        if tok in text:
-            return OrchestrationSubDecision.AGGREGATE.value
-    for tok in STOP_TOKENS:
-        if tok in text:
-            return OrchestrationSubDecision.STOP.value
-    for tok in COMMUNICATE_TOKENS:
-        if tok in text:
-            return OrchestrationSubDecision.COMMUNICATE.value
-    for tok in SPAWN_TOKENS:
-        if tok in text:
-            return OrchestrationSubDecision.SPAWN.value
-    if action_type and action_type.strip().lower() == ESCALATION_ACTION_TYPE:
-        return OrchestrationSubDecision.SPAWN.value
-    return None
+__all__ = [
+    "AGGREGATE_TOKENS",
+    "COMMUNICATE_TOKENS",
+    "DELEGATE_TOKENS",
+    "ESCALATION_ACTION_TYPE",
+    "SPAWN_TOKENS",
+    "STOP_TOKENS",
+    "OrchestrationSubDecision",
+    "backfill",
+    "classify_sub_decision",
+    "main",
+]
 
 
 def backfill(db_path: Path, dry_run: bool) -> dict[str, int]:
