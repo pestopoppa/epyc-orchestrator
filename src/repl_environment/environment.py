@@ -187,6 +187,7 @@ class REPLEnvironment(
         # Structured mode for React-style execution
         structured_mode: bool = False,
         tool_context: dict[str, Any] | None = None,
+        effect_wal: Any | None = None,
     ):
         """Initialize the REPL environment.
 
@@ -215,6 +216,14 @@ class REPLEnvironment(
         self.script_registry = script_registry
         self.role = role or "worker_general"  # Default to restricted role
         self.tool_context = tool_context or {}
+        self._effect_wal = effect_wal
+        if (
+            effect_wal is not None
+            and self.tool_registry is not None
+            and hasattr(self.tool_registry, "attach_effect_wal")
+            and getattr(self.tool_registry, "effect_wal", None) is None
+        ):
+            self.tool_registry.attach_effect_wal(effect_wal)
 
         # A timed-out REPL request may leave its worker thread running. Keep
         # this environment terminal so its late mutations cannot be executed
@@ -255,6 +264,8 @@ class REPLEnvironment(
         self._session_read_artifacts: dict[str, tuple[str, int, int, int, int]] = {}
         self._last_spill_summary: str | None = None  # Rolling summary across spills
         self._tool_invocations = 0  # Count of TOOL()/CALL() invocations
+        self._cell_tool_call_counts: dict[str, int] = {}
+        self._active_counted_tool: str | None = None
         # Request-local invocation records (SimpleNamespace with tool_name,
         # elapsed_ms, success, chain_id, caller_type, result) captured at the
         # single _invoke_tool chokepoint (context.py), in call order. This is the
@@ -668,6 +679,24 @@ class REPLEnvironment(
                 f"Tool-call budget exceeded: more than {cap} tool calls in one snippet "
                 f"(at {name}); split the work across turns or batch it."
             )
+        from src.repl_environment import codemode_guards as _cm_guards
+
+        if _cm_guards.enabled():
+            if getattr(self, "_active_counted_tool", None) == name:
+                return
+            per_tool_cap = _cm_guards.resolve_per_tool_call_cap(getattr(self, "config", None))
+            lock = getattr(self, "_state_lock", None)
+            if lock is not None:
+                with lock:
+                    counts = getattr(self, "_cell_tool_call_counts", None)
+                    if counts is None:
+                        counts = self._cell_tool_call_counts = {}
+                    _cm_guards.check_and_increment_tool_call(counts, name, per_tool_cap)
+            else:
+                counts = getattr(self, "_cell_tool_call_counts", None)
+                if counts is None:
+                    counts = self._cell_tool_call_counts = {}
+                _cm_guards.check_and_increment_tool_call(counts, name, per_tool_cap)
 
     def _count_tool_calls(self, globals_dict: dict) -> None:
         """Wrap REPL-exposed bound-method tools so each call is charged to the snippet.
@@ -686,7 +715,12 @@ class REPLEnvironment(
                 @_ft.wraps(f)
                 def counted(*a, **kw):
                     self._charge_tool_call(k)
-                    return f(*a, **kw)
+                    prev = getattr(self, "_active_counted_tool", None)
+                    self._active_counted_tool = k
+                    try:
+                        return f(*a, **kw)
+                    finally:
+                        self._active_counted_tool = prev
                 return counted
 
             globals_dict[key] = _make(key, fn)
@@ -1256,6 +1290,16 @@ class REPLEnvironment(
         parts.append(footer)
         return "\n".join(parts)
 
+    def _finalize_cell_output(self, output: str, error: str | None = None) -> str:
+        """Apply codemode_guards middle truncation when enabled; otherwise legacy _spill_output."""
+        from src.repl_environment import codemode_guards as _cm_guards
+
+        if _cm_guards.enabled():
+            truncated, did_truncate = _cm_guards.truncate_cell_output(output, config=self.config)
+            if did_truncate:
+                return truncated
+        return self._spill_output(output, error=error)
+
     # ------------------------------------------------------------------
     # Tool-hint injection for failed code that looks like a tool call
     # ------------------------------------------------------------------
@@ -1648,7 +1692,7 @@ class REPLEnvironment(
                     observation, _ = bound_egress_channel("tool_output", observation)
                 else:
                     # Spill large output to file with summary
-                    observation = self._spill_output(observation)
+                    observation = self._finalize_cell_output(observation)
 
                 # S3a: Append contextual suggestions (feature-gated)
                 _tool_name = tool_calls[0] if tool_calls else ""
@@ -1692,7 +1736,10 @@ class REPLEnvironment(
                 if isinstance(e, REPLTimeout):
                     self.mark_timed_out()
                     return self._timeout_result(start_time)
-                hint = self._tool_hint_if_relevant(code, e)
+                from src.repl_environment.codemode_guards import CodemodeCallLimitError
+
+                error_detail = e.to_dict() if isinstance(e, CodemodeCallLimitError) else None
+                hint = "" if error_detail is not None else self._tool_hint_if_relevant(code, e)
                 err_out = stdout_capture.getvalue()
                 if egress_bounds_enabled():
                     err_out, _ = bound_egress_channel("stdout", err_out)
@@ -1701,6 +1748,7 @@ class REPLEnvironment(
                     is_final=False,
                     error=self._bound_error(_exception_schema.format_exception(e, hint=hint)),
                     elapsed_seconds=time.perf_counter() - start_time,
+                    error_detail=error_detail,
                 )
 
         finally:
@@ -1938,6 +1986,7 @@ class REPLEnvironment(
             self._tool_surface_cap_on = bool(getattr(_tsf(), "tool_surface_cap", False))
             _ts.record_turn(self, self._tool_surface_turn)
         self._snippet_tool_calls = 0
+        self._cell_tool_call_counts = {}
         _hs = getattr(self, "_handle_store", None)
         if _hs is not None:
             _hs.begin_cell()
@@ -2062,7 +2111,7 @@ class REPLEnvironment(
 
                 # Spill large output to file with summary (unless egress bounds already
                 # bounded single-channel output, or combined output exceeds config cap).
-                output = self._spill_output(output)
+                output = self._finalize_cell_output(output)
 
                 if egress_bounds and not stderr_capture.getvalue() and not final_expr_out:
                     output, _ = bound_egress_channel("stdout", output)
@@ -2104,7 +2153,10 @@ class REPLEnvironment(
                 if isinstance(e, REPLTimeout):
                     self.mark_timed_out()
                     return self._timeout_result(start_time)
-                hint = self._tool_hint_if_relevant(code, e)
+                from src.repl_environment.codemode_guards import CodemodeCallLimitError
+
+                error_detail = e.to_dict() if isinstance(e, CodemodeCallLimitError) else None
+                hint = "" if error_detail is not None else self._tool_hint_if_relevant(code, e)
                 err_out = stdout_capture.getvalue()
                 if egress_bounds_enabled():
                     err_out, _ = bound_egress_channel("stdout", err_out)
@@ -2116,6 +2168,7 @@ class REPLEnvironment(
                     is_final=False,
                     error=self._error_text_for_result(_exception_schema.format_exception(e, hint=hint)),
                     elapsed_seconds=time.perf_counter() - start_time,
+                    error_detail=error_detail,
                 )
 
         finally:

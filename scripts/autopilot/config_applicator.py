@@ -115,6 +115,8 @@ HOT_SWAP_FEATURES = {
     # CTE-CFAB-A8 (2026-11-24): digest-catalog / unfold context arms, default off. The flag is read live by features(); the
     # arm itself is selected by ORCHESTRATOR_CONTEXT_ARM, which is an env var and needs an API restart (and context_arm_ab).
     "context_fold_digest",
+    # CODEMODE-GUARDS & CODEMODE-EFFECT (2026-12-01, intake-2789/2790): both default off.
+    "codemode_guards", "codemode_effect_wal",
 }
 
 # Parameters applied via env vars (require API restart)
@@ -167,6 +169,9 @@ ENV_PARAMS["codemode"] = {
     "max_regenerations": "ORCHESTRATOR_REPL_MAX_REGENERATIONS",  # task-wide failed-turn regeneration cap (default 8, 0 disables)
     "turn_memory_n": "ORCHESTRATOR_REPL_TURN_MEMORY",            # turns carried when repl_turn_memory is on (default 4 on a runtime flip)
     "classify_budget": "ORCHESTRATOR_REPL_CLASSIFY_BUDGET",      # classify() items per REPL session (default 2000)
+    "per_tool_call_cap": "ORCHESTRATOR_CODEMODE_PER_TOOL_CALL_CAP",    # per-cell per-tool call cap when codemode_guards is on (default 25)
+    "output_max_chars": "ORCHESTRATOR_CODEMODE_OUTPUT_MAX_CHARS",      # max chars before middle truncation when codemode_guards is on (default 8192)
+    "output_max_tokens": "ORCHESTRATOR_CODEMODE_OUTPUT_MAX_TOKENS",    # max estimated tokens before middle truncation when codemode_guards is on (0 disables)
 }
 ENV_PARAMS["tool_selector"] = {
     "k": "ORCHESTRATOR_TOOL_SELECTOR_K",

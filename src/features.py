@@ -591,6 +591,9 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # the turn satisfied the task before handing back; logs confidence and never
     # gates or mutates response. Default OFF in test and prod; off = 100% byte-identical.
     FeatureSpec("per_turn_self_check_noul", False, False, "PER_TURN_SELF_CHECK_NOUL", "HS-TD-2: observe-only per-turn noul self-check before handing back; logs confidence and never gates or mutates response (default off)", env_on="1", env_off="0"),
+    # CODEMODE-GUARDS (intake-2789) & CODEMODE-EFFECT (intake-2790): both default OFF.
+    FeatureSpec("codemode_guards", False, False, "CODEMODE_GUARDS", "CODEMODE-GUARDS (intake-2789): per-cell per-tool call cap returning structured non-retryable call_limit error and middle (head+tail) truncation of oversized cell output with original char/token count marker (default off)", env_on="1", env_off="0"),
+    FeatureSpec("codemode_effect_wal", False, False, "CODEMODE_EFFECT_WAL", "CODEMODE-EFFECT (intake-2790): durable append-only fsynced WAL written before external tool dispatch and resolved to explicit unknown outcome on resume (default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1195,6 +1198,8 @@ class Features:
     dynamic_queue_backpressure: bool = False  # HS-OD-9: dynamic queue-state backpressure delay from admission-ledger / DAR-LAT-1 (default off)
     predispatch_risk_classifier: bool = False  # HS-TD-1: pre-dispatch typed risk/intent classification over closed sets (default off)
     per_turn_self_check_noul: bool = False  # HS-TD-2: observe-only per-turn noul self-check before handback; never gates (default off)
+    codemode_guards: bool = False  # CODEMODE-GUARDS (intake-2789): per-cell per-tool call cap & middle output truncation (default off)
+    codemode_effect_wal: bool = False  # CODEMODE-EFFECT (intake-2790): durable fsynced WAL before external dispatch & unknown on resume (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

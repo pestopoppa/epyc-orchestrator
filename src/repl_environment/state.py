@@ -781,6 +781,10 @@ class _StateMixin:
                 ", ".join(skipped_user_globals[:10]),
             )
 
+        _wal = getattr(self, "_effect_wal", None)
+        if _wal is None and hasattr(getattr(self, "tool_registry", None), "_resolve_effect_wal"):
+            _wal = self.tool_registry._resolve_effect_wal()
+
         return {
             "version": 1,  # Schema version for future compatibility
             "artifacts": sanitize_artifacts(self.artifacts),
@@ -798,6 +802,7 @@ class _StateMixin:
             "code_log_metrics": self.code_log_metrics(),
             **({"handle_store": self._handle_store.snapshot()} if getattr(self, "_handle_store", None) is not None else {}),
             **({"provisional_answers": list(self._provisional_answers), "provisional_seq": int(getattr(self, "_provisional_seq", 0))} if getattr(self, "_provisional_answers", None) else {}),
+            **({"effect_wal_path": str(_wal.wal_path), "effect_wal_session_id": str(getattr(self, "_session_id", self.task_id))} if _wal is not None else {}),
             "user_globals": user_globals,
             "pickled_globals": pickled_globals,
             "variable_lineage": variable_lineage,
@@ -945,6 +950,27 @@ class _StateMixin:
             "claimed": len(claimed_names),
             "dropped_at_save": list(checkpoint.get("skipped_user_globals", []) or []),
         }
+        _wal = getattr(self, "_effect_wal", None)
+        if _wal is None and hasattr(getattr(self, "tool_registry", None), "_resolve_effect_wal"):
+            _wal = self.tool_registry._resolve_effect_wal()
+        if _wal is None and "effect_wal_path" in checkpoint:
+            from src.registry.effect_wal import ToolEffectWAL, effect_wal_enabled
+
+            if effect_wal_enabled():
+                _wal = ToolEffectWAL(checkpoint["effect_wal_path"])
+                self._effect_wal = _wal
+                if (
+                    getattr(self, "tool_registry", None) is not None
+                    and hasattr(self.tool_registry, "attach_effect_wal")
+                ):
+                    self.tool_registry.attach_effect_wal(_wal)
+        if _wal is not None:
+            _wal_sess = checkpoint.get("effect_wal_session_id")
+            _resolved = _wal.recover_on_resume(session_id=_wal_sess)
+            _unknown = _wal.unknown_calls(session_id=_wal_sess)
+            reconciliation["effect_wal_recovery"] = [r.to_dict() for r in _resolved]
+            reconciliation["effect_wal_unknown"] = [r.to_dict() for r in _unknown]
+            self._effect_wal_recovery = list(_resolved)
         self._restore_reconciliation = reconciliation
 
         if restored_names or unavailable:

@@ -936,6 +936,18 @@ class _ContextMixin:
         # registered as direct REPL functions, not in the tool registry.
         outcome = {"status": "error", "detail": "not_dispatched"}
         try:
+            invoke_ctx = getattr(self, "tool_context", None)
+            _active_wal = getattr(self, "_effect_wal", None)
+            if _active_wal is None and hasattr(self.tool_registry, "_resolve_effect_wal"):
+                _active_wal = self.tool_registry._resolve_effect_wal()
+            if _active_wal is not None:
+                invoke_ctx = dict(invoke_ctx) if isinstance(invoke_ctx, dict) else {}
+                invoke_ctx.setdefault(
+                    "session_id",
+                    str(getattr(self, "_session_id", None) or getattr(self, "task_id", "default")),
+                )
+                if getattr(self, "_active_effect_call_id", None):
+                    invoke_ctx["effect_call_id"] = self._active_effect_call_id
             try:
                 result = self.tool_registry.invoke(
                     tool_name,
@@ -943,13 +955,42 @@ class _ContextMixin:
                     caller_type=caller_type,
                     chain_id=chain_id,
                     chain_index=chain_index,
-                    context=getattr(self, "tool_context", None),
+                    context=invoke_ctx,
                     **kwargs,
                 )
             except ValueError:
                 repl_globals = getattr(self, "_globals", None)
                 if repl_globals and tool_name in repl_globals and callable(repl_globals[tool_name]):
-                    result = repl_globals[tool_name](**kwargs)
+                    if _active_wal is not None:
+                        import uuid as _uuid
+
+                        from src.registry.effect_wal import EffectClass
+
+                        _call_id = str(
+                            (invoke_ctx or {}).get("effect_call_id")
+                            or f"call_{_uuid.uuid4().hex}"
+                        )
+                        _sess = str((invoke_ctx or {}).get("session_id") or "default")
+                        _active_wal.begin_call(
+                            call_id=_call_id,
+                            tool_name=tool_name,
+                            effect_class=EffectClass.EXTERNAL,  # undeclared global => fail closed
+                            args=kwargs,
+                            session_id=_sess,
+                        )
+                        try:
+                            result = repl_globals[tool_name](**kwargs)
+                        except Exception as _exc:
+                            _active_wal.finalize_call(
+                                _call_id,
+                                status="failed",
+                                outcome="failed",
+                                error=str(_exc)[:500],
+                            )
+                            raise
+                        _active_wal.finalize_call(_call_id, status="completed", outcome="completed")
+                    else:
+                        result = repl_globals[tool_name](**kwargs)
                 else:
                     raise
             if prepared is not None:

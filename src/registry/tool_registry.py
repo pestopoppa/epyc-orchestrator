@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -33,6 +34,15 @@ from threading import Lock
 from typing import Any, Callable
 
 import yaml
+
+from src.registry.effect_wal import (
+    EffectClass,
+    ToolEffectWAL,
+    UnknownToolEffectError,
+    classify_effect_class,
+    default_effect_wal_path,
+    effect_wal_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +158,27 @@ class Tool:
     side_effects: list[str] = field(default_factory=list)  # SideEffect values
     destructive: bool = False  # Whether tool modifies state irreversibly
     allowed_callers: list[str] = field(default_factory=lambda: ["direct"])
+    effect_class: EffectClass | str | None = None
+    _explicit_effect_class: EffectClass | str | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        self._explicit_effect_class = self.effect_class
+        self.effect_class = self.resolve_effect_class()
+
+    def resolve_effect_class(self) -> EffectClass:
+        """Derive retry-safety ``EffectClass`` from ``side_effects`` (fail-closed to ``external``)."""
+        return classify_effect_class(
+            self.side_effects,
+            destructive=self.destructive,
+            explicit_effect_class=self._explicit_effect_class,
+        )
+
+    @property
+    def is_retry_safe(self) -> bool:
+        """Return True when tool is ``none`` or ``idempotent``."""
+        return self.resolve_effect_class() in (EffectClass.NONE, EffectClass.IDEMPOTENT)
 
     def validate_args(self, args: dict[str, Any]) -> list[str]:
         """Validate arguments against parameter schema.
@@ -262,7 +293,7 @@ class ToolRegistry:
     Supports both native Python handlers and MCP server backends.
     """
 
-    def __init__(self):
+    def __init__(self, *, effect_wal: ToolEffectWAL | None = None):
         """Initialize an empty tool registry."""
         self._tools: dict[str, Tool] = {}
         self._permissions: dict[str, ToolPermissions] = {}
@@ -282,6 +313,36 @@ class ToolRegistry:
         # Cascading tool policy (used when features().cascading_tool_policy is True)
         self._global_policies: list = []
         self._role_policies: dict[str, list] = {}
+        self._effect_wal: ToolEffectWAL | None = effect_wal
+
+    @property
+    def effect_wal(self) -> ToolEffectWAL | None:
+        """Return the attached ``ToolEffectWAL`` store, if any."""
+        return getattr(self, "_effect_wal", None)
+
+    def attach_effect_wal(self, wal: ToolEffectWAL | None) -> None:
+        """Attach or detach an explicit ``ToolEffectWAL`` store."""
+        self._effect_wal = wal
+
+    def _resolve_effect_wal(self) -> ToolEffectWAL | None:
+        wal = getattr(self, "_effect_wal", None)
+        if wal is not None:
+            return wal
+        if effect_wal_enabled():
+            self._effect_wal = ToolEffectWAL(default_effect_wal_path())
+            return self._effect_wal
+        return None
+
+    def get_effect_class(self, tool_name: str) -> EffectClass:
+        """Return ``EffectClass`` for *tool_name*, failing closed to ``external`` if undeclared."""
+        tool = self._tools.get(tool_name)
+        if tool is None:
+            return EffectClass.EXTERNAL
+        return tool.resolve_effect_class()
+
+    def is_retry_safe(self, tool_name: str) -> bool:
+        """Return True iff *tool_name* is classified ``none`` or ``idempotent``."""
+        return self.get_effect_class(tool_name) in (EffectClass.NONE, EffectClass.IDEMPOTENT)
 
     def register_tool(self, tool: Tool, update: bool = False) -> None:
         """Register a tool in the registry.
@@ -312,6 +373,7 @@ class ToolRegistry:
         destructive: bool = False,
         allowed_callers: list[str] | None = None,
         update: bool = True,
+        effect_class: EffectClass | str | None = None,
     ) -> Callable[[Callable], Callable]:
         """Decorator to register a function as a tool handler.
 
@@ -351,6 +413,7 @@ class ToolRegistry:
                 side_effects=list(side_effects or []),
                 destructive=destructive,
                 allowed_callers=list(allowed_callers or ["direct"]),
+                effect_class=effect_class,
             )
             self.register_tool(tool, update=update)
             return func
@@ -607,7 +670,55 @@ class ToolRegistry:
                 metadata={"tool_name": tool_name, "args": kwargs},
             )
 
-        # Execute
+        # Execute (with optional CODEMODE-EFFECT write-ahead log before dispatch)
+        wal = self._resolve_effect_wal()
+        wal_call_id: str | None = None
+        eff_class = self.get_effect_class(tool_name)
+        if wal is not None:
+            ctx_map = context if isinstance(context, dict) else {}
+            raw_call_id = ctx_map.get("effect_call_id") or ctx_map.get("idempotency_key")
+            wal_call_id = str(raw_call_id) if raw_call_id else f"call_{uuid.uuid4().hex}"
+            wal_session_id = str(ctx_map.get("session_id") or role)
+            try:
+                wal.begin_call(
+                    call_id=wal_call_id,
+                    tool_name=tool_name,
+                    effect_class=eff_class,
+                    args=kwargs,
+                    session_id=wal_session_id,
+                )
+            except UnknownToolEffectError as exc:
+                elapsed = (time.perf_counter() - start) * 1000
+                self._record_invocation(
+                    ToolInvocation(
+                        tool_name=tool_name,
+                        args=kwargs,
+                        role=role,
+                        success=False,
+                        result=None,
+                        error=str(exc),
+                        elapsed_ms=elapsed,
+                        caller_type=caller_type,
+                        chain_id=chain_id,
+                        chain_index=chain_index,
+                    )
+                )
+                if use_structured:
+                    return ToolOutput(
+                        ok=False,
+                        status="unknown",
+                        output=str(exc),
+                        side_effects_declared=tool.side_effects,
+                        metadata={
+                            "elapsed_ms": elapsed,
+                            "outcome": "unknown",
+                            "retryable": False,
+                            "call_id": wal_call_id,
+                            "effect_class": eff_class.value,
+                        },
+                    )
+                raise
+
         try:
             if tool.handler is not None:
                 result = tool.handler(**kwargs)
@@ -615,6 +726,9 @@ class ToolRegistry:
                 result = self._invoke_mcp(tool.mcp_server, tool_name, kwargs)
             else:
                 raise RuntimeError(f"Tool '{tool_name}' has no handler")
+
+            if wal is not None and wal_call_id is not None:
+                wal.finalize_call(wal_call_id, status="completed", outcome="completed")
 
             # Redact credentials from string results
             if isinstance(result, str):
@@ -650,6 +764,13 @@ class ToolRegistry:
             return result
 
         except Exception as e:
+            if wal is not None and wal_call_id is not None:
+                wal.finalize_call(
+                    wal_call_id,
+                    status="failed",
+                    outcome="failed",
+                    error=str(e)[:500],
+                )
             elapsed = (time.perf_counter() - start) * 1000
 
             self._record_invocation(
@@ -984,6 +1105,7 @@ def load_from_yaml(
                 side_effects=side_effects,
                 destructive=tool_spec.get("destructive", False),
                 allowed_callers=allowed_callers,
+                effect_class=tool_spec.get("effect_class"),
             )
 
             registry.register_tool(tool)

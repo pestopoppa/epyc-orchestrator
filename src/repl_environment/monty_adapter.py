@@ -1270,6 +1270,7 @@ class MontyREPLAdapter:
         hs = getattr(p, "_handle_store", None)
         p._in_execute = True
         p._snippet_tool_calls = 0
+        p._cell_tool_call_counts = {}
         if hs is not None:
             hs.begin_cell()
         cell = self._cell = _Cell()
@@ -1376,14 +1377,23 @@ class MontyREPLAdapter:
                 return ExecutionResult(output=p._bundle_cap_output(stdout), is_final=True,
                                        final_answer=self._final[0], elapsed_seconds=time.perf_counter() - start)
             if error is not None:
+                from src.repl_environment.codemode_guards import parse_call_limit_error_detail
+
+                error_detail = None
+                if error.startswith("CodemodeCallLimitError: "):
+                    error_detail = parse_call_limit_error_detail(
+                        "CodemodeCallLimitError",
+                        error.split(": ", 1)[1],
+                    )
                 return ExecutionResult(output=p._bundle_cap_output(stdout), is_final=False,
                                        error=p._error_text_for_result(error),
-                                       elapsed_seconds=time.perf_counter() - start)
+                                       elapsed_seconds=time.perf_counter() - start,
+                                       error_detail=error_detail)
             from src.repl_environment.redaction import redact_if_enabled
 
             out = redact_if_enabled(out)
             out = p._bundle_cap_output(out)
-            out = p._spill_output(out)
+            out = getattr(p, "_finalize_cell_output", p._spill_output)(out)
             return ExecutionResult(output=out, is_final=False, elapsed_seconds=time.perf_counter() - start)
         finally:
             p._in_execute = False

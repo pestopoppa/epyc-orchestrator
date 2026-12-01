@@ -337,6 +337,10 @@ class REPLConfig:
     structured_mode: bool = False
     # D-i: opt-in auto-rendering of a cell's final expression value (default False).
     opt_in_final_expr_render: bool = False
+    # CODEMODE-GUARDS (intake-2789): optional overrides (None => env/default).
+    codemode_per_tool_call_cap: int | None = None
+    codemode_output_max_chars: int | None = None
+    codemode_output_max_tokens: int | None = None
     allowed_builtins: frozenset[str] = field(
         default_factory=lambda: frozenset(
             {
@@ -418,3 +422,4 @@ class ExecutionResult:
     final_answer: str | None = None
     error: str | None = None
     elapsed_seconds: float = 0.0
+    error_detail: dict[str, Any] | None = None

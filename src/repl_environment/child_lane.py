@@ -1290,18 +1290,23 @@ def execute_in_lane(env: Any, code: str, start_time: float):
         hint = env._tool_hint_if_relevant(code, None)
         return ExecutionResult(output="", is_final=False, error=f"SyntaxError: {done.get('emsg')}{hint}", elapsed_seconds=elapsed)
     if status == "error":
-        hint = env._tool_hint_if_relevant(code, None)
-        text = exception_schema.format_exception(done.get("etype") or "Exception", done.get("emsg") or "", _origin(done), hint)
+        from src.repl_environment.codemode_guards import parse_call_limit_error_detail
+
+        etype, emsg = done.get("etype") or "Exception", done.get("emsg") or ""
+        error_detail = parse_call_limit_error_detail(etype, emsg)
+        hint = "" if error_detail is not None else env._tool_hint_if_relevant(code, None)
+        text = exception_schema.format_exception(etype, emsg, _origin(done), hint)
         return ExecutionResult(
             output=env._bundle_cap_output(stdout), is_final=False,
             error=env._error_text_for_result(text), elapsed_seconds=elapsed,
+            error_detail=error_detail,
         )
     output = stdout
     if stderr:
         output += "\n[STDERR]\n" + stderr
     output = redact_if_enabled(output)
     output = env._bundle_cap_output(output)
-    output = env._spill_output(output)
+    output = getattr(env, "_finalize_cell_output", env._spill_output)(output)
     return ExecutionResult(output=output, is_final=False, elapsed_seconds=elapsed)
 
 
@@ -1328,15 +1333,25 @@ def execute_structured_in_lane(env: Any, code: str, start_time: float, tool_call
             hint = env._tool_hint_if_relevant(code, None)
             return ExecutionResult(output="", is_final=False, error=f"SyntaxError: {done.get('emsg')}{hint}", elapsed_seconds=elapsed)
         if status == "error":
-            hint = env._tool_hint_if_relevant(code, None)
-            text = exception_schema.format_exception(done.get("etype") or "Exception", done.get("emsg") or "", _origin(done), hint)
-            return ExecutionResult(output=env._bundle_cap_output(stdout), is_final=False, error=text, elapsed_seconds=elapsed)
+            from src.repl_environment.codemode_guards import parse_call_limit_error_detail
+
+            etype, emsg = done.get("etype") or "Exception", done.get("emsg") or ""
+            error_detail = parse_call_limit_error_detail(etype, emsg)
+            hint = "" if error_detail is not None else env._tool_hint_if_relevant(code, None)
+            text = exception_schema.format_exception(etype, emsg, _origin(done), hint)
+            return ExecutionResult(
+                output=env._bundle_cap_output(stdout),
+                is_final=False,
+                error=text,
+                elapsed_seconds=elapsed,
+                error_detail=error_detail,
+            )
         output = stdout
         if stderr:
             output += "\n[STDERR]\n" + stderr
         output = redact_if_enabled(output)
         observation = f"Observation: {output.strip()}" if output else "Observation: [No output]"
-        observation = env._spill_output(observation)
+        observation = getattr(env, "_finalize_cell_output", env._spill_output)(observation)
         tool_name = tool_calls[0] if tool_calls else ""
         observation = env._maybe_append_suggestions(tool_name, observation)
         return ExecutionResult(output=observation, is_final=False, elapsed_seconds=elapsed)

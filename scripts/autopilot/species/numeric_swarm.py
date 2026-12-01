@@ -98,6 +98,9 @@ SURFACES: dict[str, list[ParamSpec]] = {
         ParamSpec("codemode.max_regenerations", 2, 16, "int"),
         # Meaningful only while repl_turn_memory is on (the same convention as repl.worker_call_budget_cap).
         ParamSpec("codemode.turn_memory_n", 1, 8, "int"),
+        # Meaningful only while codemode_guards is on (intake-2789).
+        ParamSpec("codemode.per_tool_call_cap", 3, 100, "int"),
+        ParamSpec("codemode.output_max_chars", 512, 32768, "int"),
     ],
     "tool_selector_picker": [
         # Meaningful only while tool_selector (+ repl_embedding_pool) is on. Recall-sensitive: watch the picker's
