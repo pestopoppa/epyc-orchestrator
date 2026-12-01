@@ -628,6 +628,42 @@ class _ContextMixin:
             _tool_obj = getattr(self.tool_registry, "_tools", {}).get(tool_name) \
                 if isinstance(getattr(self.tool_registry, "_tools", None), dict) else None
             if _tool_obj is not None and self._tool_budget_bucket(_tool_obj) == "write":
+                _se_journal = getattr(self, "_side_effect_journal", None)
+                if _se_journal is not None:
+                    from src.features import features as _get_features
+
+                    if _get_features().side_effect_journal:
+                        from src.session.side_effect_journal import (
+                            ReconciliationPolicy,
+                            compute_idempotency_key,
+                            hash_normalized_args,
+                        )
+
+                        _sess_id = str(
+                            getattr(self, "session_id", None)
+                            or getattr(self, "task_id", None)
+                            or "default"
+                        )
+                        _scope = str(getattr(self, "_side_effect_scope_key", "") or "")
+                        _args_hash = hash_normalized_args(kwargs)
+                        _idemp = compute_idempotency_key(
+                            _sess_id, tool_name, _args_hash, scope_key=_scope
+                        )
+                        _exec_res = _se_journal.execute_action(
+                            session_id=_sess_id,
+                            tool=tool_name,
+                            args=kwargs,
+                            fn=lambda: self._dispatch_tool(tool_name, **kwargs),
+                            idempotency_key=_idemp,
+                            reconciliation_policy=ReconciliationPolicy.REQUIRE_EXPLICIT_RESOLUTION,
+                        )
+                        if _exec_res.deduplicated:
+                            from src.repl_environment.write_dedupe import MESSAGE as _DEDUPE_MSG
+
+                            _result = _DEDUPE_MSG.format(name=tool_name)
+                        else:
+                            _result = _exec_res.result
+                        return _result
                 from src.repl_environment.write_dedupe import guarded_call, _sha
 
                 _res = guarded_call(

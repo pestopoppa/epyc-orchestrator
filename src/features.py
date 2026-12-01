@@ -549,6 +549,9 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # MEM-DSWAP-BIAS-AUDIT-1 (2026-12-01): MemT eval_v2.py dswap/dzero (warn_mode_bias)
     # memory-specificity audit hook in MemRL replay diagnostics. Default OFF in test and prod.
     FeatureSpec("memrl_dswap_bias_audit", False, False, "MEMRL_DSWAP_BIAS_AUDIT", "MEM-DSWAP-BIAS-AUDIT-1: emit MemT eval_v2.py dswap/dzero (warn_mode_bias) specificity diagnostics in MemRL replay suites (default off)", env_on="1", env_off="0"),
+    # D-g (2026-12-01): durable per-action external side-effect journal + crash-recovery gate.
+    # Default OFF in test and prod; off = unchanged legacy execution/resume behavior.
+    FeatureSpec("side_effect_journal", False, False, "SIDE_EFFECT_JOURNAL", "D-g: durable WAL journal + crash-recovery reconciliation gate for external/mutating side effects (default off)"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
@@ -1140,6 +1143,7 @@ class Features:
     tool_picker_crc_calibration: bool = False  # HARNESS-ATIF-SAFE-CRC-1: TRACE CRC k(alpha) calibration for tool_picker (default off)
     kpf_exact_agents_bypass: bool = False  # KPF-TOKENCAKE-OFFLOAD-1: RebaseKV §7.1 EXACT_AGENTS bypass + Prop 3 logit-margin telemetry (default off)
     memrl_dswap_bias_audit: bool = False  # MEM-DSWAP-BIAS-AUDIT-1: MemT dswap/dzero (warn_mode_bias) MemRL specificity audit hook (default off)
+    side_effect_journal: bool = False  # D-g: durable WAL journal + crash-recovery reconciliation gate for external/mutating side effects (default off)
 
     # Debug/Development
     mock_mode: bool = True  # Default to mock mode for safety

@@ -33,6 +33,7 @@ from src.session.models import (
     ConversationSemanticState,
     Finding,
     FindingSource,
+    ResumeContext,
     Session,
     SessionConversationSummary,
     SessionMessage,
@@ -41,6 +42,7 @@ from src.session.models import (
 )
 from src.session.lease import SessionLeaseManager, check_fence
 from src.session.protocol import BaseSessionStore, WhereFilter
+from src.session.side_effect_journal import SideEffectJournal
 
 logger = logging.getLogger(__name__)
 MAX_CONVERSATION_MESSAGES = 200
@@ -313,6 +315,8 @@ class SQLiteSessionStore(BaseSessionStore):
         # Cross-process ownership (D-f): uvicorn runs several worker processes,
         # so session ownership lives in the shared database, not in a mutex.
         self.leases = SessionLeaseManager(self.db_path)
+        # Durable uncertain external side-effect journal (D-g).
+        self.side_effects = SideEffectJournal(self.db_path)
 
         # Load or create embeddings array. A refused file (dimension mismatch /
         # unreadable) is KEPT UNTOUCHED and the store opens with embeddings
@@ -2496,8 +2500,27 @@ class SQLiteSessionStore(BaseSessionStore):
         return cache.cache_result(file_path, result, track_in_session=True)
 
     # =========================================================================
-    # Lifecycle
+    # Resume & Lifecycle
     # =========================================================================
+
+    def build_resume_context(self, session_id: str) -> ResumeContext | None:
+        """Build resume context and surface any pending uncertain side effects (D-g)."""
+        context = super().build_resume_context(session_id)
+        if context is None:
+            return None
+        from src.features import features
+
+        if features().side_effect_journal:
+            gate = self.side_effects.resume_gate(session_id)
+            if not gate.allowed:
+                for entry in gate.uncertain_actions:
+                    context.warnings.append(
+                        f"Uncertain external side effect pending reconciliation: "
+                        f"action_id={entry.action_id} tool={entry.tool} "
+                        f"policy={entry.reconciliation_policy.value}"
+                    )
+                context.context_summary = context.format_for_injection()
+        return context
 
     def close(self) -> None:
         """Close the store and flush embeddings to disk."""

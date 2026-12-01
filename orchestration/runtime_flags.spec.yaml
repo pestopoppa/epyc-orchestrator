@@ -183,6 +183,7 @@ flags:
   session_scratchpad: baseline
   session_token_budget: baseline
   shepherd_edit_confinement: baseline
+  side_effect_journal: baseline
   side_effect_tracking: baseline
   skill_injection_scan: baseline
   skillbank: baseline
