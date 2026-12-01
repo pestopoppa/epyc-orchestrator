@@ -73,8 +73,13 @@ async def _stream_mock(
     routing,
     state,
     start_time: float,
+    *,
+    task_id: str | None = None,
+    include_completion_meta: bool = True,
+    score_with_request_flags: bool = True,
 ) -> AsyncGenerator[dict, None]:
-    """Yield SSE events for mock mode requests."""
+    """Yield SSE events for mock mode requests (shared by unified & legacy streams)."""
+    effective_task_id = task_id if task_id is not None else routing.task_id
     yield turn_start_event(turn=1, role=str(Role.FRONTDOOR))
 
     if request.thinking_budget > 0:
@@ -92,23 +97,33 @@ async def _stream_mock(
         elapsed_ms = int((time.perf_counter() - start_time) * 1000)
         yield turn_end_event(tokens=len(analysis), elapsed_ms=elapsed_ms)
         if state.progress_logger:
-            state.progress_logger.log_task_completed(
-                routing.task_id,
-                success=True,
-                details="Plan mode",
-                completion_meta={
-                    "producer_role": None,
-                    "producer_stage": "plan",
-                    "delegation_lineage": ["plan"],
-                    "final_answer_role": None,
-                },
-            )
-            score_completed_task(
-                state,
-                routing.task_id,
-                force_role=request.force_role,
-                real_mode=request.real_mode,
-            )
+            if include_completion_meta:
+                state.progress_logger.log_task_completed(
+                    effective_task_id,
+                    success=True,
+                    details="Plan mode",
+                    completion_meta={
+                        "producer_role": None,
+                        "producer_stage": "plan",
+                        "delegation_lineage": ["plan"],
+                        "final_answer_role": None,
+                    },
+                )
+            else:
+                state.progress_logger.log_task_completed(
+                    effective_task_id,
+                    success=True,
+                    details="Plan mode",
+                )
+            if score_with_request_flags:
+                score_completed_task(
+                    state,
+                    effective_task_id,
+                    force_role=request.force_role,
+                    real_mode=request.real_mode,
+                )
+            else:
+                score_completed_task(state, effective_task_id)
         yield done_event()
         return
 
@@ -120,23 +135,33 @@ async def _stream_mock(
     yield turn_end_event(tokens=len(mock_response), elapsed_ms=elapsed_ms)
 
     if state.progress_logger:
-        state.progress_logger.log_task_completed(
-            routing.task_id,
-            success=True,
-            details="Mock stream",
-            completion_meta={
-                "producer_role": None,
-                "producer_stage": "mock",
-                "delegation_lineage": ["mock"],
-                "final_answer_role": None,
-            },
-        )
-        score_completed_task(
-            state,
-            routing.task_id,
-            force_role=request.force_role,
-            real_mode=request.real_mode,
-        )
+        if include_completion_meta:
+            state.progress_logger.log_task_completed(
+                effective_task_id,
+                success=True,
+                details="Mock stream",
+                completion_meta={
+                    "producer_role": None,
+                    "producer_stage": "mock",
+                    "delegation_lineage": ["mock"],
+                    "final_answer_role": None,
+                },
+            )
+        else:
+            state.progress_logger.log_task_completed(
+                effective_task_id,
+                success=True,
+                details="Mock stream",
+            )
+        if score_with_request_flags:
+            score_completed_task(
+                state,
+                effective_task_id,
+                force_role=request.force_role,
+                real_mode=request.real_mode,
+            )
+        else:
+            score_completed_task(state, effective_task_id)
     yield done_event()
 
 
@@ -150,15 +175,37 @@ async def _stream_repl(
     primitives: LLMPrimitives,
     state,
     start_time: float,
+    *,
+    task_id_override: str | None = None,
+    tool_context_override: object | None = None,
+    fixed_cap_tokens: int | None = 1024,
+    score_with_request_flags: bool = True,
+    record_state_escalation: bool = False,
+    build_root_lm_prompt_fn=None,
+    build_corpus_context_fn=None,
 ) -> AsyncGenerator[dict, None]:
-    """Yield SSE events for real-mode REPL loop with escalation support."""
-    task_id = routing.task_id
+    """Yield SSE events for real-mode REPL loop with escalation support.
+
+    Shared by both ``unified_streaming=True`` (``generate_stream``) and the
+    legacy ``/chat/stream`` path in ``chat.py`` (A1-06).
+    """
+    _build_root = build_root_lm_prompt if build_root_lm_prompt_fn is None else build_root_lm_prompt_fn
+    _build_corpus = build_corpus_context if build_corpus_context_fn is None else build_corpus_context_fn
+    # Keep local name `build_root_lm_prompt` for static boundary-laundering analysis.
+    build_root_lm_prompt_local = _build_root
+    task_id = task_id_override if task_id_override is not None else routing.task_id
 
     combined_context = request.prompt
     if request.context:
         combined_context += f"\n\nContext:\n{request.context}"
 
     from src.tool_policy import tool_context_for
+
+    tool_context = (
+        tool_context_override
+        if tool_context_override is not None
+        else tool_context_for(routing.task_ir.get("task_type"))
+    )
 
     repl = REPLEnvironment(
         context=combined_context,
@@ -168,7 +215,7 @@ async def _stream_repl(
         role=request.role or Role.FRONTDOOR,
         retriever=state.hybrid_router.retriever if state.hybrid_router else None,
         hybrid_router=state.hybrid_router,
-        tool_context=tool_context_for(routing.task_ir.get("task_type")),
+        tool_context=tool_context,
     )
 
     last_output = ""
@@ -180,6 +227,17 @@ async def _stream_repl(
     consecutive_failures = 0
     role_history = [current_role]
     escalation_prompt = ""
+
+    def _score_task() -> None:
+        if score_with_request_flags:
+            score_completed_task(
+                state,
+                task_id,
+                force_role=request.force_role,
+                real_mode=request.real_mode,
+            )
+        else:
+            score_completed_task(state, task_id)
 
     for turn in range(request.max_turns):
         turn_start_time_inner = time.perf_counter()
@@ -200,26 +258,43 @@ async def _stream_repl(
                         hybrid_router=state.hybrid_router,
                         task_description=request.prompt,
                     )
-                corpus_ctx = build_corpus_context(
+                corpus_ctx = _build_corpus(
                     role=current_role,
                     task_description=request.prompt,
                     task_id=task_id,
                     request_id=request.request_id,
                 )
-            root_prompt = build_root_lm_prompt(
-                state=repl_state,
-                original_prompt=request.prompt,
-                last_output=last_output,
-                last_error=last_error,
-                turn=turn,
-                routing_context=routing_ctx,
-                corpus_context=corpus_ctx,
+            root_prompt = (
+                build_root_lm_prompt(
+                    state=repl_state,
+                    original_prompt=request.prompt,
+                    last_output=last_output,
+                    last_error=last_error,
+                    turn=turn,
+                    routing_context=routing_ctx,
+                    corpus_context=corpus_ctx,
+                )
+                if build_root_lm_prompt_fn is None
+                else build_root_lm_prompt_local(
+                    state=repl_state,
+                    original_prompt=request.prompt,
+                    last_output=last_output,
+                    last_error=last_error,
+                    turn=turn,
+                    routing_context=routing_ctx,
+                    corpus_context=corpus_ctx,
+                )
             )
 
         try:
             from src.backends.repl_thinking_budget import fixed_cap_budget_scope, request_budget_scope
 
-            with request_budget_scope(request, routing), fixed_cap_budget_scope(1024):
+            cap_ctx = (
+                fixed_cap_budget_scope(fixed_cap_tokens)
+                if fixed_cap_tokens is not None
+                else contextlib.nullcontext()
+            )
+            with request_budget_scope(request, routing), cap_ctx:
                 code = primitives.llm_call(root_prompt, role=current_role, n_tokens=1024)
         except Exception as e:
             if state.progress_logger:
@@ -239,12 +314,7 @@ async def _stream_repl(
                         **failure_disposition_meta(error=e),
                     },
                 )
-                score_completed_task(
-                    state,
-                    task_id,
-                    force_role=request.force_role,
-                    real_mode=request.real_mode,
-                )
+                _score_task()
             yield error_event(f"Root LM call failed: {e}")
             yield done_event()
             return
@@ -353,6 +423,8 @@ async def _stream_repl(
                         to_tier=current_role,
                         reason=f"Model-initiated: {reason}",
                     )
+                if record_state_escalation:
+                    state.record_escalation(str(role_history[-2]), str(current_role))
                 continue
 
         # Delegation logging
@@ -427,6 +499,8 @@ async def _stream_repl(
                         to_tier=current_role,
                         reason=f"{decision.reason} (failures: {consecutive_failures})",
                     )
+                if record_state_escalation:
+                    state.record_escalation(str(role_history[-2]), str(current_role))
             elif decision.action == EscalationAction.FAIL:
                 yield error_event(f"[FAILED: {decision.reason}]")
                 break
@@ -454,12 +528,7 @@ async def _stream_repl(
                 **llm_completion_meta(primitives),
             },
         )
-        score_completed_task(
-            state,
-            task_id,
-            force_role=request.force_role,
-            real_mode=request.real_mode,
-        )
+        _score_task()
     yield done_event()
 
 

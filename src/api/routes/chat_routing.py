@@ -344,10 +344,3 @@ def _heuristic_role_priors(
     if total > 0:
         priors = {k: v / total for k, v in priors.items()}
     return priors
-
-
-def _select_role_from_prior(priors: dict[str, float]) -> str:
-    """Select the highest-probability role from priors."""
-    if not priors:
-        return "frontdoor"
-    return max(priors.items(), key=lambda kv: kv[1])[0]

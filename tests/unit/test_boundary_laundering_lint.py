@@ -85,7 +85,7 @@ _BUILDER_RE = re.compile(r"^_?build_\w*prompt\w*$")
 # AEI-LAUNDER-FIX-1 flag awareness.
 _FLAG_FN = "delegation_untrusted_data_field"
 _DATA_FIELD_RE = re.compile(r"data_field")  # sanctioned carrier: the untrusted text rides in a data block
-_DATA_FIELD_BUILDERS = {"build_root_lm_prompt", "_build_compact_specialist_prompt"}  # carriers when the flag is on
+_DATA_FIELD_BUILDERS = {"build_root_lm_prompt", "build_root_lm_prompt_local", "_build_compact_specialist_prompt"}  # carriers when the flag is on
 
 
 def _is_flag_call(node: ast.AST) -> bool:
@@ -304,9 +304,6 @@ ALLOWLIST: dict[str, str] = {}
 # Real violations at the time of writing (see report). Reason = the laundering path.
 _M = " Mitigation today: neutralise_control_tokens (CT-12.3c) strips control tokens only; the text still carries instruction authority."
 FLAG_OFF_VIOLATIONS: dict[str, str] = {
-    "src/api/routes/chat.py::chat_stream.generate::llm_call#1": (
-        "root_prompt embeds previous-turn REPL output/error (build_root_lm_prompt last_output/last_error) in the root-LM instruction."
-    ),
     "src/api/routes/chat_pipeline/stream_adapter.py::_stream_repl::llm_call#1": (
         "same path as chat.py: previous-turn REPL output/error interpolated into root_prompt."
     ),

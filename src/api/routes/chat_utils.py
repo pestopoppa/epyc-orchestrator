@@ -61,22 +61,60 @@ async def to_thread_keeping_context(fn: Any, /, *args: Any, **kwargs: Any) -> An
 
 
 # ── Role-specific timeouts (Phase 1b: KV cache bug mitigation) ──────────
-# Sourced from centralized config (src.config.TimeoutsConfig).
+# Sourced lazily from centralized config (src.config.TimeoutsConfig) — A1-14:
+# avoids calling get_config() at module import time while preserving module
+# attribute compatibility via PEP 562 __getattr__.
 from src.config import get_config as _get_config
-
-_timeouts = _get_config().timeouts
-ROLE_TIMEOUTS: dict[str, int] = _timeouts.role_timeouts_dict()
-DEFAULT_TIMEOUT_S: int = _timeouts.default_request
 
 
 def role_timeout_for(role: str) -> int:
-    """Return the current configured timeout for a role.
-
-    ``ROLE_TIMEOUTS`` is retained for compatibility with older importers, but
-    live request routing should read through ``get_config()`` so reset/reload
-    paths see registry/env updates instead of an import-time snapshot.
-    """
+    """Return the current configured timeout for a role via live ``get_config()``."""
     return _get_config().timeouts.for_role(role)
+
+
+def _default_timeout_s() -> int:
+    return _get_config().timeouts.default_request
+
+
+def _three_stage_config() -> dict[str, Any]:
+    chat_cfg = _get_config().chat
+    return {
+        "enabled": True,
+        "threshold_tokens": chat_cfg.summarization_threshold_tokens,
+        "multi_doc_discount": chat_cfg.multi_doc_discount,
+        "stage1_role": Role.FRONTDOOR,
+        "stage2_role": Role.INGEST_LONG_CONTEXT,
+        "compression": {
+            "enabled": chat_cfg.compression_enabled,
+            "min_chars": chat_cfg.compression_min_chars,
+            "target_ratio": chat_cfg.compression_target_ratio,
+            "stage1_context_limit": chat_cfg.stage1_context_limit,
+        },
+    }
+
+
+def _long_context_config() -> dict[str, Any]:
+    chat_cfg = _get_config().chat
+    return {
+        "enabled": chat_cfg.long_context_enabled,
+        "threshold_chars": chat_cfg.long_context_threshold_chars,
+        "max_turns": chat_cfg.long_context_max_turns,
+    }
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy config-backed module constants (A1-14: zero import-time config work)."""
+    if name == "ROLE_TIMEOUTS":
+        return _get_config().timeouts.role_timeouts_dict()
+    if name == "DEFAULT_TIMEOUT_S":
+        return _default_timeout_s()
+    if name in ("THREE_STAGE_CONFIG", "TWO_STAGE_CONFIG"):
+        return _three_stage_config()
+    if name == "QWEN_STOP":
+        return _get_config().llm.qwen_stop_token
+    if name == "LONG_CONTEXT_CONFIG":
+        return _long_context_config()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -96,7 +134,7 @@ class RoutingResult:
     # Input formalization uses a separate generation subprocess without exact
     # prompt-token reporting, so any attempt makes request generation usage unknown.
     formalization_attempted: bool = False
-    timeout_s: int = DEFAULT_TIMEOUT_S
+    timeout_s: int = field(default_factory=_default_timeout_s)
     document_result: PreprocessingResult | None = None
     tool_required: bool = False  # True when task needs tools (file search, computation)
     tool_hint: str | None = None  # Specific tool name if deterministic
@@ -137,35 +175,6 @@ class RoutingResult:
         """Get timeout for a specific role (used during escalation)."""
         return role_timeout_for(role)
 
-
-# Three-stage summarization configuration — values sourced from centralized config
-_chat_cfg = _get_config().chat
-THREE_STAGE_CONFIG = {
-    "enabled": True,
-    "threshold_tokens": _chat_cfg.summarization_threshold_tokens,
-    "multi_doc_discount": _chat_cfg.multi_doc_discount,
-    "stage1_role": Role.FRONTDOOR,
-    "stage2_role": Role.INGEST_LONG_CONTEXT,
-    "compression": {
-        "enabled": _chat_cfg.compression_enabled,
-        "min_chars": _chat_cfg.compression_min_chars,
-        "target_ratio": _chat_cfg.compression_target_ratio,
-        "stage1_context_limit": _chat_cfg.stage1_context_limit,
-    },
-}
-
-# Backwards compatibility alias
-TWO_STAGE_CONFIG = THREE_STAGE_CONFIG
-
-# Qwen chat-template stop token — prevents runaway generation past turn boundary
-QWEN_STOP = _get_config().llm.qwen_stop_token
-
-# Long context exploration configuration
-LONG_CONTEXT_CONFIG = {
-    "enabled": _chat_cfg.long_context_enabled,
-    "threshold_chars": _chat_cfg.long_context_threshold_chars,
-    "max_turns": _chat_cfg.long_context_max_turns,
-}
 
 def _estimate_tokens(text: str) -> int:
     """Estimate token count from text (rough: 4 chars per token)."""

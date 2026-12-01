@@ -23,7 +23,7 @@ def finish_reason_fields(primitives: Any) -> dict[str, Any]:
     """``{"finish_reason", "truncated"}`` for the last call of this context, or ``{}``."""
     from src.features import features
 
-    if not features().chat_finish_reason:
+    if not getattr(features(), "chat_finish_reason", False):
         return {}
     getter = getattr(primitives, "get_last_inference_meta", None)
     meta = getter() if callable(getter) else None

@@ -26,7 +26,6 @@ from src.api.services.memrl import score_completed_task
 from src.api.routes.vision_serving import (
     VISION_ROLES as _LEGACY_VISION_ROLES,
     fallback_vl_port_for_role as _fallback_vl_port_for_role,  # noqa: F401 - test compat
-    stack_prior_vl_ports as _shared_stack_prior_vl_ports,
     vl_port_for_role as _shared_vl_port_for_role,
     vision_roles as _shared_vision_roles,
 )
@@ -39,13 +38,6 @@ _DEFAULT_STACK_PRIORS_PATH = (
 
 log = logging.getLogger(__name__)
 _VISION_ROLES = _LEGACY_VISION_ROLES
-
-
-def _stack_prior_vl_ports(stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH) -> dict[str, int]:
-    ports = _shared_stack_prior_vl_ports(stack_priors_path)
-    if not ports:
-        log.warning("Using fallback VL ports; no live stack-prior VL ports found")
-    return ports
 
 
 def _vision_roles(stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH) -> frozenset[str]:

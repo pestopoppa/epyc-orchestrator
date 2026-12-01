@@ -15,8 +15,8 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
-from typing import Any, TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 import hashlib as _hashlib
 import threading
@@ -569,6 +569,52 @@ def _maybe_dcp_seed_context(
     return base_ctx
 
 
+class SpecialistResult(NamedTuple):
+    """Typed result of ``_run_specialist_loop`` (unpacks positionally as the legacy 8-tuple)."""
+
+    report: str
+    tool_invocations: int
+    tools_called: list[str]
+    tool_timings: list[dict]
+    timed_out: bool
+    report_rescued: bool
+    inference_metadata: dict[str, Any]
+    repl_turn_errors: list[dict]
+
+
+@dataclass
+class _DelegationRun:
+    """Mutable state and accumulators for one multi-loop architect delegation run (A1-20)."""
+
+    question: str
+    context: str
+    primitives: "LLMPrimitives"
+    state: "Any"
+    architect_role: str
+    max_loops: int
+    force_response_on_cap: bool
+    toon_context: str
+    tool_registry: "Any | None"
+    interaction: "Any"
+    stats: dict
+    tool_context: dict | None = None
+    reports: list[str] = field(default_factory=list)
+    full_reports: list[str] = field(default_factory=list)
+    previous_brief_keys: set[str] = field(default_factory=set)
+    delegate_history: list[str] = field(default_factory=list)
+    total_tools: int = 0
+    all_tools_called: list[str] = field(default_factory=list)
+
+    def finalize_tool_stats(self, loops: int) -> None:
+        self.stats["loops"] = loops
+        self.stats["tools_used"] = max(
+            self.total_tools,
+            len(self.all_tools_called),
+            len(self.stats.get("tool_timings", [])),
+        )
+        self.stats["tools_called"] = self.all_tools_called
+
+
 @closes_lanes
 def _run_specialist_loop(
     question: str,
@@ -580,7 +626,7 @@ def _run_specialist_loop(
     tool_registry: "Any | None",
     time_budget_s: float | None = None,
     tool_context: dict | None = None,
-) -> tuple[str, int, list[str], list[dict], bool, bool, dict[str, Any], list[dict]]:
+) -> SpecialistResult:
     """Run specialist delegation execution loop (Phase B).
 
     Returns:
@@ -967,10 +1013,16 @@ def _run_specialist_loop(
             marker in err_text
             for marker in ("timeout", "timed out", "deadline", "lock timeout", "cancel")
         )
-        return report, 0, tools_called, phase_tool_timings, timed_out, report_rescued, infer_meta_last, repl_turn_errors
+        return SpecialistResult(
+            report, 0, tools_called, phase_tool_timings, timed_out,
+            report_rescued, infer_meta_last, repl_turn_errors,
+        )
     except Exception as e:
         report = f"[Delegation failed (unexpected): {e}]"
-        return report, 0, tools_called, phase_tool_timings, timed_out, report_rescued, infer_meta_last, repl_turn_errors
+        return SpecialistResult(
+            report, 0, tools_called, phase_tool_timings, timed_out,
+            report_rescued, infer_meta_last, repl_turn_errors,
+        )
     finally:
         if _dcp_seed_telemetry:
             _dcp_seed_telemetry["reactive_search_read_calls"] = (
@@ -987,7 +1039,7 @@ def _run_specialist_loop(
                 }
             )
 
-    return (
+    return SpecialistResult(
         report,
         deleg_repl._tool_invocations,
         tools_called,
@@ -1099,15 +1151,29 @@ def _architect_delegated_answer(
     stats["effective_max_loops"] = effective_max_loops
     stats["reentrant_depth"] = depth
 
+    run = _DelegationRun(
+        question=question,
+        context=context,
+        primitives=primitives,
+        state=state,
+        architect_role=architect_role,
+        max_loops=effective_max_loops,
+        force_response_on_cap=force_response_on_cap,
+        toon_context=toon_context,
+        tool_registry=tool_registry,
+        interaction=interaction,
+        stats=stats,
+        tool_context=tool_context,
+        reports=reports,
+        previous_brief_keys=previous_brief_keys,
+        delegate_history=delegate_history,
+        total_tools=total_tools,
+        all_tools_called=all_tools_called,
+    )
+
     _delegation_local.depth = depth + 1
     try:
-        answer, result_stats = _architect_delegated_answer_inner(
-            question, context, primitives, state, architect_role,
-            effective_max_loops, force_response_on_cap, toon_context,
-            tool_registry, reports, previous_brief_keys, delegate_history,
-            total_tools, all_tools_called, stats, interaction,
-            tool_context=tool_context,
-        )
+        answer, result_stats = _architect_delegated_answer_inner(run)
         interaction.complete()
         return answer, result_stats
     except Exception:
@@ -1117,30 +1183,29 @@ def _architect_delegated_answer(
         _delegation_local.depth = depth
 
 
-def _architect_delegated_answer_inner(
-    question: str,
-    context: str,
-    primitives: "LLMPrimitives",
-    state: "Any",
-    architect_role: str,
-    max_loops: int,
-    force_response_on_cap: bool,
-    toon_context: str,
-    tool_registry: "Any | None",
-    reports: list[str],
-    previous_brief_keys: set[str],
-    delegate_history: list[str],
-    total_tools: int,
-    all_tools_called: list[str],
-    stats: dict,
-    interaction: "Any",
-    tool_context: dict | None = None,
-) -> tuple[str, dict]:
-    """Inner loop extracted to keep try/finally clean in the outer function."""
+def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
+    """Inner delegation loop operating on a ``_DelegationRun`` state object (A1-20)."""
     from src.prompt_builders import (
         build_architect_investigate_prompt,
         build_architect_synthesis_prompt,
     )
+    question = run.question
+    context = run.context
+    primitives = run.primitives
+    architect_role = run.architect_role
+    max_loops = run.max_loops
+    force_response_on_cap = run.force_response_on_cap
+    toon_context = run.toon_context
+    tool_registry = run.tool_registry
+    reports = run.reports
+    previous_brief_keys = run.previous_brief_keys
+    delegate_history = run.delegate_history
+    all_tools_called = run.all_tools_called
+    stats = run.stats
+    interaction = run.interaction
+    tool_context = run.tool_context
+    full_reports = run.full_reports
+
     cfg = _delegation_config()
     cumulative_delegate_tokens = 0
     orchestration_started = time.perf_counter()
@@ -1153,10 +1218,6 @@ def _architect_delegated_answer_inner(
     _is_coding_task = any(s in _q_lower for s in _coding_budget_signals)
     total_budget_s = cfg.total_max_seconds * 2.0 if _is_coding_task else cfg.total_max_seconds
     stats.setdefault("report_handles", [])
-    # User-facing counterpart of `reports`: `reports` may hold compact
-    # handle+summary text for the architect loop prompt, but every return that
-    # hands a specialist report to the user must use the full report (DCP-13).
-    full_reports: list[str] = []
 
     for loop in range(max_loops + 1):  # +1 for initial decision
         total_elapsed_s = time.perf_counter() - orchestration_started
@@ -1191,7 +1252,7 @@ def _architect_delegated_answer_inner(
             phase_a_failure_reason = None
         else:
             arch_response, computation_turns, arch_tools, phase_a_failure_reason = decision_result
-        total_tools += arch_tools
+        run.total_tools += arch_tools
 
         if arch_response is None:
             # Early error return
@@ -1252,13 +1313,7 @@ def _architect_delegated_answer_inner(
             # the specialist's document IS the final answer
             if answer.lower().strip().startswith("approved") and stats["specialist_output"]:
                 answer = stats["specialist_output"]
-            stats["loops"] = loop
-            stats["tools_used"] = max(
-                total_tools,
-                len(all_tools_called),
-                len(stats.get("tool_timings", [])),
-            )
-            stats["tools_called"] = all_tools_called
+            run.finalize_tool_stats(loop)
             return answer, stats
 
         # ── Last-loop guard: skip specialist, go to forced synthesis ──
@@ -1382,7 +1437,7 @@ def _architect_delegated_answer_inner(
                     time_budget_s=specialist_budget_s,
                     tool_context=tool_context,
                 )
-            total_tools += deleg_tools
+            run.total_tools += deleg_tools
             all_tools_called.extend(deleg_tools_called)
             full_report = report
             # Rescued reports are returned in full, so skip the (discarded)
@@ -1482,23 +1537,11 @@ def _architect_delegated_answer_inner(
         # return it directly to avoid an expensive architect synthesis hop.
         if report_rescued:
             stats["break_reason"] = "specialist_report"
-            stats["loops"] = loop + 1
-            stats["tools_used"] = max(
-                total_tools,
-                len(all_tools_called),
-                len(stats.get("tool_timings", [])),
-            )
-            stats["tools_called"] = all_tools_called
+            run.finalize_tool_stats(loop + 1)
             return final_report, stats
 
     # ── Cap reached ──
-    stats["loops"] = max_loops
-    stats["tools_used"] = max(
-        total_tools,
-        len(all_tools_called),
-        len(stats.get("tool_timings", [])),
-    )
-    stats["tools_called"] = all_tools_called
+    run.finalize_tool_stats(max_loops)
 
     if force_response_on_cap:
         stats["cap_reached"] = True

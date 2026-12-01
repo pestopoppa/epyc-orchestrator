@@ -354,24 +354,17 @@ async def _execute_repl(
         )
 
 
-@closes_lanes
-async def _execute_repl_body(
+def _build_repl_context(
     request: ChatRequest,
     routing: RoutingResult,
     primitives: LLMPrimitives,
     state,
-    start_time: float,
     initial_role,
     session_lease: HeldSessionLease | None,
-) -> ChatResponse:
-    """Body of :func:`_execute_repl`; ``session_lease`` is None when unleased."""
+):
+    """Phase 1: build context/bundle/document and initialize the REPL environment."""
     task_id = routing.task_id
-    routing_strategy = routing.routing_strategy
-    formalization_applied = routing.formalization_applied
 
-    # INF-78 OAB-7: a request-carried context bundle becomes the REPL variable `context`;
-    # the ROOT prompt carries the caller's prompt plus the bundle's index only. The
-    # ChatRequest validator already refused a malformed bundle (422).
     context_bundle = None
     root_prompt = request.prompt
     if getattr(request, "context_bundle", None) is not None:
@@ -383,44 +376,32 @@ async def _execute_repl_body(
             pull_budget_bytes=request.context_pull_budget_bytes,
             search_enabled=bool(getattr(request, "context_search", False)),
         )
-        # CT-12.3c: the bundle index carries caller-supplied file names/labels.
         root_prompt = (
             f"{request.prompt}\n\n{neutralise_control_tokens(context_bundle.render_root_block())}"
         )
 
-    # Create REPL environment — use DocumentREPLEnvironment when document
-    # preprocessing produced structured results (sections, figures, etc.)
     combined_context = root_prompt
     if request.context:
         combined_context += f"\n\nContext:\n{request.context}"
 
-    # Inject SkillBank skill context if available (SkillRL §3.2)
     if routing.skill_context:
-        # Neutralised at the site (idempotent: downstream builder/helpers passes are no-ops
-        # on already-escaped text), so safety does not depend on their ordering.
         combined_context = (
             f"{neutralise_control_tokens(routing.skill_context)}\n\n{combined_context}"
         )
 
-    # Cascading tool policy (WS-3: deny web for reasoning domains)
     from src.tool_policy import tool_context_for
 
     _tool_context = tool_context_for(routing.task_ir.get("task_type"))
 
     if routing.document_result and routing.document_result.document_result:
-        from src.repl_document import DocumentREPLEnvironment, DocumentContext
+        from src.repl_document import DocumentContext, DocumentREPLEnvironment
+        from src.services.document_preprocessor import format_injection_flag_note
 
         doc_result = routing.document_result.document_result
         doc_context = DocumentContext.from_document_result(doc_result)
-
-        # Use searchable text as REPL context, prepend the user's question
-        doc_text = doc_result.to_searchable_text()
-        # Scan-flagged body: show the flag to the model as a marked note ("" when clean).
-        from src.services.document_preprocessor import format_injection_flag_note
-
         doc_text = (
             format_injection_flag_note(getattr(routing.document_result, "injection_flags", None))
-            + doc_text
+            + doc_result.to_searchable_text()
         )
         combined_context = f"Question: {request.prompt}\n\n{doc_text}"
 
@@ -456,35 +437,34 @@ async def _execute_repl_body(
             hybrid_router=state.hybrid_router,
             tool_context=_tool_context,
         )
+
     if session_lease is not None and session_lease.lease is not None:
-        # D-RI-CONTAIN-T2: a contained child lane revalidates THIS request's lease (fencing token,
-        # release, expiry) while a cell runs and is killed if it is lost.
         repl._lane_lease_validator = session_lease.validator()
-    # D-RI-MONTY-LANE: opt-in Monty execution lane (monty_repl, default OFF; fails open to CPython).
+
     from src.repl_environment.environment import install_monty_lane
 
     install_monty_lane(repl)
-    # An explicitly enabled observer owns only a private registry copy.  Unsupported
-    # registry variants leave coverage unknown and preserve the original registry.
-    _tool_validation_observer = None
+
+    tool_validation_observer = None
     if os.environ.get("ORCHESTRATOR_TOOL_VALIDATION_OBSERVER", "").strip() == "1":
         try:
-            from src.graph import tool_validation_observer, trajectory_artifact
+            from src.graph import tool_validation_observer as _tvo
+            from src.graph import trajectory_artifact
 
             if trajectory_artifact.enabled():
-                _tool_validation_observer = tool_validation_observer.attach(repl)
+                tool_validation_observer = _tvo.attach(repl)
         except Exception:
             log.debug("tool validation observer unavailable", exc_info=True)
 
-    # Include failed two-stage attempts that subsequently fall through to the graph.
-    _episode_usage_baseline = None
+    episode_usage_baseline = None
     from src.features import features as _episode_features
 
-    if _episode_features().context_arm_ab:
+    if getattr(_episode_features(), "context_arm_ab", False):
         from src.graph import episode_usage, trajectory_artifact
 
         if trajectory_artifact.enabled():
-            _episode_usage_baseline = episode_usage.begin(primitives, repl, task_id)
+            episode_usage_baseline = episode_usage.begin(primitives, repl, task_id)
+
     if context_bundle is not None:
         repl.attach_context_bundle(context_bundle)
         log.info(
@@ -496,15 +476,34 @@ async def _execute_repl_body(
             extra=task_extra(task_id=task_id, stage="execute", mode="repl_context_bundle"),
         )
 
-    # Phase 3: cross-request globals restore (opt-in via session_id).
+    return (
+        repl,
+        root_prompt,
+        combined_context,
+        context_bundle,
+        tool_validation_observer,
+        episode_usage_baseline,
+    )
+
+
+def _restore_session_globals(
+    request: ChatRequest,
+    routing: RoutingResult,
+    repl,
+    state,
+    session_lease: HeldSessionLease | None,
+):
+    """Phase 2: bind session and restore checkpointed REPL globals if leased."""
+    task_id = routing.task_id
     session_id = getattr(request, "session_id", None)
-    if session_id:  # TOC-WRITER-HOOKS-1: bind task -> harness session (no-op with the flag off)
+    if session_id:
         try:
             from src.graph import trajectory_artifact
 
             trajectory_artifact.bind_session(task_id, session_id)
         except Exception:
             pass
+
     session_store = state.session_store if hasattr(state, "session_store") else None
     session_persistence: dict[str, object] = {
         "session_id": session_id,
@@ -530,36 +529,31 @@ async def _execute_repl_body(
     if session_lease is not None:
         session_persistence["lease_token"] = session_lease.token
         if session_lease.error:
-            # Another live owner kept the session past the wait budget. Neither
-            # restore (its checkpoint is about to be superseded) nor save (the
-            # write would be refused) is honest, so the turn runs stateless and
-            # says so.
             lease_blocked = True
             session_persistence["lease_error"] = session_lease.error
             session_persistence["restore_error"] = "session_lease_unavailable"
             session_persistence["save_error"] = "session_lease_unavailable"
-    _dc1_pre_checkpoint: Checkpoint | None = None
-    _dc1_pre_exploration_count: int = 0
+
+    dc1_pre_checkpoint: Checkpoint | None = None
+    dc1_pre_exploration_count: int = 0
     if session_id and session_store and not lease_blocked:
+        from src.features import features as _episode_features
+
         try:
             checkpoint = session_store.get_latest_checkpoint(session_id)
             if checkpoint:
                 session_persistence["restore_found_checkpoint"] = True
-            if checkpoint:
                 restore_payload, protocol_diag = normalize_checkpoint_for_repl_restore(
                     checkpoint.to_dict()
                 )
                 session_persistence["restore_protocol"] = protocol_diag
                 reconciliation = repl.restore(restore_payload) or {}
                 session_persistence["restore_success"] = True
-                if _episode_features().dc1_resume_preamble_telemetry:
-                    _dc1_pre_checkpoint = checkpoint
-                    _dc1_pre_exploration_count = len(
+                if getattr(_episode_features(), "dc1_resume_preamble_telemetry", False):
+                    dc1_pre_checkpoint = checkpoint
+                    dc1_pre_exploration_count = len(
                         getattr(getattr(repl, "_exploration_log", None), "events", []) or []
                     )
-                # Report what ACTUALLY landed in the live namespace, not what the
-                # payload claimed — a name can be dropped at restore (builtin
-                # collision) and the claimed count would never show it.
                 session_persistence["restored_globals"] = len(
                     reconciliation.get("restored", [])
                 )
@@ -587,147 +581,153 @@ async def _execute_repl_body(
                 extra=task_extra(task_id=task_id, stage="execute", mode="repl_restore"),
             )
 
-    # Check for two-stage summarization opportunity (never for a bundle: its REPL is the
-    # point, and two-stage would answer without it)
-    if context_bundle is None and request.real_mode and _should_use_two_stage(
-        prompt=request.prompt,
-        context=request.context,
-    ):
-        try:
-            answer, two_stage_stats = await _run_two_stage_summarization(
-                prompt=request.prompt,
-                context=request.context or "",
-                primitives=primitives,
-                state=state,
-                task_id=task_id,
-            )
-
-            elapsed = time.perf_counter() - start_time
-            state.increment_request(mock_mode=False, turns=2)
-            actual_role_history = [
-                str(role_name)
-                for role_name in two_stage_stats.get("role_history", [])
-                if role_name
-            ]
-            producer_role = str(
-                two_stage_stats.get("producer_role")
-                or (
-                    actual_role_history[-1]
-                    if actual_role_history
-                    else TWO_STAGE_CONFIG["stage1_role"]
-                )
-            )
-            reported_role_history = []
-            for role_name in [str(initial_role), *actual_role_history]:
-                if not reported_role_history or reported_role_history[-1] != role_name:
-                    reported_role_history.append(role_name)
-
-            if state.progress_logger:
-                cache_info = "cache hit" if two_stage_stats.get("cache_hit") else "cache miss"
-                state.progress_logger.log_task_completed(
-                    task_id=task_id,
-                    success=True,
-                    details=f"Two-stage summarization ({cache_info}), {elapsed:.3f}s",
-                    completion_meta={
-                        "producer_role": producer_role,
-                        "delegation_lineage": reported_role_history,
-                        "final_answer_role": producer_role,
-                        **llm_completion_meta(primitives),
-                    },
-                )
-                score_completed_task(
-                    state,
-                    task_id,
-                    force_role=request.force_role,
-                    real_mode=request.real_mode,
-                )
-
-            cache_stats = primitives.get_cache_stats() if primitives._backends else None
-
-            return ChatResponse(
-                answer=answer,
-                turns=2,
-                tokens_used=primitives.total_tokens_generated,
-                elapsed_seconds=elapsed,
-                mock_mode=False,
-                real_mode=True,
-                cache_stats=cache_stats,
-                routed_to=str(initial_role),
-                role_history=reported_role_history,
-                routing_strategy=routing_strategy,
-                mode="repl",
-                tokens_generated=primitives.total_tokens_generated,
-                formalization_applied=formalization_applied,
-                tools_used=0,
-                prompt_eval_ms=primitives.total_prompt_eval_ms,
-                generation_ms=primitives.total_generation_ms,
-                predicted_tps=primitives._last_predicted_tps,
-                http_overhead_ms=primitives.total_http_overhead_ms,
-                skills_retrieved=len(routing.skill_ids) if routing.skill_ids else None,
-                skill_ids=routing.skill_ids,
-            )
-        except Exception as e:
-            logging.warning(f"Two-stage summarization failed: {type(e).__name__}: {e}")
-
-    # Detect long context → use REPL-based exploration strategy
-    context_chars = len(combined_context)
-    use_long_context_exploration = (
-        LONG_CONTEXT_CONFIG["enabled"]
-        and request.real_mode
-        and context_chars > LONG_CONTEXT_CONFIG["threshold_chars"]
+    return (
+        session_id,
+        session_store,
+        session_persistence,
+        lease_blocked,
+        dc1_pre_checkpoint,
+        dc1_pre_exploration_count,
     )
 
-    if use_long_context_exploration:
-        logging.info(
-            f"Long context detected ({context_chars:,} chars). Using REPL exploration strategy."
+
+async def _maybe_two_stage(
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: LLMPrimitives,
+    state,
+    start_time: float,
+    initial_role,
+    context_bundle,
+) -> ChatResponse | None:
+    """Phase 3: short-circuit via two-stage summarization when eligible."""
+    if not (
+        context_bundle is None
+        and request.real_mode
+        and _should_use_two_stage(prompt=request.prompt, context=request.context)
+    ):
+        return None
+    task_id = routing.task_id
+    try:
+        answer, two_stage_stats = await _run_two_stage_summarization(
+            prompt=request.prompt,
+            context=request.context or "",
+            primitives=primitives,
+            state=state,
+            task_id=task_id,
         )
 
-    max_turns = (
-        LONG_CONTEXT_CONFIG["max_turns"] if use_long_context_exploration else request.max_turns
-    )
-    if getattr(request, "task_root", None):
-        # INF-78 OAB-1 / R3: a task_root-scoped agentic caller declares its own turn budget
-        # (up to ChatRequest.MAX_TURNS_SCOPED). Its 35-75k-char prompt always crosses the
-        # long-context threshold, whose 8-turn cap would otherwise silently replace it.
-        max_turns = request.max_turns
+        elapsed = time.perf_counter() - start_time
+        state.increment_request(mock_mode=False, turns=2)
+        actual_role_history = [
+            str(role_name)
+            for role_name in two_stage_stats.get("role_history", [])
+            if role_name
+        ]
+        producer_role = str(
+            two_stage_stats.get("producer_role")
+            or (
+                actual_role_history[-1]
+                if actual_role_history
+                else TWO_STAGE_CONFIG["stage1_role"]
+            )
+        )
+        reported_role_history = []
+        for role_name in [str(initial_role), *actual_role_history]:
+            if not reported_role_history or reported_role_history[-1] != role_name:
+                reported_role_history.append(role_name)
 
-    # ── Run orchestration graph ──────────────────────────────────────
-    # The graph replaces the manual for-loop with typed node transitions.
-    # Bug fixes: escalation_count incremented, failure_graph.record_failure()
-    # called, hypothesis_graph.add_evidence() called.
+        if state.progress_logger:
+            cache_info = "cache hit" if two_stage_stats.get("cache_hit") else "cache miss"
+            state.progress_logger.log_task_completed(
+                task_id=task_id,
+                success=True,
+                details=f"Two-stage summarization ({cache_info}), {elapsed:.3f}s",
+                completion_meta={
+                    "producer_role": producer_role,
+                    "delegation_lineage": reported_role_history,
+                    "final_answer_role": producer_role,
+                    **llm_completion_meta(primitives),
+                },
+            )
+            score_completed_task(
+                state,
+                task_id,
+                force_role=request.force_role,
+                real_mode=request.real_mode,
+            )
 
+        cache_stats = primitives.get_cache_stats() if primitives._backends else None
+
+        return ChatResponse(
+            answer=answer,
+            turns=2,
+            tokens_used=primitives.total_tokens_generated,
+            elapsed_seconds=elapsed,
+            mock_mode=False,
+            real_mode=True,
+            cache_stats=cache_stats,
+            routed_to=str(initial_role),
+            role_history=reported_role_history,
+            routing_strategy=routing.routing_strategy,
+            mode="repl",
+            tokens_generated=primitives.total_tokens_generated,
+            formalization_applied=routing.formalization_applied,
+            tools_used=0,
+            prompt_eval_ms=primitives.total_prompt_eval_ms,
+            generation_ms=primitives.total_generation_ms,
+            predicted_tps=primitives._last_predicted_tps,
+            http_overhead_ms=primitives.total_http_overhead_ms,
+            skills_retrieved=len(routing.skill_ids) if routing.skill_ids else None,
+            skill_ids=routing.skill_ids,
+        )
+    except Exception as e:
+        logging.warning(f"Two-stage summarization failed: {type(e).__name__}: {e}")
+        return None
+
+
+async def _run_graph_with_schema_validation(
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: LLMPrimitives,
+    state,
+    repl,
+    initial_role,
+    root_prompt: str,
+    combined_context: str,
+    max_turns: int,
+    session_id: str | None,
+    session_lease: HeldSessionLease | None,
+    lease_blocked: bool,
+    episode_usage_baseline,
+    tool_validation_observer,
+):
+    """Phase 4: run the orchestration graph with optional FINAL() schema validation/repair."""
+    task_id = routing.task_id
     graph_config = GraphConfig(max_turns=max_turns)
     try:
         graph_config = GraphConfig.from_config()
         graph_config.max_turns = max_turns
     except Exception:
-        pass  # Use defaults if config unavailable
+        pass
 
-    # FINAL() schema validation (Fast-RLM pattern). Inject schema preamble into
-    # the initial REPL context when the feature is enabled AND caller provided
-    # an output_schema. Validation happens after run_task returns below.
     from src.features import features as _get_features
     from src.graph.helpers import (
+        _format_validation_failure_message,
         _render_schema_preamble,
         _validate_final_answer,
-        _format_validation_failure_message,
+        answer_force_at as _answer_force_at,
         select_provisional_answer,
     )
-    _schema = (
-        request.output_schema
-        if _get_features().final_schema_validation
-        else None
-    )
+
+    _schema = request.output_schema if _get_features().final_schema_validation else None
     if _schema:
         _schema_preamble = _render_schema_preamble(_schema)
         combined_context = f"{_schema_preamble}\n\n{combined_context}"
-        # The turn prompt is rebuilt from TaskState.PROMPT every turn
-        # (graph/helpers._execute_turn); TaskState.context is never rendered into
-        # it, so a preamble placed only there never reached the model.
         root_prompt = f"{root_prompt}\n\n{_schema_preamble}"
 
     _cache_affinity_bonus = 0.0
-    if _get_features().cache_affinity_session_stickiness:
+    if getattr(_get_features(), "cache_affinity_session_stickiness", False):
         _router = getattr(state, "hybrid_router", None)
         _meta = getattr(_router, "last_decision_meta", None) if _router is not None else None
         if isinstance(_meta, dict):
@@ -747,10 +747,6 @@ async def _execute_repl_body(
         difficulty_band=routing.difficulty_band,
         cache_affinity_bonus=_cache_affinity_bonus,
     )
-    # UFH14-B1 F2: wall-time forced-answer point (None unless repl_answer_force
-    # is on and the request has a deadline).
-    from src.graph.helpers import answer_force_at as _answer_force_at
-
     task_state.answer_force_at_s = _answer_force_at(primitives)
 
     task_deps = TaskDeps(
@@ -767,30 +763,14 @@ async def _execute_repl_body(
         ),
     )
 
-    # Up to 2 attempts: initial run + one retry-with-error if schema validation
-    # (and the TD-21.1 repair turn below) both fail. Shared REPLEnvironment via
-    # task_deps preserves agent state across retries; repl_executions budget
-    # naturally bounds total work.
-    #
-    # TD-21.1 (typed-decision-plane.md): before paying for a full graph
-    # re-run (turns=0, role reset, the whole run_task graph re-entered), spend
-    # ONE constrained repair turn on the model's own FINAL text via the
-    # shared src/structured_output/repair.py helper. fish_json alone often
-    # recovers a value wrapped in stray prose/fences with ZERO extra calls;
-    # only a genuine miss spends the one extraction turn. Only if that repair
-    # also fails do we fall back to the pre-existing retry-from-zero path.
-    # `_schema_valid`/`_schema_invalid_reason` are carried past the loop so
-    # the final response can be flagged instead of silently served as valid
-    # (see the terminal check right before the ChatResponse is built).
     _max_validation_attempts = 2 if _schema else 1
     graph_result = None
     _schema_valid: bool | None = None
     _schema_invalid_reason: str | None = None
     _provisional_telemetry: dict | None = None
-    # Each schema retry re-enters the graph with task_state.turns reset to 0 (a fresh turn
-    # budget), so graph_result.turns only counts the LAST attempt. Sum them for the reported
-    # `turns` (INF-78 OAB-2 found retried calls undercounted).
     _turns_all_attempts = 0
+    _attempt = 0
+
     for _attempt in range(_max_validation_attempts):
         from src.backends.repl_thinking_budget import request_budget_scope
 
@@ -805,12 +785,9 @@ async def _execute_repl_body(
                     _prov_candidates = list(_repl_prov)
                     task_state.provisional_answers = _prov_candidates
             _ans_str = str(getattr(graph_result, "answer", "") or "")
-            _hit_max_turns = (
-                not _ans_str
-                or (
-                    not getattr(graph_result, "success", False)
-                    and _ans_str.startswith("[Max turns")
-                )
+            _hit_max_turns = not _ans_str or (
+                not getattr(graph_result, "success", False)
+                and _ans_str.startswith("[Max turns")
             )
             if _hit_max_turns:
                 _prov_sel = select_provisional_answer(
@@ -855,10 +832,6 @@ async def _execute_repl_body(
                 schema=_schema,
                 complete=primitives_completer(primitives, _producing_role),
                 site="repl_final",
-                # TD-21.34: `_schema` is the CALLER's own output_schema for the
-                # FINAL answer -- a missing required number/short string must
-                # not be invented to satisfy the grammar (the exact live-smoke
-                # failure mode this program hardens against).
                 require_evidence=True,
             )
             if _repair.status in ("parsed", "repaired"):
@@ -876,19 +849,18 @@ async def _execute_repl_body(
                 _schema, _schema_invalid_reason, graph_result.answer
             )
             task_state.context = f"{combined_context}\n\n{_failure_msg}"
-            # ...and the retry must SEE why the last FINAL failed (TaskState.prompt is
-            # what the next turn renders; see the preamble note above).
             task_state.prompt = f"{root_prompt}\n\n{_failure_msg}"
             task_state.turns = 0
             task_state.current_role = initial_role
             task_state.role_history = [str(initial_role)]
 
-    if _get_features().context_arm_ab:
+    if getattr(_get_features(), "context_arm_ab", False):
         from src.graph import episode_usage, trajectory_artifact
 
         if trajectory_artifact.enabled():
             trajectory_artifact.note_episode_usage(
-                task_state, episode_usage.finish(_episode_usage_baseline, primitives, repl, task_id),
+                task_state,
+                episode_usage.finish(episode_usage_baseline, primitives, repl, task_id),
                 graph_attempts=_attempt + 1,
             )
 
@@ -898,173 +870,43 @@ async def _execute_repl_body(
 
             trajectory_artifact.note_tool_validation(
                 task_state,
-                _tool_validation_observer.snapshot() if _tool_validation_observer is not None else None,
+                tool_validation_observer.snapshot() if tool_validation_observer is not None else None,
             )
         except Exception:
             log.debug("tool validation observer finalization failed", exc_info=True)
 
-    answer = graph_result.answer
     turns = max(int(graph_result.turns or 0), _turns_all_attempts)
-    role_history = graph_result.role_history or [str(initial_role)]
-    current_role = role_history[-1] if role_history else str(initial_role)
-    delegation_events = graph_result.delegation_events
-
-    # ── Post-graph processing ────────────────────────────────────────
-
-    # If max turns reached without FINAL() and graph returned empty
-    if not answer:
-        # Try rescue: extract answer from last LLM output before generating error
-        last_output = task_state.last_output
-        if last_output:
-            from src.graph.helpers import _rescue_from_last_output
-
-            rescued = _rescue_from_last_output(last_output)
-            if rescued:
-                log.info("Post-graph rescue: %r", rescued[:100])
-                answer = rescued
-
-    if not answer:
-        last_output = task_state.last_output
-        tool_outputs = repl.artifacts.get("_tool_outputs", [])
-        cleaned_output = _strip_tool_outputs(last_output, tool_outputs) if last_output else ""
-
-        from src.features import features as _get_features
-
-        if _get_features().empty_output_vacuity_guard and repl.artifacts.get("_empty_final_refused"):
-            answer = "[FINAL() was called with an empty answer and was refused; no answer was produced]"
-        elif cleaned_output and len(cleaned_output) > 20:
-            answer = f"[Max turns ({max_turns}) reached without FINAL()]\n\n{cleaned_output}"
-        elif last_output:
-            answer = (
-                f"[Max turns ({max_turns}) reached without FINAL()]\n\nLast output:\n{last_output}"
-            )
-        else:
-            answer = f"[Max turns ({max_turns}) reached without FINAL()]"
-
-    elapsed = time.perf_counter() - start_time
-    state.increment_request(mock_mode=False, turns=turns)
-
-    cache_stats = None
-    if request.real_mode and primitives._backends:
-        cache_stats = primitives.get_cache_stats()
-
-    success = not answer.startswith("[ERROR") and not answer.startswith("[Max turns")
-    repl.log_exploration_completed(success=success, result=answer)
-
-    from src.repl_environment.recall_telemetry import (
-        maybe_flush_recall_attribution,
-        recall_telemetry_enabled,
+    return (
+        task_state,
+        graph_result,
+        turns,
+        _schema,
+        _schema_valid,
+        _schema_invalid_reason,
+        _provisional_telemetry,
     )
 
-    if recall_telemetry_enabled():
-        try:
-            maybe_flush_recall_attribution(
-                repl=repl,
-                answer_text=answer,
-                routed_role=str(current_role),
-                role_history=[str(r) for r in role_history],
-                role=str(current_role),
-                task_id=task_id,
-                turn=turns,
-            )
-        except Exception:
-            log.debug("recall answer attribution flush failed", exc_info=True)
 
-    if state.progress_logger:
-        role_info = f", roles: {' -> '.join(role_history)}" if len(role_history) > 1 else ""
-        state.progress_logger.log_task_completed(
-            task_id=task_id,
-            success=success,
-            details=f"Real inference: {turns} turns, {elapsed:.3f}s{role_info}",
-            completion_meta={
-                "producer_role": current_role,
-                "delegation_lineage": role_history,
-                "final_answer_role": current_role,
-                "workspace_version": (task_state.workspace_state or {}).get("version", 0),
-                "workspace_decisions": len((task_state.workspace_state or {}).get("decisions", [])),
-                **llm_completion_meta(primitives),
-                # M-11a2b. This is the richest work the pipeline produces — the
-                # trajectory a distilled skill would have to be learned FROM —
-                # and none of it reached the episodic store before.
-                **_repl_work_meta(repl, answer),
-                # `success` here is False for an in-band `[ERROR: ...]` (infra)
-                # AND for `[Max turns ...]` (a genuine failure to solve the
-                # task). Only the first is stamped, so the router keeps learning
-                # from the second.
-                **failure_disposition_meta(
-                    answer=answer,
-                    tokens_generated=primitives.total_tokens_generated,
-                ),
-                **(_provisional_telemetry if _provisional_telemetry is not None else {}),
-            },
-        )
-        score_completed_task(
-            state,
-            task_id,
-            force_role=request.force_role,
-            real_mode=request.real_mode,
-        )
-
-    # REQUEST-LOCAL invocation records captured at the _invoke_tool chokepoint
-    # (context.py). We must NOT use repl.tool_registry.get_invocation_log() here:
-    # that registry is process-global (one instance, src/api/__init__.py) and its
-    # ring is shared by every concurrently served request, so this request would
-    # report other requests' tools (and the ring is bounded, so it also evicts). These records expose the same attribute interface as
-    # ToolInvocation (tool_name/elapsed_ms/success/chain_id/caller_type/result),
-    # so every consumer below is unchanged.
-    invocation_log = list(getattr(repl, "_invoked_tools", None) or [])
-    tool_outputs = repl.artifacts.get("_tool_outputs", [])
-    tools_success = _tools_success(
-        answer,
-        tool_outputs,
-        repl._tool_invocations,
-        invocation_log=invocation_log,
-    )
-    delegation_success = None
-    if delegation_events:
-        delegation_success = any(e.get("success") for e in delegation_events)
-    delegation_diag = _build_delegation_diagnostics(
-        role_history,
-        delegation_events,
-        answer=answer,
-    )
-
-    # invocation_log is already request-local (see above), so tools_called/
-    # tool_timings/tools_used are too — a no-tool request reports nothing.
-    tools_called = [inv.tool_name for inv in invocation_log]
-    tool_timings = [
-        {"tool_name": inv.tool_name, "elapsed_ms": inv.elapsed_ms, "success": inv.success}
-        for inv in invocation_log
-    ]
-    chain_exec_log = []
-    if hasattr(repl, "get_chain_execution_log"):
-        try:
-            chain_exec_log = repl.get_chain_execution_log()
-        except Exception:
-            chain_exec_log = []
-    tool_chains = _build_tool_chain_summary(invocation_log, chain_exec_log=chain_exec_log)
-    tools_used = max(repl._tool_invocations, len(tools_called), len(tool_timings))
-
-    # Detect parallel tool usage from invocation log
-    parallel_tools = False
-    if len(tools_called) >= 2:
-        read_only = set()
-        if hasattr(repl, "_get_read_only_tools"):
-            try:
-                read_only = repl._get_read_only_tools()
-            except Exception:
-                read_only = set()
-        if not read_only and repl.tool_registry and hasattr(repl.tool_registry, "get_read_only_tools"):
-            try:
-                read_only = set(repl.tool_registry.get_read_only_tools())
-            except Exception:
-                read_only = set()
-        parallel_tools = all(t in read_only for t in tools_called) and len(tools_called) >= 2
+def _save_session_checkpoint(
+    *,
+    session_id: str | None,
+    session_store,
+    session_lease: HeldSessionLease | None,
+    lease_blocked: bool,
+    repl,
+    turns: int,
+    task_id: str,
+    session_persistence: dict[str, object],
+    dc1_pre_checkpoint: Checkpoint | None,
+    dc1_pre_exploration_count: int,
+) -> None:
+    """Persist D-c1 post-resume attribution and session checkpoint when eligible."""
+    from src.features import features as _get_features
 
     if (
-        _dc1_pre_checkpoint is not None
+        dc1_pre_checkpoint is not None
         and session_id
-        and _get_features().dc1_resume_preamble_telemetry
+        and getattr(_get_features(), "dc1_resume_preamble_telemetry", False)
     ):
         try:
             from src.session.dc1_resume_telemetry import (
@@ -1073,27 +915,25 @@ async def _execute_repl_body(
                 split_post_resume_code_log,
             )
 
-            current_code_log = (
-                repl.get_code_log() if hasattr(repl, "get_code_log") else []
-            )
+            current_code_log = repl.get_code_log() if hasattr(repl, "get_code_log") else []
             post_code_log = split_post_resume_code_log(
-                _dc1_pre_checkpoint.code_log, current_code_log
+                dc1_pre_checkpoint.code_log, current_code_log
             )
             all_events = list(
                 getattr(getattr(repl, "_exploration_log", None), "events", []) or []
             )
-            post_events = all_events[_dc1_pre_exploration_count:]
+            post_events = all_events[dc1_pre_exploration_count:]
             prose_preamble = build_prose_preamble_for_checkpoint(
-                session_store, session_id, _dc1_pre_checkpoint
+                session_store, session_id, dc1_pre_checkpoint
             )
             record_post_resume_attribution(
                 session_id=session_id,
                 prose_preamble=prose_preamble,
-                pre_code_log=_dc1_pre_checkpoint.code_log,
+                pre_code_log=dc1_pre_checkpoint.code_log,
                 post_code_log=post_code_log,
-                pre_code_log_metrics=_dc1_pre_checkpoint.code_log_metrics,
+                pre_code_log_metrics=dc1_pre_checkpoint.code_log_metrics,
                 post_exploration_events=post_events,
-                checkpoint_id=_dc1_pre_checkpoint.id,
+                checkpoint_id=dc1_pre_checkpoint.id,
                 task_id=task_id,
             )
         except Exception:
@@ -1159,7 +999,186 @@ async def _execute_repl_body(
     elif session_id and session_store and getattr(repl, "timed_out", False) is True:
         session_persistence["save_error"] = "repl_timed_out"
 
-    # Extract web_research tool results for Search-R1 reward pipeline
+
+def _assemble_repl_response(
+    *,
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: LLMPrimitives,
+    state,
+    repl,
+    start_time: float,
+    initial_role,
+    max_turns: int,
+    task_state: TaskState,
+    graph_result,
+    turns: int,
+    schema,
+    schema_valid: bool | None,
+    schema_invalid_reason: str | None,
+    provisional_telemetry: dict | None,
+    context_bundle,
+    session_id: str | None,
+    session_store,
+    session_lease: HeldSessionLease | None,
+    lease_blocked: bool,
+    session_persistence: dict[str, object],
+    dc1_pre_checkpoint: Checkpoint | None,
+    dc1_pre_exploration_count: int,
+) -> ChatResponse:
+    """Phase 5: rescue empty answers, log telemetry, save checkpoint, and build ChatResponse."""
+    task_id = routing.task_id
+    answer = graph_result.answer
+    role_history = graph_result.role_history or [str(initial_role)]
+    current_role = role_history[-1] if role_history else str(initial_role)
+    delegation_events = graph_result.delegation_events
+
+    if not answer:
+        last_output = task_state.last_output
+        if last_output:
+            from src.graph.helpers import _rescue_from_last_output
+
+            rescued = _rescue_from_last_output(last_output)
+            if rescued:
+                log.info("Post-graph rescue: %r", rescued[:100])
+                answer = rescued
+
+    if not answer:
+        last_output = task_state.last_output
+        tool_outputs = repl.artifacts.get("_tool_outputs", [])
+        cleaned_output = _strip_tool_outputs(last_output, tool_outputs) if last_output else ""
+
+        from src.features import features as _get_features
+
+        if getattr(_get_features(), "empty_output_vacuity_guard", False) and repl.artifacts.get(
+            "_empty_final_refused"
+        ):
+            answer = "[FINAL() was called with an empty answer and was refused; no answer was produced]"
+        elif cleaned_output and len(cleaned_output) > 20:
+            answer = f"[Max turns ({max_turns}) reached without FINAL()]\n\n{cleaned_output}"
+        elif last_output:
+            answer = (
+                f"[Max turns ({max_turns}) reached without FINAL()]\n\nLast output:\n{last_output}"
+            )
+        else:
+            answer = f"[Max turns ({max_turns}) reached without FINAL()]"
+
+    elapsed = time.perf_counter() - start_time
+    state.increment_request(mock_mode=False, turns=turns)
+
+    cache_stats = None
+    if request.real_mode and primitives._backends:
+        cache_stats = primitives.get_cache_stats()
+
+    success = not answer.startswith("[ERROR") and not answer.startswith("[Max turns")
+    repl.log_exploration_completed(success=success, result=answer)
+
+    from src.repl_environment.recall_telemetry import (
+        maybe_flush_recall_attribution,
+        recall_telemetry_enabled,
+    )
+
+    if recall_telemetry_enabled():
+        try:
+            maybe_flush_recall_attribution(
+                repl=repl,
+                answer_text=answer,
+                routed_role=str(current_role),
+                role_history=[str(r) for r in role_history],
+                role=str(current_role),
+                task_id=task_id,
+                turn=turns,
+            )
+        except Exception:
+            log.debug("recall answer attribution flush failed", exc_info=True)
+
+    if state.progress_logger:
+        role_info = f", roles: {' -> '.join(role_history)}" if len(role_history) > 1 else ""
+        state.progress_logger.log_task_completed(
+            task_id=task_id,
+            success=success,
+            details=f"Real inference: {turns} turns, {elapsed:.3f}s{role_info}",
+            completion_meta={
+                "producer_role": current_role,
+                "delegation_lineage": role_history,
+                "final_answer_role": current_role,
+                "workspace_version": (task_state.workspace_state or {}).get("version", 0),
+                "workspace_decisions": len((task_state.workspace_state or {}).get("decisions", [])),
+                **llm_completion_meta(primitives),
+                **_repl_work_meta(repl, answer),
+                **failure_disposition_meta(
+                    answer=answer,
+                    tokens_generated=primitives.total_tokens_generated,
+                ),
+                **(provisional_telemetry if provisional_telemetry is not None else {}),
+            },
+        )
+        score_completed_task(
+            state,
+            task_id,
+            force_role=request.force_role,
+            real_mode=request.real_mode,
+        )
+
+    invocation_log = list(getattr(repl, "_invoked_tools", None) or [])
+    tool_outputs = repl.artifacts.get("_tool_outputs", [])
+    tools_success = _tools_success(
+        answer,
+        tool_outputs,
+        repl._tool_invocations,
+        invocation_log=invocation_log,
+    )
+    delegation_success = (
+        any(e.get("success") for e in delegation_events) if delegation_events else None
+    )
+    delegation_diag = _build_delegation_diagnostics(
+        role_history,
+        delegation_events,
+        answer=answer,
+    )
+
+    tools_called = [inv.tool_name for inv in invocation_log]
+    tool_timings = [
+        {"tool_name": inv.tool_name, "elapsed_ms": inv.elapsed_ms, "success": inv.success}
+        for inv in invocation_log
+    ]
+    chain_exec_log = []
+    if hasattr(repl, "get_chain_execution_log"):
+        try:
+            chain_exec_log = repl.get_chain_execution_log()
+        except Exception:
+            chain_exec_log = []
+    tool_chains = _build_tool_chain_summary(invocation_log, chain_exec_log=chain_exec_log)
+    tools_used = max(repl._tool_invocations, len(tools_called), len(tool_timings))
+
+    parallel_tools = False
+    if len(tools_called) >= 2:
+        read_only = set()
+        if hasattr(repl, "_get_read_only_tools"):
+            try:
+                read_only = repl._get_read_only_tools()
+            except Exception:
+                read_only = set()
+        if not read_only and repl.tool_registry and hasattr(repl.tool_registry, "get_read_only_tools"):
+            try:
+                read_only = set(repl.tool_registry.get_read_only_tools())
+            except Exception:
+                read_only = set()
+        parallel_tools = all(t in read_only for t in tools_called) and len(tools_called) >= 2
+
+    _save_session_checkpoint(
+        session_id=session_id,
+        session_store=session_store,
+        session_lease=session_lease,
+        lease_blocked=lease_blocked,
+        repl=repl,
+        turns=turns,
+        task_id=task_id,
+        session_persistence=session_persistence,
+        dc1_pre_checkpoint=dc1_pre_checkpoint,
+        dc1_pre_exploration_count=dc1_pre_exploration_count,
+    )
+
     web_research_results = []
     for inv in invocation_log:
         if inv.tool_name == "web_research" and inv.success and isinstance(getattr(inv, "result", None), dict):
@@ -1187,28 +1206,13 @@ async def _execute_repl_body(
                 ],
             })
 
-    # Extract scratchpad insights from task_state (Search-R1 Step 5)
     scratchpad_insights = [
         {"turn": e.turn, "category": e.category, "insight": e.insight, "confidence": e.confidence}
         for e in task_state.scratchpad_entries
         if hasattr(e, "category")
     ]
 
-    # TD-21.1 terminal fix: retries (plus the repair turn above) are exhausted
-    # and the FINAL() value STILL does not validate against request.output_schema.
-    # Before this fix the invalid value was returned as ChatResponse with no
-    # signal at all (error_code/error_detail both None => HTTP 200, caller has
-    # no way to tell the answer never validated). Now it is flagged the same
-    # way every other structured-validation failure in this pipeline is
-    # flagged (see chat.py's plan_review_drop, error_code=422): the answer
-    # text is unchanged (still the model's best/last attempt, useful to a
-    # caller doing its own recovery) but error_code=422 + error_detail carry
-    # the schema-validation failure so the HTTP layer (chat.py's `_finalize`/
-    # `response.error_code` branch) returns a non-200 status instead of a
-    # silent success.
-    _schema_error_code = 422 if (_schema and _schema_valid is False) else None
-
-    # INF-78 OAB-7 / OAB-12: exact pull accounting for the bundle (echo + one log line).
+    _schema_error_code = 422 if (schema and schema_valid is False) else None
     context_pulls = None
     if context_bundle is not None:
         context_pulls = context_bundle.accounting()
@@ -1228,7 +1232,7 @@ async def _execute_repl_body(
         )
     _schema_error_detail = (
         f"FINAL() value failed output_schema validation after retry and repair: "
-        f"{_schema_invalid_reason}"
+        f"{schema_invalid_reason}"
         if _schema_error_code
         else None
     )
@@ -1243,10 +1247,10 @@ async def _execute_repl_body(
         cache_stats=cache_stats,
         routed_to=str(current_role),
         role_history=[str(r) for r in role_history],
-        routing_strategy=routing_strategy,
+        routing_strategy=routing.routing_strategy,
         mode="repl",
         tokens_generated=primitives.total_tokens_generated,
-        formalization_applied=formalization_applied,
+        formalization_applied=routing.formalization_applied,
         error_code=_schema_error_code,
         error_detail=_schema_error_detail,
         tools_used=tools_used,
@@ -1261,7 +1265,6 @@ async def _execute_repl_body(
         generation_ms=primitives.total_generation_ms,
         predicted_tps=primitives._last_predicted_tps,
         http_overhead_ms=primitives.total_http_overhead_ms,
-        # Orchestrator intelligence diagnostics
         think_harder_attempted=task_state.think_harder_attempted,
         think_harder_succeeded=task_state.think_harder_succeeded,
         think_harder_expected_roi=float(task_state.artifacts.get("think_harder_expected_roi", 0.0)),
@@ -1271,21 +1274,119 @@ async def _execute_repl_body(
         turn1_output_probe=task_state.turn1_output_probe,
         parallel_tools_used=parallel_tools,
         cache_affinity_bonus=task_state.cache_affinity_bonus,
-        # SkillBank integration
         skills_retrieved=len(routing.skill_ids) if routing.skill_ids else None,
         skill_ids=routing.skill_ids,
         session_persistence=session_persistence,
-        # Context window management (C1/C3)
         compaction_triggered=task_state.compaction_count > 0,
         compaction_tokens_saved=task_state.compaction_tokens_saved,
-        # Tool output compression metrics
         compression_metrics=task_state.compression_metrics,
-        # Web research telemetry (Search-R1)
         web_research_results=web_research_results,
-        # Scratchpad insights (Search-R1 Step 5)
         scratchpad_insights=scratchpad_insights,
-        provisional_telemetry=_provisional_telemetry,
+        provisional_telemetry=provisional_telemetry,
         **finish_reason_fields(primitives),
-        # INF-78 OAB-7: bundle pull accounting (None without a bundle)
         context_pulls=context_pulls,
+    )
+
+
+@closes_lanes
+async def _execute_repl_body(
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: LLMPrimitives,
+    state,
+    start_time: float,
+    initial_role,
+    session_lease: HeldSessionLease | None,
+) -> ChatResponse:
+    """Body of :func:`_execute_repl`; ``session_lease`` is None when unleased."""
+    (
+        repl,
+        root_prompt,
+        combined_context,
+        context_bundle,
+        tool_validation_observer,
+        episode_usage_baseline,
+    ) = _build_repl_context(request, routing, primitives, state, initial_role, session_lease)
+
+    (
+        session_id,
+        session_store,
+        session_persistence,
+        lease_blocked,
+        dc1_pre_checkpoint,
+        dc1_pre_exploration_count,
+    ) = _restore_session_globals(request, routing, repl, state, session_lease)
+
+    two_stage_resp = await _maybe_two_stage(
+        request, routing, primitives, state, start_time, initial_role, context_bundle
+    )
+    if two_stage_resp is not None:
+        return two_stage_resp
+
+    context_chars = len(combined_context)
+    use_long_context_exploration = (
+        LONG_CONTEXT_CONFIG["enabled"]
+        and request.real_mode
+        and context_chars > LONG_CONTEXT_CONFIG["threshold_chars"]
+    )
+    if use_long_context_exploration:
+        logging.info(
+            f"Long context detected ({context_chars:,} chars). Using REPL exploration strategy."
+        )
+
+    max_turns = (
+        LONG_CONTEXT_CONFIG["max_turns"] if use_long_context_exploration else request.max_turns
+    )
+    if getattr(request, "task_root", None):
+        max_turns = request.max_turns
+
+    (
+        task_state,
+        graph_result,
+        turns,
+        schema,
+        schema_valid,
+        schema_invalid_reason,
+        provisional_telemetry,
+    ) = await _run_graph_with_schema_validation(
+        request=request,
+        routing=routing,
+        primitives=primitives,
+        state=state,
+        repl=repl,
+        initial_role=initial_role,
+        root_prompt=root_prompt,
+        combined_context=combined_context,
+        max_turns=max_turns,
+        session_id=session_id,
+        session_lease=session_lease,
+        lease_blocked=lease_blocked,
+        episode_usage_baseline=episode_usage_baseline,
+        tool_validation_observer=tool_validation_observer,
+    )
+
+    return _assemble_repl_response(
+        request=request,
+        routing=routing,
+        primitives=primitives,
+        state=state,
+        repl=repl,
+        start_time=start_time,
+        initial_role=initial_role,
+        max_turns=max_turns,
+        task_state=task_state,
+        graph_result=graph_result,
+        turns=turns,
+        schema=schema,
+        schema_valid=schema_valid,
+        schema_invalid_reason=schema_invalid_reason,
+        provisional_telemetry=provisional_telemetry,
+        context_bundle=context_bundle,
+        session_id=session_id,
+        session_store=session_store,
+        session_lease=session_lease,
+        lease_blocked=lease_blocked,
+        session_persistence=session_persistence,
+        dc1_pre_checkpoint=dc1_pre_checkpoint,
+        dc1_pre_exploration_count=dc1_pre_exploration_count,
     )

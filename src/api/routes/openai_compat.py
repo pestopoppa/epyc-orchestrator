@@ -1620,16 +1620,6 @@ def _resolve_role_override(request: OpenAIChatRequest) -> object | None:
     return None
 
 
-def _degraded_available_roles() -> list[str]:
-    """Return degraded concrete roles when generated stack priors are absent.
-
-    Concrete live roles intentionally do not fall back to stack_manifest
-    constants here; those are launch inputs, not the /v1/models truth source.
-    ``available_roles()`` still exposes compatibility aliases in degraded mode.
-    """
-    return []
-
-
 def _ordered_live_role_ids(records: dict[str, dict]) -> list[str]:
     return [
         role
@@ -1657,7 +1647,7 @@ def _live_stack_role_ids() -> list[str]:
 
 def available_roles() -> list[str]:
     """Return OpenAI-compatible model IDs from live stack truth plus aliases."""
-    role_ids = [_canonical_role_name(role) for role in (_live_stack_role_ids() or _degraded_available_roles())]
+    role_ids = [_canonical_role_name(role) for role in (_live_stack_role_ids() or [])]
     return list(dict.fromkeys([*COMPATIBILITY_MODEL_ALIASES, *role_ids]))
 
 
@@ -1715,6 +1705,1521 @@ def _llm_call_with_reasoning(primitives: Any, *args: Any, **kwargs: Any) -> tupl
     return text, _last_call_reasoning(primitives)
 
 
+class _V1InbandBackendError(Exception):
+    """Raised when ``llm_call`` returns an in-band ``[ERROR: ...]`` sentinel."""
+
+    def __init__(self, inband_error: str) -> None:
+        super().__init__(inband_error)
+        self.inband_error = inband_error
+
+
+@dataclass
+class _V1ReplOutcome:
+    """Result of executing the default /v1 text REPL turn loop."""
+
+    response_text: str
+    response_reasoning: str | None
+    finish_reason: str
+    repl_final_answered: bool
+    repl: REPLEnvironment
+    budget_state: _ReplBudgetState
+
+
+def _make_chat_chunk(
+    *,
+    chat_id: str,
+    created: int,
+    model: str,
+    delta: dict[str, Any] | None = None,
+    finish_reason: str | None = None,
+    choices: list[dict[str, Any]] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Serialize one OpenAI ``chat.completion.chunk`` SSE data frame."""
+    chunk: dict[str, Any] = {
+        "id": chat_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": (
+            choices
+            if choices is not None
+            else [{"index": 0, "delta": delta if delta is not None else {}, "finish_reason": finish_reason}]
+        ),
+    }
+    if extra:
+        chunk.update(extra)
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+def _sse_error_for_exception(
+    exc: Exception,
+    *,
+    chat_id: str,
+    created: int,
+    model: str,
+    role: Any,
+    error_prefix: str,
+    log_label: str,
+) -> str:
+    """Map an execution exception to a single OpenAI-compatible SSE error frame."""
+    if isinstance(exc, (AdmissionDenied, ContentionDenied)):
+        return _sse_error_event(
+            chat_id=chat_id,
+            created=created,
+            model=model,
+            message=str(exc),
+            error_type="admission_denied" if isinstance(exc, AdmissionDenied) else "contention_denied",
+            status_code=503,
+        )
+    if isinstance(exc, ContextOverflowError):
+        return _sse_error_event(
+            chat_id=chat_id,
+            created=created,
+            model=model,
+            message=str(exc),
+            error_type="context_overflow",
+            status_code=503 if exc.retryable else 413,
+        )
+    if isinstance(exc, _V1InbandBackendError):
+        logger.warning(
+            "Streaming backend in-band failure for role %s (chat %s): %s",
+            role,
+            chat_id,
+            exc.inband_error,
+        )
+        return _sse_error_event(
+            chat_id=chat_id,
+            created=created,
+            model=model,
+            message=f"Backend failed: {exc.inband_error}",
+            error_type="backend_error",
+            status_code=502,
+        )
+    logger.exception(log_label, role, chat_id)
+    return _sse_error_event(
+        chat_id=chat_id,
+        created=created,
+        model=model,
+        message=f"{error_prefix}: {exc}",
+        error_type="backend_error",
+        status_code=502,
+    )
+
+
+async def _run_v1_repl_loop(
+    *,
+    request: OpenAIChatRequest,
+    prompt: str,
+    combined_context: str,
+    role: Any,
+    primitives: Any,
+    state: AppState,
+    sampling_kwargs: dict[str, Any],
+    fallback_on_max_turns: bool,
+) -> _V1ReplOutcome:
+    """Run the shared /v1 default text REPL loop (streaming and non-streaming).
+
+    Preserves HS-OD-4 ``_ReplBudgetState`` accounting and fail-closed stop
+    semantics identically across both transports.
+    """
+    repl = REPLEnvironment(
+        context=combined_context,
+        llm_primitives=primitives,
+        tool_registry=state.tool_registry,
+        script_registry=state.script_registry,
+        role=role,
+        tool_context=tool_context_for(task_type_for_role(role)),
+        **_repl_memrl_kwargs(state),
+    )
+    repl_budget_state = _ReplBudgetState.for_request(
+        request,
+        explicit_contract=_explicit_repl_max_tokens_enabled(),
+    )
+    max_turns = repl_budget_state.max_turns
+
+    response_text = ""
+    response_reasoning: str | None = None
+    finish_reason = "stop"
+    repl_final_answered = False
+
+    for turn in range(max_turns):
+        call_n_tokens, stop_reason = repl_budget_state.next_call_n_tokens(primitives)
+        if call_n_tokens is None:
+            if stop_reason == "length":
+                finish_reason = "length"
+            break
+
+        repl_state = repl.get_state()
+        root_prompt = build_root_lm_prompt(
+            state=repl_state,
+            original_prompt=prompt,
+            last_output="",
+            last_error="",
+            turn=turn,
+        )
+
+        code, turn_reasoning = await asyncio.to_thread(
+            _llm_call_with_reasoning,
+            primitives,
+            root_prompt,
+            role=role,
+            n_tokens=call_n_tokens,
+            **sampling_kwargs,
+        )
+        _raise_admission_denied_text(code)
+        # In-band guard: "[ERROR: ...]" at start-of-answer is a backend failure,
+        # not a generation — do not extract/auto-wrap/execute it as the answer.
+        inband_error = inband_error_text(code)
+        if inband_error is not None:
+            raise _V1InbandBackendError(inband_error)
+        code = extract_code_from_response(code)
+        code = auto_wrap_final(code)
+
+        result = await _execute_repl_turn(repl, code)
+        turn_finish = repl_budget_state.settle_after_turn(
+            primitives, is_final=bool(result.is_final)
+        )
+
+        if result.is_final:
+            response_text = result.final_answer or ""
+            # RI-23: the reasoning of the turn that answered.
+            response_reasoning = turn_reasoning
+            repl_final_answered = True
+            finish_reason = "stop"
+            break
+        elif result.output:
+            response_text = result.output
+
+        if turn_finish == "length":
+            finish_reason = "length"
+            break
+    else:
+        if fallback_on_max_turns:
+            response_text = response_text or f"[Completed {max_turns} turns]"
+
+    return _V1ReplOutcome(
+        response_text=response_text,
+        response_reasoning=response_reasoning,
+        finish_reason=finish_reason,
+        repl_final_answered=repl_final_answered,
+        repl=repl,
+        budget_state=repl_budget_state,
+    )
+
+
+async def _apply_v1_escalation(
+    *,
+    escalation_plan: Any,
+    client_mode: bool,
+    client_tool_calls: list[dict[str, Any]],
+    image_input: bool,
+    disable_repl: bool,
+    repl_final_answered: bool,
+    response_text: str,
+    response_reasoning: str | None,
+    finish_reason: str,
+    client_usage: OpenAIUsage | None,
+    prompt: str,
+    combined_context: str,
+    primitives: Any,
+    state: AppState,
+    chat_id: str,
+) -> tuple[str, str | None, str, OpenAIUsage | None]:
+    """Apply TE-1 post-answer escalation hooks when enabled."""
+    if escalation_plan is None or not escalation_plan.enabled:
+        return response_text, response_reasoning, finish_reason, client_usage
+    escalated_text = await _escalate_v1_answer(
+        escalation_plan,
+        _escalation_stage(
+            client_mode=client_mode,
+            client_tool_calls=client_tool_calls,
+            image_input=image_input,
+            disable_repl=disable_repl,
+            repl_final_answered=repl_final_answered,
+        ),
+        answer=response_text,
+        question=prompt,
+        direct_prompt=combined_context,
+        primitives=primitives,
+        state=state,
+        chat_id=chat_id,
+    )
+    if escalated_text != response_text:
+        response_text = escalated_text
+        response_reasoning = None  # belonged to the replaced answer
+        finish_reason = "stop"
+    client_usage = _escalated_client_usage(client_usage, escalation_plan)
+    return response_text, response_reasoning, finish_reason, client_usage
+
+
+def _build_v1_orchestrator_metadata(
+    *,
+    request: OpenAIChatRequest,
+    role: Any,
+    elapsed_seconds: float,
+    total_tokens: int,
+    include_tokens: bool,
+    max_escalation: Any,
+    disable_repl: bool,
+    sampling_kwargs: dict[str, Any],
+    repl_for_metadata: REPLEnvironment | None,
+    repl_budget_state: _ReplBudgetState | None,
+    client_mode: bool,
+    use_real_mode: bool,
+    client_tool_calls: list[dict[str, Any]],
+    escalation_receipt: Any,
+    bp_telemetry: dict[str, Any] | None,
+    predispatch_telemetry: dict[str, Any] | None,
+    self_check: Any,
+    parity_decision: Any,
+    request_keys: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble ``x_orchestrator_metadata`` identically for streaming and non-streaming."""
+    meta: dict[str, Any] = {
+        "role": role,
+        "elapsed_seconds": elapsed_seconds,
+    }
+    if include_tokens:
+        meta["tokens"] = total_tokens
+    if max_escalation:
+        meta["max_escalation"] = max_escalation
+    if disable_repl:
+        meta["repl_disabled"] = True
+    meta.update(_sampling_metadata(sampling_kwargs))
+    if repl_for_metadata is not None:
+        meta.update(
+            _repl_token_contract_metadata(
+                request,
+                budget_state=repl_budget_state,
+            )
+        )
+    if client_mode and use_real_mode:
+        _apply_client_tool_contract_metadata(meta, client_tool_calls)
+    else:
+        _apply_openai_tool_contract_metadata(
+            meta,
+            request_tools=request.tools,
+            repl=repl_for_metadata,
+        )
+    if escalation_receipt is not None:
+        meta["escalation"] = escalation_receipt
+    if bp_telemetry is not None:
+        meta["backpressure"] = bp_telemetry
+    if predispatch_telemetry is not None:
+        meta["predispatch_classification"] = predispatch_telemetry
+    if self_check is not None:
+        meta["self_check"] = self_check
+    if parity_decision is not None:
+        meta.update(parity_decision.metadata())
+    _apply_request_key_metadata(meta, request_keys)
+    return meta
+
+
+def _maybe_handle_v1_control_packet(
+    request: OpenAIChatRequest,
+    http_request: Request,
+) -> OpenAIChatResponse | None:
+    """Handle pre-inference HS-16 / TOC-WRITER-HOOKS-1 control packets."""
+    if request.x_session_final:
+        # Resolve identity and precedence without touching the live tree: a final
+        # packet may refer to an unknown or already-expired session.
+        subagent_link = _resolve_subagent_link(request, http_request, observe=False)
+        if subagent_link is not None:
+            if subagent_link.session_id is None:
+                raise HTTPException(status_code=422, detail="x_session_final requires a session id")
+            get_registry().end(
+                subagent_link.session_id,
+                event=request.x_session_end_event or "final",
+            )
+        return OpenAIChatResponse(
+            model=request.model,
+            choices=[OpenAIChoice(message=OpenAIMessage(role="assistant", content=""), finish_reason="stop")],
+            usage=OpenAIUsage(),
+        )
+
+    if request.x_session_compacted:
+        session_id = request.x_session_id or http_request.headers.get("x-session-id")
+        if not session_id or len(session_id) > 128:
+            raise HTTPException(status_code=422, detail="x_session_compacted requires a session id")
+        from src.graph import trajectory_artifact
+
+        trajectory_artifact.note_shell_compaction_session(session_id)
+        return OpenAIChatResponse(
+            model=request.model,
+            choices=[OpenAIChoice(message=OpenAIMessage(role="assistant", content=""), finish_reason="stop")],
+            usage=OpenAIUsage(),
+        )
+    return None
+
+
+async def _resolve_v1_role(
+    *,
+    request: OpenAIChatRequest,
+    http_request: Request,
+    prompt: str,
+    history_messages_dicts: list[dict[str, Any]],
+    image_base64: str | None,
+    use_real_mode: bool,
+    client_mode: bool,
+    disable_repl: bool,
+    parity_on: bool,
+    chat_id: str,
+    state: AppState,
+) -> tuple[Any, bool, Any]:
+    """Resolve target role, effective ``disable_repl``, and optional parity decision."""
+    parity_decision = None
+    role = _resolve_role_override(request)
+    if parity_on and request.x_max_escalation is not None:
+        from src.api.routes.v1_routing_parity import validate_max_escalation
+
+        validate_max_escalation(request.x_max_escalation)
+
+    if role is None:
+        if parity_on and request.model == "orchestrator":
+            from src.api.routes.v1_routing_parity import resolve_v1_chat_parity_route
+            from src.backends.prompt_layout import normalize_source
+
+            history_only_parts = _context_parts_from_history(history_messages_dicts, None, None)
+            history_context = "\n\n".join(history_only_parts)
+            has_repl_tools = bool(
+                _format_native_tools_for_repl(request.tools, request.tool_choice)
+            )
+            parity_decision = await resolve_v1_chat_parity_route(
+                request=request,
+                prompt=prompt,
+                history_context=history_context,
+                image_base64=image_base64,
+                use_real_mode=use_real_mode,
+                client_mode=client_mode,
+                has_repl_tools=has_repl_tools,
+                chat_id=chat_id,
+                state=state,
+                x_request_source=normalize_source(
+                    http_request.headers.get("x-request-source")
+                ),
+            )
+            role = parity_decision.role
+            disable_repl = parity_decision.disable_repl
+        elif request.model in FRONTDOOR_MODEL_ALIASES:
+            role = Role.FRONTDOOR
+        else:
+            role = normalize_ingress_role(request.model)
+    return role, disable_repl, parity_decision
+
+
+def _v1_backpressure_bounce_response(
+    *,
+    bp_decision: Any,
+    error_obj: dict[str, Any],
+    detail: str,
+) -> JSONResponse:
+    """Build a 503 JSONResponse carrying HS-OD-9 dynamic backpressure fields."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": error_obj,
+            "detail": detail,
+            "retry_after_s": bp_decision.retry_after_s,
+            "retry_after_ms": bp_decision.retry_after_ms,
+            "retry_after_basis": bp_decision.retry_after_basis,
+            "backpressure": bp_decision.telemetry(),
+        },
+        headers=bp_decision.headers(),
+    )
+
+
+async def _evaluate_v1_backpressure(
+    *,
+    dynamic_bp_enabled: bool,
+    use_real_mode: bool,
+    resolved_role_name: str,
+    http_request: Request,
+    state: AppState,
+    chat_id: str,
+) -> tuple[dict[str, Any] | None, str, JSONResponse | None]:
+    """Evaluate HS-OD-9 pre-dispatch queue backpressure; return ``(telemetry, backend_url, bounce_response)``."""
+    resolved_backend_url = ""
+    if not (dynamic_bp_enabled and use_real_mode):
+        return None, resolved_backend_url, None
+
+    from src.config import get_config
+    from src.scheduling.queue_backpressure import (
+        DEFAULT_CONTENTION_FALLBACK_S,
+        evaluate_predispatch_backpressure,
+        hold_in_queue_if_budget_fits,
+        record_backpressure_bounce,
+    )
+
+    try:
+        _urls = get_config().server_urls.as_dict()
+        _candidate_url = _urls.get(resolved_role_name, "")
+        if isinstance(_candidate_url, str) and "," not in _candidate_url:
+            resolved_backend_url = _candidate_url
+    except Exception:
+        resolved_backend_url = ""
+
+    wait_budget_s: float | None = None
+    raw_budget_ms = http_request.headers.get("x-wait-budget-ms")
+    if raw_budget_ms is not None:
+        try:
+            parsed_ms = float(raw_budget_ms)
+            if math.isfinite(parsed_ms) and parsed_ms >= 0.0:
+                wait_budget_s = parsed_ms / 1000.0
+        except ValueError:
+            wait_budget_s = None
+    if wait_budget_s is None:
+        raw_env_budget = os.environ.get("ORCHESTRATOR_V1_BACKPRESSURE_HOLD_BUDGET_S", "").strip()
+        if raw_env_budget:
+            try:
+                parsed_s = float(raw_env_budget)
+                if math.isfinite(parsed_s) and parsed_s >= 0.0:
+                    wait_budget_s = parsed_s
+            except ValueError:
+                wait_budget_s = None
+
+    bp_decision = evaluate_predispatch_backpressure(
+        admission=getattr(state, "admission", None),
+        role=resolved_role_name,
+        backend_url=resolved_backend_url,
+        fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+        wait_budget_s=wait_budget_s,
+    )
+    bounced = False
+    if bp_decision.should_hold:
+        admitted, bp_decision, _waited_s = await hold_in_queue_if_budget_fits(
+            bp_decision,
+            wait_budget_s=wait_budget_s,
+            recheck=lambda: evaluate_predispatch_backpressure(
+                admission=getattr(state, "admission", None),
+                role=resolved_role_name,
+                backend_url=resolved_backend_url,
+                fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                wait_budget_s=0.0,
+            ),
+        )
+        bounced = not admitted
+    elif bp_decision.should_bounce:
+        bounced = True
+
+    if bounced:
+        record_backpressure_bounce(
+            bp_decision,
+            route="/v1/chat/completions",
+            error_kind="predispatch_backpressure",
+            role=resolved_role_name,
+            task_id=chat_id,
+            progress_logger=getattr(state, "progress_logger", None),
+        )
+        return (
+            None,
+            resolved_backend_url,
+            _v1_backpressure_bounce_response(
+                bp_decision=bp_decision,
+                error_obj={
+                    "message": f"503 service unavailable: queue saturated for {resolved_role_name}",
+                    "type": "admission_denied",
+                    "code": 503,
+                },
+                detail=f"Queue saturated for {resolved_role_name}",
+            ),
+        )
+    return bp_decision.telemetry(), resolved_backend_url, None
+
+
+def _build_v1_primitives(
+    *,
+    use_real_mode: bool,
+    state: AppState,
+    cancel_event: threading.Event,
+    chat_id: str,
+    request_keys: dict[str, Any],
+) -> Any:
+    """Create per-request ``LLMPrimitives`` wired with cancel/usage/trace hooks."""
+    if not use_real_mode:
+        return None
+    from src.config import get_config
+
+    primitives = None
+    try:
+        from src.llm_primitives import LLMPrimitives
+
+        server_urls = get_config().server_urls.as_dict()
+        primitives = LLMPrimitives(
+            mock_mode=False,
+            server_urls=server_urls,
+            registry=state.registry,
+            health_tracker=state.health_tracker,
+            admission_controller=getattr(state, "admission", None),
+            backend_pool=getattr(state, "backend_pool", None),
+        )
+    except Exception as e:
+        logger.warning("Failed to create LLMPrimitives: %s", e)
+        primitives = None
+    if primitives is not None:
+        # The instance is per request, so its instance-level request hooks reach
+        # every mode, including the streaming body's own task (A1-M1).
+        primitives._request_cancel_check = cancel_event.is_set
+        primitives._request_task_id = chat_id
+        if request_keys:
+            primitives.set_request_trace_keys(request_keys)
+        primitives.bind_request_usage(chat_id)
+    return primitives
+
+
+class _V1SessionLifecycle:
+    """CS-15 opt-in /v1 session-keyed conversation store lease, recall, and persistence."""
+
+    def __init__(self, *, request: OpenAIChatRequest, role: Any, chat_id: str) -> None:
+        self._request = request
+        self._role = role
+        self._chat_id = chat_id
+        self.store: Any = None
+        self.session_id: str | None = None
+        self._lease_guard: Any = None
+        self._fencing_token: int | None = None
+        self._lease_released = False
+        self._lease_release_task: asyncio.Task[Any] | None = None
+        self._ret_turns: int | None = None
+        self._ret_age: float | None = None
+
+    async def release(self) -> None:
+        if self._lease_guard is None or self._lease_released:
+            return
+        if self._lease_release_task is None:
+            self._lease_release_task = asyncio.create_task(
+                self._lease_guard.__aexit__(None, None, None)
+            )
+        interrupted = False
+        while not self._lease_release_task.done():
+            try:
+                await asyncio.shield(self._lease_release_task)
+            except asyncio.CancelledError:
+                interrupted = True
+        self._lease_released = True
+        if interrupted:
+            raise asyncio.CancelledError
+
+    def persist_assistant_turn(self, text: str, *, finish: str) -> None:
+        if self.store is None or self.session_id is None:
+            return
+        self.store.append_conversation_turn(
+            self.session_id,
+            "assistant",
+            text,
+            turn_id=self._chat_id,
+            metadata={
+                "route": "/v1/chat/completions",
+                "model": self._request.model,
+                "role": _role_name(self._role),
+                "finish_reason": finish,
+            },
+            fencing_token=self._fencing_token,
+            auto_create_session=True,
+            max_turns_per_session=self._ret_turns,
+            max_age_days=self._ret_age,
+        )
+
+    async def acquire_and_recall(
+        self,
+        *,
+        http_request: Request,
+        state: AppState,
+        prompt: str,
+        history_messages: list[Any],
+        context_parts: list[str],
+        context: str | None,
+        client_mode: bool,
+        client_messages: list[dict[str, Any]],
+    ) -> tuple[list[str], str | None, list[dict[str, Any]]]:
+        if not _v1_session_store_enabled():
+            return context_parts, context, client_messages
+        self.session_id = _resolve_v1_session_store_id(self._request, http_request)
+        if self.session_id is None:
+            return context_parts, context, client_messages
+
+        self.store = _resolve_v1_session_store(state, http_request)
+        self._ret_turns, self._ret_age = _v1_session_retention_policy()
+        leases_mgr = getattr(self.store, "leases", None)
+        if leases_mgr is not None:
+            from src.session.lease import HeldSessionLease
+
+            self._lease_guard = HeldSessionLease(
+                leases_mgr, self.session_id, wait_s=0.0, label="v1-chat"
+            )
+            await self._lease_guard.__aenter__()
+            if self._lease_guard.error or self._lease_guard.lease is None:
+                self._lease_released = True
+                if self._lease_guard.error and self._lease_guard.error.startswith(
+                    "held_by_other_owner:"
+                ):
+                    raise HTTPException(status_code=409, detail="session is already in use")
+                raise HTTPException(status_code=503, detail="session lease is unavailable")
+            self._fencing_token = self._lease_guard.token
+        try:
+            self.store.ensure_session(self.session_id, project="v1")
+            if not history_messages:
+                prior_summary = self.store.get_conversation_summary(self.session_id)
+                prior_turns = self.store.get_conversation_turns(self.session_id, limit=200)
+                prior_tail = [
+                    msg
+                    for msg in prior_turns
+                    if prior_summary is None or msg.id > prior_summary.through_message_id
+                ]
+                if prior_summary is not None or prior_tail:
+                    recalled_parts: list[str] = []
+                    if prior_summary is not None and prior_summary.summary:
+                        recalled_parts.append(
+                            "Conversation summary:\n"
+                            + neutralise_control_tokens(prior_summary.summary)
+                        )
+                    for msg in prior_tail:
+                        recalled_parts.append(
+                            f"{msg.role.capitalize()}: "
+                            + neutralise_control_tokens(msg.text)
+                        )
+                    context_parts = recalled_parts + context_parts
+                    context = "\n\n".join(context_parts) if context_parts else None
+                    if client_mode:
+                        recalled_client_msgs: list[dict[str, Any]] = []
+                        if prior_summary is not None and prior_summary.summary:
+                            recalled_client_msgs.append(
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "Conversation summary:\n"
+                                        + neutralise_control_tokens(prior_summary.summary)
+                                    ),
+                                }
+                            )
+                        for msg in prior_tail:
+                            recalled_client_msgs.append(
+                                {"role": msg.role, "content": msg.text}
+                            )
+                        client_messages = recalled_client_msgs + client_messages
+            self.store.append_conversation_turn(
+                self.session_id,
+                "user",
+                prompt,
+                turn_id=self._chat_id,
+                metadata={
+                    "route": "/v1/chat/completions",
+                    "model": self._request.model,
+                    "role": _role_name(self._role),
+                },
+                fencing_token=self._fencing_token,
+                auto_create_session=True,
+                max_turns_per_session=self._ret_turns,
+                max_age_days=self._ret_age,
+            )
+        except BaseException:
+            await self.release()
+            raise
+        return context_parts, context, client_messages
+
+
+async def _create_v1_streaming_response(
+    *,
+    request: OpenAIChatRequest,
+    http_request: Request,
+    state: AppState,
+    f: Any,
+    chat_id: str,
+    created: int,
+    role: Any,
+    resolved_role_name: str,
+    resolved_backend_url: str,
+    prompt: str,
+    prompt_parts: _OpenAIContentParts,
+    context: str | None,
+    use_real_mode: bool,
+    client_mode: bool,
+    client_messages: list[dict[str, Any]],
+    disable_repl: bool,
+    max_escalation: Any,
+    sampling_kwargs: dict[str, Any],
+    request_keys: dict[str, Any],
+    escalation_plan: Any,
+    parity_decision: Any,
+    predispatch_telemetry: dict[str, Any] | None,
+    bp_telemetry: dict[str, Any] | None,
+    dynamic_bp_enabled: bool,
+    primitives: Any,
+    cancel_event: threading.Event,
+    session_lifecycle: _V1SessionLifecycle,
+) -> StreamingResponse | JSONResponse:
+    """Run the streaming SSE path for ``/v1/chat/completions``."""
+    @closes_lanes
+    async def generate_stream() -> AsyncGenerator[str, None]:
+        start_time = time.perf_counter()
+        total_tokens = 0
+        response_text = ""
+        response_reasoning: str | None = None
+        finish_reason = "stop"
+        client_tool_calls: list[dict[str, Any]] = []
+        client_usage: OpenAIUsage | None = None
+        repl_for_metadata: REPLEnvironment | None = None
+        repl_budget_state: _ReplBudgetState | None = None
+        first_chunk = True
+        streamed_content: list[str] = []
+        reasoning_filter = _LeadingReasoningChunkFilter()
+        can_stream_model_text = (
+            use_real_mode
+            and not prompt_parts.image_base64
+            and (client_mode or disable_repl)
+            and not (escalation_plan is not None and escalation_plan.enabled)
+        )
+        routing_extra = {"x_role": role} if request.x_show_routing else None
+
+        def content_delta(content: str) -> str:
+            nonlocal first_chunk
+            delta = (
+                {"role": "assistant", "content": content}
+                if first_chunk
+                else {"content": content}
+            )
+            first_chunk = False
+            return _make_chat_chunk(
+                chat_id=chat_id,
+                created=created,
+                model=request.model,
+                delta=delta,
+                extra=routing_extra,
+            )
+
+        async def stream_call(call):
+            call_cancel_event = threading.Event()
+
+            def invoke(sink):
+                chunk_ctx = (
+                    primitives.chunk_sink(sink)
+                    if callable(getattr(primitives, "chunk_sink", None))
+                    else nullcontext()
+                )
+                with primitives.request_context(
+                    cancel_check=lambda: cancel_event.is_set() or call_cancel_event.is_set(),
+                    session_id=request.x_session_id or session_lifecycle.session_id,
+                ), chunk_ctx:
+                    return call(sink)
+
+            async with aclosing(
+                _iter_thread_call_chunks(invoke, cancel_event=call_cancel_event)
+            ) as chunks:
+                async for kind, value in chunks:
+                    if kind == "chunk":
+                        safe_content = reasoning_filter.feed(value)
+                        if safe_content:
+                            streamed_content.append(safe_content)
+                            yield "event", content_delta(safe_content)
+                    else:
+                        yield kind, value
+
+        if not use_real_mode:
+            mock_response = f"[MOCK] Processed via {role}: {prompt[:100]}..."
+            for i, char in enumerate(mock_response):
+                yield _make_chat_chunk(
+                    chat_id=chat_id,
+                    created=created,
+                    model=request.model,
+                    delta={"content": char} if i > 0 else {"role": "assistant", "content": char},
+                )
+            response_text = mock_response
+        else:
+            if primitives is None:
+                yield _sse_error_event(
+                    chat_id=chat_id,
+                    created=created,
+                    model=request.model,
+                    message="LLM primitives not initialized — check server_urls config",
+                    error_type="primitives_unavailable",
+                    status_code=503,
+                )
+                yield "data: [DONE]\n\n"
+                return
+
+            combined_context = _combined_prompt_with_context(prompt, context)
+            repl_final_answered = False
+
+            if client_mode:
+                try:
+                    if can_stream_model_text:
+                        async with aclosing(
+                            stream_call(
+                                lambda sink: _run_client_tool_completion(
+                                    primitives,
+                                    request,
+                                    client_messages,
+                                    role=role,
+                                    sampling_kwargs=sampling_kwargs,
+                                    on_chunk=sink,
+                                )
+                            )
+                        ) as chunks:
+                            async for kind, value in chunks:
+                                if kind == "event":
+                                    yield value
+                                elif kind == "result":
+                                    (
+                                        response_text,
+                                        client_tool_calls,
+                                        finish_reason,
+                                        client_usage,
+                                    ) = value
+                                else:
+                                    raise value
+                    else:
+                        response_text, client_tool_calls, finish_reason, client_usage = (
+                            await asyncio.to_thread(
+                                _run_client_tool_completion,
+                                primitives,
+                                request,
+                                client_messages,
+                                role=role,
+                                sampling_kwargs=sampling_kwargs,
+                            )
+                        )
+                    _raise_admission_denied_text(response_text)
+                    if can_stream_model_text:
+                        split_reasoning, split_answer = _split_leading_reasoning(response_text)
+                        if split_reasoning is not None:
+                            response_reasoning = split_reasoning
+                            response_text = split_answer
+                except Exception as e:
+                    yield _sse_error_for_exception(
+                        e,
+                        chat_id=chat_id,
+                        created=created,
+                        model=request.model,
+                        role=role,
+                        error_prefix="Backend failed",
+                        log_label="Streaming client-tool call failed for role %s (chat %s)",
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                total_tokens = primitives.total_tokens_generated
+            elif prompt_parts.image_base64:
+                try:
+                    response_text = await _run_openai_vision_completion(
+                        prompt=prompt,
+                        context=context,
+                        image_base64=prompt_parts.image_base64,
+                        role=role,
+                        primitives=primitives,
+                        state=state,
+                        task_id=chat_id,
+                    )
+                    _raise_admission_denied_text(response_text)
+                except Exception as e:
+                    yield _sse_error_for_exception(
+                        e,
+                        chat_id=chat_id,
+                        created=created,
+                        model=request.model,
+                        role=role,
+                        error_prefix="Vision request failed",
+                        log_label="Streaming vision request failed for role %s (chat %s)",
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                total_tokens = primitives.total_tokens_generated
+            elif disable_repl:
+                try:
+                    direct_prompt = _direct_call_prompt(
+                        combined_context, role, getattr(state, "registry", None)
+                    )
+                    call_reasoning: str | None = None
+                    if can_stream_model_text:
+                        def _direct_stream_call(sink):
+                            nonlocal call_reasoning
+                            text = primitives.llm_call(
+                                direct_prompt,
+                                role=role,
+                                n_tokens=request.max_tokens,
+                                skip_suffix=True,
+                                on_chunk=sink,
+                                **sampling_kwargs,
+                            )
+                            call_reasoning = _last_call_reasoning(primitives)
+                            return text
+
+                        async with aclosing(stream_call(_direct_stream_call)) as chunks:
+                            async for kind, value in chunks:
+                                if kind == "event":
+                                    yield value
+                                elif kind == "result":
+                                    response_text = value
+                                else:
+                                    raise value
+                    else:
+                        response_text, call_reasoning = await asyncio.to_thread(
+                            _llm_call_with_reasoning,
+                            primitives,
+                            direct_prompt,
+                            role=role,
+                            n_tokens=request.max_tokens,
+                            skip_suffix=True,
+                            **sampling_kwargs,
+                        )
+                    _raise_admission_denied_text(response_text)
+                    inband_error = inband_error_text(response_text)
+                    if inband_error is not None:
+                        raise _V1InbandBackendError(inband_error)
+                except Exception as e:
+                    yield _sse_error_for_exception(
+                        e,
+                        chat_id=chat_id,
+                        created=created,
+                        model=request.model,
+                        role=role,
+                        error_prefix="Direct call failed",
+                        log_label="Streaming direct call failed for role %s (chat %s)",
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                response_reasoning, response_text = _split_leading_reasoning(response_text)
+                if response_reasoning is None:
+                    # RI-23: chat lane — the server already split it off.
+                    response_reasoning = call_reasoning or _last_call_reasoning(primitives)
+                total_tokens = primitives.total_tokens_generated
+            else:
+                try:
+                    repl_outcome = await _run_v1_repl_loop(
+                        request=request,
+                        prompt=prompt,
+                        combined_context=combined_context,
+                        role=role,
+                        primitives=primitives,
+                        state=state,
+                        sampling_kwargs=sampling_kwargs,
+                        fallback_on_max_turns=True,
+                    )
+                except Exception as e:
+                    yield _sse_error_for_exception(
+                        e,
+                        chat_id=chat_id,
+                        created=created,
+                        model=request.model,
+                        role=role,
+                        error_prefix="Error during generation",
+                        log_label="Streaming generation failed for role %s (chat %s)",
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                response_text = repl_outcome.response_text
+                response_reasoning = repl_outcome.response_reasoning
+                finish_reason = repl_outcome.finish_reason
+                repl_final_answered = repl_outcome.repl_final_answered
+                repl_for_metadata = repl_outcome.repl
+                repl_budget_state = repl_outcome.budget_state
+                total_tokens = primitives.total_tokens_generated
+
+            (
+                response_text,
+                response_reasoning,
+                finish_reason,
+                client_usage,
+            ) = await _apply_v1_escalation(
+                escalation_plan=escalation_plan,
+                client_mode=client_mode,
+                client_tool_calls=client_tool_calls,
+                image_input=bool(prompt_parts.image_base64),
+                disable_repl=disable_repl,
+                repl_final_answered=repl_final_answered,
+                response_text=response_text,
+                response_reasoning=response_reasoning,
+                finish_reason=finish_reason,
+                client_usage=client_usage,
+                prompt=prompt,
+                combined_context=combined_context,
+                primitives=primitives,
+                state=state,
+                chat_id=chat_id,
+            )
+            if escalation_plan is not None and escalation_plan.enabled:
+                total_tokens = primitives.total_tokens_generated
+
+            first_chunk = not streamed_content
+            if response_reasoning:
+                delta = (
+                    {"role": "assistant", "reasoning_content": response_reasoning}
+                    if first_chunk
+                    else {"reasoning_content": response_reasoning}
+                )
+                first_chunk = False
+                yield _make_chat_chunk(
+                    chat_id=chat_id,
+                    created=created,
+                    model=request.model,
+                    delta=delta,
+                    extra=routing_extra,
+                )
+
+            if streamed_content:
+                observed = "".join(streamed_content)
+                if not response_text.startswith(observed):
+                    yield _sse_error_event(
+                        chat_id=chat_id,
+                        created=created,
+                        model=request.model,
+                        message="streamed text differs from the completed response",
+                        error_type="stream_integrity_error",
+                        status_code=502,
+                    )
+                    yield "data: [DONE]\n\n"
+                    return
+                remainder = response_text[len(observed):]
+                if remainder:
+                    yield content_delta(remainder)
+            elif response_text:
+                # A route, cache hit, or legacy backend without a chunk
+                # source emits one completed delta; never simulate tokens
+                # by replaying characters.
+                yield content_delta(response_text)
+
+            # HS-4 P0.1: one delta per tool call, complete arguments.
+            for tc_index, tool_call in enumerate(client_tool_calls):
+                delta: dict[str, Any] = {
+                    "tool_calls": [{"index": tc_index, **tool_call}],
+                }
+                if first_chunk:
+                    delta = {"role": "assistant", "content": None, **delta}
+                first_chunk = False
+                yield _make_chat_chunk(
+                    chat_id=chat_id,
+                    created=created,
+                    model=request.model,
+                    delta=delta,
+                    extra=routing_extra,
+                )
+
+        escalation_receipt = record_escalation(
+            escalation_plan,
+            chat_id=chat_id,
+            request_keys=request_keys,
+            primitives=primitives,
+        )
+        escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
+        session_lifecycle.persist_assistant_turn(response_text, finish=finish_reason)
+        stream_self_check = await _observe_v1_turn_self_check(
+            enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
+            prompt=prompt,
+            response_text=response_text or "",
+            role=role,
+            client_mode=client_mode,
+            disable_repl=disable_repl,
+            finish_reason=finish_reason,
+            tool_calls_count=len(client_tool_calls),
+            state=state,
+        )
+        final_extra: dict[str, Any] = {}
+        if escalation_surface is not None:
+            final_extra["x_escalation"] = escalation_surface
+        if request.x_show_routing:
+            final_extra["x_orchestrator_metadata"] = _build_v1_orchestrator_metadata(
+                request=request,
+                role=role,
+                elapsed_seconds=time.perf_counter() - start_time,
+                total_tokens=total_tokens,
+                include_tokens=True,
+                max_escalation=max_escalation,
+                disable_repl=disable_repl,
+                sampling_kwargs=sampling_kwargs,
+                repl_for_metadata=repl_for_metadata,
+                repl_budget_state=repl_budget_state,
+                client_mode=client_mode,
+                use_real_mode=use_real_mode,
+                client_tool_calls=client_tool_calls,
+                escalation_receipt=escalation_receipt,
+                bp_telemetry=bp_telemetry,
+                predispatch_telemetry=predispatch_telemetry,
+                self_check=stream_self_check,
+                parity_decision=parity_decision,
+                request_keys=request_keys,
+            )
+        yield _make_chat_chunk(
+            chat_id=chat_id,
+            created=created,
+            model=request.model,
+            delta={},
+            finish_reason=finish_reason,
+            extra=final_extra or None,
+        )
+        if _stream_include_usage(request):
+            stream_usage = _default_usage(prompt, total_tokens, response_text, primitives)
+            yield _make_chat_chunk(
+                chat_id=chat_id,
+                created=created,
+                model=request.model,
+                choices=[],
+                extra={"usage": stream_usage.model_dump()},
+            )
+        yield "data: [DONE]\n\n"
+
+    stream = generate_stream()
+    # The first generation is consumed before StreamingResponse is returned,
+    # so Starlette's response disconnect handling cannot observe it yet.
+    watcher = asyncio.create_task(watch_disconnect(http_request, cancel_event))
+
+    async def _cleanup_stream_resources(target_stream: Any) -> None:
+        cancel_event.set()
+        watcher.cancel()
+        try:
+            await asyncio.gather(watcher, return_exceptions=True)
+        finally:
+            try:
+                await target_stream.aclose()
+            finally:
+                try:
+                    _clear_request_trace_keys(primitives, request_keys)
+                finally:
+                    await session_lifecycle.release()
+
+    try:
+        first = await anext(stream, None)
+    except BaseException:
+        await _cleanup_stream_resources(stream)
+        raise
+    if first is not None and first.startswith("data: "):
+        event = json.loads(first[6:])
+        error = event.get("error", {})
+        if error.get("code") == 503 and error.get("type") in {
+            "admission_denied",
+            "contention_denied",
+            "context_overflow",
+        }:
+            await _cleanup_stream_resources(stream)
+            if dynamic_bp_enabled:
+                from src.scheduling.queue_backpressure import (
+                    DEFAULT_CONTENTION_FALLBACK_S,
+                    record_backpressure_bounce,
+                    resolve_backpressure_decision,
+                )
+
+                bounce_decision = resolve_backpressure_decision(
+                    admission=getattr(state, "admission", None),
+                    role=resolved_role_name,
+                    backend_url=resolved_backend_url,
+                    fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                    for_bounce=True,
+                )
+                record_backpressure_bounce(
+                    bounce_decision,
+                    route="/v1/chat/completions",
+                    error_kind=str(error.get("type") or "admission_denied"),
+                    role=resolved_role_name,
+                    task_id=chat_id,
+                    progress_logger=getattr(state, "progress_logger", None),
+                )
+                return _v1_backpressure_bounce_response(
+                    bp_decision=bounce_decision,
+                    error_obj=error,
+                    detail=error["message"],
+                )
+            return JSONResponse(
+                status_code=503,
+                content={"error": error, "detail": error["message"]},
+                headers={"Retry-After": "5", "retry-after-ms": "5000"},
+            )
+
+    async def replay_stream():
+        try:
+            if first is not None:
+                yield first
+            async for event in stream:
+                yield event
+        finally:
+            await _cleanup_stream_resources(stream)
+
+    replay = replay_stream()
+
+    async def _cleanup_replay() -> None:
+        await _cleanup_stream_resources(replay)
+
+    return StreamingResponse(
+        replay,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+        background=BackgroundTask(_cleanup_replay),
+    )
+
+
+async def _run_v1_non_streaming(
+    *,
+    request: OpenAIChatRequest,
+    http_request: Request,
+    state: AppState,
+    f: Any,
+    chat_id: str,
+    created: int,
+    role: Any,
+    resolved_role_name: str,
+    resolved_backend_url: str,
+    prompt: str,
+    prompt_parts: _OpenAIContentParts,
+    context: str | None,
+    use_real_mode: bool,
+    client_mode: bool,
+    client_messages: list[dict[str, Any]],
+    disable_repl: bool,
+    max_escalation: Any,
+    sampling_kwargs: dict[str, Any],
+    request_keys: dict[str, Any],
+    escalation_plan: Any,
+    parity_decision: Any,
+    predispatch_telemetry: dict[str, Any] | None,
+    bp_telemetry: dict[str, Any] | None,
+    dynamic_bp_enabled: bool,
+    primitives: Any,
+    cancel_event: threading.Event,
+    session_lifecycle: _V1SessionLifecycle,
+) -> OpenAIChatResponse:
+    """Run the non-streaming JSON path for ``/v1/chat/completions``."""
+    start_time = time.perf_counter()
+    total_tokens = 0
+    finish_reason = "stop"
+    client_tool_calls: list[dict[str, Any]] = []
+    client_usage: OpenAIUsage | None = None
+    response_reasoning: str | None = None
+    repl_for_metadata: REPLEnvironment | None = None
+    repl_budget_state: _ReplBudgetState | None = None
+
+    try:
+        if not use_real_mode:
+            response_text = f"[MOCK] Processed via {role}: {prompt[:100]}..."
+        else:
+            watcher = asyncio.create_task(watch_disconnect(http_request, cancel_event))
+            try:
+                if primitives is None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="LLM primitives not initialized — check server_urls config",
+                    )
+
+                combined_context = _combined_prompt_with_context(prompt, context)
+                repl_final_answered = False
+
+                if client_mode:
+                    response_text, client_tool_calls, finish_reason, client_usage = (
+                        await asyncio.to_thread(
+                            _run_client_tool_completion,
+                            primitives,
+                            request,
+                            client_messages,
+                            role=role,
+                            sampling_kwargs=sampling_kwargs,
+                        )
+                    )
+                elif prompt_parts.image_base64:
+                    response_text = await _run_openai_vision_completion(
+                        prompt=prompt,
+                        context=context,
+                        image_base64=prompt_parts.image_base64,
+                        role=role,
+                        primitives=primitives,
+                        state=state,
+                        task_id=chat_id,
+                    )
+                elif disable_repl:
+                    response_text, call_reasoning = await asyncio.to_thread(
+                        _llm_call_with_reasoning,
+                        primitives,
+                        _direct_call_prompt(
+                            combined_context, role, getattr(state, "registry", None)
+                        ),
+                        role=role,
+                        n_tokens=request.max_tokens,
+                        skip_suffix=True,
+                        **sampling_kwargs,
+                    )
+                    _raise_admission_denied_text(response_text)
+                    inband_error = inband_error_text(response_text)
+                    if inband_error is not None:
+                        raise _V1InbandBackendError(inband_error)
+                    response_reasoning, response_text = _split_leading_reasoning(response_text)
+                    if response_reasoning is None:
+                        response_reasoning = call_reasoning or _last_call_reasoning(primitives)
+                else:
+                    repl_outcome = await _run_v1_repl_loop(
+                        request=request,
+                        prompt=prompt,
+                        combined_context=combined_context,
+                        role=role,
+                        primitives=primitives,
+                        state=state,
+                        sampling_kwargs=sampling_kwargs,
+                        fallback_on_max_turns=False,
+                    )
+                    response_text = repl_outcome.response_text
+                    response_reasoning = repl_outcome.response_reasoning
+                    finish_reason = repl_outcome.finish_reason
+                    repl_final_answered = repl_outcome.repl_final_answered
+                    repl_for_metadata = repl_outcome.repl
+                    repl_budget_state = repl_outcome.budget_state
+
+                (
+                    response_text,
+                    response_reasoning,
+                    finish_reason,
+                    client_usage,
+                ) = await _apply_v1_escalation(
+                    escalation_plan=escalation_plan,
+                    client_mode=client_mode,
+                    client_tool_calls=client_tool_calls,
+                    image_input=bool(prompt_parts.image_base64),
+                    disable_repl=disable_repl,
+                    repl_final_answered=repl_final_answered,
+                    response_text=response_text,
+                    response_reasoning=response_reasoning,
+                    finish_reason=finish_reason,
+                    client_usage=client_usage,
+                    prompt=prompt,
+                    combined_context=combined_context,
+                    primitives=primitives,
+                    state=state,
+                    chat_id=chat_id,
+                )
+                total_tokens = primitives.total_tokens_generated
+
+            except HTTPException:
+                raise
+            except _V1InbandBackendError as e:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Backend failed: {e.inband_error}",
+                ) from e
+            except AdmissionDenied as e:
+                if dynamic_bp_enabled:
+                    from src.scheduling.queue_backpressure import (
+                        DEFAULT_CONTENTION_FALLBACK_S,
+                        record_backpressure_bounce,
+                        resolve_backpressure_decision,
+                    )
+
+                    bounce_decision = resolve_backpressure_decision(
+                        admission=getattr(state, "admission", None),
+                        role=resolved_role_name,
+                        backend_url=resolved_backend_url,
+                        fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
+                        for_bounce=True,
+                    )
+                    record_backpressure_bounce(
+                        bounce_decision,
+                        route="/v1/chat/completions",
+                        error_kind="admission_denied",
+                        role=resolved_role_name,
+                        task_id=chat_id,
+                        progress_logger=getattr(state, "progress_logger", None),
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail=str(e),
+                        headers=bounce_decision.headers(),
+                    ) from e
+                raise HTTPException(
+                    status_code=503,
+                    detail=str(e),
+                    headers={"Retry-After": "5", "retry-after-ms": "5000"},
+                ) from e
+            except ContextOverflowError:
+                raise
+            except ContentionDenied:
+                raise
+            except Exception as e:
+                logger.exception("Backend failed for role %s (chat %s)", role, chat_id)
+                raise HTTPException(
+                    status_code=502, detail=f"Backend failed: {e}"
+                ) from e
+            finally:
+                cancel_event.set()
+                watcher.cancel()
+                try:
+                    await asyncio.gather(watcher, return_exceptions=True)
+                finally:
+                    _clear_request_trace_keys(primitives, request_keys)
+
+        session_lifecycle.persist_assistant_turn(response_text or "", finish=finish_reason)
+    finally:
+        await session_lifecycle.release()
+
+    elapsed = time.perf_counter() - start_time
+    escalation_receipt = record_escalation(
+        escalation_plan,
+        chat_id=chat_id,
+        request_keys=request_keys,
+        primitives=primitives,
+    )
+    escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
+    nonstream_self_check = await _observe_v1_turn_self_check(
+        enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
+        prompt=prompt,
+        response_text=response_text or "",
+        role=role,
+        client_mode=client_mode,
+        disable_repl=disable_repl,
+        finish_reason=finish_reason,
+        tool_calls_count=len(client_tool_calls),
+        state=state,
+    )
+
+    if client_tool_calls:
+        response_message = OpenAIMessage(
+            role="assistant",
+            content=response_text or None,
+            tool_calls=client_tool_calls,
+        )
+    else:
+        response_message = OpenAIMessage(
+            role="assistant",
+            content=response_text,
+            reasoning_content=response_reasoning,
+        )
+
+    response_meta = (
+        _build_v1_orchestrator_metadata(
+            request=request,
+            role=role,
+            elapsed_seconds=elapsed,
+            total_tokens=total_tokens,
+            include_tokens=False,
+            max_escalation=max_escalation,
+            disable_repl=disable_repl,
+            sampling_kwargs=sampling_kwargs,
+            repl_for_metadata=repl_for_metadata,
+            repl_budget_state=repl_budget_state,
+            client_mode=client_mode,
+            use_real_mode=use_real_mode,
+            client_tool_calls=client_tool_calls,
+            escalation_receipt=escalation_receipt,
+            bp_telemetry=bp_telemetry,
+            predispatch_telemetry=predispatch_telemetry,
+            self_check=nonstream_self_check,
+            parity_decision=parity_decision,
+            request_keys=request_keys,
+        )
+        if request.x_show_routing
+        else None
+    )
+
+    return OpenAIChatResponse(
+        id=chat_id,
+        created=created,
+        model=request.model,
+        choices=[
+            OpenAIChoice(
+                index=0,
+                message=response_message,
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=_default_usage(prompt, total_tokens, response_text, primitives),
+        x_orchestrator_metadata=response_meta,
+        x_escalation=escalation_surface,
+    )
+
+
 @router.post("/chat/completions", response_model=None)
 @closes_lanes
 async def openai_chat_completions(
@@ -1735,43 +3240,10 @@ async def openai_chat_completions(
     - Configure ~/.aider.conf.yml with openai-api-base: http://localhost:8000/v1
     - Aider will use this endpoint for all LLM calls
     """
+    control_response = _maybe_handle_v1_control_packet(request, http_request)
+    if control_response is not None:
+        return control_response
 
-    # HS-16 lifecycle control packet. It is intentionally handled before prompt
-    # parsing, role resolution, scheduling, or inference. The feature flag keeps
-    # the release behavior opt-in alongside the observed session registry.
-    if request.x_session_final:
-        # Resolve identity and precedence without touching the live tree: a final
-        # packet may refer to an unknown or already-expired session.
-        subagent_link = _resolve_subagent_link(request, http_request, observe=False)
-        if subagent_link is not None:
-            if subagent_link.session_id is None:
-                raise HTTPException(status_code=422, detail="x_session_final requires a session id")
-            get_registry().end(
-                subagent_link.session_id,
-                event=request.x_session_end_event or "final",
-            )
-        return OpenAIChatResponse(
-            model=request.model,
-            choices=[OpenAIChoice(message=OpenAIMessage(role="assistant", content=""), finish_reason="stop")],
-            usage=OpenAIUsage(),
-        )
-
-    # TOC-WRITER-HOOKS-1: shell-compaction control packet (OpenCode ``session.compacted``).
-    # Like x_session_final it is answered before prompt parsing and never reaches inference.
-    if request.x_session_compacted:
-        session_id = request.x_session_id or http_request.headers.get("x-session-id")
-        if not session_id or len(session_id) > 128:
-            raise HTTPException(status_code=422, detail="x_session_compacted requires a session id")
-        from src.graph import trajectory_artifact
-
-        trajectory_artifact.note_shell_compaction_session(session_id)
-        return OpenAIChatResponse(
-            model=request.model,
-            choices=[OpenAIChoice(message=OpenAIMessage(role="assistant", content=""), finish_reason="stop")],
-            usage=OpenAIUsage(),
-        )
-
-    # Extract the last user message as the prompt
     user_messages = [m for m in request.messages if m.role == "user"]
     if not user_messages:
         raise HTTPException(status_code=400, detail="No user message provided")
@@ -1806,13 +3278,8 @@ async def openai_chat_completions(
                 ),
             )
 
-    # Build conversation context from message history
-    # B2: Apply context compression on structured messages before flattening.
-    # Runs once here, so BOTH the streaming and non-streaming branches below
-    # share the same (visible) fail-open fallback.
     history_messages = list(request.messages[:-1])
     history_messages_dicts = _compressed_history_dicts(history_messages)
-
     context_parts = _context_parts_from_history(
         history_messages_dicts,
         request.tools,
@@ -1820,19 +3287,16 @@ async def openai_chat_completions(
     )
     context = "\n\n".join(context_parts) if context_parts else None
 
-    # Escalation cap and REPL disable flags — pass through to metadata
     max_escalation = request.x_max_escalation
     disable_repl = request.x_disable_repl
     sampling_kwargs = _sampling_kwargs(request)
-
-    # HS-4 P0.2 typed keys; HS-4 P0.1 client-executed tool mode.
     request_keys: dict[str, Any] = _request_keys(request)
     client_mode = request.x_tool_mode == "client"
-    # HS-19a stage 1: record-only parent link (None while the flag is off).
     subagent_link = _resolve_subagent_link(request, http_request)
     if subagent_link is not None:
         request_keys = subagent_link.request_keys(request_keys)
     _enforce_client_session_guard(request, http_request, subagent_link)
+
     client_messages: list[dict[str, Any]] = []
     if client_mode:
         if prompt_parts.image_base64:
@@ -1847,74 +3311,35 @@ async def openai_chat_completions(
 
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
     created = int(time.time())
-    # A1-M1: set on client disconnect or stream close; read by every model call below.
     cancel_event = threading.Event()
 
-    # Determine if we should use real inference
-    # Real mode requires: registry loaded AND mock_mode disabled via env
     from src.features import features
-    from src.config import get_config
 
     f = features()
-    use_real_mode = (
-        state.registry is not None and not f.mock_mode  # Respect mock_mode feature flag
-    )
+    use_real_mode = state.registry is not None and not f.mock_mode
     parity_on = bool(getattr(f, "v1_chat_routing_parity", False))
-    parity_decision = None
 
-    # Map model to role — x_force_role > x_force_model (deprecated alias) >
-    # x_orchestrator_role > model field. Overrides are validated (422) in
-    # _resolve_role_override; the `model` field keeps its own alias handling.
-    role = _resolve_role_override(request)
-    if parity_on and request.x_max_escalation is not None:
-        from src.api.routes.v1_routing_parity import validate_max_escalation
+    role, disable_repl, parity_decision = await _resolve_v1_role(
+        request=request,
+        http_request=http_request,
+        prompt=prompt,
+        history_messages_dicts=history_messages_dicts,
+        image_base64=prompt_parts.image_base64,
+        use_real_mode=use_real_mode,
+        client_mode=client_mode,
+        disable_repl=disable_repl,
+        parity_on=parity_on,
+        chat_id=chat_id,
+        state=state,
+    )
 
-        validate_max_escalation(request.x_max_escalation)
-
-    if role is None:
-        if parity_on and request.model == "orchestrator":
-            from src.api.routes.v1_routing_parity import resolve_v1_chat_parity_route
-            from src.backends.prompt_layout import normalize_source
-
-            history_only_parts = _context_parts_from_history(
-                history_messages_dicts,
-                None,
-                None,
-            )
-            history_context = "\n\n".join(history_only_parts)
-            has_repl_tools = bool(
-                _format_native_tools_for_repl(request.tools, request.tool_choice)
-            )
-            parity_decision = await resolve_v1_chat_parity_route(
-                request=request,
-                prompt=prompt,
-                history_context=history_context,
-                image_base64=prompt_parts.image_base64,
-                use_real_mode=use_real_mode,
-                client_mode=client_mode,
-                has_repl_tools=has_repl_tools,
-                chat_id=chat_id,
-                state=state,
-                x_request_source=normalize_source(
-                    http_request.headers.get("x-request-source")
-                ),
-            )
-            role = parity_decision.role
-            disable_repl = parity_decision.disable_repl
-        elif request.model in FRONTDOOR_MODEL_ALIASES:
-            role = Role.FRONTDOOR
-        else:
-            role = normalize_ingress_role(request.model)
-
-    # Parked role (GPU lent to AutoKernel, src/runtime/gpu_window.py): an explicit
-    # 503 role_parked (app-level handler) before any work, and a preempt request
-    # so this real request starts the drain. Not parked = one cached stat.
     from src.runtime import gpu_window
 
+    resolved_role_name = _role_name(role)
     gpu_window.refuse_if_parked(
-        _role_name(role),
+        resolved_role_name,
         request_id=http_request.headers.get("x-request-id"),
-        caller={"source": "v1_chat_completions", "role": _role_name(role)},
+        caller={"source": "v1_chat_completions", "role": resolved_role_name},
     )
 
     if subagent_link is not None:
@@ -1924,7 +3349,7 @@ async def openai_chat_completions(
             chat_id=chat_id,
             user_id=request.x_user_id,
         )
-    # HS-TD-1: Pre-dispatch closed-set risk/intent classification (non-gating, default off).
+
     predispatch_telemetry: dict[str, Any] | None = None
     if bool(getattr(f, "predispatch_risk_classifier", False)):
         from src.typed_decisions.predispatch_classifier import (
@@ -1949,117 +3374,18 @@ async def openai_chat_completions(
             progress_logger=getattr(state, "progress_logger", None),
         )
 
-    # HS-OD-9: Pre-dispatch dynamic queue-state backpressure (default off).
     dynamic_bp_enabled = bool(getattr(f, "dynamic_queue_backpressure", False))
-    bp_telemetry: dict[str, Any] | None = None
-    resolved_role_name = _role_name(role)
-    resolved_backend_url = ""
-    if dynamic_bp_enabled and use_real_mode:
-        from src.scheduling.queue_backpressure import (
-            DEFAULT_CONTENTION_FALLBACK_S,
-            evaluate_predispatch_backpressure,
-            hold_in_queue_if_budget_fits,
-            record_backpressure_bounce,
-        )
+    bp_telemetry, resolved_backend_url, bounce_response = await _evaluate_v1_backpressure(
+        dynamic_bp_enabled=dynamic_bp_enabled,
+        use_real_mode=use_real_mode,
+        resolved_role_name=resolved_role_name,
+        http_request=http_request,
+        state=state,
+        chat_id=chat_id,
+    )
+    if bounce_response is not None:
+        return bounce_response
 
-        try:
-            _urls = get_config().server_urls.as_dict()
-            _candidate_url = _urls.get(resolved_role_name, "")
-            if isinstance(_candidate_url, str) and "," not in _candidate_url:
-                resolved_backend_url = _candidate_url
-        except Exception:
-            resolved_backend_url = ""
-
-        wait_budget_s: float | None = None
-        raw_budget_ms = http_request.headers.get("x-wait-budget-ms")
-        if raw_budget_ms is not None:
-            try:
-                parsed_ms = float(raw_budget_ms)
-                if math.isfinite(parsed_ms) and parsed_ms >= 0.0:
-                    wait_budget_s = parsed_ms / 1000.0
-            except ValueError:
-                wait_budget_s = None
-        if wait_budget_s is None:
-            raw_env_budget = os.environ.get("ORCHESTRATOR_V1_BACKPRESSURE_HOLD_BUDGET_S", "").strip()
-            if raw_env_budget:
-                try:
-                    parsed_s = float(raw_env_budget)
-                    if math.isfinite(parsed_s) and parsed_s >= 0.0:
-                        wait_budget_s = parsed_s
-                except ValueError:
-                    wait_budget_s = None
-
-        bp_decision = evaluate_predispatch_backpressure(
-            admission=getattr(state, "admission", None),
-            role=resolved_role_name,
-            backend_url=resolved_backend_url,
-            fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
-            wait_budget_s=wait_budget_s,
-        )
-        if bp_decision.should_hold:
-            admitted, bp_decision, _waited_s = await hold_in_queue_if_budget_fits(
-                bp_decision,
-                wait_budget_s=wait_budget_s,
-                recheck=lambda: evaluate_predispatch_backpressure(
-                    admission=getattr(state, "admission", None),
-                    role=resolved_role_name,
-                    backend_url=resolved_backend_url,
-                    fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
-                    wait_budget_s=0.0,
-                ),
-            )
-            if not admitted:
-                record_backpressure_bounce(
-                    bp_decision,
-                    route="/v1/chat/completions",
-                    error_kind="predispatch_backpressure",
-                    role=resolved_role_name,
-                    task_id=chat_id,
-                    progress_logger=getattr(state, "progress_logger", None),
-                )
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "error": {
-                            "message": f"503 service unavailable: queue saturated for {resolved_role_name}",
-                            "type": "admission_denied",
-                            "code": 503,
-                        },
-                        "detail": f"Queue saturated for {resolved_role_name}",
-                        "retry_after_s": bp_decision.retry_after_s,
-                        "retry_after_ms": bp_decision.retry_after_ms,
-                        "retry_after_basis": bp_decision.retry_after_basis,
-                        "backpressure": bp_decision.telemetry(),
-                    },
-                    headers=bp_decision.headers(),
-                )
-        elif bp_decision.should_bounce:
-            record_backpressure_bounce(
-                bp_decision,
-                route="/v1/chat/completions",
-                error_kind="predispatch_backpressure",
-                role=resolved_role_name,
-                task_id=chat_id,
-                progress_logger=getattr(state, "progress_logger", None),
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "message": f"503 service unavailable: queue saturated for {resolved_role_name}",
-                        "type": "admission_denied",
-                        "code": 503,
-                    },
-                    "detail": f"Queue saturated for {resolved_role_name}",
-                    "retry_after_s": bp_decision.retry_after_s,
-                    "retry_after_ms": bp_decision.retry_after_ms,
-                    "retry_after_basis": bp_decision.retry_after_basis,
-                    "backpressure": bp_decision.telemetry(),
-                },
-                headers=bp_decision.headers(),
-            )
-        bp_telemetry = bp_decision.telemetry()
-    # TE-1: None (nothing changes) unless flag v1_escalation is on or x_escalation was sent.
     escalation_plan = _plan_escalation(
         request,
         role,
@@ -2068,1205 +3394,57 @@ async def openai_chat_completions(
         request_keys=request_keys,
         max_escalation=max_escalation if parity_on else None,
     )
+    primitives = _build_v1_primitives(
+        use_real_mode=use_real_mode,
+        state=state,
+        cancel_event=cancel_event,
+        chat_id=chat_id,
+        request_keys=request_keys,
+    )
+    session_lifecycle = _V1SessionLifecycle(request=request, role=role, chat_id=chat_id)
+    context_parts, context, client_messages = await session_lifecycle.acquire_and_recall(
+        http_request=http_request,
+        state=state,
+        prompt=prompt,
+        history_messages=history_messages,
+        context_parts=context_parts,
+        context=context,
+        client_mode=client_mode,
+        client_messages=client_messages,
+    )
 
-    # Build real primitives with server_urls (matching /chat endpoint pattern)
-    primitives = None
-    if use_real_mode:
-        try:
-            from src.llm_primitives import LLMPrimitives
-
-            server_urls = get_config().server_urls.as_dict()
-            primitives = LLMPrimitives(
-                mock_mode=False,
-                server_urls=server_urls,
-                registry=state.registry,
-                health_tracker=state.health_tracker,
-                admission_controller=getattr(state, "admission", None),
-                backend_pool=getattr(state, "backend_pool", None),
-            )
-        except Exception as e:
-            logger.warning("Failed to create LLMPrimitives: %s", e)
-            primitives = None
-        if primitives is not None:
-            # The instance is per request, so its instance-level request hooks reach
-            # every mode, including the streaming body's own task (A1-M1).
-            primitives._request_cancel_check = cancel_event.is_set
-            primitives._request_task_id = chat_id
-        if primitives is not None and request_keys:
-            primitives.set_request_trace_keys(request_keys)
-        if primitives is not None:
-            primitives.bind_request_usage(chat_id)
-
-    # CS-15: opt-in /v1 session-keyed conversation store (ORCHESTRATOR_V1_SESSION_STORE=1).
-    # Default OFF: zero store lookups, zero SQLite writes, 100% byte-identical parity.
-    v1_store: Any = None
-    v1_session_id: str | None = None
-    v1_lease_guard: Any = None
-    v1_fencing_token: int | None = None
-    v1_lease_released = False
-    v1_lease_release_task: asyncio.Task[Any] | None = None
-    v1_ret_turns: int | None = None
-    v1_ret_age: float | None = None
-
-    async def _release_v1_lease() -> None:
-        nonlocal v1_lease_released, v1_lease_release_task
-        if v1_lease_guard is None or v1_lease_released:
-            return
-        if v1_lease_release_task is None:
-            v1_lease_release_task = asyncio.create_task(
-                v1_lease_guard.__aexit__(None, None, None)
-            )
-        interrupted = False
-        while not v1_lease_release_task.done():
-            try:
-                await asyncio.shield(v1_lease_release_task)
-            except asyncio.CancelledError:
-                interrupted = True
-        v1_lease_released = True
-        if interrupted:
-            raise asyncio.CancelledError
-
-    def _persist_v1_assistant_turn(text: str, *, finish: str) -> None:
-        if v1_store is None or v1_session_id is None:
-            return
-        v1_store.append_conversation_turn(
-            v1_session_id,
-            "assistant",
-            text,
-            turn_id=chat_id,
-            metadata={
-                "route": "/v1/chat/completions",
-                "model": request.model,
-                "role": _role_name(role),
-                "finish_reason": finish,
-            },
-            fencing_token=v1_fencing_token,
-            auto_create_session=True,
-            max_turns_per_session=v1_ret_turns,
-            max_age_days=v1_ret_age,
-        )
-
-    if _v1_session_store_enabled():
-        v1_session_id = _resolve_v1_session_store_id(request, http_request)
-        if v1_session_id is not None:
-            v1_store = _resolve_v1_session_store(state, http_request)
-            v1_ret_turns, v1_ret_age = _v1_session_retention_policy()
-            leases_mgr = getattr(v1_store, "leases", None)
-            if leases_mgr is not None:
-                from src.session.lease import HeldSessionLease
-
-                v1_lease_guard = HeldSessionLease(
-                    leases_mgr, v1_session_id, wait_s=0.0, label="v1-chat"
-                )
-                await v1_lease_guard.__aenter__()
-                if v1_lease_guard.error or v1_lease_guard.lease is None:
-                    v1_lease_released = True
-                    if v1_lease_guard.error and v1_lease_guard.error.startswith(
-                        "held_by_other_owner:"
-                    ):
-                        raise HTTPException(status_code=409, detail="session is already in use")
-                    raise HTTPException(status_code=503, detail="session lease is unavailable")
-                v1_fencing_token = v1_lease_guard.token
-            try:
-                v1_store.ensure_session(v1_session_id, project="v1")
-                if not history_messages:
-                    prior_summary = v1_store.get_conversation_summary(v1_session_id)
-                    prior_turns = v1_store.get_conversation_turns(v1_session_id, limit=200)
-                    prior_tail = [
-                        msg
-                        for msg in prior_turns
-                        if prior_summary is None or msg.id > prior_summary.through_message_id
-                    ]
-                    if prior_summary is not None or prior_tail:
-                        recalled_parts: list[str] = []
-                        if prior_summary is not None and prior_summary.summary:
-                            recalled_parts.append(
-                                "Conversation summary:\n"
-                                + neutralise_control_tokens(prior_summary.summary)
-                            )
-                        for msg in prior_tail:
-                            recalled_parts.append(
-                                f"{msg.role.capitalize()}: "
-                                + neutralise_control_tokens(msg.text)
-                            )
-                        context_parts = recalled_parts + context_parts
-                        context = "\n\n".join(context_parts) if context_parts else None
-                        if client_mode:
-                            recalled_client_msgs: list[dict[str, Any]] = []
-                            if prior_summary is not None and prior_summary.summary:
-                                recalled_client_msgs.append(
-                                    {
-                                        "role": "system",
-                                        "content": (
-                                            "Conversation summary:\n"
-                                            + neutralise_control_tokens(prior_summary.summary)
-                                        ),
-                                    }
-                                )
-                            for msg in prior_tail:
-                                recalled_client_msgs.append(
-                                    {"role": msg.role, "content": msg.text}
-                                )
-                            client_messages = recalled_client_msgs + client_messages
-                v1_store.append_conversation_turn(
-                    v1_session_id,
-                    "user",
-                    prompt,
-                    turn_id=chat_id,
-                    metadata={
-                        "route": "/v1/chat/completions",
-                        "model": request.model,
-                        "role": _role_name(role),
-                    },
-                    fencing_token=v1_fencing_token,
-                    auto_create_session=True,
-                    max_turns_per_session=v1_ret_turns,
-                    max_age_days=v1_ret_age,
-                )
-            except BaseException:
-                await _release_v1_lease()
-                raise
-
+    common_kwargs: dict[str, Any] = {
+        "request": request,
+        "http_request": http_request,
+        "state": state,
+        "f": f,
+        "chat_id": chat_id,
+        "created": created,
+        "role": role,
+        "resolved_role_name": resolved_role_name,
+        "resolved_backend_url": resolved_backend_url,
+        "prompt": prompt,
+        "prompt_parts": prompt_parts,
+        "context": context,
+        "use_real_mode": use_real_mode,
+        "client_mode": client_mode,
+        "client_messages": client_messages,
+        "disable_repl": disable_repl,
+        "max_escalation": max_escalation,
+        "sampling_kwargs": sampling_kwargs,
+        "request_keys": request_keys,
+        "escalation_plan": escalation_plan,
+        "parity_decision": parity_decision,
+        "predispatch_telemetry": predispatch_telemetry,
+        "bp_telemetry": bp_telemetry,
+        "dynamic_bp_enabled": dynamic_bp_enabled,
+        "primitives": primitives,
+        "cancel_event": cancel_event,
+        "session_lifecycle": session_lifecycle,
+    }
     if request.stream:
-        # Streaming mode with real orchestration
-        @closes_lanes
-        async def generate_stream() -> AsyncGenerator[str, None]:
-            start_time = time.perf_counter()
-            total_tokens = 0
-            response_text = ""
-            response_reasoning: str | None = None
-            finish_reason = "stop"
-            client_tool_calls: list[dict[str, Any]] = []
-            client_usage: OpenAIUsage | None = None
-            first_chunk = True
-            streamed_content: list[str] = []
-            reasoning_filter = _LeadingReasoningChunkFilter()
-            can_stream_model_text = (
-                use_real_mode and not prompt_parts.image_base64
-                and (client_mode or disable_repl)
-                and not (escalation_plan is not None and escalation_plan.enabled)
-            )
-
-            def content_delta(content: str) -> str:
-                nonlocal first_chunk
-                chunk = {
-                    "id": chat_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": request.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": ({"role": "assistant", "content": content}
-                                  if first_chunk else {"content": content}),
-                        "finish_reason": None,
-                    }],
-                }
-                first_chunk = False
-                if request.x_show_routing:
-                    chunk["x_role"] = role
-                return f"data: {json.dumps(chunk)}\n\n"
-
-            async def stream_call(call):
-                call_cancel_event = threading.Event()
-
-                def invoke(sink):
-                    chunk_ctx = (
-                        primitives.chunk_sink(sink)
-                        if callable(getattr(primitives, "chunk_sink", None))
-                        else nullcontext()
-                    )
-                    with primitives.request_context(
-                        cancel_check=lambda: cancel_event.is_set() or call_cancel_event.is_set(),
-                        session_id=request.x_session_id or v1_session_id,
-                    ), chunk_ctx:
-                        return call(sink)
-
-                async with aclosing(_iter_thread_call_chunks(
-                    invoke, cancel_event=call_cancel_event
-                )) as chunks:
-                    async for kind, value in chunks:
-                        if kind == "chunk":
-                            safe_content = reasoning_filter.feed(value)
-                            if safe_content:
-                                streamed_content.append(safe_content)
-                                yield "event", content_delta(safe_content)
-                        else:
-                            yield kind, value
-
-            if not use_real_mode:
-                # Mock mode fallback
-                mock_response = f"[MOCK] Processed via {role}: {prompt[:100]}..."
-                for i, char in enumerate(mock_response):
-                    chunk = {
-                        "id": chat_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": request.model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": char}
-                                if i > 0
-                                else {"role": "assistant", "content": char},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(chunk)}\n\n"
-                response_text = mock_response
-            else:
-                # Real orchestration with streaming
-                repl_for_metadata: REPLEnvironment | None = None
-                repl_budget_state: _ReplBudgetState | None = None
-                if primitives is None:
-                    # Mirrors the 503 the non-streaming path raises for the same
-                    # condition. This previously streamed the message as assistant
-                    # content and then closed with finish_reason "stop", so a
-                    # misconfigured server was indistinguishable from a model that
-                    # had answered "LLM primitives not initialized".
-                    yield _sse_error_event(
-                        chat_id=chat_id,
-                        created=created,
-                        model=request.model,
-                        message="LLM primitives not initialized — check server_urls config",
-                        error_type="primitives_unavailable",
-                        status_code=503,
-                    )
-                    yield "data: [DONE]\n\n"
-                    return
-
-                if primitives:
-                    # Build combined context
-                    combined_context = _combined_prompt_with_context(prompt, context)
-                    repl_final_answered = False
-
-                    if client_mode:
-                        # Structured tool-call fields are assembled as whole
-                        # calls; text content uses real backend chunks when the
-                        # selected backend supports the streaming lane.
-                        try:
-                            if can_stream_model_text:
-                                async with aclosing(stream_call(
-                                    lambda sink: _run_client_tool_completion(
-                                        primitives, request, client_messages,
-                                        role=role, sampling_kwargs=sampling_kwargs,
-                                        on_chunk=sink,
-                                    )
-                                )) as chunks:
-                                    async for kind, value in chunks:
-                                        if kind == "event":
-                                            yield value
-                                        elif kind == "result":
-                                            (response_text, client_tool_calls, finish_reason,
-                                             client_usage) = value
-                                        else:
-                                            raise value
-                            else:
-                                response_text, client_tool_calls, finish_reason, client_usage = (
-                                    await asyncio.to_thread(
-                                        _run_client_tool_completion,
-                                        primitives, request, client_messages,
-                                        role=role, sampling_kwargs=sampling_kwargs,
-                                    )
-                                )
-                            _raise_admission_denied_text(response_text)
-                            if can_stream_model_text:
-                                split_reasoning, split_answer = _split_leading_reasoning(
-                                    response_text
-                                )
-                                if split_reasoning is not None:
-                                    response_reasoning = split_reasoning
-                                    response_text = split_answer
-                        except (AdmissionDenied, ContentionDenied) as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type=("admission_denied" if isinstance(e, AdmissionDenied)
-                                                        else "contention_denied"),
-                                status_code=503,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except ContextOverflowError as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type="context_overflow",
-                                status_code=503 if e.retryable else 413,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except Exception as e:
-                            logger.exception(
-                                "Streaming client-tool call failed for role %s (chat %s)",
-                                role, chat_id,
-                            )
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=f"Backend failed: {e}",
-                                error_type="backend_error", status_code=502,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        total_tokens = primitives.total_tokens_generated
-                    elif prompt_parts.image_base64:
-                        try:
-                            response_text = await _run_openai_vision_completion(
-                                prompt=prompt,
-                                context=context,
-                                image_base64=prompt_parts.image_base64,
-                                role=role,
-                                primitives=primitives,
-                                state=state,
-                                task_id=chat_id,
-                            )
-                            _raise_admission_denied_text(response_text)
-                        except (AdmissionDenied, ContentionDenied) as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type=("admission_denied" if isinstance(e, AdmissionDenied)
-                                                        else "contention_denied"),
-                                status_code=503,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except ContextOverflowError as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type="context_overflow",
-                                status_code=503 if e.retryable else 413,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except Exception as e:
-                            logger.exception(
-                                "Streaming vision request failed for role %s (chat %s)",
-                                role, chat_id,
-                            )
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=f"Vision request failed: {e}",
-                                error_type="backend_error", status_code=502,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        total_tokens = primitives.total_tokens_generated
-                    elif disable_repl:
-                        # Direct LLM call — no REPL, no code execution.
-                        # /chat's direct-stage prompt contract (_direct_call_prompt).
-                        try:
-                            direct_prompt = _direct_call_prompt(
-                                combined_context, role, getattr(state, "registry", None),
-                            )
-                            call_reasoning: str | None = None
-                            if can_stream_model_text:
-                                def _direct_stream_call(sink):
-                                    nonlocal call_reasoning
-                                    text = primitives.llm_call(
-                                        direct_prompt, role=role,
-                                        n_tokens=request.max_tokens,
-                                        skip_suffix=True, on_chunk=sink,
-                                        **sampling_kwargs,
-                                    )
-                                    call_reasoning = _last_call_reasoning(primitives)
-                                    return text
-
-                                async with aclosing(stream_call(_direct_stream_call)) as chunks:
-                                    async for kind, value in chunks:
-                                        if kind == "event":
-                                            yield value
-                                        elif kind == "result":
-                                            response_text = value
-                                        else:
-                                            raise value
-                            else:
-                                response_text, call_reasoning = await asyncio.to_thread(
-                                    _llm_call_with_reasoning,
-                                    primitives,
-                                    direct_prompt,
-                                    role=role,
-                                    n_tokens=request.max_tokens,
-                                    skip_suffix=True,
-                                    **sampling_kwargs,
-                                )
-                            _raise_admission_denied_text(response_text)
-                        except (AdmissionDenied, ContentionDenied) as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type=("admission_denied" if isinstance(e, AdmissionDenied)
-                                                        else "contention_denied"),
-                                status_code=503,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except ContextOverflowError as e:
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=str(e), error_type="context_overflow",
-                                status_code=503 if e.retryable else 413,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        except Exception as e:
-                            logger.exception(
-                                "Streaming direct call failed for role %s (chat %s)",
-                                role, chat_id,
-                            )
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=f"Direct call failed: {e}",
-                                error_type="backend_error", status_code=502,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        # In-band guard: llm_call returns "[ERROR: ...]" rather
-                        # than raising on backend failure. Emit the terminal
-                        # error event instead of streaming it as content.
-                        inband_error = inband_error_text(response_text)
-                        if inband_error is not None:
-                            logger.warning(
-                                "Streaming backend in-band failure for role %s (chat %s): %s",
-                                role, chat_id, inband_error,
-                            )
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message=f"Backend failed: {inband_error}",
-                                error_type="backend_error", status_code=502,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        response_reasoning, response_text = _split_leading_reasoning(
-                            response_text
-                        )
-                        if response_reasoning is None:
-                            # RI-23: chat lane — the server already split it off.
-                            response_reasoning = call_reasoning or _last_call_reasoning(primitives)
-                        total_tokens = primitives.total_tokens_generated
-                    else:
-                        # Create REPL environment
-                        repl = REPLEnvironment(
-                            context=combined_context,
-                            llm_primitives=primitives,
-                            tool_registry=state.tool_registry,
-                            script_registry=state.script_registry,
-                            role=role,
-                            tool_context=tool_context_for(task_type_for_role(role)),
-                            **_repl_memrl_kwargs(state),
-                        )
-                        repl_for_metadata = repl
-                        repl_budget_state = _ReplBudgetState.for_request(
-                            request,
-                            explicit_contract=_explicit_repl_max_tokens_enabled(),
-                        )
-
-                        # Run orchestration loop (simplified for streaming)
-                        max_turns = repl_budget_state.max_turns
-
-                        for turn in range(max_turns):
-                            call_n_tokens, stop_reason = repl_budget_state.next_call_n_tokens(
-                                primitives
-                            )
-                            if call_n_tokens is None:
-                                if stop_reason == "length":
-                                    finish_reason = "length"
-                                break
-
-                            repl_state = repl.get_state()
-                            root_prompt = build_root_lm_prompt(
-                                state=repl_state,
-                                original_prompt=prompt,
-                                last_output="",
-                                last_error="",
-                                turn=turn,
-                            )
-
-                            try:
-                                code, turn_reasoning = await asyncio.to_thread(
-                                    _llm_call_with_reasoning,
-                                    primitives,
-                                    root_prompt,
-                                    role=role,
-                                    n_tokens=call_n_tokens,
-                                    **sampling_kwargs,
-                                )
-                                _raise_admission_denied_text(code)
-                                # In-band guard: "[ERROR: ...]" at start-of-answer
-                                # is a backend failure, not a generation — do not
-                                # extract/auto-wrap/execute it as the answer.
-                                inband_error = inband_error_text(code)
-                                if inband_error is not None:
-                                    logger.warning(
-                                        "Streaming backend in-band failure for role %s (chat %s): %s",
-                                        role, chat_id, inband_error,
-                                    )
-                                    yield _sse_error_event(
-                                        chat_id=chat_id, created=created, model=request.model,
-                                        message=f"Backend failed: {inband_error}",
-                                        error_type="backend_error", status_code=502,
-                                    )
-                                    yield "data: [DONE]\n\n"
-                                    return
-                                code = extract_code_from_response(code)
-                                code = auto_wrap_final(code)
-                            except (AdmissionDenied, ContentionDenied) as e:
-                                yield _sse_error_event(
-                                    chat_id=chat_id, created=created, model=request.model,
-                                    message=str(e), error_type=("admission_denied" if isinstance(e, AdmissionDenied)
-                                                        else "contention_denied"),
-                                    status_code=503,
-                                )
-                                yield "data: [DONE]\n\n"
-                                return
-                            except ContextOverflowError as e:
-                                yield _sse_error_event(
-                                    chat_id=chat_id, created=created, model=request.model,
-                                    message=str(e), error_type="context_overflow",
-                                    status_code=503 if e.retryable else 413,
-                                )
-                                yield "data: [DONE]\n\n"
-                                return
-                            except Exception as e:
-                                # Was: code = FINAL("Error during generation: ...").
-                                # That fed the backend failure back through the REPL
-                                # as though the model had ANSWERED with it, so it
-                                # left as ordinary assistant content.
-                                logger.exception(
-                                    "Streaming generation failed for role %s (chat %s)",
-                                    role, chat_id,
-                                )
-                                yield _sse_error_event(
-                                    chat_id=chat_id, created=created, model=request.model,
-                                    message=f"Error during generation: {e}",
-                                    error_type="backend_error", status_code=502,
-                                )
-                                yield "data: [DONE]\n\n"
-                                return
-
-                            # Execute in REPL
-                            result = await _execute_repl_turn(repl, code)
-                            turn_finish = repl_budget_state.settle_after_turn(
-                                primitives, is_final=bool(result.is_final)
-                            )
-
-                            if result.is_final:
-                                response_text = result.final_answer or ""
-                                # RI-23: the reasoning of the turn that answered.
-                                response_reasoning = turn_reasoning
-                                repl_final_answered = True
-                                finish_reason = "stop"
-                                break
-                            elif result.output:
-                                response_text = result.output
-
-                            if turn_finish == "length":
-                                finish_reason = "length"
-                                break
-                        else:
-                            # Max turns reached
-                            response_text = response_text or f"[Completed {max_turns} turns]"
-
-                        total_tokens = primitives.total_tokens_generated
-
-                    # TE-1: /chat's post-answer escalation hooks (flag v1_escalation).
-                    if escalation_plan is not None and escalation_plan.enabled:
-                        escalated_text = await _escalate_v1_answer(
-                            escalation_plan,
-                            _escalation_stage(
-                                client_mode=client_mode,
-                                client_tool_calls=client_tool_calls,
-                                image_input=bool(prompt_parts.image_base64),
-                                disable_repl=disable_repl,
-                                repl_final_answered=repl_final_answered,
-                            ),
-                            answer=response_text,
-                            question=prompt,
-                            direct_prompt=combined_context,
-                            primitives=primitives,
-                            state=state,
-                            chat_id=chat_id,
-                        )
-                        if escalated_text != response_text:
-                            response_text = escalated_text
-                            response_reasoning = None  # belonged to the replaced answer
-                            finish_reason = "stop"
-                        total_tokens = primitives.total_tokens_generated
-                        client_usage = _escalated_client_usage(client_usage, escalation_plan)
-
-                    first_chunk = not streamed_content
-                    if response_reasoning:
-                        # The direct call's split-off <think> block, as one
-                        # reasoning_content delta ahead of the content deltas.
-                        chunk = {
-                            "id": chat_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": ({"role": "assistant",
-                                               "reasoning_content": response_reasoning}
-                                              if first_chunk
-                                              else {"reasoning_content": response_reasoning}),
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        first_chunk = False
-                        if request.x_show_routing:
-                            chunk["x_role"] = role
-                        yield f"data: {json.dumps(chunk)}\n\n"
-
-                    if streamed_content:
-                        observed = "".join(streamed_content)
-                        if not response_text.startswith(observed):
-                            yield _sse_error_event(
-                                chat_id=chat_id, created=created, model=request.model,
-                                message="streamed text differs from the completed response",
-                                error_type="stream_integrity_error", status_code=502,
-                            )
-                            yield "data: [DONE]\n\n"
-                            return
-                        remainder = response_text[len(observed):]
-                        if remainder:
-                            yield content_delta(remainder)
-                    elif response_text:
-                        # A route, cache hit, or legacy backend without a chunk
-                        # source emits one completed delta; never simulate tokens
-                        # by replaying characters.
-                        yield content_delta(response_text)
-
-                    # HS-4 P0.1: one delta per tool call, complete arguments.
-                    for tc_index, tool_call in enumerate(client_tool_calls):
-                        delta: dict[str, Any] = {
-                            "tool_calls": [{"index": tc_index, **tool_call}],
-                        }
-                        if first_chunk:
-                            delta = {"role": "assistant", "content": None, **delta}
-                        chunk = {
-                            "id": chat_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": request.model,
-                            "choices": [
-                                {"index": 0, "delta": delta, "finish_reason": None}
-                            ],
-                        }
-                        first_chunk = False
-                        if request.x_show_routing:
-                            chunk["x_role"] = role
-                        yield f"data: {json.dumps(chunk)}\n\n"
-
-            escalation_receipt = record_escalation(
-                escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
-            )
-            escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
-            _persist_v1_assistant_turn(response_text, finish=finish_reason)
-            stream_self_check = await _observe_v1_turn_self_check(
-                enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
-                prompt=prompt,
-                response_text=response_text or "",
-                role=role,
-                client_mode=client_mode,
-                disable_repl=disable_repl,
-                finish_reason=finish_reason,
-                tool_calls_count=len(client_tool_calls),
-                state=state,
-            )
-            # Final chunk with finish_reason
-            final_chunk = {
-                "id": chat_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": request.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": finish_reason,
-                    }
-                ],
-            }
-            if escalation_surface is not None:
-                final_chunk["x_escalation"] = escalation_surface
-            if request.x_show_routing:
-                meta = {
-                    "role": role,
-                    "elapsed_seconds": time.perf_counter() - start_time,
-                    "tokens": total_tokens,
-                }
-                if max_escalation:
-                    meta["max_escalation"] = max_escalation
-                if disable_repl:
-                    meta["repl_disabled"] = True
-                meta.update(_sampling_metadata(sampling_kwargs))
-                if locals().get("repl_for_metadata") is not None:
-                    meta.update(
-                        _repl_token_contract_metadata(
-                            request,
-                            budget_state=locals().get("repl_budget_state"),
-                        )
-                    )
-                if client_mode and use_real_mode:
-                    _apply_client_tool_contract_metadata(meta, client_tool_calls)
-                else:
-                    _apply_openai_tool_contract_metadata(
-                        meta,
-                        request_tools=request.tools,
-                        repl=locals().get("repl_for_metadata"),
-                    )
-                if escalation_receipt is not None:
-                    meta["escalation"] = escalation_receipt
-                if bp_telemetry is not None:
-                    meta["backpressure"] = bp_telemetry
-                if predispatch_telemetry is not None:
-                    meta["predispatch_classification"] = predispatch_telemetry
-                if stream_self_check is not None:
-                    meta["self_check"] = stream_self_check
-                if parity_decision is not None:
-                    meta.update(parity_decision.metadata())
-                _apply_request_key_metadata(meta, request_keys)
-                final_chunk["x_orchestrator_metadata"] = meta
-            yield f"data: {json.dumps(final_chunk)}\n\n"
-            # stream_options.include_usage (OpenAI spec; @ai-sdk/openai-compatible
-            # sends it by default from OpenCode): one extra chunk, empty choices,
-            # carrying usage — after the finish_reason chunk, before [DONE].
-            if _stream_include_usage(request):
-                stream_usage = _default_usage(prompt, total_tokens, response_text, primitives)
-                usage_chunk = {
-                    "id": chat_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": request.model,
-                    "choices": [],
-                    "usage": stream_usage.model_dump(),
-                }
-                yield f"data: {json.dumps(usage_chunk)}\n\n"
-            yield "data: [DONE]\n\n"
-
-        stream = generate_stream()
-        # The first generation is consumed before StreamingResponse is returned,
-        # so Starlette's response disconnect handling cannot observe it yet.
-        watcher = asyncio.create_task(watch_disconnect(http_request, cancel_event))
-
-        async def _cleanup_stream_resources(target_stream: Any) -> None:
-            cancel_event.set()
-            watcher.cancel()
-            try:
-                await asyncio.gather(watcher, return_exceptions=True)
-            finally:
-                try:
-                    await target_stream.aclose()
-                finally:
-                    try:
-                        _clear_request_trace_keys(primitives, request_keys)
-                    finally:
-                        await _release_v1_lease()
-
-        try:
-            first = await anext(stream, None)
-        except BaseException:
-            await _cleanup_stream_resources(stream)
-            raise
-        if first is not None and first.startswith("data: "):
-            event = json.loads(first[6:])
-            error = event.get("error", {})
-            if error.get("code") == 503 and error.get("type") in {
-                "admission_denied", "contention_denied", "context_overflow"
-            }:
-                await _cleanup_stream_resources(stream)
-                if dynamic_bp_enabled:
-                    from src.scheduling.queue_backpressure import (
-                        DEFAULT_CONTENTION_FALLBACK_S,
-                        record_backpressure_bounce,
-                        resolve_backpressure_decision,
-                    )
-
-                    bounce_decision = resolve_backpressure_decision(
-                        admission=getattr(state, "admission", None),
-                        role=resolved_role_name,
-                        backend_url=resolved_backend_url,
-                        fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
-                        for_bounce=True,
-                    )
-                    record_backpressure_bounce(
-                        bounce_decision,
-                        route="/v1/chat/completions",
-                        error_kind=str(error.get("type") or "admission_denied"),
-                        role=resolved_role_name,
-                        task_id=chat_id,
-                        progress_logger=getattr(state, "progress_logger", None),
-                    )
-                    return JSONResponse(
-                        status_code=503,
-                        content={
-                            "error": error,
-                            "detail": error["message"],
-                            "retry_after_s": bounce_decision.retry_after_s,
-                            "retry_after_ms": bounce_decision.retry_after_ms,
-                            "retry_after_basis": bounce_decision.retry_after_basis,
-                            "backpressure": bounce_decision.telemetry(),
-                        },
-                        headers=bounce_decision.headers(),
-                    )
-                return JSONResponse(
-                    status_code=503,
-                    content={"error": error, "detail": error["message"]},
-                    headers={"Retry-After": "5", "retry-after-ms": "5000"},
-                )
-
-        async def replay_stream():
-            try:
-                if first is not None:
-                    yield first
-                async for event in stream:
-                    yield event
-            finally:
-                await _cleanup_stream_resources(stream)
-
-        replay = replay_stream()
-
-        async def _cleanup_replay() -> None:
-            await _cleanup_stream_resources(replay)
-
-        return StreamingResponse(
-            replay,
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-            },
-            background=BackgroundTask(_cleanup_replay),
-        )
-    else:
-        # Non-streaming mode with real orchestration
-        start_time = time.perf_counter()
-        total_tokens = 0
-        finish_reason = "stop"
-        client_tool_calls: list[dict[str, Any]] = []
-        client_usage: OpenAIUsage | None = None
-        response_reasoning: str | None = None
-
-        try:
-            if not use_real_mode:
-                # Mock mode fallback
-                response_text = f"[MOCK] Processed via {role}: {prompt[:100]}..."
-                repl_for_metadata = None
-                repl_budget_state = None
-            else:
-                # Real orchestration
-                repl_for_metadata = None
-                repl_budget_state = None
-                watcher = asyncio.create_task(watch_disconnect(http_request, cancel_event))
-                try:
-                    if primitives is None:
-                        raise HTTPException(
-                            status_code=503,
-                            detail="LLM primitives not initialized — check server_urls config",
-                        )
-
-                    combined_context = _combined_prompt_with_context(prompt, context)
-                    repl_final_answered = False
-
-                    if client_mode:
-                        response_text, client_tool_calls, finish_reason, client_usage = (
-                            await asyncio.to_thread(
-                                _run_client_tool_completion,
-                                primitives, request, client_messages,
-                                role=role, sampling_kwargs=sampling_kwargs,
-                            )
-                        )
-                    elif prompt_parts.image_base64:
-                        response_text = await _run_openai_vision_completion(
-                            prompt=prompt,
-                            context=context,
-                            image_base64=prompt_parts.image_base64,
-                            role=role,
-                            primitives=primitives,
-                            state=state,
-                            task_id=chat_id,
-                        )
-                    elif disable_repl:
-                        # Direct LLM call — no REPL, no code execution.
-                        # /chat's direct-stage prompt contract (_direct_call_prompt).
-                        response_text, call_reasoning = await asyncio.to_thread(
-                            _llm_call_with_reasoning,
-                            primitives,
-                            _direct_call_prompt(
-                                combined_context, role, getattr(state, "registry", None),
-                            ),
-                            role=role,
-                            n_tokens=request.max_tokens,
-                            skip_suffix=True,
-                            **sampling_kwargs,
-                        )
-                        # llm_call does not raise on backend failure — it returns an
-                        # in-band "[ERROR: ...]" at start-of-answer (LLMPrimitives
-                        # fail-open contract). Without this, that string reached the
-                        # client as assistant content with HTTP 200 (HS-OD-2).
-                        _raise_admission_denied_text(response_text)
-                        inband_error = inband_error_text(response_text)
-                        if inband_error is not None:
-                            raise HTTPException(
-                                status_code=502,
-                                detail=f"Backend failed: {inband_error}",
-                            )
-                        response_reasoning, response_text = _split_leading_reasoning(
-                            response_text
-                        )
-                        if response_reasoning is None:
-                            # RI-23: chat lane — the server already split it off.
-                            response_reasoning = call_reasoning or _last_call_reasoning(primitives)
-                    else:
-                        repl = REPLEnvironment(
-                            context=combined_context,
-                            llm_primitives=primitives,
-                            tool_registry=state.tool_registry,
-                            script_registry=state.script_registry,
-                            role=role,
-                            tool_context=tool_context_for(task_type_for_role(role)),
-                            **_repl_memrl_kwargs(state),
-                        )
-                        repl_for_metadata = repl
-                        repl_budget_state = _ReplBudgetState.for_request(
-                            request,
-                            explicit_contract=_explicit_repl_max_tokens_enabled(),
-                        )
-
-                        max_turns = repl_budget_state.max_turns
-
-                        response_text = ""
-                        for turn in range(max_turns):
-                            call_n_tokens, stop_reason = repl_budget_state.next_call_n_tokens(
-                                primitives
-                            )
-                            if call_n_tokens is None:
-                                if stop_reason == "length":
-                                    finish_reason = "length"
-                                break
-
-                            repl_state = repl.get_state()
-                            root_prompt = build_root_lm_prompt(
-                                state=repl_state,
-                                original_prompt=prompt,
-                                last_output="",
-                                last_error="",
-                                turn=turn,
-                            )
-
-                            code, turn_reasoning = await asyncio.to_thread(
-                                _llm_call_with_reasoning,
-                                primitives,
-                                root_prompt,
-                                role=role,
-                                n_tokens=call_n_tokens,
-                                **sampling_kwargs,
-                            )
-                            _raise_admission_denied_text(code)
-                            # Same in-band guard as the direct path: an "[ERROR: ...]"
-                            # generation is a backend failure, not code to auto-wrap
-                            # and execute as the model's final answer.
-                            inband_error = inband_error_text(code)
-                            if inband_error is not None:
-                                raise HTTPException(
-                                    status_code=502,
-                                    detail=f"Backend failed: {inband_error}",
-                                )
-                            code = extract_code_from_response(code)
-                            code = auto_wrap_final(code)
-
-                            result = await _execute_repl_turn(repl, code)
-                            turn_finish = repl_budget_state.settle_after_turn(
-                                primitives, is_final=bool(result.is_final)
-                            )
-
-                            if result.is_final:
-                                response_text = result.final_answer or ""
-                                # RI-23: the reasoning of the turn that answered.
-                                response_reasoning = turn_reasoning
-                                repl_final_answered = True
-                                finish_reason = "stop"
-                                break
-                            elif result.output:
-                                response_text = result.output
-
-                            if turn_finish == "length":
-                                finish_reason = "length"
-                                break
-
-                    # TE-1: /chat's post-answer escalation hooks (flag v1_escalation).
-                    if escalation_plan is not None and escalation_plan.enabled:
-                        escalated_text = await _escalate_v1_answer(
-                            escalation_plan,
-                            _escalation_stage(
-                                client_mode=client_mode,
-                                client_tool_calls=client_tool_calls,
-                                image_input=bool(prompt_parts.image_base64),
-                                disable_repl=disable_repl,
-                                repl_final_answered=repl_final_answered,
-                            ),
-                            answer=response_text,
-                            question=prompt,
-                            direct_prompt=combined_context,
-                            primitives=primitives,
-                            state=state,
-                            chat_id=chat_id,
-                        )
-                        if escalated_text != response_text:
-                            response_text = escalated_text
-                            response_reasoning = None  # belonged to the replaced answer
-                            finish_reason = "stop"
-                        client_usage = _escalated_client_usage(client_usage, escalation_plan)
-
-                    total_tokens = primitives.total_tokens_generated
-
-                except HTTPException:
-                    # Already carries its own status — including the 503 raised a few
-                    # lines above for uninitialised primitives, which the old blanket
-                    # `except Exception` swallowed into a 200.
-                    raise
-                except AdmissionDenied as e:
-                    if dynamic_bp_enabled:
-                        from src.scheduling.queue_backpressure import (
-                            DEFAULT_CONTENTION_FALLBACK_S,
-                            record_backpressure_bounce,
-                            resolve_backpressure_decision,
-                        )
-
-                        bounce_decision = resolve_backpressure_decision(
-                            admission=getattr(state, "admission", None),
-                            role=resolved_role_name,
-                            backend_url=resolved_backend_url,
-                            fallback_delay_s=DEFAULT_CONTENTION_FALLBACK_S,
-                            for_bounce=True,
-                        )
-                        record_backpressure_bounce(
-                            bounce_decision,
-                            route="/v1/chat/completions",
-                            error_kind="admission_denied",
-                            role=resolved_role_name,
-                            task_id=chat_id,
-                            progress_logger=getattr(state, "progress_logger", None),
-                        )
-                        raise HTTPException(
-                            status_code=503,
-                            detail=str(e),
-                            headers=bounce_decision.headers(),
-                        ) from e
-                    raise HTTPException(
-                        status_code=503, detail=str(e),
-                        headers={"Retry-After": "5", "retry-after-ms": "5000"},
-                    ) from e
-                except ContextOverflowError:
-                    # Dedicated app-level handler: 413 (too large for the role) or
-                    # 503 + Retry-After (shared KV pool stayed exhausted).
-                    raise
-                except ContentionDenied:
-                    # Has a dedicated app-level handler (503 + Retry-After +
-                    # failure_provenance). Swallowing it here turned a documented
-                    # back-pressure signal into a model answer, so callers retried
-                    # nothing and the denial never showed up in error metrics.
-                    raise
-                except Exception as e:
-                    # HS-OD-2: a backend failure is an upstream failure, not a
-                    # completion. 502 rather than 500 — this route is a gateway in
-                    # front of the llama.cpp fleet, and the fault is the upstream's.
-                    logger.exception("Backend failed for role %s (chat %s)", role, chat_id)
-                    raise HTTPException(
-                        status_code=502, detail=f"Backend failed: {e}"
-                    ) from e
-                finally:
-                    cancel_event.set()
-                    watcher.cancel()
-                    try:
-                        await asyncio.gather(watcher, return_exceptions=True)
-                    finally:
-                        _clear_request_trace_keys(primitives, request_keys)
-
-            _persist_v1_assistant_turn(response_text or "", finish=finish_reason)
-        finally:
-            await _release_v1_lease()
-
-        elapsed = time.perf_counter() - start_time
-        escalation_receipt = record_escalation(
-            escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
-        )
-        escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
-        nonstream_self_check = await _observe_v1_turn_self_check(
-            enabled=bool(getattr(f, "per_turn_self_check_noul", False)),
-            prompt=prompt,
-            response_text=response_text or "",
-            role=role,
-            client_mode=client_mode,
-            disable_repl=disable_repl,
-            finish_reason=finish_reason,
-            tool_calls_count=len(client_tool_calls),
-            state=state,
-        )
-
-        if client_tool_calls:
-            response_message = OpenAIMessage(
-                role="assistant",
-                content=response_text or None,
-                tool_calls=client_tool_calls,
-            )
-        else:
-            response_message = OpenAIMessage(
-                role="assistant",
-                content=response_text,
-                reasoning_content=response_reasoning,
-            )
-
-        if request.x_show_routing:
-            response_meta = {
-                "role": role,
-                "elapsed_seconds": elapsed,
-                **({"max_escalation": max_escalation} if max_escalation else {}),
-                **({"repl_disabled": True} if disable_repl else {}),
-                **_sampling_metadata(sampling_kwargs),
-            }
-            if repl_for_metadata is not None:
-                response_meta.update(
-                    _repl_token_contract_metadata(
-                        request,
-                        budget_state=repl_budget_state,
-                    )
-                )
-            if client_mode and use_real_mode:
-                _apply_client_tool_contract_metadata(response_meta, client_tool_calls)
-            else:
-                _apply_openai_tool_contract_metadata(
-                    response_meta,
-                    request_tools=request.tools,
-                    repl=repl_for_metadata,
-                )
-            if escalation_receipt is not None:
-                response_meta["escalation"] = escalation_receipt
-            if bp_telemetry is not None:
-                response_meta["backpressure"] = bp_telemetry
-            if predispatch_telemetry is not None:
-                response_meta["predispatch_classification"] = predispatch_telemetry
-            if nonstream_self_check is not None:
-                response_meta["self_check"] = nonstream_self_check
-            if parity_decision is not None:
-                response_meta.update(parity_decision.metadata())
-            _apply_request_key_metadata(response_meta, request_keys)
-        else:
-            response_meta = None
-
-        return OpenAIChatResponse(
-            id=chat_id,
-            created=created,
-            model=request.model,
-            choices=[
-                OpenAIChoice(
-                    index=0,
-                    message=response_message,
-                    finish_reason=finish_reason,
-                )
-            ],
-            usage=_default_usage(prompt, total_tokens, response_text, primitives),
-            x_orchestrator_metadata=response_meta,
-            x_escalation=escalation_surface,
-        )
+        return await _create_v1_streaming_response(**common_kwargs)
+    return await _run_v1_non_streaming(**common_kwargs)
 
 
 @router.get("/models/{model_id}", response_model=OpenAIModelInfo, response_model_exclude_none=True)

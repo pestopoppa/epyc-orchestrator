@@ -13,11 +13,6 @@ def test_available_roles_degrades_to_compatibility_aliases(monkeypatch):
     monkeypatch.setattr(openai_compat, "_live_stack_role_ids", lambda: [])
 
     assert openai_compat.available_roles() == ["orchestrator", "architect", "worker"]
-    assert openai_compat._degraded_available_roles() == []
-
-
-def test_degraded_available_roles_does_not_reconstruct_manifest_topology() -> None:
-    assert openai_compat._degraded_available_roles() == []
 
 
 def test_available_roles_uses_stack_prior_roles_when_present(monkeypatch):

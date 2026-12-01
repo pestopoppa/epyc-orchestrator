@@ -12,7 +12,8 @@ Stage functions:
     _execute_mock()      -- Mock mode response
     _execute_vision()    -- Vision pipeline (OCR, VL, multi-file)
     _execute_delegated() -- Architect delegation mode
-    _execute_react()     -- ReAct via REPL structured_mode (legacy, unreachable)
+    _execute_react()     -- ReAct via REPL structured_mode (selectable via force_mode='react')
+    _execute_edit()      -- Stage 8b2: one-shot transactional file edit mode
     _execute_direct()    -- Direct LLM call mode
     _execute_repl()      -- REPL orchestration mode
     _annotate_error()    -- Detect error answers -> set error_code/error_detail
@@ -25,9 +26,10 @@ Module layout:
     delegation_stage.py  -- Stage 7: architect delegation
     proactive_stage.py   -- Stage 7.5: proactive parallel delegation
     scout_stage.py       -- Stage 6.8: INF-78 OAB-8 read-only scouts before the planner turn
+    edit_stage.py        -- Stage 8b2: transactional file edit stage
     direct_stage.py      -- Stage 9: direct LLM call
     repl_executor.py     -- Stage 10: REPL orchestration loop
-    stream_adapter.py    -- SSE streaming adapter (unified_streaming flag)
+    stream_adapter.py    -- SSE streaming adapter (shared by legacy & unified /chat/stream)
 """
 
 from src.api.routes.chat_pipeline.routing import (

@@ -1,15 +1,17 @@
 """Chat endpoints for the orchestrator API.
 
-Thin orchestrator module containing only endpoint functions and the
-_handle_chat() / chat_stream() pipelines. All helper functions have been
-extracted into focused modules during Phase 1 decomposition:
+Hosts ``/chat``, ``/chat/stream``, ``/chat/reward``, and ``/chat/delegation-report``
+endpoints along with request-level orchestration helpers (cheap-first speculative
+pre-filter, scout-stage dispatch, and the ``_handle_chat()`` stage dispatcher).
+Core pipeline stages and helpers live in focused sibling modules:
 
-- chat_utils.py      — Constants + utility functions
-- chat_vision.py     — Vision pipeline (OCR, VL routing, ReAct VL)
+- chat_utils.py       — Constants + utility functions
+- chat_vision.py      — Vision pipeline (OCR, VL routing, ReAct VL)
 - chat_summarization.py — Two-stage/three-stage context processing
-- chat_review.py     — Output quality detection, plan review
-- chat_delegation.py — Architect delegation (TOON parsing, multi-loop)
-- chat_routing.py    — Intent classification, mode selection, routing
+- chat_review.py      — Output quality detection, plan review
+- chat_delegation.py  — Architect delegation (TOON parsing, multi-loop)
+- chat_routing.py     — Intent classification, mode selection, routing
+- chat_pipeline/      — Stage implementations (routing, direct, edit, repl, stream)
 """
 
 from __future__ import annotations
@@ -42,14 +44,7 @@ from src.runtime import routing_stage_timing
 from src.scheduling import contention_gate_capture, gate_observation
 from src.delegation_reports import load_report
 from src.task_ir import canonicalize_task_ir
-from src.prompt_builders import (
-    build_root_lm_prompt,
-    build_routing_context,
-    extract_code_from_response,
-    auto_wrap_final,
-    classify_error,
-    build_escalation_prompt,
-)
+from src.prompt_builders import build_root_lm_prompt
 from src.prompt_builders.builder import build_corpus_context
 from src.prompt_builders.resolver import prompt_dir_override
 from src.spec_policy import speculative_n_max_override
@@ -60,32 +55,16 @@ from src.api.services.memrl import (
     store_external_reward,
 )
 from src.llm_primitives import LLMPrimitives
-from src.repl_environment import REPLEnvironment
 from src.repl_environment.child_lane import closes_lanes
-from src.escalation import (
-    EscalationPolicy,
-    EscalationContext,
-    EscalationAction,
-)
 from src.roles import Role, architect_repl_allowed
 from src.sse_utils import (
     create_sse_response,
-    token_event,
-    thinking_event,
-    turn_start_event,
-    turn_end_event,
-    error_event,
-    final_event,
     done_event,
-    tool_start_event,
-    tool_end_event,
+    error_event,
 )
 
 # Decomposed modules (Phase 1 — extract-and-move, no behavior changes)
-from src.api.routes.chat_utils import (
-    _resolve_answer,
-    watch_disconnect,
-)
+from src.api.routes.chat_utils import watch_disconnect
 from src.api.routes.chat_review import (
     _plan_review_abort_message,
     _plan_review_should_abort,
@@ -134,9 +113,9 @@ from src.api.routes.chat_pipeline import (
     _annotate_error,
     _attach_budget_diagnostics,
 )
+from src.api.routes.chat_pipeline.edit_stage import _execute_edit
 from src.api.routes.chat_pipeline.vision_stage import _vision_roles
 from src.api.routes.chat_pipeline.script_interceptor import try_intercept
-from src.api.routes.chat_pipeline.telemetry import llm_completion_meta
 from src.api.routes.chat_pipeline.routing_decision import task_type_for_role
 from src.tool_policy import tool_context_for
 
@@ -861,16 +840,85 @@ async def _run_scout_stage(
     return request.model_copy(update={"prompt": augment_prompt(request.prompt, stage.block)})
 
 
+async def _run_cheap_first_gate(
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: Any,
+    state: AppState,
+    start_time: float,
+    initial_role: Any,
+    execution_mode: str,
+) -> ChatResponse | None:
+    """Stage 7.9: run cheap-first bypass checks and speculative pre-filter (A1-15)."""
+    chat_cfg = get_config().chat
+    cheap_first_role = chat_cfg.try_cheap_first_role
+    cheap_first_phase = chat_cfg.try_cheap_first_phase
+    task_type = routing.task_ir.get("task_type")
+    xmas_enforced_non_cheap_role = (
+        routing.xmas_meta
+        and routing.xmas_meta.get("applied") is True
+        and str(initial_role) != str(cheap_first_role)
+    )
+    if xmas_enforced_non_cheap_role:
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=False,
+            passed=None,
+            reason="xmas_enforce",
+            cheap_role=cheap_first_role,
+            phase=cheap_first_phase,
+            detail="xmas_enforce_applied",
+        )
+        return None
+    if (
+        request.prompt.lower().startswith(_FACTUAL_QUESTION_PREFIXES)
+        or task_type in _REPL_ONLY_TASK_TYPES
+    ):
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=False,
+            passed=None,
+            reason="pre_bypass",
+            cheap_role=cheap_first_role,
+            phase=cheap_first_phase,
+            detail="factual_prefix_or_repl_only_task",
+        )
+        return None
+
+    cheap_result = await _try_cheap_first(
+        request, routing, primitives, state, start_time, initial_role, execution_mode
+    )
+    if cheap_result is None:
+        return None
+    if (
+        cheap_result.answer
+        and "<answer>" in cheap_result.answer
+        and "</answer>" not in cheap_result.answer
+    ):
+        cheap_result.answer += "</answer>"
+    if cheap_result.answer and "<answer>" not in cheap_result.answer:
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=True,
+            passed=False,
+            reason="raw_answer_without_answer_tag",
+            cheap_role=cheap_result.routed_to,
+            phase=cheap_first_phase,
+            answer_chars=len(cheap_result.answer),
+        )
+        return None
+    return cheap_result
+
+
 async def _handle_chat(
     request: ChatRequest,
     state: AppState,
     cancel_event: threading.Event | None = None,
 ) -> ChatResponse:
-    """Thin dispatcher — routes through pipeline stages.
-
-    Phase 1b restructure: each stage is a named function in chat_pipeline.py.
-    The 1,091-line monolith is now ~80 lines of orchestration calling
-    independently testable stage functions.
+    """Pipeline dispatcher — orchestrates stages in ``chat_pipeline/``.
 
     Pipeline:
         0. try_intercept()      → zero-token local response (flag-gated)
@@ -881,8 +929,9 @@ async def _handle_chat(
         5. _plan_review_gate()  → optional routing adjustment
         6. _execute_vision()    → ChatResponse | None (vision early return)
         6.8 _run_scout_stage()  → INF-78 OAB-8 read-only scouts (only when request.scouts)
-        7. Mode selection       → "direct" / "react" / "repl" / "delegated"
-        8. Mode handler         → ChatResponse
+        7. Mode selection       → "direct" / "react" / "repl" / "delegated" / "edit"
+        7.9 _run_cheap_first_gate() → speculative cheap-first pre-filter
+        8. Mode handler         → ChatResponse (delegated / react / edit / direct / repl)
         9. _annotate_error()    → set error_code/error_detail on failures
     """
     start_time = time.perf_counter()
@@ -1179,64 +1228,9 @@ async def _handle_chat(
                 return _finalize(vision_mm)
 
         # Stage 7.9: Try-cheap-first speculative pre-filter.
-        # Attempts the task with the cheapest HOT model (7B, 44 t/s) before
-        # routing to expensive specialists. On quality gate pass, returns the
-        # cheap answer (2-3x faster). On fail, falls through to normal pipeline.
-        # Bypass cheap-first for: factual recall questions (coding model hallucinates),
-        # and task types that require multi-step REPL execution (coder, agentic).
-        _task_type = routing.task_ir.get("task_type")
-        _cheap_first_role = get_config().chat.try_cheap_first_role
-        _xmas_enforced_non_cheap_role = (
-            routing.xmas_meta
-            and routing.xmas_meta.get("applied") is True
-            and str(initial_role) != str(_cheap_first_role)
+        cheap_result = await _run_cheap_first_gate(
+            request, routing, primitives, state, start_time, initial_role, execution_mode
         )
-        if _xmas_enforced_non_cheap_role:
-            _log_cheap_first_counter(
-                state,
-                routing.task_id,
-                attempted=False,
-                passed=None,
-                reason="xmas_enforce",
-                cheap_role=_cheap_first_role,
-                phase=get_config().chat.try_cheap_first_phase,
-                detail="xmas_enforce_applied",
-            )
-            cheap_result = None
-        elif request.prompt.lower().startswith(_FACTUAL_QUESTION_PREFIXES) or _task_type in _REPL_ONLY_TASK_TYPES:
-            _log_cheap_first_counter(
-                state,
-                routing.task_id,
-                attempted=False,
-                passed=None,
-                reason="pre_bypass",
-                cheap_role=get_config().chat.try_cheap_first_role,
-                phase=get_config().chat.try_cheap_first_phase,
-                detail="factual_prefix_or_repl_only_task",
-            )
-            cheap_result = None
-        else:
-            cheap_result = await _try_cheap_first(
-                request, routing, primitives, state, start_time, initial_role, execution_mode,
-            )
-        if cheap_result is not None:
-            if cheap_result.answer and "<answer>" in cheap_result.answer and "</answer>" not in cheap_result.answer:
-                cheap_result.answer += "</answer>"
-            # Raw code answers (no <answer> tag) fall through to REPL — the cheap
-            # model returned a function body without formatting (e.g. HumanEval/MBPP
-            # intercepted before task_type bypass fires). REPL handles these correctly.
-            if cheap_result.answer and "<answer>" not in cheap_result.answer:
-                _log_cheap_first_counter(
-                    state,
-                    routing.task_id,
-                    attempted=True,
-                    passed=False,
-                    reason="raw_answer_without_answer_tag",
-                    cheap_role=cheap_result.routed_to,
-                    phase=get_config().chat.try_cheap_first_phase,
-                    answer_chars=len(cheap_result.answer),
-                )
-                cheap_result = None
         if cheap_result is not None:
             return _finalize(cheap_result)
 
@@ -1272,209 +1266,42 @@ async def _handle_chat(
             if result is not None:
                 return _finalize(result)
 
-        # 8b2: Edit-transaction mode — one-shot full-file edit for ROUTINE file edits.
-        # Diagnosis 2026-05-27 (handoffs/active/multi-file-coding-completion-capability.md):
-        # the coding role solves these edits in ONE shot (one-shot ablation 5/5 on the same
-        # tasks+verifiers) but cannot reliably navigate the multi-turn REPL read->edit->FINAL
-        # loop. This bypasses that loop: assemble the workspace files -> ask the model ONCE for
-        # the complete new files -> apply transactionally (snapshot/write/compile-check/rollback)
-        # -> auto-finalize. The REPL stays for exploratory computation.
-        #   SAFETY: requires BOTH the flag (ORCHESTRATOR_EDIT_TRANSACTION=1) AND a scoped
-        #   task-root (ORCHESTRATOR_EDIT_ROOT pointing at the workspace) — without the scoped
-        #   root, assemble_context would read/rewrite the whole orchestrator repo. An EXPLICIT
-        #   force_mode="edit" with either precondition missing FAILS CLOSED (412) rather than
-        #   silently using the REPL path this work exists to avoid. Default-off => no prod change.
+        # 8b2: Edit-transaction mode — one-shot full-file edit (chat_pipeline/edit_stage.py)
         if execution_mode == "edit" and request.real_mode:
-            from src.edit_transaction import run_edit_transaction, edit_transaction_enabled
-            from src.repl_environment.task_root import task_root_active, get_task_root
-            from src.chat_completions_roles import chat_completions_roles
-
-            _et_scope = task_root_mod.request_scope()
-            if _et_scope is not None and not _et_scope.can_write:
-                # INF-78 OAB-1: a task_root-scoped request with edit_mode='none' cannot write.
-                raise HTTPException(
-                    status_code=412,
-                    detail="force_mode='edit' requires edit_mode='direct' on a task_root-scoped request",
-                )
-            if not edit_transaction_enabled() or not task_root_active():
-                missing = []
-                if not edit_transaction_enabled():
-                    missing.append("ORCHESTRATOR_EDIT_TRANSACTION=1")
-                if not task_root_active():
-                    missing.append("a scoped ORCHESTRATOR_EDIT_ROOT directory")
-                raise HTTPException(
-                    status_code=412,
-                    detail="force_mode='edit' precondition not met: requires " + " and ".join(missing),
-                )
-
-            _et_cc_roles = chat_completions_roles()
-            _captured: dict = {}
-
-            def _edit_llm_call(edit_prompt: str) -> str:
-                # Same contract as the direct branch: template orchestrator-side unless the role
-                # routes through /v1/chat/completions (then llama-server --jinja applies it).
-                p = edit_prompt
-                if str(initial_role) not in _et_cc_roles:
-                    from src.api.routes.chat_utils import apply_chat_template_for_role
-                    p = apply_chat_template_for_role(
-                        str(initial_role), p, registry=getattr(state, "registry", None),
-                    )
-                req2 = (request.model_copy(update={"prompt": p})
-                        if hasattr(request, "model_copy") else request.copy(update={"prompt": p}))
-                resp = _execute_direct(req2, routing, primitives, state, start_time, initial_role)
-                _captured["resp"] = resp
-                return resp.answer or ""
-
-            review_enabled = bool(features().review_before_commit_consult)
-            review_before_commit = None
-            review_before_commit_gate = None
-            if review_enabled:
-                def _review_before_commit(review_context: str) -> tuple[dict, dict]:
-                    from src.orchestration.consultation import consult
-
-                    from src.roles import resolve_reviewer_role
-
-                    # ARCHSWAP-20260927: review/plan work stays on the 27B. This is
-                    # REVIEW work, so it follows the reviewer binding (default
-                    # architect_critic = the MI210 27B the skill's 2 s max_queue_wait_ms
-                    # was sized for), not the consultant role architect_general (now CPU
-                    # Flash-Next). The skill is declared under architect_critic in
-                    # orchestration/interaction_skills.yaml; a reviewer override must
-                    # name a role that carries it.
-                    return consult(
-                        consultant_role=str(resolve_reviewer_role()),
-                        requester_role=str(initial_role),
-                        skill="review_before_commit",
-                        context=review_context,
-                        primitives=primitives,
-                    )
-
-                review_before_commit = _review_before_commit
-                if bool(features().review_before_commit_targeted_gate):
-                    from src.orchestration.review_consult_gate import review_before_commit_gate_from_context
-
-                    def _targeted_review_gate(context: dict) -> dict:
-                        context = dict(context)
-                        context["signals"] = {
-                            "difficulty_band": str(getattr(routing, "difficulty_band", "") or ""),
-                            "factual_risk_band": str(getattr(routing, "factual_risk_band", "") or ""),
-                            "factual_risk_score": float(getattr(routing, "factual_risk_score", 0.0) or 0.0),
-                            "benchmark_class": str(getattr(request, "batch_id", "") or ""),
-                            "latency_budget_remaining_s": max(0.0, request_deadline_s - time.perf_counter()),
-                        }
-                        decision = review_before_commit_gate_from_context(context)
-                        return {"enabled": decision.enabled, "reasons": list(decision.reasons)}
-
-                    review_before_commit_gate = _targeted_review_gate
-
-            def _edit_finish_reason() -> str:
-                # TD-21.21 (coordinator review of 56e33d49): reading the plain
-                # `primitives._last_inference_meta` attribute here was UNSAFE --
-                # `_init_primitives` (chat_pipeline/routing.py:487) reuses one shared
-                # `state._real_primitives` instance across concurrent requests in the same
-                # worker, so that attribute can hold ANOTHER request's finish reason, and a
-                # truncated edit misread as a natural stop would WRITE a truncated file. Use
-                # `get_last_inference_meta()` instead: a `contextvars.ContextVar` that
-                # `asyncio.to_thread`/`asyncio.Task` isolate per call-context, so a concurrent
-                # request's write against the SAME primitives instance can never be observed
-                # here (see `src/llm_primitives/primitives.py` `_last_inference_meta_ctx`).
-                # `None` (no call made yet in THIS context) maps to "" -- unknown,
-                # fail-closed -- never to a stale or borrowed value.
-                meta = primitives.get_last_inference_meta() or {}
-                return str(meta.get("completion_reason") or "")
-
-            edit_res, _raw = await asyncio.to_thread(
-                run_edit_transaction,
-                _edit_llm_call,
-                request.prompt,
-                get_task_root(),
-                None,
-                review_before_commit=review_before_commit,
-                enable_review_before_commit=review_enabled,
-                review_before_commit_gate=review_before_commit_gate,
-                get_finish_reason=_edit_finish_reason,
+            edit_response = await _execute_edit(
+                request,
+                routing,
+                primitives,
+                state,
+                start_time,
+                initial_role,
+                request_deadline_s,
+                execute_direct_fn=_execute_direct,
             )
-            answer = (
-                edit_res.summary + (": " + ", ".join(edit_res.written) if edit_res.written else "")
-                if edit_res.ok else f"[edit-transaction failed] {edit_res.error}"
-            ) + (f"  (rejected unsafe paths: {edit_res.rejected})" if edit_res.rejected else "")
-            if edit_res.consult_events:
-                from src.orchestration.ask_telemetry import (
-                    ask_telemetry_enabled,
-                    emit_consult_event,
-                )
-
-                if ask_telemetry_enabled() and state.progress_logger is not None:
-                    from src.roles import resolve_reviewer_role
-
-                    _default_consultant = str(resolve_reviewer_role())
-                    for _ev in edit_res.consult_events:
-                        _skipped = bool(_ev.get("skipped", False))
-                        _rerun = _ev.get("rerun_requested")
-                        _outcome = (
-                            "skipped"
-                            if _skipped
-                            else "rerun_requested"
-                            if _rerun
-                            else "advisory"
-                            if _ev.get("success", False)
-                            else "denied"
-                        )
-                        emit_consult_event(
-                            progress_logger=state.progress_logger,
-                            task_id=routing.task_id,
-                            skill=str(_ev.get("skill") or "review_before_commit"),
-                            consultant_role=str(_ev.get("consultant_role") or _default_consultant),
-                            requester_role=str(_ev.get("requester_role") or initial_role),
-                            outcome=_outcome,
-                            reason=str(_ev.get("reason") or ""),
-                            skipped=_skipped,
-                            rerun_requested=_rerun if isinstance(_rerun, bool) else None,
-                            gate_reasons=_ev.get("gate_reasons"),
-                            primitives=primitives,
-                        )
-            base = _captured.get("resp")
-            if base is not None:
-                diagnostics = dict(getattr(base, "delegation_diagnostics", {}) or {})
-                if edit_res.consult_events:
-                    diagnostics["edit_transaction_consult_events"] = edit_res.consult_events
-                upd = {"answer": answer, "mode": "edit", "delegation_diagnostics": diagnostics}
-                base = (base.model_copy(update=upd)
-                        if hasattr(base, "model_copy") else base.copy(update=upd))
-                return _finalize(base)
-            # The model was never called (e.g., scope exceeded caps -> fail-closed); surface the
-            # error instead of silently falling through to the REPL path.
-            raise HTTPException(status_code=422, detail=answer)
+            return _finalize(edit_response)
 
         # 8c: Direct LLM call mode
         if execution_mode == "direct" and request.real_mode:
-            # Per-role chat-template application (replaces the prior hardcoded
-            # Qwen3 ChatML wrap that broke silently after 2026-05-08's
-            # worker_general swap to gemma-4-26B-A4B-it). The helper looks up
-            # the role's model name from the registry and picks the right
-            # turn markers — Qwen for Qwen-family, Gemma for Gemma, Llama3
-            # headers for Llama3, pass-through for unknowns. Without this,
-            # bare text is treated as continuation, not user query — causing
-            # rambling self-correction on Qwen models OR zero-token output on
-            # Gemma when the wrong markers are sent.
-            # 2026-05-23: when this role routes through /v1/chat/completions
-            # (env: ORCHESTRATOR_USE_CHAT_COMPLETIONS_ROLES), skip the
-            # orchestrator-side template wrap entirely — llama-server's
-            # --jinja flag will apply the GGUF's chat template server-side.
-            # Pre-templating would inject our template markers as literal
-            # user content, confusing the model.
             from src.chat_completions_roles import chat_completions_roles
+
             _cc_roles = chat_completions_roles()  # shared SoT (was a divergent inline default)
+            direct_request = request
             if str(initial_role) not in _cc_roles:
                 from src.api.routes.chat_utils import apply_chat_template_for_role
-                request.prompt = apply_chat_template_for_role(
+
+                templated_prompt = apply_chat_template_for_role(
                     str(initial_role),
                     request.prompt,
                     registry=getattr(state, "registry", None),
                 )
+                direct_request = (
+                    request.model_copy(update={"prompt": templated_prompt})
+                    if hasattr(request, "model_copy")
+                    else request.copy(update={"prompt": templated_prompt})
+                )
             _direct_result = await asyncio.to_thread(
                 _execute_direct,
-                request,
+                direct_request,
                 routing,
                 primitives,
                 state,
@@ -1581,53 +1408,20 @@ async def chat_stream(
                 routing_strategy="mock" if use_mock else "rules",
             )
 
-        # Mock mode
+        # Mock mode (shared with unified stream_adapter — A1-06)
         if use_mock:
-            # Emit turn start
-            yield turn_start_event(turn=1, role=str(Role.FRONTDOOR))
+            from src.api.routes.chat_pipeline.stream_adapter import _stream_mock
 
-            # Emit thinking events if thinking_budget > 0 (Claude Code parity)
-            if request.thinking_budget > 0:
-                thinking_steps = [
-                    "Analyzing the user's request...",
-                    f"Request type: {request.prompt[:30].split()[0] if request.prompt else 'unknown'}",
-                    "Determining appropriate response strategy...",
-                    "Preparing response...",
-                ]
-                for step in thinking_steps:
-                    yield thinking_event(step)
-
-            # Check permission mode - in plan mode, only emit analysis
-            if request.permission_mode == "plan":
-                analysis = f"[PLAN MODE] Would process: {request.prompt[:100]}..."
-                yield token_event(analysis)
-                elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-                yield turn_end_event(tokens=len(analysis), elapsed_ms=elapsed_ms)
-                # Log completion (MemRL)
-                if state.progress_logger:
-                    state.progress_logger.log_task_completed(
-                        task_id, success=True, details="Plan mode"
-                    )
-                    score_completed_task(state, task_id)
-                yield done_event()
-                return
-
-            # Simulate streaming tokens
-            mock_response = f"[MOCK] Processed: {request.prompt[:50]}..."
-            for char in mock_response:
-                yield token_event(char)
-
-            # Emit turn end
-            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-            yield turn_end_event(tokens=len(mock_response), elapsed_ms=elapsed_ms)
-
-            # Log completion (MemRL)
-            if state.progress_logger:
-                state.progress_logger.log_task_completed(
-                    task_id, success=True, details="Mock stream"
-                )
-                score_completed_task(state, task_id)
-            yield done_event()
+            async for event in _stream_mock(
+                request,
+                None,
+                state,
+                start_time,
+                task_id=task_id,
+                include_completion_meta=False,
+                score_with_request_flags=False,
+            ):
+                yield event
             return
 
         # Real mode - initialize MemRL components on first real use (lazy loading)
@@ -1663,11 +1457,6 @@ async def chat_stream(
             yield done_event()
             return
 
-        # Create REPL
-        combined_context = request.prompt
-        if request.context:
-            combined_context += f"\n\nContext:\n{request.context}"
-
         with contextlib.ExitStack() as _usage_stack:
             req_ctx_fn = getattr(primitives, "request_context", None)
             if callable(req_ctx_fn):
@@ -1683,30 +1472,13 @@ async def chat_stream(
             from src.llm_primitives.usage_root import record_stream_root
 
             _usage_stack.callback(record_stream_root, request.request_id, primitives)
-            repl = REPLEnvironment(
-                context=combined_context,
-                llm_primitives=primitives,
-                tool_registry=state.tool_registry,
-                script_registry=state.script_registry,
-                role=request.role or Role.FRONTDOOR,
-                # MemRL components for model self-routing
-                retriever=state.hybrid_router.retriever if state.hybrid_router else None,
-                hybrid_router=state.hybrid_router,
-                tool_context=tool_context_for(task_type_for_role(request.role)),
-            )
 
-            # Root LM loop with streaming + escalation support
-            last_output = ""
-            last_error = ""
-            result = None
-            prev_tool_count = 0
-
-            # Escalation tracking (parity with main endpoint)
-            current_role = request.role or Role.FRONTDOOR
             from types import SimpleNamespace
 
+            from src.api.routes.chat_pipeline.stream_adapter import _stream_repl
             from src.backends.repl_thinking_budget import assess_request_budgets
 
+            current_role = request.role or Role.FRONTDOOR
             _legacy_reasoning_budget, _legacy_generation_cap = assess_request_budgets(
                 request, str(current_role), task_id, get_config().chat
             )
@@ -1714,289 +1486,21 @@ async def chat_stream(
                 reasoning_budget=_legacy_reasoning_budget,
                 generation_max_tokens=_legacy_generation_cap,
             )
-            consecutive_failures = 0
-            role_history = [current_role]
-            escalation_prompt = ""
-
-            for turn in range(request.max_turns):
-                turn_start_time_inner = time.perf_counter()
-
-                # Emit turn start with current role
-                yield turn_start_event(turn=turn + 1, role=str(current_role))
-
-                # Get state and build prompt
-                repl_state = repl.get_state()
-                if escalation_prompt:
-                    root_prompt = escalation_prompt
-                    escalation_prompt = ""
-                else:
-                    # Inject routing context on turn 0
-                    routing_ctx = ""
-                    corpus_ctx = ""
-                    if turn == 0:
-                        if state.hybrid_router:
-                            routing_ctx = await asyncio.to_thread(
-                                build_routing_context,
-                                role=current_role,
-                                hybrid_router=state.hybrid_router,
-                                task_description=request.prompt,
-                            )
-                        corpus_ctx = build_corpus_context(
-                            role=current_role,
-                            task_description=request.prompt,
-                            task_id=task_id,
-                            request_id=request.request_id,
-                        )
-                    root_prompt = build_root_lm_prompt(
-                        state=repl_state,
-                        original_prompt=request.prompt,
-                        last_output=last_output,
-                        last_error=last_error,
-                        turn=turn,
-                        routing_context=routing_ctx,
-                        corpus_context=corpus_ctx,
-                    )
-
-                # Call Root LM with current role
-                try:
-                    from src.backends.repl_thinking_budget import request_budget_scope
-
-                    with request_budget_scope(request, _legacy_budget_routing):
-                        code = primitives.llm_call(root_prompt, role=current_role, n_tokens=1024)
-                except Exception as e:
-                    # Log failure (MemRL)
-                    if state.progress_logger:
-                        state.progress_logger.log_task_completed(
-                            task_id,
-                            success=False,
-                            details=f"Root LM failed: {e}",
-                            completion_meta={
-                                "producer_role": str(current_role),
-                                "delegation_lineage": [str(r) for r in role_history],
-                                "final_answer_role": str(current_role),
-                                **llm_completion_meta(primitives),
-                                # Transport failure → no answer to judge. An
-                                # application bug is a task failure and still scores.
-                                **failure_disposition_meta(error=e),
-                            },
-                        )
-                        score_completed_task(state, task_id)
-                    yield error_event(f"Root LM call failed: {e}")
-                    yield done_event()
-                    return
-
-                # Stream the generated code tokens
-                code = extract_code_from_response(code)
-                # Auto-wrap in FINAL() if code looks like a complete answer
-                code = auto_wrap_final(code)
-                for line in code.split("\n"):
-                    yield token_event(line + "\n")
-
-                # Execute in REPL
-                result = repl.execute(code)
-
-                # Emit tool events for any tool invocations in this turn.
-                # REQUEST-LOCAL: repl._invoked_tools, not
-                # repl.tool_registry.get_invocation_log() — the registry is
-                # process-global, so the cursor-slice idiom below streamed OTHER
-                # concurrent requests' tool events to this client (and, now that the
-                # registry ring is bounded, eviction would make the cursor slice wrong).
-                # _invoked_tools is append-only for the life of this one REPL, so the
-                # cursor is exact.
-                inv_log = list(getattr(repl, "_invoked_tools", None) or [])
-                for inv in inv_log[prev_tool_count:]:
-                    yield tool_start_event(inv.tool_name)
-                    yield tool_end_event(inv.tool_name, int(inv.elapsed_ms), inv.success)
-                prev_tool_count = len(inv_log)
-
-                # Check model-initiated routing artifacts
-                if repl.artifacts.get("_escalation_requested"):
-                    target = repl.artifacts.pop("_escalation_target", None)
-                    reason = repl.artifacts.pop("_escalation_reason", "Model requested")
-                    repl.artifacts.pop("_escalation_requested", None)
-                    already_logged = bool(repl.artifacts.pop("_escalation_handoff_logged", False))
-
-                    new_role = None
-                    if target:
-                        resolved = Role.from_string(target)
-                        if resolved:
-                            new_role = str(resolved)
-                    else:
-                        esc_ctx = EscalationContext(
-                            current_role=current_role,
-                            error_category="early_abort",
-                            error_message=reason,
-                            failure_count=1,
-                            task_id=task_id,
-                        )
-                        esc_decision = EscalationPolicy().decide(esc_ctx)
-                        if esc_decision.should_escalate and esc_decision.target_role:
-                            new_role = str(esc_decision.target_role)
-
-                    if new_role and new_role != current_role:
-                        # Emit turn end before role switch
-                        turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
-                        yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
-
-                        current_role = new_role
-                        role_history.append(current_role)
-                        consecutive_failures = 0
-                        escalation_prompt = build_escalation_prompt(
-                            original_prompt=request.prompt,
-                            state=repl_state,
-                            failure_context=EscalationContext(
-                                current_role=role_history[-2],
-                                error_message=reason,
-                                error_category="early_abort",
-                                task_id=task_id,
-                            ),
-                            decision=EscalationPolicy().decide(
-                                EscalationContext(
-                                    current_role=role_history[-2],
-                                    error_category="early_abort",
-                                    error_message=reason,
-                                    task_id=task_id,
-                                )
-                            ),
-                        )
-                        from src.trace.approval_live import record_live_escalation
-
-                        record_live_escalation(
-                            request_id=request.request_id or task_id,
-                            prompt=request.prompt,
-                            from_role=str(role_history[-2]),
-                            to_role=str(current_role),
-                            reason=f"Model-initiated: {reason}",
-                            primitives=primitives,
-                        )
-                        if not already_logged:
-                            from src.orchestration.ask_telemetry import (
-                                ask_telemetry_enabled,
-                                emit_escalate_handoff,
-                            )
-
-                            if ask_telemetry_enabled():
-                                emit_escalate_handoff(
-                                    progress_logger=state.progress_logger,
-                                    task_id=task_id,
-                                    from_role=str(role_history[-2]),
-                                    target_role=str(current_role),
-                                    reason=str(reason),
-                                    source="stream_handoff",
-                                    primitives=primitives,
-                                )
-                        if state.progress_logger:
-                            state.progress_logger.log_escalation(
-                                task_id=task_id,
-                                from_tier=role_history[-2],
-                                to_tier=current_role,
-                                reason=f"Model-initiated: {reason}",
-                            )
-                        state.record_escalation(str(role_history[-2]), str(current_role))
-                        continue  # Next turn with new role
-
-                # Log delegation outcomes
-                if repl.artifacts.get("_delegations"):
-                    for deleg in repl.artifacts["_delegations"]:
-                        if state.progress_logger:
-                            state.progress_logger.log_exploration(
-                                task_id=task_id,
-                                query=deleg.get("prompt_preview", ""),
-                                strategy_used=f"delegate:{deleg.get('to_role', 'unknown')}",
-                                success=deleg.get("success", False),
-                            )
-                    repl.artifacts["_delegations"] = []
-
-                # Emit turn end
-                turn_elapsed_ms = int((time.perf_counter() - turn_start_time_inner) * 1000)
-                yield turn_end_event(tokens=len(code), elapsed_ms=turn_elapsed_ms)
-
-                # Check for completion
-                if result.is_final:
-                    tool_outputs = repl.artifacts.get("_tool_outputs", [])
-                    stream_answer = _resolve_answer(result, tool_outputs=tool_outputs)
-
-                    yield final_event(stream_answer)
-                    break
-
-                # Handle errors with escalation policy
-                if result.error:
-                    consecutive_failures += 1
-                    last_error = result.error
-                    last_output = result.output
-
-                    error_category = classify_error(result.error)
-                    esc_ctx = EscalationContext(
-                        current_role=current_role,
-                        error_message=result.error,
-                        error_category=error_category.value,
-                        failure_count=consecutive_failures,
-                        task_id=task_id,
-                    )
-                    decision = EscalationPolicy().decide(esc_ctx)
-
-                    if decision.should_think_harder and decision.config_override:
-                        cot_prefix = decision.config_override.get("cot_prefix", "")
-                        if cot_prefix:
-                            escalation_prompt = cot_prefix + root_prompt
-                        log.info("Think-harder in legacy stream: %s", decision.reason)
-                    elif decision.should_escalate and decision.target_role:
-                        current_role = str(decision.target_role)
-                        role_history.append(current_role)
-                        consecutive_failures = 0
-                        escalation_prompt = build_escalation_prompt(
-                            original_prompt=request.prompt,
-                            state=repl_state,
-                            failure_context=esc_ctx,
-                            decision=decision,
-                        )
-                        from src.trace.approval_live import record_live_escalation
-
-                        record_live_escalation(
-                            request_id=request.request_id or task_id,
-                            prompt=request.prompt,
-                            from_role=str(role_history[-2]),
-                            to_role=str(current_role),
-                            reason=f"{decision.reason} (failures: {consecutive_failures})",
-                            primitives=primitives,
-                        )
-                        if state.progress_logger:
-                            state.progress_logger.log_escalation(
-                                task_id=task_id,
-                                from_tier=role_history[-2],
-                                to_tier=current_role,
-                                reason=f"{decision.reason} (failures: {consecutive_failures})",
-                            )
-                        state.record_escalation(str(role_history[-2]), str(current_role))
-                    elif decision.action == EscalationAction.FAIL:
-                        yield error_event(f"[FAILED: {decision.reason}]")
-                        break
-                else:
-                    consecutive_failures = 0
-                    last_error = ""
-                    last_output = result.output
-
-            # Log completion (MemRL) - success if we got a final answer
-            if state.progress_logger:
-                success = result is not None and result.is_final
-                role_info = (
-                    f", roles: {' -> '.join(str(r) for r in role_history)}"
-                    if len(role_history) > 1
-                    else ""
-                )
-                state.progress_logger.log_task_completed(
-                    task_id,
-                    success=success,
-                    details=f"Stream complete{role_info}",
-                    completion_meta={
-                        "producer_role": str(current_role),
-                        "delegation_lineage": [str(r) for r in role_history],
-                        "final_answer_role": str(current_role),
-                        **llm_completion_meta(primitives),
-                    },
-                )
-                score_completed_task(state, task_id)
-            yield done_event()
+            async for event in _stream_repl(
+                request,
+                _legacy_budget_routing,
+                primitives,
+                state,
+                start_time,
+                task_id_override=task_id,
+                tool_context_override=tool_context_for(task_type_for_role(request.role)),
+                fixed_cap_tokens=None,
+                score_with_request_flags=False,
+                record_state_escalation=True,
+                build_root_lm_prompt_fn=build_root_lm_prompt,
+                build_corpus_context_fn=build_corpus_context,
+            ):
+                yield event
 
         # Use SSE utilities for response (handles sse-starlette vs manual fallback)
     return create_sse_response(source_stream(generate(), request.x_request_source))
