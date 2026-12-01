@@ -55,6 +55,7 @@ def default_output_dir(stamp: str | None = None) -> Path:
 
 
 from scripts.server.bench_core_claim import is_autopilot_running as _active_autopilot
+from src.runtime import serving_profile_guard as _guard
 
 
 def _request_json(
@@ -424,11 +425,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "How many items per minute?"
         ),
     )
+    _guard.add_benchmark_guard_args(parser)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    _guard.maybe_reexec_under_region_lock(
+        args.region_lock_slot, [str(Path(__file__).resolve()), *(sys.argv[1:] if argv is None else argv)]
+    )
     stamp = utc_stamp()
     output_dir = args.output_dir or default_output_dir(stamp)
     preflight = build_preflight(args)
@@ -441,6 +446,15 @@ def main(argv: list[str] | None = None) -> int:
             blockers.append("smoke /chat response was not OK")
         if not smoke["tap_summary"]["hit_expected_port"]:
             blockers.append("structured tap did not show eval-batch traffic on expected port")
+
+    serving_health = None
+    guard_violations: list[str] = []
+    if not blockers:
+        median_tps = smoke["tap_summary"]["median_tps"] if smoke else None
+        guard_violations, serving_health = _guard.evaluate_benchmark_guards(
+            args, default_profile=args.force_role, measured_tps=median_tps
+        )
+        blockers.extend(f"serving profile: {v}" for v in guard_violations)
 
     decision_grade = bool(args.smoke and args.confirm_clean_window and not blockers)
     if blockers:
@@ -457,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         "blockers": blockers,
         "preflight": preflight,
         "smoke": smoke,
+        "serving_health": serving_health,
     }
     json_path, md_path = write_report(report, output_dir)
     if not args.summary_only:
@@ -465,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {md_path}")
     if args.smoke and "--smoke requires --confirm-clean-window" in blockers:
         return 2
-    if blockers and args.smoke:
+    if blockers and (args.smoke or guard_violations):
         return 75
     return 0
 

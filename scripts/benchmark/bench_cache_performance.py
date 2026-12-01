@@ -337,8 +337,12 @@ def main():
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
     parser.add_argument("--dry-run", action="store_true", help="Run in mock mode")
     parser.add_argument("--output", type=str, help="Output JSON file")
+    from src.runtime import serving_profile_guard as guard
+
+    guard.add_benchmark_guard_args(parser)
 
     args = parser.parse_args()
+    guard.maybe_reexec_under_region_lock(args.region_lock_slot, [str(Path(__file__).resolve()), *sys.argv[1:]])
 
     config = BenchmarkConfig(
         server_url=args.server,
@@ -373,6 +377,17 @@ def main():
         with open(output_path, "w") as f:
             json.dump(result.to_dict(), f, indent=2)
         print(f"Results saved to: {output_path}")
+
+    # Serving-profile guards (min_tps_floor, witness logs, declared server cmd): fail closed.
+    guard_violations, _ = guard.evaluate_benchmark_guards(
+        args,
+        default_profile="benchmark_worker",
+        measured_tps=result.avg_speed_tps,
+    )
+    for violation in guard_violations:
+        print(f"[SERVING-GUARD FAIL] {violation}")
+    if guard_violations:
+        return 3
 
     # Return exit code based on hit rate target
     return 0 if result.hit_rate >= 0.5 else 1

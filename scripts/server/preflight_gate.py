@@ -452,6 +452,54 @@ def check_host_memory(
     }
 
 
+def _live_llama_server_cmds(proc_root: Path | str = "/proc") -> list[tuple[str, list[str]]]:
+    """(label, argv) for every live llama-server process (read-only /proc scan)."""
+    out: list[tuple[str, list[str]]] = []
+    for entry in sorted(Path(proc_root).glob("[0-9]*")):
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+        if any(os.path.basename(a) == "llama-server" for a in argv[:6]):
+            out.append((f"pid:{entry.name}", argv))
+    return out
+
+
+def check_serving_profile_contract(
+    *,
+    commands: list[tuple[str, list[str]]] | None = None,
+    proc_root: Path | str = "/proc",
+) -> dict:
+    """Fail-closed serving-profile contract preflight (read-only).
+
+    Validates each llama-server argv (live processes by default, or ``commands`` as
+    ``(label, argv)`` pairs) against GPU-only 27B, GPU draft-mtp ``p_min=0.00`` and the
+    legacy ``llama.cpp/build{-hip}/bin`` ban via ``src.runtime.serving_profile_guard``.
+    """
+    from src.runtime.serving_profile_guard import (
+        ServingContractError,
+        validate_server_launch_contract,
+    )
+
+    cmds = commands if commands is not None else _live_llama_server_cmds(proc_root)
+    violations: list[dict] = []
+    for label, argv in cmds:
+        try:
+            validate_server_launch_contract(label, argv)
+        except ServingContractError as exc:
+            violations.append({"label": label, "code": exc.code, "message": exc.message})
+    ok = not violations
+    return {
+        "ok": ok,
+        "serving_profile_ok": ok,
+        "probe": "serving_profile_guard",
+        "checked": len(cmds),
+        "violations": violations,
+        "error": None if ok else "; ".join(f"[{v['code']}] {v['message']}" for v in violations),
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Aggregation
 # --------------------------------------------------------------------------- #
@@ -475,6 +523,8 @@ def attest(*, expected_topology_hash: str | None = None,
            expected_gib: float | None = None,
            floor_gib: float = 100.0,
            require_host_memory: bool = False,
+           serving_profile: bool = False,
+           serving_profile_commands: list[tuple[str, list[str]]] | None = None,
            checks: dict | None = None) -> dict:
     """Compose the host/stack probes into a single attestation dict (no file write).
 
@@ -506,6 +556,10 @@ def attest(*, expected_topology_hash: str | None = None,
                 floor_gib=floor_gib,
             ),
         }
+        if serving_profile or serving_profile_commands is not None:
+            checks["serving_profile"] = check_serving_profile_contract(
+                commands=serving_profile_commands,
+            )
 
     fail_reasons: list[str] = []
     for key, default_msg in _GATES:
@@ -526,6 +580,11 @@ def attest(*, expected_topology_hash: str | None = None,
                 f"host_memory: {hm_check.get('error') or 'host_memory_ok is false'}"
             )
 
+    if "serving_profile" in checks and not checks["serving_profile"].get("ok"):
+        fail_reasons.append(
+            f"serving_profile: {checks['serving_profile'].get('error') or 'serving profile contract violated'}"
+        )
+
     topology = checks.get("topology", {})
     host_memory_ok = (
         bool(checks["host_memory"].get("ok")) if "host_memory" in checks else None
@@ -539,6 +598,9 @@ def attest(*, expected_topology_hash: str | None = None,
         "contention_matrix_fresh": bool(checks.get("contention_matrix", {}).get("contention_matrix_fresh")),
         "health_ok": bool(checks.get("health", {}).get("health_ok")),
         "host_memory_ok": host_memory_ok,
+        "serving_profile_ok": (
+            bool(checks["serving_profile"].get("ok")) if "serving_profile" in checks else None
+        ),
         "checks": checks,
         "overall": "PASS" if not fail_reasons else "FAIL",
         "fail_reasons": fail_reasons,
@@ -583,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="explicit expected private-RAM footprint in GiB")
     ap.add_argument("--floor-gib", type=float, default=100.0,
                     help="minimum MemAvailable headroom floor in GiB (default 100.0)")
+    ap.add_argument("--no-serving-profile", action="store_true",
+                    help="skip the serving-profile contract check of live llama-server processes")
     ap.add_argument("--output-dir", default=str(ATTEST_DIR))
     ap.add_argument("--no-write", action="store_true", help="do not persist the attestation")
     ap.add_argument("--json", action="store_true", help="print the full attestation JSON")
@@ -599,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         expected_gib=args.expected_gib,
         floor_gib=args.floor_gib,
+        serving_profile=not args.no_serving_profile,
     )
 
     path = None
@@ -616,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  contention_matrix_fresh= {att['contention_matrix_fresh']}")
         print(f"  health_ok              = {att['health_ok']}")
         print(f"  host_memory_ok         = {att['host_memory_ok']}")
+        print(f"  serving_profile_ok     = {att['serving_profile_ok']}")
         for reason in att["fail_reasons"]:
             print(f"  FAIL: {reason}")
         if path:

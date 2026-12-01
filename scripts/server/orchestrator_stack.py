@@ -1941,7 +1941,59 @@ def build_server_command(
     # SEC-ART-2/4: the FINAL argv is checked against the registry's GGUF sha256 pins and the served
     # chat-template pin before anything can reach subprocess.Popen. Raises ArtifactIntegrityError.
     _verify_artifact_integrity(cmd, prior_role, prior_flags)
+    # Serving-profile contract: GPU-only 27B, GPU draft-mtp p_min=0.00, no legacy llama.cpp/build{-hip}/bin.
+    # Fail-closed (ServingContractError) before the argv can reach subprocess.Popen.
+    # Imported lazily: the import-closure clone tests copy a fixed file list that predates the guard.
+    from src.runtime import serving_profile_guard as _guard
+
+    # Same pytest precedent as _verify_artifact_integrity: fixture roles declare legacy build-hip paths, so
+    # the legacy-bin check is enforced in tests only with SERVING_GUARD_ENFORCE_IN_TESTS=1 (always in production).
+    in_unenforced_test = bool(os.environ.get("PYTEST_CURRENT_TEST")) and (
+        os.environ.get("SERVING_GUARD_ENFORCE_IN_TESTS") != "1"
+    )
+    _guard.validate_server_launch_contract(
+        prior_role or "server", cmd, check_legacy_bin=not in_unenforced_test
+    )
     return cmd
+
+
+def _truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def verify_launch_witness_logs(role: str, log_file: Path | str, *, enforce: bool | None = None) -> dict[str, Any] | None:
+    """Post-launch hook: scan the server startup log for required/forbidden witness lines.
+
+    Delegates to ``verify_post_launch_health``. ``enforce`` defaults to
+    ``EPYC_SERVING_WITNESS_ENFORCE`` (off: violations are printed as warnings; on: a
+    ServingContractError ``CONFIG_REGRESSION`` is raised). Returns the health dict, or None
+    when the log is unreadable.
+    """
+    from src.runtime import serving_profile_guard as _guard
+
+    try:
+        with open(log_file, errors="replace") as fh:
+            log_text = fh.read()
+    except OSError:
+        return None
+    result = _guard.verify_post_launch_health(role, log_text=log_text)
+    if not result["ok"]:
+        detail = "; ".join(result["violations"])
+        if enforce if enforce is not None else _truthy_env("EPYC_SERVING_WITNESS_ENFORCE"):
+            raise _guard.ServingContractError("CONFIG_REGRESSION", f"role={role!r}: {detail}")
+        print(f"    [WARN] serving-profile witness check: {detail}")
+    return result
+
+
+def maybe_wrap_region_lock(cmd: list[str], *, surface: str | None, numa_binding: str = "", threads: int | None = None, role: str | None = None) -> list[str]:
+    """Wrap ``cmd`` in the static 4-slot region-lock when ``EPYC_USE_REGION_LOCK=1``; else return it unchanged."""
+    from src.runtime import serving_profile_guard as _guard
+
+    if not _guard.region_lock_requested() or surface is None:
+        return cmd
+    return _guard.wrap_command_with_region_lock(
+        cmd, surface=surface, numa_binding=numa_binding, threads=threads, role=role
+    )
 
 
 def _verify_artifact_integrity(
@@ -2687,6 +2739,7 @@ def start_server(
         ):
             return None
         print("    [OK] Server ready")
+        verify_launch_witness_logs(primary_role, log_file)
         # INF-70/C7: placement observation, not a gate. The weights are faulted
         # in by the time health passes, so this is the one moment the operator
         # can see whether --interleave=all was actually honoured. A share far
