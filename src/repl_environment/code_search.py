@@ -58,6 +58,147 @@ COLGREP_EXPECTED_SHA256 = "833e52aa6c40d090142fa132e3c75d3e792a4707474682a2496e3
 COLGREP_BIN = f"/mnt/raid0/llm/UTILS/bin/colgrep-{COLGREP_VERSION}"
 COLGREP_DEFAULT_PATH = str(_REPO_ROOT / "src")
 COLGREP_TIMEOUT_S = 10
+COLGREP_DEFAULT_ALPHA = "0.95"
+
+_LEXICAL_CODE_EXTS = frozenset({
+    ".py", ".txt", ".md", ".cfg", ".toml", ".json", ".yaml", ".yml", ".js", ".ts",
+    # DCP-10a: C/C++/Go/Rust/Java task roots (ContextBench C/C++ arm).
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".go", ".rs", ".java",
+})
+_LEXICAL_SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".mypy_cache", ".pytest_cache", ".cache",
+})
+
+
+def lexical_code_search(
+    root: str | os.PathLike[str],
+    query: str,
+    limit: int = 5,
+    *,
+    max_file_bytes: int = 4 * 1024 * 1024,
+    max_entries: int = 4096,
+    max_total_bytes: int = 16 * 1024 * 1024,
+    skip_binary: bool = False,
+    skip_build_dirs: bool = False,
+) -> list[dict[str, Any]]:
+    """Index-free bounded lexical code search over an explicit root directory.
+
+    Shared by REPL task-root search and the orchestrator MCP ``code_search`` tool.
+    Refuses symlinks leaving ``root`` and bounds traversed entries and bytes read.
+    """
+    import re
+    import stat
+
+    root_path = Path(os.path.realpath(os.fspath(root)))
+    root_real = str(root_path)
+    if not root_path.is_dir():
+        return []
+
+    terms = [t for t in re.split(r"\W+", query.lower()) if len(t) > 2]
+    if not terms:
+        terms = [t for t in re.split(r"\W+", query.lower()) if t]
+    if not terms:
+        return []
+
+    full_file_line_limit = 80
+    context_padding = 20
+    hits: list[dict[str, Any]] = []
+    entries_visited = 0
+    bytes_read = 0
+
+    def _matched_window(lines: list[str]) -> tuple[int, int]:
+        if not lines:
+            return (1, 1)
+        if len(lines) <= full_file_line_limit:
+            return (1, len(lines))
+        first_ln = 1
+        for i, line in enumerate(lines, 1):
+            if any(t in line.lower() for t in terms):
+                first_ln = i
+                break
+        return (
+            max(1, first_ln - context_padding),
+            min(len(lines), first_ln + context_padding),
+        )
+
+    def _inside_root(candidate: str) -> bool:
+        try:
+            return os.path.commonpath((root_real, candidate)) == root_real
+        except ValueError:
+            return False
+
+    pending: list[Path] = [root_path]
+    stopped = False
+    while pending and not stopped:
+        current = pending.pop(0)
+        try:
+            dir_entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in dir_entries:
+            entries_visited += 1
+            if entries_visited > max_entries:
+                stopped = True
+                break
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name in _LEXICAL_SKIP_DIRS:
+                    continue
+                if skip_build_dirs and entry.name.startswith("build"):
+                    continue
+                pending.append(Path(entry.path))
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            p = Path(entry.path)
+            if p.suffix.lower() not in _LEXICAL_CODE_EXTS:
+                continue
+            real = os.path.realpath(entry.path)
+            if not _inside_root(real):
+                continue
+            try:
+                st = os.stat(real)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
+                continue
+            remaining = max_total_bytes - bytes_read
+            if st.st_size > remaining:
+                stopped = True
+                break
+            bytes_read += st.st_size
+            try:
+                with open(real, "rb") as fh:
+                    raw = fh.read(max_file_bytes + 1)
+            except OSError:
+                continue
+            if len(raw) > max_file_bytes:
+                continue
+            if skip_binary and b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            if skip_binary and "\x00" in text:
+                continue
+            low = text.lower()
+            rel_s = p.relative_to(root_path).as_posix()
+            name_score = sum(2 for t in terms if t in rel_s.lower())
+            body_score = sum(low.count(t) for t in terms)
+            score = name_score * 5 + body_score
+            if score <= 0:
+                continue
+            start_ln, end_ln = _matched_window(text.splitlines())
+            hits.append(
+                {
+                    "path": rel_s,
+                    "score": float(score),
+                    "start_line": start_ln,
+                    "end_line": end_ln,
+                }
+            )
+    hits.sort(key=lambda h: (-h["score"], h["path"]))
+    return hits[: max(1, int(limit))]
 
 
 def _colgrep_enabled() -> bool:
@@ -157,65 +298,10 @@ class _CodeSearchMixin:
         """Index-free code search over the scratch task-root (#7). Returns a ColGREP-JSON-shaped
         string (path/score/start_line/end_line) so `parse_colgrep_json` consumes it unchanged.
         Used only when ORCHESTRATOR_EDIT_ROOT is active (small scratch repos)."""
-        import json
-        import re
-
         from src.repl_environment.task_root import get_task_root
 
-        root = get_task_root()
-        terms = [t for t in re.split(r"\W+", query.lower()) if len(t) > 2]
-        code_exts = {
-            ".py", ".txt", ".md", ".cfg", ".toml", ".json", ".yaml", ".yml", ".js", ".ts",
-            # DCP-10a: C/C++/Go/Rust/Java task roots (ContextBench C/C++ arm).
-            ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".go", ".rs", ".java",
-        }
-        full_file_line_limit = 80
-        context_padding = 20
-        hits: list[dict] = []
-
-        def _matched_window(lines: list[str]) -> tuple[int, int]:
-            if not lines:
-                return (1, 1)
-            if len(lines) <= full_file_line_limit:
-                return (1, len(lines))
-            first_ln = 1
-            for i, line in enumerate(lines, 1):
-                if any(t in line.lower() for t in terms):
-                    first_ln = i
-                    break
-            return (
-                max(1, first_ln - context_padding),
-                min(len(lines), first_ln + context_padding),
-            )
-
-        for p in sorted(root.rglob("*")):
-            if not p.is_file() or p.suffix not in code_exts:
-                continue
-            rel = p.relative_to(root)
-            if any(part.startswith(".") for part in rel.parts):  # skip .git, etc.
-                continue
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                continue
-            low = text.lower()
-            rel_s = str(rel)
-            name_score = sum(2 for t in terms if t in rel_s.lower())
-            body_score = sum(low.count(t) for t in terms)
-            score = name_score * 5 + body_score
-            if score <= 0:
-                continue
-            start_ln, end_ln = _matched_window(text.splitlines())
-            hits.append(
-                {
-                    "path": rel_s,
-                    "score": float(score),
-                    "start_line": start_ln,
-                    "end_line": end_ln,
-                }
-            )
-        hits.sort(key=lambda h: -h["score"])
-        return json.dumps(hits[:limit])
+        hits = lexical_code_search(get_task_root(), query, limit=limit)
+        return json.dumps(hits)
 
     def _doc_search(self, query: str, limit: int = 5) -> str:
         """Search project documentation for relevant sections.

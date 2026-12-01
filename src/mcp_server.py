@@ -57,6 +57,8 @@ register_trace_navigation_tools_if_enabled(mcp)
 # ``ChatRequest.session_id``. The other tools read static state and do not depend on
 # the session, so they accept the value and ignore it.
 
+from src.repl_environment import mcp_exploration as _mcp_exploration  # noqa: E402
+
 # Plugin loader for dynamic tool discovery
 _plugin_loader = None
 
@@ -829,6 +831,161 @@ async def orchestrator_delegate(
     if ctx is not None:
         await ctx.report_progress(progress_total, progress_total, "Orchestrator delegation finished")
     return _format_delegate_response(resp)
+
+
+# ---------------------------------------------------------------------------
+# HS-4-P6: Bounded REPL exploration tools shared across shell & actors
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def code_search(
+    root: str,
+    query: str,
+    k: int = _mcp_exploration.CODE_SEARCH_DEFAULT_K,
+    session_id: str = "",
+) -> str:
+    """Search code under ``root`` (ColGREP when indexed, bounded lexical fallback otherwise).
+
+    Returns file paths, line ranges, and scores only (k capped at 10). Use ``peek``
+    or ``read_range`` to inspect matched lines.
+
+    Args:
+        root: Workspace root directory resolved through ``task_root.resolve_task_path``.
+        query: Natural language or symbol query (1..1024 chars).
+        k: Maximum results to return (default 6, max 10).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+    """
+    return _mcp_exploration.mcp_code_search(root=root, query=query, k=k)
+
+
+@mcp.tool()
+def peek(
+    root: str,
+    path: str,
+    n: int = _mcp_exploration.PEEK_DEFAULT_CHARS,
+    offset: int = 0,
+    start_line: int | None = None,
+    num_lines: int = _mcp_exploration.READ_DEFAULT_LINES,
+    session_id: str = "",
+) -> str:
+    """Read a bounded character page (or line range when ``start_line`` is set) under ``root``.
+
+    Refuses path escapes outside ``root`` and binary files. Bounded to seat defaults
+    (max 200 lines / 12000 bytes).
+
+    Args:
+        root: Workspace root directory resolved through ``task_root.resolve_task_path``.
+        path: File path relative to ``root`` (or inside ``root``).
+        n: Number of characters to read when ``start_line`` is None (default 500, max 12000).
+        offset: Character offset when ``start_line`` is None (negative counts from EOF).
+        start_line: Optional 1-based start line (delegates to ``read_range``).
+        num_lines: Lines to read when ``start_line`` is set (default 120, max 200).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+    """
+    return _mcp_exploration.mcp_peek(
+        root=root,
+        path=path,
+        n=n,
+        offset=offset,
+        start_line=start_line,
+        num_lines=num_lines,
+    )
+
+
+@mcp.tool()
+def read_range(
+    root: str,
+    path: str,
+    start_line: int = 1,
+    num_lines: int = _mcp_exploration.READ_DEFAULT_LINES,
+    session_id: str = "",
+) -> str:
+    """Read a numbered line range of a file under ``root`` (max 200 lines, 400 chars/line).
+
+    Refuses path escapes outside ``root`` and binary files.
+
+    Args:
+        root: Workspace root directory resolved through ``task_root.resolve_task_path``.
+        path: File path relative to ``root`` (or inside ``root``).
+        start_line: 1-based start line (default 1).
+        num_lines: Number of lines to read (default 120, max 200).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+    """
+    return _mcp_exploration.mcp_read_range(
+        root=root,
+        path=path,
+        start_line=start_line,
+        num_lines=num_lines,
+    )
+
+
+@mcp.tool()
+def grep(
+    root: str,
+    pattern: str,
+    path: str = ".",
+    max_hits: int = _mcp_exploration.GREP_DEFAULT_HITS,
+    context: int = 0,
+    ignore_case: bool = False,
+    session_id: str = "",
+) -> str:
+    """Bounded regex search in a file or directory under ``root``.
+
+    Refuses path escapes and binary targets; skips hidden/build/binary files during
+    directory traversal. ``max_hits`` capped at 80, ``context`` at 3, lines at 240 chars.
+
+    Args:
+        root: Workspace root directory resolved through ``task_root.resolve_task_path``.
+        pattern: Regular expression pattern.
+        path: File or directory under ``root`` (default ``.``).
+        max_hits: Maximum matching lines to return (default 40, max 80).
+        context: Context lines before/after each match (default 0, max 3).
+        ignore_case: Case-insensitive match when True (default False).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+    """
+    return _mcp_exploration.mcp_grep(
+        root=root,
+        pattern=pattern,
+        path=path,
+        max_hits=max_hits,
+        context=context,
+        ignore_case=ignore_case,
+    )
+
+
+@mcp.tool()
+def peek_grep(
+    root: str,
+    path: str,
+    pattern: str,
+    context: int = 3,
+    max_hits: int = _mcp_exploration.GREP_DEFAULT_HITS,
+    ignore_case: bool = False,
+    session_id: str = "",
+) -> str:
+    """Read and regex-grep one file under ``root`` with bounded context in a single call.
+
+    Refuses path escapes outside ``root`` and binary files. ``context`` capped at 3,
+    ``max_hits`` capped at 80, output capped at 250 lines / 12000 bytes.
+
+    Args:
+        root: Workspace root directory resolved through ``task_root.resolve_task_path``.
+        path: File path relative to ``root`` (or inside ``root``).
+        pattern: Regular expression pattern.
+        context: Context lines before/after each match (default 3, max 3).
+        max_hits: Maximum matches to return (default 40, max 80).
+        ignore_case: Case-insensitive match when True (default False).
+        session_id: Shell session identifier stamped by the OpenCode plugin.
+    """
+    return _mcp_exploration.mcp_peek_grep(
+        root=root,
+        path=path,
+        pattern=pattern,
+        context=context,
+        max_hits=max_hits,
+        ignore_case=ignore_case,
+    )
 
 
 if __name__ == "__main__":
