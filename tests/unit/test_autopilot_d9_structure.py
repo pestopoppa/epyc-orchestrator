@@ -42,8 +42,9 @@ from multitier_state import (  # noqa: E402
     MultitierState,
 )
 import placement_runner_common as prc  # noqa: E402
-from safety_gate import EvalResult, SafetyVerdict  # noqa: E402
+from safety_gate import SafetyVerdict  # noqa: E402
 import state_store  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 # ── B3-10: Shared 4-gate mutation acceptance ladder ──────────────────────────
@@ -127,7 +128,7 @@ def test_b3_10_acceptance_ladder_all_gates_and_kinds(
         original_content="a" * 100,
         mutated_content="a" * 10,
     )
-    eval_result = EvalResult(tier=1, quality=0.8, speed=10.0, cost=0.1, reliability=1.0)
+    eval_result = make_eval_result(quality=0.8, cost=0.1)
     trial = actions.MutationTrial(
         ctx=ctx,
         action={"type": "prompt_mutation", "file": "frontdoor.md"},

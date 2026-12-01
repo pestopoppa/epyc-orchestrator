@@ -10,8 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
 import autopilot  # noqa: E402
-from safety_gate import EvalResult, SafetyGate  # noqa: E402
-from experiment_journal import ExperimentJournal, JournalEntry  # noqa: E402
+from safety_gate import SafetyGate  # noqa: E402
+from experiment_journal import ExperimentJournal  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result, make_journal_entry  # noqa: E402
 
 ACTION = {"type": "seed_batch"}
 CANDIDATE = autopilot._config_fingerprint(ACTION)
@@ -85,9 +86,10 @@ def test_fenced_prior_rate_rebuilds_gate_count_and_thin_pool_skips(tmp_path):
             entry(3, "2026-08-11T00:00:00Z"),
             entry(4, "2026-08-12T00:00:00Z")]
     fenced = inputs(rows, rate_exclude_before_ts=BOUNDARY)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-                        n_questions=1, question_results=[{"qid": "q1", "correct": True}],
-                        eval_wall_s=1800)
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
+    )
     def check(value):
         result.gate_verdict = None
         gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
@@ -101,9 +103,11 @@ def test_fenced_prior_rate_rebuilds_gate_count_and_thin_pool_skips(tmp_path):
     autopilot._seq_attach_rate_era_witness(SimpleNamespace(seq=seq), fenced)
     assert seq["rate_era_witness"] == fenced["rate_era_witness"]
     journal = ExperimentJournal(journal_dir=tmp_path / "journal")
-    journal.record(JournalEntry(trial_id=5, timestamp="2026-08-13T00:00:00Z", species="test",
-        action_type="seed_batch", tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        pareto_status="frontier", config_snapshot=ACTION, eval_details=rows[0].eval_details, seq=seq))
+    journal.record(make_journal_entry(
+        trial_id=5, timestamp="2026-08-13T00:00:00Z", species="test", action_type="seed_batch",
+        quality=3, speed=10, cost=0.2, reliability=1, pareto_status="frontier",
+        config_snapshot=ACTION, eval_details=rows[0].eval_details, seq=seq,
+    ))
     reread = ExperimentJournal(journal_dir=tmp_path / "journal")
     rebuilt = autopilot._seq_inputs_for_trial(journal=reread, action=ACTION, tier=1,
                                                rate_exclude_before_ts=BOUNDARY)
@@ -139,10 +143,11 @@ def test_legacy_and_mismatched_witnesses_do_not_rebuild_rate():
 def test_native_journal_roundtrip_retains_rate_witness(tmp_path):
     row = entry(1, "2026-08-10T00:00:00Z")
     journal = ExperimentJournal(journal_dir=tmp_path)
-    journal.record(JournalEntry(trial_id=1, timestamp=row.timestamp, species="test",
-        action_type="seed_batch", tier=1, quality=3.0, speed=10.0, cost=0.2,
-        reliability=1.0, pareto_status="frontier", config_snapshot=ACTION,
-        eval_details=row.eval_details, seq=row.seq))
+    journal.record(make_journal_entry(
+        timestamp=row.timestamp, species="test", action_type="seed_batch", quality=3.0, cost=0.2,
+        pareto_status="frontier", config_snapshot=ACTION, eval_details=row.eval_details,
+        seq=row.seq,
+    ))
     read = ExperimentJournal(journal_dir=tmp_path)
     got = autopilot._seq_inputs_for_trial(journal=read, action=ACTION, tier=1,
                                          rate_exclude_before_ts=BOUNDARY)
@@ -168,8 +173,10 @@ def test_action_to_main_cache_uses_current_era_and_keeps_witness(tmp_path):
     state = {"active_instrument_eras": {"autopilot_speed": "existing-era"},
              "pareto_epoch_ts": BOUNDARY, "pareto_exclude_before_ts": BOUNDARY}
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800)
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
+    )
     verdict = actions._action_gate_check(ACTION, SimpleNamespace(gate=gate, state=state,
                                                                journal=journal), result)
     assert verdict.seq["baseline_task_rate_qph"] == pytest.approx(2)
@@ -192,8 +199,10 @@ def test_stale_cache_recomputes_or_retains_failed_verdict_without_seq(tmp_path):
     rows = [entry(i, "2026-08-10T00:00:00Z") for i in range(1, 4)]
     profile = inputs(rows, rate_exclude_before_ts=BOUNDARY)
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800)
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
+    )
     legacy = {"confirmed": True, "z_rate": 0.7}
     result.gate_verdict = SafetyVerdict(passed=True, seq=legacy)
     assert autopilot._seq_prepare_cached_verdict(result, profile) is True
@@ -223,8 +232,10 @@ def test_action_cache_new_speed_boundary_recomputes_without_double_count(tmp_pat
     state = {"active_instrument_eras": {"autopilot_speed": "existing-era"},
              "pareto_epoch_ts": BOUNDARY, "pareto_exclude_before_ts": BOUNDARY}
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}], eval_wall_s=900)
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=900,
+    )
     prior = actions._action_gate_check(ACTION, SimpleNamespace(gate=gate, state=state,
                                                               journal=journal), result)
     assert isinstance(prior, SafetyVerdict) and prior.seq is not None
@@ -256,9 +267,11 @@ def test_thin_new_rate_era_cannot_confirm_cached_old_verdict(tmp_path):
     profile = inputs(rows, rate_exclude_before_ts=BOUNDARY + 86400)
     assert profile["baseline_profile"] and profile["baseline_task_rate"] is None
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
-        gate_verdict=SafetyVerdict(passed=True, seq={"confirmed": True, "z_rate": 0.7}))
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
+        gate_verdict=SafetyVerdict(passed=True, seq={"confirmed": True, "z_rate": 0.7}),
+    )
     assert autopilot._seq_prepare_cached_verdict(result, profile)
     verdict, _ = autopilot.run_numeric_gate_check({}, gate, result,
         question_results=result.question_results, task_rate=2,

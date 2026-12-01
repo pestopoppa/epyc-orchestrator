@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -307,14 +308,15 @@ def test_bug_corrupted_skip_trial_journals_contamination_tag(tmp_path: Path) -> 
 
 def test_native_dispatch_and_gate_tell_real_study(monkeypatch, tmp_path):
     from actions import finalize_numeric_trial, run_numeric_gate_check
-    from safety_gate import EvalResult, SafetyGate
+    from safety_gate import SafetyGate
 
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
     gate = SafetyGate(baseline_path=tmp_path / 'absent.yaml')
     state = {}
-    result = EvalResult(tier=1, quality=0.5, speed=20., cost=0.2, reliability=1.,
-                        n_questions=1, eval_wall_s=2., question_results=[{'qid': 'q1'}],
-                        details={'cost_tier_observed_count': 1, 'reliability_observed_count': 1})
+    result = make_eval_result(
+        speed=20., cost=0.2, n_questions=1, eval_wall_s=2., question_results=[{'qid': 'q1'}],
+        details={'cost_tier_observed_count': 1, 'reliability_observed_count': 1},
+    )
     class Tower:
         def hybrid_eval(self):
             return result
@@ -372,11 +374,11 @@ def test_native_dispatch_invalid_config_waits_then_flushes(monkeypatch, tmp_path
 
 def test_unmeasured_axis_without_causal_failure_is_pruned(tmp_path):
     from actions import finalize_numeric_trial
-    from safety_gate import EvalResult, SafetyVerdict
+    from safety_gate import SafetyVerdict
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
     t = swarm.suggest_trial('monitor')
     state = {'_current_optuna_trial': t}
-    r = EvalResult(tier=1, quality=2., speed=10., cost=0.1, reliability=1.)
+    r = make_eval_result(quality=2., cost=0.1)
     finalize_numeric_trial(state, swarm, r, SafetyVerdict(passed=True), None)
     assert swarm._get_study('monitor').trials[0].state.name == 'PRUNED'
     assert not state
@@ -385,9 +387,9 @@ def test_unmeasured_axis_without_causal_failure_is_pruned(tmp_path):
 def test_constraint_observation_does_not_change_verdict_or_schema(tmp_path):
     import copy
     from dataclasses import asdict
-    from safety_gate import EvalResult, SafetyGate
+    from safety_gate import SafetyGate
     def result():
-        return EvalResult(tier=1, quality=.5, speed=20., cost=.2, reliability=1.)
+        return make_eval_result(speed=20., cost=.2)
     plain = SafetyGate(baseline_path=tmp_path/'absent.yaml').check(result())
     observed, pairs = SafetyGate(baseline_path=tmp_path/'absent.yaml').check_with_constraint_observation(result())
     assert asdict(plain) == asdict(observed) == asdict(copy.deepcopy(observed))
@@ -396,8 +398,8 @@ def test_constraint_observation_does_not_change_verdict_or_schema(tmp_path):
 
 
 def test_constraint_observation_unknown_for_infra_and_failed_capture(tmp_path):
-    from safety_gate import EvalResult, SafetyGate, quality_floor_leg
-    result = EvalResult(tier=1, quality=.1, speed=20., cost=.2, reliability=.1)
+    from safety_gate import SafetyGate, quality_floor_leg
+    result = make_eval_result(quality=.1, speed=20., cost=.2, reliability=.1)
     verdict, pairs = SafetyGate(baseline_path=tmp_path/'absent.yaml').check_with_constraint_observation(result)
     assert verdict.retry_not_revert and pairs is None
     def broken(*args):
@@ -493,19 +495,21 @@ def test_native_eval_memory_error_records_infeasible(monkeypatch, tmp_path):
 def test_missing_quality_qualification_and_unqualified_cost_are_nonanswers(tmp_path):
     from types import SimpleNamespace
     from actions import finalize_numeric_trial
-    from safety_gate import EvalResult, SafetyVerdict
+    from safety_gate import SafetyVerdict
     swarm = numeric_swarm.NumericSwarm(db_path=tmp_path / 'numeric.db')
     legacy = SimpleNamespace(tier=1, quality=2., speed=10., cost=.5, reliability=1.,
         n_questions=1, eval_wall_s=2., question_results=[{'qid': 'q'}],
         details={'cost_tier_observed_count': 1, 'reliability_observed_count': 1})
-    fallback = EvalResult(tier=1, quality=2., speed=10., cost=.5, reliability=1.,
-        n_questions=1, eval_wall_s=2., question_results=[{'qid': 'q'}],
-        details={'cost_tier_observed_count': 0, 'reliability_observed_count': 1})
+    fallback = make_eval_result(
+        quality=2., n_questions=1, eval_wall_s=2., question_results=[{'qid': 'q'}],
+        details={'cost_tier_observed_count': 0, 'reliability_observed_count': 1},
+    )
     legacy_none = SimpleNamespace(**vars(legacy), quality_measured=None)
-    unscored = EvalResult(tier=1, quality=0., speed=10., cost=.5, reliability=1.,
-        quality_measured=False, n_questions=1, eval_wall_s=2.,
+    unscored = make_eval_result(
+        quality=0., quality_measured=False, n_questions=1, eval_wall_s=2.,
         question_results=[{'qid': 'q'}],
-        details={'cost_tier_observed_count': 1, 'reliability_observed_count': 1})
+        details={'cost_tier_observed_count': 1, 'reliability_observed_count': 1},
+    )
     for result in (legacy, legacy_none, unscored, fallback):
         t = swarm.suggest_trial('monitor')
         state = {'_current_optuna_trial': t}

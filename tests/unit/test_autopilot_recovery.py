@@ -45,6 +45,7 @@ from pareto_archive import ParetoArchive, ParetoEntry  # noqa: E402
 from src.autopilot_core.journal_reconstruction import (  # noqa: E402
     reconstruct_archive_from_journal_rows,
 )
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 # ───────── fixtures ──────────
@@ -449,14 +450,7 @@ def test_append_baseline_promotion_event_only_for_updated_baseline(
     tmp_path: Path,
 ) -> None:
     journal = ExperimentJournal(journal_dir=tmp_path)
-    eval_result = autopilot.EvalResult(
-        tier=1,
-        quality=1.8,
-        speed=42.0,
-        cost=0.4,
-        reliability=0.95,
-        n_questions=50,
-    )
+    eval_result = make_eval_result(quality=1.8, speed=42.0, cost=0.4, reliability=0.95, n_questions=50)
     rejected = SimpleNamespace(
         updated=False,
         tier=1,

@@ -12,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from experiment_journal import ExperimentJournal, JournalEntry  # noqa: E402
 from safety_gate import EvalResult  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 def test_eval_result_carries_hle_observe_only_fields() -> None:
@@ -46,14 +47,7 @@ def test_eval_result_carries_hle_observe_only_fields() -> None:
 
 
 def test_eval_result_grep_lines_emit_core_id() -> None:
-    result = EvalResult(
-        tier=1,
-        quality=0.75,
-        speed=20.0,
-        cost=0.2,
-        reliability=0.95,
-        core_id="core_v2",
-    )
+    result = make_eval_result(quality=0.75, speed=20.0, cost=0.2, reliability=0.95, core_id="core_v2")
 
     assert "METRIC core_id: core_v2" in result.to_grep_lines()
 
@@ -69,14 +63,8 @@ def test_eval_result_grep_lines_emit_report_only_rlvr_reward() -> None:
     #     confounding), so non-code rows stay observational.
     # With both stamps the full composition reproduces the original 0.8375:
     #   0.65*0.8(acc) + 0.20*0.9(rel) + 0.10*0.95(cal) + 0.05*0.85(disc)
-    result = EvalResult(
-        tier=1,
-        quality=2.4,
-        speed=20.0,
-        cost=0.2,
-        reliability=0.9,
-        ece=0.05,
-        auroc=0.85,
+    result = make_eval_result(
+        quality=2.4, speed=20.0, cost=0.2, reliability=0.9, ece=0.05, auroc=0.85,
         details={"confidence_is_real": True, "scoring_method": "code_execution"},
     )
 
@@ -95,14 +83,8 @@ def test_eval_result_grep_lines_rlvr_zeroes_calibration_outside_the_code_domain(
     # discrimination are zeroed and the row is observational-only. Same fixture
     # as above minus the code-domain stamp -> the 0.095+0.0425 calibration and
     # discrimination credit disappears and 0.8375 drops to 0.70.
-    result = EvalResult(
-        tier=1,
-        quality=2.4,
-        speed=20.0,
-        cost=0.2,
-        reliability=0.9,
-        ece=0.05,
-        auroc=0.85,
+    result = make_eval_result(
+        quality=2.4, speed=20.0, cost=0.2, reliability=0.9, ece=0.05, auroc=0.85,
         details={"confidence_is_real": True, "scoring_method": "llm_judge"},
     )
 
@@ -117,15 +99,7 @@ def test_eval_result_grep_lines_rlvr_fails_closed_without_confidence_provenance(
     # Same fixture WITHOUT the provenance flag: calibration+discrimination are
     # zeroed (0.65*acc + 0.20*rel only) and the confidence_not_real blocker
     # emits — stub/legacy rows can never earn calibration credit (EV-CONF).
-    result = EvalResult(
-        tier=1,
-        quality=2.4,
-        speed=20.0,
-        cost=0.2,
-        reliability=0.9,
-        ece=0.05,
-        auroc=0.85,
-    )
+    result = make_eval_result(quality=2.4, speed=20.0, cost=0.2, reliability=0.9, ece=0.05, auroc=0.85)
 
     lines = result.to_grep_lines()
 

@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import pytest
 
 from tests.unit.test_autopilot_seq_rate_era_fence import (
-    ACTION, BOUNDARY, CANDIDATE, EvalResult, ExperimentJournal, JournalEntry,
-    SafetyGate, autopilot, entry, inputs,
+    ACTION, BOUNDARY, CANDIDATE, ExperimentJournal, SafetyGate, autopilot, entry, inputs,
 )
+from tests.unit.autopilot_factories import make_eval_result, make_journal_entry  # noqa: E402
 
 
 def witness(cutoff=BOUNDARY):
@@ -49,18 +49,21 @@ def test_action_to_main_quality_cache_and_native_journal(tmp_path):
     state = {"active_instrument_eras": {"eval_quality": "test-era"},
              "quality_exclude_before_ts": BOUNDARY}
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800)
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
+    )
     verdict = actions._action_gate_check(ACTION, SimpleNamespace(gate=gate, state=state,
                                                                journal=journal), result)
     assert verdict.seq["quality_era_witness"] == witness()
     assert verdict.seq["k"] == 1
     path = tmp_path / "journal"
     written = ExperimentJournal(journal_dir=path)
-    written.record(JournalEntry(trial_id=4, timestamp="2026-08-12T00:00:00Z", species="test",
-        action_type="seed_batch", tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        pareto_status="frontier", config_snapshot=ACTION, eval_details=rows[0].eval_details,
-        seq=verdict.seq))
+    written.record(make_journal_entry(
+        trial_id=4, timestamp="2026-08-12T00:00:00Z", species="test", action_type="seed_batch",
+        quality=3, speed=10, cost=0.2, reliability=1, pareto_status="frontier",
+        config_snapshot=ACTION, eval_details=rows[0].eval_details, seq=verdict.seq,
+    ))
     reread = ExperimentJournal(journal_dir=path)
     rebuilt = autopilot._seq_inputs_for_trial(journal=reread, action=ACTION, tier=1,
                                               quality_exclude_before_ts=BOUNDARY)
@@ -82,9 +85,11 @@ def test_failed_cache_is_retained_without_fabricated_witness(tmp_path):
     from safety_gate import SafetyVerdict
     profile = inputs([entry(i, "2026-08-11T00:00:00Z") for i in range(1, 4)],
                      quality_exclude_before_ts=BOUNDARY)
-    result = EvalResult(tier=1, quality=3, speed=10, cost=0.2, reliability=1,
-        n_questions=1, question_results=[{"qid": "q1", "correct": True}],
-        gate_verdict=SafetyVerdict(passed=False, seq={"z": 0.2}))
+    result = make_eval_result(
+        quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
+        question_results=[{"qid": "q1", "correct": True}],
+        gate_verdict=SafetyVerdict(passed=False, seq={"z": 0.2}),
+    )
     assert autopilot._seq_prepare_cached_verdict(result, profile)
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
     verdict = gate.check(result, question_results=result.question_results,

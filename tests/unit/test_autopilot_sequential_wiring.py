@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import autopilot  # type: ignore[import-not-found]  # noqa: E402
 from experiment_journal import ExperimentJournal, JournalEntry  # noqa: E402
-from safety_gate import EvalResult, SafetyGate  # type: ignore[import-not-found]  # noqa: E402
+from safety_gate import SafetyGate  # type: ignore[import-not-found]  # noqa: E402
 from src.autopilot_core.authority_consent import (  # noqa: E402
     SEQ_P0_2_BRIDGE_CONSENT,
     SEQ_P0_2_BRIDGE_ENV,
@@ -24,6 +24,7 @@ from src.autopilot_core.authority_consent import (  # noqa: E402
 )
 from tests.unit.autopilot_loop_harness import _run_loop_inner_seq_harness  # noqa: E402
 from tests.unit.autopilot_factories import make_journal_entry  # noqa: E402
+from tests.unit.autopilot_factories import make_eval_result  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -382,15 +383,9 @@ def test_seq_flag_on_fresh_journal_refuses_promotion_with_reason(tmp_path, monke
     # the autopilot call site relies on. (Eligibility is stubbed so the seq gate is reached.)
     gate = SafetyGate(baseline_path=tmp_path / "absent.yaml", use_sequential=True)
     monkeypatch.setattr(gate, "_baseline_eligible", lambda result: (True, "test-eligible", {}))
-    result = EvalResult(
-        tier=2,
-        quality=2.9,
-        speed=99.0,
-        cost=0.1,
-        reliability=0.99,
-        per_suite_quality={"coder": 2.9},
-        n_questions=50,
-        speed_metric_mode="aggregate_batch_tps",
+    result = make_eval_result(
+        tier=2, quality=2.9, speed=99.0, cost=0.1, reliability=0.99,
+        per_suite_quality={"coder": 2.9}, n_questions=50, speed_metric_mode="aggregate_batch_tps",
     )
 
     res = gate.update_baseline(result, seq_confirmed=None)
@@ -1762,13 +1757,7 @@ def test_seq_promotion_state_queues_and_forces_one_fresh_eval() -> None:
         "surface": "monitor",
         "params": {"ORCHESTRATOR_MONITOR_THRESHOLD": 0.42},
     }
-    eval_result = autopilot.EvalResult(
-        tier=2,
-        quality=3.0,
-        speed=10.0,
-        cost=0.1,
-        reliability=1.0,
-    )
+    eval_result = make_eval_result(tier=2, quality=3.0, cost=0.1)
 
     autopilot._update_seq_promotion_fresh_eval_state(
         state,
@@ -1818,13 +1807,7 @@ def test_seq_promotion_blocks_new_candidate_when_alpha_wealth_exhausted() -> Non
         "surface": "monitor",
         "params": {"ORCHESTRATOR_MONITOR_THRESHOLD": 0.42},
     }
-    eval_result = autopilot.EvalResult(
-        tier=2,
-        quality=3.0,
-        speed=10.0,
-        cost=0.1,
-        reliability=1.0,
-    )
+    eval_result = make_eval_result(tier=2, quality=3.0, cost=0.1)
 
     autopilot._update_seq_promotion_fresh_eval_state(
         state,
@@ -1868,13 +1851,7 @@ def test_seq_promotion_blocks_new_candidate_when_alpha_wealth_exhausted() -> Non
 def test_seq_promotion_unreplayable_candidate_blocks_without_fresh_eval() -> None:
     state: dict = {}
     action = {"type": "numeric_trial", "surface": "monitor", "params": {}}
-    eval_result = autopilot.EvalResult(
-        tier=2,
-        quality=3.0,
-        speed=10.0,
-        cost=0.1,
-        reliability=1.0,
-    )
+    eval_result = make_eval_result(tier=2, quality=3.0, cost=0.1)
 
     autopilot._update_seq_promotion_fresh_eval_state(
         state,
@@ -1922,13 +1899,7 @@ def test_seq_promotion_failed_fresh_eval_consumes_pending_attempt() -> None:
             "attempts": 1,
         }
     }
-    eval_result = autopilot.EvalResult(
-        tier=2,
-        quality=2.5,
-        speed=10.0,
-        cost=0.1,
-        reliability=1.0,
-    )
+    eval_result = make_eval_result(tier=2, quality=2.5, cost=0.1)
 
     autopilot._update_seq_promotion_fresh_eval_state(
         state,
@@ -1963,13 +1934,7 @@ def test_seq_promotion_finalized_requires_baseline_update_acceptance() -> None:
             "attempts": 1,
         }
     }
-    eval_result = autopilot.EvalResult(
-        tier=2,
-        quality=2.5,
-        speed=10.0,
-        cost=0.1,
-        reliability=1.0,
-    )
+    eval_result = make_eval_result(tier=2, quality=2.5, cost=0.1)
 
     autopilot._update_seq_promotion_fresh_eval_state(
         state,
