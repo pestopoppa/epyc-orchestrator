@@ -34,19 +34,26 @@ from src.routing.reasoning_action import (
     select_reasoning_action,
 )
 from src.routing.uncertainty_escalation import (
+    CalibrationCertificate,
     CalibrationReport,
+    TemperatureCalibrator,
     UncertaintyCalibrator,
+    UncertaintyDecision,
     UncertaintyEstimate,
+    UncertaintyInputs,
     UncertaintyWeights,
     assess_routing_uncertainty,
     calibrate_uncertainty,
     compute_uncertainty,
     emit_uncertainty_escalation_shadow,
+    evaluate_uncertainty_escalation,
     uncertainty_escalation_enabled,
+    uncertainty_escalation_signal_enabled,
 )
 
 __all__ = [
     "CacheAffinityEstimate",
+    "CalibrationCertificate",
     "CalibrationReport",
     "EFFORT_ORDER",
     "FAIL_CLOSED_DEFAULT_EFFORTS",
@@ -58,8 +65,11 @@ __all__ = [
     "SessionStickinessState",
     "StickinessDecision",
     "THINKING_EFFORTS",
+    "TemperatureCalibrator",
     "UncertaintyCalibrator",
+    "UncertaintyDecision",
     "UncertaintyEstimate",
+    "UncertaintyInputs",
     "UncertaintyWeights",
     "VALID_EFFORTS",
     "action_to_serving_kwargs",
@@ -72,6 +82,7 @@ __all__ = [
     "emit_uncertainty_escalation_shadow",
     "enumerate_certified_actions",
     "evaluate_session_stickiness",
+    "evaluate_uncertainty_escalation",
     "load_certified_effort_map",
     "load_kv_slot_retention_policy",
     "load_physical_models",
@@ -82,4 +93,5 @@ __all__ = [
     "score_server_slot_affinity",
     "select_reasoning_action",
     "uncertainty_escalation_enabled",
+    "uncertainty_escalation_signal_enabled",
 ]

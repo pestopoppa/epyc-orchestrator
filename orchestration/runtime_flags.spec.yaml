@@ -264,6 +264,7 @@ flags:
   typed_decisions_shadow: baseline
   typed_decisions_tool_args: baseline
   typed_decisions_validate_first: baseline
+  uncertainty_escalation_signal: baseline
   unified_streaming: baseline
   untrusted_tool_text: baseline
   ure_uncertainty_escalation: baseline

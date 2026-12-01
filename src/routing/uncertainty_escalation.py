@@ -177,6 +177,280 @@ def uncertainty_escalation_enabled() -> bool:
         return False
 
 
+def uncertainty_escalation_signal_enabled() -> bool:
+    """Return True iff ``features().uncertainty_escalation_signal`` is enabled."""
+    try:
+        from src.features import features
+
+        return bool(features().uncertainty_escalation_signal)
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class UncertaintyInputs:
+    """Typed orthogonal uncertainty signals for URE-1 escalation decisions."""
+
+    classifier_probs: Mapping[str, float] | Sequence[float] | None = None
+    classifier_entropy: float | None = None
+    top2_margin: float | None = None
+    classifier_confidence: float | str | None = None
+    q_values: Sequence[float] | None = None
+    q_spread: float | None = None
+    q_top2_gap: float | None = None
+    q_robust_confidence: float | None = None
+    selection_scores: Sequence[float] | None = None
+    conformal_p_value: float | None = None
+    conformal_set_size: int | None = None
+    mc_dropout_variance: float | None = None
+    mc_dropout_probs: Sequence[Sequence[float]] | None = None
+    signal_disagreement: float | None = None
+    rule_action: str | None = None
+    classifier_action: str | None = None
+    q_action: str | None = None
+    graph_action: str | None = None
+    verifier_verdict: str | None = None
+    decision_source: str | None = None
+
+    @classmethod
+    def from_mapping(cls, meta: Mapping[str, Any] | None) -> "UncertaintyInputs":
+        """Construct ``UncertaintyInputs`` from a routing metadata mapping."""
+        if not meta:
+            return cls()
+        return cls(
+            classifier_probs=meta.get("classifier_probs"),
+            classifier_entropy=meta.get("classifier_entropy"),
+            top2_margin=meta.get("top2_margin", meta.get("classifier_top2_margin")),
+            classifier_confidence=meta.get("classifier_confidence"),
+            q_values=meta.get("q_values", meta.get("q_topk")),
+            q_spread=meta.get("q_spread"),
+            q_top2_gap=meta.get("q_top2_gap", meta.get("q_top2_margin")),
+            q_robust_confidence=meta.get("q_robust_confidence"),
+            selection_scores=meta.get("selection_scores", meta.get("selection_score_topk")),
+            conformal_p_value=meta.get("conformal_p_value"),
+            conformal_set_size=meta.get("conformal_set_size"),
+            mc_dropout_variance=meta.get("mc_dropout_variance"),
+            mc_dropout_probs=meta.get("mc_dropout_probs"),
+            signal_disagreement=meta.get(
+                "signal_disagreement", meta.get("cross_signal_disagreement")
+            ),
+            rule_action=meta.get("rule_action"),
+            classifier_action=meta.get("classifier_action"),
+            q_action=meta.get("q_action"),
+            graph_action=meta.get("graph_action"),
+            verifier_verdict=meta.get("verifier_verdict"),
+            decision_source=meta.get("decision_source"),
+        )
+
+
+@dataclass(frozen=True)
+class CalibrationCertificate:
+    """Calibration certificate required before URE-1 may enter ``enforce`` mode."""
+
+    passed: bool
+    verdict: str
+    ece: float
+    ece_target: float
+    raw_ece: float = 0.0
+    brier: float = 0.0
+    abstention_precision: float = 0.0
+    baseline_precision: float = 0.0
+    shadow_latency_overhead_pct: float = 0.0
+    n_eval: int = 0
+    reason: str = ""
+
+    def is_valid_for_enforce(self) -> bool:
+        """Return True iff certificate passes the ECE and verdict gates."""
+        return (
+            self.passed is True
+            and self.verdict == "PASS_READY_FOR_SHADOW_OR_ENFORCE"
+            and math.isfinite(self.ece)
+            and math.isfinite(self.ece_target)
+            and self.ece <= self.ece_target
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "ece": round(self.ece, 6) if math.isfinite(self.ece) else None,
+            "ece_target": round(self.ece_target, 6) if math.isfinite(self.ece_target) else None,
+            "raw_ece": round(self.raw_ece, 6) if math.isfinite(self.raw_ece) else None,
+            "brier": round(self.brier, 6) if math.isfinite(self.brier) else None,
+            "abstention_precision": round(self.abstention_precision, 6),
+            "baseline_precision": round(self.baseline_precision, 6),
+            "shadow_latency_overhead_pct": round(self.shadow_latency_overhead_pct, 6),
+            "n_eval": self.n_eval,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class TemperatureCalibrator:
+    """Deterministic temperature-scaling calibrator refusing sharpening ``T < 1.0``."""
+
+    temperature: float = 1.0
+    unconstrained_temperature: float | None = None
+    sharpening_refused: bool = False
+    allow_sharpening: bool = False
+    ece_before: float | None = None
+    ece_after: float | None = None
+    brier_before: float | None = None
+    brier_after: float | None = None
+    escalation_threshold: float = 0.50
+
+    @classmethod
+    def fit(
+        cls,
+        scores: Sequence[float],
+        labels: Sequence[float],
+        *,
+        allow_sharpening: bool = False,
+        escalation_threshold: float | None = None,
+        n_bins: int = 10,
+    ) -> "TemperatureCalibrator":
+        """Fit temperature T deterministically on held-out calibration pairs."""
+        if len(scores) != len(labels) or not scores:
+            raise ValueError("scores and labels must be non-empty and of equal length")
+        clean_scores: list[float] = []
+        clean_labels: list[float] = []
+        for s, y in zip(scores, labels):
+            sf = float(s)
+            yf = float(y)
+            if not (math.isfinite(sf) and math.isfinite(yf)):
+                raise ValueError("scores and labels must be finite")
+            clean_scores.append(_clip(sf))
+            clean_labels.append(1.0 if yf >= 0.5 else 0.0)
+
+        t_eff, t_unc, refused = _fit_temperature_scaling(
+            clean_scores, clean_labels, allow_sharpening=allow_sharpening
+        )
+        inv_t = 1.0 / max(t_eff, _EPS)
+        cal_probs = [_clip(_sigmoid(_logit(s) * inv_t)) for s in clean_scores]
+        ece_before = expected_calibration_error(clean_scores, clean_labels, n_bins=n_bins) or 0.0
+        ece_after = expected_calibration_error(cal_probs, clean_labels, n_bins=n_bins) or 0.0
+        brier_before = _brier(clean_scores, clean_labels)
+        brier_after = _brier(cal_probs, clean_labels)
+        if escalation_threshold is None:
+            base_rate = sum(clean_labels) / len(clean_labels)
+            thresh = _select_abstention_threshold(cal_probs, clean_labels, base_rate)
+        else:
+            thresh = _clip(float(escalation_threshold))
+        return cls(
+            temperature=t_eff,
+            unconstrained_temperature=t_unc,
+            sharpening_refused=refused,
+            allow_sharpening=allow_sharpening,
+            ece_before=ece_before,
+            ece_after=ece_after,
+            brier_before=brier_before,
+            brier_after=brier_after,
+            escalation_threshold=thresh,
+        )
+
+    def predict_prob(self, raw_score: float) -> float:
+        """Apply temperature scaling; fail closed to ``1.0`` on non-finite input."""
+        if isinstance(raw_score, bool):
+            return 1.0
+        try:
+            val = float(raw_score)
+        except (TypeError, ValueError):
+            return 1.0
+        if not math.isfinite(val):
+            return 1.0
+        score = _clip(val)
+        return _clip(_sigmoid(_logit(score) / max(self.temperature, _EPS)))
+
+    def calibrate(self, raw_score: float) -> float:
+        """Alias for ``predict_prob``."""
+        return self.predict_prob(raw_score)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "temperature": round(self.temperature, 6),
+            "unconstrained_temperature": (
+                round(self.unconstrained_temperature, 6)
+                if self.unconstrained_temperature is not None
+                else None
+            ),
+            "sharpening_refused": self.sharpening_refused,
+            "allow_sharpening": self.allow_sharpening,
+            "ece_before": round(self.ece_before, 6) if self.ece_before is not None else None,
+            "ece_after": round(self.ece_after, 6) if self.ece_after is not None else None,
+            "brier_before": (
+                round(self.brier_before, 6) if self.brier_before is not None else None
+            ),
+            "brier_after": round(self.brier_after, 6) if self.brier_after is not None else None,
+            "escalation_threshold": round(self.escalation_threshold, 6),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "TemperatureCalibrator":
+        return cls(
+            temperature=float(data.get("temperature", 1.0)),
+            unconstrained_temperature=(
+                float(data["unconstrained_temperature"])
+                if data.get("unconstrained_temperature") is not None
+                else None
+            ),
+            sharpening_refused=bool(data.get("sharpening_refused", False)),
+            allow_sharpening=bool(data.get("allow_sharpening", False)),
+            ece_before=(
+                float(data["ece_before"]) if data.get("ece_before") is not None else None
+            ),
+            ece_after=float(data["ece_after"]) if data.get("ece_after") is not None else None,
+            brier_before=(
+                float(data["brier_before"]) if data.get("brier_before") is not None else None
+            ),
+            brier_after=(
+                float(data["brier_after"]) if data.get("brier_after") is not None else None
+            ),
+            escalation_threshold=float(data.get("escalation_threshold", 0.50)),
+        )
+
+
+@dataclass(frozen=True)
+class UncertaintyDecision:
+    """Structured URE-1 escalation decision with shadow/enforce mode gating."""
+
+    mode: str  # "off" | "shadow" | "enforce"
+    should_escalate: bool
+    uncertainty_score: float
+    components: dict[str, float]
+    latency_ms: float
+    calibrated_prob: float = 0.0
+    flat_q_regime: bool = False
+    conformal_abstain: bool = False
+    conformal_p_value: float | None = None
+    conformal_set_size: int | None = None
+    route_mutated: bool = False
+    certificate_passed: bool = False
+    fail_closed: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "should_escalate": self.should_escalate,
+            "uncertainty_score": round(self.uncertainty_score, 6),
+            "calibrated_prob": round(self.calibrated_prob, 6),
+            "components": dict(self.components),
+            "latency_ms": round(self.latency_ms, 6),
+            "flat_q_regime": self.flat_q_regime,
+            "conformal_abstain": self.conformal_abstain,
+            "conformal_p_value": (
+                round(self.conformal_p_value, 6)
+                if self.conformal_p_value is not None
+                else None
+            ),
+            "conformal_set_size": self.conformal_set_size,
+            "route_mutated": self.route_mutated,
+            "certificate_passed": self.certificate_passed,
+            "fail_closed": self.fail_closed,
+            "reason": self.reason,
+        }
+
+
 @dataclass(frozen=True)
 class UncertaintyWeights:
     """Weights and scale parameters for composite uncertainty scoring."""
@@ -1222,4 +1496,431 @@ def calibrate_uncertainty(
         mean_shadow_latency_us=mean_lat,
         p95_shadow_latency_us=p95_lat,
         calibrator=calibrator,
+    )
+
+
+def _validate_scalar_float(
+    value: Any,
+    name: str,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+) -> tuple[bool, float | None, str]:
+    if value is None:
+        return True, None, ""
+    if isinstance(value, bool):
+        return False, None, f"invalid_bool:{name}"
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return False, None, f"invalid_type:{name}"
+    if not math.isfinite(val):
+        return False, None, f"non_finite:{name}"
+    if lo is not None and val < lo:
+        return False, None, f"out_of_range:{name}"
+    if hi is not None and val > hi:
+        return False, None, f"out_of_range:{name}"
+    return True, val, ""
+
+
+def _extract_strict_floats(values: Any, name: str) -> tuple[bool, list[float] | None, str]:
+    if values is None:
+        return True, None, ""
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        if isinstance(values, Mapping):
+            raw_items = list(values.values())
+        else:
+            return False, None, f"invalid_sequence:{name}"
+    else:
+        raw_items = list(values)
+    out: list[float] = []
+    for item in raw_items:
+        ok, val, reason = _validate_scalar_float(item, name)
+        if not ok or val is None:
+            return False, None, reason or f"invalid_element:{name}"
+        out.append(val)
+    return True, out, ""
+
+
+def _extract_strict_probs(probs: Any) -> tuple[bool, list[float] | None, str]:
+    if probs is None:
+        return True, None, ""
+    ok, raw, reason = _extract_strict_floats(probs, "classifier_probs")
+    if not ok:
+        return False, None, reason
+    if not raw:
+        return True, [], ""
+    if any(v < 0.0 for v in raw):
+        return False, None, "negative_prob:classifier_probs"
+    total = sum(raw)
+    if total <= 0.0:
+        return False, None, "zero_sum:classifier_probs"
+    return True, [v / total for v in raw], ""
+
+
+def _resolve_mode_and_certificate(
+    requested_mode: str,
+    certificate: CalibrationCertificate | None,
+) -> tuple[str, bool, str]:
+    norm_mode = str(requested_mode or "shadow").strip().lower()
+    if norm_mode == "off":
+        return "off", False, "mode_off"
+    if norm_mode not in ("shadow", "enforce"):
+        return "shadow", False, f"invalid_mode_downgraded:{norm_mode}"
+    cert_ok = certificate is not None and certificate.is_valid_for_enforce()
+    if norm_mode == "enforce":
+        if cert_ok:
+            return "enforce", True, ""
+        return "shadow", False, "certificate_missing_or_failed"
+    return "shadow", cert_ok, ""
+
+
+def evaluate_uncertainty_escalation(
+    inputs: UncertaintyInputs | Mapping[str, Any] | None,
+    *,
+    mode: str = "shadow",
+    calibrator: UncertaintyCalibrator | TemperatureCalibrator | None = None,
+    certificate: CalibrationCertificate | None = None,
+    weights: UncertaintyWeights | None = None,
+    threshold: float | None = None,
+    conformal_alpha: float = 0.10,
+    enabled_override: bool | None = None,
+) -> UncertaintyDecision:
+    """Evaluate URE-1 orthogonal uncertainty with strict flag/certificate gating.
+
+    Invariants:
+    - When ``uncertainty_escalation_signal`` is ``False`` (default), returns an
+      inert ``mode="off"`` decision with zero routing mutation.
+    - When enabled, defaults to ``"shadow"`` mode; ``"enforce"`` is permitted
+      ONLY when ``certificate`` is present and passes the ECE/verdict gate,
+      otherwise downgrades fail-closed to ``"shadow"``.
+    - Missing or non-finite (NaN/Inf) inputs fail closed with
+      ``uncertainty_score=1.0`` and ``should_escalate=True``.
+    """
+    t0 = time.perf_counter_ns()
+    is_enabled = (
+        uncertainty_escalation_signal_enabled()
+        if enabled_override is None
+        else bool(enabled_override)
+    )
+    if not is_enabled:
+        return UncertaintyDecision(
+            mode="off",
+            should_escalate=False,
+            uncertainty_score=0.0,
+            components={},
+            latency_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 6),
+            calibrated_prob=0.0,
+            route_mutated=False,
+            certificate_passed=False,
+            fail_closed=False,
+            reason="flag_off",
+        )
+
+    eff_mode, cert_ok, mode_reason = _resolve_mode_and_certificate(mode, certificate)
+    if eff_mode == "off":
+        return UncertaintyDecision(
+            mode="off",
+            should_escalate=False,
+            uncertainty_score=0.0,
+            components={},
+            latency_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 6),
+            calibrated_prob=0.0,
+            route_mutated=False,
+            certificate_passed=False,
+            fail_closed=False,
+            reason=mode_reason,
+        )
+
+    def _fail_closed(reason: str) -> UncertaintyDecision:
+        full_reason = f"{mode_reason};{reason}" if mode_reason else reason
+        return UncertaintyDecision(
+            mode=eff_mode,
+            should_escalate=True,
+            uncertainty_score=1.0,
+            components={"fail_closed": 1.0},
+            latency_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 6),
+            calibrated_prob=1.0,
+            flat_q_regime=False,
+            conformal_abstain=True,
+            route_mutated=(eff_mode == "enforce"),
+            certificate_passed=cert_ok,
+            fail_closed=True,
+            reason=full_reason,
+        )
+
+    if inputs is None:
+        return _fail_closed("missing_inputs")
+    inp = (
+        inputs
+        if isinstance(inputs, UncertaintyInputs)
+        else UncertaintyInputs.from_mapping(inputs)
+    )
+
+    # Strict validation of all provided signals (NaN/Inf/invalid -> fail-closed).
+    ok, probs, rsn = _extract_strict_probs(inp.classifier_probs)
+    if not ok:
+        return _fail_closed(rsn)
+    ok, q_list, rsn = _extract_strict_floats(inp.q_values, "q_values")
+    if not ok:
+        return _fail_closed(rsn)
+    ok, sel_list, rsn = _extract_strict_floats(inp.selection_scores, "selection_scores")
+    if not ok:
+        return _fail_closed(rsn)
+
+    scalar_checks = (
+        ("classifier_entropy", inp.classifier_entropy, 0.0, 1.0),
+        ("top2_margin", inp.top2_margin, 0.0, 1.0),
+        ("q_spread", inp.q_spread, 0.0, None),
+        ("q_top2_gap", inp.q_top2_gap, 0.0, None),
+        ("q_robust_confidence", inp.q_robust_confidence, None, None),
+        ("conformal_p_value", inp.conformal_p_value, 0.0, 1.0),
+        ("mc_dropout_variance", inp.mc_dropout_variance, 0.0, None),
+        ("signal_disagreement", inp.signal_disagreement, 0.0, 1.0),
+    )
+    parsed: dict[str, float | None] = {}
+    for name, val, lo, hi in scalar_checks:
+        ok, fval, rsn = _validate_scalar_float(val, name, lo=lo, hi=hi)
+        if not ok:
+            return _fail_closed(rsn)
+        parsed[name] = fval
+
+    if inp.conformal_set_size is not None:
+        if isinstance(inp.conformal_set_size, bool) or not isinstance(
+            inp.conformal_set_size, int
+        ):
+            return _fail_closed("invalid_type:conformal_set_size")
+        if inp.conformal_set_size < 0:
+            return _fail_closed("out_of_range:conformal_set_size")
+
+    mc_probs_valid: list[list[float]] = []
+    if inp.mc_dropout_probs is not None:
+        for sample in inp.mc_dropout_probs:
+            ok, sp, rsn = _extract_strict_probs(sample)
+            if not ok:
+                return _fail_closed(rsn.replace("classifier_probs", "mc_dropout_probs"))
+            if sp:
+                mc_probs_valid.append(sp)
+
+    clf_conf = _conf_to_float(inp.classifier_confidence)
+    if inp.classifier_confidence is not None and clf_conf is None:
+        return _fail_closed("invalid_or_non_finite:classifier_confidence")
+
+    mc_var = parsed["mc_dropout_variance"]
+    if mc_var is None and len(mc_probs_valid) >= 2:
+        mc_var = _compute_mc_variance(mc_probs_valid, None)
+
+    votes = [
+        (name, role)
+        for name, role in (
+            ("rule", _normalize_role(inp.rule_action)),
+            ("classifier", _normalize_role(inp.classifier_action)),
+            ("q_scorer", _normalize_role(inp.q_action)),
+            ("graph", _normalize_role(inp.graph_action)),
+        )
+        if role
+    ]
+    v_verdict = str(inp.verifier_verdict or "").strip().lower()
+
+    has_q_signal = bool(q_list) or any(
+        parsed[k] is not None for k in ("q_spread", "q_top2_gap", "q_robust_confidence")
+    )
+    has_clf_signal = bool(probs) or any(
+        parsed[k] is not None for k in ("classifier_entropy", "top2_margin")
+    ) or clf_conf is not None
+    has_conf_signal = (
+        parsed["conformal_p_value"] is not None or inp.conformal_set_size is not None
+    )
+    has_mc_signal = mc_var is not None
+    has_disagree_signal = (
+        parsed["signal_disagreement"] is not None
+        or len(votes) >= 2
+        or v_verdict == "reject"
+    )
+    if not (
+        has_q_signal
+        or has_clf_signal
+        or has_conf_signal
+        or has_mc_signal
+        or has_disagree_signal
+    ):
+        return _fail_closed("missing_inputs")
+
+    w = weights or UncertaintyWeights()
+    components: dict[str, float] = {}
+    weighted_terms: list[tuple[float, float]] = []
+
+    q_conf = parsed["q_robust_confidence"]
+    if q_conf is None and q_list:
+        q_conf = max(q_list) if len(q_list) == 1 else sorted(q_list, reverse=True)[0]
+
+    derived_spread: float | None = None
+    derived_iqr: float | None = None
+    derived_top2_gap: float | None = None
+    if q_list and len(q_list) >= 2:
+        q_desc = sorted(q_list, reverse=True)
+        q_asc = list(reversed(q_desc))
+        derived_spread = q_desc[0] - q_desc[-1]
+        derived_iqr = _percentile_sorted(q_asc, 75.0) - _percentile_sorted(q_asc, 25.0)
+        derived_top2_gap = q_desc[0] - q_desc[1]
+
+    eff_spread = parsed["q_spread"] if parsed["q_spread"] is not None else derived_spread
+    eff_top2_gap = (
+        parsed["q_top2_gap"] if parsed["q_top2_gap"] is not None else derived_top2_gap
+    )
+    eff_iqr = derived_iqr if derived_iqr is not None else eff_spread
+
+    ceiling_scale = (
+        1.0
+        if q_conf is None or q_conf <= 0.95
+        else max(0.05, 1.0 - (q_conf - 0.95) / 0.05 * 0.95)
+    )
+    flat_q_regime = False
+    if eff_spread is not None:
+        flat_spread = 1.0 - _clip(eff_spread / w.flat_q_spread_scale)
+        flat_iqr = 1.0 - _clip(
+            (eff_iqr if eff_iqr is not None else eff_spread)
+            / max(0.5 * w.flat_q_spread_scale, _EPS)
+        )
+        flat_q = 0.65 * flat_spread + 0.35 * flat_iqr
+        flat_q_regime = eff_spread < w.flat_q_epsilon
+        components["flat_q"] = round(flat_q, 4)
+        weighted_terms.append((flat_q * ceiling_scale, w.w_flat_q))
+
+    if eff_top2_gap is not None:
+        margin_comp = 1.0 - _clip(eff_top2_gap / w.top2_margin_scale)
+        components["q_top2_margin"] = round(margin_comp, 4)
+        weighted_terms.append((margin_comp * ceiling_scale, w.w_q_top2_margin))
+
+    if q_conf is not None:
+        low_q = 1.0 - _clip(q_conf)
+        components["low_q_confidence"] = round(low_q, 4)
+        weighted_terms.append((low_q, w.w_low_q_confidence))
+
+    if sel_list and len(sel_list) >= 2:
+        sel_desc = sorted(sel_list, reverse=True)
+        sel_comp = 1.0 - _clip((sel_desc[0] - sel_desc[1]) / w.top2_margin_scale)
+        components["selection_margin"] = round(sel_comp, 4)
+        weighted_terms.append((sel_comp, w.w_selection_margin))
+
+    clf_entropy = parsed["classifier_entropy"]
+    clf_top2 = parsed["top2_margin"]
+    if probs and len(probs) >= 2:
+        if clf_entropy is None:
+            k = len(probs)
+            ent = -sum(p * math.log(p) for p in probs if p > 0.0)
+            clf_entropy = _clip(ent / math.log(k))
+        if clf_top2 is None:
+            p_desc = sorted(probs, reverse=True)
+            clf_top2 = p_desc[0] - p_desc[1]
+        if clf_conf is None:
+            clf_conf = max(probs)
+
+    if clf_entropy is not None:
+        components["classifier_entropy"] = round(clf_entropy, 4)
+        weighted_terms.append((clf_entropy, w.w_classifier_entropy))
+    if clf_top2 is not None:
+        clf_margin_comp = 1.0 - _clip(clf_top2 / w.classifier_margin_scale)
+        components["classifier_top2_margin"] = round(clf_margin_comp, 4)
+        weighted_terms.append((clf_margin_comp, w.w_classifier_top2_margin))
+    elif clf_conf is not None and clf_entropy is None:
+        low_clf = 1.0 - _clip(clf_conf)
+        components["low_classifier_confidence"] = round(low_clf, 4)
+        weighted_terms.append((low_clf, w.w_low_classifier_confidence))
+
+    if mc_var is not None:
+        mc_comp = _clip(mc_var / w.mc_variance_scale)
+        components["mc_variance"] = round(mc_comp, 4)
+        weighted_terms.append((mc_comp, w.w_mc_variance))
+
+    p_val = parsed["conformal_p_value"]
+    if p_val is not None:
+        conf_risk = 1.0 - _clip(p_val)
+        components["conformal_risk"] = round(conf_risk, 4)
+        weighted_terms.append((conf_risk, 0.20))
+
+    if inp.conformal_set_size is not None:
+        set_sz = inp.conformal_set_size
+        set_risk = 1.0 if set_sz == 0 else (0.0 if set_sz == 1 else _clip((set_sz - 1) / 3.0))
+        components["conformal_set_ambiguity"] = round(set_risk, 4)
+        weighted_terms.append((set_risk, 0.14))
+
+    vote_disagreement = 0.0
+    if len(votes) >= 2:
+        total_pairs = 0
+        diff_pairs = 0
+        for i in range(len(votes)):
+            for j in range(i + 1, len(votes)):
+                total_pairs += 1
+                if votes[i][1] != votes[j][1]:
+                    diff_pairs += 1
+        vote_disagreement = diff_pairs / total_pairs if total_pairs else 0.0
+    if v_verdict == "reject":
+        vote_disagreement = max(vote_disagreement, 0.75)
+
+    explicit_disagreement = parsed["signal_disagreement"]
+    if explicit_disagreement is not None or len(votes) >= 2 or v_verdict == "reject":
+        eff_disagree = max(
+            explicit_disagreement if explicit_disagreement is not None else 0.0,
+            vote_disagreement,
+        )
+        components["cross_signal_disagreement"] = round(eff_disagree, 4)
+        weighted_terms.append((eff_disagree, w.w_disagreement))
+
+    if inp.decision_source is not None:
+        src_prior = {
+            "rules": 0.60,
+            "risk_abstain_escalate": 0.75,
+            "learned_explore": 0.50,
+            "classifier_verifier_reject": 0.70,
+        }.get(str(inp.decision_source), 0.30)
+        components["source_prior"] = src_prior
+        weighted_terms.append((src_prior, w.w_source_prior))
+
+    total_w = sum(wt for _, wt in weighted_terms)
+    raw_score = (
+        _clip(sum(val * wt for val, wt in weighted_terms) / total_w)
+        if total_w > 0.0
+        else 1.0
+    )
+
+    # DAR-1 flat-Q-band elevation when Q-values are near-uniform and non-ceiling.
+    if flat_q_regime and (q_conf is None or q_conf < 0.95):
+        raw_score = max(raw_score, 0.62 if (q_conf is None or q_conf < 0.85) else 0.55)
+
+    conf_abstain = False
+    if p_val is not None and p_val <= conformal_alpha:
+        conf_abstain = True
+    if inp.conformal_set_size == 0:
+        conf_abstain = True
+
+    if calibrator is not None:
+        calibrated_prob = calibrator.predict_prob(raw_score)
+        if isinstance(calibrator, UncertaintyCalibrator):
+            if p_val is None:
+                p_val = calibrator.conformal_p_value(raw_score)
+            conf_abstain = conf_abstain or calibrator.should_abstain(raw_score)
+        eff_thresh = threshold if threshold is not None else calibrator.escalation_threshold
+        should_escalate = conf_abstain or (calibrated_prob >= eff_thresh)
+    else:
+        calibrated_prob = raw_score
+        eff_thresh = threshold if threshold is not None else 0.60
+        should_escalate = conf_abstain or (raw_score >= eff_thresh)
+
+    latency_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 6)
+    return UncertaintyDecision(
+        mode=eff_mode,
+        should_escalate=bool(should_escalate),
+        uncertainty_score=round(_clip(raw_score), 6),
+        components=components,
+        latency_ms=latency_ms,
+        calibrated_prob=round(_clip(calibrated_prob), 6),
+        flat_q_regime=flat_q_regime,
+        conformal_abstain=conf_abstain,
+        conformal_p_value=p_val,
+        conformal_set_size=inp.conformal_set_size,
+        route_mutated=(eff_mode == "enforce" and bool(should_escalate)),
+        certificate_passed=cert_ok,
+        fail_closed=False,
+        reason=mode_reason,
     )

@@ -15,14 +15,31 @@ from orchestration.repl_memory.retrieval_config import RetrievalConfig, Retrieva
 from orchestration.repl_memory.episodic_store import MemoryEntry
 from src.api.models import ChatRequest
 from src.api.routes.chat_pipeline.routing_decision import routing_meta
+from scripts.benchmark.ure1_calibration_eval import (
+    FAIL_ECE,
+    FAIL_LATENCY,
+    FAIL_PRECISION,
+    PASS_VERDICT,
+    URE1GateConfig,
+    build_frozen_ure1_fixture,
+    evaluate_ure1_gate,
+    main as ure1_eval_main,
+    run_calibration_eval,
+)
 from src.features import get_features, reset_features
-from src.routing.uncertainty_escalation import (
+from src.routing import (
+    CalibrationCertificate,
+    TemperatureCalibrator,
     UncertaintyCalibrator,
+    UncertaintyDecision,
+    UncertaintyInputs,
     assess_routing_uncertainty,
     calibrate_uncertainty,
     compute_uncertainty,
     emit_uncertainty_escalation_shadow,
+    evaluate_uncertainty_escalation,
     uncertainty_escalation_enabled,
+    uncertainty_escalation_signal_enabled,
 )
 
 
@@ -501,3 +518,322 @@ def test_shadow_computation_latency_budget() -> None:
     mean_us = sum(latencies) / len(latencies)
     # Must stay sub-millisecond (<500 us; well under 10% of routing latency)
     assert mean_us < 500.0
+
+
+# ── 7. UncertaintyInputs, TemperatureCalibrator & UncertaintyDecision ────────
+
+
+def test_uncertainty_escalation_signal_flag_defaults_false_and_inert(monkeypatch) -> None:
+    assert get_features().uncertainty_escalation_signal is False
+    assert get_features(production=True).uncertainty_escalation_signal is False
+    assert uncertainty_escalation_signal_enabled() is False
+
+    # Flag off -> inert no-op even when inputs look maximally uncertain or NaN
+    off_dec = evaluate_uncertainty_escalation(
+        UncertaintyInputs(
+            q_values=[0.75, 0.75, 0.75],
+            signal_disagreement=1.0,
+            classifier_entropy=0.99,
+        ),
+        mode="enforce",
+    )
+    assert isinstance(off_dec, UncertaintyDecision)
+    assert off_dec.mode == "off"
+    assert off_dec.should_escalate is False
+    assert off_dec.uncertainty_score == 0.0
+    assert off_dec.components == {}
+    assert off_dec.route_mutated is False
+    assert off_dec.reason == "flag_off"
+
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_ESCALATION_SIGNAL", "1")
+    reset_features()
+    assert get_features().uncertainty_escalation_signal is True
+    assert uncertainty_escalation_signal_enabled() is True
+
+
+def test_orthogonal_signals_detect_flat_q_band_and_conformal_ambiguity(monkeypatch) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_ESCALATION_SIGNAL", "1")
+    reset_features()
+
+    flat_ortho = evaluate_uncertainty_escalation(
+        UncertaintyInputs(
+            q_values=[0.751, 0.750, 0.749],
+            q_robust_confidence=0.75,
+            classifier_probs=[0.35, 0.34, 0.31],
+            signal_disagreement=1.0,
+            conformal_p_value=0.04,
+            conformal_set_size=3,
+            mc_dropout_variance=0.08,
+        ),
+        mode="shadow",
+    )
+    clear = evaluate_uncertainty_escalation(
+        UncertaintyInputs(
+            q_values=[0.95, 0.25, 0.10],
+            q_robust_confidence=0.95,
+            classifier_entropy=0.10,
+            top2_margin=0.85,
+            signal_disagreement=0.0,
+            conformal_p_value=0.80,
+            conformal_set_size=1,
+            mc_dropout_variance=0.001,
+        ),
+        mode="shadow",
+    )
+
+    assert flat_ortho.mode == "shadow"
+    assert flat_ortho.route_mutated is False
+    assert flat_ortho.flat_q_regime is True
+    assert flat_ortho.conformal_abstain is True
+    assert flat_ortho.should_escalate is True
+    assert 0.0 <= flat_ortho.uncertainty_score <= 1.0
+    assert flat_ortho.uncertainty_score > 0.65
+    assert "flat_q" in flat_ortho.components
+    assert "cross_signal_disagreement" in flat_ortho.components
+    assert "conformal_risk" in flat_ortho.components
+    assert "conformal_set_ambiguity" in flat_ortho.components
+
+    assert clear.flat_q_regime is False
+    assert clear.conformal_abstain is False
+    assert clear.should_escalate is False
+    assert clear.uncertainty_score < 0.20
+
+    # Direct q_spread / q_top2_gap inputs also trigger flat-Q detection
+    scalar_flat = evaluate_uncertainty_escalation(
+        UncertaintyInputs(
+            q_spread=0.0,
+            q_top2_gap=0.0,
+            q_robust_confidence=0.72,
+            signal_disagreement=0.8,
+        ),
+        mode="shadow",
+    )
+    assert scalar_flat.flat_q_regime is True
+    assert scalar_flat.should_escalate is True
+
+
+@pytest.mark.parametrize(
+    "bad_inputs",
+    [
+        None,
+        UncertaintyInputs(),
+        UncertaintyInputs(q_values=[]),
+        UncertaintyInputs(q_values=[0.80, float("nan"), 0.20]),
+        UncertaintyInputs(q_values=[0.80, float("inf")]),
+        UncertaintyInputs(classifier_entropy=float("nan"), q_values=[0.9, 0.2]),
+        UncertaintyInputs(top2_margin=float("nan"), q_values=[0.9, 0.2]),
+        UncertaintyInputs(signal_disagreement=float("inf"), q_values=[0.9, 0.2]),
+        UncertaintyInputs(mc_dropout_variance=-0.1, q_values=[0.9, 0.2]),
+        UncertaintyInputs(conformal_p_value=1.5, q_values=[0.9, 0.2]),
+        UncertaintyInputs(conformal_set_size=-1, q_values=[0.9, 0.2]),
+    ],
+)
+def test_missing_or_nan_inputs_fail_closed(monkeypatch, bad_inputs) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_ESCALATION_SIGNAL", "1")
+    reset_features()
+
+    dec = evaluate_uncertainty_escalation(bad_inputs, mode="shadow")
+    assert dec.fail_closed is True
+    assert dec.uncertainty_score == 1.0
+    assert dec.calibrated_prob == 1.0
+    assert dec.should_escalate is True
+    assert dec.route_mutated is False
+    assert "fail_closed" in dec.components
+
+
+def test_shadow_vs_enforce_requires_passing_calibration_certificate(monkeypatch) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_ESCALATION_SIGNAL", "1")
+    reset_features()
+
+    uncertain = UncertaintyInputs(
+        q_values=[0.74, 0.739, 0.738],
+        q_robust_confidence=0.74,
+        signal_disagreement=0.9,
+    )
+
+    # Default mode when flag enabled is shadow (no route mutation)
+    default_shadow = evaluate_uncertainty_escalation(uncertain)
+    assert default_shadow.mode == "shadow"
+    assert default_shadow.should_escalate is True
+    assert default_shadow.route_mutated is False
+
+    # Enforce requested WITHOUT certificate -> fail-closed downgrade to shadow
+    no_cert = evaluate_uncertainty_escalation(uncertain, mode="enforce", certificate=None)
+    assert no_cert.mode == "shadow"
+    assert no_cert.certificate_passed is False
+    assert no_cert.route_mutated is False
+    assert "certificate_missing_or_failed" in no_cert.reason
+
+    # Enforce requested with FAILED certificate -> fail-closed downgrade to shadow
+    failed_cert = CalibrationCertificate(
+        passed=False,
+        verdict=FAIL_ECE,
+        ece=0.18,
+        ece_target=0.06,
+    )
+    bad_cert = evaluate_uncertainty_escalation(
+        uncertain, mode="enforce", certificate=failed_cert
+    )
+    assert bad_cert.mode == "shadow"
+    assert bad_cert.certificate_passed is False
+    assert bad_cert.route_mutated is False
+
+    # Enforce requested with PASSING certificate -> mode="enforce" and route_mutated=True
+    passing_cert = CalibrationCertificate(
+        passed=True,
+        verdict=PASS_VERDICT,
+        ece=0.03,
+        ece_target=0.06,
+    )
+    enforced = evaluate_uncertainty_escalation(
+        uncertain, mode="enforce", certificate=passing_cert
+    )
+    assert enforced.mode == "enforce"
+    assert enforced.certificate_passed is True
+    assert enforced.should_escalate is True
+    assert enforced.route_mutated is True
+    d = enforced.to_dict()
+    assert d["mode"] == "enforce"
+    assert d["route_mutated"] is True
+
+
+def test_temperature_calibrator_deterministic_fit_and_ece_improvement() -> None:
+    # Overconfident scores (e.g. 0.90 where true prob ~ 0.65, 0.10 where true prob ~ 0.35)
+    # require T > 1.0 smoothing to reduce ECE.
+    rng = random.Random(42)
+    scores: list[float] = []
+    labels: list[float] = []
+    for i in range(400):
+        if i % 2 == 0:
+            s = 0.88
+            y = 1.0 if rng.random() < 0.65 else 0.0
+        else:
+            s = 0.12
+            y = 1.0 if rng.random() < 0.35 else 0.0
+        scores.append(s)
+        labels.append(y)
+
+    tcal = TemperatureCalibrator.fit(scores, labels)
+    assert tcal.sharpening_refused is False
+    assert tcal.temperature > 1.0
+    assert tcal.ece_before is not None and tcal.ece_after is not None
+    assert tcal.ece_after < tcal.ece_before
+    assert tcal.brier_before is not None and tcal.brier_after is not None
+    assert tcal.brier_after < tcal.brier_before
+    # NaN fails closed to 1.0
+    assert tcal.predict_prob(float("nan")) == 1.0
+
+    # Round-trip serialization
+    reloaded = TemperatureCalibrator.from_dict(tcal.to_dict())
+    assert reloaded.predict_prob(0.88) == pytest.approx(tcal.predict_prob(0.88), abs=1e-5)
+
+
+def test_evaluate_uncertainty_escalation_latency_under_half_ms(monkeypatch) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_ESCALATION_SIGNAL", "1")
+    reset_features()
+    inp = UncertaintyInputs(
+        q_values=[0.75, 0.749, 0.748],
+        q_robust_confidence=0.75,
+        classifier_probs=[0.40, 0.35, 0.25],
+        signal_disagreement=0.67,
+        conformal_p_value=0.12,
+        conformal_set_size=2,
+        mc_dropout_variance=0.02,
+    )
+    latencies_ms = [
+        evaluate_uncertainty_escalation(inp, mode="shadow").latency_ms for _ in range(400)
+    ]
+    mean_ms = sum(latencies_ms) / len(latencies_ms)
+    assert mean_ms < 0.5
+
+
+# ── 8. Offline calibration & gate evaluator (ure1_calibration_eval) ──────────
+
+
+def test_ure1_gate_evaluator_pass_and_fail_modes() -> None:
+    passing = evaluate_ure1_gate(
+        ece_raw=0.22,
+        ece_calibrated=0.03,
+        brier_raw=0.20,
+        brier_calibrated=0.12,
+        abstention_precision=0.45,
+        baseline_precision=0.20,
+        mean_shadow_latency_ms=0.02,
+        n_total=200,
+        n_eval=100,
+        config=URE1GateConfig(ece_target=0.06, max_shadow_overhead_pct=10.0),
+    )
+    assert passing.verdict == PASS_VERDICT
+    assert passing.passed is True
+    assert passing.certificate.is_valid_for_enforce() is True
+
+    fail_ece = evaluate_ure1_gate(
+        ece_raw=0.10,
+        ece_calibrated=0.12,
+        abstention_precision=0.45,
+        baseline_precision=0.20,
+        mean_shadow_latency_ms=0.02,
+        n_total=200,
+        n_eval=100,
+        config=URE1GateConfig(ece_target=0.06),
+    )
+    assert fail_ece.verdict == FAIL_ECE
+    assert fail_ece.passed is False
+    assert fail_ece.certificate.is_valid_for_enforce() is False
+
+    fail_prec = evaluate_ure1_gate(
+        ece_raw=0.20,
+        ece_calibrated=0.03,
+        abstention_precision=0.20,
+        baseline_precision=0.25,
+        mean_shadow_latency_ms=0.02,
+        n_total=200,
+        n_eval=100,
+        config=URE1GateConfig(ece_target=0.06),
+    )
+    assert fail_prec.verdict == FAIL_PRECISION
+    assert fail_prec.passed is False
+
+    fail_lat = evaluate_ure1_gate(
+        ece_raw=0.20,
+        ece_calibrated=0.03,
+        abstention_precision=0.45,
+        baseline_precision=0.20,
+        shadow_overhead_pct=12.5,
+        n_total=200,
+        n_eval=100,
+        config=URE1GateConfig(ece_target=0.06, max_shadow_overhead_pct=10.0),
+    )
+    assert fail_lat.verdict == FAIL_LATENCY
+    assert fail_lat.passed is False
+
+
+def test_ure1_offline_calibration_eval_frozen_fixture_and_cli_jsonl(tmp_path: Path) -> None:
+    fixture = build_frozen_ure1_fixture(n=480)
+    res = run_calibration_eval(fixture)
+    assert res.verdict == PASS_VERDICT
+    assert res.passed is True
+    assert res.ece_calibrated < res.ece_raw
+    assert res.ece_calibrated <= res.ece_target
+    assert res.brier_calibrated <= res.brier_raw
+    assert res.abstention_precision > res.baseline_escalation_precision
+    assert res.flat_q_slice_count > 0
+    assert res.flat_q_precision_lift > 0.0
+    assert res.shadow_latency_overhead_pct <= 10.0
+    assert res.mean_shadow_latency_ms < 0.5
+
+    # CLI --input JSONL and --output JSON round-trip
+    jsonl_path = tmp_path / "ure1_logs.jsonl"
+    out_path = tmp_path / "ure1_report.json"
+    jsonl_path.write_text(
+        "\n".join(json.dumps(r) for r in fixture) + "\n",
+        encoding="utf-8",
+    )
+    rc = ure1_eval_main(
+        ["--input", str(jsonl_path), "--output", str(out_path), "--json"]
+    )
+    assert rc == 0
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert payload["verdict"] == PASS_VERDICT
+    assert payload["passed"] is True
+    assert payload["flat_q_slice"]["precision_lift"] > 0.0
