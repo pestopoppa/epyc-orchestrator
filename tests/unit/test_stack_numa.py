@@ -5,11 +5,19 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
+from scripts.server import stack_numa
 from scripts.server.stack_numa import (
+    E22_ERA_ID,
     MLOCK_ROLES,
     NUMA_CONFIG,
     NUMA_FULL,
+    _CPU_SHAPES,
+    _SHAPE_CLASSES,
+    CPU_SHAPE_CLASSES,
     _numa_prefix,
+    e22_shape_for_slot,
 )
 
 
@@ -155,3 +163,76 @@ def test_frontdoor_first_instance_is_the_full_machine() -> None:
     cpu_list, _, threads = NUMA_CONFIG["frontdoor"]["instances"][0]
     assert (cpu_list, threads) == NUMA_FULL
     assert NUMA_CONFIG["frontdoor"]["numactl_policy_instances"][0] == "interleave=all"
+
+
+_E22 = {
+    "GPU_Q1_LANE": ("40-47,136-143", 8, "gpu_host_lane"),
+    "GPU_LOCAL_Q1": ("24-47", 24, "gpu_host_lane"),
+    "HYBRID_NODE0_16T": ("0-15", 16, "gpu_host_lane"),
+    "CPU_24T_Q0": ("0-23", 24, "quarter"),
+    "CPU_24T_Q1": ("24-47", 24, "quarter"),
+    "CPU_24T_Q2": ("48-71", 24, "quarter"),
+    "CPU_24T_Q3": ("72-95", 24, "quarter"),
+    "CPU_48T_HALF_A": ("0-47", 48, "half"),
+    "CPU_48T_HALF_B": ("48-95", 48, "half"),
+}
+
+
+def test_e22_era_id() -> None:
+    assert E22_ERA_ID == "E22-cpu-membw-ddr5-5600-20261129"
+
+
+@pytest.mark.parametrize("name", sorted(_E22))
+def test_e22_shapes_registered(name: str) -> None:
+    cpus, threads, cls = _E22[name]
+    assert getattr(stack_numa, name) == (cpus, threads)
+    assert _CPU_SHAPES[name] == (cpus, threads)
+    assert _SHAPE_CLASSES[name] == cls
+
+
+def test_e22_preserves_legacy_shapes_and_classes() -> None:
+    assert _CPU_SHAPES["NUMA_FULL"] == ("0-95", 96)
+    assert _CPU_SHAPES["NUMA_HALF_A"] == ("0-47,96-143", 48)
+    assert _CPU_SHAPES["NUMA_HALF_B"] == ("48-95,144-191", 48)
+    assert _CPU_SHAPES["GPU_HOST_LANE"] == ("184-191", 8)
+    assert _SHAPE_CLASSES["GPU_HOST_LANE"] == "gpu_host_lane"
+    assert _SHAPE_CLASSES["NUMA_FULL"] == "full"
+    assert set(_CPU_SHAPES) == set(_SHAPE_CLASSES)
+    assert CPU_SHAPE_CLASSES == {"quarter", "half", "full", "gpu_host_lane"}
+    assert NUMA_FULL == ("0-95", 96)
+
+
+@pytest.mark.parametrize(
+    ("slot", "shape", "cpuset", "threads", "membind"),
+    [
+        ("mi210-run", "HYBRID_NODE0_16T", "0-15", 16, "0"),
+        ("node1-24t", "GPU_LOCAL_Q1", "24-47", 24, "1"),
+        ("nodes23-48t", "CPU_48T_HALF_B", "48-95", 48, "2,3"),
+        ("fullbox-96t", "NUMA_FULL", "0-95", 96, None),
+    ],
+)
+def test_e22_shape_for_slot(slot, shape, cpuset, threads, membind) -> None:
+    info = e22_shape_for_slot(slot)
+    assert info["shape"] == shape
+    assert info["cpuset"] == cpuset
+    assert info["threads"] == threads
+    assert info["membind"] == membind
+    assert info["era"] == E22_ERA_ID
+    assert info["shape_class"] == _SHAPE_CLASSES[shape]
+
+
+def test_e22_shape_for_slot_matches_partition_slots() -> None:
+    from src.runtime.partition_slots import STATIC_SLOTS
+
+    for slot in ("mi210-run", "node1-24t", "nodes23-48t", "fullbox-96t"):
+        info = e22_shape_for_slot(slot)
+        spec = STATIC_SLOTS[slot]
+        assert info["cpuset"] == spec.cpu_list
+        assert info["membind"] == spec.env.get("EPYC_NUMA_MEMBIND")
+        if "OMP_NUM_THREADS" in spec.env:
+            assert str(info["threads"]) == spec.env["OMP_NUM_THREADS"]
+
+
+def test_e22_shape_for_slot_unknown() -> None:
+    with pytest.raises(ValueError, match="unknown E22 slot"):
+        e22_shape_for_slot("orch-light")

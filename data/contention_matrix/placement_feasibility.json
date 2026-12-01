@@ -3,6 +3,594 @@
   "measured": false,
   "pairs": [
     {
+      "a": "CPU_24T_Q0",
+      "b": "CPU_24T_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "CPU_24T_Q2",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "CPU_24T_Q3",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "CPU_48T_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_Q0A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "CPU_24T_Q2",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "CPU_24T_Q3",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "CPU_48T_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_Q0B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "CPU_24T_Q3",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "CPU_48T_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_Q1A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "CPU_48T_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "NUMA_Q1B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 48,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 48,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_Q0A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_Q0B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 48,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 48,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_Q1A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
+      "b": "NUMA_Q1B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_HOST_LANE",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_HOST_LANE",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_HOST_LANE",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
       "a": "GPU_HOST_LANE",
       "b": "NUMA_FULL",
       "may_co_run": false,
@@ -50,6 +638,174 @@
       "may_co_run": false,
       "shared_physical_cores": 8,
       "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_Q0B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_Q0B",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_HALF_B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_Q0A",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_Q1A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "HYBRID_NODE0_16T",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
     },
     {
       "a": "NUMA_FULL",
@@ -221,9 +977,45 @@
   "rule": "disjoint cpusets (raw and SMT-folded) may co-run; any intersection is exclusive",
   "schema": "epyc.placement_feasibility.v1",
   "shapes": {
+    "CPU_24T_Q0": {
+      "class": "quarter",
+      "cpuset": "0-23"
+    },
+    "CPU_24T_Q1": {
+      "class": "quarter",
+      "cpuset": "24-47"
+    },
+    "CPU_24T_Q2": {
+      "class": "quarter",
+      "cpuset": "48-71"
+    },
+    "CPU_24T_Q3": {
+      "class": "quarter",
+      "cpuset": "72-95"
+    },
+    "CPU_48T_HALF_A": {
+      "class": "half",
+      "cpuset": "0-47"
+    },
+    "CPU_48T_HALF_B": {
+      "class": "half",
+      "cpuset": "48-95"
+    },
     "GPU_HOST_LANE": {
       "class": "gpu_host_lane",
       "cpuset": "184-191"
+    },
+    "GPU_LOCAL_Q1": {
+      "class": "gpu_host_lane",
+      "cpuset": "24-47"
+    },
+    "GPU_Q1_LANE": {
+      "class": "gpu_host_lane",
+      "cpuset": "40-47,136-143"
+    },
+    "HYBRID_NODE0_16T": {
+      "class": "gpu_host_lane",
+      "cpuset": "0-15"
     },
     "NUMA_FULL": {
       "class": "full",
@@ -254,5 +1046,5 @@
       "cpuset": "72-95,168-191"
     }
   },
-  "topology_hash": "64c87551733f609ced5d7b849cf97fad8095491337c7587eed59cb1b1553a0b1"
+  "topology_hash": "e98d3fcf772f009a9c0ced415187e83b936f9b48ed71e848a1c956718adc06aa"
 }

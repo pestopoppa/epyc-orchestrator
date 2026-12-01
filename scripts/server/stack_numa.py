@@ -223,6 +223,82 @@ GPU_HOST_LANE = ("184-191", 8)
 NUMA_HALF_A = ("0-47,96-143", 48)
 NUMA_HALF_B = ("48-95,144-191", 48)
 
+# ── E22 ERA PHYSICAL SHAPES (REGISTRY-SSOT Pillar 4) ─────────────────────────
+# DDR5-5600 + DF-interleave ON physical NUMA shapes. Purely additive: every
+# pre-E22 shape above is unchanged. No class is invented here -- the existing
+# {quarter, half, full, gpu_host_lane} vocabulary is reused so CPU_SHAPE_CLASSES
+# (and the registry-side `slots_by_shape` guard) is unaffected. GPU/hybrid
+# shapes map to "gpu_host_lane" (host-side companions of the MI210).
+# Physical cores only (no SMT siblings), matching src/runtime/partition_slots.py.
+E22_ERA_ID = "E22-cpu-membw-ddr5-5600-20261129"
+GPU_Q1_LANE = ("40-47,136-143", 8)  # PCIe-local MI210 node-1 host lane, membind=1
+GPU_LOCAL_Q1 = ("24-47", 24)  # full PCIe-local MI210 node-1 quarter
+HYBRID_NODE0_16T = ("0-15", 16)  # node-0 16T hybrid / MI210 companion
+CPU_24T_Q0 = ("0-23", 24)
+CPU_24T_Q1 = ("24-47", 24)
+CPU_24T_Q2 = ("48-71", 24)
+CPU_24T_Q3 = ("72-95", 24)
+CPU_48T_HALF_A = ("0-47", 48)
+CPU_48T_HALF_B = ("48-95", 48)
+
+E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
+    "GPU_Q1_LANE": GPU_Q1_LANE,
+    "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
+    "HYBRID_NODE0_16T": HYBRID_NODE0_16T,
+    "CPU_24T_Q0": CPU_24T_Q0,
+    "CPU_24T_Q1": CPU_24T_Q1,
+    "CPU_24T_Q2": CPU_24T_Q2,
+    "CPU_24T_Q3": CPU_24T_Q3,
+    "CPU_48T_HALF_A": CPU_48T_HALF_A,
+    "CPU_48T_HALF_B": CPU_48T_HALF_B,
+}
+E22_SHAPE_CLASSES: dict[str, str] = {
+    "GPU_Q1_LANE": "gpu_host_lane",
+    "GPU_LOCAL_Q1": "gpu_host_lane",
+    "HYBRID_NODE0_16T": "gpu_host_lane",
+    "CPU_24T_Q0": "quarter",
+    "CPU_24T_Q1": "quarter",
+    "CPU_24T_Q2": "quarter",
+    "CPU_24T_Q3": "quarter",
+    "CPU_48T_HALF_A": "half",
+    "CPU_48T_HALF_B": "half",
+}
+
+# Static region-lock slot -> (canonical E22 shape, membind). cpuset/threads come
+# from the shape; membind mirrors partition_slots.STATIC_SLOTS EPYC_NUMA_MEMBIND
+# (fullbox-96t has no membind: it is interleaved, not bound).
+_E22_SLOT_SHAPES: dict[str, tuple[str, str | None]] = {
+    "mi210-run": ("HYBRID_NODE0_16T", "0"),
+    "node1-24t": ("GPU_LOCAL_Q1", "1"),
+    "nodes23-48t": ("CPU_48T_HALF_B", "2,3"),
+    "fullbox-96t": ("NUMA_FULL", None),
+}
+
+
+def e22_shape_for_slot(slot_name: str) -> dict[str, object]:
+    """Canonical E22 shape metadata for a static region-lock slot.
+
+    Returns {slot, shape, cpuset, threads, membind, shape_class, era}.
+    Raises ValueError on an unknown slot.
+    """
+    try:
+        shape, membind = _E22_SLOT_SHAPES[slot_name]
+    except KeyError:
+        raise ValueError(
+            f"unknown E22 slot {slot_name!r}; valid: {sorted(_E22_SLOT_SHAPES)}"
+        ) from None
+    cpuset, threads = _CPU_SHAPES[shape]
+    return {
+        "slot": slot_name,
+        "shape": shape,
+        "cpuset": cpuset,
+        "threads": threads,
+        "membind": membind,
+        "shape_class": _SHAPE_CLASSES[shape],
+        "era": E22_ERA_ID,
+    }
+
+
 # ── Import-time invariants (2026-07-30) ──────────────────────────────────────
 # Two of the three per-instance fields are DERIVABLE from the cpuset, so a
 # mismatch is always a bug rather than a choice. Asserting here — a leaf module,
@@ -332,6 +408,7 @@ _CPU_SHAPES: dict[str, tuple[str, int]] = {
     "NUMA_HALF_A": NUMA_HALF_A,
     "NUMA_HALF_B": NUMA_HALF_B,
     "GPU_HOST_LANE": GPU_HOST_LANE,
+    **E22_CPU_SHAPES,
 }
 
 # ── SHAPE CLASSES (2026-08-02) ───────────────────────────────────────────────
@@ -357,6 +434,7 @@ _SHAPE_CLASSES: dict[str, str] = {
     "NUMA_HALF_A": "half",
     "NUMA_HALF_B": "half",
     "GPU_HOST_LANE": "gpu_host_lane",
+    **E22_SHAPE_CLASSES,
 }
 
 # The classes a declaration may name. Exported so the registry-side guard can
