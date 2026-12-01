@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from src.autopilot_core.journal_reconstruction import fold_supersession_events
+from src.autopilot_core.typed_outcome import (
+    DEFAULT_ALPHA as _TYPED_DEFAULT_ALPHA,
+    SuiteDigestMismatchError,
+    TypedAttempt,
+    descriptive_stratified_regression_report,
+)
 from scripts.autopilot.journal_shards import journal_shards
 
 DEFAULT_JOURNAL_DIR = Path(__file__).resolve().parents[2] / "orchestration"
@@ -584,6 +590,112 @@ def summarize(path: Path | str) -> dict[str, Any]:
             for fingerprint, group in sorted(grouped.items())
         },
     }
+
+
+# --------------------------------------------------------------------------- #
+# EV-TYPED-OUTCOME (intake-2791) additive descriptive stratified report bridge
+#
+# Preserves errored attempts separately from failed attempts (excluding them
+# from pass-rate denominators and counting them by error class) and produces a
+# descriptive-only / futility-only stratified exact one-sided regression report
+# plus per-task Fisher lost/gained calls without altering any formal gate.
+# --------------------------------------------------------------------------- #
+
+
+def extract_typed_attempts(row: Mapping[str, Any]) -> list[TypedAttempt]:
+    """Extract typed attempts (``passed`` / ``failed`` / ``errored``) from a journal row."""
+    eval_details = row.get("eval_details") or {}
+    raw_results = (
+        eval_details.get("question_results")
+        or (eval_details.get("details") or {}).get("question_results")
+        or row.get("question_results")
+        or []
+    )
+    attempts: list[TypedAttempt] = []
+    for idx, item in enumerate(raw_results):
+        if not isinstance(item, Mapping):
+            continue
+        qid = str(
+            item.get("qid") or item.get("question_id") or item.get("task_id") or ""
+        ).strip()
+        if not qid:
+            continue
+        attempts.append(TypedAttempt.from_eval_row(item, attempt_index=idx))
+    return attempts
+
+
+def extract_row_suite_digest(row: Mapping[str, Any]) -> str | None:
+    """Read the canonical SHA-256 ``suite_digest`` stamped on a journal row, if present."""
+    eval_details = row.get("eval_details") or {}
+    details = eval_details.get("details") or {}
+    for candidate in (
+        eval_details.get("suite_digest"),
+        details.get("suite_digest"),
+        row.get("suite_digest"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            return text
+    return None
+
+
+def descriptive_regression_from_rows(
+    baseline_rows: Iterable[Mapping[str, Any]],
+    candidate_rows: Iterable[Mapping[str, Any]],
+    *,
+    alpha: float = _TYPED_DEFAULT_ALPHA,
+    stratify_by: str = "task",
+    strict_digest: bool = False,
+) -> dict[str, Any]:
+    """Run the descriptive-only stratified exact regression report on journal rows.
+
+    Explicitly ``decision_authority="descriptive_only"`` and
+    ``gate_class="futility_only"`` (pending OP-ABSEQ / OP-PQP / OP-ALPHAWIN).
+    Never alters McNemar / rerun-arm / SafetyGate formal accept/reject logic.
+    """
+    b_rows = list(baseline_rows)
+    c_rows = list(candidate_rows)
+    b_attempts: list[TypedAttempt] = []
+    c_attempts: list[TypedAttempt] = []
+    b_digests: list[str] = []
+    c_digests: list[str] = []
+
+    for row in b_rows:
+        b_attempts.extend(extract_typed_attempts(row))
+        dig = extract_row_suite_digest(row)
+        if dig:
+            b_digests.append(dig)
+    for row in c_rows:
+        c_attempts.extend(extract_typed_attempts(row))
+        dig = extract_row_suite_digest(row)
+        if dig:
+            c_digests.append(dig)
+
+    b_unique = sorted(set(b_digests))
+    c_unique = sorted(set(c_digests))
+    if strict_digest and (len(b_unique) > 1 or len(c_unique) > 1):
+        raise SuiteDigestMismatchError(
+            "multiple distinct suite_digests within an arm: "
+            f"baseline={b_unique}, candidate={c_unique}"
+        )
+    report = descriptive_stratified_regression_report(
+        b_attempts,
+        c_attempts,
+        alpha=alpha,
+        stratify_by=stratify_by,  # type: ignore[arg-type]
+        strict_digest=strict_digest,
+        baseline_suite_digest=b_unique[0] if b_unique else None,
+        candidate_suite_digest=c_unique[0] if c_unique else None,
+    )
+    if len(b_unique) > 1:
+        report["warnings"].append(
+            f"baseline rows carried {len(b_unique)} distinct suite_digests: {b_unique[:3]}"
+        )
+    if len(c_unique) > 1:
+        report["warnings"].append(
+            f"candidate rows carried {len(c_unique)} distinct suite_digests: {c_unique[:3]}"
+        )
+    return report
 
 
 def _cmd_summary(args: argparse.Namespace) -> int:

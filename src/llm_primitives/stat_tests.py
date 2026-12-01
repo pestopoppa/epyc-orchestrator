@@ -53,6 +53,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from fractions import Fraction
+from typing import Any
 
 # Two-sided 95% normal quantile. This is the value the intake-802 source and the
 # paired-significance methodology note (research/deep-dives/
@@ -314,4 +316,302 @@ def compute_calibration_metrics(
         "bottom1_accuracy": _cohort_accuracy(conf, lab, pick_max=False),
         "spearman_rho": _spearman_rho(conf, lab),
         "mae": mae,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Exact one-sided Fisher & stratified hypergeometric convolution (EV-TYPED-OUTCOME,
+# intake-2791 / nanoeval pattern).
+#
+# Clean-room stdlib implementation using exact integer combinatorics (`math.comb`
+# and `fractions.Fraction`) for small/medium tables so boundary decisions such as
+# 3/3 vs 0/3 (exact p = 1/20 = 0.05 <= 0.05) never suffer float rounding drift,
+# and overflow-safe normalized float64 convolution when the exact DP state space
+# exceeds `_EXACT_STRATIFIED_MAX_OPS`.
+# --------------------------------------------------------------------------- #
+
+_EXACT_STRATIFIED_MAX_OPS = 500_000
+
+
+def _validate_arm_counts(
+    baseline_passed: int,
+    baseline_scored: int,
+    candidate_passed: int,
+    candidate_scored: int,
+) -> tuple[int, int, int, int]:
+    """Validate non-negative integer counts for a 2x2 arm comparison."""
+    vals = (baseline_passed, baseline_scored, candidate_passed, candidate_scored)
+    for name, val in zip(
+        ("baseline_passed", "baseline_scored", "candidate_passed", "candidate_scored"),
+        vals,
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    if baseline_passed > baseline_scored:
+        raise ValueError(
+            f"baseline_passed ({baseline_passed}) exceeds baseline_scored ({baseline_scored})"
+        )
+    if candidate_passed > candidate_scored:
+        raise ValueError(
+            f"candidate_passed ({candidate_passed}) exceeds candidate_scored ({candidate_scored})"
+        )
+    return vals
+
+
+def exact_prob_le_alpha(
+    p_value: float,
+    alpha: float,
+    exact_fraction: tuple[int, int] | None = None,
+) -> bool:
+    """Compare a probability against ``alpha`` without binary-float boundary drift.
+
+    When ``exact_fraction = (numerator, denominator)`` is available, compares
+    ``Fraction(numerator, denominator) <= Fraction(str(alpha))`` so clean decimal
+    thresholds (e.g., ``1/20 <= 0.05`` or ``1/100 <= 0.01``) evaluate exactly.
+    """
+    if not math.isfinite(alpha) or alpha <= 0.0 or alpha >= 1.0:
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if exact_fraction is not None:
+        num, den = exact_fraction
+        if den <= 0:
+            raise ValueError(f"exact_fraction denominator must be positive, got {den!r}")
+        return Fraction(num, den) <= Fraction(str(alpha))
+    return p_value <= alpha
+
+
+def fisher_minimum_p_floor(baseline_scored: int, candidate_scored: int) -> float:
+    """Smallest achievable one-sided Fisher p-value for given arm sizes.
+
+    Achieved when one arm passes all attempts and the other passes none:
+    ``1 / comb(baseline_scored + candidate_scored, candidate_scored)``.
+    Returns ``1.0`` when either arm has zero scored attempts.
+    """
+    if isinstance(baseline_scored, bool) or not isinstance(baseline_scored, int) or baseline_scored < 0:
+        raise ValueError(f"baseline_scored must be a non-negative integer, got {baseline_scored!r}")
+    if (
+        isinstance(candidate_scored, bool)
+        or not isinstance(candidate_scored, int)
+        or candidate_scored < 0
+    ):
+        raise ValueError(
+            f"candidate_scored must be a non-negative integer, got {candidate_scored!r}"
+        )
+    if baseline_scored == 0 or candidate_scored == 0:
+        return 1.0
+    return float(Fraction(1, math.comb(baseline_scored + candidate_scored, candidate_scored)))
+
+
+def hypergeometric_pmf_weights(
+    baseline_passed: int,
+    baseline_scored: int,
+    candidate_passed: int,
+    candidate_scored: int,
+) -> tuple[int, list[int], int]:
+    """Exact integer hypergeometric PMF numerators and denominator for candidate passes.
+
+    Conditioning on row totals ``(baseline_scored, candidate_scored)`` and column
+    total ``P = baseline_passed + candidate_passed``, returns
+    ``(x_min, weights, total_denom)`` where ``weights[k] / total_denom`` is
+    ``P(X = x_min + k)`` under the null hypothesis of equal pass rates.
+    """
+    p0, n0, p1, n1 = _validate_arm_counts(
+        baseline_passed, baseline_scored, candidate_passed, candidate_scored
+    )
+    total_n = n0 + n1
+    total_passed = p0 + p1
+    total_failed = total_n - total_passed
+    x_min = max(0, n1 - total_failed)
+    x_max = min(n1, total_passed)
+    total_denom = math.comb(total_n, n1)
+    weights = [
+        math.comb(total_passed, x) * math.comb(total_failed, n1 - x)
+        for x in range(x_min, x_max + 1)
+    ]
+    return x_min, weights, total_denom
+
+
+def fisher_exact_one_sided(
+    baseline_passed: int,
+    baseline_scored: int,
+    candidate_passed: int,
+    candidate_scored: int,
+) -> dict[str, Any]:
+    """Exact one-sided 2x2 Fisher test comparing candidate vs baseline scored counts.
+
+    Under H0 (equal pass probability across arms), candidate passes ``X`` follow
+    ``Hypergeometric(N = n0 + n1, K = p0 + p1, n = n1)``:
+      * ``p_worse``  = ``P(X <= candidate_passed)`` (regression tail)
+      * ``p_better`` = ``P(X >= candidate_passed)`` (improvement tail)
+      * ``p_exact``  = ``P(X == candidate_passed)``
+      * ``p_floor``  = minimum achievable one-sided p-value for ``(n0, n1)``
+
+    Exact reduced rational ``(numerator, denominator)`` tuples are also returned
+    as ``p_worse_exact`` and ``p_better_exact`` for drift-free threshold checks.
+    """
+    p0, n0, p1, n1 = _validate_arm_counts(
+        baseline_passed, baseline_scored, candidate_passed, candidate_scored
+    )
+    if n0 == 0 or n1 == 0:
+        return {
+            "p_worse": 1.0,
+            "p_better": 1.0,
+            "p_exact": 1.0,
+            "p_floor": 1.0,
+            "p_worse_exact": (1, 1),
+            "p_better_exact": (1, 1),
+        }
+    x_min, weights, total_denom = hypergeometric_pmf_weights(p0, n0, p1, n1)
+    worse_num = sum(w for idx, w in enumerate(weights) if x_min + idx <= p1)
+    better_num = sum(w for idx, w in enumerate(weights) if x_min + idx >= p1)
+    exact_num = weights[p1 - x_min]
+    worse_frac = Fraction(min(worse_num, total_denom), total_denom)
+    better_frac = Fraction(min(better_num, total_denom), total_denom)
+    exact_frac = Fraction(exact_num, total_denom)
+    return {
+        "p_worse": min(1.0, float(worse_frac)),
+        "p_better": min(1.0, float(better_frac)),
+        "p_exact": min(1.0, float(exact_frac)),
+        "p_floor": fisher_minimum_p_floor(n0, n1),
+        "p_worse_exact": (worse_frac.numerator, worse_frac.denominator),
+        "p_better_exact": (better_frac.numerator, better_frac.denominator),
+    }
+
+
+def stratified_exact_one_sided(
+    strata: Sequence[tuple[int, int, int, int]],
+    *,
+    max_exact_ops: int = _EXACT_STRATIFIED_MAX_OPS,
+) -> dict[str, Any]:
+    """Exact stratified one-sided test across 2x2 strata (exact CMH convolution).
+
+    Each stratum is ``(baseline_passed, baseline_scored, candidate_passed,
+    candidate_scored)``. Under H0 (candidate and baseline have identical pass
+    probability within each stratum, while baseline difficulty may vary
+    arbitrarily across strata), the per-stratum candidate pass counts ``X_t``
+    are conditionally independent hypergeometric variables and their sum
+    ``S = sum_t X_t`` has an exact null distribution given by discrete
+    convolution of the per-stratum hypergeometric PMFs.
+
+    Strata with zero scored attempts on either arm carry no cross-arm
+    information and are skipped (counted in ``strata_skipped``). Degenerate
+    unanimous strata (all passed or all failed on both arms) have a point-mass
+    PMF and leave tail probabilities strictly invariant.
+
+    Returns exact one-sided tails ``p_worse = P(S <= s_obs)`` and
+    ``p_better = P(S >= s_obs)`` plus support bounds and expected count under H0.
+    """
+    validated: list[tuple[int, int, int, int]] = []
+    skipped = 0
+    for item in strata:
+        if len(item) != 4:
+            raise ValueError(f"each stratum must be a 4-tuple (p0, n0, p1, n1), got {item!r}")
+        p0, n0, p1, n1 = _validate_arm_counts(item[0], item[1], item[2], item[3])
+        if n0 == 0 or n1 == 0:
+            skipped += 1
+            continue
+        validated.append((p0, n0, p1, n1))
+
+    if not validated:
+        return {
+            "p_worse": 1.0,
+            "p_better": 1.0,
+            "p_worse_exact": (1, 1),
+            "p_better_exact": (1, 1),
+            "observed_candidate_passed": 0,
+            "expected_candidate_passed": 0.0,
+            "support_min": 0,
+            "support_max": 0,
+            "strata_used": 0,
+            "strata_informative": 0,
+            "strata_skipped": skipped,
+            "exact_arithmetic": True,
+        }
+
+    # Precompute per-stratum hypergeometric tables and estimate DP cost.
+    tables: list[tuple[int, list[int], int]] = []
+    observed = 0
+    expected = 0.0
+    informative = 0
+    est_ops = 0
+    running_width = 1
+    for p0, n0, p1, n1 in validated:
+        observed += p1
+        expected += (n1 * (p0 + p1)) / (n0 + n1)
+        x_min, weights, total_denom = hypergeometric_pmf_weights(p0, n0, p1, n1)
+        tables.append((x_min, weights, total_denom))
+        w_len = len(weights)
+        if w_len > 1:
+            informative += 1
+            est_ops += running_width * w_len
+            running_width += w_len - 1
+
+    use_exact = est_ops <= max_exact_ops
+    offset = 0
+    if use_exact:
+        dist_int: list[int] = [1]
+        denom_int = 1
+        for x_min, weights, total_denom in tables:
+            offset += x_min
+            if len(weights) == 1:
+                continue
+            nxt_int = [0] * (len(dist_int) + len(weights) - 1)
+            for i, a in enumerate(dist_int):
+                if a:
+                    for j, b in enumerate(weights):
+                        if b:
+                            nxt_int[i + j] += a * b
+            dist_int = nxt_int
+            denom_int *= total_denom
+        support_max = offset + len(dist_int) - 1
+        worse_num = sum(w for idx, w in enumerate(dist_int) if offset + idx <= observed)
+        better_num = sum(w for idx, w in enumerate(dist_int) if offset + idx >= observed)
+        worse_frac = Fraction(min(worse_num, denom_int), denom_int)
+        better_frac = Fraction(min(better_num, denom_int), denom_int)
+        return {
+            "p_worse": min(1.0, float(worse_frac)),
+            "p_better": min(1.0, float(better_frac)),
+            "p_worse_exact": (worse_frac.numerator, worse_frac.denominator),
+            "p_better_exact": (better_frac.numerator, better_frac.denominator),
+            "observed_candidate_passed": observed,
+            "expected_candidate_passed": expected,
+            "support_min": offset,
+            "support_max": support_max,
+            "strata_used": len(validated),
+            "strata_informative": informative,
+            "strata_skipped": skipped,
+            "exact_arithmetic": True,
+        }
+
+    dist_flt: list[float] = [1.0]
+    for x_min, weights, total_denom in tables:
+        offset += x_min
+        if len(weights) == 1:
+            continue
+        probs = [float(Fraction(w, total_denom)) for w in weights]
+        nxt_flt = [0.0] * (len(dist_flt) + len(probs) - 1)
+        for i, a in enumerate(dist_flt):
+            if a:
+                for j, b in enumerate(probs):
+                    if b:
+                        nxt_flt[i + j] += a * b
+        total_mass = sum(nxt_flt)
+        if total_mass > 0.0:
+            nxt_flt = [v / total_mass for v in nxt_flt]
+        dist_flt = nxt_flt
+    support_max = offset + len(dist_flt) - 1
+    p_worse = min(1.0, sum(p for idx, p in enumerate(dist_flt) if offset + idx <= observed))
+    p_better = min(1.0, sum(p for idx, p in enumerate(dist_flt) if offset + idx >= observed))
+    return {
+        "p_worse": p_worse,
+        "p_better": p_better,
+        "p_worse_exact": None,
+        "p_better_exact": None,
+        "observed_candidate_passed": observed,
+        "expected_candidate_passed": expected,
+        "support_min": offset,
+        "support_max": support_max,
+        "strata_used": len(validated),
+        "strata_informative": informative,
+        "strata_skipped": skipped,
+        "exact_arithmetic": False,
     }

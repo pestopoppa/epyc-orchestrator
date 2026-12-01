@@ -1256,6 +1256,13 @@ from src.autopilot_core.itt_quality import itt_counts  # noqa: E402  (EV-18)
 from src.autopilot_core.drops_manifest import (  # noqa: E402  (AEI-DROPS-MANIFEST)
     drops_manifest as build_drops_manifest,
 )
+from src.autopilot_core.typed_outcome import (  # noqa: E402  (EV-TYPED-OUTCOME)
+    DEFAULT_ALPHA as _TYPED_DEFAULT_ALPHA,
+    TypedAttempt,
+    descriptive_stratified_regression_report,
+    suite_definition_sha256,
+    summarize_attempts as summarize_typed_attempts,
+)
 
 # ETR-1 (handoffs/active/eval-tower-loop-robustness-audit-2026-07-20.md,
 # operator ruling 2026-09-23): names the quality-denominator policy applied
@@ -3751,6 +3758,7 @@ def _stamp_eval_instrument(
 ) -> EvalResult:
     """Attach machine-checkable dataset/profile identity to a tier result."""
     dataset_sha = dataset_content_sha256(questions)
+    suite_digest = suite_definition_sha256(questions, suite_name=core_id or "")
     tier_mix = question_tier_mix(questions)
     profile_json = json.dumps(test_profile, sort_keys=True, separators=(",", ":"), default=str)
     execution_profile = {
@@ -3779,6 +3787,10 @@ def _stamp_eval_instrument(
             "core_id": core_id,
             "dataset_content_sha256": dataset_sha,
             "dataset_sha256": dataset_sha,
+            # EV-TYPED-OUTCOME (intake-2791): order-independent canonical SHA-256
+            # over the sorted suite task definitions, stamped alongside the
+            # draw-order-sensitive `dataset_sha256`.
+            "suite_digest": suite_digest,
             # The tier mix is what couples this instrument to the questions/hour
             # objective: T2/T3 questions cost far more wall-clock than T1, so a mix
             # change moves the objective with no config change. Recorded per trial so a
@@ -4299,6 +4311,35 @@ def attach_role_paired_verdicts(
             )
         rec["paired_verdicts"] = entries
     return per_role
+
+
+def descriptive_typed_regression_from_eval_results(
+    baseline: EvalResult,
+    candidate: EvalResult,
+    *,
+    alpha: float = _TYPED_DEFAULT_ALPHA,
+    stratify_by: str = "task",
+    strict_digest: bool = False,
+) -> dict[str, Any]:
+    """Descriptive-only / futility-only stratified regression report between two EvalResults.
+
+    Implements EV-TYPED-OUTCOME (intake-2791) additively over ``EvalResult``
+    objects without touching formal accept/reject gates (pending OP-ABSEQ /
+    OP-PQP / OP-ALPHAWIN).
+    """
+    b_details = baseline.details if isinstance(baseline.details, Mapping) else {}
+    c_details = candidate.details if isinstance(candidate.details, Mapping) else {}
+    b_rows = baseline.question_results or b_details.get("question_results") or []
+    c_rows = candidate.question_results or c_details.get("question_results") or []
+    return descriptive_stratified_regression_report(
+        b_rows,
+        c_rows,
+        alpha=alpha,
+        stratify_by=stratify_by,  # type: ignore[arg-type]
+        strict_digest=strict_digest,
+        baseline_suite_digest=b_details.get("suite_digest"),
+        candidate_suite_digest=c_details.get("suite_digest"),
+    )
 
 
 def score_math_rebaseline_answers(
@@ -6564,6 +6605,15 @@ class EvalTower:
             infra_failed_reasons=infra_failed_reasons,
             scoring_failed=scoring_failed_count,
         )
+        # EV-TYPED-OUTCOME (intake-2791): typed passed/failed/errored rollup with
+        # errored attempts excluded from pass-rate denominators and counted by
+        # structured error class. Additive details key only; no gate reads it.
+        _typed_outcomes = summarize_typed_attempts(
+            [
+                TypedAttempt.from_eval_row(r, attempt_index=idx, fallback_task_id=f"row_{idx}")
+                for idx, r in enumerate(results)
+            ]
+        ).to_dict(include_per_task=False)
         # `quality` is a plain float on the Pareto/SafetyGate contract and cannot
         # become None without breaking every consumer — so the honesty lives in
         # an explicit companion flag instead. With n_scored == 0 the 0.0 above is
@@ -6961,6 +7011,9 @@ class EvalTower:
                 # AEI-DROPS-MANIFEST: what was dropped and the graded fraction, beside ITT.
                 "drops_manifest": _drops_manifest,
                 "graded_fraction": _drops_manifest["graded_fraction"],
+                # EV-TYPED-OUTCOME (intake-2791): typed outcome summary excluding
+                # errored rows from pass rates and tallying them by error class.
+                "typed_outcomes": _typed_outcomes,
                 "parse_failure_rate": parse_failure_rate,
                 # TD-21.9/21.10/21.15: judge-parse-outcome rollup, ALWAYS on
                 # (zero score effect, independent of `CONSTRAIN_JUDGE_OUTPUT`)
