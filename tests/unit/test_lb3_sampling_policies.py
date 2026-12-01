@@ -265,7 +265,7 @@ class TestQuickModeTierWiring:
         assert rev.metadata["review_tier"] == "full_architect"
         assert rev.metadata["quick_mode"] is False
 
-    def test_delegator_wires_quick_mode_in_sequential_and_parallel_modes(self):
+    def test_delegator_wires_quick_mode_in_sequential_and_parallel_modes(self, features_override):
         knobs = ReviewPlaneKnobs(quick_mode_tiering_enabled=True, review_sample_rate=1.0)
         events: list = []
         prims_spec = _StubPrimitives("specialist output")
@@ -296,10 +296,8 @@ class TestQuickModeTierWiring:
         delegator_par.review_service = ArchitectReviewService(
             prims_rev_par, trace_sink=lambda _: None
         )
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.parallel_execution = True
-            mock_features.return_value.personas = False
-            res_par = asyncio.run(delegator_par.delegate(task_ir))
+        features_override(parallel_execution=True, personas=False)
+        res_par = asyncio.run(delegator_par.delegate(task_ir))
         assert res_par.all_approved is True
         assert prims_rev_par.calls[0]["prompt"].startswith("Review: add helper function")
         assert prims_rev_par.calls[1]["prompt"].startswith("Review specialist output.")
@@ -364,7 +362,7 @@ class TestFanoutEffortScaling:
             with pytest.raises(FanoutCapError):
                 resolve_fanout_budget({"task_type": "simple"}, max_calls_ceiling=invalid)  # type: ignore[arg-type]
 
-    def test_delegator_enforces_fanout_caps_when_enabled(self):
+    def test_delegator_enforces_fanout_caps_when_enabled(self, features_override):
         # 1) Plan with > 10 steps on a simple task fails closed when fanout scaling is enabled.
         knobs = ReviewPlaneKnobs(fanout_effort_scaling_enabled=True)
         prims = _StubPrimitives("out")
@@ -400,12 +398,8 @@ class TestFanoutEffortScaling:
             orig_init(self_exec, *args, **kwargs)
             seen_burst.append(self_exec.max_burst_concurrent)
 
-        with (
-            patch("src.features.features") as mock_features,
-            patch.object(StepExecutor, "__init__", _spy_init),
-        ):
-            mock_features.return_value.parallel_execution = True
-            mock_features.return_value.personas = False
+        features_override(parallel_execution=True, personas=False)
+        with patch.object(StepExecutor, "__init__", _spy_init):
             res_par = asyncio.run(delegator.delegate(task_simple_par))
         assert res_par.all_approved is True
         assert seen_burst == [1]
@@ -424,12 +418,7 @@ class TestFanoutEffortScaling:
             },
         }
         seen_burst.clear()
-        with (
-            patch("src.features.features") as mock_features,
-            patch.object(StepExecutor, "__init__", _spy_init),
-        ):
-            mock_features.return_value.parallel_execution = True
-            mock_features.return_value.personas = False
+        with patch.object(StepExecutor, "__init__", _spy_init):
             res_cmp = asyncio.run(delegator.delegate(task_cmp_par))
         assert res_cmp.all_approved is True
         assert seen_burst == [4]

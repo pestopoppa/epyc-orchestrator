@@ -124,3 +124,36 @@ def test_default_eval_instrument_ledger_stays_outside_checkout(tmp_path_factory,
         test_profile={},
     )
     assert "test-runtime-isolation" in json.loads(ledger.read_text())
+
+
+def test_features_override_rejects_unknown_flag(features_override):
+    import pytest
+
+    with pytest.raises(TypeError):
+        features_override(definitely_not_a_real_feature_flag=True)
+
+
+def test_config_override_rejects_unknown_section_and_field(config_override):
+    import pytest
+
+    with pytest.raises(TypeError):
+        config_override(definitely_not_a_section={})
+    with pytest.raises(TypeError):
+        config_override(paths={"definitely_not_a_field": "/tmp"})
+
+
+def test_no_unspecced_features_or_config_magicmock_patches():
+    """A6-11 guard: ban bare patch('src.features.features') / patch('src.config.get_config')."""
+    import re
+
+    pattern = re.compile(
+        r"""patch\(\s*["']src\.(?:features\.features|config\.get_config)["']\s*\)"""
+    )
+    offenders: list[str] = []
+    for path in (ROOT / "tests").rglob("*.py"):
+        if path == Path(__file__).resolve():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if pattern.search(text):
+            offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == [], f"Use features_override / config_override instead: {offenders}"

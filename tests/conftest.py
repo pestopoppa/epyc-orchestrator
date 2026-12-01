@@ -26,6 +26,7 @@ See also:
 """
 
 import atexit
+import dataclasses
 import fnmatch
 import importlib
 import inspect
@@ -144,11 +145,11 @@ from src.config.validation import reset_validation_caches  # noqa: E402
 from src.api.state import AppState  # noqa: E402
 
 
-# Memory threshold in GB (fail if less available)
+# Memory threshold in GB (fail if less available on production host with -n)
 MEMORY_THRESHOLD_GB = 100
 
-# Check if running in CI environment (GitHub Actions, etc.)
-IS_CI = os.environ.get("CI") == "true" or os.environ.get("ORCHESTRATOR_MOCK_MODE") == "true"
+# Production host marker path (only enforce the 100 GB RAM guard on the serving host)
+_PROD_HOST_SENTINEL = Path("/mnt/raid0/llm")
 
 # Maximum safe parallel workers for this machine
 # -n 8 gives 4x speedup (67s → 17s), -n 4 gives 3x (67s → 23s)
@@ -196,25 +197,41 @@ def pytest_configure(config):
     )
     config.addinivalue_line("markers", "integration: marks integration tests")
     config.addinivalue_line("markers", "requires_materialized_trace: reads host trace data")
+    config.addinivalue_line(
+        "markers", "host_paths(path): marks tests requiring specific host filesystem paths"
+    )
+    config.addinivalue_line(
+        "markers", "perf_benchmark: marks timing-sensitive performance benchmarks"
+    )
 
-    # Check available memory (skip in CI - mock mode tests don't load models)
-    if IS_CI:
-        pass  # Skip memory check in CI environments
-    else:
+    # Check available memory only on the production host (not on dev/CI boxes).
+    # Downgrade to a warning when running without pytest-xdist (-n).
+    is_prod_host = (
+        _PROD_HOST_SENTINEL.is_dir() or os.environ.get("ORCHESTRATOR_PROD_HOST") == "1"
+    )
+    if is_prod_host and os.environ.get("ORCHESTRATOR_MOCK_MODE") != "true":
         try:
             import psutil
 
             free_gb = psutil.virtual_memory().available / (1024**3)
+            num_workers = getattr(config.option, "numprocesses", None)
 
             if free_gb < MEMORY_THRESHOLD_GB:
-                # Hard fail if memory is critically low
-                pytest.exit(
-                    f"DANGER: Only {free_gb:.0f}GB free RAM. "
-                    f"Need {MEMORY_THRESHOLD_GB}GB+ for safe testing.\n"
-                    "This machine can crash if tests load too many models.\n"
-                    "Free up memory or wait for other processes to complete.",
-                    returncode=1,
-                )
+                if num_workers:
+                    # Hard fail when spawning parallel workers under critically low RAM
+                    pytest.exit(
+                        f"DANGER: Only {free_gb:.0f}GB free RAM with -n {num_workers}. "
+                        f"Need {MEMORY_THRESHOLD_GB}GB+ for safe parallel testing.\n"
+                        "This machine can crash if tests load too many models.\n"
+                        "Free up memory or wait for other processes to complete.",
+                        returncode=1,
+                    )
+                else:
+                    warnings.warn(
+                        f"Low memory: {free_gb:.0f}GB free (threshold {MEMORY_THRESHOLD_GB}GB). "
+                        "Running serially without -n.",
+                        UserWarning,
+                    )
             elif free_gb < MEMORY_THRESHOLD_GB * 2:
                 # Warn if memory is getting low
                 warnings.warn(
@@ -550,20 +567,69 @@ def _reset_prefix_history():
 
 @pytest.fixture(autouse=True)
 def _reset_config_between_tests():
-    """Ensure config cache is clean between tests.
+    """Ensure config cache and feature flags are clean between tests.
 
-    Prevents env var leaks from one test affecting another.
+    Prevents env var and feature-flag leaks from one test affecting another.
     Uses reset_config() which clears the lru_cache on get_config().
 
     reset_config() deliberately leaves ``_REGISTRY_TIMEOUTS_CACHE`` alone, so a test that loaded timeouts from a
     temp/absent registry (or hit the load-failure ``{}`` fallback) poisoned every later ``_registry_timeout`` with
     the hardcoded fallback (frontdoor 90 instead of 180). Reset the validation caches too.
     """
+    from src.features import reset_features
+
     reset_validation_caches()
     reset_config()
+    reset_features()
     yield
+    reset_features()
     reset_validation_caches()
     reset_config()
+
+
+@pytest.fixture
+def features_override():
+    """Typed feature-flag override using ``dataclasses.replace(Features(), **flags)``.
+
+    Raises ``TypeError`` on unknown flag names (unlike unspecced MagicMock patches).
+    Cleaned up automatically by ``_reset_config_between_tests``.
+    """
+    from src.features import Features, set_features
+
+    def _override(**flags):
+        feat = dataclasses.replace(Features(), **flags)
+        set_features(feat)
+        return feat
+
+    return _override
+
+
+@pytest.fixture
+def config_override(monkeypatch):
+    """Typed config override using ``dataclasses.replace`` on the real ``get_config()``.
+
+    Accepts section kwargs as either dataclass instances or dicts of field overrides
+    (e.g. ``config_override(paths={"tmp_dir": tmp_path})``). Raises ``TypeError`` on
+    unknown section or field names.
+    """
+    from src.config import get_config
+
+    def _override(**sections):
+        cfg = get_config()
+        updates = {}
+        for name, value in sections.items():
+            if not hasattr(cfg, name):
+                raise TypeError(f"Unknown config section: {name!r}")
+            if isinstance(value, dict):
+                current_section = getattr(cfg, name)
+                updates[name] = dataclasses.replace(current_section, **value)
+            else:
+                updates[name] = value
+        new_cfg = dataclasses.replace(cfg, **updates)
+        monkeypatch.setattr("src.config.get_config", lambda: new_cfg)
+        return new_cfg
+
+    return _override
 
 
 def pytest_collection_modifyitems(config, items):
@@ -600,6 +666,17 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if "requires_live_models" in item.keywords:
                 item.add_marker(skip_live_models)
+
+    for item in items:
+        for marker in item.iter_markers(name="host_paths"):
+            missing = [str(p) for p in marker.args if not Path(p).exists()]
+            if missing:
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason=f"Required host path(s) absent: {', '.join(missing)}"
+                    )
+                )
+                break
 
 
 @pytest.fixture

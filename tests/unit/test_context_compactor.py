@@ -263,7 +263,7 @@ class TestMaybeCompactContext:
         finally:
             reset_features()
 
-    def test_compaction_turn_guard_is_configurable(self):
+    def test_compaction_turn_guard_is_configurable(self, config_override, tmp_path):
         """Compaction can run earlier when session_compaction_min_turns is lowered."""
         from src.features import Features, set_features, reset_features
         from src.config import ChatPipelineConfig
@@ -280,10 +280,11 @@ class TestMaybeCompactContext:
             primitives._count_tokens = MagicMock(side_effect=lambda t: len(t) // 4)
             ctx = _make_ctx(state, primitives)
 
-            mock_cfg = ChatPipelineConfig(session_compaction_min_turns=1)
-            with patch("src.config.get_config") as mock_get_config:
-                mock_get_config.return_value.chat = mock_cfg
-                asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
+            config_override(
+                chat=ChatPipelineConfig(session_compaction_min_turns=1),
+                paths={"tmp_dir": tmp_path},
+            )
+            asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
 
             assert state.compaction_count == 1
 
@@ -416,7 +417,7 @@ class TestMaybeCompactContext:
         finally:
             reset_features()
 
-    def test_configurable_keep_recent_ratio(self):
+    def test_configurable_keep_recent_ratio(self, config_override, tmp_path):
         """Configurable keep_recent_ratio controls how much context is kept verbatim."""
         from src.features import Features, set_features, reset_features
         from src.config import ChatPipelineConfig
@@ -435,11 +436,12 @@ class TestMaybeCompactContext:
 
             ctx = _make_ctx(state, primitives)
 
-            # Patch config to use 10% ratio instead of default 20%
-            mock_cfg = ChatPipelineConfig(session_compaction_keep_recent_ratio=0.10)
-            with patch("src.config.get_config") as mock_get_config:
-                mock_get_config.return_value.chat = mock_cfg
-                asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
+            # Override config to use 10% ratio instead of default 20%
+            config_override(
+                chat=ChatPipelineConfig(session_compaction_keep_recent_ratio=0.10),
+                paths={"tmp_dir": tmp_path},
+            )
+            asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
 
             assert state.compaction_count == 1
             # With 10% ratio on 50K context, keep_chars = max(3000, 5000) = 5000
@@ -453,7 +455,7 @@ class TestMaybeCompactContext:
         finally:
             reset_features()
 
-    def test_recompaction_interval_triggers(self):
+    def test_recompaction_interval_triggers(self, config_override, tmp_path):
         """Recompaction interval triggers compaction based on turns since last."""
         from src.features import Features, set_features, reset_features
         from src.config import ChatPipelineConfig
@@ -475,10 +477,11 @@ class TestMaybeCompactContext:
             ctx = _make_ctx(state, primitives)
 
             # Set recompaction interval to 10 turns — turns since last = 15 >= 10
-            mock_cfg = ChatPipelineConfig(session_compaction_recompaction_interval=10)
-            with patch("src.config.get_config") as mock_get_config:
-                mock_get_config.return_value.chat = mock_cfg
-                asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
+            config_override(
+                chat=ChatPipelineConfig(session_compaction_recompaction_interval=10),
+                paths={"tmp_dir": tmp_path},
+            )
+            asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
 
             assert state.compaction_count == 2
             assert state.last_compaction_turn == 20
@@ -490,7 +493,7 @@ class TestMaybeCompactContext:
         finally:
             reset_features()
 
-    def test_recompaction_interval_no_trigger_when_recent(self):
+    def test_recompaction_interval_no_trigger_when_recent(self, config_override):
         """Recompaction does not trigger if not enough turns have passed."""
         from src.features import Features, set_features, reset_features
         from src.config import ChatPipelineConfig
@@ -509,17 +512,15 @@ class TestMaybeCompactContext:
 
             ctx = _make_ctx(state, primitives)
 
-            mock_cfg = ChatPipelineConfig(session_compaction_recompaction_interval=10)
-            with patch("src.config.get_config") as mock_get_config:
-                mock_get_config.return_value.chat = mock_cfg
-                asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
+            config_override(chat=ChatPipelineConfig(session_compaction_recompaction_interval=10))
+            asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
 
             # Should NOT have compacted (only 2 turns since last, need 10)
             assert state.compaction_count == 1
         finally:
             reset_features()
 
-    def test_recompaction_disabled_when_zero(self):
+    def test_recompaction_disabled_when_zero(self, config_override):
         """Recompaction interval of 0 means disabled."""
         from src.features import Features, set_features, reset_features
         from src.config import ChatPipelineConfig
@@ -539,10 +540,8 @@ class TestMaybeCompactContext:
             ctx = _make_ctx(state, primitives)
 
             # interval=0 means disabled
-            mock_cfg = ChatPipelineConfig(session_compaction_recompaction_interval=0)
-            with patch("src.config.get_config") as mock_get_config:
-                mock_get_config.return_value.chat = mock_cfg
-                asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
+            config_override(chat=ChatPipelineConfig(session_compaction_recompaction_interval=0))
+            asyncio.new_event_loop().run_until_complete(_maybe_compact_context(ctx))
 
             # Should NOT have compacted (interval disabled)
             assert state.compaction_count == 1

@@ -18,30 +18,10 @@ paths carry skip guards. NO inference.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 
-import pytest
-
-pr = None
-rl = None
-try:
-    pr = importlib.import_module("src.proactive_delegation.policy_reducer")
-except Exception:  # pragma: no cover
-    pr = None
-try:
-    rl = importlib.import_module("src.trace.review_ledger")
-except Exception:  # pragma: no cover
-    rl = None
-
-requires_reducer = pytest.mark.skipif(
-    pr is None or not hasattr(pr, "reduce_decision") or not hasattr(pr, "LoopState"),
-    reason="pending-CP1: policy_reducer.reduce_decision / LoopState not landed",
-)
-requires_cp2 = pytest.mark.skipif(
-    rl is None or not hasattr(rl, "invalidate_on_material_change"),
-    reason="pending-CP2: invalidation API not landed",
-)
+from src.proactive_delegation import policy_reducer as pr
+from src.trace import review_ledger as rl
 
 
 def _request_signature(req: dict) -> str:
@@ -80,7 +60,6 @@ class TestEvidenceRoundsStop:
         ctx.record_iteration("s1", ReviewDecision.REQUEST_EVIDENCE)
         assert ctx.can_iterate("s1") is False  # capped at max_iterations
 
-    @requires_reducer
     def test_reducer_loops_under_budget_terminates_at_limit(self):
         pkg = {"package_id": "cp"}
         verification = {
@@ -102,7 +81,6 @@ class TestEvidenceRoundsStop:
 
 # ── §20.4.3 — budget exhaustion reaches the profile's terminal action ─────
 class TestBudgetExhaustionTerminal:
-    @requires_reducer
     def test_exhaustion_yields_terminal_profile_action(self):
         pkg = {"package_id": "cp"}
         verification = {"report_id": "vr", "checks": [{"check_id": "fmt", "kind": "gate", "outcome": "pass"}], "summary": {"conclusive_verdict": "pass"}}
@@ -162,7 +140,6 @@ class TestUnavailableRunnerNoInfiniteRetry:
 
 
 # ── §20.4.5 — new evidence is accumulated and hash-bound ──────────────────
-@requires_cp2
 class TestEvidenceAccumulatedHashBound:
     def test_accumulated_evidence_is_content_addressed(self):
         # Each accumulated evidence request is bound to a stable content hash.
@@ -183,7 +160,6 @@ class TestEvidenceAccumulatedHashBound:
 
 
 # ── §20.4.6 — artifact modification invalidates prior evidence ────────────
-@requires_cp2
 class TestArtifactModificationInvalidatesEvidence:
     def test_artifact_change_invalidates_prior_decision(self, tmp_path):
         from src.trace.store import ensure_schema

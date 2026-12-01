@@ -16,32 +16,10 @@ Reducer-level escalation/precedence assertions are guarded PENDING-CP1. NO infer
 
 from __future__ import annotations
 
-import importlib
-
-import pytest
-
-
-def _try_import(modpath: str):
-    try:
-        return importlib.import_module(modpath)
-    except Exception:
-        return None
-
-
-authority = _try_import("src.proactive_delegation.authority")  # CP1
-policy_reducer = _try_import("src.proactive_delegation.policy_reducer")  # CP1
-
-requires_authority = pytest.mark.skipif(
-    authority is None, reason="pending-CP1: src.proactive_delegation.authority not landed"
-)
-requires_reducer = pytest.mark.skipif(
-    policy_reducer is None or not hasattr(policy_reducer, "reduce_decision"),
-    reason="pending-CP1: policy_reducer.reduce_decision not landed",
-)
+from src.proactive_delegation import authority, policy_reducer
 
 
 # ── §20.2.1 — sound counterexample blocks ONLY its criterion ──────────────
-@requires_authority
 class TestSoundCounterexampleScoped:
     def test_sound_refutation_may_block_not_approve(self):
         a = authority.Authority.from_dict(
@@ -67,7 +45,6 @@ class TestSoundCounterexampleScoped:
 
 
 # ── §20.2.2 — passing bounded test ≠ universal proof ──────────────────────
-@requires_authority
 class TestBoundedTestNotUniversalProof:
     def test_bounded_pass_does_not_auto_approve(self):
         a = authority.Authority.from_dict({"class": "bounded_test"})
@@ -86,7 +63,6 @@ class TestBoundedTestNotUniversalProof:
 
 
 # ── §20.2.3 — verifier crash = operational error, not failure ─────────────
-@requires_authority
 class TestVerifierCrashIsOperational:
     def test_execution_error_is_operational(self):
         E = authority.ExecutionStatus
@@ -105,7 +81,6 @@ class TestVerifierCrashIsOperational:
 
 
 # ── §20.2.4 — solver UNKNOWN stays an epistemic unknown ───────────────────
-@requires_authority
 class TestSolverUnknownStaysUnknown:
     def test_unknown_is_neither_pass_nor_fail(self):
         a = authority.Authority.from_dict({"class": "complete_decider"})
@@ -120,7 +95,6 @@ class TestSolverUnknownStaysUnknown:
 
 
 # ── §20.2.5 — conflicting authoritative evidence escalates ────────────────
-@requires_authority
 class TestConflictEscalates:
     def test_conflict_is_neither_pass_nor_fail(self):
         a = authority.Authority.from_dict({"class": "proof"})
@@ -143,9 +117,8 @@ class TestConflictEscalates:
         finally:
             sink.close()
 
-    @requires_reducer
     def test_reducer_escalates_on_conflict(self):
-        """PENDING-CP1: reduce_decision must return an escalate action with the
+        """reduce_decision must return an escalate action with the
         CONFLICTING_AUTHORITATIVE_EVIDENCE reason code (spec §8 step 2)."""
         verification = {
             "report_id": "vr-x",
@@ -157,16 +130,12 @@ class TestConflictEscalates:
             "summary": {"conclusive_verdict": "conflict"},
         }
         profile = {"profile_id": "p", "criteria": {}, "policy": {}}
-        try:
-            result = policy_reducer.reduce_decision({"package_id": "cp"}, verification, None, profile, {})
-        except TypeError:
-            pytest.skip("pending-CP1: reduce_decision signature not yet spec-aligned (§8)")
+        result = policy_reducer.reduce_decision({"package_id": "cp"}, verification, None, profile, {})
         blob = repr(getattr(result, "__dict__", result)) + repr(result)
         assert "CONFLICTING_AUTHORITATIVE_EVIDENCE" in blob or "escalate" in blob.lower()
 
 
 # ── §20.2.6 — reviewer cannot override conclusive scoped evidence ─────────
-@requires_authority
 class TestReviewerCannotOverrideConclusive:
     def test_heuristic_cannot_override_conclusive_block(self):
         """A reviewer's heuristic authority cannot widen to block/approve over sound evidence (§7.3 rule 3)."""

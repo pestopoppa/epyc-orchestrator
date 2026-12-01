@@ -5,7 +5,6 @@ Covers Phase 1A (side effects), Phase 1B (ToolOutput), Phase 2A (fallback),
 Phase 3A (compaction state), and feature flag validation.
 """
 
-from unittest.mock import patch
 
 from src.features import Features
 from src.roles import Role, FailoverReason, get_fallback_roles, _FALLBACK_MAP
@@ -148,11 +147,8 @@ class TestToolOutput:
         out = ToolOutput()
         assert out.to_machine()["protocol_version"] == 1
 
-    @patch("src.features.features")
-    def test_invoke_returns_tool_output_when_enabled(self, mock_features):
-        mock_features.return_value = Features(
-            structured_tool_output=True, side_effect_tracking=False
-        )
+    def test_invoke_returns_tool_output_when_enabled(self, features_override):
+        features_override(structured_tool_output=True, side_effect_tracking=False)
 
         registry = ToolRegistry()
         tool = Tool(
@@ -174,11 +170,8 @@ class TestToolOutput:
         assert result.output == 10
         assert result.side_effects_declared == ["local_exec"]
 
-    @patch("src.features.features")
-    def test_destructive_tool_pending_approval(self, mock_features):
-        mock_features.return_value = Features(
-            structured_tool_output=True, side_effect_tracking=True
-        )
+    def test_destructive_tool_pending_approval(self, features_override):
+        features_override(structured_tool_output=True, side_effect_tracking=True)
 
         registry = ToolRegistry()
         tool = Tool(

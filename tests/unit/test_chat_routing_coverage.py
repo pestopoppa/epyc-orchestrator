@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -181,20 +181,18 @@ class TestClassifyAndRoute:
         assert role == "worker_vision"
         assert strategy == "classified"
 
-    def test_no_specialist_routing_returns_frontdoor(self):
+    def test_no_specialist_routing_returns_frontdoor(self, features_override):
         """Without specialist_routing feature, returns frontdoor."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = False
-            role, strategy = _classify_and_route("Implement a function", "")
+        features_override(specialist_routing=False)
+        role, strategy = _classify_and_route("Implement a function", "")
 
         assert role == str(Role.FRONTDOOR)
         assert strategy == "rules"
 
-    def test_specialist_routing_disabled_ignores_keywords(self):
+    def test_specialist_routing_disabled_ignores_keywords(self, features_override):
         """Specialist routing disabled ignores code keywords."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = False
-            role, _ = _classify_and_route("debug this function", "")
+        features_override(specialist_routing=False)
+        role, _ = _classify_and_route("debug this function", "")
 
         assert role == str(Role.FRONTDOOR)
 
@@ -216,11 +214,10 @@ class TestClassifyAndRoute:
             "parse",
         ],
     )
-    def test_code_keywords_route_to_coder_escalation(self, keyword: str):
+    def test_code_keywords_route_to_coder_escalation(self, keyword: str, features_override):
         """Code keywords route to coder_escalation."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, strategy = _classify_and_route(f"Please {keyword} this", "")
+        features_override(specialist_routing=True)
+        role, strategy = _classify_and_route(f"Please {keyword} this", "")
 
         assert role == str(Role.CODER_ESCALATION)
         assert strategy == "classified"
@@ -237,11 +234,10 @@ class TestClassifyAndRoute:
             "deadlock",
         ],
     )
-    def test_complex_code_keywords_route_to_escalation(self, keyword: str):
+    def test_complex_code_keywords_route_to_escalation(self, keyword: str, features_override):
         """Complex code keywords route to coder_escalation."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, strategy = _classify_and_route(f"Fix the {keyword} issue", "")
+        features_override(specialist_routing=True)
+        role, strategy = _classify_and_route(f"Fix the {keyword} issue", "")
 
         assert role == str(Role.CODER_ESCALATION)
         assert strategy == "classified"
@@ -261,57 +257,51 @@ class TestClassifyAndRoute:
             "cap theorem",
         ],
     )
-    def test_arch_keywords_route_to_architect(self, keyword: str):
+    def test_arch_keywords_route_to_architect(self, keyword: str, features_override):
         """Architecture keywords route to architect_general."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, strategy = _classify_and_route(f"Explain the {keyword}", "")
+        features_override(specialist_routing=True)
+        role, strategy = _classify_and_route(f"Explain the {keyword}", "")
 
         assert role == str(Role.ARCHITECT_GENERAL)
         assert strategy == "classified"
 
-    def test_no_keyword_match_returns_frontdoor(self):
+    def test_no_keyword_match_returns_frontdoor(self, features_override):
         """No keyword match returns frontdoor."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, strategy = _classify_and_route("What is the weather?", "")
+        features_override(specialist_routing=True)
+        role, strategy = _classify_and_route("What is the weather?", "")
 
         assert role == str(Role.FRONTDOOR)
         assert strategy == "rules"
 
-    def test_keyword_case_insensitive(self):
+    def test_keyword_case_insensitive(self, features_override):
         """Keyword matching is case-insensitive."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, _ = _classify_and_route("IMPLEMENT THIS FUNCTION", "")
+        features_override(specialist_routing=True)
+        role, _ = _classify_and_route("IMPLEMENT THIS FUNCTION", "")
 
         assert role == str(Role.CODER_ESCALATION)
 
-    def test_complex_code_has_priority_over_simple_code(self):
+    def test_complex_code_has_priority_over_simple_code(self, features_override):
         """Complex code keywords take priority (checked first) over simple code."""
         # Actually checking the implementation - complex_code_keywords are checked
         # after code_keywords, so this tests that both exist in prompt
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            # "concurrent" matches complex_code, but "implement" matches first
-            role, _ = _classify_and_route("implement concurrent data structure", "")
+        features_override(specialist_routing=True)
+        # "concurrent" matches complex_code, but "implement" matches first
+        role, _ = _classify_and_route("implement concurrent data structure", "")
 
         # "implement" matches first since code_keywords are checked first
         assert role == str(Role.CODER_ESCALATION)
 
-    def test_only_complex_keyword_routes_to_escalation(self):
+    def test_only_complex_keyword_routes_to_escalation(self, features_override):
         """Only complex keyword routes to escalation."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            role, _ = _classify_and_route("fix the deadlock issue", "")
+        features_override(specialist_routing=True)
+        role, _ = _classify_and_route("fix the deadlock issue", "")
 
         assert role == str(Role.CODER_ESCALATION)
 
-    def test_context_not_used_for_routing(self):
+    def test_context_not_used_for_routing(self, features_override):
         """Context is not used for keyword routing (only prompt)."""
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            # Keyword only in context, not prompt
-            role, _ = _classify_and_route("hello", "implement a function")
+        features_override(specialist_routing=True)
+        # Keyword only in context, not prompt
+        role, _ = _classify_and_route("hello", "implement a function")
 
         assert role == str(Role.FRONTDOOR)

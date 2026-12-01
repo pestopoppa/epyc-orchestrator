@@ -705,9 +705,9 @@ class TestRoutingAndCompaction:
         assert _get_model_max_context(ctx) == 196608
 
     @pytest.mark.asyncio
-    async def test_forced_compaction_runs_despite_flag_and_turn_gates(self, tmp_path, monkeypatch):
-        from unittest.mock import patch
-
+    async def test_forced_compaction_runs_despite_flag_and_turn_gates(
+        self, tmp_path, monkeypatch, features_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
@@ -724,12 +724,10 @@ class TestRoutingAndCompaction:
         ctx.state.last_compaction_turn = 0
         ctx.state.context_file_paths = []
         ctx.state.compaction_tokens_saved = 0
-        with patch("src.features.features") as feat:
-            feat.return_value.session_compaction = False
-            feat.return_value.session_token_budget = False
-            await _maybe_compact_context(ctx)
-            assert ctx.state.compaction_count == 0
-            await _maybe_compact_context(ctx, force=True)
+        features_override(session_compaction=False, session_token_budget=False)
+        await _maybe_compact_context(ctx)
+        assert ctx.state.compaction_count == 0
+        await _maybe_compact_context(ctx, force=True)
         assert ctx.state.compaction_count == 1
         assert len(ctx.state.context) < 20000
 

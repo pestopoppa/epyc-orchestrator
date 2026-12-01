@@ -400,10 +400,9 @@ class TestTimeoutSkip:
 class TestCheckApprovalGate:
     """Tests for _check_approval_gate."""
 
-    def test_approved_when_gates_disabled(self):
+    def test_approved_when_gates_disabled(self, features_override):
         from src.graph.decision_gates import _check_approval_gate
 
         ctx = MagicMock()
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.approval_gates = False
-            assert _check_approval_gate(ctx, "worker", "architect", "test") is True
+        features_override(approval_gates=False)
+        assert _check_approval_gate(ctx, "worker", "architect", "test") is True

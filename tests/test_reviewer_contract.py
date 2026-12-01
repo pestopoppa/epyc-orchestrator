@@ -19,7 +19,6 @@ automatically once they do. NO inference.
 
 from __future__ import annotations
 
-import importlib
 import json
 import subprocess
 import sys
@@ -27,44 +26,11 @@ from pathlib import Path
 
 import pytest
 
+from src.proactive_delegation import authority, policy_reducer
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATOR_PATH = REPO_ROOT / "orchestration" / "validate_ir.py"
 SCHEMA_DIR = REPO_ROOT / "orchestration"
-
-
-# ── sibling-timing guards ─────────────────────────────────────────────────
-def _try_import(modpath: str):
-    try:
-        return importlib.import_module(modpath)
-    except Exception:
-        return None
-
-
-policy_reducer = _try_import("src.proactive_delegation.policy_reducer")  # CP1
-authority = _try_import("src.proactive_delegation.authority")  # CP1
-
-requires_cp1_reducer = pytest.mark.skipif(
-    policy_reducer is None or not hasattr(policy_reducer, "reduce_decision"),
-    reason="pending-CP1: src.proactive_delegation.policy_reducer.reduce_decision not landed",
-)
-requires_cp1_authority = pytest.mark.skipif(
-    authority is None,
-    reason="pending-CP1: src.proactive_delegation.authority not landed",
-)
-
-
-def _schema_present(name: str) -> bool:
-    return (SCHEMA_DIR / name).exists()
-
-
-requires_assurance_profile = pytest.mark.skipif(
-    not _schema_present("assurance_profile.schema.json"),
-    reason="pending-CP2: assurance_profile.schema.json not landed",
-)
-requires_evidence_item = pytest.mark.skipif(
-    not _schema_present("evidence_item.schema.json"),
-    reason="pending-CP2: evidence_item.schema.json not landed",
-)
 
 
 def run_validator(kind: str, doc: dict) -> tuple[int, str, str]:
@@ -168,9 +134,8 @@ class TestBlockingFindingMapsToCriterion:
         code, _, _ = run_validator("review", valid_review_decision)
         assert code == 2
 
-    @requires_assurance_profile
     def test_blocking_finding_criterion_resolves_to_profile(self, valid_review_decision):
-        """PENDING-CP2: each blocking finding's criterion_id resolves to an
+        """Each blocking finding's criterion_id resolves to an
         AssuranceProfile criterion (spec §6.4 finding.criterion_id + §6.5)."""
         profile = {
             "schema_version": "1.0.0",
@@ -192,8 +157,7 @@ class TestBlockingFindingMapsToCriterion:
             "calibration_cohort": {"architect_family": "qwen", "reviewer_family": "glm", "domain": "software_engineering"},
         }
         errs = validate_direct("assurance_profile.schema.json", profile)
-        if errs:
-            pytest.skip(f"pending-CP2: assurance_profile schema still stabilizing: {errs}")
+        assert errs == [], errs
         # Core §20.1.3 contract: a blocking finding's criterion_id must resolve to a
         # defined profile criterion. (CP2 adds criterion_id to blocking findings.)
         finding = {"summary": "migration duplicates records", "criterion_id": "migration_idempotence"}
@@ -221,9 +185,8 @@ class TestEvidenceRefResolves:
         ids = {r["decision_id"] for r in iter_review_ledger_rows(ledger_conn)}
         assert "dev-real-1" in ids
 
-    @requires_evidence_item
     def test_evidence_item_hash_verified_resolution(self, ledger_conn):
-        """PENDING-CP2: evidence_item carries an implementation/content hash and
+        """evidence_item carries an implementation/content hash and
         resolves through the ledger to a hash-verified item (spec §6.2, §20.1.4)."""
         evidence_item = {
             "schema_version": "1.0.0",
@@ -252,34 +215,29 @@ class TestDiagnosticNonPromotion:
         assert marker["may_be_merged"] is False
         assert marker["artifact_role"] == "diagnostic_only"
 
-    @requires_cp1_authority
     def test_reviewer_diagnostic_cannot_be_marked_authoritative(self):
-        """PENDING-CP1: the authority layer must refuse to grant approval/merge
+        """The authority layer must refuse to grant approval/merge
         authority to a reviewer-generated diagnostic artifact (spec §5.1)."""
         # Coordinated by name: a helper that classifies whether an artifact may be
         # promoted. Exact API is CP1's; probe the documented invariant defensively.
         promote = getattr(authority, "may_promote_to_authoritative", None)
         if promote is None:
-            pytest.skip("pending-CP1: authority.may_promote_to_authoritative not defined")
+            pytest.skip("authority.may_promote_to_authoritative helper not implemented")
         assert promote({"artifact_role": "diagnostic_only", "generated_by_role": "reviewer"}) is False
 
 
 # ── §20.1.6 — deterministic reducer output identical on replay ────────────
 class TestReducerReplayDeterminism:
-    @requires_cp1_reducer
     def test_reduce_decision_is_pure_on_replay(self):
-        """PENDING-CP1: reduce_decision(package, verification, review, profile,
+        """reduce_decision(package, verification, review, profile,
         calibration) must be a pure function — identical output on replay (§8, §20.1.6)."""
         package = {"package_id": "cp-1", "subject": {"artifact_hash": "sha256:aaa"}}
         verification = {"report_id": "vr-1", "checks": [{"check_id": "unit", "kind": "test", "outcome": "pass"}]}
         review = {"decision": "approve", "confidence": 0.8, "blocking": {"tripwire": False}}
         profile = {"profile_id": "swe_release:v3", "criteria": {}, "policy": {}}
         calibration = {"cohort_id": "c1", "upper_risk_bound": 0.05}
-        try:
-            a = policy_reducer.reduce_decision(package, verification, review, profile, calibration)
-            b = policy_reducer.reduce_decision(package, verification, review, profile, calibration)
-        except TypeError:
-            pytest.skip("pending-CP1: reduce_decision signature not yet spec-aligned (§8)")
+        a = policy_reducer.reduce_decision(package, verification, review, profile, calibration)
+        b = policy_reducer.reduce_decision(package, verification, review, profile, calibration)
         # Compare via best-available canonicalization.
         def canon(x):
             for attr in ("to_dict", "_asdict"):

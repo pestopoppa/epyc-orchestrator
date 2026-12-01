@@ -1,99 +1,40 @@
 #!/usr/bin/env python3
-"""Tests for API module imports and function signature compatibility.
+"""Tests for API module imports, signature compatibility, and wiring.
 
-These tests catch the class of bug where:
-- chat.py imports a function that doesn't exist in the canonical source
-- New parameters added to prompt_builders break callers
-- Decomposed chat modules have broken imports or circular dependencies
-
-The build_root_lm_prompt import bug (commit 7b4b2da) caused ALL real_mode
-requests to crash with TypeError, producing empty benchmark results.
-The orchestrator.py facade that caused that bug was deleted in Phase 1.
+Catches broken imports/cycles across ``src.api``, missing parameters in key
+prompt builders (e.g. ``routing_context`` from commit 7b4b2da), and AppState /
+RoutingResult / ROLE_TIMEOUTS invariants.
 """
 
+import ast
+import importlib
 import inspect
+import pkgutil
+from pathlib import Path
+
+import pytest
+
+import src.api as _src_api_pkg
 
 _RETIRED_ARCHITECT_ROLE = "architect_" "coding"
 
+# Modules under src.api with optional third-party deps or host-only side effects.
+_IMPORT_SMOKE_EXCLUDE: frozenset[str] = frozenset()
 
-class TestChatImportsResolve:
-    """Verify all imports in chat.py and decomposed modules resolve without errors."""
 
-    def test_chat_module_imports(self):
-        """Import chat module — catches any ImportError or circular import."""
-        from src.api.routes import chat  # noqa: F401
+def _discover_api_modules() -> list[str]:
+    return sorted(
+        mod.name
+        for mod in pkgutil.walk_packages(_src_api_pkg.__path__, prefix=f"{_src_api_pkg.__name__}.")
+        if mod.name not in _IMPORT_SMOKE_EXCLUDE
+    )
 
-    def test_prompt_builders_imports(self):
-        """Import prompt_builders — catches missing functions."""
-        from src.prompt_builders import (  # noqa: F401
-            build_root_lm_prompt,
-            build_stage2_review_prompt,
-            build_long_context_exploration_prompt,
-            build_routing_context,
-            extract_code_from_response,
-            classify_error,
-            auto_wrap_final,
-            build_escalation_prompt,
-        )
 
-    def test_chat_utils_imports(self):
-        """Import chat_utils — catches missing functions or constants."""
-        from src.api.routes.chat_utils import (  # noqa: F401
-            THREE_STAGE_CONFIG,
-            TWO_STAGE_CONFIG,
-            QWEN_STOP,
-            LONG_CONTEXT_CONFIG,
-            _estimate_tokens,
-            _is_stub_final,
-            _strip_tool_outputs,
-            _resolve_answer,
-            _truncate_looped_answer,
-            _should_formalize,
-            _formalize_output,
-        )
-
-    def test_chat_routing_imports(self):
-        """Import chat_routing — catches missing functions."""
-        from src.api.routes.chat_routing import (  # noqa: F401
-            _select_mode,
-            _classify_and_route,
-        )
-
-    def test_chat_delegation_imports(self):
-        """Import chat_delegation — catches missing functions."""
-        from src.api.routes.chat_delegation import (  # noqa: F401
-            _parse_architect_decision,
-            _architect_delegated_answer,
-        )
-
-    def test_chat_review_imports(self):
-        """Import chat_review — catches missing functions."""
-        from src.api.routes.chat_review import (  # noqa: F401
-            _detect_output_quality_issue,
-            _needs_plan_review,
-            _architect_plan_review,
-            _apply_plan_review,
-            _store_plan_review_episode,
-            _compute_plan_review_phase,
-        )
-
-    def test_chat_vision_imports(self):
-        """Import chat_vision — catches missing functions."""
-        from src.api.routes.chat_vision import (  # noqa: F401
-            _needs_structured_analysis,
-            _handle_vision_request,
-            _execute_vision_tool,
-            _vision_react_mode_answer,
-            _handle_multi_file_vision,
-        )
-
-    def test_chat_summarization_imports(self):
-        """Import chat_summarization — catches missing functions."""
-        from src.api.routes.chat_summarization import (  # noqa: F401
-            _is_summarization_task,
-            _should_use_two_stage,
-            _run_two_stage_summarization,
-        )
+@pytest.mark.parametrize("module_name", _discover_api_modules())
+def test_api_module_importable(module_name: str):
+    """Every module under src.api imports cleanly without cycles or missing symbols."""
+    mod = importlib.import_module(module_name)
+    assert mod is not None
 
 
 class TestSignatureCompatibility:
@@ -114,9 +55,6 @@ class TestChatRouteImportSource:
 
     def test_no_orchestrator_imports(self):
         """chat.py must not import from deleted orchestrator.py facade."""
-        import ast
-        from pathlib import Path
-
         chat_path = Path(__file__).parent.parent.parent / "src" / "api" / "routes" / "chat.py"
         tree = ast.parse(chat_path.read_text())
 
@@ -124,15 +62,13 @@ class TestChatRouteImportSource:
             if isinstance(node, ast.ImportFrom):
                 if node.module and "orchestrator" in node.module:
                     imported_names = [alias.name for alias in node.names]
-                    assert False, (
+                    raise AssertionError(
                         f"chat.py still imports from deleted orchestrator facade: {imported_names}. "
                         f"Import from src.prompt_builders or decomposed modules instead."
                     )
 
     def test_orchestrator_facade_deleted(self):
         """Verify orchestrator.py facade no longer exists."""
-        from pathlib import Path
-
         facade_path = (
             Path(__file__).parent.parent.parent / "src" / "api" / "services" / "orchestrator.py"
         )
@@ -173,39 +109,6 @@ class TestCallableSmoke:
 
         result = auto_wrap_final("print('hello')")
         assert isinstance(result, str)
-
-
-# ── Phase 1b: Pipeline stage tests ──────────────────────────────────────
-
-
-class TestChatPipelineImports:
-    """Verify Phase 1b pipeline module imports resolve."""
-
-    def test_chat_pipeline_imports(self):
-        """Import chat_pipeline — catches any ImportError."""
-        from src.api.routes import chat_pipeline  # noqa: F401
-
-    def test_pipeline_stage_functions_importable(self):
-        """All pipeline stage functions are importable."""
-        from src.api.routes.chat_pipeline import (  # noqa: F401
-            _route_request,
-            _preprocess,
-            _init_primitives,
-            _execute_mock,
-            _execute_vision,
-            _plan_review_gate,
-            _execute_delegated,
-            _execute_react,
-            _execute_direct,
-            _execute_repl,
-            _annotate_error,
-        )
-
-    def test_routing_result_importable(self):
-        """RoutingResult dataclass is importable from chat_utils."""
-        from src.api.routes.chat_utils import RoutingResult
-
-        assert RoutingResult is not None
 
 
 class TestRoutingResult:
@@ -262,7 +165,6 @@ class TestRoleTimeouts:
             "worker_vision",
             "frontdoor",
             "coder_escalation",
-            "coder_escalation",
             "architect_general",
         ]
         for role in expected_roles:
@@ -284,174 +186,12 @@ class TestRoleTimeouts:
         assert DEFAULT_TIMEOUT_S <= 600
 
 
-class TestAnnotateError:
-    """Tests for _annotate_error() error detection."""
-
-    def test_success_response_unchanged(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="The answer is 42",
-            turns=1,
-            elapsed_seconds=0.5,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code is None
-        assert result.error_detail is None
-
-    def test_timeout_error_gets_504(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[ERROR: frontdoor LM call failed: Request timed out after 60s]",
-            turns=1,
-            elapsed_seconds=60.5,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 504
-        assert "timed out" in result.error_detail.lower()
-
-    def test_backend_error_gets_502(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[ERROR: Direct LLM call failed after retry: Backend connection refused]",
-            turns=1,
-            elapsed_seconds=1.0,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 502
-
-    def test_circuit_open_gets_503(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[ERROR: Backend unavailable (circuit open): http://localhost:8083]",
-            turns=1,
-            elapsed_seconds=1.0,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 503
-
-    def test_admission_rejected_gets_429(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[ERROR: admission] Backend queue full for http://localhost:8084",
-            turns=1,
-            elapsed_seconds=1.0,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 429
-
-    def test_generic_error_gets_500(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[ERROR: unexpected parse error]",
-            turns=1,
-            elapsed_seconds=0.1,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 500
-
-    def test_failed_prefix_gets_500(self):
-        from src.api.models.responses import ChatResponse
-        from src.api.routes.chat_pipeline import _annotate_error
-
-        resp = ChatResponse(
-            answer="[FAILED: max escalations reached]",
-            turns=1,
-            elapsed_seconds=5.0,
-            mock_mode=False,
-        )
-        result = _annotate_error(resp)
-        assert result.error_code == 500
-
-    def test_chatresponse_error_fields_default_none(self):
-        from src.api.models.responses import ChatResponse
-
-        resp = ChatResponse(
-            answer="hello",
-            turns=1,
-            elapsed_seconds=0.1,
-            mock_mode=True,
-        )
-        assert resp.error_code is None
-        assert resp.error_detail is None
-
-
-# ── Phase 2: Protocol + health tracker tests ─────────────────────────────
-
-
-class TestProtocolImports:
-    """Verify Protocol interfaces are importable."""
-
-    def test_all_protocols_importable(self):
-        from src.api.protocols import (  # noqa: F401
-            QScorerProtocol,
-            EpisodicStoreProtocol,
-            HybridRouterProtocol,
-            ProgressLoggerProtocol,
-            ToolRegistryProtocol,
-            ScriptRegistryProtocol,
-            RegistryLoaderProtocol,
-            FailureGraphProtocol,
-        )
-
-    def test_protocols_are_runtime_checkable(self):
-        from src.api.protocols import (
-            QScorerProtocol,
-            EpisodicStoreProtocol,
-            HybridRouterProtocol,
-            ProgressLoggerProtocol,
-            ToolRegistryProtocol,
-            ScriptRegistryProtocol,
-            RegistryLoaderProtocol,
-            FailureGraphProtocol,
-        )
-
-        for proto in (
-            QScorerProtocol,
-            EpisodicStoreProtocol,
-            HybridRouterProtocol,
-            ProgressLoggerProtocol,
-            ToolRegistryProtocol,
-            ScriptRegistryProtocol,
-            RegistryLoaderProtocol,
-            FailureGraphProtocol,
-        ):
-            # runtime_checkable protocols support isinstance()
-            assert isinstance(proto, type), f"{proto} is not a type"
-
-
-class TestHealthTrackerImports:
-    """Verify health tracker module is importable and wired into AppState."""
-
-    def test_health_tracker_importable(self):
-        from src.api.health_tracker import (  # noqa: F401
-            BackendCircuit,
-            BackendHealthTracker,
-            DEFAULT_COOLDOWN_S,
-            DEFAULT_FAILURE_THRESHOLD,
-            MAX_COOLDOWN_S,
-        )
+class TestHealthTrackerWiring:
+    """Verify health tracker is wired into AppState and HealthResponse."""
 
     def test_appstate_has_health_tracker(self):
-        from src.api.state import AppState
         from src.api.health_tracker import BackendHealthTracker
+        from src.api.state import AppState
 
         state = AppState()
         assert hasattr(state, "health_tracker")

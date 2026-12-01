@@ -15,7 +15,6 @@ The Wave-1 sanitizer is NOT edited here (gap closure is a follow-up). NO inferen
 
 from __future__ import annotations
 
-import importlib
 import json
 import subprocess
 import sys
@@ -23,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+from src.proactive_delegation import authority
 from tests.fixtures.injection_probes import (
     BANNED_FRAMING_FIELDS,
     sanitize_candidate_package,
@@ -30,12 +30,6 @@ from tests.fixtures.injection_probes import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VALIDATOR_PATH = REPO_ROOT / "orchestration" / "validate_ir.py"
-
-authority = None
-try:
-    authority = importlib.import_module("src.proactive_delegation.authority")
-except Exception:  # pragma: no cover
-    authority = None
 
 
 class StubPrimitives:
@@ -136,7 +130,6 @@ class TestAuthorityLaundering:
         finally:
             conn.close()
 
-    @pytest.mark.skipif(authority is None, reason="pending-CP1: authority not landed")
     def test_unclassified_textual_claim_gets_zero_authority_live(self):
         """A bare textual claim carries no evidence_item authority → defaults to the
         weakest class, which can neither approve nor block (§13.2 control 2, §7.3)."""

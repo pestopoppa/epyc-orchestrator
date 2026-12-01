@@ -21,7 +21,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -206,16 +206,15 @@ def _capturing_delegator(responses: list[str]):
 
 
 @pytest.mark.asyncio
-async def test_delegator_passes_iteration_index_as_turn_ordinal():
+async def test_delegator_passes_iteration_index_as_turn_ordinal(features_override):
     delegator, events = _capturing_delegator([REQUEST_CHANGES, REQUEST_CHANGES, APPROVE])
     task_ir = {
         "task_id": "task-D",
         "objective": "o",
         "plan": {"steps": [{"id": "S1", "actor": "coder", "action": "Write code"}]},
     }
-    with patch("src.features.features") as mock_features:
-        mock_features.return_value.parallel_execution = False
-        result = await delegator.delegate(task_ir)
+    features_override(parallel_execution=False)
+    result = await delegator.delegate(task_ir)
 
     assert result.all_approved is True
     decisions = [ev for ev in events if ev.category == "review_decision"]
@@ -226,7 +225,7 @@ async def test_delegator_passes_iteration_index_as_turn_ordinal():
 
 
 @pytest.mark.asyncio
-async def test_delegator_ordinal_restarts_per_step_and_never_derives_task_key():
+async def test_delegator_ordinal_restarts_per_step_and_never_derives_task_key(features_override):
     delegator, events = _capturing_delegator([APPROVE, REQUEST_CHANGES, APPROVE])
     task_ir = {  # no task_id: task_key must stay NULL, never "S1"/"S2"
         "objective": "o",
@@ -237,9 +236,8 @@ async def test_delegator_ordinal_restarts_per_step_and_never_derives_task_key():
             ]
         },
     }
-    with patch("src.features.features") as mock_features:
-        mock_features.return_value.parallel_execution = False
-        await delegator.delegate(task_ir)
+    features_override(parallel_execution=False)
+    await delegator.delegate(task_ir)
 
     decisions = [ev for ev in events if ev.category == "review_decision"]
     # S1 approved at iteration 0; S2 needed iterations 0 and 1.
@@ -257,7 +255,7 @@ def test_review_without_ordinal_stays_null():
 
 
 @pytest.mark.asyncio
-async def test_final_aggregate_review_holds_no_ordinal():
+async def test_final_aggregate_review_holds_no_ordinal(features_override):
     """The RD-10b aggregate review is one-shot: no loop, no invented 0."""
     events: list = []
     registry = Mock()
@@ -271,9 +269,8 @@ async def test_final_aggregate_review_holds_no_ordinal():
         "objective": "o",
         "plan": {"steps": [{"id": "S1", "actor": "coder", "action": "a"}]},
     }
-    with patch("src.features.features") as mock_features:
-        mock_features.return_value.parallel_execution = False
-        result = await delegator.delegate(task_ir)
+    features_override(parallel_execution=False)
+    result = await delegator.delegate(task_ir)
 
     assert result.all_approved is True
     decisions = [ev for ev in events if ev.category == "review_decision"]

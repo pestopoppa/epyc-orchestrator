@@ -279,10 +279,7 @@ class TestLiveServerCaching:
 # =============================================================================
 
 
-@pytest.mark.skipif(
-    os.environ.get("CI") == "true" or os.environ.get("ORCHESTRATOR_MOCK_MODE") == "true",
-    reason="Performance benchmarks unreliable on CI runners",
-)
+@pytest.mark.perf_benchmark
 class TestCachePerformanceBenchmarks:
     """Performance benchmarks for cache operations."""
 

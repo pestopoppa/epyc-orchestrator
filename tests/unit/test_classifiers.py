@@ -421,13 +421,10 @@ class TestMemRLIntegration:
         assert should_use_direct_mode("What is 2+2?") is True
         assert should_use_direct_mode("read the file") is False
 
-    def test_classify_and_route_uses_keywords_by_default(self):
+    def test_classify_and_route_uses_keywords_by_default(self, features_override):
         """Test classify_and_route uses keywords when memrl disabled."""
-        from unittest.mock import patch
-
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.specialist_routing = True
-            decision = classify_and_route("implement a function")
+        features_override(specialist_routing=True)
+        decision = classify_and_route("implement a function")
 
         assert decision.strategy == "classified"
         assert "implement" in decision.matched_keywords

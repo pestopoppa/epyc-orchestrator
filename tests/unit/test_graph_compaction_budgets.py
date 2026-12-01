@@ -128,79 +128,67 @@ class TestContextExternalizationFallback:
 class TestReasoningLengthAlarm:
     """Tests for _check_reasoning_length_alarm."""
 
-    def test_returns_false_when_feature_disabled(self):
+    def test_returns_false_when_feature_disabled(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.reasoning_length_alarm = False
-            assert _check_reasoning_length_alarm("text", "hard", 10) is False
+        features_override(reasoning_length_alarm=False)
+        assert _check_reasoning_length_alarm("text", "hard", 10) is False
 
-    def test_returns_false_without_difficulty_band(self):
+    def test_returns_false_without_difficulty_band(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.reasoning_length_alarm = True
-            assert _check_reasoning_length_alarm("<think>...<</think>", "", 10) is False
+        features_override(reasoning_length_alarm=True)
+        assert _check_reasoning_length_alarm("<think>...<</think>", "", 10) is False
 
-    def test_returns_false_if_difficulty_band_unknown(self):
+    def test_returns_false_if_difficulty_band_unknown(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat, patch(
-            "src.classifiers.difficulty_signal.get_mode", return_value="enforce"
-        ):
-            mock_feat.return_value.reasoning_length_alarm = True
+        features_override(reasoning_length_alarm=True)
+        with patch("src.classifiers.difficulty_signal.get_mode", return_value="enforce"):
             assert _check_reasoning_length_alarm(
                 "<think>abc</think>", "impossible", 10
             ) is False
 
-    def test_returns_false_when_not_in_enforce_mode(self):
+    def test_returns_false_when_not_in_enforce_mode(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat, patch(
-            "src.classifiers.difficulty_signal.get_mode", return_value="shadow"
-        ):
-            mock_feat.return_value.reasoning_length_alarm = True
+        features_override(reasoning_length_alarm=True)
+        with patch("src.classifiers.difficulty_signal.get_mode", return_value="shadow"):
             assert _check_reasoning_length_alarm("<think>abc</think>", "hard", 10) is False
 
-    def test_returns_false_when_mode_check_errors(self):
+    def test_returns_false_when_mode_check_errors(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat, patch(
+        features_override(reasoning_length_alarm=True)
+        with patch(
             "src.classifiers.difficulty_signal.get_mode",
             side_effect=RuntimeError("mode unavailable"),
         ):
-            mock_feat.return_value.reasoning_length_alarm = True
             assert _check_reasoning_length_alarm("<think>abc</think>", "hard", 10) is False
 
-    def test_returns_false_when_no_think_blocks(self):
+    def test_returns_false_when_no_think_blocks(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat, patch(
-            "src.classifiers.difficulty_signal.get_mode", return_value="enforce"
-        ):
-            mock_feat.return_value.reasoning_length_alarm = True
+        features_override(reasoning_length_alarm=True)
+        with patch("src.classifiers.difficulty_signal.get_mode", return_value="enforce"):
             assert _check_reasoning_length_alarm("plain output", "hard", 10) is False
 
-    def test_returns_true_with_completion_token_count(self):
+    def test_returns_true_with_completion_token_count(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
-        with patch("src.features.features") as mock_feat, patch(
-            "src.classifiers.difficulty_signal.get_mode", return_value="enforce"
-        ):
-            mock_feat.return_value.reasoning_length_alarm = True
+        features_override(reasoning_length_alarm=True)
+        with patch("src.classifiers.difficulty_signal.get_mode", return_value="enforce"):
             assert (
                 _check_reasoning_length_alarm("<think>ignored</think>", "hard", 11000)
                 is True
             )
 
-    def test_returns_true_from_think_text_length_when_no_completion_count(self):
+    def test_returns_true_from_think_text_length_when_no_completion_count(self, features_override):
         from src.graph.budgets import _check_reasoning_length_alarm
 
         think_text = "<think>" + ("x " * 10000) + "</think>"
-        with patch("src.features.features") as mock_feat, patch(
-            "src.classifiers.difficulty_signal.get_mode", return_value="enforce"
-        ):
-            mock_feat.return_value.reasoning_length_alarm = True
+        features_override(reasoning_length_alarm=True)
+        with patch("src.classifiers.difficulty_signal.get_mode", return_value="enforce"):
             assert _check_reasoning_length_alarm(think_text, "easy", 0) is True
 
 
@@ -262,99 +250,85 @@ class TestBudgetCaps:
 
 
 class TestCheckBudgetExceeded:
-    def test_returns_none_when_within_budget(self):
+    def test_returns_none_when_within_budget(self, features_override):
         from src.graph.budgets import _check_budget_exceeded
 
         ctx = MagicMock()
         ctx.state.repl_executions = 5
         ctx.state.aggregate_tokens = 1000
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = True
-            mock_feat.return_value.task_token_budget = True
-            result = _check_budget_exceeded(ctx)
+        features_override(worker_call_budget=True, task_token_budget=True)
+        result = _check_budget_exceeded(ctx)
         assert result is None
 
-    def test_returns_message_on_call_budget_exceeded(self):
+    def test_returns_message_on_call_budget_exceeded(self, features_override):
         from src.graph.budgets import _check_budget_exceeded
 
         ctx = MagicMock()
         ctx.state.repl_executions = 50
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = True
-            mock_feat.return_value.task_token_budget = False
-            result = _check_budget_exceeded(ctx)
+        features_override(worker_call_budget=True, task_token_budget=False)
+        result = _check_budget_exceeded(ctx)
         assert "Worker call budget exhausted" in result
 
-    def test_returns_message_on_token_budget_exceeded(self):
+    def test_returns_message_on_token_budget_exceeded(self, features_override):
         from src.graph.budgets import _check_budget_exceeded
 
         ctx = MagicMock()
         ctx.state.repl_executions = 0
         ctx.state.aggregate_tokens = 999999
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = False
-            mock_feat.return_value.task_token_budget = True
-            result = _check_budget_exceeded(ctx)
+        features_override(worker_call_budget=False, task_token_budget=True)
+        result = _check_budget_exceeded(ctx)
         assert "Task token budget exhausted" in result
 
-    def test_prefers_call_budget_message_when_both_exceeded(self):
+    def test_prefers_call_budget_message_when_both_exceeded(self, features_override):
         from src.graph.budgets import _check_budget_exceeded
 
         ctx = MagicMock()
         ctx.state.repl_executions = 30
         ctx.state.aggregate_tokens = 200000
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = True
-            mock_feat.return_value.task_token_budget = True
-            result = _check_budget_exceeded(ctx)
+        features_override(worker_call_budget=True, task_token_budget=True)
+        result = _check_budget_exceeded(ctx)
 
         assert result == "Worker call budget exhausted (30/30 REPL executions)"
 
 
 class TestBudgetPressureWarnings:
-    def test_no_warnings_when_plenty_of_budget(self):
+    def test_no_warnings_when_plenty_of_budget(self, features_override):
         from src.graph.budgets import _budget_pressure_warnings
 
         state = MagicMock()
         state.repl_executions = 5
         state.aggregate_tokens = 1000
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = True
-            mock_feat.return_value.task_token_budget = True
-            result = _budget_pressure_warnings(state)
+        features_override(worker_call_budget=True, task_token_budget=True)
+        result = _budget_pressure_warnings(state)
         assert result == ""
 
-    def test_warns_when_repl_budget_low(self):
+    def test_warns_when_repl_budget_low(self, features_override):
         from src.graph.budgets import _budget_pressure_warnings
 
         state = MagicMock()
         state.repl_executions = 28
         state.aggregate_tokens = 1000
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = True
-            mock_feat.return_value.task_token_budget = False
-            result = _budget_pressure_warnings(state)
+        features_override(worker_call_budget=True, task_token_budget=False)
+        result = _budget_pressure_warnings(state)
         assert "REPL execution" in result
         assert "FINAL()" in result
 
-    def test_warns_when_token_budget_low(self):
+    def test_warns_when_token_budget_low(self, features_override):
         from src.graph.budgets import _budget_pressure_warnings
 
         state = MagicMock()
         state.repl_executions = 0
         state.aggregate_tokens = 185000
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.worker_call_budget = False
-            mock_feat.return_value.task_token_budget = True
-            result = _budget_pressure_warnings(state)
+        features_override(worker_call_budget=False, task_token_budget=True)
+        result = _budget_pressure_warnings(state)
         assert "token budget" in result
 
 
@@ -376,43 +350,40 @@ class TestMaybeCompactContext:
         set_context_limit_resolver(None)
 
     @pytest.mark.asyncio
-    async def test_skips_when_compaction_disabled(self):
+    async def test_skips_when_compaction_disabled(self, features_override):
         from src.graph.compaction import _maybe_compact_context
 
         ctx = MagicMock()
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = False
-            await _maybe_compact_context(ctx)
+        features_override(session_compaction=False)
+        await _maybe_compact_context(ctx)
         # Should return immediately — no LLM call made
         ctx.deps.primitives.llm_call.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_skips_when_no_primitives(self):
+    async def test_skips_when_no_primitives(self, features_override):
         from src.graph.compaction import _maybe_compact_context
 
         ctx = MagicMock()
         ctx.deps.primitives = None
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            await _maybe_compact_context(ctx)
+        features_override(session_compaction=True, session_compaction_llm_index=True)
+        await _maybe_compact_context(ctx)
 
     @pytest.mark.asyncio
-    async def test_skips_when_too_few_turns(self):
+    async def test_skips_when_too_few_turns(self, features_override):
         from src.graph.compaction import _maybe_compact_context
 
         ctx = MagicMock()
         ctx.deps.primitives = MagicMock()
         ctx.state.turns = 1
         ctx.state.context = "short"
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            with patch("src.config.get_config", side_effect=ImportError):
-                await _maybe_compact_context(ctx)
+        features_override(session_compaction=True, session_compaction_llm_index=True)
+        with patch("src.config.get_config", side_effect=ImportError):
+            await _maybe_compact_context(ctx)
 
     @pytest.mark.asyncio
-    async def test_compacts_when_context_exceeds_threshold(self, tmp_path, monkeypatch):
+    async def test_compacts_when_context_exceeds_threshold(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("PYTEST_CURRENT_TEST", "yes")
@@ -430,19 +401,21 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            with patch("src.config.get_config") as mock_cfg:
-                mock_cfg.return_value.paths.tmp_dir = str(tmp_path)
-                mock_cfg.return_value.chat.session_compaction_keep_recent_ratio = 0.20
-                mock_cfg.return_value.chat.session_compaction_recompaction_interval = 0
-                mock_cfg.return_value.chat.session_compaction_min_turns = 5
-                mock_cfg.return_value.chat.session_compaction_trigger_ratio = 0.75
-                mock_cfg.return_value.chat.session_compaction_prompt = "Summarize: {context}"
-
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.20,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.75,
+            },
+        )
+        await _maybe_compact_context(ctx)
 
         # Should have called llm_call for index generation
         ctx.deps.primitives.llm_call.assert_called_once()
@@ -450,7 +423,9 @@ class TestMaybeCompactContext:
         assert "Context Index" in ctx.state.context or ctx.state.compaction_count == 1
 
     @pytest.mark.asyncio
-    async def test_compacts_when_recompaction_interval_reaches_threshold(self, tmp_path, monkeypatch):
+    async def test_compacts_when_recompaction_interval_reaches_threshold(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("PYTEST_CURRENT_TEST", "yes")
@@ -469,25 +444,30 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 4
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            with patch("src.config.get_config", return_value=cfg):
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 4,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        await _maybe_compact_context(ctx)
 
         assert "Context Index (compaction #2)" in ctx.state.context
         assert ctx.state.compaction_count == 2
         assert ctx.state.last_compaction_turn == 10
 
     @pytest.mark.asyncio
-    async def test_compacts_when_session_token_budget_requests_compaction(self, tmp_path, monkeypatch):
+    async def test_compacts_when_session_token_budget_requests_compaction(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("PYTEST_CURRENT_TEST", "yes")
@@ -512,26 +492,31 @@ class TestMaybeCompactContext:
         budget = MagicMock()
         budget.check.return_value = budget_status
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = True
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            with patch("src.config.get_config", return_value=cfg):
-                with patch("src.session_analytics.SessionTokenBudget.from_env", return_value=budget):
-                    await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=True,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        with patch("src.session_analytics.SessionTokenBudget.from_env", return_value=budget):
+            await _maybe_compact_context(ctx)
 
         assert "Context Index (compaction #1)" in ctx.state.context
         assert ctx.state.compaction_count == 1
         assert ctx.state.context_file_paths
 
     @pytest.mark.asyncio
-    async def test_skips_when_to_externalize_section_is_empty(self, tmp_path, monkeypatch):
+    async def test_skips_when_to_externalize_section_is_empty(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("PYTEST_CURRENT_TEST", "yes")
@@ -549,25 +534,30 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 1.0
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.1
-            with patch("src.config.get_config", return_value=cfg):
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 1.0,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.1,
+            },
+        )
+        await _maybe_compact_context(ctx)
 
         assert ctx.state.compaction_count == 0
         assert ctx.state.context == "x" * 4000
         assert ctx.state.context_file_paths == []
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_default_compaction_index_on_llm_failure(self, tmp_path, monkeypatch):
+    async def test_falls_back_to_default_compaction_index_on_llm_failure(
+        self, tmp_path, monkeypatch, features_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
@@ -587,20 +577,22 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            with patch("src.config.get_config", side_effect=ImportError):
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        with patch("src.config.get_config", side_effect=ImportError):
+            await _maybe_compact_context(ctx)
 
         assert "Fallback Index" in ctx.state.context
         assert ctx.state.compaction_count == 1
 
     @pytest.mark.asyncio
-    async def test_session_token_budget_errors_dont_force_compaction(self, tmp_path, monkeypatch):
+    async def test_session_token_budget_errors_dont_force_compaction(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
-
 
         ctx = MagicMock()
         ctx.deps.primitives._count_tokens.return_value = 4
@@ -615,30 +607,34 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = True
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            with patch("src.config.get_config", return_value=cfg):
-                with patch(
-                    "src.session_analytics.SessionTokenBudget.from_env",
-                    side_effect=RuntimeError("budget error"),
-                ):
-                    await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=True,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        with patch(
+            "src.session_analytics.SessionTokenBudget.from_env",
+            side_effect=RuntimeError("budget error"),
+        ):
+            await _maybe_compact_context(ctx)
 
         assert ctx.state.compaction_count == 0
         assert ctx.state.context_file_paths == []
 
     @pytest.mark.asyncio
-    async def test_write_failure_aborts_compaction(self, tmp_path, monkeypatch):
+    async def test_write_failure_aborts_compaction(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
-
 
         ctx = MagicMock()
         ctx.deps.primitives._count_tokens.return_value = 50000
@@ -653,28 +649,34 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            ctx_file = tmp_path / "blocked.md"
-            with patch("src.config.get_config", return_value=cfg), patch(
-                "src.graph.compaction._context_externalization_path", return_value=ctx_file
-            ), patch("builtins.open", side_effect=PermissionError("no write")):
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        ctx_file = tmp_path / "blocked.md"
+        with patch(
+            "src.graph.compaction._context_externalization_path", return_value=ctx_file
+        ), patch("builtins.open", side_effect=PermissionError("no write")):
+            await _maybe_compact_context(ctx)
 
         assert ctx.state.compaction_count == 0
         assert ctx.state.context == "x" * 5000
         assert ctx.state.context_file_paths == []
 
     @pytest.mark.asyncio
-    async def test_fails_over_to_debug_log_when_compaction_body_throws(self, tmp_path, monkeypatch):
+    async def test_fails_over_to_debug_log_when_compaction_body_throws(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -692,24 +694,29 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            with patch("src.config.get_config", return_value=cfg):
-                await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        await _maybe_compact_context(ctx)
 
         assert "Context Index (compaction #1)" in ctx.state.context
         assert ctx.state.compaction_count == 1
 
     @pytest.mark.asyncio
-    async def test_uses_threaded_llm_call_when_not_running_pytest(self, tmp_path, monkeypatch):
+    async def test_uses_threaded_llm_call_when_not_running_pytest(
+        self, tmp_path, monkeypatch, features_override, config_override
+    ):
         from src.graph.compaction import _maybe_compact_context
 
         monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -727,22 +734,25 @@ class TestMaybeCompactContext:
         ctx.state.compaction_tokens_saved = 0
         ctx.state.aggregate_tokens = 0
 
-        with patch("src.features.features") as mock_feat:
-            mock_feat.return_value.session_compaction = True
-            mock_feat.return_value.session_compaction_llm_index = True
-            mock_feat.return_value.session_token_budget = False
-            cfg = MagicMock()
-            cfg.paths.tmp_dir = str(tmp_path)
-            cfg.chat.session_compaction_keep_recent_ratio = 0.2
-            cfg.chat.session_compaction_recompaction_interval = 0
-            cfg.chat.session_compaction_min_turns = 5
-            cfg.chat.session_compaction_trigger_ratio = 0.95
-            with patch("src.config.get_config", return_value=cfg):
-                with patch(
-                    "src.graph.compaction.asyncio.to_thread",
-                    new=AsyncMock(return_value="- Threaded summary"),
-                ):
-                    await _maybe_compact_context(ctx)
+        features_override(
+            session_compaction=True,
+            session_compaction_llm_index=True,
+            session_token_budget=False,
+        )
+        config_override(
+            paths={"tmp_dir": tmp_path},
+            chat={
+                "session_compaction_keep_recent_ratio": 0.2,
+                "session_compaction_recompaction_interval": 0,
+                "session_compaction_min_turns": 5,
+                "session_compaction_trigger_ratio": 0.95,
+            },
+        )
+        with patch(
+            "src.graph.compaction.asyncio.to_thread",
+            new=AsyncMock(return_value="- Threaded summary"),
+        ):
+            await _maybe_compact_context(ctx)
 
         assert "Context Index (compaction #1)" in ctx.state.context
 

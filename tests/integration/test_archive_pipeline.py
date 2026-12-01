@@ -14,6 +14,7 @@ To run all tests:
 Note: Requires local filesystem paths (skipped in CI).
 """
 
+import asyncio
 import io
 import json
 import os
@@ -24,12 +25,22 @@ from unittest.mock import patch
 
 import pytest
 
-# Skip in CI - these tests require local filesystem paths (/mnt/raid0)
-if os.environ.get("CI") == "true" or os.environ.get("ORCHESTRATOR_MOCK_MODE") == "true":
-    pytest.skip("Skipping archive tests in CI (require local paths)", allow_module_level=True)
-
 # Mark all tests in this module as integration tests
 pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(autouse=True)
+def _isolate_archive_extract_dir(tmp_path):
+    """Keep archive extractions inside tmp_path instead of the checkout's tmp/archives."""
+    from src.config import get_config
+
+    cfg = get_config()
+    orig = cfg.services.archive_extract_dir
+    cfg.services.archive_extract_dir = tmp_path / "archives"
+    try:
+        yield cfg.services.archive_extract_dir
+    finally:
+        cfg.services.archive_extract_dir = orig
 
 
 # =============================================================================
@@ -238,8 +249,7 @@ class TestArchiveExtractionIntegration:
 class TestArchivePreprocessing:
     """Tests for archive preprocessing integration."""
 
-    @pytest.mark.asyncio
-    async def test_preprocess_archive_with_mocked_ocr(
+    def test_preprocess_archive_with_mocked_ocr(
         self, sample_document_archive, mock_ocr_result
     ):
         """Test archive preprocessing with mocked OCR."""
@@ -253,7 +263,7 @@ class TestArchivePreprocessing:
             # Return mock OCR result for PDF files
             mock_process.return_value = OCRResult.from_dict(mock_ocr_result)
 
-            result = await preprocessor.preprocess_archive(sample_document_archive)
+            result = asyncio.run(preprocessor.preprocess_archive(sample_document_archive))
 
             # Should succeed with mocked OCR
             assert result.success is True
@@ -261,8 +271,7 @@ class TestArchivePreprocessing:
             # Should have processed the 2 PDFs (report.pdf, guide.pdf)
             assert result.document_result.total_pages > 0
 
-    @pytest.mark.asyncio
-    async def test_preprocess_detects_archive_input(self, sample_document_archive):
+    def test_preprocess_detects_archive_input(self, sample_document_archive):
         """Test that preprocessor correctly detects archive inputs."""
         from src.services.document_preprocessor import DocumentPreprocessor
 
@@ -714,7 +723,6 @@ class TestArchiveCleanup:
 
     def test_cleanup_removes_old_extractions(self, tmp_path, monkeypatch):
         """Test cleanup removes expired extraction directories."""
-        import os
         import time
         from pathlib import Path
         from src.services.archive_extractor import ArchiveExtractor

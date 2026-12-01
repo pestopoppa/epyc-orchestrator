@@ -20,7 +20,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from src.proactive_delegation.delegator import ProactiveDelegator
 from src.proactive_delegation.review_service import ArchitectReviewService
@@ -341,7 +341,9 @@ def test_corpus_bridge_links_live_uuid_to_rr50_replay_and_preserves_exact_defaul
     assert paired_runs("rr50-999", db_paths=[live_db, replay_db], bridge=True) == {}
 
 
-def test_explicit_corpus_item_id_survives_task_ir_and_delegator_bridge(tmp_path: Path) -> None:
+def test_explicit_corpus_item_id_survives_task_ir_and_delegator_bridge(
+    tmp_path: Path, features_override
+) -> None:
     live_db = tmp_path / "live.sqlite"
     replay_db = tmp_path / "replay.sqlite"
 
@@ -362,9 +364,8 @@ def test_explicit_corpus_item_id_survives_task_ir_and_delegator_bridge(tmp_path:
     delegator.review_service = ArchitectReviewService(
         StubPrimitives([APPROVE]), trace_db_path=str(live_db), harness="orchestrator"
     )
-    with patch("src.features.features") as mock_features:
-        mock_features.return_value.parallel_execution = False
-        result = asyncio.run(delegator.delegate(task_ir))
+    features_override(parallel_execution=False)
+    result = asyncio.run(delegator.delegate(task_ir))
     assert result.all_approved is True
 
     mod = _load_replay_module()
@@ -410,7 +411,9 @@ def test_legacy_exact_task_key_invariance_with_identical_objective(tmp_path: Pat
 # ── Clause (c): Turn alignment via looped replay & null-turn alignment ─────────
 
 
-def test_looped_replay_emits_turn_ordinals_aligned_with_delegator(tmp_path: Path) -> None:
+def test_looped_replay_emits_turn_ordinals_aligned_with_delegator(
+    tmp_path: Path, features_override
+) -> None:
     live_db = tmp_path / "live.sqlite"
     replay_db = tmp_path / "replay_looped.sqlite"
 
@@ -430,9 +433,8 @@ def test_looped_replay_emits_turn_ordinals_aligned_with_delegator(tmp_path: Path
         trace_db_path=str(live_db),
         harness="orchestrator",
     )
-    with patch("src.features.features") as mock_features:
-        mock_features.return_value.parallel_execution = False
-        result = asyncio.run(delegator.delegate(task_ir))
+    features_override(parallel_execution=False)
+    result = asyncio.run(delegator.delegate(task_ir))
     assert result.all_approved is True
 
     # Replay drives looped review (turn_ordinal 0, 1, 2) on rr50-001.

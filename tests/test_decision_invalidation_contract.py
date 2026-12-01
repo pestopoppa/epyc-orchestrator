@@ -15,31 +15,11 @@ NO inference; hermetic tmp SQLite only.
 
 from __future__ import annotations
 
-import importlib
 from pathlib import Path
 
 import pytest
 
-rl = None
-try:
-    rl = importlib.import_module("src.trace.review_ledger")
-except Exception:  # pragma: no cover
-    rl = None
-
-_CP2_NAMES = (
-    "MaterialInputs",
-    "compute_material_hash",
-    "detect_material_change",
-    "DecisionEnvelopeRow",
-    "record_decision_envelope",
-    "invalidate_on_material_change",
-    "is_decision_valid",
-    "invalidations_for",
-)
-_cp2_ready = rl is not None and all(hasattr(rl, n) for n in _CP2_NAMES)
-requires_cp2_invalidation = pytest.mark.skipif(
-    not _cp2_ready, reason="pending-CP2: decision-envelope invalidation API not landed in review_ledger"
-)
+from src.trace import review_ledger as rl
 
 # §20.3's nine material inputs → MaterialInputs field names (§12.3).
 SPEC_20_3_INPUTS = {
@@ -84,7 +64,6 @@ def conn(tmp_path: Path):
 
 
 # ── pure principle (no sibling code) ──────────────────────────────────────
-@requires_cp2_invalidation
 class TestMaterialHashPrinciple:
     def test_identical_inputs_share_hash(self):
         assert rl.compute_material_hash(_base_material()) == rl.compute_material_hash(_base_material())
@@ -103,7 +82,6 @@ class TestMaterialHashPrinciple:
 
 
 # ── end-to-end invalidation over the ledger ───────────────────────────────
-@requires_cp2_invalidation
 class TestDecisionInvalidatedOnMaterialChange:
     def _record(self, conn, material, decision_event_id="devt-1"):
         row = rl.DecisionEnvelopeRow(
@@ -158,10 +136,6 @@ class TestDecisionInvalidatedOnMaterialChange:
 
 # ── replay complement (§12.4), guarded on the optional API ────────────────
 class TestReplayComplement:
-    @pytest.mark.skipif(
-        rl is None or not hasattr(rl, "replay_review_package"),
-        reason="pending-CP2: replay_review_package not landed",
-    )
     def test_replay_reconstructs_recorded_envelope(self, conn):
         row = rl.DecisionEnvelopeRow(
             decision_event_id="devt-replay",

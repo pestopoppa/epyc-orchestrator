@@ -5,7 +5,7 @@ and src/proactive_delegation/review_service.py (34% coverage).
 """
 
 import json
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
@@ -215,7 +215,7 @@ class TestDelegateWorkflow:
         assert result.aggregated_output == "[ERROR: No subtasks in plan]"
 
     @pytest.mark.asyncio
-    async def test_delegate_sequential_execution(self):
+    async def test_delegate_sequential_execution(self, features_override):
         """Test sequential subtask execution."""
         registry = Mock()
         primitives = Mock()
@@ -243,16 +243,14 @@ class TestDelegateWorkflow:
             },
         }
 
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.parallel_execution = False
+        features_override(parallel_execution=False)
+        result = await delegator.delegate(task_ir)
 
-            result = await delegator.delegate(task_ir)
-
-            assert len(result.subtask_results) == 2
-            assert result.all_approved is True
+        assert len(result.subtask_results) == 2
+        assert result.all_approved is True
 
     @pytest.mark.asyncio
-    async def test_delegate_canonicalizes_worker_explore_actor(self):
+    async def test_delegate_canonicalizes_worker_explore_actor(self, features_override):
         """Test worker_explore delegates through the live worker_general path."""
         registry = Mock()
         primitives = Mock()
@@ -278,15 +276,13 @@ class TestDelegateWorkflow:
             },
         }
 
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.parallel_execution = False
-
-            await delegator.delegate(task_ir)
+        features_override(parallel_execution=False)
+        await delegator.delegate(task_ir)
 
         assert primitives.llm_call.call_args.kwargs["role"] == "worker_general"
 
     @pytest.mark.asyncio
-    async def test_delegate_canonicalizes_worker_chain_actor(self):
+    async def test_delegate_canonicalizes_worker_chain_actor(self, features_override):
         """Test generic worker chain names resolve through the live worker role."""
         registry = Mock()
         primitives = Mock()
@@ -312,15 +308,13 @@ class TestDelegateWorkflow:
             },
         }
 
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.parallel_execution = False
-
-            await delegator.delegate(task_ir)
+        features_override(parallel_execution=False)
+        await delegator.delegate(task_ir)
 
         assert primitives.llm_call.call_args.kwargs["role"] == "worker_general"
 
     @pytest.mark.asyncio
-    async def test_delegate_with_progress_logger(self):
+    async def test_delegate_with_progress_logger(self, features_override):
         """Test delegation with progress logging."""
         registry = Mock()
         primitives = Mock()
@@ -344,13 +338,11 @@ class TestDelegateWorkflow:
             "plan": {"steps": [{"id": "S1", "actor": "coder", "action": "Do work"}]},
         }
 
-        with patch("src.features.features") as mock_features:
-            mock_features.return_value.parallel_execution = False
+        features_override(parallel_execution=False)
+        await delegator.delegate(task_ir)
 
-            await delegator.delegate(task_ir)
-
-            progress_logger.log_task_started.assert_called_once()
-            progress_logger.log_task_completed.assert_called_once()
+        progress_logger.log_task_started.assert_called_once()
+        progress_logger.log_task_completed.assert_called_once()
 
 
 class TestSpecialistPromptBuilding:

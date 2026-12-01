@@ -70,7 +70,7 @@ def minimal_registry(tmp_path: Path) -> RegistryLoader:
 class TestLlamaCppBackendInfer:
     """Tests for LlamaCppBackend.infer() subprocess execution."""
 
-    def test_infer_success(self, minimal_registry):
+    def test_infer_success(self, minimal_registry, config_override):
         """Test successful inference with subprocess."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("test_role")
@@ -81,10 +81,9 @@ class TestLlamaCppBackendInfer:
         mock_result.stdout = "Hello world\ndecoded 64 tokens in 2.0s, 32.0 t/s"
         mock_result.stderr = ""
 
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
         with patch("subprocess.run", return_value=mock_result) as mock_run:
-            with patch("src.config.get_config") as mock_config:
-                mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-                result = backend.infer(role_config, request)
+            result = backend.infer(role_config, request)
 
         assert result.success is True
         assert result.tokens_generated == 64
@@ -99,7 +98,7 @@ class TestLlamaCppBackendInfer:
         ]
         assert len(launch_calls) == 1
 
-    def test_infer_subprocess_error(self, minimal_registry):
+    def test_infer_subprocess_error(self, minimal_registry, config_override):
         """Test inference with subprocess returning error."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("test_role")
@@ -110,39 +109,36 @@ class TestLlamaCppBackendInfer:
         mock_result.stdout = ""
         mock_result.stderr = "error: model file not found"
 
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
         with patch("subprocess.run", return_value=mock_result):
-            with patch("src.config.get_config") as mock_config:
-                mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-                result = backend.infer(role_config, request)
+            result = backend.infer(role_config, request)
 
         assert result.success is False
         assert "model file not found" in result.error_message
 
-    def test_infer_timeout_expired(self, minimal_registry):
+    def test_infer_timeout_expired(self, minimal_registry, config_override):
         """Test inference timeout handling."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("test_role")
         request = InferenceRequest(role="test_role", prompt="Hello", n_tokens=64, timeout=30)
 
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 30)):
-            with patch("src.config.get_config") as mock_config:
-                mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-                result = backend.infer(role_config, request)
+            result = backend.infer(role_config, request)
 
         assert result.success is False
         assert "timed out" in result.error_message.lower()
         assert result.elapsed_time == 30
 
-    def test_infer_general_exception(self, minimal_registry):
+    def test_infer_general_exception(self, minimal_registry, config_override):
         """Test inference with general exception."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("test_role")
         request = InferenceRequest(role="test_role", prompt="Hello", n_tokens=64)
 
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
         with patch("subprocess.run", side_effect=OSError("Process failed")):
-            with patch("src.config.get_config") as mock_config:
-                mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-                result = backend.infer(role_config, request)
+            result = backend.infer(role_config, request)
 
         assert result.success is False
         assert "Process failed" in result.error_message

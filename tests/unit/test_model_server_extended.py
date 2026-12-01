@@ -132,15 +132,14 @@ def minimal_registry(tmp_path: Path) -> RegistryLoader:
 class TestLlamaCppBackendBuildCommand:
     """Tests for _build_command() with different acceleration types."""
 
-    def test_build_command_baseline(self, minimal_registry):
+    def test_build_command_baseline(self, minimal_registry, config_override):
         """Test command building for baseline (no acceleration)."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("baseline_role")
         request = InferenceRequest(role="baseline_role", prompt="Hello", n_tokens=128)
 
-        with patch("src.config.get_config") as mock_config:
-            mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-            cmd = backend._build_command(role_config, request)
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
+        cmd = backend._build_command(role_config, request)
 
         assert "llama-completion" in cmd
         assert "-m" in cmd
@@ -154,7 +153,7 @@ class TestLlamaCppBackendBuildCommand:
         assert "--draft-max" not in cmd
         assert "--override-kv" not in cmd
 
-    def test_build_command_speculative_decoding(self, minimal_registry):
+    def test_build_command_speculative_decoding(self, minimal_registry, config_override):
         """Test command building for speculative decoding."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("spec_role")
@@ -163,10 +162,9 @@ class TestLlamaCppBackendBuildCommand:
         # Create a mock draft role config
         draft_config = minimal_registry.get_role("baseline_role")  # Reuse as draft
 
-        with patch("src.config.get_config") as mock_config:
-            mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-            with patch.object(minimal_registry, "get_draft_for_role", return_value=draft_config):
-                cmd = backend._build_command(role_config, request)
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
+        with patch.object(minimal_registry, "get_draft_for_role", return_value=draft_config):
+            cmd = backend._build_command(role_config, request)
 
         assert "llama-speculative" in cmd  # Different binary
         assert "-md" in cmd  # Draft model
@@ -174,31 +172,31 @@ class TestLlamaCppBackendBuildCommand:
         assert "--draft-max 24" in cmd
         assert "-n 256" in cmd
 
-    def test_build_command_speculative_decoding_omits_same_file_md(self, minimal_registry):
+    def test_build_command_speculative_decoding_omits_same_file_md(
+        self, minimal_registry, config_override
+    ):
         """Self-draft NEXTN roles must not emit a redundant same-file -md."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("spec_role")
         request = InferenceRequest(role="spec_role", prompt="Code this", n_tokens=256)
 
-        with patch("src.config.get_config") as mock_config:
-            mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-            with patch.object(minimal_registry, "get_draft_for_role", return_value=role_config):
-                cmd = backend._build_command(role_config, request)
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
+        with patch.object(minimal_registry, "get_draft_for_role", return_value=role_config):
+            cmd = backend._build_command(role_config, request)
 
         assert "llama-speculative" in cmd
         assert "-md" not in cmd
         assert "test-target.gguf" in cmd
         assert "--draft-max 24" in cmd
 
-    def test_build_command_moe_expert_reduction(self, minimal_registry):
+    def test_build_command_moe_expert_reduction(self, minimal_registry, config_override):
         """Test command building for MoE expert reduction."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("moe_role")
         request = InferenceRequest(role="moe_role", prompt="Explain", n_tokens=512)
 
-        with patch("src.config.get_config") as mock_config:
-            mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-            cmd = backend._build_command(role_config, request)
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
+        cmd = backend._build_command(role_config, request)
 
         assert "llama-completion" in cmd  # Uses completion binary
         assert "--override-kv qwen3moe.expert_used_count=int:4" in cmd
@@ -206,15 +204,14 @@ class TestLlamaCppBackendBuildCommand:
         # Should NOT have spec flags
         assert "-md" not in cmd
 
-    def test_build_command_prompt_lookup(self, minimal_registry):
+    def test_build_command_prompt_lookup(self, minimal_registry, config_override):
         """Test command building for prompt lookup."""
         backend = LlamaCppBackend(minimal_registry)
         role_config = minimal_registry.get_role("lookup_role")
         request = InferenceRequest(role="lookup_role", prompt="Summarize", n_tokens=128)
 
-        with patch("src.config.get_config") as mock_config:
-            mock_config.return_value.paths.llama_cpp_bin = Path("/usr/bin")
-            cmd = backend._build_command(role_config, request)
+        config_override(paths={"llama_cpp_bin": Path("/usr/bin")})
+        cmd = backend._build_command(role_config, request)
 
         assert "llama-lookup" in cmd  # Different binary
         assert "--draft-max 16" in cmd
