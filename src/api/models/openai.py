@@ -283,6 +283,40 @@ class OpenAIChatRequest(BaseModel):
         "With the flag OFF an explicit value is validated and recorded as flag_off. "
         "The receipt is written to the tap; x_show_routing controls response metadata.",
     )
+    # HG-5 — Harness-agnostic escalation override and H3 safety context fields.
+    x_escalation_override: Literal["auto", "force", "suppress"] | None = Field(
+        default=None,
+        description="Harness-agnostic escalation override ('auto', 'force', 'suppress'). "
+        "'force' requests forced direct-stage escalation; 'suppress' suppresses ordinary "
+        "escalations while failing closed against HG-3 protected actions and HG-2 "
+        "conclusive verifier disagreements (surfacing override_refused_reason in "
+        "x_escalation). Conflicting overrides are rejected with HTTP 422.",
+    )
+    x_force_escalation: bool | None = Field(
+        default=None,
+        description="Boolean harness-agnostic escalation override forcing escalation when true. "
+        "Rejected with HTTP 422 if combined with x_suppress_escalation=true or "
+        "conflicting x_escalation_override / x_escalation values.",
+    )
+    x_suppress_escalation: bool | None = Field(
+        default=None,
+        description="Boolean harness-agnostic escalation override suppressing non-protected, "
+        "non-conclusive escalations when true. Fails closed against HG-3 protected "
+        "actions and HG-2 conclusive verifier disagreements. Rejected with HTTP 422 if "
+        "combined with x_force_escalation=true or conflicting override values.",
+    )
+    x_action_context: dict[str, Any] | str | None = Field(
+        default=None,
+        description="Optional structured action context evaluated against the canonical HG-3 "
+        "protected-action registry (deploy, baseline_change, "
+        "measurement_adjacent_edits, protected_branch_merges, db_migrations). Protected "
+        "actions cannot be silently suppressed via x_* overrides.",
+    )
+    x_verifier_disagreement: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional structured HG-2 verifier-disagreement context. Conclusive "
+        "verifier disagreements fail closed against suppression overrides.",
+    )
     # HS-19a stage 1 — harness subagent tree. Typed Any on purpose: they are read
     # ONLY when the v1_subagent_link flag is on, and then validated (422) by
     # src/api/routes/v1_subagent_link.py with the x_session_id rules. With the
@@ -354,6 +388,47 @@ class OpenAIChatRequest(BaseModel):
                 f"x_force_role={self.x_force_role!r} and its deprecated alias "
                 f"x_force_model={self.x_force_model!r} were both supplied with different "
                 "values; send exactly one (prefer x_force_role)"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_escalation_overrides(self) -> "OpenAIChatRequest":
+        # HG-5: fail closed (HTTP 422) on mutually conflicting escalation overrides.
+        if self.x_force_escalation is True and self.x_suppress_escalation is True:
+            raise ValueError(
+                "conflicting escalation overrides: x_force_escalation=True and "
+                "x_suppress_escalation=True cannot both be set"
+            )
+        if self.x_escalation_override == "force" and self.x_suppress_escalation is True:
+            raise ValueError(
+                "conflicting escalation overrides: x_escalation_override='force' and "
+                "x_suppress_escalation=True cannot both be set"
+            )
+        if self.x_escalation_override == "suppress" and self.x_force_escalation is True:
+            raise ValueError(
+                "conflicting escalation overrides: x_escalation_override='suppress' and "
+                "x_force_escalation=True cannot both be set"
+            )
+        if self.x_escalation_override == "auto" and (
+            self.x_force_escalation is True or self.x_suppress_escalation is True
+        ):
+            raise ValueError(
+                "conflicting escalation overrides: x_escalation_override='auto' cannot be "
+                "combined with x_force_escalation=True or x_suppress_escalation=True"
+            )
+        if self.x_escalation == "force_architect_general" and (
+            self.x_escalation_override == "suppress" or self.x_suppress_escalation is True
+        ):
+            raise ValueError(
+                "conflicting escalation overrides: x_escalation='force_architect_general' "
+                "cannot be combined with suppression"
+            )
+        if self.x_escalation == "off" and (
+            self.x_escalation_override == "force" or self.x_force_escalation is True
+        ):
+            raise ValueError(
+                "conflicting escalation overrides: x_escalation='off' cannot be combined "
+                "with forced escalation"
             )
         return self
 
@@ -461,6 +536,17 @@ class OpenAIChatResponse(BaseModel):
     usage: OpenAIUsage | None = None
     # Extension fields
     x_orchestrator_metadata: dict[str, Any] | None = None
+    x_escalation: dict[str, Any] | None = Field(
+        default=None,
+        description="Structured H3 escalation metadata (omitted when default/unused).",
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_escalation(self, handler) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("x_escalation") is None:
+            data.pop("x_escalation", None)
+        return data
 
 
 class OpenAIModelInfo(BaseModel):

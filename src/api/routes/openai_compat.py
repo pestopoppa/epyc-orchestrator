@@ -43,9 +43,11 @@ from src.api.routes.v1_escalation import (
     STAGE_REPL,
     V1EscalationPlan,
     escalate_answer,
+    escalation_response_surface,
     plan_v1_escalation,
     record_escalation,
 )
+from src.proactive_delegation.escalation_override import normalize_escalation_override
 from src.api.routes.v1_subagent_link import (
     SubagentLink,
     get_registry,
@@ -567,7 +569,15 @@ def _apply_openai_tool_contract_metadata(
 
 # ── HS-4 P0.2: typed request keys ────────────────────────────────────────────
 _REQUEST_KEY_FIELDS = (
-    "x_session_id", "x_client_class", "x_user_id", "x_memory", "x_tool_mode", "x_escalation"
+    "x_session_id",
+    "x_client_class",
+    "x_user_id",
+    "x_memory",
+    "x_tool_mode",
+    "x_escalation",
+    "x_escalation_override",
+    "x_force_escalation",
+    "x_suppress_escalation",
 )
 
 
@@ -1144,13 +1154,27 @@ def _plan_escalation(
     image_input: bool,
     request_keys: dict[str, Any],
 ) -> V1EscalationPlan | None:
-    """TE-1: None unless flag ``v1_escalation`` is on or x_escalation was sent."""
+    """TE-1 / HG-5: None unless escalation or H3 override/safety context was sent."""
+    override_requested = normalize_escalation_override(
+        getattr(request, "x_escalation_override", None),
+        force_escalation=getattr(request, "x_force_escalation", None),
+        suppress_escalation=getattr(request, "x_suppress_escalation", None),
+        legacy_x_escalation=request.x_escalation,
+    )
+    explicit_override_sent = any(
+        getattr(request, name, None) is not None
+        for name in ("x_escalation_override", "x_force_escalation", "x_suppress_escalation")
+    )
     plan = plan_v1_escalation(
         flag_on=flag_on,
         requested=request.x_escalation,
         role=role,
         role_override=any(getattr(request, name, None) for name in _ROLE_OVERRIDE_FIELDS),
         image_input=image_input,
+        override_requested=override_requested,
+        action_context=getattr(request, "x_action_context", None),
+        verifier_disagreement=getattr(request, "x_verifier_disagreement", None),
+        explicit_override_sent=explicit_override_sent,
     )
     if plan is not None:
         plan.base_trace_keys = dict(request_keys)
@@ -1221,12 +1245,15 @@ async def _escalate_v1_answer(
         if not answer.strip() or answer.lstrip().startswith("[ERROR"):
             plan.enabled = False
             plan.disabled_reason = "force_requires_completed_direct_answer"
+            plan.override_refused_reason = plan.override_refused_reason or plan.disabled_reason
         elif stage is None:
             plan.enabled = False
             plan.disabled_reason = "force_requires_completed_direct_answer"
+            plan.override_refused_reason = plan.override_refused_reason or plan.disabled_reason
         elif stage != STAGE_DIRECT:
             plan.enabled = False
             plan.disabled_reason = "force_requires_direct_stage"
+            plan.override_refused_reason = plan.override_refused_reason or plan.disabled_reason
     if plan is None or not plan.enabled or stage is None or primitives is None:
         return answer
     return await asyncio.to_thread(
@@ -2288,6 +2315,7 @@ async def openai_chat_completions(
             escalation_receipt = record_escalation(
                 escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
             )
+            escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
             _persist_v1_assistant_turn(response_text, finish=finish_reason)
             # Final chunk with finish_reason
             final_chunk = {
@@ -2303,6 +2331,8 @@ async def openai_chat_completions(
                     }
                 ],
             }
+            if escalation_surface is not None:
+                final_chunk["x_escalation"] = escalation_surface
             if request.x_show_routing:
                 meta = {
                     "role": role,
@@ -2605,6 +2635,7 @@ async def openai_chat_completions(
         escalation_receipt = record_escalation(
             escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
         )
+        escalation_surface = escalation_response_surface(escalation_plan, chat_id=chat_id)
 
         if client_tool_calls:
             response_message = OpenAIMessage(
@@ -2656,6 +2687,7 @@ async def openai_chat_completions(
             ],
             usage=_default_usage(prompt, total_tokens, response_text, primitives),
             x_orchestrator_metadata=response_meta,
+            x_escalation=escalation_surface,
         )
 
 

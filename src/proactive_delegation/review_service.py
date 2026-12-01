@@ -2553,14 +2553,34 @@ Rules:
         actor: str | None = None,
         behavior_signature: str | None = None,
         escalation_trace_store: Any | None = None,
+        escalation_override: str | None = None,
+        force_escalation: bool | None = None,
+        suppress_escalation: bool | None = None,
     ) -> dict[str, Any]:
         """Run the full SHADOW decision pipeline over a review (RD-3/5/8 + opt-in HG-2/HG-3).
 
         Order: (opt-in HG-3 protected-action gate) → verifier precedence (or opt-in
-        HG-2 verifier-disagreement rule) → warn-only downgrade → escalate-stub
-        (if escalate and not already emitted) → reject-admissibility marking.
-        Defaults preserve pre-HG-2/HG-3 behavior byte-for-byte.
+        HG-2 verifier-disagreement rule) → warn-only downgrade → (opt-in HG-5 override)
+        → escalate-stub (if escalate and not already emitted) → reject-admissibility marking.
+        Defaults preserve pre-HG-2/HG-3/HG-5 behavior byte-for-byte.
         """
+        override_active = (
+            escalation_override is not None
+            or force_escalation is not None
+            or suppress_escalation is not None
+        )
+        if override_active:
+            from src.proactive_delegation.escalation_override import (
+                normalize_escalation_override,
+                resolve_escalation_override,
+            )
+
+            normalize_escalation_override(
+                escalation_override,
+                force_escalation=force_escalation,
+                suppress_escalation=suppress_escalation,
+            )
+
         r = review
         already_escalated = False
         protected_assessment: ProtectedActionAssessment | None = None
@@ -2622,6 +2642,40 @@ Rules:
         r = self.apply_warn_only(
             r, session_id=session_id, trial_id=trial_id, executor_model_id=executor_model_id,
         )
+        override_resolution = None
+        if override_active:
+            eff_req_id = request_id or self._derive_ure2_request_id(
+                review, request_id, session_id, trial_id
+            )
+            override_resolution = resolve_escalation_override(
+                request_id=eff_req_id,
+                from_role=executor_model_id or str(self.architect_role),
+                to_role=str(self.architect_role),
+                consultant_role=str(self.architect_role),
+                override=escalation_override,
+                force_escalation=force_escalation,
+                suppress_escalation=suppress_escalation,
+                base_escalated=(r.decision == ReviewDecision.ESCALATE),
+                action_context=action_context,
+                human_approved=human_approved,
+                verifier_disagreement_input=disagreement_result,
+                approval_boundary=approval_boundary,
+            )
+            if override_resolution.escalated and r.decision != ReviewDecision.ESCALATE:
+                r = replace(r, decision=ReviewDecision.ESCALATE, approved_output=None)
+            elif (
+                not override_resolution.escalated
+                and r.decision == ReviewDecision.ESCALATE
+                and override_resolution.override_applied
+            ):
+                r = replace(
+                    r,
+                    decision=(
+                        review.decision
+                        if review.decision != ReviewDecision.ESCALATE
+                        else ReviewDecision.APPROVE
+                    ),
+                )
         if r.decision == ReviewDecision.ESCALATE and not already_escalated:
             self.escalate(
                 r,
@@ -2646,6 +2700,8 @@ Rules:
             artifact["verifier_disagreement"] = disagreement_result.to_dict()
         if protected_assessment is not None:
             artifact["protected_action"] = protected_assessment.to_dict()
+        if override_resolution is not None:
+            artifact["escalation_surfacing"] = override_resolution.to_surface_dict()
         # RD-12: schema-aligned telemetry block (telemetry.wall_ms / tokens_in / tokens_out).
         if latency_ms is not None or tokens:
             artifact["telemetry"] = {

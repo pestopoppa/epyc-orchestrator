@@ -60,6 +60,14 @@ from src.proactive_delegation.sampling_policy import (
     resolve_sample_rate,
     validate_fanout_allocation,
 )
+from src.proactive_delegation.escalation_override import (
+    ESCALATION_OVERRIDE_MODES,
+    SUPPRESS_REFUSED_HG2,
+    SUPPRESS_REFUSED_HG3_PREFIX,
+    EscalationOverrideResolution,
+    normalize_escalation_override,
+    resolve_escalation_override,
+)
 
 __all__ = [
     # Exceptions
@@ -99,4 +107,11 @@ __all__ = [
     "resolve_fanout_budget",
     "resolve_sample_rate",
     "validate_fanout_allocation",
+    # HG-5 escalation override & H3 surfacing
+    "ESCALATION_OVERRIDE_MODES",
+    "EscalationOverrideResolution",
+    "SUPPRESS_REFUSED_HG2",
+    "SUPPRESS_REFUSED_HG3_PREFIX",
+    "normalize_escalation_override",
+    "resolve_escalation_override",
 ]

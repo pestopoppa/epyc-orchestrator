@@ -81,6 +81,12 @@ from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 from src.exceptions import RoleParkedError
+from src.proactive_delegation.escalation_override import (
+    APPROVAL_BOUNDARY_FORCED,
+    APPROVAL_BOUNDARY_QUALITY,
+    TRIGGER_CALLER_SUPPRESSED,
+    resolve_escalation_override,
+)
 from src.roles import Role
 
 log = logging.getLogger(__name__)
@@ -167,6 +173,14 @@ class V1EscalationPlan:
     final_answer_role: str = ""
     consultant_url: str | None = None
     error: str | None = None
+    # HG-5 runtime/H3 override and surfacing state.
+    override_requested: str | None = None
+    override_applied: bool = False
+    override_refused_reason: str | None = None
+    mandatory_escalation_reason: str | None = None
+    protected_action_class: str | None = None
+    approval_boundary: str | None = None
+    has_h3_context: bool = False
     # Independent default-off immutable writer; legacy receipt fields stay unchanged.
     strict_capture: dict[str, Any] | None = field(default=None, repr=False)
 
@@ -189,6 +203,67 @@ class V1EscalationPlan:
     @property
     def consultant_device_seconds(self) -> float:
         return round(sum(step["device_seconds"] for step in self.steps if step["consultant"]), 6)
+
+    def h3_surface(self, *, request_id: str) -> dict[str, Any]:
+        """Return structured 10-field H3 escalation metadata aligned with URE-2/HG-2/HG-3."""
+        last_step = self.steps[-1] if self.steps else None
+        step_trigger = last_step.get("trigger") if isinstance(last_step, dict) else None
+        step_to_role = last_step.get("to_role") if isinstance(last_step, dict) else None
+        escalated = bool(self.fired or self.mandatory_escalation_reason is not None)
+
+        if self.override_requested == "suppress":
+            if self.mandatory_escalation_reason is not None:
+                override_applied = False
+                refused_reason = self.override_refused_reason
+            elif self.override_applied:
+                override_applied = True
+                refused_reason = None
+            else:
+                override_applied = False
+                refused_reason = self.override_refused_reason or self.disabled_reason
+        elif self.override_requested == "force":
+            if self.fired:
+                override_applied = True
+                refused_reason = None
+            else:
+                override_applied = False
+                refused_reason = self.override_refused_reason or self.disabled_reason
+        else:
+            override_applied = False
+            refused_reason = self.override_refused_reason
+
+        if self.mandatory_escalation_reason is not None:
+            trigger_reason: str | None = self.mandatory_escalation_reason
+        elif step_trigger is not None:
+            trigger_reason = str(step_trigger)
+        elif self.override_requested == "suppress" and override_applied:
+            trigger_reason = TRIGGER_CALLER_SUPPRESSED
+        else:
+            trigger_reason = None
+
+        to_role = (step_to_role or self.consultant_role) if escalated else None
+        if escalated:
+            if self.approval_boundary:
+                boundary: str | None = self.approval_boundary
+            elif trigger_reason == TRIGGER_FORCED:
+                boundary = APPROVAL_BOUNDARY_FORCED
+            else:
+                boundary = APPROVAL_BOUNDARY_QUALITY
+        else:
+            boundary = None
+
+        return {
+            "escalated": escalated,
+            "override_requested": self.override_requested,
+            "override_applied": override_applied,
+            "override_refused_reason": refused_reason,
+            "trigger_reason": trigger_reason,
+            "from_role": self.from_role,
+            "to_role": to_role,
+            "approval_boundary": boundary,
+            "protected_action_class": self.protected_action_class,
+            "request_id": request_id,
+        }
 
     def receipt(self) -> dict[str, Any]:
         """The escalation receipt (metadata block and tap event body)."""
@@ -217,6 +292,24 @@ class V1EscalationPlan:
         )
 
 
+def escalation_response_surface(
+    plan: V1EscalationPlan | None, *, chat_id: str
+) -> dict[str, Any] | None:
+    """Return top-level ``x_escalation`` dict only when H3 surfacing or escalation is active."""
+    if plan is None:
+        return None
+    if not (
+        plan.has_h3_context
+        or plan.fired
+        or plan.force
+        or plan.mandatory_escalation_reason is not None
+        or plan.override_refused_reason is not None
+        or plan.protected_action_class is not None
+    ):
+        return None
+    return plan.h3_surface(request_id=chat_id)
+
+
 def plan_v1_escalation(
     *,
     flag_on: bool,
@@ -224,6 +317,10 @@ def plan_v1_escalation(
     role: Any,
     role_override: bool,
     image_input: bool,
+    override_requested: str | None = None,
+    action_context: Any = None,
+    verifier_disagreement: Any = None,
+    explicit_override_sent: bool = False,
 ) -> V1EscalationPlan | None:
     """Decide eligibility. ``None`` = no key sent: touch nothing, flag on or off.
 
@@ -231,14 +328,53 @@ def plan_v1_escalation(
     ``force_architect_general`` requests the one force re-answer. All require the
     flag on and the same role/image eligibility checks. An explicit ``off`` gets
     a disabled receipt. Flag off + key sent is recorded as disabled (``flag_off``).
+    HG-5: harness-agnostic ``override_requested`` (``auto`` | ``force`` |
+    ``suppress``) and H3 safety contexts (``action_context``,
+    ``verifier_disagreement``) fail closed against suppressing HG-3 protected
+    actions or HG-2 conclusive verifier disagreements.
     """
-    if requested is None:
+    has_h3_context = bool(
+        explicit_override_sent
+        or override_requested is not None
+        or action_context is not None
+        or verifier_disagreement is not None
+    )
+    if requested is None and not has_h3_context:
         return None
+
     from_role = _role_name(role)
+
+    # Resolve H3/HG-2/HG-3 safety gates first (client never self-certifies human approval).
+    effective_override = override_requested
+    if effective_override is None and requested == FORCE_MODE:
+        effective_override = "force"
+    elif effective_override is None and requested in ("auto", "architect_general"):
+        effective_override = "auto"
+
+    resolution = None
+    if has_h3_context or requested == FORCE_MODE:
+        resolution = resolve_escalation_override(
+            request_id="",
+            from_role=from_role,
+            consultant_role=CONSULTANT_ROLE,
+            override=effective_override,
+            legacy_x_escalation=requested,
+            action_context=action_context,
+            human_approved=False,
+            verifier_disagreement_input=verifier_disagreement,
+            eligible=True,
+        )
+
+    effective_requested = requested
+    if effective_override == "force" and requested in (None, "auto", "architect_general"):
+        effective_requested = FORCE_MODE
+    elif effective_override == "auto" and requested is None:
+        effective_requested = "auto"
+
     reason: str | None = None
     if not flag_on:
         reason = "flag_off"
-    elif requested == "off":
+    elif effective_requested == "off":
         reason = "x_escalation_off"
     elif role_override:
         reason = "role_override"
@@ -246,16 +382,56 @@ def plan_v1_escalation(
         reason = "not_frontdoor"
     elif image_input:
         reason = "image_input"
-    target_role = requested if requested in PINNED_TARGETS else None
-    if requested == FORCE_MODE:
+
+    mandatory_reason: str | None = None
+    protected_class: str | None = None
+    approval_boundary: str | None = None
+    override_applied = False
+    override_refused_reason: str | None = None
+
+    if resolution is not None:
+        protected_class = resolution.protected_action_class
+        if resolution.trigger_reason in (
+            "PROTECTED_ACTION_GATE",
+            "VERIFIER_DISAGREEMENT_CONCLUSIVE",
+        ):
+            mandatory_reason = resolution.trigger_reason
+            approval_boundary = resolution.approval_boundary
+
+    if effective_override == "suppress":
+        if mandatory_reason is not None:
+            override_applied = False
+            override_refused_reason = resolution.override_refused_reason if resolution else None
+        elif reason is None:
+            reason = TRIGGER_CALLER_SUPPRESSED
+            override_applied = True
+        else:
+            override_applied = False
+            override_refused_reason = reason
+    elif effective_override == "force":
+        if reason is None:
+            override_applied = True
+        else:
+            override_applied = False
+            override_refused_reason = reason
+
+    target_role = effective_requested if effective_requested in PINNED_TARGETS else None
+    if effective_requested == FORCE_MODE or mandatory_reason is not None:
         target_role = CONSULTANT_ROLE
     plan = V1EscalationPlan(
-        requested=requested,
+        requested=effective_requested,
         enabled=reason is None,
         disabled_reason=reason,
         from_role=from_role,
         target_role=target_role,
         final_answer_role=from_role,
+        override_requested=effective_override,
+        override_applied=override_applied,
+        override_refused_reason=override_refused_reason,
+        mandatory_escalation_reason=mandatory_reason,
+        protected_action_class=protected_class,
+        approval_boundary=approval_boundary,
+        has_h3_context=has_h3_context,
     )
     try:
         from src.runtime.hg5_request_event import begin_capture
@@ -447,8 +623,11 @@ def _escalate_answer(
         quality_role = plan.quality_escalation_role
         skipped_roles: list[str] = []
         before = _counters(primitives)
-        trigger = TRIGGER_FORCED if plan.force else TRIGGER_QUALITY
-        force_kwargs = {"force": True} if plan.force else {}
+        is_forced = plan.force or plan.mandatory_escalation_reason is not None
+        trigger = plan.mandatory_escalation_reason or (
+            TRIGGER_FORCED if plan.force else TRIGGER_QUALITY
+        )
+        force_kwargs = {"force": True} if is_forced else {}
         try:
             with _tagged_trace(plan, primitives, trigger, role, quality_role):
                 if plan.strict_capture is not None:
@@ -585,6 +764,9 @@ def record_escalation(
     if plan.strict_capture is not None:
         _finish_strict_capture(plan, request_id=chat_id, primitives=primitives)
     receipt = plan.receipt()
+    surface = escalation_response_surface(plan, chat_id=chat_id)
+    if surface is not None:
+        receipt.update(surface)
     if primitives is not None:
         # Whole-request llama-server time (frontdoor + every escalation call),
         # for the experiment's "frontdoor device-seconds" beside the consultant's.
