@@ -1,69 +1,337 @@
-# AP-72 (S3-AP-10): per-model physical speed ceilings for SafetyGate's speed_physicality_leg.
+# AP-72 (S3-AP-10): per-model physical speed ceilings & TTFT/TPOT floors.
 #
-# OPERATOR DECISION (2026-11-19): the ceiling for a served model is its MEASURED decode
-# roofline summed over the eval's concurrent slots, plus a 10% margin:
+# Formulas:
+#     ceiling_tps   = roofline_tps * slots * (1 + margin)
+#     tpot_floor_ms = 1000.0 / (peak_single_slot_tps * (1 + margin))
+#     ttft_floor_ms = 1000.0 * ref_prompt_tokens / (peak_pp_tps * (1 + margin))
 #
-#     ceiling_tps = roofline_tps x slots x (1 + margin)
+# THE BOUND IS OFF (bound_enabled_default: false). Managed by:
+#     python3 scripts/autopilot/sync_speed_ceilings.py --write
 #
-# THE BOUND IS OFF. This table is data only: the leg reads it ONLY when the runtime flag
-# `autopilot_speed_physical_bound` (env AUTOPILOT_SPEED_PHYSICAL_BOUND, default off) is on,
-# and the operator has not yet reviewed these numbers. AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS,
-# when set, still overrides the whole table with one explicit number.
-#
-# Unknown model (not in `models`) -> NO bound (fail-open), logged. Never a guessed number.
-#
-# `roofline_tps` is the registry's measured single-stream decode throughput for the role's
-# production-optimal recipe (server_mode throughput; includes the role's speculative recipe,
-# so it is a measured achieved decode rate, not the pure bytes/bandwidth model). Source:
-# orchestration/derived/stack_priors.yaml roles.<role>.priors.throughput_tps, from the
-# registry performance block `optimized_tps` (dates below). The separate bytes/bandwidth
-# CPU roofline (handoffs/active/cpu-decode-roofline-program.md: 4.16 GB/token -> 9.3 ms,
-# 107 t/s at 446.8 GB/s, computed not measured) exists only for the research Flash-Next
-# artifact and is not a per-served-model figure; it is NOT used here.
-#
-# `slots` is the served -np (stack_priors roles.<role>.serving.slots). EvalTower caps eval
-# fan-out at topology max_safe_concurrency (<=4), so slots is the upper bound of the eval's
-# concurrent streams; the gate uses min(result.eval_concurrency, slots) for a single-model eval.
+# Unknown model -> NO bound (fail-open), logged. Never a guessed number.
 
 schema: epyc.autopilot_speed_ceilings
 version: 1
 computed_on: '2026-11-19'
-margin: 0.10
+margin: 0.1
 bound_enabled_default: false
 formula: roofline_tps * slots * (1 + margin)
-
+tpot_floor_formula: 1000.0 / (peak_single_slot_tps * (1 + margin))
+ttft_floor_formula: 1000.0 * ref_prompt_tokens / (peak_pp_tps * (1 + margin))
+c27r5_sync_metadata:
+  sync_mode: additive
+  champion: C27-r5
+  manifest_commit: 857d70ad1
+  llama_version: 10855
+  era: E22-cpu-membw-ddr5-5600-20261129
+  synced_on: '2026-12-01'
+  ref_prompt_tokens: 1024
+  source_manifest: /workspace/docs/reference/kernel-manifests/serving-configs/C27-r5.serving-config.json
+  compatibility_note: Preserves models.*.roofline_tps/slots/ceiling_tps pinned to
+    stack_priors.yaml by tests/unit/test_ap72_speed_ceiling_table.py; adds ttft_floor_ms,
+    tpot_floor_ms, C27-r5 provenance, and full 8-model C27-r5/E22 table under c27r5_models.
 models:
   qwen3.8-27b-q8_0:
     roofline_tps: 47.79
-    roofline_source: "stack_priors.yaml roles.architect_critic.priors.throughput_tps = registry optimized_tps (server_mode throughput, 2026-08-22, production-optimal row; DFlash2 spec recipe)"
+    roofline_source: stack_priors.yaml roles.architect_critic.priors.throughput_tps
+      = registry optimized_tps (server_mode throughput, 2026-08-22, production-optimal
+      row; DFlash2 spec recipe)
     slots: 4
-    slots_source: "stack_priors.yaml roles.architect_critic.serving.slots"
-    ceiling_tps: 210.276   # 47.79 * 4 * 1.10
-    roles: [architect_critic, coder_escalation, ingest_long_context]
+    slots_source: stack_priors.yaml roles.architect_critic.serving.slots
+    ceiling_tps: 210.276
+    roles:
+    - architect_critic
+    - coder_escalation
+    - ingest_long_context
+    peak_single_slot_tps: 156.183
+    peak_pp_tps: 972.103743
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 5.820678
+    ttft_floor_ms: 957.623194
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-MI210-CHAMPION-GATE.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/C27-27B-21KNOB-PEAK-MI210.json
+    c27r5_roofline_tps: 63.89
+    c27r5_slots: 4
+    c27r5_ceiling_tps: 281.116
+    c27r5_status: verified
   qwen3.6-35b-a3b-mtp-q8_0:
     roofline_tps: 40.22
-    roofline_source: "stack_priors.yaml roles.frontdoor.priors.throughput_tps = registry optimized_tps (server_mode throughput, 2026-05-04; draft-mtp recipe)"
+    roofline_source: stack_priors.yaml roles.frontdoor.priors.throughput_tps = registry
+      optimized_tps (server_mode throughput, 2026-05-04; draft-mtp recipe)
     slots: 4
-    slots_source: "stack_priors.yaml roles.frontdoor.serving.slots"
-    ceiling_tps: 176.968   # 40.22 * 4 * 1.10
-    roles: [frontdoor, worker, worker_general, worker_explore, worker_math, worker_summarize, toolrunner]
+    slots_source: stack_priors.yaml roles.frontdoor.serving.slots
+    ceiling_tps: 176.968
+    roles:
+    - frontdoor
+    - worker
+    - worker_general
+    - worker_explore
+    - worker_math
+    - worker_summarize
+    - toolrunner
+    peak_single_slot_tps: 150.37
+    peak_pp_tps: 2552.8
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 6.045693
+    ttft_floor_ms: 364.661975
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/POST1129-CPU-SPECDEC-RECAL-48T-NODES23.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/C24-A3B-MMID-COMPACT-LIVE-MI210.json
+    c27r5_roofline_tps: 52.226438
+    c27r5_slots: 4
+    c27r5_ceiling_tps: 229.796327
+    c27r5_status: verified
   qwen3.8-flash-next-ud-iq4_xs:
     roofline_tps: 52.7
-    roofline_source: "stack_priors.yaml roles.architect_general.priors.throughput_tps = registry optimized_tps (server_mode throughput, 2026-09-14; draft-mtp recipe)"
+    roofline_source: stack_priors.yaml roles.architect_general.priors.throughput_tps
+      = registry optimized_tps (server_mode throughput, 2026-09-14; draft-mtp recipe)
     slots: 1
-    slots_source: "stack_priors.yaml roles.architect_general.serving.slots"
-    ceiling_tps: 57.97   # 52.7 * 1 * 1.10
-    roles: [architect_general]
+    slots_source: stack_priors.yaml roles.architect_general.serving.slots
+    ceiling_tps: 57.97
+    roles:
+    - architect_general
+    peak_single_slot_tps: 83.877
+    peak_pp_tps: 1136.386
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 10.838381
+    ttft_floor_ms: 819.183878
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-MI210-CHAMPION-GATE.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/Q38FN-HYBRID-MI210-LONGCTX-D32K.json
+    c27r5_roofline_tps: 83.877
+    c27r5_slots: 1
+    c27r5_ceiling_tps: 92.2647
+    c27r5_status: verified
   qwen3-vl-30b-a3b-q4_k_m:
     roofline_tps: 112.2
-    roofline_source: "stack_priors.yaml roles.vision_escalation.priors.throughput_tps = registry optimized_tps (server_mode throughput, 2026-07-31; baseline recipe)"
+    roofline_source: stack_priors.yaml roles.vision_escalation.priors.throughput_tps
+      = registry optimized_tps (server_mode throughput, 2026-07-31; baseline recipe)
     slots: 1
-    slots_source: "stack_priors.yaml roles.vision_escalation.serving.slots"
-    ceiling_tps: 123.42   # 112.2 * 1 * 1.10
-    roles: [vision_escalation, worker_vision]
-
-# Aliases the eval's routing_distribution uses that are not a single descriptor role.
-# `architect` is served by either architect model, so an eval that routes to it is bounded
-# by the SUM of both models' ceilings (an upper bound; never tighter than the truth).
+    slots_source: stack_priors.yaml roles.vision_escalation.serving.slots
+    ceiling_tps: 123.42
+    roles:
+    - vision_escalation
+    - worker_vision
+    peak_single_slot_tps: 112.2
+    peak_pp_tps: 1356.95
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 8.102415
+    ttft_floor_ms: 686.030503
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: orchestration/model_descriptors.yaml; repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-CPU24T-E22-SERVED-NODE1.json
+    c27r5_roofline_tps: 112.2
+    c27r5_slots: 1
+    c27r5_ceiling_tps: 123.42
+    c27r5_status: mi210_carried_from_v8_cpu24t_verified_c27r5
+c27r5_models:
+  qwen3.8-27b-q8_0:
+    display_name: Qwen3.8-27B-Q8_0
+    server_mode: architect_critic
+    roofline_tps: 63.89
+    roofline_source: C27-R5-MI210-CHAMPION-GATE.json stage3_27b_served.np1_df2.med_tg_tps
+      (ROCm0 MI210 DFlash2)
+    slots: 4
+    slots_source: C27-r5.serving-config.json servers[architect_critic].optimal.config.n_parallel
+    ceiling_tps: 281.116
+    peak_single_slot_tps: 156.183
+    peak_pp_tps: 972.103743
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 5.820678
+    ttft_floor_ms: 957.623194
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-MI210-CHAMPION-GATE.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/C27-27B-21KNOB-PEAK-MI210.json
+    c27r5_status: verified
+    roles:
+    - architect_critic
+    - coder_escalation
+    - ingest_long_context
+  qwen3.6-35b-a3b-mtp-q8_0:
+    display_name: Qwen3.6-35B-A3B-MTP-Q8_0
+    server_mode: coder_moe_35b_a3b
+    roofline_tps: 52.226438
+    roofline_source: POST1129-CPU-SPECDEC-RECAL-48T-NODES23.json mtp_D3_p00 (E22 48T
+      CPU)
+    slots: 4
+    slots_source: C27-r5.serving-config.json servers[coder_moe_35b_a3b].recommended_topology
+      (4x24T quarters)
+    ceiling_tps: 229.796327
+    peak_single_slot_tps: 150.37
+    peak_pp_tps: 2552.8
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 6.045693
+    ttft_floor_ms: 364.661975
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/POST1129-CPU-SPECDEC-RECAL-48T-NODES23.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/C24-A3B-MMID-COMPACT-LIVE-MI210.json
+    c27r5_status: verified
+    roles:
+    - frontdoor
+    - worker
+    - worker_general
+    - worker_explore
+    - worker_math
+    - worker_summarize
+    - toolrunner
+    mi210_mtp_d1k_tps: 150.37
+    cpu_e22_48t_mtp_d5_med_tps: 51.299943
+  qwen3.8-flash-next-ud-iq4_xs:
+    display_name: Qwen3.8-Flash-Next-UD-IQ4_XS
+    server_mode: architect_general_hybrid
+    roofline_tps: 83.877
+    roofline_source: Q38FN-HYBRID-MI210-LONGCTX-D32K.json mtp_d3_depths.d1k.tg_tps
+      (ROCm0+16T hybrid)
+    slots: 1
+    slots_source: C27-r5.serving-config.json servers[architect_general_hybrid] single
+      served port :8074
+    ceiling_tps: 92.2647
+    peak_single_slot_tps: 83.877
+    peak_pp_tps: 1136.386
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 10.838381
+    ttft_floor_ms: 819.183878
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-MI210-CHAMPION-GATE.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/Q38FN-HYBRID-MI210-LONGCTX-D32K.json
+    c27r5_status: verified
+    roles:
+    - architect_general
+    c27r5_d1k_60kctx_tps: 52.48343
+    c27r4_np4_sum_slot_d1k_tps: 109.34
+  qwen3-vl-30b-a3b-q4_k_m:
+    display_name: Qwen3-VL-30B-A3B-Q4_K_M
+    server_mode: worker_vision
+    roofline_tps: 112.2
+    roofline_source: model_descriptors.yaml qwen3-vl-30b-a3b-q4_k_m MI210 (2026-07-31
+      carried; CPU24T C27-r5 verified)
+    slots: 1
+    slots_source: orchestration/derived/stack_priors.yaml roles.vision_escalation.serving.slots
+    ceiling_tps: 123.42
+    peak_single_slot_tps: 112.2
+    peak_pp_tps: 1356.95
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 8.102415
+    ttft_floor_ms: 686.030503
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: orchestration/model_descriptors.yaml; repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-CPU24T-E22-SERVED-NODE1.json
+    c27r5_status: mi210_carried_from_v8_cpu24t_verified_c27r5
+    roles:
+    - vision_escalation
+    - worker_vision
+    c27r5_cpu24t_e22_tg_tps: 41.722927
+    c27r5_cpu24t_e22_pp_tps: 564.877884
+  inkling-2-mini-gsq-rco-iq3_s:
+    display_name: Inkling-2-Mini-GSQ-RCO-IQ3_S
+    server_mode: inkling2_mini
+    roofline_tps: 88.75
+    roofline_source: C27-R5-MI210-CHAMPION-GATE.json stage4_ink2_served.np1_dspark.med_tg_tps
+      (ROCm0 MI210 DSpark)
+    slots: 4
+    slots_source: C27-r5.serving-config.json servers[inkling2_mini] 4-slot DSpark
+      serving tier
+    ceiling_tps: 390.5
+    peak_single_slot_tps: 112.183
+    peak_pp_tps: 1178.089814
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 8.103642
+    ttft_floor_ms: 790.185162
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/C27-R5-MI210-CHAMPION-GATE.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/INK2-MI210-V3-SUSTAINED-1700MHZ.json
+    c27r5_status: verified
+    roles:
+    - inkling2_mini
+  deepseek-v4.1-flash-mxfp4:
+    display_name: DeepSeek-V4.1-Flash-MXFP4
+    server_mode: deepseek_v4_1_flash_hybrid
+    roofline_tps: 25.617963
+    roofline_source: c26_step35g_lid_recheck_ds41f.json ds41f_lid_nc37_dsp_n4_batch
+      d1k tg (ROCm0+96T hybrid)
+    slots: 4
+    slots_source: C27-r5.serving-config.json servers[deepseek_v4_1_flash_hybrid].optimal.config.multi_slot_np4_profile.n_parallel
+    ceiling_tps: 112.719037
+    peak_single_slot_tps: 25.617963
+    peak_pp_tps: 202.929018
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 35.486464
+    ttft_floor_ms: 4587.363109
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/c26_step35g_lid_recheck_ds41f.json;
+      repos/epyc-inference-research/data/c26-campaign-20261130/c26_ds41f_post1129_recheck_59536262b_mmap.json
+    c27r5_status: verified
+    roles:
+    - deepseek_v4_1_flash_hybrid
+    pure_cpu_96t_http_mmap_np16_tps: 84.3
+  elephant-1:
+    display_name: elephant-1
+    server_mode: routing_decider_domain_cpu
+    roofline_tps: 0.829671
+    roofline_source: 1000 / 1205.298 ms p50/ticket on 48T CPU (repos/epyc-inference-research/data/c26-campaign-20261130/elephant1_euler_sweep_summary.json)
+    slots: 1
+    slots_source: C27-r5.serving-config.json servers[routing_decider_domain_cpu] single
+      CPU sidecar instance
+    ceiling_tps: 0.912638
+    peak_single_slot_tps: 0.829671
+    peak_pp_tps: 849.582755
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 1095.724581
+    ttft_floor_ms: 1095.725031
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/elephant1_euler_sweep_summary.json
+    c27r5_status: verified
+    roles:
+    - routing_decider_domain
+    - routing_decider_domain_cpu
+    cpu_48t_p50_ms: 1205.297534
+    latency_unit: single_pass_ticket
+  knowline-4b:
+    display_name: KnowLine-4B
+    server_mode: routing_decider_priority_cpu
+    roofline_tps: 1.239975
+    roofline_source: 1000 / 806.468 ms p50/ticket on 48T CPU (repos/epyc-inference-research/data/c26-campaign-20261130/knowline4b_euler_sweep_summary.json)
+    slots: 1
+    slots_source: C27-r5.serving-config.json servers[routing_decider_priority_cpu]
+      single CPU sidecar instance
+    ceiling_tps: 1.363973
+    peak_single_slot_tps: 1.239975
+    peak_pp_tps: 1269.734305
+    ref_prompt_tokens: 1024
+    tpot_floor_ms: 733.152611
+    ttft_floor_ms: 733.152666
+    manifest_commit: 857d70ad1
+    llama_version: 10855
+    era: E22-cpu-membw-ddr5-5600-20261129
+    source_artifact: repos/epyc-inference-research/data/c26-campaign-20261130/knowline4b_euler_sweep_summary.json
+    c27r5_status: verified
+    roles:
+    - routing_decider_priority
+    - routing_decider_priority_cpu
+    cpu_48t_p50_ms: 806.467933
+    latency_unit: single_pass_ticket
 role_aliases:
-  architect: [qwen3.8-27b-q8_0, qwen3.8-flash-next-ud-iq4_xs]
+  architect:
+  - qwen3.8-27b-q8_0
+  - qwen3.8-flash-next-ud-iq4_xs
