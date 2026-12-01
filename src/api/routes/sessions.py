@@ -441,6 +441,50 @@ async def archive_session(
 
 
 # =========================================================================
+# Conversation Turns & Summary-Refresh (CS-15 / CS-25)
+# =========================================================================
+
+
+@router.get("/sessions/{session_id}/messages")
+async def get_session_messages(
+    session_id: str,
+    limit: int = Query(50, ge=1, le=200, description="Maximum conversation turns to return"),
+    after_turn_id: str | None = Query(None, description="Return turns strictly after this turn_id"),
+    store: SQLiteSessionStore = Depends(dep_session_store),
+) -> dict[str, Any]:
+    """Read persisted session-keyed conversation turns in chronological order."""
+    if not store.get_session(session_id):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    turns = store.get_conversation_turns(
+        session_id, limit=limit, after_turn_id=after_turn_id
+    )
+    return {
+        "session_id": session_id,
+        "count": len(turns),
+        "turns": [turn.to_dict() for turn in turns],
+    }
+
+
+@router.post("/sessions/{session_id}/summary/refresh")
+async def refresh_session_summary(
+    session_id: str,
+    max_chars: int = Query(1200, ge=32, le=16000, description="Maximum compact summary length"),
+    keep_recent_turns: int = Query(4, ge=0, le=200, description="Recent verbatim turns to retain"),
+    store: SQLiteSessionStore = Depends(dep_session_store),
+) -> dict[str, Any]:
+    """Refresh and return compact deterministic semantic state for CS-25 context trimming."""
+    if not store.get_session(session_id):
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    with _lease_conflict_as_409():
+        semantic_state = store.refresh_conversation_summary(
+            session_id,
+            max_chars=max_chars,
+            keep_recent_turns=keep_recent_turns,
+        )
+    return semantic_state.to_dict()
+
+
+# =========================================================================
 # Permissions (kept in-memory, not persisted)
 # =========================================================================
 

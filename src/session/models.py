@@ -65,6 +65,22 @@ class SessionMessage:
     display: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
+    metadata: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for API/state export."""
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "turn_id": self.turn_id,
+            "role": self.role,
+            "text": self.text,
+            "spoken_text": self.spoken_text,
+            "display": self.display,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "metadata": self.metadata,
+        }
 
 
 @dataclass
@@ -75,6 +91,58 @@ class SessionConversationSummary:
     through_message_id: int
     summary: str
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ConversationRetentionReport:
+    """Deterministic pruning report returned by conversation retention enforcement."""
+
+    session_id: str | None
+    pruned_expired: int
+    pruned_excess: int
+    pruned_total: int
+    sessions_affected: int
+    remaining_turns: int
+    skipped_leased_sessions: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for diagnostics and API responses."""
+        return {
+            "session_id": self.session_id,
+            "pruned_expired": self.pruned_expired,
+            "pruned_excess": self.pruned_excess,
+            "pruned_total": self.pruned_total,
+            "sessions_affected": self.sessions_affected,
+            "remaining_turns": self.remaining_turns,
+            "skipped_leased_sessions": self.skipped_leased_sessions,
+        }
+
+
+@dataclass
+class ConversationSemanticState:
+    """Compact deterministic semantic state for interlocutor context trim (CS-15 / CS-25)."""
+
+    session_id: str
+    turn_count: int
+    retained_turn_ids: list[str]
+    compact_summary: str
+    recent_turns: list[SessionMessage]
+    last_turn_id: str | None
+    refreshed_at: datetime
+    through_message_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for API responses and CS-25 context-trim handoff."""
+        return {
+            "session_id": self.session_id,
+            "turn_count": self.turn_count,
+            "retained_turn_ids": list(self.retained_turn_ids),
+            "compact_summary": self.compact_summary,
+            "recent_turns": [turn.to_dict() for turn in self.recent_turns],
+            "last_turn_id": self.last_turn_id,
+            "through_message_id": self.through_message_id,
+            "refreshed_at": self.refreshed_at.isoformat(),
+        }
 
 
 @dataclass

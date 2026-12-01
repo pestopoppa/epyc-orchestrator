@@ -11,6 +11,8 @@ from contextlib import aclosing
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import json
 import logging
+import math
+import os
 import re
 import threading
 import time
@@ -23,7 +25,9 @@ from typing import Any, AsyncGenerator
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from src.api.dependencies import dep_app_state
+from src.api.dependencies import dep_app_state, dep_session_store
+from src.env_parsing import env_bool
+from src.security.control_tokens import neutralise_control_tokens
 from src.api.models import (
     OpenAIChatRequest,
     OpenAIChatResponse,
@@ -653,6 +657,72 @@ def _resolve_subagent_link(
         headers=http_request.headers,
         observe=observe,
     )
+
+
+# ── CS-15: opt-in /v1 session-keyed conversation store ───────────────────────
+_V1_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+/=-]*$")
+
+
+def _v1_session_store_enabled() -> bool:
+    """Gate /v1 x_session_id persistence behind ORCHESTRATOR_V1_SESSION_STORE (default OFF)."""
+    return env_bool("ORCHESTRATOR_V1_SESSION_STORE", False)
+
+
+def _v1_session_retention_policy() -> tuple[int | None, float | None]:
+    """Read optional /v1 conversation retention overrides from environment."""
+    max_turns: int | None = None
+    raw_turns = os.environ.get("ORCHESTRATOR_V1_SESSION_MAX_TURNS")
+    if raw_turns is not None and raw_turns.strip():
+        try:
+            parsed_turns = int(raw_turns.strip())
+            if parsed_turns > 0:
+                max_turns = parsed_turns
+        except ValueError:
+            logger.warning("Invalid ORCHESTRATOR_V1_SESSION_MAX_TURNS=%r", raw_turns)
+
+    max_age_days: float | None = None
+    raw_age = os.environ.get("ORCHESTRATOR_V1_SESSION_MAX_AGE_DAYS")
+    if raw_age is not None and raw_age.strip():
+        try:
+            parsed_age = float(raw_age.strip())
+            if math.isfinite(parsed_age) and parsed_age >= 0.0:
+                max_age_days = parsed_age
+        except ValueError:
+            logger.warning("Invalid ORCHESTRATOR_V1_SESSION_MAX_AGE_DAYS=%r", raw_age)
+
+    return max_turns, max_age_days
+
+
+def _resolve_v1_session_store_id(
+    request: OpenAIChatRequest, http_request: Request
+) -> str | None:
+    """Resolve and validate x_session_id (body or X-Session-Id header) when opt-in store is ON."""
+    body_sid = request.x_session_id
+    header_sid = http_request.headers.get("x-session-id")
+    if header_sid is not None:
+        if (
+            not header_sid.strip()
+            or len(header_sid) > 128
+            or not _V1_SESSION_ID_RE.match(header_sid)
+        ):
+            raise HTTPException(status_code=422, detail="invalid x-session-id header")
+    if body_sid is not None and header_sid is not None and body_sid != header_sid:
+        raise HTTPException(
+            status_code=400, detail="x_session_id does not match x-session-id header"
+        )
+    return body_sid or header_sid
+
+
+def _resolve_v1_session_store(state: AppState, http_request: Request) -> Any:
+    """Lazily obtain SQLiteSessionStore, honoring FastAPI dependency overrides."""
+    app_obj = http_request.scope.get("app")
+    if app_obj is not None:
+        override = getattr(app_obj, "dependency_overrides", {}).get(dep_session_store)
+        if override is not None:
+            return override()
+    if getattr(state, "session_store", None) is not None:
+        return state.session_store
+    return dep_session_store()
 
 
 # ── HS-4 P0.1: client-executed tool mode ─────────────────────────────────────
@@ -1562,6 +1632,123 @@ async def openai_chat_completions(
         if primitives is not None:
             primitives.bind_request_usage(chat_id)
 
+    # CS-15: opt-in /v1 session-keyed conversation store (ORCHESTRATOR_V1_SESSION_STORE=1).
+    # Default OFF: zero store lookups, zero SQLite writes, 100% byte-identical parity.
+    v1_store: Any = None
+    v1_session_id: str | None = None
+    v1_lease_guard: Any = None
+    v1_fencing_token: int | None = None
+    v1_lease_released = False
+    v1_ret_turns: int | None = None
+    v1_ret_age: float | None = None
+
+    async def _release_v1_lease() -> None:
+        nonlocal v1_lease_released
+        if v1_lease_guard is not None and not v1_lease_released:
+            v1_lease_released = True
+            await v1_lease_guard.__aexit__(None, None, None)
+
+    def _persist_v1_assistant_turn(text: str, *, finish: str) -> None:
+        if v1_store is None or v1_session_id is None:
+            return
+        v1_store.append_conversation_turn(
+            v1_session_id,
+            "assistant",
+            text,
+            turn_id=chat_id,
+            metadata={
+                "route": "/v1/chat/completions",
+                "model": request.model,
+                "role": _role_name(role),
+                "finish_reason": finish,
+            },
+            fencing_token=v1_fencing_token,
+            auto_create_session=True,
+            max_turns_per_session=v1_ret_turns,
+            max_age_days=v1_ret_age,
+        )
+
+    if _v1_session_store_enabled():
+        v1_session_id = _resolve_v1_session_store_id(request, http_request)
+        if v1_session_id is not None:
+            v1_store = _resolve_v1_session_store(state, http_request)
+            v1_ret_turns, v1_ret_age = _v1_session_retention_policy()
+            leases_mgr = getattr(v1_store, "leases", None)
+            if leases_mgr is not None:
+                from src.session.lease import HeldSessionLease
+
+                v1_lease_guard = HeldSessionLease(
+                    leases_mgr, v1_session_id, wait_s=0.0, label="v1-chat"
+                )
+                await v1_lease_guard.__aenter__()
+                if v1_lease_guard.error or v1_lease_guard.lease is None:
+                    v1_lease_released = True
+                    if v1_lease_guard.error and v1_lease_guard.error.startswith(
+                        "held_by_other_owner:"
+                    ):
+                        raise HTTPException(status_code=409, detail="session is already in use")
+                    raise HTTPException(status_code=503, detail="session lease is unavailable")
+                v1_fencing_token = v1_lease_guard.token
+            try:
+                v1_store.ensure_session(v1_session_id, project="v1")
+                if not history_messages:
+                    prior_summary = v1_store.get_conversation_summary(v1_session_id)
+                    prior_turns = v1_store.get_conversation_turns(v1_session_id, limit=200)
+                    prior_tail = [
+                        msg
+                        for msg in prior_turns
+                        if prior_summary is None or msg.id > prior_summary.through_message_id
+                    ]
+                    if prior_summary is not None or prior_tail:
+                        recalled_parts: list[str] = []
+                        if prior_summary is not None and prior_summary.summary:
+                            recalled_parts.append(
+                                "Conversation summary:\n"
+                                + neutralise_control_tokens(prior_summary.summary)
+                            )
+                        for msg in prior_tail:
+                            recalled_parts.append(
+                                f"{msg.role.capitalize()}: "
+                                + neutralise_control_tokens(msg.text)
+                            )
+                        context_parts = recalled_parts + context_parts
+                        context = "\n\n".join(context_parts) if context_parts else None
+                        if client_mode:
+                            recalled_client_msgs: list[dict[str, Any]] = []
+                            if prior_summary is not None and prior_summary.summary:
+                                recalled_client_msgs.append(
+                                    {
+                                        "role": "system",
+                                        "content": (
+                                            "Conversation summary:\n"
+                                            + neutralise_control_tokens(prior_summary.summary)
+                                        ),
+                                    }
+                                )
+                            for msg in prior_tail:
+                                recalled_client_msgs.append(
+                                    {"role": msg.role, "content": msg.text}
+                                )
+                            client_messages = recalled_client_msgs + client_messages
+                v1_store.append_conversation_turn(
+                    v1_session_id,
+                    "user",
+                    prompt,
+                    turn_id=chat_id,
+                    metadata={
+                        "route": "/v1/chat/completions",
+                        "model": request.model,
+                        "role": _role_name(role),
+                    },
+                    fencing_token=v1_fencing_token,
+                    auto_create_session=True,
+                    max_turns_per_session=v1_ret_turns,
+                    max_age_days=v1_ret_age,
+                )
+            except BaseException:
+                await _release_v1_lease()
+                raise
+
     if request.stream:
         # Streaming mode with real orchestration
         @closes_lanes
@@ -1607,7 +1794,7 @@ async def openai_chat_completions(
                 def invoke(sink):
                     with primitives.request_context(
                         cancel_check=cancel_event.is_set,
-                        session_id=request.x_session_id,
+                        session_id=request.x_session_id or v1_session_id,
                     ):
                         return call(sink)
 
@@ -2051,6 +2238,7 @@ async def openai_chat_completions(
             escalation_receipt = record_escalation(
                 escalation_plan, chat_id=chat_id, request_keys=request_keys, primitives=primitives,
             )
+            _persist_v1_assistant_turn(response_text, finish=finish_reason)
             # Final chunk with finish_reason
             final_chunk = {
                 "id": chat_id,
@@ -2114,7 +2302,10 @@ async def openai_chat_completions(
             try:
                 await stream.aclose()
             finally:
-                _clear_request_trace_keys(primitives, request_keys)
+                try:
+                    _clear_request_trace_keys(primitives, request_keys)
+                finally:
+                    await _release_v1_lease()
             raise
         if first is not None and first.startswith("data: "):
             event = json.loads(first[6:])
@@ -2125,7 +2316,10 @@ async def openai_chat_completions(
                 try:
                     await stream.aclose()
                 finally:
-                    _clear_request_trace_keys(primitives, request_keys)
+                    try:
+                        _clear_request_trace_keys(primitives, request_keys)
+                    finally:
+                        await _release_v1_lease()
                 return JSONResponse(
                     status_code=503,
                     content={"error": error, "detail": error["message"]},
@@ -2142,7 +2336,10 @@ async def openai_chat_completions(
                 try:
                     await stream.aclose()
                 finally:
-                    _clear_request_trace_keys(primitives, request_keys)
+                    try:
+                        _clear_request_trace_keys(primitives, request_keys)
+                    finally:
+                        await _release_v1_lease()
 
         return StreamingResponse(
             replay_stream(),
@@ -2161,181 +2358,186 @@ async def openai_chat_completions(
         client_usage: OpenAIUsage | None = None
         response_reasoning: str | None = None
 
-        if not use_real_mode:
-            # Mock mode fallback
-            response_text = f"[MOCK] Processed via {role}: {prompt[:100]}..."
-            repl_for_metadata = None
-        else:
-            # Real orchestration
-            repl_for_metadata = None
-            try:
-                if primitives is None:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="LLM primitives not initialized — check server_urls config",
-                    )
-
-                combined_context = _combined_prompt_with_context(prompt, context)
-                repl_final_answered = False
-
-                if client_mode:
-                    response_text, client_tool_calls, finish_reason, client_usage = (
-                        _run_client_tool_completion(
-                            primitives, request, client_messages,
-                            role=role, sampling_kwargs=sampling_kwargs,
-                        )
-                    )
-                elif prompt_parts.image_base64:
-                    response_text = await _run_openai_vision_completion(
-                        prompt=prompt,
-                        context=context,
-                        image_base64=prompt_parts.image_base64,
-                        role=role,
-                        primitives=primitives,
-                        state=state,
-                        task_id=chat_id,
-                    )
-                elif disable_repl:
-                    # Direct LLM call — no REPL, no code execution.
-                    # /chat's direct-stage prompt contract (_direct_call_prompt).
-                    response_text = primitives.llm_call(
-                        _direct_call_prompt(
-                            combined_context, role, getattr(state, "registry", None),
-                        ),
-                        role=role,
-                        n_tokens=request.max_tokens,
-                        skip_suffix=True,
-                        **sampling_kwargs,
-                    )
-                    # llm_call does not raise on backend failure — it returns an
-                    # in-band "[ERROR: ...]" at start-of-answer (LLMPrimitives
-                    # fail-open contract). Without this, that string reached the
-                    # client as assistant content with HTTP 200 (HS-OD-2).
-                    _raise_admission_denied_text(response_text)
-                    inband_error = inband_error_text(response_text)
-                    if inband_error is not None:
+        try:
+            if not use_real_mode:
+                # Mock mode fallback
+                response_text = f"[MOCK] Processed via {role}: {prompt[:100]}..."
+                repl_for_metadata = None
+            else:
+                # Real orchestration
+                repl_for_metadata = None
+                try:
+                    if primitives is None:
                         raise HTTPException(
-                            status_code=502,
-                            detail=f"Backend failed: {inband_error}",
-                        )
-                    response_reasoning, response_text = _split_leading_reasoning(
-                        response_text
-                    )
-                    if response_reasoning is None:
-                        # RI-23: chat lane — the server already split it off.
-                        response_reasoning = _last_call_reasoning(primitives)
-                else:
-                    repl = REPLEnvironment(
-                        context=combined_context,
-                        llm_primitives=primitives,
-                        tool_registry=state.tool_registry,
-                        script_registry=state.script_registry,
-                        role=role,
-                        **_repl_memrl_kwargs(state),
-                    )
-                    repl_for_metadata = repl
-
-                    max_turns = request.max_tokens // 500 if request.max_tokens else 3
-                    max_turns = min(max(max_turns, 1), 5)
-
-                    response_text = ""
-                    for turn in range(max_turns):
-                        repl_state = repl.get_state()
-                        root_prompt = build_root_lm_prompt(
-                            state=repl_state,
-                            original_prompt=prompt,
-                            last_output="",
-                            last_error="",
-                            turn=turn,
+                            status_code=503,
+                            detail="LLM primitives not initialized — check server_urls config",
                         )
 
-                        code = primitives.llm_call(
-                            root_prompt,
+                    combined_context = _combined_prompt_with_context(prompt, context)
+                    repl_final_answered = False
+
+                    if client_mode:
+                        response_text, client_tool_calls, finish_reason, client_usage = (
+                            _run_client_tool_completion(
+                                primitives, request, client_messages,
+                                role=role, sampling_kwargs=sampling_kwargs,
+                            )
+                        )
+                    elif prompt_parts.image_base64:
+                        response_text = await _run_openai_vision_completion(
+                            prompt=prompt,
+                            context=context,
+                            image_base64=prompt_parts.image_base64,
                             role=role,
-                            n_tokens=1024,
+                            primitives=primitives,
+                            state=state,
+                            task_id=chat_id,
+                        )
+                    elif disable_repl:
+                        # Direct LLM call — no REPL, no code execution.
+                        # /chat's direct-stage prompt contract (_direct_call_prompt).
+                        response_text = primitives.llm_call(
+                            _direct_call_prompt(
+                                combined_context, role, getattr(state, "registry", None),
+                            ),
+                            role=role,
+                            n_tokens=request.max_tokens,
+                            skip_suffix=True,
                             **sampling_kwargs,
                         )
-                        _raise_admission_denied_text(code)
-                        turn_reasoning = _last_call_reasoning(primitives)
-                        # Same in-band guard as the direct path: an "[ERROR: ...]"
-                        # generation is a backend failure, not code to auto-wrap
-                        # and execute as the model's final answer.
-                        inband_error = inband_error_text(code)
+                        # llm_call does not raise on backend failure — it returns an
+                        # in-band "[ERROR: ...]" at start-of-answer (LLMPrimitives
+                        # fail-open contract). Without this, that string reached the
+                        # client as assistant content with HTTP 200 (HS-OD-2).
+                        _raise_admission_denied_text(response_text)
+                        inband_error = inband_error_text(response_text)
                         if inband_error is not None:
                             raise HTTPException(
                                 status_code=502,
                                 detail=f"Backend failed: {inband_error}",
                             )
-                        code = extract_code_from_response(code)
-                        code = auto_wrap_final(code)
+                        response_reasoning, response_text = _split_leading_reasoning(
+                            response_text
+                        )
+                        if response_reasoning is None:
+                            # RI-23: chat lane — the server already split it off.
+                            response_reasoning = _last_call_reasoning(primitives)
+                    else:
+                        repl = REPLEnvironment(
+                            context=combined_context,
+                            llm_primitives=primitives,
+                            tool_registry=state.tool_registry,
+                            script_registry=state.script_registry,
+                            role=role,
+                            **_repl_memrl_kwargs(state),
+                        )
+                        repl_for_metadata = repl
 
-                        result = _execute_repl_turn(repl, code)
+                        max_turns = request.max_tokens // 500 if request.max_tokens else 3
+                        max_turns = min(max(max_turns, 1), 5)
 
-                        if result.is_final:
-                            response_text = result.final_answer or ""
-                            # RI-23: the reasoning of the turn that answered.
-                            response_reasoning = turn_reasoning
-                            repl_final_answered = True
-                            break
-                        elif result.output:
-                            response_text = result.output
+                        response_text = ""
+                        for turn in range(max_turns):
+                            repl_state = repl.get_state()
+                            root_prompt = build_root_lm_prompt(
+                                state=repl_state,
+                                original_prompt=prompt,
+                                last_output="",
+                                last_error="",
+                                turn=turn,
+                            )
 
-                # TE-1: /chat's post-answer escalation hooks (flag v1_escalation).
-                if escalation_plan is not None and escalation_plan.enabled:
-                    escalated_text = await _escalate_v1_answer(
-                        escalation_plan,
-                        _escalation_stage(
-                            client_mode=client_mode,
-                            client_tool_calls=client_tool_calls,
-                            image_input=bool(prompt_parts.image_base64),
-                            disable_repl=disable_repl,
-                            repl_final_answered=repl_final_answered,
-                        ),
-                        answer=response_text,
-                        question=prompt,
-                        direct_prompt=combined_context,
-                        primitives=primitives,
-                        state=state,
-                        chat_id=chat_id,
-                    )
-                    if escalated_text != response_text:
-                        response_text = escalated_text
-                        response_reasoning = None  # belonged to the replaced answer
-                        finish_reason = "stop"
-                    client_usage = _escalated_client_usage(client_usage, escalation_plan)
+                            code = primitives.llm_call(
+                                root_prompt,
+                                role=role,
+                                n_tokens=1024,
+                                **sampling_kwargs,
+                            )
+                            _raise_admission_denied_text(code)
+                            turn_reasoning = _last_call_reasoning(primitives)
+                            # Same in-band guard as the direct path: an "[ERROR: ...]"
+                            # generation is a backend failure, not code to auto-wrap
+                            # and execute as the model's final answer.
+                            inband_error = inband_error_text(code)
+                            if inband_error is not None:
+                                raise HTTPException(
+                                    status_code=502,
+                                    detail=f"Backend failed: {inband_error}",
+                                )
+                            code = extract_code_from_response(code)
+                            code = auto_wrap_final(code)
 
-                total_tokens = primitives.total_tokens_generated
+                            result = _execute_repl_turn(repl, code)
 
-            except HTTPException:
-                # Already carries its own status — including the 503 raised a few
-                # lines above for uninitialised primitives, which the old blanket
-                # `except Exception` swallowed into a 200.
-                raise
-            except AdmissionDenied as e:
-                raise HTTPException(
-                    status_code=503, detail=str(e),
-                    headers={"Retry-After": "5", "retry-after-ms": "5000"},
-                ) from e
-            except ContextOverflowError:
-                # Dedicated app-level handler: 413 (too large for the role) or
-                # 503 + Retry-After (shared KV pool stayed exhausted).
-                raise
-            except ContentionDenied:
-                # Has a dedicated app-level handler (503 + Retry-After +
-                # failure_provenance). Swallowing it here turned a documented
-                # back-pressure signal into a model answer, so callers retried
-                # nothing and the denial never showed up in error metrics.
-                raise
-            except Exception as e:
-                # HS-OD-2: a backend failure is an upstream failure, not a
-                # completion. 502 rather than 500 — this route is a gateway in
-                # front of the llama.cpp fleet, and the fault is the upstream's.
-                logger.exception("Backend failed for role %s (chat %s)", role, chat_id)
-                raise HTTPException(
-                    status_code=502, detail=f"Backend failed: {e}"
-                ) from e
-            finally:
-                _clear_request_trace_keys(primitives, request_keys)
+                            if result.is_final:
+                                response_text = result.final_answer or ""
+                                # RI-23: the reasoning of the turn that answered.
+                                response_reasoning = turn_reasoning
+                                repl_final_answered = True
+                                break
+                            elif result.output:
+                                response_text = result.output
+
+                    # TE-1: /chat's post-answer escalation hooks (flag v1_escalation).
+                    if escalation_plan is not None and escalation_plan.enabled:
+                        escalated_text = await _escalate_v1_answer(
+                            escalation_plan,
+                            _escalation_stage(
+                                client_mode=client_mode,
+                                client_tool_calls=client_tool_calls,
+                                image_input=bool(prompt_parts.image_base64),
+                                disable_repl=disable_repl,
+                                repl_final_answered=repl_final_answered,
+                            ),
+                            answer=response_text,
+                            question=prompt,
+                            direct_prompt=combined_context,
+                            primitives=primitives,
+                            state=state,
+                            chat_id=chat_id,
+                        )
+                        if escalated_text != response_text:
+                            response_text = escalated_text
+                            response_reasoning = None  # belonged to the replaced answer
+                            finish_reason = "stop"
+                        client_usage = _escalated_client_usage(client_usage, escalation_plan)
+
+                    total_tokens = primitives.total_tokens_generated
+
+                except HTTPException:
+                    # Already carries its own status — including the 503 raised a few
+                    # lines above for uninitialised primitives, which the old blanket
+                    # `except Exception` swallowed into a 200.
+                    raise
+                except AdmissionDenied as e:
+                    raise HTTPException(
+                        status_code=503, detail=str(e),
+                        headers={"Retry-After": "5", "retry-after-ms": "5000"},
+                    ) from e
+                except ContextOverflowError:
+                    # Dedicated app-level handler: 413 (too large for the role) or
+                    # 503 + Retry-After (shared KV pool stayed exhausted).
+                    raise
+                except ContentionDenied:
+                    # Has a dedicated app-level handler (503 + Retry-After +
+                    # failure_provenance). Swallowing it here turned a documented
+                    # back-pressure signal into a model answer, so callers retried
+                    # nothing and the denial never showed up in error metrics.
+                    raise
+                except Exception as e:
+                    # HS-OD-2: a backend failure is an upstream failure, not a
+                    # completion. 502 rather than 500 — this route is a gateway in
+                    # front of the llama.cpp fleet, and the fault is the upstream's.
+                    logger.exception("Backend failed for role %s (chat %s)", role, chat_id)
+                    raise HTTPException(
+                        status_code=502, detail=f"Backend failed: {e}"
+                    ) from e
+                finally:
+                    _clear_request_trace_keys(primitives, request_keys)
+
+            _persist_v1_assistant_turn(response_text or "", finish=finish_reason)
+        finally:
+            await _release_v1_lease()
 
         elapsed = time.perf_counter() - start_time
         escalation_receipt = record_escalation(

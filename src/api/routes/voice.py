@@ -31,7 +31,8 @@ router = APIRouter()
 
 
 class VoiceTurnRequest(BaseModel):
-    session_id: str = Field(min_length=1)
+    session_id: str | None = Field(default=None)
+    x_session_id: str | None = Field(default=None)
     user_request: str = Field(min_length=1)
     conversation_context: str | None = None
     response_goal: Literal["spoken", "display"] = "spoken"
@@ -41,6 +42,33 @@ class VoiceTurnRequest(BaseModel):
     language: str | None = None
     max_spoken_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     cancel_token: str | None = Field(default=None, max_length=256)
+
+
+class VoiceSummaryRefreshRequest(BaseModel):
+    session_id: str | None = Field(default=None)
+    x_session_id: str | None = Field(default=None)
+    max_chars: int = Field(default=1200, ge=32, le=16000)
+    keep_recent_turns: int = Field(default=4, ge=0, le=200)
+
+
+def _resolve_voice_session_id(
+    body_session_id: str | None,
+    body_x_session_id: str | None,
+    header_x_session_id: str | None,
+) -> str:
+    """Resolve canonical session identity from body ``session_id``/``x_session_id`` and header."""
+    provided = [
+        value
+        for value in (body_session_id, body_x_session_id, header_x_session_id)
+        if value is not None
+    ]
+    if not provided:
+        raise HTTPException(status_code=422, detail="session_id or x_session_id is required")
+    if any(not value.strip() for value in provided):
+        raise HTTPException(status_code=422, detail="session_id must not be blank")
+    if len(set(provided)) > 1:
+        raise HTTPException(status_code=400, detail="session_id does not match x_session_id")
+    return provided[0]
 
 
 async def _thread_chunks(call, *, cancel_event: threading.Event, request: Request,
@@ -155,10 +183,7 @@ async def voice_turn(
     # Match /chat's role-specific request budget and start it at ingress, so
     # session setup and prompt construction consume (never extend) the budget.
     deadline_s = time.perf_counter() + max(1.0, float(role_timeout_for(str(Role.FRONTDOOR))))
-    if x_session_id is not None and x_session_id != body.session_id:
-        raise HTTPException(status_code=400, detail="session_id does not match x_session_id")
-    if not body.session_id.strip():
-        raise HTTPException(status_code=422, detail="session_id must not be blank")
+    session_id = _resolve_voice_session_id(body.session_id, body.x_session_id, x_session_id)
     if not body.user_request.strip():
         raise HTTPException(status_code=422, detail="user_request must not be blank")
     if body.response_goal not in {"spoken", "display"}:
@@ -171,7 +196,7 @@ async def voice_turn(
         raise HTTPException(status_code=422, detail="max_spoken_seconds must be finite and positive")
     if any(not value.strip() for value in body.must_preserve):
         raise HTTPException(status_code=422, detail="must_preserve values must be non-empty strings")
-    if store.get_session(body.session_id) is None:
+    if store.get_session(session_id) is None:
         raise HTTPException(status_code=404, detail="session not found")
     if state.registry is None:
         raise HTTPException(status_code=503, detail="inference service is not ready")
@@ -179,7 +204,7 @@ async def voice_turn(
     from src.session.lease import HeldSessionLease
 
     lease_guard = HeldSessionLease(
-        store.leases, body.session_id, wait_s=0.0, label="voice-turn"
+        store.leases, session_id, wait_s=0.0, label="voice-turn"
     )
     await lease_guard.__aenter__()
     if lease_guard.error or lease_guard.lease is None:
@@ -189,10 +214,10 @@ async def voice_turn(
 
     turn_id = uuid.uuid4().hex
     try:
-        summary = store.get_conversation_summary(body.session_id)
-        history = store.get_messages(body.session_id, limit=200)
+        summary = store.get_conversation_summary(session_id)
+        history = store.get_messages(session_id, limit=200)
         user_message = store.append_message(
-            body.session_id, turn_id, "user", body.user_request,
+            session_id, turn_id, "user", body.user_request,
             fencing_token=lease_guard.token,
         )
     except Exception:
@@ -312,7 +337,7 @@ async def voice_turn(
 
         try:
             with primitives.request_context(cancel_check=cancel_check, deadline_s=deadline_s,
-                                            session_id=body.session_id):
+                                            session_id=session_id):
                 async with aclosing(_thread_chunks(
                     lambda sink: primitives.llm_call(
                         prompt, role=Role.FRONTDOOR, n_tokens=2048,
@@ -387,7 +412,7 @@ async def voice_turn(
                 sequence += 1
                 yield _event(turn_id, sequence, "preserve", values=body.must_preserve)
             store.append_message(
-                body.session_id, turn_id, "assistant", complete,
+                session_id, turn_id, "assistant", complete,
                 spoken_text=complete if body.response_goal == "spoken" else None,
                 display=display, fencing_token=lease_guard.token,
             )
@@ -418,3 +443,42 @@ async def voice_turn(
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         background=BackgroundTask(release_lease),
     )
+
+
+@router.post("/voice/summary-refresh")
+async def voice_summary_refresh(
+    body: VoiceSummaryRefreshRequest,
+    x_session_id: str | None = Header(default=None),
+    store: SQLiteSessionStore = Depends(dep_session_store),
+) -> dict[str, Any]:
+    """Return a compact deterministic semantic state for CS-25 context trimming."""
+    from src.features import features
+
+    if not features().voice_turn:
+        raise HTTPException(status_code=404, detail="voice turns are not enabled")
+    session_id = _resolve_voice_session_id(body.session_id, body.x_session_id, x_session_id)
+    if store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="session not found")
+
+    from src.session.lease import HeldSessionLease
+
+    lease_guard = HeldSessionLease(
+        store.leases, session_id, wait_s=0.0, label="voice-summary-refresh"
+    )
+    await lease_guard.__aenter__()
+    if lease_guard.error or lease_guard.lease is None:
+        if lease_guard.error and lease_guard.error.startswith("held_by_other_owner:"):
+            raise HTTPException(status_code=409, detail="session is already in use")
+        raise HTTPException(status_code=503, detail="session lease is unavailable")
+
+    try:
+        semantic_state = store.refresh_conversation_summary(
+            session_id,
+            max_chars=body.max_chars,
+            keep_recent_turns=body.keep_recent_turns,
+            fencing_token=lease_guard.token,
+        )
+    finally:
+        await lease_guard.__aexit__(None, None, None)
+
+    return semantic_state.to_dict()

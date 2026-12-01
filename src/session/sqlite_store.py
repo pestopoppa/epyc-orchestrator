@@ -12,10 +12,12 @@ from __future__ import annotations
 from src.embedding_dims import LEGACY_EMBEDDING_DIM, marker_dim
 import json
 import logging
+import math
 import sqlite3
 import threading
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
 
 from src.session.models import (
     Checkpoint,
+    ConversationRetentionReport,
+    ConversationSemanticState,
     Finding,
     FindingSource,
     Session,
@@ -40,6 +44,108 @@ from src.session.protocol import BaseSessionStore, WhereFilter
 
 logger = logging.getLogger(__name__)
 MAX_CONVERSATION_MESSAGES = 200
+DEFAULT_CONVERSATION_RETENTION_MAX_TURNS = MAX_CONVERSATION_MESSAGES
+DEFAULT_CONVERSATION_SUMMARY_MAX_CHARS = 1200
+DEFAULT_CONVERSATION_SUMMARY_KEEP_RECENT_TURNS = 4
+
+
+def _normalize_summary_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _clip_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def _format_turn_snippet(message: SessionMessage, *, item_budget: int) -> str:
+    text = _normalize_summary_text(message.text)
+    if not text and message.spoken_text:
+        text = _normalize_summary_text(message.spoken_text)
+    suffix = ""
+    if isinstance(message.display, dict) and message.display:
+        keys = ",".join(sorted(str(k) for k in message.display.keys())[:4])
+        suffix = f" [display:{keys}]"
+    prefix = f"[{message.turn_id}] {message.role}: "
+    body_budget = max(1, item_budget - len(prefix) - len(suffix))
+    snippet = _clip_text(text, body_budget)
+    return _clip_text(f"{prefix}{snippet}{suffix}", item_budget)
+
+
+def _build_deterministic_compact_summary(
+    prior: SessionConversationSummary | None,
+    older_turns: list[SessionMessage],
+    recent_turns: list[SessionMessage],
+    *,
+    max_chars: int,
+    has_pruned_history: bool,
+) -> str:
+    """Build a deterministic, strictly bounded semantic summary without inference."""
+    if max_chars <= 0:
+        return ""
+    parts: list[str] = []
+    source_turns = older_turns if older_turns else recent_turns
+
+    if has_pruned_history and prior is not None and prior.summary.strip():
+        prior_clean = _normalize_summary_text(prior.summary)
+        if prior_clean.startswith("Prior: "):
+            prior_clean = prior_clean[len("Prior: ") :]
+        parts.append(f"Prior: {prior_clean}")
+
+    turns_to_summarize = (
+        [m for m in source_turns if prior is None or m.id > prior.through_message_id]
+        if has_pruned_history and prior is not None
+        else list(source_turns)
+    )
+
+    if not parts and not turns_to_summarize:
+        if prior is not None and prior.summary.strip():
+            return _clip_text(_normalize_summary_text(prior.summary), max_chars)
+        return ""
+
+    sep = " | "
+    min_slot_chars = 24
+    max_items = max(1, (max_chars + len(sep)) // (min_slot_chars + len(sep)))
+    selected_turns = list(turns_to_summarize)
+    omitted_count = 0
+    turn_slots = max(0, max_items - len(parts)) if parts else max_items
+    if len(selected_turns) > turn_slots:
+        if turn_slots == 0:
+            omitted_count = len(selected_turns)
+            selected_turns = []
+        elif turn_slots == 1:
+            omitted_count = len(selected_turns) - 1
+            selected_turns = selected_turns[-1:]
+        else:
+            omitted_count = len(selected_turns) - turn_slots
+            selected_turns = [selected_turns[0], *selected_turns[-(turn_slots - 1) :]]
+
+    entries: list[str] = []
+    slot_count = len(parts) + len(selected_turns) + (1 if omitted_count > 0 else 0)
+    usable = max(1, max_chars - len(sep) * max(0, slot_count - 1))
+    per_item = max(8, usable // max(1, slot_count))
+
+    if parts:
+        entries.append(_clip_text(parts[0], per_item))
+    if selected_turns:
+        if omitted_count > 0 and len(selected_turns) >= 2:
+            entries.append(_format_turn_snippet(selected_turns[0], item_budget=per_item))
+            entries.append(f"[+{omitted_count} earlier]")
+            for msg in selected_turns[1:]:
+                entries.append(_format_turn_snippet(msg, item_budget=per_item))
+        else:
+            if omitted_count > 0:
+                entries.append(f"[+{omitted_count} earlier]")
+            for msg in selected_turns:
+                entries.append(_format_turn_snippet(msg, item_budget=per_item))
+
+    joined = sep.join(entry for entry in entries if entry)
+    return _clip_text(joined, max_chars)
 
 
 class SummaryBacklogExceeded(ValueError):
@@ -163,6 +269,8 @@ class SQLiteSessionStore(BaseSessionStore):
         embedding_dim: int = LEGACY_EMBEDDING_DIM,  # BGE-large embedding dim (matches TaskEmbedder)
         graph_snapshot_retention_runs: int = DEFAULT_GRAPH_SNAPSHOT_RETENTION_RUNS,
         graph_snapshot_retention_per_run: int = DEFAULT_GRAPH_SNAPSHOT_RETENTION_PER_RUN,
+        conversation_retention_max_turns: int | None = None,
+        conversation_retention_max_age_days: float | None = None,
     ):
         for name, value in (
             ("graph_snapshot_retention_runs", graph_snapshot_retention_runs),
@@ -170,11 +278,30 @@ class SQLiteSessionStore(BaseSessionStore):
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if conversation_retention_max_turns is not None and (
+            isinstance(conversation_retention_max_turns, bool)
+            or not isinstance(conversation_retention_max_turns, int)
+            or conversation_retention_max_turns <= 0
+        ):
+            raise ValueError("conversation_retention_max_turns must be a positive integer")
+        if conversation_retention_max_age_days is not None and (
+            isinstance(conversation_retention_max_age_days, bool)
+            or not isinstance(conversation_retention_max_age_days, (int, float))
+            or not math.isfinite(float(conversation_retention_max_age_days))
+            or float(conversation_retention_max_age_days) < 0.0
+        ):
+            raise ValueError("conversation_retention_max_age_days must be a finite non-negative number")
         self.db_path = Path(db_path)
         self.embeddings_path = Path(embeddings_path)
         self.embedding_dim = embedding_dim
         self.graph_snapshot_retention_runs = graph_snapshot_retention_runs
         self.graph_snapshot_retention_per_run = graph_snapshot_retention_per_run
+        self.conversation_retention_max_turns = conversation_retention_max_turns
+        self.conversation_retention_max_age_days = (
+            float(conversation_retention_max_age_days)
+            if conversation_retention_max_age_days is not None
+            else None
+        )
         self._embeddings_lock = threading.Lock()
 
         # Ensure directories exist
@@ -302,6 +429,7 @@ class SQLiteSessionStore(BaseSessionStore):
                     text TEXT NOT NULL,
                     spoken_text TEXT,
                     display_json TEXT,
+                    metadata_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -310,12 +438,17 @@ class SQLiteSessionStore(BaseSessionStore):
                 "CREATE INDEX IF NOT EXISTS idx_session_messages_session_created "
                 "ON session_messages(session_id, created_at, id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_messages_session_turn "
+                "ON session_messages(session_id, turn_id, id)"
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS session_conversation_summaries (
                     session_id TEXT PRIMARY KEY,
                     through_message_id INTEGER NOT NULL,
                     summary TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    covered_count INTEGER
                 )
             """)
 
@@ -391,6 +524,26 @@ class SQLiteSessionStore(BaseSessionStore):
             conn.execute("ALTER TABLE checkpoints ADD COLUMN skipped_user_globals TEXT DEFAULT '[]'")
         if "pickled_globals" not in columns:
             conn.execute("ALTER TABLE checkpoints ADD COLUMN pickled_globals TEXT DEFAULT '{}'")
+
+        msg_columns = {
+            (row["name"] if isinstance(row, sqlite3.Row) else row[1])
+            for row in conn.execute("PRAGMA table_info(session_messages)").fetchall()
+        }
+        if msg_columns and "metadata_json" not in msg_columns:
+            conn.execute("ALTER TABLE session_messages ADD COLUMN metadata_json TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_messages_session_turn "
+            "ON session_messages(session_id, turn_id, id)"
+        )
+
+        summary_columns = {
+            (row["name"] if isinstance(row, sqlite3.Row) else row[1])
+            for row in conn.execute("PRAGMA table_info(session_conversation_summaries)").fetchall()
+        }
+        if summary_columns and "covered_count" not in summary_columns:
+            conn.execute(
+                "ALTER TABLE session_conversation_summaries ADD COLUMN covered_count INTEGER"
+            )
         conn.commit()
 
     def _embeddings_unavailable(self) -> SessionEmbeddingsRefused:
@@ -718,6 +871,158 @@ class SQLiteSessionStore(BaseSessionStore):
         logger.info(f"Deleted session {session_id}")
         return True
 
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> SessionMessage:
+        raw_meta = row["metadata_json"] if "metadata_json" in row.keys() else None
+        return SessionMessage(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            turn_id=str(row["turn_id"]),
+            role=str(row["role"]),
+            text=str(row["text"]),
+            spoken_text=row["spoken_text"],
+            display=json.loads(row["display_json"]) if row["display_json"] else None,
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            metadata=json.loads(raw_meta) if raw_meta else None,
+        )
+
+    @staticmethod
+    def _validate_retention_args(
+        max_turns_per_session: int | None,
+        max_age_days: float | None,
+    ) -> tuple[int | None, float | None]:
+        if max_turns_per_session is not None and (
+            isinstance(max_turns_per_session, bool)
+            or not isinstance(max_turns_per_session, int)
+            or max_turns_per_session <= 0
+        ):
+            raise ValueError("max_turns_per_session must be a positive integer")
+        if max_age_days is not None and (
+            isinstance(max_age_days, bool)
+            or not isinstance(max_age_days, (int, float))
+            or not math.isfinite(float(max_age_days))
+            or float(max_age_days) < 0.0
+        ):
+            raise ValueError("max_age_days must be a finite non-negative number")
+        return (
+            max_turns_per_session,
+            float(max_age_days) if max_age_days is not None else None,
+        )
+
+    def ensure_session(
+        self,
+        session_id: str,
+        *,
+        name: str | None = None,
+        project: str | None = None,
+    ) -> Session:
+        """Idempotently ensure a session row exists for ``session_id``."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat()
+        task_id = str(uuid.uuid4())
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO sessions (
+                        id, name, project, status, created_at, last_active,
+                        last_checkpoint_at, message_count, working_directory,
+                        task_id, resume_count, lineage, embedding_id, summary, last_topic
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        name,
+                        project,
+                        SessionStatus.ACTIVE.value,
+                        now_text,
+                        now_text,
+                        None,
+                        0,
+                        None,
+                        task_id,
+                        0,
+                        json.dumps([task_id]),
+                        None,
+                        None,
+                        None,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+            tags = [
+                r["tag"]
+                for r in conn.execute(
+                    "SELECT tag FROM session_tags WHERE session_id = ?", (session_id,)
+                )
+            ]
+            conn.commit()
+        return self._row_to_session(row, tags)
+
+    def _prune_session_messages_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        session_id: str,
+        *,
+        max_turns: int | None,
+        max_age_days: float | None,
+        now_utc: datetime,
+    ) -> tuple[int, int, int]:
+        """Prune expired/excess rows for one session inside an open transaction.
+
+        Returns ``(pruned_expired, pruned_excess, remaining)``.
+        """
+        rows = conn.execute(
+            "SELECT id, created_at FROM session_messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            return 0, 0, 0
+
+        parsed: list[tuple[datetime, int]] = []
+        for row in rows:
+            dt = datetime.fromisoformat(str(row["created_at"]))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            parsed.append((dt, int(row["id"])))
+
+        expired_ids: list[int] = []
+        live: list[tuple[datetime, int]] = parsed
+        if max_age_days is not None:
+            cutoff = now_utc - timedelta(days=max_age_days)
+            expired_ids = [msg_id for dt, msg_id in parsed if dt < cutoff]
+            live = [(dt, msg_id) for dt, msg_id in parsed if dt >= cutoff]
+            if expired_ids:
+                placeholders = ",".join("?" for _ in expired_ids)
+                conn.execute(
+                    f"DELETE FROM session_messages WHERE id IN ({placeholders})",
+                    expired_ids,
+                )
+
+        excess_ids: list[int] = []
+        if max_turns is not None and len(live) > max_turns:
+            # Deterministic recency order: newest (created_at, id) kept; oldest pruned.
+            live.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            excess_ids = [msg_id for _, msg_id in live[max_turns:]]
+            live = live[:max_turns]
+            placeholders = ",".join("?" for _ in excess_ids)
+            conn.execute(
+                f"DELETE FROM session_messages WHERE id IN ({placeholders})",
+                excess_ids,
+            )
+
+        return len(expired_ids), len(excess_ids), len(live)
+
     def append_message(
         self,
         session_id: str,
@@ -727,8 +1032,13 @@ class SQLiteSessionStore(BaseSessionStore):
         *,
         spoken_text: str | None = None,
         display: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
         created_at: datetime | None = None,
+        updated_at: datetime | None = None,
         fencing_token: int | None = None,
+        auto_create_session: bool = False,
+        max_turns_per_session: int | None = None,
+        max_age_days: float | None = None,
     ) -> SessionMessage:
         """Append a message without changing the legacy REPL message_count."""
         if not isinstance(session_id, str) or not session_id.strip():
@@ -743,31 +1053,102 @@ class SQLiteSessionStore(BaseSessionStore):
             raise ValueError("spoken_text must be a string or None")
         if display is not None and not isinstance(display, dict):
             raise ValueError("display must be a JSON object or None")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("metadata must be a JSON object or None")
+        ret_turns, ret_age = self._validate_retention_args(max_turns_per_session, max_age_days)
+        effective_turns = (
+            ret_turns if ret_turns is not None else self.conversation_retention_max_turns
+        )
+        effective_age = (
+            ret_age if ret_age is not None else self.conversation_retention_max_age_days
+        )
+
         stamp = created_at or datetime.now(timezone.utc)
         if not isinstance(stamp, datetime) or stamp.tzinfo is None:
             raise ValueError("created_at must be a timezone-aware datetime")
         stamp = stamp.astimezone(timezone.utc)
+        upd = updated_at or stamp
+        if not isinstance(upd, datetime) or upd.tzinfo is None:
+            raise ValueError("updated_at must be a timezone-aware datetime")
+        upd = upd.astimezone(timezone.utc)
+
         display_json = (
             json.dumps(display, ensure_ascii=False, allow_nan=False, sort_keys=True)
-            if display is not None else None
+            if display is not None
+            else None
+        )
+        metadata_json = (
+            json.dumps(metadata, ensure_ascii=False, allow_nan=False, sort_keys=True)
+            if metadata is not None
+            else None
         )
         stamp_text = stamp.isoformat()
+        upd_text = upd.isoformat()
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             check_fence(conn, session_id, fencing_token)
-            exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            exists = conn.execute(
+                "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
             if exists is None:
-                raise ValueError(f"Session {session_id} does not exist")
+                if auto_create_session:
+                    now_text = stamp_text
+                    task_id = str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sessions (
+                            id, name, project, status, created_at, last_active,
+                            last_checkpoint_at, message_count, working_directory,
+                            task_id, resume_count, lineage, embedding_id, summary, last_topic
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            session_id,
+                            None,
+                            None,
+                            SessionStatus.ACTIVE.value,
+                            now_text,
+                            now_text,
+                            None,
+                            0,
+                            None,
+                            task_id,
+                            0,
+                            json.dumps([task_id]),
+                            None,
+                            None,
+                            None,
+                        ),
+                    )
+                else:
+                    raise ValueError(f"Session {session_id} does not exist")
             cursor = conn.execute(
                 """INSERT INTO session_messages (
                        session_id, turn_id, role, text, spoken_text, display_json,
-                       created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (session_id, turn_id, role, text, spoken_text, display_json,
-                 stamp_text, stamp_text),
+                       metadata_json, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    turn_id,
+                    role,
+                    text,
+                    spoken_text,
+                    display_json,
+                    metadata_json,
+                    stamp_text,
+                    upd_text,
+                ),
             )
-            conn.commit()
             message_id = int(cursor.lastrowid)
+            if effective_turns is not None or effective_age is not None:
+                self._prune_session_messages_in_tx(
+                    conn,
+                    session_id,
+                    max_turns=effective_turns,
+                    max_age_days=effective_age,
+                    now_utc=datetime.now(timezone.utc),
+                )
+            conn.commit()
         return SessionMessage(
             id=message_id,
             session_id=session_id,
@@ -777,7 +1158,43 @@ class SQLiteSessionStore(BaseSessionStore):
             spoken_text=spoken_text,
             display=json.loads(display_json) if display_json else None,
             created_at=stamp,
-            updated_at=stamp,
+            updated_at=upd,
+            metadata=json.loads(metadata_json) if metadata_json else None,
+        )
+
+    def append_conversation_turn(
+        self,
+        session_id: str,
+        role: str,
+        text: str,
+        *,
+        turn_id: str | None = None,
+        spoken_text: str | None = None,
+        display: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        created_at: datetime | None = None,
+        updated_at: datetime | None = None,
+        fencing_token: int | None = None,
+        auto_create_session: bool = False,
+        max_turns_per_session: int | None = None,
+        max_age_days: float | None = None,
+    ) -> SessionMessage:
+        """Append one session-keyed conversation turn to the canonical ``session_messages`` table."""
+        resolved_turn_id = turn_id if turn_id is not None else uuid.uuid4().hex
+        return self.append_message(
+            session_id,
+            resolved_turn_id,
+            role,
+            text,
+            spoken_text=spoken_text,
+            display=display,
+            metadata=metadata,
+            created_at=created_at,
+            updated_at=updated_at,
+            fencing_token=fencing_token,
+            auto_create_session=auto_create_session,
+            max_turns_per_session=max_turns_per_session,
+            max_age_days=max_age_days,
         )
 
     def get_messages(
@@ -795,25 +1212,211 @@ class SQLiteSessionStore(BaseSessionStore):
         with self._get_connection() as conn:
             rows = conn.execute(
                 """SELECT id, session_id, turn_id, role, text, spoken_text,
-                          display_json, created_at, updated_at
+                          display_json, metadata_json, created_at, updated_at
                    FROM (
                        SELECT id, session_id, turn_id, role, text, spoken_text,
-                              display_json, created_at, updated_at
+                              display_json, metadata_json, created_at, updated_at
                        FROM session_messages WHERE session_id = ?
                        ORDER BY created_at DESC, id DESC LIMIT ?
                    ) ORDER BY created_at ASC, id ASC""",
                 (session_id, limit),
             ).fetchall()
-        return [
-            SessionMessage(
-                id=row["id"], session_id=row["session_id"], turn_id=row["turn_id"],
-                role=row["role"], text=row["text"], spoken_text=row["spoken_text"],
-                display=json.loads(row["display_json"]) if row["display_json"] else None,
-                created_at=datetime.fromisoformat(row["created_at"]),
-                updated_at=datetime.fromisoformat(row["updated_at"]),
+        return [self._row_to_message(row) for row in rows]
+
+    def get_conversation_turns(
+        self,
+        session_id: str,
+        *,
+        limit: int | None = MAX_CONVERSATION_MESSAGES,
+        after_turn_id: str | None = None,
+        after_message_id: int | None = None,
+    ) -> list[SessionMessage]:
+        """Query turns from the canonical ``session_messages`` table in chronological order.
+
+        - Without a cursor: returns the newest ``limit`` turns (oldest first), or all
+          turns when ``limit is None``.
+        - With ``after_turn_id``: returns turns strictly after the latest row with that
+          ``turn_id`` in ``(created_at, id)`` order (fail-closed ``[]`` if not found).
+        - With ``after_message_id``: returns turns with ``id > after_message_id``.
+        """
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise ValueError("limit must be a positive integer or None")
+        if after_turn_id is not None and after_message_id is not None:
+            raise ValueError("after_turn_id and after_message_id are mutually exclusive")
+        if after_turn_id is not None and (
+            not isinstance(after_turn_id, str) or not after_turn_id.strip()
+        ):
+            raise ValueError("after_turn_id must be a non-empty string")
+        if after_message_id is not None and (
+            isinstance(after_message_id, bool)
+            or not isinstance(after_message_id, int)
+            or after_message_id < 0
+        ):
+            raise ValueError("after_message_id must be a non-negative integer")
+
+        cols = (
+            "id, session_id, turn_id, role, text, spoken_text, "
+            "display_json, metadata_json, created_at, updated_at"
+        )
+        with self._get_connection() as conn:
+            if after_turn_id is not None:
+                anchor = conn.execute(
+                    """SELECT id, created_at FROM session_messages
+                       WHERE session_id = ? AND turn_id = ?
+                       ORDER BY created_at DESC, id DESC LIMIT 1""",
+                    (session_id, after_turn_id),
+                ).fetchone()
+                if anchor is None:
+                    return []
+                sql = (
+                    f"SELECT {cols} FROM session_messages "
+                    "WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND id > ?)) "
+                    "ORDER BY created_at ASC, id ASC"
+                )
+                params: list[Any] = [
+                    session_id,
+                    anchor["created_at"],
+                    anchor["created_at"],
+                    int(anchor["id"]),
+                ]
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(limit)
+                rows = conn.execute(sql, params).fetchall()
+            elif after_message_id is not None:
+                sql = (
+                    f"SELECT {cols} FROM session_messages "
+                    "WHERE session_id = ? AND id > ? "
+                    "ORDER BY created_at ASC, id ASC"
+                )
+                params = [session_id, after_message_id]
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(limit)
+                rows = conn.execute(sql, params).fetchall()
+            elif limit is not None:
+                rows = conn.execute(
+                    f"""SELECT {cols} FROM (
+                            SELECT {cols} FROM session_messages
+                            WHERE session_id = ?
+                            ORDER BY created_at DESC, id DESC LIMIT ?
+                        ) ORDER BY created_at ASC, id ASC""",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {cols} FROM session_messages "
+                    "WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+                    (session_id,),
+                ).fetchall()
+        return [self._row_to_message(row) for row in rows]
+
+    def enforce_conversation_retention(
+        self,
+        session_id: str | None = None,
+        *,
+        max_turns_per_session: int | None = None,
+        max_age_days: float | None = None,
+        now: datetime | None = None,
+        fencing_token: int | None = None,
+    ) -> ConversationRetentionReport:
+        """Prune expired and excess rows in ``session_messages`` deterministically.
+
+        Supports count-based caps (``max_turns_per_session``), age-TTL expiry
+        (``max_age_days``), or both (age expiry runs first, then count cap).
+        When ``session_id`` is supplied, active session leases are enforced via
+        ``fencing_token``. During a global sweep (``session_id is None``), any
+        session holding a live lease is skipped rather than bypassing its fence.
+        """
+        if session_id is not None and (
+            not isinstance(session_id, str) or not session_id.strip()
+        ):
+            raise ValueError("session_id must be a non-empty string or None")
+
+        if max_turns_per_session is None and max_age_days is None:
+            eff_turns = self.conversation_retention_max_turns
+            eff_age = self.conversation_retention_max_age_days
+            if eff_turns is None and eff_age is None:
+                eff_turns = DEFAULT_CONVERSATION_RETENTION_MAX_TURNS
+        else:
+            eff_turns, eff_age = self._validate_retention_args(
+                max_turns_per_session, max_age_days
             )
-            for row in rows
-        ]
+
+        now_utc = now or datetime.now(timezone.utc)
+        if not isinstance(now_utc, datetime) or now_utc.tzinfo is None:
+            raise ValueError("now must be a timezone-aware datetime")
+        now_utc = now_utc.astimezone(timezone.utc)
+
+        total_expired = 0
+        total_excess = 0
+        sessions_affected = 0
+        remaining_total = 0
+        skipped_leased = 0
+
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if session_id is not None:
+                check_fence(conn, session_id, fencing_token)
+                target_sessions = [session_id]
+            else:
+                active_leased: set[str] = set()
+                has_leases_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_leases'"
+                ).fetchone()
+                if has_leases_table is not None:
+                    active_leased = {
+                        str(r["session_id"])
+                        for r in conn.execute(
+                            "SELECT session_id FROM session_leases WHERE expires_at > ?",
+                            (time.time(),),
+                        ).fetchall()
+                    }
+                all_sessions = [
+                    str(r["session_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT session_id FROM session_messages ORDER BY session_id ASC"
+                    ).fetchall()
+                ]
+                target_sessions = []
+                for sid in all_sessions:
+                    if sid in active_leased:
+                        skipped_leased += 1
+                        remaining_total += int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM session_messages WHERE session_id = ?",
+                                (sid,),
+                            ).fetchone()[0]
+                        )
+                    else:
+                        target_sessions.append(sid)
+
+            for sid in target_sessions:
+                pruned_exp, pruned_exc, remaining = self._prune_session_messages_in_tx(
+                    conn,
+                    sid,
+                    max_turns=eff_turns,
+                    max_age_days=eff_age,
+                    now_utc=now_utc,
+                )
+                total_expired += pruned_exp
+                total_excess += pruned_exc
+                remaining_total += remaining
+                if pruned_exp > 0 or pruned_exc > 0:
+                    sessions_affected += 1
+            conn.commit()
+
+        return ConversationRetentionReport(
+            session_id=session_id,
+            pruned_expired=total_expired,
+            pruned_excess=total_excess,
+            pruned_total=total_expired + total_excess,
+            sessions_affected=sessions_affected,
+            remaining_turns=remaining_total,
+            skipped_leased_sessions=skipped_leased,
+        )
 
     def save_conversation_summary(
         self,
@@ -855,7 +1458,7 @@ class SQLiteSessionStore(BaseSessionStore):
             if message_exists is None:
                 raise ValueError("through_message_id does not belong to the session")
             current = conn.execute(
-                "SELECT through_message_id, summary, updated_at "
+                "SELECT through_message_id, summary, updated_at, covered_count "
                 "FROM session_conversation_summaries WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
@@ -868,15 +1471,28 @@ class SQLiteSessionStore(BaseSessionStore):
                 )
                 conn.rollback()
                 return result
+            covered_now = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND id <= ?",
+                    (session_id, through_message_id),
+                ).fetchone()[0]
+            )
+            prior_covered = (
+                int(current["covered_count"])
+                if current is not None and current["covered_count"] is not None
+                else 0
+            )
+            covered_count = max(prior_covered, covered_now)
             conn.execute(
                 """INSERT INTO session_conversation_summaries (
-                       session_id, through_message_id, summary, updated_at
-                   ) VALUES (?, ?, ?, ?)
+                       session_id, through_message_id, summary, updated_at, covered_count
+                   ) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(session_id) DO UPDATE SET
                        through_message_id = excluded.through_message_id,
                        summary = excluded.summary,
-                       updated_at = excluded.updated_at""",
-                (session_id, through_message_id, summary.strip(), stamp_text),
+                       updated_at = excluded.updated_at,
+                       covered_count = excluded.covered_count""",
+                (session_id, through_message_id, summary.strip(), stamp_text, covered_count),
             )
             conn.commit()
         return SessionConversationSummary(
@@ -911,81 +1527,219 @@ class SQLiteSessionStore(BaseSessionStore):
         session_id: str,
         summarize: Callable[
             [SessionConversationSummary | None, list[SessionMessage]], str
-        ],
+        ]
+        | None = None,
         *,
+        max_chars: int = DEFAULT_CONVERSATION_SUMMARY_MAX_CHARS,
+        keep_recent_turns: int = DEFAULT_CONVERSATION_SUMMARY_KEEP_RECENT_TURNS,
         fencing_token: int | None = None,
-    ) -> SessionConversationSummary | None:
-        """Refresh semantic state from prior summary plus all unseen messages.
+    ) -> SessionConversationSummary | ConversationSemanticState | None:
+        """Refresh compact semantic state for a session.
 
-        A single read snapshot obtains the prior frontier and every message
-        after it. If that unseen suffix exceeds the retention cap, refuse the
-        refresh rather than silently dropping context. The callback receives
-        the previous compact state and only the new suffix; it is caller-owned
-        and this method performs no model call or message mutation.
+        Two modes are supported on the single canonical store:
+        - **Callback mode** (``summarize`` provided): preserves the incremental
+          frontier contract — passes ``(prior_summary, unseen_suffix)`` to the
+          caller-supplied summarizer, refuses backlogs exceeding
+          ``MAX_CONVERSATION_MESSAGES`` via ``SummaryBacklogExceeded``, and
+          returns ``SessionConversationSummary | None``.
+        - **Deterministic context-trim mode** (``summarize is None``, CS-15 / CS-25):
+          builds a bounded, deterministic ``ConversationSemanticState``
+          (``compact_summary <= max_chars`` plus verbatim ``recent_turns`` tail)
+          with zero model calls, and persists the frontier covering trimmed
+          older turns into ``session_conversation_summaries``.
         """
-        if not callable(summarize):
-            raise ValueError("summarize must be callable")
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string")
+
+        if summarize is not None:
+            if not callable(summarize):
+                raise ValueError("summarize must be callable")
+            with self._get_connection() as conn:
+                conn.execute("BEGIN")
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+                    ).fetchone()
+                    is None
+                ):
+                    raise ValueError(f"Session {session_id} does not exist")
+                prior_row = conn.execute(
+                    "SELECT session_id, through_message_id, summary, updated_at "
+                    "FROM session_conversation_summaries WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                previous = (
+                    SessionConversationSummary(
+                        session_id=str(prior_row["session_id"]),
+                        through_message_id=int(prior_row["through_message_id"]),
+                        summary=str(prior_row["summary"]),
+                        updated_at=datetime.fromisoformat(str(prior_row["updated_at"])),
+                    )
+                    if prior_row is not None
+                    else None
+                )
+                frontier = previous.through_message_id if previous is not None else 0
+                unseen_count = conn.execute(
+                    "SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND id > ?",
+                    (session_id, frontier),
+                ).fetchone()[0]
+                if unseen_count > MAX_CONVERSATION_MESSAGES:
+                    conn.rollback()
+                    raise SummaryBacklogExceeded(
+                        f"{unseen_count} unseen messages exceed refresh cap "
+                        f"{MAX_CONVERSATION_MESSAGES}; prior summary retained"
+                    )
+                rows = conn.execute(
+                    """SELECT id, session_id, turn_id, role, text, spoken_text,
+                              display_json, metadata_json, created_at, updated_at
+                       FROM session_messages WHERE session_id = ? AND id > ?
+                       ORDER BY created_at ASC, id ASC""",
+                    (session_id, frontier),
+                ).fetchall()
+                conn.commit()
+            messages = [self._row_to_message(row) for row in rows]
+            if not messages:
+                return previous
+            summary = summarize(previous, messages)
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError("summary callback must return non-empty text")
+            return self.save_conversation_summary(
+                session_id,
+                # IDs are the monotonic append frontier even when caller-supplied
+                # timestamps make chronological output order differ from insert order.
+                through_message_id=max(message.id for message in messages),
+                summary=summary,
+                fencing_token=fencing_token,
+            )
+
+        # Deterministic CS-15 / CS-25 compact semantic state mode (zero inference)
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+            raise ValueError("max_chars must be a positive integer")
+        if (
+            isinstance(keep_recent_turns, bool)
+            or not isinstance(keep_recent_turns, int)
+            or keep_recent_turns < 0
+        ):
+            raise ValueError("keep_recent_turns must be a non-negative integer")
+
+        refreshed_at = datetime.now(timezone.utc)
+        refreshed_text = refreshed_at.isoformat()
         with self._get_connection() as conn:
-            conn.execute("BEGIN")
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            conn.execute("BEGIN IMMEDIATE")
+            check_fence(conn, session_id, fencing_token)
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+                ).fetchone()
+                is None
+            ):
                 raise ValueError(f"Session {session_id} does not exist")
             prior_row = conn.execute(
-                "SELECT session_id, through_message_id, summary, updated_at "
+                "SELECT session_id, through_message_id, summary, updated_at, covered_count "
                 "FROM session_conversation_summaries WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-            previous = (
+            prior = (
                 SessionConversationSummary(
                     session_id=str(prior_row["session_id"]),
                     through_message_id=int(prior_row["through_message_id"]),
                     summary=str(prior_row["summary"]),
                     updated_at=datetime.fromisoformat(str(prior_row["updated_at"])),
                 )
-                if prior_row is not None else None
+                if prior_row is not None
+                else None
             )
-            frontier = previous.through_message_id if previous is not None else 0
-            unseen_count = conn.execute(
-                "SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND id > ?",
-                (session_id, frontier),
-            ).fetchone()[0]
-            if unseen_count > MAX_CONVERSATION_MESSAGES:
-                conn.rollback()
-                raise SummaryBacklogExceeded(
-                    f"{unseen_count} unseen messages exceed refresh cap "
-                    f"{MAX_CONVERSATION_MESSAGES}; prior summary retained"
-                )
+            prior_covered = (
+                int(prior_row["covered_count"])
+                if prior_row is not None and prior_row["covered_count"] is not None
+                else None
+            )
             rows = conn.execute(
                 """SELECT id, session_id, turn_id, role, text, spoken_text,
-                          display_json, created_at, updated_at
-                   FROM session_messages WHERE session_id = ? AND id > ?
+                          display_json, metadata_json, created_at, updated_at
+                   FROM session_messages WHERE session_id = ?
                    ORDER BY created_at ASC, id ASC""",
-                (session_id, frontier),
+                (session_id,),
             ).fetchall()
-            conn.commit()
-        messages = [
-            SessionMessage(
-                id=row["id"], session_id=row["session_id"], turn_id=row["turn_id"],
-                role=row["role"], text=row["text"], spoken_text=row["spoken_text"],
-                display=json.loads(row["display_json"]) if row["display_json"] else None,
-                created_at=datetime.fromisoformat(row["created_at"]),
-                updated_at=datetime.fromisoformat(row["updated_at"]),
+            messages = [self._row_to_message(row) for row in rows]
+
+            if prior is None:
+                has_pruned_history = False
+            elif not messages or messages[0].id > prior.through_message_id:
+                has_pruned_history = True
+            elif prior_covered is not None:
+                retained_at_or_before = sum(
+                    1 for msg in messages if msg.id <= prior.through_message_id
+                )
+                has_pruned_history = retained_at_or_before < prior_covered
+            else:
+                has_pruned_history = False
+
+            if keep_recent_turns == 0:
+                older_turns = list(messages)
+                recent_turns: list[SessionMessage] = []
+            else:
+                older_turns = messages[:-keep_recent_turns]
+                recent_turns = messages[-keep_recent_turns:]
+
+            compact_summary = _build_deterministic_compact_summary(
+                prior,
+                older_turns,
+                recent_turns,
+                max_chars=max_chars,
+                has_pruned_history=has_pruned_history,
             )
-            for row in rows
-        ]
-        if not messages:
-            return previous
-        summary = summarize(previous, messages)
-        if not isinstance(summary, str) or not summary.strip():
-            raise ValueError("summary callback must return non-empty text")
-        return self.save_conversation_summary(
-            session_id,
-            # IDs are the monotonic append frontier even when caller-supplied
-            # timestamps make chronological output order differ from insert order.
-            through_message_id=max(message.id for message in messages),
-            summary=summary,
-            fencing_token=fencing_token,
+
+            persist_frontier: int | None = None
+            if older_turns and compact_summary.strip():
+                candidate_frontier = max(msg.id for msg in older_turns)
+                effective_frontier = (
+                    max(prior.through_message_id, candidate_frontier)
+                    if prior is not None
+                    else candidate_frontier
+                )
+                covered_now = sum(
+                    1 for msg in messages if msg.id <= effective_frontier
+                )
+                covered_count = max(prior_covered or 0, covered_now)
+                conn.execute(
+                    """INSERT INTO session_conversation_summaries (
+                           session_id, through_message_id, summary, updated_at, covered_count
+                       ) VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(session_id) DO UPDATE SET
+                           through_message_id = excluded.through_message_id,
+                           summary = excluded.summary,
+                           updated_at = excluded.updated_at,
+                           covered_count = excluded.covered_count""",
+                    (
+                        session_id,
+                        effective_frontier,
+                        compact_summary.strip(),
+                        refreshed_text,
+                        covered_count,
+                    ),
+                )
+                persist_frontier = effective_frontier
+            elif prior is not None:
+                persist_frontier = prior.through_message_id
+            conn.commit()
+
+        retained_turn_ids: list[str] = []
+        seen_turn_ids: set[str] = set()
+        for msg in messages:
+            if msg.turn_id not in seen_turn_ids:
+                seen_turn_ids.add(msg.turn_id)
+                retained_turn_ids.append(msg.turn_id)
+
+        return ConversationSemanticState(
+            session_id=session_id,
+            turn_count=len(messages),
+            retained_turn_ids=retained_turn_ids,
+            compact_summary=compact_summary,
+            recent_turns=recent_turns,
+            last_turn_id=messages[-1].turn_id if messages else None,
+            refreshed_at=refreshed_at,
+            through_message_id=persist_frontier,
         )
 
     # Valid column names for ORDER BY (whitelist to prevent SQL injection)

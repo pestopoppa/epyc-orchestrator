@@ -18,6 +18,8 @@ import logging
 from src.session.document_cache import DocumentCache, get_document_cache
 from src.session.models import (
     Checkpoint,
+    ConversationRetentionReport,
+    ConversationSemanticState,
     DocumentChangeInfo,
     Finding,
     FindingSource,
@@ -49,6 +51,8 @@ __all__ = [
     # Models
     "Session",
     "SessionConversationSummary",
+    "ConversationRetentionReport",
+    "ConversationSemanticState",
     "SessionMessage",
     "SessionDocument",
     "SessionStatus",
