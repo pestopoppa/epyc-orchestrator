@@ -25,7 +25,7 @@ from pathlib import Path
 
 from scripts.server.stack_manifest import HOT_SERVERS, ROLE_LAUNCH_META, WARM_SERVERS
 from src.registry.stack_priors import (
-    live_stack_role_records,
+    live_stack_default_launch_role_records,
     stack_prior_primary_port,
     stack_prior_serving,
 )
@@ -75,7 +75,7 @@ def _fallback_status_targets() -> list[tuple[str, int]]:
 def _stack_status_targets(
     stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH,
 ) -> list[tuple[str, int]]:
-    roles = live_stack_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(stack_priors_path)
     if not roles:
         return _fallback_status_targets()
 

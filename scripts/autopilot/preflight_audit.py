@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from src.registry.stack_priors import (
-    live_stack_role_records,
+    live_stack_default_launch_role_records,
     stack_prior_primary_port,
     stack_prior_serving,
 )
@@ -143,7 +143,7 @@ def _model_server_targets(
     orchestrator_url: str = ORCHESTRATOR_URL,
 ) -> list[tuple[str, str]]:
     """Return health targets from generated stack priors, with degraded fallback."""
-    roles = live_stack_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(stack_priors_path)
     if not roles:
         return _fallback_model_server_targets(orchestrator_url)
 

@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 
 from src.registry.stack_priors import (
+    live_stack_default_launch_role_records,
     live_stack_role_records,
     stack_prior_endpoint_port,
     stack_prior_serving,
@@ -580,7 +581,7 @@ def production_ports_from_stack_priors(
     explicit operator-selected role lists.
     """
     ports: dict[str, int] = {}
-    for role, record in live_stack_role_records(stack_priors_path).items():
+    for role, record in live_stack_default_launch_role_records(stack_priors_path).items():
         serving = stack_prior_serving(record)
         if not _is_slot_server(serving) or not _supports_slot_compaction(serving):
             continue

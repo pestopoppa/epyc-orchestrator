@@ -441,3 +441,380 @@ def check_lean(lean: dict[str, Any], selection: dict[str, str]) -> list[str]:
                 f"from roles.{model_role}.drafters.{expected_id} {want}"
             )
     return errors
+
+
+LEGACY_AUDIT_DRAFTER_FIELDS: tuple[str, ...] = tuple(
+    dict.fromkeys((*DRAFTER_FIELDS, "draft_role", "p_split", "speculative_decoding"))
+)
+
+_COMPARED_LEGACY_ACCEL_FIELDS: tuple[str, ...] = (
+    "spec_type",
+    "draft_model",
+    "draft_model_path",
+    "draft_role",
+    "draft_max",
+    "k",
+    "draft_min",
+    "draft_p_min",
+    "draft_p_split",
+    "p_split",
+    "n_gpu_layers_draft",
+    "threads_draft",
+)
+
+
+def _draft_models_conflict(left: Any, right: Any) -> bool:
+    if not isinstance(left, str) or not isinstance(right, str):
+        return left != right
+    sa, sb = left.strip(), right.strip()
+    if sa == sb:
+        return False
+    if "/" in sa and "/" in sb:
+        return True
+    return Path(sa).name != Path(sb).name
+
+
+def _load_topology_spec_overrides(topology_path: Path | None = None) -> dict[str, dict[str, Any]]:
+    path = topology_path or DEFAULT_TOPOLOGY_PATH
+    if not path.exists():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    numa_cfg = data.get("numa_config") if isinstance(data, dict) else None
+    if not isinstance(numa_cfg, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for role, cfg in sorted(numa_cfg.items()):
+        if isinstance(cfg, dict) and isinstance(cfg.get("spec_overrides"), dict):
+            out[str(role)] = dict(cfg["spec_overrides"])
+    return out
+
+
+def _effective_host_drafter_fields(host_entry: dict[str, Any]) -> dict[str, Any]:
+    accel = host_entry.get("acceleration")
+    eff: dict[str, Any] = {}
+    if isinstance(accel, dict):
+        for key in _COMPARED_LEGACY_ACCEL_FIELDS:
+            if key in accel and accel[key] is not None:
+                eff[key] = accel[key]
+    for key in ("draft_model", "draft_model_path"):
+        if key in host_entry and host_entry[key] is not None and key not in eff:
+            eff[key] = host_entry[key]
+    if "draft_max" in eff and "k" not in eff:
+        eff["k"] = eff["draft_max"]
+    if "k" in eff and "draft_max" not in eff:
+        eff["draft_max"] = eff["k"]
+    return eff
+
+
+def check_legacy_drafter_conflicts(
+    registry: dict[str, Any],
+    *,
+    topology_path: Path | None = None,
+) -> list[str]:
+    """Fail-closed check for silently conflicting legacy drafter fields.
+
+    Catches cross-section disagreements (`server_mode` vs `roles`), top-level
+    vs `acceleration` `draft_model` drift, intra-block `draft_max`/`k` or
+    `speculative_decoding` sub-dict conflicts, alias-vs-host drafter drift,
+    dangling `draft_role` targets on active roles, and `spec_overrides.draft_max`
+    mismatch against `stack_topology.yaml`.
+    """
+    errors: list[str] = []
+    server_mode = registry.get("server_mode") or {}
+    roles = registry.get("roles") or {}
+    if not isinstance(server_mode, dict) or not isinstance(roles, dict):
+        return errors
+
+    # 1. Intra-block checks on every server_mode and roles acceleration block.
+    for section_name, section in (("server_mode", server_mode), ("roles", roles)):
+        for role, cfg in sorted(section.items()):
+            if not isinstance(cfg, dict):
+                continue
+            acc = cfg.get("acceleration")
+            if not isinstance(acc, dict):
+                continue
+            if "draft_max" in acc and "k" in acc and acc["draft_max"] != acc["k"]:
+                errors.append(
+                    f"legacy drafter conflict on {section_name}.{role}.acceleration: "
+                    f"draft_max={acc['draft_max']!r} disagrees with k={acc['k']!r}"
+                )
+            spec_sub = acc.get("speculative_decoding")
+            if isinstance(spec_sub, dict):
+                for key in ("draft_role", "k", "draft_max", "spec_type", "draft_model"):
+                    if key in acc and key in spec_sub and acc[key] != spec_sub[key]:
+                        errors.append(
+                            f"legacy drafter conflict on {section_name}.{role}.acceleration: "
+                            f"{key}={acc[key]!r} disagrees with speculative_decoding.{key}={spec_sub[key]!r}"
+                        )
+            if (
+                acc.get("type") == "none"
+                and not acc.get("inherits_spec_from")
+                and any(
+                    acc.get(k) not in (None, "none")
+                    for k in ("draft_role", "draft_model", "draft_model_path", "draft_max", "k")
+                )
+            ):
+                errors.append(
+                    f"legacy drafter conflict on {section_name}.{role}.acceleration: "
+                    f"type='none' without inherits_spec_from still carries active drafter fields"
+                )
+
+    # 2. Server top-level draft_model* vs acceleration and cross-section parity.
+    for role, sm_cfg in sorted(server_mode.items()):
+        if not isinstance(sm_cfg, dict):
+            continue
+        sm_acc = sm_cfg.get("acceleration") if isinstance(sm_cfg.get("acceleration"), dict) else {}
+        role_cfg = roles.get(role) if isinstance(roles.get(role), dict) else None
+        role_acc = (
+            role_cfg.get("acceleration")
+            if isinstance(role_cfg, dict) and isinstance(role_cfg.get("acceleration"), dict)
+            else {}
+        )
+
+        top_dm = sm_cfg.get("draft_model")
+        top_dmp = sm_cfg.get("draft_model_path")
+        if top_dm is not None and top_dmp is not None and _draft_models_conflict(top_dm, top_dmp):
+            errors.append(
+                f"legacy drafter conflict on server_mode.{role}: "
+                f"draft_model={top_dm!r} disagrees with draft_model_path={top_dmp!r}"
+            )
+        for top_key, top_val in (("draft_model", top_dm), ("draft_model_path", top_dmp)):
+            if top_val is None:
+                continue
+            for label, acc_block in (
+                (f"server_mode.{role}.acceleration", sm_acc),
+                (f"roles.{role}.acceleration", role_acc),
+            ):
+                for acc_key in ("draft_model", "draft_model_path"):
+                    acc_val = acc_block.get(acc_key)
+                    if acc_val is not None and _draft_models_conflict(top_val, acc_val):
+                        errors.append(
+                            f"legacy drafter conflict: server_mode.{role}.{top_key}={top_val!r} "
+                            f"disagrees with {label}.{acc_key}={acc_val!r}"
+                        )
+
+        if role_cfg is not None and sm_acc and role_acc:
+            for key in _COMPARED_LEGACY_ACCEL_FIELDS:
+                if key in sm_acc and key in role_acc:
+                    s_val, r_val = sm_acc[key], role_acc[key]
+                    conflict = (
+                        _draft_models_conflict(s_val, r_val)
+                        if key in ("draft_model", "draft_model_path")
+                        else s_val != r_val
+                    )
+                    if conflict:
+                        errors.append(
+                            f"legacy drafter conflict on {role!r}: "
+                            f"server_mode.{role}.acceleration.{key}={s_val!r} disagrees with "
+                            f"roles.{role}.acceleration.{key}={r_val!r}"
+                        )
+            for left_key, right_key in (("draft_max", "k"), ("k", "draft_max")):
+                if (
+                    left_key in sm_acc
+                    and right_key in role_acc
+                    and sm_acc[left_key] != role_acc[right_key]
+                ):
+                    errors.append(
+                        f"legacy drafter conflict on {role!r}: "
+                        f"server_mode.{role}.acceleration.{left_key}={sm_acc[left_key]!r} "
+                        f"disagrees with roles.{role}.acceleration.{right_key}={role_acc[right_key]!r}"
+                    )
+            if (sm_acc.get("draft_role") and not role_acc.get("draft_role") and (
+                role_acc.get("draft_model") or role_acc.get("draft_model_path")
+            )) or (role_acc.get("draft_role") and not sm_acc.get("draft_role") and (
+                sm_acc.get("draft_model") or sm_acc.get("draft_model_path") or top_dm or top_dmp
+            )):
+                errors.append(
+                    f"legacy drafter conflict on {role!r}: one section uses draft_role while "
+                    f"the other uses draft_model"
+                )
+
+    # 3. Alias-vs-host parity (shared_with / alias_of).
+    aliases = _all_server_aliases(server_mode)
+    for alias, host in sorted(aliases.items()):
+        host_entry = server_mode.get(host)
+        if not isinstance(host_entry, dict):
+            continue
+        host_eff = _effective_host_drafter_fields(host_entry)
+        if not host_eff:
+            continue
+        alias_blocks = [
+            (f"server_mode.{alias}.acceleration", (server_mode.get(alias) or {}).get("acceleration")),
+            (f"roles.{alias}.acceleration", (roles.get(alias) or {}).get("acceleration")),
+        ]
+        for where, block in alias_blocks:
+            if not isinstance(block, dict) or not block:
+                continue
+            if block.get("draft_role") and "draft_role" not in host_eff:
+                errors.append(
+                    f"legacy drafter conflict on alias {alias!r} (host {host!r}): "
+                    f"{where}.draft_role={block['draft_role']!r} conflicts with host "
+                    f"drafter {host_eff.get('draft_model') or host_eff.get('spec_type')!r}"
+                )
+            for key in _COMPARED_LEGACY_ACCEL_FIELDS:
+                if key in block and key in host_eff and block[key] is not None:
+                    conflict = (
+                        _draft_models_conflict(block[key], host_eff[key])
+                        if key in ("draft_model", "draft_model_path")
+                        else block[key] != host_eff[key]
+                    )
+                    if conflict:
+                        errors.append(
+                            f"legacy drafter conflict on alias {alias!r} (host {host!r}): "
+                            f"{where}.{key}={block[key]!r} disagrees with host {key}={host_eff[key]!r}"
+                        )
+            for a_key, h_key in (("k", "draft_max"), ("draft_max", "k")):
+                if a_key in block and h_key in host_eff and block[a_key] != host_eff[h_key]:
+                    errors.append(
+                        f"legacy drafter conflict on alias {alias!r} (host {host!r}): "
+                        f"{where}.{a_key}={block[a_key]!r} disagrees with host {h_key}={host_eff[h_key]!r}"
+                    )
+
+    # 4. Dangling draft_role and drafters-vs-legacy mixing on roles.
+    for role, role_cfg in sorted(roles.items()):
+        if not isinstance(role_cfg, dict):
+            continue
+        acc = role_cfg.get("acceleration") if isinstance(role_cfg.get("acceleration"), dict) else {}
+        if role_cfg.get("drafters"):
+            if acc.get("draft_role") or acc.get("speculative_decoding"):
+                errors.append(
+                    f"legacy drafter conflict on roles.{role}: declares `drafters:` "
+                    f"alongside legacy draft_role/speculative_decoding"
+                )
+        if not role_cfg.get("deprecated") and isinstance(acc.get("draft_role"), str):
+            draft_role = acc["draft_role"]
+            if roles and draft_role not in roles:
+                errors.append(
+                    f"legacy drafter conflict on roles.{role}.acceleration: "
+                    f"draft_role={draft_role!r} is missing from roles"
+                )
+            if acc.get("draft_model") or acc.get("draft_model_path"):
+                errors.append(
+                    f"legacy drafter conflict on roles.{role}.acceleration: "
+                    f"carries both draft_role={draft_role!r} and draft_model*"
+                )
+
+    # 5. Topology spec_overrides.draft_max vs server_mode.<server>.acceleration.
+    for server, overrides in sorted(_load_topology_spec_overrides(topology_path).items()):
+        ov_max = overrides.get("draft_max")
+        if ov_max is None:
+            continue
+        sm_cfg = server_mode.get(server)
+        if not isinstance(sm_cfg, dict):
+            continue
+        sm_acc = sm_cfg.get("acceleration") if isinstance(sm_cfg.get("acceleration"), dict) else {}
+        for key in ("draft_max", "k"):
+            if key in sm_acc and sm_acc[key] != ov_max:
+                errors.append(
+                    f"legacy drafter conflict on {server!r}: topology "
+                    f"spec_overrides.draft_max={ov_max!r} disagrees with "
+                    f"server_mode.{server}.acceleration.{key}={sm_acc[key]!r}"
+                )
+
+    return errors
+
+
+def _extract_drafter_fields(block: Any) -> dict[str, Any]:
+    if not isinstance(block, dict):
+        return {}
+    return {k: block[k] for k in LEGACY_AUDIT_DRAFTER_FIELDS if k in block}
+
+
+def audit_legacy_drafter_fields(
+    registry: dict[str, Any],
+    *,
+    topology_path: Path | None = None,
+) -> dict[str, Any]:
+    """Deterministically audit every role in ``server_mode`` and ``roles`` for legacy drafter fields."""
+    server_mode = registry.get("server_mode") or {}
+    roles = registry.get("roles") or {}
+    aliases = _all_server_aliases(server_mode if isinstance(server_mode, dict) else {})
+    conflicts = check_legacy_drafter_conflicts(registry, topology_path=topology_path)
+
+    sm_report: dict[str, dict[str, Any]] = {}
+    for name, cfg in sorted((server_mode if isinstance(server_mode, dict) else {}).items()):
+        if not isinstance(cfg, dict):
+            continue
+        acc = cfg.get("acceleration") if isinstance(cfg.get("acceleration"), dict) else {}
+        top_fields = {k: cfg[k] for k in ("draft_model", "draft_model_path") if k in cfg}
+        acc_fields = _extract_drafter_fields(acc)
+        stamp = acc.get("drafter_selection")
+        model_role = _model_role_of(name, cfg)
+        mr_row = roles.get(model_role) if isinstance(roles, dict) else None
+        mr_has_drafters = isinstance(mr_row, dict) and bool(mr_row.get("drafters"))
+        if stamp:
+            classification = "modern_projected"
+        elif name in aliases and not top_fields and not acc_fields:
+            classification = "alias_clean"
+        elif top_fields or acc_fields:
+            classification = "legacy_hand_carried"
+        else:
+            classification = "clean"
+        sm_report[name] = {
+            "classification": classification,
+            "model_role": model_role,
+            "host": aliases.get(name),
+            "model_role_has_drafters": mr_has_drafters,
+            "has_drafter_selection_stamp": isinstance(stamp, dict),
+            "top_level": top_fields,
+            "acceleration": acc_fields,
+        }
+
+    roles_report: dict[str, dict[str, Any]] = {}
+    for name, cfg in sorted((roles if isinstance(roles, dict) else {}).items()):
+        if not isinstance(cfg, dict):
+            continue
+        acc = cfg.get("acceleration") if isinstance(cfg.get("acceleration"), dict) else {}
+        acc_fields = _extract_drafter_fields(acc)
+        drafters = cfg.get("drafters")
+        has_drafters = isinstance(drafters, dict) and bool(drafters)
+        stamp = acc.get("drafter_selection")
+        deprecated = bool(cfg.get("deprecated"))
+        if has_drafters:
+            classification = "modern_drafters_owner"
+        elif stamp:
+            classification = "modern_projected"
+        elif acc_fields:
+            classification = "deprecated_legacy" if deprecated else "legacy_hand_carried"
+        else:
+            classification = "clean"
+        roles_report[name] = {
+            "classification": classification,
+            "deprecated": deprecated,
+            "has_drafters": has_drafters,
+            "drafter_ids": sorted(drafters) if isinstance(drafters, dict) else [],
+            "has_drafter_selection_stamp": isinstance(stamp, dict),
+            "acceleration": acc_fields,
+        }
+
+    return {
+        "summary": {
+            "server_mode_count": len(sm_report),
+            "roles_count": len(roles_report),
+            "modern_drafters_models": sum(
+                1 for r in roles_report.values() if r["classification"] == "modern_drafters_owner"
+            ),
+            "projected_servers": sum(
+                1 for r in sm_report.values() if r["classification"] == "modern_projected"
+            ),
+            "legacy_hand_carried_servers": sum(
+                1 for r in sm_report.values() if r["classification"] == "legacy_hand_carried"
+            ),
+            "legacy_hand_carried_roles": sum(
+                1 for r in roles_report.values() if r["classification"] == "legacy_hand_carried"
+            ),
+            "deprecated_legacy_roles": sum(
+                1 for r in roles_report.values() if r["classification"] == "deprecated_legacy"
+            ),
+            "clean_roles": sum(
+                1 for r in roles_report.values() if r["classification"] == "clean"
+            ),
+            "conflicts_count": len(conflicts),
+        },
+        "server_mode": sm_report,
+        "roles": roles_report,
+        "conflicts": conflicts,
+    }

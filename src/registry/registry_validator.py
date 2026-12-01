@@ -414,18 +414,21 @@ def _check_numa_ports_vs_topology(
 def _check_drafter_selection(
     registry: dict[str, Any], topology_path: Path | None = None
 ) -> list[str]:
-    """DRAFT-SEL-1 over the COMPILED lean registry (the file cmd_start validates).
+    """DRAFT-SEL-1/2 over the COMPILED lean registry (the file cmd_start validates).
 
     * topology selects a drafter the model's `drafters` list does not contain -> error
     * a launching server whose model lists >1 drafter and has no selection -> error
     * the lean's projected drafter differs from what topology selects, or its spec
       fields differ from the master recipe (stale or hand-edited lean) -> error
+    * conflicting legacy drafter fields across sections, aliases, `draft_max`/`k`,
+      or `spec_overrides` -> error
 
     Hand-carried drafter fields are caught one hop earlier, in compile_lean, because
     after projection they are indistinguishable from the projection's own output.
     """
     from src.registry.drafter_selection import (
         DrafterSelectionError,
+        check_legacy_drafter_conflicts,
         check_lean,
         load_drafter_selection,
     )
@@ -434,7 +437,9 @@ def _check_drafter_selection(
         selection = load_drafter_selection(topology_path)
     except DrafterSelectionError as exc:
         return [f"drafter_selection: {exc}"]
-    return check_lean(registry, selection)
+    errors = check_lean(registry, selection)
+    errors.extend(check_legacy_drafter_conflicts(registry, topology_path=topology_path))
+    return errors
 
 
 def artifact_pins_strict_from_env() -> bool:

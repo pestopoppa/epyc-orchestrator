@@ -64,6 +64,7 @@ from scripts.server.runtime_facts_manifest import (
 from scripts.server.stack_state import ProcessInfo
 from src.roles import Role
 from src.registry.stack_priors import (
+    live_stack_default_launch_role_records,
     live_stack_role_records,
     stack_prior_serving,
     stack_prior_serving_ports,
@@ -2908,7 +2909,7 @@ def _declared_non_optional_services() -> list[tuple[str, int, str]]:
     names_by_port: dict[int, set[str]] = {}
     health_paths: dict[int, str] = {}
 
-    for role, record in live_stack_role_records().items():
+    for role, record in live_stack_default_launch_role_records().items():
         for port in stack_prior_serving_ports(stack_prior_serving(record)):
             names_by_port.setdefault(port, set()).add(role)
             health_paths.setdefault(port, "/health")

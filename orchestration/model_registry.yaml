@@ -3556,10 +3556,13 @@ roles:
     - try_cheap_first
     - coder
     acceleration:
-      type: speculative_decoding
+      type: none
+      inherits_spec_from: frontdoor
       spec_type: draft-mtp
       draft_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
       draft_max: 4
+      draft_p_min: 0.75
+      k: 4
     constraints:
       forbid:
       - prompt_lookup
@@ -3630,9 +3633,13 @@ roles:
     - worker
     - thinking
     acceleration:
-      type: speculative_decoding
-      draft_role: draft_qwen25
-      k: 8
+      type: none
+      inherits_spec_from: frontdoor
+      spec_type: draft-mtp
+      draft_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
+      draft_max: 4
+      draft_p_min: 0.75
+      k: 4
     performance:
       baseline_tps: 12.44
       optimized_tps: 48.5
@@ -3929,11 +3936,14 @@ roles:
     - worker
     - general
     acceleration:
-      type: speculative_decoding
-      draft_role: draft_qwen3_coder_0_75b
-      k: 8
-      p_split: 0
-      lookup: true
+      type: none
+      inherits_spec_from: frontdoor
+      spec_type: draft-mtp
+      draft_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
+      draft_max: 4
+      draft_p_min: 0.75
+      k: 4
+      lookup: false
     performance:
       baseline_tps: 43.4
       optimized_tps: 43.4

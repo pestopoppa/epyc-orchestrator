@@ -14,7 +14,7 @@ from src.api.models import HealthResponse
 from src.config import get_config
 from src.observability import classify_exception
 from src.registry.stack_priors import (
-    live_stack_role_records,
+    live_stack_default_launch_role_records,
     stack_prior_serving,
     stack_prior_serving_ports,
 )
@@ -153,7 +153,7 @@ def _stack_prior_backend_urls(
     stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH,
 ) -> dict[str, str]:
     """Return live backend probe targets from generated stack priors."""
-    roles = live_stack_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(stack_priors_path)
     if not roles:
         logger.warning("Using fallback health probes; no live stack-prior backend roles found")
         return {}
@@ -213,7 +213,7 @@ def _runtime_selected_backend_urls(
     if not selected_ports_by_role:
         return None
 
-    roles = live_stack_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(stack_priors_path)
     if not roles:
         return None
     roles_by_url: dict[str, list[str]] = {}
@@ -268,15 +268,18 @@ def _fallback_backend_urls() -> dict[str, str]:
 
 
 async def _probe_core_backends(
-    stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH,
+    stack_priors_path: Path | None = None,
 ) -> dict[str, Any]:
     """Probe live backend roles for liveness."""
-    runtime_resolution = _runtime_selected_backend_urls(stack_priors_path)
+    effective_priors_path = stack_priors_path or _DEFAULT_STACK_PRIORS_PATH
+    runtime_resolution = _runtime_selected_backend_urls(effective_priors_path)
     missing_roles: set[str] = set()
     if runtime_resolution is not None:
         backend_urls, missing_roles = runtime_resolution
     else:
-        backend_urls = _stack_prior_backend_urls(stack_priors_path) or _fallback_backend_urls()
+        backend_urls = (
+            _stack_prior_backend_urls(effective_priors_path) or _fallback_backend_urls()
+        )
     probes: dict[str, Any] = {}
     tasks = []
     role_list = []

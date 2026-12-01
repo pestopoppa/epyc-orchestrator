@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 from src.registry.stack_priors import (
-    live_stack_role_records,
+    live_stack_default_launch_role_records,
     stack_prior_primary_port,
     stack_prior_serving,
 )
@@ -61,7 +61,7 @@ def _preferred_fallback_model_roles() -> tuple[str, ...]:
 
 
 def _load_live_models(path: Path = STACK_PRIORS_PATH) -> dict[str, dict]:
-    roles = live_stack_role_records(path)
+    roles = live_stack_default_launch_role_records(path)
 
     models: dict[str, dict] = {}
     for role, record in roles.items():

@@ -36,7 +36,7 @@ from typing import Any, Callable
 
 from src.registry.stack_priors import (
     DEFAULT_OUTPUT as STACK_PRIORS_PATH,
-    live_stack_role_records,
+    live_stack_default_launch_role_records,
     stack_prior_serving,
 )
 
@@ -492,7 +492,7 @@ def _fallback_rewarm_ggufs_from_stack_priors(
 ) -> tuple[str, ...]:
     """Derive degraded rewarm GGUF paths from the generated stack priors."""
     try:
-        roles = live_stack_role_records(stack_priors_path)
+        roles = live_stack_default_launch_role_records(stack_priors_path)
     except Exception as exc:
         log.warning("using fallback rewarm GGUF list; stack priors unavailable: %s", exc)
         return ()
@@ -520,11 +520,11 @@ def _fallback_rewarm_ggufs_from_stack_priors(
 def _stack_rewarm_ggufs() -> tuple[str, ...]:
     """Return launcher-derived GGUF/MMProj prewarm targets for the live stack."""
     from scripts.server.orchestrator_stack import build_server_command
-    from scripts.server.stack_manifest import HOT_SERVERS, WARM_SERVERS
+    from scripts.server.stack_manifest import HOT_SERVERS
     from scripts.server.stack_prewarm import collect_targets
     from src.registry.registry_loader import RegistryLoader
 
-    targets = collect_targets(HOT_SERVERS + WARM_SERVERS, build_server_command, RegistryLoader())
+    targets = collect_targets(HOT_SERVERS, build_server_command, RegistryLoader())
     return tuple(
         str(targets[key]["path"])
         for key in sorted(

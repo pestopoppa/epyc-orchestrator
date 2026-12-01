@@ -84,6 +84,18 @@ def _load_live_stack_prior_roles(
     return dict(sorted(live_stack_role_records(stack_priors_path).items()))
 
 
+def _load_default_launch_stack_prior_roles(
+    stack_priors_path: Path = STACK_PRIORS_PATH,
+) -> dict[str, dict[str, Any]]:
+    """Return live stack-prior roles launched by a default ``start``."""
+    try:
+        from src.registry.stack_priors import live_stack_default_launch_role_records
+    except ImportError:
+        return {}
+
+    return dict(sorted(live_stack_default_launch_role_records(stack_priors_path).items()))
+
+
 def _read_stack_prior_default_roles(
     stack_priors_path: Path = STACK_PRIORS_PATH,
 ) -> list[str]:
@@ -94,7 +106,7 @@ def _read_stack_prior_default_roles(
     changes.
     """
     active: list[str] = []
-    for role_name, record in _load_live_stack_prior_roles(stack_priors_path).items():
+    for role_name, record in _load_default_launch_stack_prior_roles(stack_priors_path).items():
         if role_name in STACK_PRIOR_SEEDING_EXCLUDED_ROLES:
             continue
         serving = record.get("serving")
@@ -142,7 +154,7 @@ def _read_stack_prior_active_roles(
 ) -> list[dict[str, Any]]:
     """Read active seeding role metadata from generated stack priors."""
     active: list[dict[str, Any]] = []
-    for role_name, record in _load_live_stack_prior_roles(stack_priors_path).items():
+    for role_name, record in _load_default_launch_stack_prior_roles(stack_priors_path).items():
         if (
             role_name in STACK_PRIOR_SEEDING_EXCLUDED_ROLES
             or role_name in SEEDING_EXCLUDED_ROLES

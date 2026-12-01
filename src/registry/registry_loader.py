@@ -448,10 +448,13 @@ class RegistryLoader:
         # speculative_decoding sub-config, populate draft_role and k from it
         draft_role = accel_data.get("draft_role")
         draft_k = accel_data.get("k")
+        if draft_k is None:
+            draft_k = accel_data.get("draft_max")
         spec_sub = accel_data.get("speculative_decoding", {})
         if spec_sub:
             draft_role = draft_role or spec_sub.get("draft_role")
-            draft_k = draft_k or spec_sub.get("k")
+            if draft_k is None:
+                draft_k = spec_sub.get("k") if spec_sub.get("k") is not None else spec_sub.get("draft_max")
         # Resolve lookup flag: check spec_sub first, then top-level
         lookup = spec_sub.get("lookup", accel_data.get("lookup", False))
         # Resolve corpus_retrieval: check runtime_defaults, then accel_data

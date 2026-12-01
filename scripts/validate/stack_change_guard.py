@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from src.registry.stack_priors import (  # noqa: E402
     _launch_runtime_record,
     _server_mode_launch_requirement_overrides,
+    stack_prior_default_launched,
     validate_stack_priors_contract,
 )
 
@@ -1383,6 +1384,7 @@ def _launch_manifest_targets_or_error(
                             "port": port,
                             "ports": [],
                             "tier": tier,
+                            "default_launch": tier == "hot",
                             "effective_context_tokens": server_context,
                             "launch_entries": [],
                             "launch_requirements": {},
@@ -1965,6 +1967,25 @@ def validate_launch_manifest_serving_alignment(
                 f"role {role!r} serving.tier {serving.get('tier')!r} "
                 f"does not match launch manifest tier {target_tier!r}"
             )
+        if "default_launch" in serving:
+            declared_default_launch = serving.get("default_launch")
+            if not isinstance(declared_default_launch, bool):
+                errors.append(
+                    f"role {role!r} serving.default_launch must be a bool, "
+                    f"got {declared_default_launch!r}"
+                )
+            else:
+                target_default_launch = target.get("default_launch")
+                if not isinstance(target_default_launch, bool) and target_tier in ("hot", "warm"):
+                    target_default_launch = target_tier == "hot"
+                if (
+                    isinstance(target_default_launch, bool)
+                    and declared_default_launch != target_default_launch
+                ):
+                    errors.append(
+                        f"role {role!r} serving.default_launch {declared_default_launch!r} "
+                        f"does not match launch manifest default_launch {target_default_launch!r}"
+                    )
         if (
             isinstance(target_context, int)
             and serving.get("effective_context_tokens") != target_context
@@ -3148,6 +3169,15 @@ def validate_stack_priors(
                 errors.append(
                     f"live HOT role {role!r} has memory_cost={priors_block.get('memory_cost')!r}"
                 )
+            if serving.get("tier") == "warm":
+                if serving.get("default_launch") is True:
+                    errors.append(
+                        f"live WARM role {role!r} must not set serving.default_launch=True"
+                    )
+                elif stack_prior_default_launched(record):
+                    errors.append(
+                        f"live WARM role {role!r} must not be classified as default_launch"
+                    )
         if known_gaps:
             undeclared = 0
             for gap in known_gaps:

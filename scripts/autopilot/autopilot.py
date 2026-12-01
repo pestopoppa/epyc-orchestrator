@@ -8694,7 +8694,7 @@ def _slot_query_ports_from_stack_priors(
     stack_priors_path: Path = STACK_PRIORS_PATH,
 ) -> dict[str, list[int]]:
     """Return primary live llama-server ports by role from generated stack priors."""
-    return live_stack_slot_query_ports(stack_priors_path)
+    return live_stack_slot_query_ports(stack_priors_path, default_launch_only=True)
 
 
 def _slot_query_ports() -> dict[str, list[int]]:

@@ -299,6 +299,32 @@ def live_stack_role_records(path: Path = DEFAULT_OUTPUT) -> dict[str, dict[str, 
     return live
 
 
+def stack_prior_default_launched(record: dict[str, Any]) -> bool:
+    """Whether a default ``start`` launches the role represented by this record.
+
+    WARM roles remain ``live_stack`` (declared and routable once started), but do
+    not count as expected after default start. Pre-flag artifacts fall back to tier.
+    """
+    serving = record.get("serving") if isinstance(record, dict) else None
+    if not isinstance(serving, dict):
+        return False
+    flag = serving.get("default_launch")
+    if isinstance(flag, bool):
+        return flag
+    return serving.get("tier") != "warm"
+
+
+def live_stack_default_launch_role_records(
+    path: Path = DEFAULT_OUTPUT,
+) -> dict[str, dict[str, Any]]:
+    """Return live stack-prior role records whose serving process starts by default."""
+    return {
+        role: record
+        for role, record in live_stack_role_records(path).items()
+        if stack_prior_default_launched(record)
+    }
+
+
 def launcher_tenant_role_records(path: Path = DEFAULT_OUTPUT) -> dict[str, dict[str, Any]]:
     """Return launcher-tenant stack-prior role records keyed by role name.
 
@@ -619,10 +645,19 @@ def _stack_prior_serves_llama_slots(serving: dict[str, Any]) -> bool:
     return isinstance(binary_path, str) and Path(binary_path).name == "llama-server"
 
 
-def live_stack_slot_query_ports(path: Path = DEFAULT_OUTPUT) -> dict[str, list[int]]:
+def live_stack_slot_query_ports(
+    path: Path = DEFAULT_OUTPUT,
+    *,
+    default_launch_only: bool = False,
+) -> dict[str, list[int]]:
     """Return live llama-server slot-query ports keyed by canonical role."""
     ports_by_role: dict[str, set[int]] = {}
-    for role, record in live_stack_role_records(path).items():
+    records = (
+        live_stack_default_launch_role_records(path)
+        if default_launch_only
+        else live_stack_role_records(path)
+    )
+    for role, record in records.items():
         serving = stack_prior_serving(record)
         if not _stack_prior_serves_llama_slots(serving):
             continue
@@ -1306,6 +1341,16 @@ def _stack_manifest_info(
                             launch_requirements,
                         ),
                     }
+    default_ports = {
+        server.get("port")
+        for server in _filter_by_numa_mode(HOT_SERVERS, numa_mode)
+        if isinstance(server, dict) and isinstance(server.get("port"), int)
+    }
+    for record in roles.values():
+        record["default_launch"] = bool(
+            not record.get("launcher_only_tenant")
+            and set(record.get("ports") or []) & default_ports
+        )
     return aliases, roles
 
 
@@ -2840,17 +2885,27 @@ def _serving_record(
     else:
         endpoint = None
 
+    resolved_tier = (
+        launch_cfg.get("tier")
+        if isinstance(launch_cfg, dict) and launch_cfg.get("tier") is not None
+        else server_cfg.get("tier")
+        if isinstance(server_cfg, dict)
+        else None
+    )
+    default_launch = (
+        bool(launch_cfg["default_launch"])
+        if isinstance(launch_cfg, dict) and "default_launch" in launch_cfg
+        else (resolved_tier != "warm" if isinstance(launch_cfg, dict) else False)
+    )
+
     return {
         "endpoint": endpoint,
         "server_role": server_role,
         "binding": binding,
         "ports": sorted_ports,
         "slots": slots if isinstance(slots, int) and slots > 0 else None,
-        "tier": launch_cfg.get("tier")
-        if isinstance(launch_cfg, dict) and launch_cfg.get("tier") is not None
-        else server_cfg.get("tier")
-        if isinstance(server_cfg, dict)
-        else None,
+        "tier": resolved_tier,
+        "default_launch": default_launch,
         "effective_context_tokens": launch_cfg.get("effective_context_tokens")
         if isinstance(launch_cfg, dict)
         and isinstance(launch_cfg.get("effective_context_tokens"), int)
