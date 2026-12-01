@@ -9,14 +9,11 @@ ledger fold replayed the state WITHOUT it. These tests fail on the pre-AP-57 cod
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
-sys.path.insert(0, str(REPO_ROOT))
 
 import autopilot  # type: ignore[import-not-found]  # noqa: E402
 from experiment_journal import (  # type: ignore[import-not-found]  # noqa: E402

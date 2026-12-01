@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
-sys.path.insert(0, str(ROOT))
 
 import bsv2_accept_rigor as rig  # noqa: E402
 from scripts.autopilot import actions  # noqa: E402

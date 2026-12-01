@@ -6,12 +6,8 @@ confidence policy, and the diff severities the observe-only run would journal.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
-# scripts/autopilot is not a package / not on the default test path (mirror autopilot.py's runtime).
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "autopilot"))
 
 from bsv_observe import (  # noqa: E402
     SUITE_PASS_QUALITY,

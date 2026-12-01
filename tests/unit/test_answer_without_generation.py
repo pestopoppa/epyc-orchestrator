@@ -21,11 +21,9 @@ a path that reports no fresh decode.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
 
 from src.autopilot_core.measurement_guards import (  # noqa: E402
     DISPOSITION_INFRA_FAILED,

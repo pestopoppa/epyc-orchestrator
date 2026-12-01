@@ -10,11 +10,9 @@ change (with a churn guard) and the paired diagnostic skips foreign-regime draws
 from __future__ import annotations
 
 import os
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -44,8 +42,6 @@ def _pinned_clock(monkeypatch):
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from src.autopilot_core import ap55_promotion_gate as g  # noqa: E402
 from src.autopilot_core import infra_fingerprint as inf  # noqa: E402

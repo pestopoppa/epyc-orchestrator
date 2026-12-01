@@ -9,10 +9,8 @@ outside [0, QUALITY_MAX] and falls back to a safe default, so a corrupt baseline
 file can never silently poison the gate again.
 """
 
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "autopilot"))
 
 from safety_gate import Baseline, QUALITY_MAX  # noqa: E402
 
