@@ -134,6 +134,64 @@ def _era_ref(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def load_scoped_era_rows(
+    scope: str,
+    base: dict[str, Any],
+    target: Path,
+    now: datetime | date | float | int | None,
+) -> dict[str, Any] | tuple[list[dict[str, Any]], float]:
+    """Read the registry and return ``(rows_for_scope, now_epoch)``, fail-closed.
+
+    On any read/parse/shape/``now``/boundary-timestamp problem returns the error dict
+    (``base`` merged with ``status`` + ``reason``) instead, so callers just
+    ``return`` it. Rows are validated for ``from``/``until`` parseability.
+    """
+    try:
+        raw = target.read_text()
+    except OSError as exc:
+        return {
+            **base,
+            "status": "missing_registry",
+            "reason": f"instrument-era registry unavailable: {exc}",
+        }
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        return {
+            **base,
+            "status": "invalid_registry",
+            "reason": f"instrument-era registry is not valid YAML: {exc}",
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("eras"), list):
+        return {
+            **base,
+            "status": "invalid_registry",
+            "reason": "instrument-era registry must contain an eras list",
+        }
+    try:
+        now_epoch = _now_epoch(now)
+    except ValueError as exc:
+        return {**base, "status": "invalid_now", "reason": str(exc)}
+
+    rows: list[dict[str, Any]] = []
+    for row in data["eras"]:
+        if not isinstance(row, dict) or str(row.get("scope", "")).strip() != scope:
+            continue
+        for key in ("from", "until"):
+            if _has_boundary(row.get(key)) and _parse_epoch(row.get(key)) is None:
+                return {
+                    **base,
+                    "status": "invalid_registry",
+                    "reason": (
+                        "instrument-era registry has an invalid "
+                        f"{scope} {key} timestamp "
+                        f"on era {row.get('id', '<unknown>')!r}"
+                    ),
+                }
+        rows.append(row)
+    return rows, now_epoch
+
+
 def designed_core_activation_guard(
     core_id: str,
     *,
@@ -162,58 +220,15 @@ def designed_core_activation_guard(
             "reason": "designed-core activation requires a non-empty core_id",
         }
 
-    try:
-        raw = target.read_text()
-    except OSError as exc:
-        return {
-            **base,
-            "status": "missing_registry",
-            "reason": f"instrument-era registry unavailable: {exc}",
-        }
-
-    try:
-        data = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
-        return {
-            **base,
-            "status": "invalid_registry",
-            "reason": f"instrument-era registry is not valid YAML: {exc}",
-        }
-    if not isinstance(data, dict) or not isinstance(data.get("eras"), list):
-        return {
-            **base,
-            "status": "invalid_registry",
-            "reason": "instrument-era registry must contain an eras list",
-        }
-
-    try:
-        now_epoch = _now_epoch(now)
-    except ValueError as exc:
-        return {
-            **base,
-            "status": "invalid_now",
-            "reason": str(exc),
-        }
+    loaded = load_scoped_era_rows(AUTOPILOT_QUALITY_SCOPE, base, target, now)
+    if isinstance(loaded, dict):
+        return loaded
+    scoped_rows, now_epoch = loaded
 
     active_quality_rows: list[dict[str, Any]] = []
     active_core_rows: list[dict[str, Any]] = []
     inactive_matching_rows: list[dict[str, Any]] = []
-    for row in data["eras"]:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("scope", "")).strip() != AUTOPILOT_QUALITY_SCOPE:
-            continue
-        for key in ("from", "until"):
-            if _has_boundary(row.get(key)) and _parse_epoch(row.get(key)) is None:
-                return {
-                    **base,
-                    "status": "invalid_registry",
-                    "reason": (
-                        "instrument-era registry has an invalid "
-                        f"{AUTOPILOT_QUALITY_SCOPE} {key} timestamp "
-                        f"on era {row.get('id', '<unknown>')!r}"
-                    ),
-                }
+    for row in scoped_rows:
         row_core_id = str(row.get("core_id", "")).strip()
         active = _is_active(row, now_epoch)
         if active:
@@ -288,52 +303,13 @@ def active_eval_quality_era(
         "path": str(target),
     }
 
-    try:
-        raw = target.read_text()
-    except OSError as exc:
-        return {
-            **base,
-            "status": "missing_registry",
-            "reason": f"instrument-era registry unavailable: {exc}",
-        }
-
-    try:
-        data = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
-        return {
-            **base,
-            "status": "invalid_registry",
-            "reason": f"instrument-era registry is not valid YAML: {exc}",
-        }
-    if not isinstance(data, dict) or not isinstance(data.get("eras"), list):
-        return {
-            **base,
-            "status": "invalid_registry",
-            "reason": "instrument-era registry must contain an eras list",
-        }
-
-    try:
-        now_epoch = _now_epoch(now)
-    except ValueError as exc:
-        return {**base, "status": "invalid_now", "reason": str(exc)}
+    loaded = load_scoped_era_rows(EVAL_QUALITY_SCOPE, base, target, now)
+    if isinstance(loaded, dict):
+        return loaded
+    scoped_rows, now_epoch = loaded
 
     active_rows: list[dict[str, Any]] = []
-    for row in data["eras"]:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("scope", "")).strip() != EVAL_QUALITY_SCOPE:
-            continue
-        for key in ("from", "until"):
-            if _has_boundary(row.get(key)) and _parse_epoch(row.get(key)) is None:
-                return {
-                    **base,
-                    "status": "invalid_registry",
-                    "reason": (
-                        "instrument-era registry has an invalid "
-                        f"{EVAL_QUALITY_SCOPE} {key} timestamp "
-                        f"on era {row.get('id', '<unknown>')!r}"
-                    ),
-                }
+    for row in scoped_rows:
         if _is_active(row, now_epoch):
             active_rows.append(row)
 
