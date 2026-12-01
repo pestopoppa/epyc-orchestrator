@@ -10,6 +10,11 @@ import threading
 import time
 from typing import Any, Protocol
 
+from src.voice.context_manager import (
+    ContextTrimResult,
+    ContextTrimStrategy,
+    InterlocutorContextManager,
+)
 from src.voice.contracts import (
     AudioQueue,
     InterlocutorBackend,
@@ -149,7 +154,12 @@ class VoiceController:
         interlocutor_key: str = "voice:interlocutor",
         clock: Callable[[], float] = time.monotonic,
         on_routing_decision: Callable[[VoiceRoutingDecision], None] | None = None,
+        context_manager: InterlocutorContextManager | None = None,
     ) -> None:
+        if context_manager is not None and not isinstance(
+            context_manager, InterlocutorContextManager
+        ):
+            raise TypeError("context_manager must be an InterlocutorContextManager or None")
         self._cascade = cascade
         self._audio_queue = audio_queue
         self._interlocutor = interlocutor
@@ -159,6 +169,7 @@ class VoiceController:
         self._interlocutor_key = interlocutor_key
         self._clock = clock
         self._on_routing_decision = on_routing_decision
+        self._context_manager = context_manager
         self._circuit = _InterlocutorCircuit(
             failure_threshold=interlocutor_failure_threshold,
             cooldown_s=interlocutor_cooldown_s,
@@ -178,11 +189,35 @@ class VoiceController:
         self._rejected_turns = 0
         self._recoveries = 0
         self._reason_counts: dict[str, int] = {}
+        self._last_context_trim: ContextTrimResult | None = None
+        self._context_trim_count = 0
+        self._context_tokens_reclaimed = 0
 
     @property
     def last_routing_decision(self) -> VoiceRoutingDecision | None:
         with self._state_lock:
             return self._last_decision
+
+    @property
+    def last_context_trim(self) -> ContextTrimResult | None:
+        with self._state_lock:
+            return self._last_context_trim
+
+    @property
+    def context_manager(self) -> InterlocutorContextManager | None:
+        return self._context_manager
+
+    def prepare_turn_context(
+        self,
+        turn: VoiceTurn,
+        *,
+        strategy: ContextTrimStrategy | str | None = None,
+    ) -> tuple[VoiceTurn, ContextTrimResult | None]:
+        """Apply optional interlocutor context budgeting to ``turn`` without dispatching."""
+        self._validate_turn(turn)
+        if self._context_manager is None:
+            return turn, None
+        return self._context_manager.apply_to_turn(turn, strategy=strategy)
 
     @property
     def routing_history(self) -> tuple[VoiceRoutingDecision, ...]:
@@ -243,6 +278,14 @@ class VoiceController:
                 "interlocutor_languages": sorted(self._interlocutor_languages),
                 "cascade_languages": sorted(self._cascade_languages),
                 "last_decision": self._last_decision.to_dict() if self._last_decision is not None else None,
+                "context_manager_configured": self._context_manager is not None,
+                "context_trim_count": self._context_trim_count,
+                "context_tokens_reclaimed": self._context_tokens_reclaimed,
+                "last_context_trim": (
+                    self._last_context_trim.to_dict()
+                    if self._last_context_trim is not None
+                    else None
+                ),
             }
 
     def respond(self, turn: VoiceTurn) -> Iterator[VoiceEvent]:
@@ -299,6 +342,14 @@ class VoiceController:
                 )
                 yield VoiceEvent("error", f"unsupported_language: {decision.error_detail}")
                 return
+
+            if self._context_manager is not None:
+                turn, trim_result = self._context_manager.apply_to_turn(turn)
+                with self._state_lock:
+                    self._last_context_trim = trim_result
+                    if trim_result.trimmed:
+                        self._context_trim_count += 1
+                    self._context_tokens_reclaimed += trim_result.reclaimed_tokens
 
             if action == "interlocutor":
                 assert self._interlocutor is not None

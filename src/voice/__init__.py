@@ -1,6 +1,17 @@
 """Transport-neutral voice controller contracts and injected backends."""
 
 from src.voice.cascade import CascadeBackend
+from src.voice.context_manager import (
+    ContextTrimResult,
+    ContextTrimStrategy,
+    DEFAULT_INTERLOCUTOR_CONTEXT_BUDGET_TOKENS,
+    DEFAULT_INTERLOCUTOR_RESERVE_TOKENS,
+    InterlocutorContextBudget,
+    InterlocutorContextManager,
+    InterlocutorContextTurn,
+    estimate_audio_tokens,
+    estimate_turn_tokens,
+)
 from src.voice.contracts import (
     VoiceEvent,
     VoiceRoutingDecision,
@@ -27,8 +38,15 @@ from src.voice.routing_config import (
 
 __all__ = [
     "CascadeBackend",
+    "ContextTrimResult",
+    "ContextTrimStrategy",
     "DEFAULT_CASCADE_LANGUAGES",
+    "DEFAULT_INTERLOCUTOR_CONTEXT_BUDGET_TOKENS",
+    "DEFAULT_INTERLOCUTOR_RESERVE_TOKENS",
     "DEFAULT_VOICE_COGNITION_TARGET",
+    "InterlocutorContextBudget",
+    "InterlocutorContextManager",
+    "InterlocutorContextTurn",
     "VOICE_COGNITION_TARGET_ENV",
     "VOICE_ROUTING_CONFIG_PATH_ENV",
     "VoiceCognitionRoute",
@@ -39,6 +57,8 @@ __all__ = [
     "VoiceRoutingDecision",
     "VoiceRoutingReason",
     "VoiceTurn",
+    "estimate_audio_tokens",
+    "estimate_turn_tokens",
     "language_supported",
     "load_voice_routing_config",
     "normalize_language_tag",
