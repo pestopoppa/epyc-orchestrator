@@ -9,14 +9,12 @@ value -- and the clean baseline is asserted separately so a vacuous pass is visi
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.validate.check_shared_with_derivations import (  # noqa: E402
     SourceError,

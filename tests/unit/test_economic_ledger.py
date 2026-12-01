@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import importlib
 import json
-import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
 
 ledger_mod = importlib.import_module("scripts.economics.ledger")
 digest = importlib.import_module("scripts.autopilot.digest")

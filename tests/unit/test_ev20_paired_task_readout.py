@@ -1,11 +1,8 @@
 """EV-20: per-task paired path of evaluate_skill_efficacy (pure functions, zero inference)."""
 
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "autopilot"))
 
 from skill_efficacy import (  # noqa: E402
     evaluate_skill_efficacy,

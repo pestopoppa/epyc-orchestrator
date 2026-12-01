@@ -1,12 +1,10 @@
 """Focused regressions for independently repairable E5 defects."""
 
 import os
-import sys
 import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import autopilot_tui  # noqa: E402
 import eval_tower  # noqa: E402

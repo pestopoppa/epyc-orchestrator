@@ -25,14 +25,11 @@ axis is NOT stamped where ``update_tier`` would not have re-measured ``frontdoor
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
-sys.path.insert(0, str(REPO_ROOT))
 
 import autopilot  # type: ignore[import-not-found]  # noqa: E402
 import eval_tower  # type: ignore[import-not-found]  # noqa: E402

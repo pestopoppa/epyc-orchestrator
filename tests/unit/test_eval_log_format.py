@@ -8,7 +8,6 @@ from pathlib import Path
 
 
 _ROOT = Path(__file__).resolve().parents[2] / "scripts" / "benchmark"
-sys.path.insert(0, str(_ROOT))
 _SPEC = importlib.util.spec_from_file_location("eval_log_format_test", _ROOT / "eval_log_format.py")
 _MOD = importlib.util.module_from_spec(_SPEC)
 sys.modules["eval_log_format_test"] = _MOD

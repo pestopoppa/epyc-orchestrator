@@ -1,12 +1,9 @@
 """Accepted warrant telemetry is evidence-bound and cannot decide a gate."""
 import importlib
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT))
-sys.path.insert(0,str(ROOT/'scripts/autopilot'))
 actions=importlib.import_module('actions')
 journal=importlib.import_module('experiment_journal')
 

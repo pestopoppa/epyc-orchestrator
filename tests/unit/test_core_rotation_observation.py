@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from datetime import datetime, timezone
@@ -11,7 +10,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AUTOPILOT = ROOT / "scripts" / "autopilot"
-sys.path.insert(0, str(AUTOPILOT))
 
 import core_rotation_observation as ap70  # noqa: E402
 import autopilot  # noqa: E402

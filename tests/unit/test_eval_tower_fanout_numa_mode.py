@@ -18,13 +18,11 @@ Mode vocabulary is ``scripts/server/stack_numa_mode.VALID_STACK_NUMA_MODES``
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 import eval_tower  # noqa: E402
 

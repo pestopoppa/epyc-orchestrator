@@ -4,11 +4,9 @@ cluster into one robust-median Pareto representative instead of fragmenting. Loc
 live-archive fingerprint (autopilot._config_fingerprint) and the dashboard reconstruction's
 mirror (dashboard._config_fingerprint_from_row). See the 2026-06-04 MAD policy correction.
 """
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "autopilot"))
 
 from autopilot import _config_fingerprint, _EPHEMERAL_ACTION_KEYS  # type: ignore[import-not-found]
 from src.api.routes.dashboard import _config_fingerprint_from_row
