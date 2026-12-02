@@ -23,7 +23,7 @@ from src.embedding_pool.client import PooledEmbeddingClient
 from src.embedding_pool.fake import FakeEmbeddingServers
 from src.embedding_pool.policy import EmbeddingPoolPolicy
 from src.embedding_pool.scheduler import EmbeddingScheduler
-from tests.unit.test_embedding_pool_scheduler import NODES, make_topology
+from tests.support.topology import NODES, make_topology
 
 CAP = 1
 FULL_NEIGHBOURS = (8090, 8091, 8092, 8093, 8094, 8095)  # :8070 spans nodes 0-3

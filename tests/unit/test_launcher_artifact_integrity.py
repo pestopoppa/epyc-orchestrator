@@ -10,7 +10,7 @@ import yaml
 
 from scripts.server import orchestrator_stack as oss
 from src.registry import artifact_integrity as ai
-from tests.unit.test_artifact_integrity import TEMPLATE, make_gguf, sha
+from tests.support.artifact_helpers import TEMPLATE, make_gguf, sha
 
 
 def _setup(tmp_path, monkeypatch, *, pin_template: str | None, with_file: bool):

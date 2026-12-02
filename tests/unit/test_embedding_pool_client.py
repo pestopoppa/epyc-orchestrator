@@ -31,7 +31,7 @@ from src.embedding_pool.client import (
 from src.embedding_pool.fake import FakeEmbeddingServers, FakePooledEmbedder, fake_vector
 from src.embedding_pool.policy import EmbeddingPoolPolicy
 from src.embedding_pool.scheduler import EmbeddingScheduler
-from tests.unit.test_embedding_pool_scheduler import NODES, make_topology
+from tests.support.topology import NODES, make_topology
 
 DIM = 32
 

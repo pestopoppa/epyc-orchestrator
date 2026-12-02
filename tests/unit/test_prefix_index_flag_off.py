@@ -241,7 +241,7 @@ def test_passthrough_forwards_raw_bytes_and_records_no_index(monkeypatch, tmp_pa
 
     from src.api import app
     from src.api.routes import passthrough as pt
-    from tests.unit.test_passthrough_route import FakeLlamaServer
+    from tests.support.fakes import FakeLlamaServer
 
     srv = FakeLlamaServer()
     try:

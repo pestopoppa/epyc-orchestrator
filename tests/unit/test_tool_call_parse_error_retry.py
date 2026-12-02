@@ -4,7 +4,6 @@ parser loss re-prompt once; a generic 5xx stays infra; a second failure is a no-
 from __future__ import annotations
 
 import json
-from typing import Any
 from unittest.mock import Mock, patch
 
 import httpx
@@ -21,7 +20,7 @@ GENERIC_500 = {"error": {"code": 500, "type": "server_error", "message": "slot c
 
 
 def _role_config():
-    from tests.unit.test_chat_stream_timings import _role_config as rc
+    from tests.support.stream_fakes import _role_config as rc
 
     return rc()
 
@@ -178,7 +177,7 @@ def test_truncated_opener_not_retried(monkeypatch):
 def _stream_run(monkeypatch, streams, flag):
     import src.features as feature_module
     from src.model_server import InferenceRequest
-    from tests.unit.test_stream_degeneration_guard import _FakeStream
+    from tests.support.stream_fakes import _FakeStream
 
     monkeypatch.setattr(feature_module.features(), "tool_call_parse_error_retry", flag)
     backend = _backend()
