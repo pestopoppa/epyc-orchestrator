@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 import pytest
 
-from src.retrieval import colbert_encoder, kb_rag, kb_rag_query_telemetry as tel
-from tests.unit.test_retrieval_prefix_convention import _build, _query, _tiny_corpus
+from src.retrieval import colbert_encoder, kb_rag
+from src.retrieval import kb_rag_query_telemetry as tel
+from tests.support.kb_retrieval_helpers import _build, _query, _tiny_corpus
 
 _REAL_TOKENIZER = colbert_encoder.DEFAULT_MODEL_DIR / "tokenizer.json"
 

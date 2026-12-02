@@ -23,8 +23,8 @@ from pydantic import ValidationError
 from src.api.models import ChatRequest
 from src.embedding_pool.fake import FakePooledEmbedder
 from src.repl_environment import REPLEnvironment
-from src.repl_environment.context_bundle import ContextBundle, repl_view
 from src.repl_environment import context_search as cs
+from src.repl_environment.context_bundle import ContextBundle, repl_view
 from src.repl_environment.context_search import (
     DENSE_BATCH_CHUNKS,
     INDEX_TIMEOUT_MAX_S,
@@ -369,7 +369,7 @@ def _bundle_file(tmp_path):
 
 
 def test_cli_sends_context_search_and_requires_the_echo(tmp_path):
-    from tests.unit.test_autokernel_actor_cli import MockChat, chat_response, run_main
+    from tests.support.actor_cli_helpers import MockChat, chat_response, run_main
 
     pulls = {"schema": "epyc.orchestrator.context_pulls.v1", "totals": {},
              "search": {"enabled": True, "calls": 2}}

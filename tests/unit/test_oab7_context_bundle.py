@@ -615,7 +615,13 @@ def _bundle_file(tmp_path: Path) -> Path:
 
 
 def test_cli_sends_the_bundle_and_keeps_the_pull_accounting(tmp_path):
-    from tests.unit.test_autokernel_actor_cli import MockChat, OK_SCHEMA, _schema_file, chat_response, run_main
+    from tests.support.actor_cli_helpers import (
+        OK_SCHEMA,
+        MockChat,
+        _schema_file,
+        chat_response,
+        run_main,
+    )
 
     pulls = {"schema": PULLS_SCHEMA, "totals": {"bytes_pulled": 123}}
     sidecar = tmp_path / "prov.json"
@@ -639,7 +645,7 @@ def test_cli_sends_the_bundle_and_keeps_the_pull_accounting(tmp_path):
 
 
 def test_cli_fails_when_the_server_did_not_attach_the_bundle(tmp_path):
-    from tests.unit.test_autokernel_actor_cli import MockChat, chat_response, run_main
+    from tests.support.actor_cli_helpers import MockChat, chat_response, run_main
 
     with MockChat(body=chat_response('{"ok": true}')) as mock:         # no context_pulls
         code, out, err = run_main(["--root", str(tmp_path), "--url", mock.url,
@@ -649,7 +655,7 @@ def test_cli_fails_when_the_server_did_not_attach_the_bundle(tmp_path):
 
 
 def test_cli_bundle_flag_misuse(tmp_path):
-    from tests.unit.test_autokernel_actor_cli import run_main
+    from tests.support.actor_cli_helpers import run_main
 
     code, _, err = run_main(["--root", str(tmp_path), "--mode", "auto",
                              "--context-bundle", str(_bundle_file(tmp_path))])

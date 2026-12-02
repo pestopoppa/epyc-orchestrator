@@ -202,7 +202,7 @@ def test_cli_sends_bundle_and_scouts_together(tmp_path):
     echoes (context_pulls AND scouts)."""
     import json
 
-    from tests.unit.test_autokernel_actor_cli import (
+    from tests.support.actor_cli_helpers import (
         OK_SCHEMA,
         MockChat,
         _schema_file,
