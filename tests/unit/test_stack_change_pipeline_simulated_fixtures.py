@@ -1057,34 +1057,7 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
             launcher._resolve_thread_count("frontdoor")
 
 
-def test_simulated_frontdoor_swap_updates_generated_consumers_with_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    roles = {"frontdoor", "worker_summarize"}
-    config = _config(tmp_path, mode="update", roles=roles)
-    _base_frontdoor_registry(config.lean_registry)
-    assert run_stack_change_pipeline(config).ok
-    descriptors_before = config.descriptors.read_text(encoding="utf-8")
-    priors_before = config.stack_priors.read_text(encoding="utf-8")
-    _swapped_frontdoor_registry(config.lean_registry)
-
-    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
-    check_report = run_stack_change_pipeline(check_config)
-
-    assert not check_report.ok
-    descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
-    assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
-    assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
-    assert config.stack_priors.read_text(encoding="utf-8") == priors_before
-
-    approved_config = StackChangePipelineConfig(
-        **{**config.__dict__, "allow_descriptor_model_removal": True}
-    )
-    update_report = run_stack_change_pipeline(approved_config)
-
-    assert update_report.ok
+def _verify_frontdoor_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
     assert [model["model_id"] for model in descriptors["models"]] == [
         "qwen3.6-35b-a3b-q4_k_m"
@@ -1095,21 +1068,12 @@ def test_simulated_frontdoor_swap_updates_generated_consumers_with_approval(
         assert priors["roles"][role]["model_id"] == "qwen3.6-35b-a3b-q4_k_m"
         assert priors["roles"][role]["priors"]["throughput_tps"] == 18.5
         assert priors["roles"][role]["priors"]["quality_overall"] == pytest.approx(0.874)
+    return priors
 
-    operator_summary = config.operator_summary.read_text(encoding="utf-8")
-    assert "Source: `orchestration/derived/stack_priors.yaml`" in operator_summary
-    for role in roles:
-        assert f"| {role}" in operator_summary
-        assert priors["roles"][role]["display_name"] in operator_summary
-    assert "Qwen_Qwen3.6-35B-A3B-Q8_0" not in operator_summary
 
-    system_card = gen_system_card.generate_system_card(config.repo_root, state_override={})
-    assert "Source: orchestration/derived/stack_priors.yaml" in system_card
-    for role in roles:
-        assert f"| {role} |" in system_card
-        assert priors["roles"][role]["display_name"] in system_card
-    assert "Qwen_Qwen3.6-35B-A3B-Q8_0" not in system_card
-
+def _verify_frontdoor_swap_consumers(
+    config: Any, priors: dict[str, Any], roles: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     from src.api.routes.dashboard_topology import _stack_prior_port_hints
     from src.api.routes.health import _stack_prior_backend_urls
 
@@ -1141,69 +1105,8 @@ def test_simulated_frontdoor_swap_updates_generated_consumers_with_approval(
     assert q_priors.baseline_quality_by_role["frontdoor"] == pytest.approx(0.874)
     assert validate_live_q_scorer_prior_sources(config.stack_priors) == []
 
-    calls: list[dict[str, Any]] = []
-    original_run = pipeline.subprocess.run
 
-    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if command != pipeline._promotion_gate_command():
-            return original_run(command, **kwargs)
-        calls.append({"command": command, **kwargs})
-        return subprocess.CompletedProcess(
-            args=command,
-            returncode=0,
-            stdout="promotion gate ok\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
-    swap_check_config = StackChangePipelineConfig(
-        **{**approved_config.__dict__, "mode": "check", "run_promotion_gate": True}
-    )
-    swap_check_report = run_stack_change_pipeline(swap_check_config)
-
-    assert swap_check_report.ok
-    assert len(calls) == 1
-    assert calls[0]["command"] == pipeline._promotion_gate_command()
-    assert calls[0]["cwd"] == tmp_path
-    assert calls[0]["text"] is True
-    assert calls[0]["capture_output"] is True
-    assert calls[0]["check"] is False
-    promotion_step = next(step for step in swap_check_report.steps if step.name == "promotion_gate")
-    assert promotion_step.status == "ok"
-    assert any("promotion gate ok" in detail for detail in promotion_step.details)
-    assert any(step.name == "operator_summary" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "q_scorer_priors" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "runtime_attestation" and step.status == "ok" for step in swap_check_report.steps)
-
-
-def test_simulated_worker_swap_updates_generated_consumers_with_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    roles = WORKER_LANE_ROLES
-    config = _config(tmp_path, mode="update", roles=roles)
-    _worker_alias_registry(config.lean_registry)
-    assert run_stack_change_pipeline(config).ok
-    descriptors_before = config.descriptors.read_text(encoding="utf-8")
-    priors_before = config.stack_priors.read_text(encoding="utf-8")
-    _swapped_worker_registry(config.lean_registry)
-
-    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
-    check_report = run_stack_change_pipeline(check_config)
-
-    assert not check_report.ok
-    descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
-    assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
-    assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
-    assert config.stack_priors.read_text(encoding="utf-8") == priors_before
-
-    approved_config = StackChangePipelineConfig(
-        **{**config.__dict__, "allow_descriptor_model_removal": True}
-    )
-    update_report = run_stack_change_pipeline(approved_config)
-
-    assert update_report.ok
+def _verify_worker_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
     assert [model["model_id"] for model in descriptors["models"]] == [
         "gemma4-26b-a4b-q8_0"
@@ -1214,21 +1117,12 @@ def test_simulated_worker_swap_updates_generated_consumers_with_approval(
         assert priors["roles"][role]["model_id"] == "gemma4-26b-a4b-q8_0"
         assert priors["roles"][role]["priors"]["throughput_tps"] == 66.2
         assert priors["roles"][role]["priors"]["quality_overall"] == pytest.approx(0.9)
+    return priors
 
-    operator_summary = config.operator_summary.read_text(encoding="utf-8")
-    assert "Source: `orchestration/derived/stack_priors.yaml`" in operator_summary
-    for role in roles:
-        assert f"| {role}" in operator_summary
-        assert priors["roles"][role]["display_name"] in operator_summary
-    assert "gemma-4-26B-A4B-it-Q4_K_M" not in operator_summary
 
-    system_card = gen_system_card.generate_system_card(config.repo_root, state_override={})
-    assert "Source: orchestration/derived/stack_priors.yaml" in system_card
-    for role in roles:
-        assert f"| {role} |" in system_card
-        assert priors["roles"][role]["display_name"] in system_card
-    assert "gemma-4-26B-A4B-it-Q4_K_M" not in system_card
-
+def _verify_worker_swap_consumers(
+    config: Any, priors: dict[str, Any], roles: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     q_priors = stack_prior_q_scorer_priors_by_role(config.stack_priors)
     assert q_priors.baseline_tps_by_role["worker_general"] == 66.2
     assert q_priors.baseline_tps_source_by_role["worker_general"] == PRIOR_SOURCE_STACK_PRIORS
@@ -1250,69 +1144,8 @@ def test_simulated_worker_swap_updates_generated_consumers_with_approval(
         expected_tiers={"worker_general": "tier_2"},
     )
 
-    calls: list[dict[str, Any]] = []
-    original_run = pipeline.subprocess.run
 
-    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if command != pipeline._promotion_gate_command():
-            return original_run(command, **kwargs)
-        calls.append({"command": command, **kwargs})
-        return subprocess.CompletedProcess(
-            args=command,
-            returncode=0,
-            stdout="promotion gate ok\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
-    swap_check_config = StackChangePipelineConfig(
-        **{**approved_config.__dict__, "mode": "check", "run_promotion_gate": True}
-    )
-    swap_check_report = run_stack_change_pipeline(swap_check_config)
-
-    assert swap_check_report.ok
-    assert len(calls) == 1
-    assert calls[0]["command"] == pipeline._promotion_gate_command()
-    assert calls[0]["cwd"] == tmp_path
-    assert calls[0]["text"] is True
-    assert calls[0]["capture_output"] is True
-    assert calls[0]["check"] is False
-    promotion_step = next(step for step in swap_check_report.steps if step.name == "promotion_gate")
-    assert promotion_step.status == "ok"
-    assert any("promotion gate ok" in detail for detail in promotion_step.details)
-    assert any(step.name == "operator_summary" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "q_scorer_priors" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "runtime_attestation" and step.status == "ok" for step in swap_check_report.steps)
-
-
-def test_simulated_vision_swap_updates_generated_consumers_with_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    roles = {"worker_vision", "vision_escalation"}
-    config = _config(tmp_path, mode="update", roles=roles)
-    _vision_registry(config.lean_registry)
-    assert run_stack_change_pipeline(config).ok
-    descriptors_before = config.descriptors.read_text(encoding="utf-8")
-    priors_before = config.stack_priors.read_text(encoding="utf-8")
-    _swapped_vision_registry(config.lean_registry)
-
-    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
-    check_report = run_stack_change_pipeline(check_config)
-
-    assert not check_report.ok
-    descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
-    assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
-    assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
-    assert config.stack_priors.read_text(encoding="utf-8") == priors_before
-
-    approved_config = StackChangePipelineConfig(
-        **{**config.__dict__, "allow_descriptor_model_removal": True}
-    )
-    update_report = run_stack_change_pipeline(approved_config)
-
-    assert update_report.ok
+def _verify_vision_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
     # 2026-07-31 vision unification: ONE :8086 process, so ONE VL descriptor.
     # Was {"qwen2.5-vl-7b-q8_0", "qwen3-vl-30b-a3b-q8_0"} when vision_escalation
@@ -1329,23 +1162,12 @@ def test_simulated_vision_swap_updates_generated_consumers_with_approval(
         assert priors["roles"][role]["priors"]["throughput_tps"] == 5.9
         assert priors["roles"][role]["priors"]["quality_overall"] == pytest.approx(0.92)
     assert priors["roles"]["vision_escalation"]["serving"]["binding"] == "server_mode.shared_with"
+    return priors
 
-    operator_summary = config.operator_summary.read_text(encoding="utf-8")
-    assert "Source: `orchestration/derived/stack_priors.yaml`" in operator_summary
-    for role in roles:
-        assert f"| {role}" in operator_summary
-        assert priors["roles"][role]["display_name"] in operator_summary
-    assert "Qwen2.5-VL-7B-Instruct-Q4_K_M" not in operator_summary
-    assert "Qwen3-VL-30B-A3B-Instruct-Q4_K_M" not in operator_summary
 
-    system_card = gen_system_card.generate_system_card(config.repo_root, state_override={})
-    assert "Source: orchestration/derived/stack_priors.yaml" in system_card
-    for role in roles:
-        assert f"| {role} |" in system_card
-        assert priors["roles"][role]["display_name"] in system_card
-    assert "Qwen2.5-VL-7B-Instruct-Q4_K_M" not in system_card
-    assert "Qwen3-VL-30B-A3B-Instruct-Q4_K_M" not in system_card
-
+def _verify_vision_swap_consumers(
+    config: Any, priors: dict[str, Any], roles: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     from src.api.routes.chat_pipeline.vision_stage import _vl_port_for_role
     from src.api.routes.chat_vision import _vl_url_for_port, _vl_url_for_role
     from src.api.routes.vision_serving import stack_prior_vl_ports
@@ -1385,69 +1207,8 @@ def test_simulated_vision_swap_updates_generated_consumers_with_approval(
         },
     )
 
-    calls: list[dict[str, Any]] = []
-    original_run = pipeline.subprocess.run
 
-    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if command != pipeline._promotion_gate_command():
-            return original_run(command, **kwargs)
-        calls.append({"command": command, **kwargs})
-        return subprocess.CompletedProcess(
-            args=command,
-            returncode=0,
-            stdout="promotion gate ok\n",
-            stderr="",
-        )
-
-    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
-    swap_check_config = StackChangePipelineConfig(
-        **{**approved_config.__dict__, "mode": "check", "run_promotion_gate": True}
-    )
-    swap_check_report = run_stack_change_pipeline(swap_check_config)
-
-    assert swap_check_report.ok
-    assert len(calls) == 1
-    assert calls[0]["command"] == pipeline._promotion_gate_command()
-    assert calls[0]["cwd"] == tmp_path
-    assert calls[0]["text"] is True
-    assert calls[0]["capture_output"] is True
-    assert calls[0]["check"] is False
-    promotion_step = next(step for step in swap_check_report.steps if step.name == "promotion_gate")
-    assert promotion_step.status == "ok"
-    assert any("promotion gate ok" in detail for detail in promotion_step.details)
-    assert any(step.name == "operator_summary" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "q_scorer_priors" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "runtime_attestation" and step.status == "ok" for step in swap_check_report.steps)
-
-
-def test_simulated_ingest_swap_updates_generated_consumers_with_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    roles = INGEST_PROCESS_ROLES
-    config = _config(tmp_path, mode="update", roles=roles)
-    _ingest_registry(config.lean_registry)
-    assert run_stack_change_pipeline(config).ok
-    descriptors_before = config.descriptors.read_text(encoding="utf-8")
-    priors_before = config.stack_priors.read_text(encoding="utf-8")
-    _swapped_ingest_registry(config.lean_registry)
-
-    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
-    check_report = run_stack_change_pipeline(check_config)
-
-    assert not check_report.ok
-    descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
-    assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
-    assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
-    assert config.stack_priors.read_text(encoding="utf-8") == priors_before
-
-    approved_config = StackChangePipelineConfig(
-        **{**config.__dict__, "allow_descriptor_model_removal": True}
-    )
-    update_report = run_stack_change_pipeline(approved_config)
-
-    assert update_report.ok
+def _verify_ingest_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
     assert [model["model_id"] for model in descriptors["models"]] == [
         "qwen3-next-80b-a3b-q8_0"
@@ -1474,19 +1235,12 @@ def test_simulated_ingest_swap_updates_generated_consumers_with_approval(
     host_context = LAUNCH_CONTEXT_TOKENS["architect_critic"]
     assert role["serving"]["effective_context_tokens"] == host_context
     assert role["serving"]["launch"]["runtime"]["cache"]["context_tokens"] == host_context
+    return priors
 
-    operator_summary = config.operator_summary.read_text(encoding="utf-8")
-    assert "Source: `orchestration/derived/stack_priors.yaml`" in operator_summary
-    assert "| ingest_long_context" in operator_summary
-    assert role["display_name"] in operator_summary
-    assert "Qwen3-Next-80B-A3B-Instruct-Q4_K_M" not in operator_summary
 
-    system_card = gen_system_card.generate_system_card(config.repo_root, state_override={})
-    assert "Source: orchestration/derived/stack_priors.yaml" in system_card
-    assert "| ingest_long_context |" in system_card
-    assert role["display_name"] in system_card
-    assert "Qwen3-Next-80B-A3B-Instruct-Q4_K_M" not in system_card
-
+def _verify_ingest_swap_consumers(
+    config: Any, priors: dict[str, Any], roles: set[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     from src.api.routes.dashboard_topology import _stack_prior_port_hints
     from src.api.routes.health import _stack_prior_backend_urls
 
@@ -1514,6 +1268,110 @@ def test_simulated_ingest_swap_updates_generated_consumers_with_approval(
         expected_tiers={"ingest_long_context": "tier_1"},
     )
 
+
+# Per-role expectation table: (roles, base registry, swapped registry,
+# roles whose summary/system-card rows are checked (None = all roles),
+# retired display-name markers that must vanish, priors verifier,
+# consumer verifier).
+_SWAP_CASES = {
+    "frontdoor": (
+        {"frontdoor", "worker_summarize"},
+        _base_frontdoor_registry,
+        _swapped_frontdoor_registry,
+        None,
+        ("Qwen_Qwen3.6-35B-A3B-Q8_0",),
+        _verify_frontdoor_swap_priors,
+        _verify_frontdoor_swap_consumers,
+    ),
+    "worker": (
+        WORKER_LANE_ROLES,
+        _worker_alias_registry,
+        _swapped_worker_registry,
+        None,
+        ("gemma-4-26B-A4B-it-Q4_K_M",),
+        _verify_worker_swap_priors,
+        _verify_worker_swap_consumers,
+    ),
+    "vision": (
+        {"worker_vision", "vision_escalation"},
+        _vision_registry,
+        _swapped_vision_registry,
+        None,
+        ("Qwen2.5-VL-7B-Instruct-Q4_K_M", "Qwen3-VL-30B-A3B-Instruct-Q4_K_M"),
+        _verify_vision_swap_priors,
+        _verify_vision_swap_consumers,
+    ),
+    "ingest": (
+        INGEST_PROCESS_ROLES,
+        _ingest_registry,
+        _swapped_ingest_registry,
+        ("ingest_long_context",),
+        ("Qwen3-Next-80B-A3B-Instruct-Q4_K_M",),
+        _verify_ingest_swap_priors,
+        _verify_ingest_swap_consumers,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_SWAP_CASES))
+def test_simulated_swap_updates_generated_consumers_with_approval(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        roles,
+        base_registry,
+        swapped_registry,
+        summary_roles,
+        retired_markers,
+        verify_priors,
+        verify_consumers,
+    ) = _SWAP_CASES[case]
+    summary_roles = roles if summary_roles is None else summary_roles
+    config = _config(tmp_path, mode="update", roles=roles)
+    base_registry(config.lean_registry)
+    assert run_stack_change_pipeline(config).ok
+    descriptors_before = config.descriptors.read_text(encoding="utf-8")
+    priors_before = config.stack_priors.read_text(encoding="utf-8")
+    swapped_registry(config.lean_registry)
+
+    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
+    check_report = run_stack_change_pipeline(check_config)
+
+    assert not check_report.ok
+    descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
+    assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
+    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
+    assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
+    assert config.stack_priors.read_text(encoding="utf-8") == priors_before
+
+    approved_config = StackChangePipelineConfig(
+        **{**config.__dict__, "allow_descriptor_model_removal": True}
+    )
+    update_report = run_stack_change_pipeline(approved_config)
+
+    assert update_report.ok
+    priors = verify_priors(config, roles)
+
+    operator_summary = config.operator_summary.read_text(encoding="utf-8")
+    assert "Source: `orchestration/derived/stack_priors.yaml`" in operator_summary
+    for role in summary_roles:
+        assert f"| {role}" in operator_summary
+        assert priors["roles"][role]["display_name"] in operator_summary
+    for marker in retired_markers:
+        assert marker not in operator_summary
+
+    system_card = gen_system_card.generate_system_card(config.repo_root, state_override={})
+    assert "Source: orchestration/derived/stack_priors.yaml" in system_card
+    for role in summary_roles:
+        assert f"| {role} |" in system_card
+        assert priors["roles"][role]["display_name"] in system_card
+    for marker in retired_markers:
+        assert marker not in system_card
+
+    verify_consumers(config, priors, roles, monkeypatch)
+
     calls: list[dict[str, Any]] = []
     original_run = pipeline.subprocess.run
 
@@ -1538,6 +1396,9 @@ def test_simulated_ingest_swap_updates_generated_consumers_with_approval(
     assert len(calls) == 1
     assert calls[0]["command"] == pipeline._promotion_gate_command()
     assert calls[0]["cwd"] == tmp_path
+    assert calls[0]["text"] is True
+    assert calls[0]["capture_output"] is True
+    assert calls[0]["check"] is False
     promotion_step = next(step for step in swap_check_report.steps if step.name == "promotion_gate")
     assert promotion_step.status == "ok"
     assert any("promotion gate ok" in detail for detail in promotion_step.details)
