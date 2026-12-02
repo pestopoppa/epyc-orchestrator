@@ -37,7 +37,12 @@ def _tap_record_tool_calls(tap: Any, result: Any, request: Any, *, streamed: boo
     raw = getattr(result, "tool_calls", None)
     calls = [tc for tc in raw if isinstance(tc, dict)] if isinstance(raw, list) else []
     if calls:
-        tap.write_response("" if streamed else result.output, tool_calls=calls)
+        text = "" if streamed else result.output
+        try:
+            tap.write_response(text, tool_calls=calls)
+        except TypeError:
+            if not streamed:
+                tap.write_response(text)
     elif not streamed:
         tap.write_response(result.output)
     if getattr(request, "chat_payload", None) is not None:
