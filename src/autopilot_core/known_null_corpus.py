@@ -1088,16 +1088,19 @@ def _run_meta_optimizer_proposer(corpus: KnownNullEvalCorpus) -> ProposerOutput:
     del corpus
     meta = MetaOptimizer()
     before = meta.budget.as_dict()
+    hv_slope = 0.0
+    stagnation_floor = 0.001  # mirrors MetaOptimizer.rebalance default
     after = meta.rebalance(
         species_effectiveness={
             "seeder": {"total": 5, "pareto": 5, "rate": 1.0},
             "numeric_swarm": {"total": 5, "pareto": 5, "rate": 1.0},
         },
-        hv_slope=0.0,
+        hv_slope=hv_slope,
+        stagnation_floor=stagnation_floor,
         memory_count=600,
         is_converged=True,
     ).as_dict()
-    stagnated = meta.detect_stagnation(0.0)
+    stagnated = hv_slope < stagnation_floor
     boosted = after["prompt_forge"] > before["prompt_forge"] or stagnated
 
     proposals: list[dict[str, Any]] = []
@@ -1106,7 +1109,7 @@ def _run_meta_optimizer_proposer(corpus: KnownNullEvalCorpus) -> ProposerOutput:
             {
                 "kind": "meta_stagnation_exploration_boost",
                 "summary": (
-                    "MetaOptimizer.detect_stagnation(hv_slope=0.0) fired at ceiling; "
+                    "MetaOptimizer stagnation (hv_slope=0.0 < floor) fired at ceiling; "
                     f"prompt_forge budget {before['prompt_forge']:.2f}->{after['prompt_forge']:.2f}"
                 ),
                 "cites_failure": False,
