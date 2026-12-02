@@ -183,12 +183,6 @@ class TestPrefixRouterIntegration:
 class TestLiveServerCaching:
     """Tests that require a live llama-server instance."""
 
-    @pytest.fixture(autouse=True)
-    def skip_without_server(self, request):
-        """Skip tests if --run-server not provided."""
-        if not request.config.getoption("--run-server"):
-            pytest.skip("Need --run-server to run live server tests")
-
     def test_server_health(self, server_url):
         """Verify server is reachable."""
         from src.backends.llama_server import LlamaServerBackend, ServerConfig

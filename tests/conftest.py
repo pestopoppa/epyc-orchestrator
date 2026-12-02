@@ -600,6 +600,12 @@ def pytest_collection_modifyitems(config, items):
             if "requires_live_models" in item.keywords:
                 item.add_marker(skip_live_models)
 
+    if not config.getoption("--run-server"):
+        skip_server = pytest.mark.skip(reason="Need --run-server to run live server tests")
+        for item in items:
+            if "requires_server" in item.keywords:
+                item.add_marker(skip_server)
+
     for item in items:
         for marker in item.iter_markers(name="host_paths"):
             missing = [str(p) for p in marker.args if not Path(p).exists()]

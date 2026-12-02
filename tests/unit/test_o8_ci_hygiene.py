@@ -80,3 +80,43 @@ def test_pytest_config_strict_and_timeout():
     groups = _pyproject()["dependency-groups"]["dev"]
     assert any(d.startswith("pytest>=") for d in groups)
     assert any(d.startswith("pytest-timeout") for d in groups)
+
+
+def test_requires_server_skip_is_centralized_in_conftest():
+    """A6-13: requires_server is skipped centrally, not via per-class fixtures."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("_o8_tests_conftest", ROOT / "tests/conftest.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _Item:
+        def __init__(self):
+            self.keywords = {"requires_server": True}
+            self.markers = []
+
+        def add_marker(self, marker):
+            self.markers.append(marker)
+
+        def iter_markers(self, name=None):
+            return iter(())
+
+    def _run(run_server):
+        config = SimpleNamespace(
+            option=SimpleNamespace(numprocesses=None),
+            getoption=lambda opt, *a, **k: run_server if opt == "--run-server" else True,
+        )
+        item = _Item()
+        mod.pytest_collection_modifyitems(config, [item])
+        return item
+
+    skipped = _run(False)
+    assert any(m.name == "skip" and "--run-server" in m.kwargs["reason"] for m in skipped.markers)
+    assert _run(True).markers == []
+
+    for name in ("test_cache_hits.py", "test_cache_integration.py"):
+        text = (ROOT / "tests/integration" / name).read_text()
+        assert "requires_server" in text
+        assert 'getoption("--run-server")' not in text
+        assert "def skip_without_server" not in text
