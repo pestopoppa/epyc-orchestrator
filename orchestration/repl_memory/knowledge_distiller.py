@@ -95,7 +95,12 @@ class KnowledgeDistiller:
         cluster_sim_threshold: float = DEFAULT_CLUSTER_SIM_THRESHOLD,
         convention_sim_threshold: float = DEFAULT_PATTERN_SIM_THRESHOLD,
         min_validity: float = 0.10,
+        *,
+        episodic_only: bool = False,
     ):
+        # AP-29 control arm: retain raw episodic entries, never abstract.
+        # Default False keeps the L1->L2->L3 behaviour unchanged.
+        self.episodic_only = bool(episodic_only)
         self.store = strategy_store
         self.cluster_sim = cluster_sim_threshold
         self.convention_sim = convention_sim_threshold
@@ -116,6 +121,13 @@ class KnowledgeDistiller:
         source thresholds are simply left alone.
         """
         stats = DistillationStats()
+
+        if self.episodic_only:
+            # Control arm: no pattern/convention rows, no quarantine of raw
+            # rows, no add_convention. Explicit deletions stay the caller's.
+            stats.notes.append("episodic_only: abstraction disabled (AP-29 control arm)")
+            logger.info("Distillation trial=%d: episodic_only, no-op", trial_id)
+            return stats
 
         raw_entries = self._fetch_entries_by_type(
             "raw",

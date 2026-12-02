@@ -386,3 +386,109 @@ def test_ap29_no_abstraction_returns_same_native_rows():
     assert rows(result.control) == rows(result.candidate) == {
         (e["id"], e["description"], e["insight"], "raw") for e in (episodes[0], episodes[2])
     }
+
+
+class TestEpisodicOnlyControlArm:
+    """AP-29 control arm: abstraction disabled, raw rows retained."""
+
+    @staticmethod
+    def _seed(store, species="prompt_forge", n=4, tag="alpha"):
+        for i in range(n):
+            store.store(
+                description=f"{tag} tag detailed strategy entry index {i} long version",
+                insight=f"{tag} insight entry {i} with extra explanatory detail",
+                source_trial_id=i,
+                species=species,
+            )
+
+    @staticmethod
+    def _counts(store):
+        return dict(
+            store._conn.execute(
+                "SELECT entry_type, COUNT(*) FROM strategies GROUP BY entry_type"
+            ).fetchall()
+        )
+
+    def test_default_is_off(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        assert KnowledgeDistiller(store).episodic_only is False
+
+    def test_flag_is_keyword_only(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        with pytest.raises(TypeError):
+            KnowledgeDistiller(store, 0.75, 0.70, 0.10, True)  # type: ignore[misc]
+
+    def test_no_abstraction_rows_created(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        stats = KnowledgeDistiller(store, episodic_only=True).distill(trial_id=20)
+        assert stats.patterns_created == 0
+        assert stats.conventions_created == 0
+        assert stats.raw_entries_consolidated == 0
+        assert self._counts(store) == {"raw": 4}
+        assert store.list_conventions() == []
+
+    def test_raw_rows_not_quarantined(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        before = {
+            r["id"]: store._validity_score(r["id"])
+            for r in store._conn.execute("SELECT id FROM strategies").fetchall()
+        }
+        KnowledgeDistiller(store, episodic_only=True).distill(trial_id=20)
+        after = {i: store._validity_score(i) for i in before}
+        assert after == before
+        types = [r.entry_type for r in store.retrieve("alpha", k=10)]
+        assert types and set(types) == {"raw"}
+
+    def test_idempotent_across_cycles(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        d = KnowledgeDistiller(store, episodic_only=True)
+        for t in (20, 45, 70):
+            d.distill(trial_id=t)
+        assert self._counts(store) == {"raw": 4}
+
+    def test_notes_mark_control_arm(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        stats = KnowledgeDistiller(store, episodic_only=True).distill(trial_id=1)
+        assert any("episodic_only" in n for n in stats.notes)
+        assert stats.to_dict()["patterns_created"] == 0
+
+    def test_does_not_touch_store_or_embedder(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        store._embedder.sides.clear() if hasattr(store, "_embedder") else None
+        d = KnowledgeDistiller(store, episodic_only=True)
+
+        def boom(*a, **k):
+            raise AssertionError("store touched in episodic_only mode")
+
+        d._fetch_entries_by_type = boom  # type: ignore[method-assign]
+        d._embed_all = boom  # type: ignore[method-assign]
+        d.distill(trial_id=5, journal=object(), excluded_trial_ids={1})
+
+    def test_explicit_deletion_still_honoured(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        victim = store._conn.execute("SELECT id FROM strategies LIMIT 1").fetchone()["id"]
+        store._conn.execute("DELETE FROM strategies WHERE id = ?", (victim,))
+        store._conn.commit()
+        KnowledgeDistiller(store, episodic_only=True).distill(trial_id=9)
+        assert self._counts(store) == {"raw": 3}
+
+    def test_default_arm_still_abstracts_same_data(self, store):
+        from orchestration.repl_memory.knowledge_distiller import KnowledgeDistiller
+
+        self._seed(store)
+        stats = KnowledgeDistiller(store, episodic_only=False).distill(trial_id=20)
+        assert stats.patterns_created == 1
+        assert self._counts(store).get("pattern") == 1
