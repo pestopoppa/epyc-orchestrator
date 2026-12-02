@@ -62,6 +62,27 @@ def classify_learning_exclusion(verdict: Any, eval_result: Any) -> tuple[str, st
         )
         return "eval_abandoned_requests", reason, "eval_abandoned_requests"
 
+    from src.autopilot_core.data_admission_guard import (
+        check_training_row_admission,
+        has_external_dataset_provenance,
+    )
+
+    dataset_probe: dict[str, Any] = {}
+    if isinstance(details, dict):
+        dataset_probe.update(details)
+    extra_meta = getattr(eval_result, "dataset_metadata", None)
+    if isinstance(extra_meta, dict):
+        dataset_probe["dataset_metadata"] = extra_meta
+    if dataset_probe and has_external_dataset_provenance(dataset_probe):
+        admission = check_training_row_admission(dataset_probe, require_spdx=True)
+        if not admission.admitted:
+            reasons_txt = ", ".join(admission.reasons)
+            return (
+                "data_admission_quarantine",
+                f"external dataset row blocked by data-admission guard ({reasons_txt})",
+                "data_admission_quarantine",
+            )
+
     categories = getattr(verdict, "categories", None) or []
     # The MAD test is QUALITY-ONLY. A within-noise quality reading must not launder
     # a FAILED safety verdict (per-suite regression, quality floor, throughput, …)

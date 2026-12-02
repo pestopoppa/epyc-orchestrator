@@ -270,6 +270,18 @@ def validate_candidate(candidate: CandidateArtifact) -> str | None:
         return f"out_of_range_baseline_rate:{rate}"
     if candidate.metadata is not None and not isinstance(candidate.metadata, Mapping):
         return "invalid_metadata_type"
+    from src.autopilot_core.data_admission_guard import (
+        check_training_row_admission,
+        has_external_dataset_provenance,
+    )
+
+    provenance_probe: dict[str, Any] = {"task_id": candidate.originating_task_id}
+    if candidate.metadata:
+        provenance_probe["metadata"] = dict(candidate.metadata)
+    if has_external_dataset_provenance(provenance_probe):
+        admission = check_training_row_admission(provenance_probe, require_spdx=True)
+        if not admission.admitted:
+            return f"data_admission_quarantined:{','.join(admission.reasons)}"
     return None
 
 

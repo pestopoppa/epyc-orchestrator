@@ -198,3 +198,84 @@ def test_audit_fixture(tmp_path):
     assert rec["swe_overlap_verdict"] == "CONFIRMED_QUARANTINED_POOL_ORIGIN"
     assert rec["tasksmith_overlap_verdict"] == "AMBIGUOUS_REQUIRES_ROW_MANIFEST"
     assert rec["license_policy"]["inference_only_apache_2_0_adapter"] == "PERMITTED"
+
+
+def test_artifact_admission_prefilter_blocks_quarantined_and_missing_spdx():
+    from src.autopilot_core.artifact_admission_prefilter import (
+        CandidateArtifact,
+        validate_candidate,
+    )
+
+    clean_local = CandidateArtifact(
+        artifact_id="art-local-1",
+        kind="skill",
+        content="run tests cleanly",
+        originating_task_id="local-task-1",
+        pre_artifact_baseline_rate=0.5,
+        metadata={"author": "autopilot"},
+    )
+    assert validate_candidate(clean_local) is None
+
+    clean_external = CandidateArtifact(
+        artifact_id="art-ext-ok",
+        kind="skill",
+        content="run tests cleanly",
+        originating_task_id="cedar-123",
+        pre_artifact_baseline_rate=0.5,
+        metadata={
+            "pool": "cyber_authorization",
+            "training_admissible": True,
+            "source_license_spdx": "Apache-2.0",
+        },
+    )
+    assert validate_candidate(clean_external) is None
+
+    quarantined = CandidateArtifact(
+        artifact_id="art-ext-bad",
+        kind="skill",
+        content="run tests cleanly",
+        originating_task_id="tasksmith-2e594e91712a",
+        pre_artifact_baseline_rate=0.5,
+        metadata={
+            "pool": "coding_baseline",
+            "usage": "quarantine_only",
+            "training_admissible": False,
+        },
+    )
+    err = validate_candidate(quarantined)
+    assert err is not None and err.startswith("data_admission_quarantined:")
+    assert "blocked_pool:coding_baseline" in err
+    assert "quarantine_only" in err
+    assert "training_admissible_false" in err
+    assert "missing_source_license_spdx" in err
+
+
+def test_learning_exclusions_blocks_quarantined_and_unlicensed_dataset_rows():
+    from types import SimpleNamespace
+
+    from src.autopilot_core.learning_exclusions import classify_learning_exclusion
+
+    verdict = SimpleNamespace(passed=True, categories=[])
+    local_eval = SimpleNamespace(details={"suite": "math"})
+    assert classify_learning_exclusion(verdict, local_eval) == ("", "", "")
+
+    admissible_ext = SimpleNamespace(
+        details={
+            "pool": "knowledge_work",
+            "training_admissible": True,
+            "source_license_spdx": "MIT",
+        }
+    )
+    assert classify_learning_exclusion(verdict, admissible_ext) == ("", "", "")
+
+    quarantined_eval = SimpleNamespace(
+        details={
+            "pool": "coding_baseline",
+            "usage": "quarantine_only",
+            "training_admissible": False,
+        }
+    )
+    by, reason, override = classify_learning_exclusion(verdict, quarantined_eval)
+    assert by == "data_admission_quarantine"
+    assert override == "data_admission_quarantine"
+    assert "coding_baseline" in reason and "missing_source_license_spdx" in reason
