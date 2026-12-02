@@ -496,6 +496,12 @@ def _compact_oversized_eval_prompt(prompt: str) -> tuple[str, dict[str, Any]]:
     }
 
 
+EVAL_BATCH_FAILURE = "eval_batch_failure"
+EVAL_NO_PROGRESS_TIMEOUT = "eval_no_progress_timeout"
+EVAL_ORPHAN_CONTAMINATION = "eval_orphan_contamination"
+EVAL_BACKEND_DRAIN_UNPROVEN = "eval_backend_drain_unproven"
+
+
 def _eval_no_progress_timeout_s(request_timeout_s: int) -> float:
     """Max wall-clock gap between completed eval futures before failing closed.
 
@@ -5884,7 +5890,7 @@ class EvalTower:
         *,
         elapsed_s: float,
         error: str,
-        infra_reason: str = "eval_batch_failure",
+        infra_reason: str = EVAL_BATCH_FAILURE,
     ) -> QuestionResult:
         prompt = q.get("prompt", "")
         suite = q.get("suite", "unknown")
@@ -6071,7 +6077,10 @@ class EvalTower:
             # An abandoned request is a harness failure, whatever the row was
             # before: its answer (if any) is no longer trustworthy evidence.
             result.disposition = DISPOSITION_INFRA_FAILED
-            result.infra_reason = result.infra_reason or "eval_orphan_contamination"
+            # Overwrite (not `or`): the row may already carry the generic
+            # `eval_batch_failure`/timeout reason; orphan contamination is the
+            # more specific and decision-relevant one.
+            result.infra_reason = EVAL_ORPHAN_CONTAMINATION
             results[idx] = result
 
         if workers <= 1:
@@ -6110,6 +6119,7 @@ class EvalTower:
                                 "eval_no_progress_timeout: serial eval question "
                                 f"made no progress for {no_progress_timeout_s:.1f}s"
                             ),
+                            infra_reason=EVAL_NO_PROGRESS_TIMEOUT,
                         )
                         if not_done:
                             drained, still_running = wait(not_done, timeout=drain_timeout_s)
@@ -6167,7 +6177,7 @@ class EvalTower:
                             # longer admissible quality evidence.
                             results[i].disposition = DISPOSITION_INFRA_FAILED
                             results[i].infra_reason = (
-                                results[i].infra_reason or "eval_backend_drain_unproven"
+                                results[i].infra_reason or EVAL_BACKEND_DRAIN_UNPROVEN
                             )
                     results[i].eval_concurrency = workers
                     append_question_result(i, results[i])
@@ -6445,6 +6455,7 @@ class EvalTower:
                                 "eval_no_progress_timeout: no completed future "
                                 f"for {no_progress_timeout_s:.1f}s"
                             ),
+                            infra_reason=EVAL_NO_PROGRESS_TIMEOUT,
                         )
                         results[idx].eval_concurrency = workers
                     drained, still_running = wait(timed_out, timeout=drain_timeout_s)
@@ -6637,8 +6648,49 @@ class EvalTower:
 
     # ── aggregate results ────────────────────────────────────────
 
-    def _aggregate(self, results: list[QuestionResult], tier: int) -> EvalResult:
-        """Aggregate individual question results into an EvalResult."""
+    @staticmethod
+    def _scorer_arm_key(results: list[QuestionResult]) -> str:
+        """Recover the shared `eval_batch_id` bucket key from result rows."""
+        return next(
+            (getattr(r, "eval_batch_id", "") for r in results if getattr(r, "eval_batch_id", "")),
+            "",
+        )
+
+    def _drain_scorer_parse_stats(self, arm_key: str) -> dict[str, Any]:
+        """Read-and-reset debug_scorer parse-failure / judge-parse / think-leak
+        counters for one arm bucket. Counters are keyed by `eval_batch_id`
+        (not thread identity) so concurrent arms never mix; rows without an id
+        use the default `arm_key=""` bucket.
+        """
+        key = arm_key or None
+        scorer = _load_orchestrator_debug_scorer()
+        parse_failure_by_method = dict(sorted(scorer.parse_failure_stats(arm_key=key).items()))
+        scorer.reset_parse_failure_stats(arm_key=key)
+        judge_parse_by_site = {
+            site: dict(sorted(outcomes.items()))
+            for site, outcomes in sorted(scorer.judge_parse_stats(arm_key=key).items())
+        }
+        scorer.reset_judge_parse_stats(arm_key=key)
+        think_leak_telemetry = scorer.think_leak_stats(arm_key=key)
+        scorer.reset_think_leak_stats(arm_key=key)
+        return {
+            "parse_failure_by_method": parse_failure_by_method,
+            "judge_parse_by_site": judge_parse_by_site,
+            "think_leak_telemetry": think_leak_telemetry,
+        }
+
+    def _aggregate(
+        self,
+        results: list[QuestionResult],
+        tier: int,
+        scorer_stats: dict[str, Any] | None = None,
+    ) -> EvalResult:
+        """Aggregate individual question results into an EvalResult.
+
+        `scorer_stats` (from `_drain_scorer_parse_stats`) lets a caller that
+        aggregates several subsets of one batch drain the counters once; when
+        None, this call drains them itself.
+        """
         if not results:
             sidecar_status = _question_sidecar_status(results)
             details: dict[str, Any] = {
@@ -6731,40 +6783,23 @@ class EvalTower:
         # (`_failed_question_result`, rebuilt JSONL rows) fall into the
         # `arm_key=""` bucket, matching debug_scorer's own default-bucket
         # semantics for callers that never set one.
-        _parse_failure_arm_key = next(
-            (getattr(r, "eval_batch_id", "") for r in results if getattr(r, "eval_batch_id", "")),
-            "",
-        )
-        _scorer_for_stats = _load_orchestrator_debug_scorer()
-        parse_failure_by_method = dict(
-            sorted(
-                _scorer_for_stats.parse_failure_stats(
-                    arm_key=_parse_failure_arm_key or None
-                ).items()
-            )
-        )
+        # (B2-01) Counters are drained once by `_drain_scorer_parse_stats`
+        # (read + reset, bounding counter lifetime); callers aggregating
+        # several subsets of one batch pass the drained stats in.
+        if scorer_stats is None:
+            scorer_stats = self._drain_scorer_parse_stats(self._scorer_arm_key(results))
+        parse_failure_by_method = dict(scorer_stats["parse_failure_by_method"])
         parse_failure_count = sum(parse_failure_by_method.values())
         parse_failure_rate = (parse_failure_count / n_scored) if n_scored else None
-        # Bound the counter dict's lifetime to this arm: once read, clear its
-        # bucket so a long-running autopilot process does not accumulate one
-        # entry per (arm_key, scoring_method) pair forever.
-        _scorer_for_stats.reset_parse_failure_stats(arm_key=_parse_failure_arm_key or None)
 
         # TD-21.9/21.10/21.15: judge-parse-outcome rollup, ALWAYS on
         # (independent of `CONSTRAIN_JUDGE_OUTPUT`) — same arm-key recovery
         # and same lifetime-bounding as `parse_failure_*` just above, but a
         # separate counter (`judge_parse_stats`): these count a JUDGE reply
         # failing its OWN shape, not the model-under-test's answer.
-        judge_parse_by_site = dict(
-            sorted(
-                (
-                    (site, dict(sorted(outcomes.items())))
-                    for site, outcomes in _scorer_for_stats.judge_parse_stats(
-                        arm_key=_parse_failure_arm_key or None
-                    ).items()
-                )
-            )
-        )
+        judge_parse_by_site = {
+            site: dict(outcomes) for site, outcomes in scorer_stats["judge_parse_by_site"].items()
+        }
         judge_parse_unparseable_count = sum(
             outcomes.get("unparseable", 0) for outcomes in judge_parse_by_site.values()
         )
@@ -6776,11 +6811,7 @@ class EvalTower:
             if judge_parse_total_count
             else None
         )
-        _scorer_for_stats.reset_judge_parse_stats(arm_key=_parse_failure_arm_key or None)
-        think_leak_telemetry = _scorer_for_stats.think_leak_stats(
-            arm_key=_parse_failure_arm_key or None
-        )
-        _scorer_for_stats.reset_think_leak_stats(arm_key=_parse_failure_arm_key or None)
+        think_leak_telemetry = scorer_stats["think_leak_telemetry"]
 
         # Quality: fraction correct over the scored quality denominator
         # (scored + task_failed rows, scaled to 0-3). Infrastructure/scoring
@@ -7121,7 +7152,14 @@ class EvalTower:
                     judge_independence_counts.get(_judge_independence, 0) + 1
                 )
         orphan_contamination_count = sum(
-            1 for r in results if r.error and "eval_orphan_contamination" in r.error
+            1
+            for r in results
+            if getattr(r, "infra_reason", None) == EVAL_ORPHAN_CONTAMINATION
+            or (
+                not getattr(r, "infra_reason", None)
+                and r.error
+                and EVAL_ORPHAN_CONTAMINATION in r.error
+            )
         )
         backend_drain_by_key: dict[str, dict[str, Any]] = {}
         for r in results:
@@ -7360,14 +7398,15 @@ class EvalTower:
         if not excluded_partitions:
             return self._aggregate(results, tier=tier)
 
-        full_result = self._aggregate(results, tier=tier)
+        scorer_stats = self._drain_scorer_parse_stats(self._scorer_arm_key(results))
+        full_result = self._aggregate(results, tier=tier, scorer_stats=scorer_stats)
         decision_results = [
             r for r in results if (r.eval_partition or "core") not in excluded_partitions
         ]
         if len(decision_results) == len(results):
             return full_result
         if decision_results:
-            result = self._aggregate(decision_results, tier=tier)
+            result = self._aggregate(decision_results, tier=tier, scorer_stats=scorer_stats)
         else:
             # Partition filtering removed every row: the decision subset is
             # empty, so this `quality=0` is a placeholder, not a score.
@@ -7386,6 +7425,9 @@ class EvalTower:
             )
 
         result.question_results = full_result.question_results
+        if isinstance(result.details, dict):
+            # Parse-failure / judge-parse counters are batch-wide telemetry.
+            result.details["parse_failure_scope"] = "full_batch"
         for key in (
             "partition_quality",
             "partition_counts",

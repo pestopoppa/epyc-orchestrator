@@ -380,6 +380,42 @@ def test_serial_eval_batch_no_progress_marks_orphan_contamination(monkeypatch) -
     assert results[1].error == "eval_cancelled_after_no_progress_timeout"
 
 
+def test_abandonment_records_explicit_infra_reasons_not_batch_failure(monkeypatch) -> None:
+    monkeypatch.setenv("AUTOPILOT_EVAL_CONCURRENCY", "1")
+    monkeypatch.setenv("AUTOPILOT_EVAL_NO_PROGRESS_TIMEOUT_S", "0.02")
+    monkeypatch.setenv("AUTOPILOT_EVAL_ORPHAN_DRAIN_TIMEOUT_S", "0.01")
+    release = threading.Event()
+    tower = EvalTower(timeout=1)
+
+    def fake_eval_question(q: dict, client: object) -> QuestionResult:
+        release.wait(1.0)
+        return QuestionResult(
+            question_id=str(q["id"]), suite="unit", prompt="p", expected="ok", correct=True
+        )
+
+    monkeypatch.setattr(tower, "_eval_question", fake_eval_question)
+    try:
+        results = tower._eval_batch(
+            [{"id": "stuck"}], client=object(), label="reason-check"  # type: ignore[arg-type]
+        )
+    finally:
+        release.set()
+
+    assert results[0].infra_reason == eval_tower.EVAL_ORPHAN_CONTAMINATION
+    agg = tower._aggregate(results, tier=1)
+    assert agg.infra_failed_reasons == {"eval_orphan_contamination": 1}
+    assert "eval_batch_failure" not in agg.infra_failed_reasons
+
+    timeout_row = tower._failed_question_result(
+        {"id": "t", "suite": "unit", "prompt": "p", "expected": "ok"},
+        elapsed_s=1.0,
+        error="eval_no_progress_timeout: x",
+        infra_reason=eval_tower.EVAL_NO_PROGRESS_TIMEOUT,
+    )
+    agg = tower._aggregate([timeout_row], tier=1)
+    assert agg.infra_failed_reasons == {"eval_no_progress_timeout": 1}
+
+
 def test_aggregate_surfaces_abandoned_eval_request_contamination() -> None:
     tower = EvalTower()
     out = tower._aggregate(

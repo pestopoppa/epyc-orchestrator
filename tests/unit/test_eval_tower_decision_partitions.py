@@ -64,6 +64,44 @@ def test_aggregate_routing_distribution_keeps_unrecognized_routes_unknown() -> N
     assert [row.route_used for row in rows] == routes
 
 
+def test_parse_failure_counts_survive_partition_filter() -> None:
+    arm_key = "unit-parse-failure-partition-arm"
+    rows = []
+    for qid, partition in (("core", "core"), ("tool", "tool_sentinel")):
+        row = _result_for_question(
+            {
+                "id": qid,
+                "suite": "math",
+                "prompt": "2+2?",
+                "expected": "4",
+                "eval_partition": partition,
+            },
+            correct=True,
+        )
+        row.eval_batch_id = arm_key
+        rows.append(row)
+
+    scorer = eval_tower._load_orchestrator_debug_scorer()
+    scorer.reset_parse_failure_stats(arm_key=arm_key)
+    scorer._record_parse_failure("unit_method", arm_key)
+    scorer._record_parse_failure("unit_method", arm_key)
+
+    tower = EvalTower()
+    try:
+        decision = tower._aggregate_decision_partitions(
+            rows, tier=1, excluded_partitions={"tool_sentinel"}
+        )
+    finally:
+        scorer.reset_parse_failure_stats(arm_key=arm_key)
+
+    full = decision.details["parse_failure_scope"]
+    assert full == "full_batch"
+    assert decision.n_questions == 1
+    assert decision.details["parse_failure_count"] == 2
+    assert decision.details["parse_failure_by_method"] == {"unit_method": 2}
+    assert decision.details["decision_excluded_partitions"] == ["tool_sentinel"]
+
+
 def test_t1_excludes_tool_sentinel_from_decision_metrics(monkeypatch) -> None:
     monkeypatch.delenv("AUTOPILOT_T1_CORE_ID", raising=False)
     monkeypatch.delenv("AUTOPILOT_T1_CORE_PATH", raising=False)
