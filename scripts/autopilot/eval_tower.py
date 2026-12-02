@@ -1206,10 +1206,9 @@ def _eval_fence_summary(results: Sequence[Any]) -> dict[str, Any]:
 
 
 def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        return default
+    from src.autopilot_core.env import env_int as _core_env_int
+
+    return _core_env_int(name, default)
 
 
 def _stable_question_qid(suite: str, prompt_text: str) -> str:
@@ -1259,18 +1258,24 @@ def _question_qid(q: dict[str, Any]) -> str:
     return _stable_question_qid(str(q.get("suite", "unknown")), str(q.get("prompt", "")))
 
 
-def _question_identity_set(q: dict[str, Any]) -> set[str]:
+def _question_identity_set(q: dict[str, Any], include_computed: bool = True) -> set[str]:
     """All comparable identities for one pool question.
 
     Historical journals may carry only the stable prompt hash (`qid`), while
     pool rows commonly carry only their source `id`. Promotion fresh-draw
     exclusion must compare against both namespaces.
+
+    ``include_computed=False`` returns only the explicit ``qid``/``stable_qid``/
+    ``id``/``question_id`` fields (no prompt-hash / image-hash), as used by the
+    subset/resume matchers.
     """
     identities: set[str] = set()
     for key in ("qid", "stable_qid", "id", "question_id"):
         value = str(q.get(key) or "").strip()
         if value:
             identities.add(value)
+    if not include_computed:
+        return identities
     prompt = str(q.get("prompt") or "")
     if prompt:
         identities.add(_stable_question_qid(str(q.get("suite", "unknown")), prompt))
@@ -4074,6 +4079,31 @@ def _stamp_eval_instrument(
     return result
 
 
+def _unmeasured_result(
+    tier: int,
+    reason: str,
+    *,
+    details: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> EvalResult:
+    """Placeholder ``EvalResult`` for a run that never measured quality.
+
+    All metrics are zero; ``quality_measured=False`` + ``reason`` tell the gate
+    this is a harness/setup failure, not a scored 0.0.
+    """
+    return EvalResult(
+        tier=tier,
+        quality=0.0,
+        speed=0.0,
+        cost=0.0,
+        reliability=0.0,
+        quality_measured=False,
+        quality_unmeasured_reason=reason,
+        details=details if details is not None else {},
+        **kwargs,
+    )
+
+
 def _loader_error_eval_result(
     *,
     tier: int,
@@ -4085,16 +4115,11 @@ def _loader_error_eval_result(
     extra_details: dict[str, Any] | None = None,
     register_identity: bool = True,
 ) -> EvalResult:
-    result = EvalResult(
-        tier=tier,
-        quality=0,
-        speed=0,
-        cost=0,
-        reliability=0,
-        # The question pool never loaded, so no question was ever asked. This
-        # `quality=0` is a placeholder for a harness failure, not a score.
-        quality_measured=False,
-        quality_unmeasured_reason=f"loader_error:{source}",
+    # The question pool never loaded, so no question was ever asked. This
+    # `quality=0` is a placeholder for a harness failure, not a score.
+    result = _unmeasured_result(
+        tier,
+        f"loader_error:{source}",
         details={
             "loader_error": {
                 "source": source,
@@ -6829,16 +6854,7 @@ class EvalTower:
                 details["question_sidecar_persistence"] = sidecar_status
             # No rows at all: `quality=0` is a placeholder, not a measurement.
             # Say so, rather than emitting a number that reads as "scored 0%".
-            return EvalResult(
-                tier=tier,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                quality_measured=False,
-                quality_unmeasured_reason="no_question_results",
-                details=details,
-            )
+            return _unmeasured_result(tier, "no_question_results", details=details)
 
         total_count = len(results)
 
@@ -7539,14 +7555,9 @@ class EvalTower:
         else:
             # Partition filtering removed every row: the decision subset is
             # empty, so this `quality=0` is a placeholder, not a score.
-            result = EvalResult(
-                tier=tier,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                quality_measured=False,
-                quality_unmeasured_reason="all_rows_excluded_by_partition_filter",
+            result = _unmeasured_result(
+                tier,
+                "all_rows_excluded_by_partition_filter",
                 infra_failed_count=full_result.infra_failed_count,
                 scoring_failed_count=full_result.scoring_failed_count,
                 task_failed_count=full_result.task_failed_count,
@@ -7752,14 +7763,9 @@ class EvalTower:
         resolved_trial_id = self._resolve_trial_id(trial_id)
         observation = self._core_rotation_observation_context
         if observation and (configured_core_id or configured_core_path):
-            return EvalResult(
-                tier=1,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                quality_measured=False,
-                quality_unmeasured_reason="rotation_observation_requires_tier_stratified_core",
+            return _unmeasured_result(
+                1,
+                "rotation_observation_requires_tier_stratified_core",
                 details={"core_selection": "configured_core", "diagnostic": True},
             )
         audit_policy: dict[str, Any] = {
@@ -7772,16 +7778,11 @@ class EvalTower:
         if configured_core_path and not configured_core_id:
             error = "AUTOPILOT_T1_CORE_PATH requires AUTOPILOT_T1_CORE_ID"
             log.error("T1 designed core misconfigured: %s", error)
-            return EvalResult(
-                tier=1,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                # ETR-2: no question was ever asked, so `quality=0` is a PLACEHOLDER,
-                # not a score. Say so, or the gate reads it as a measured 0.0.
-                quality_measured=False,
-                quality_unmeasured_reason="t1_designed_core_misconfigured",
+            # ETR-2: no question was ever asked, so `quality=0` is a PLACEHOLDER,
+            # not a score. Say so, or the gate reads it as a measured 0.0.
+            return _unmeasured_result(
+                1,
+                "t1_designed_core_misconfigured",
                 details={
                     "core_selection": "designed_core",
                     "core_path": configured_core_path,
@@ -7795,16 +7796,11 @@ class EvalTower:
             if not core_era_guard.get("ok"):
                 error = str(core_era_guard.get("reason", "designed core is not era-authorized"))
                 log.error("T1 designed core activation blocked: %s", error)
-                return EvalResult(
-                    tier=1,
-                    quality=0,
-                    speed=0,
-                    cost=0,
-                    reliability=0,
+                # ETR-2: activation blocked before any question ran — placeholder.
+                return _unmeasured_result(
+                    1,
+                    "t1_designed_core_activation_blocked",
                     core_id=configured_core_id,
-                    # ETR-2: activation blocked before any question ran — placeholder.
-                    quality_measured=False,
-                    quality_unmeasured_reason="t1_designed_core_activation_blocked",
                     details={
                         "core_id": configured_core_id,
                         "core_selection": "designed_core",
@@ -7819,16 +7815,11 @@ class EvalTower:
                 core_selection = "designed_core"
             except Exception as exc:  # noqa: BLE001
                 log.error("T1 designed core load failed: %s", exc)
-                return EvalResult(
-                    tier=1,
-                    quality=0,
-                    speed=0,
-                    cost=0,
-                    reliability=0,
+                # ETR-2: the core never loaded, so nothing was scored — placeholder.
+                return _unmeasured_result(
+                    1,
+                    "t1_designed_core_load_failed",
                     core_id=configured_core_id,
-                    # ETR-2: the core never loaded, so nothing was scored — placeholder.
-                    quality_measured=False,
-                    quality_unmeasured_reason="t1_designed_core_load_failed",
                     details={
                         "core_id": configured_core_id,
                         "core_selection": "designed_core",
@@ -7904,16 +7895,11 @@ class EvalTower:
             if resolved_trial_id is None:
                 error = "AUTOPILOT_W6_AUDIT_BLOCK=1 requires a trial_id"
                 log.error("T1 W6 audit block misconfigured: %s", error)
-                return EvalResult(
-                    tier=1,
-                    quality=0,
-                    speed=0,
-                    cost=0,
-                    reliability=0,
+                # ETR-2: aborted before the eval batch ran — placeholder, not a score.
+                return _unmeasured_result(
+                    1,
+                    "t1_audit_block_misconfigured",
                     core_id=core_id,
-                    # ETR-2: aborted before the eval batch ran — placeholder, not a score.
-                    quality_measured=False,
-                    quality_unmeasured_reason="t1_audit_block_misconfigured",
                     details={
                         "core_id": core_id,
                         "audit_policy": audit_policy,
@@ -7938,16 +7924,11 @@ class EvalTower:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.error("T1 W6 audit block load failed: %s", exc)
-                    return EvalResult(
-                        tier=1,
-                        quality=0,
-                        speed=0,
-                        cost=0,
-                        reliability=0,
+                    # ETR-2: aborted before the eval batch ran — placeholder.
+                    return _unmeasured_result(
+                        1,
+                        "t1_audit_block_load_failed",
                         core_id=core_id,
-                        # ETR-2: aborted before the eval batch ran — placeholder.
-                        quality_measured=False,
-                        quality_unmeasured_reason="t1_audit_block_load_failed",
                         details={
                             "core_id": core_id,
                             "audit_policy": audit_policy,
@@ -8255,15 +8236,10 @@ class EvalTower:
             if resolved_trial_id is None:
                 error = "promotion eval requires a trial_id"
                 log.error("T2 promotion eval misconfigured: %s", error)
-                return EvalResult(
-                    tier=2,
-                    quality=0,
-                    speed=0,
-                    cost=0,
-                    reliability=0,
-                    # ETR-2: no question was asked — placeholder, not a score.
-                    quality_measured=False,
-                    quality_unmeasured_reason="t2_promotion_eval_misconfigured",
+                # ETR-2: no question was asked — placeholder, not a score.
+                return _unmeasured_result(
+                    2,
+                    "t2_promotion_eval_misconfigured",
                     details={
                         "promotion_eval_policy": {
                             **promotion_policy,
@@ -8299,15 +8275,10 @@ class EvalTower:
             except Exception as exc:  # noqa: BLE001
                 error = f"T2 T1-core exclusion unavailable: {exc}"
                 log.error(error)
-                return EvalResult(
-                    tier=2,
-                    quality=0,
-                    speed=0,
-                    cost=0,
-                    reliability=0,
-                    # ETR-2: aborted before sampling — placeholder, not a score.
-                    quality_measured=False,
-                    quality_unmeasured_reason="t2_t1_core_exclusion_unavailable",
+                # ETR-2: aborted before sampling — placeholder, not a score.
+                return _unmeasured_result(
+                    2,
+                    "t2_t1_core_exclusion_unavailable",
                     details={
                         "t1_core_exclusion_policy": {
                             **t1_core_exclusion_policy,
@@ -8329,15 +8300,10 @@ class EvalTower:
         if not promotion_eval and not questions:
             error = "T2 drew 0 scoreable non-T1-core question(s)"
             log.error("T2 non-promotion eval failed closed: %s", error)
-            return EvalResult(
-                tier=2,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                # ETR-2: zero questions drawn ⇒ nothing scored — placeholder.
-                quality_measured=False,
-                quality_unmeasured_reason="t2_no_scoreable_questions",
+            # ETR-2: zero questions drawn ⇒ nothing scored — placeholder.
+            return _unmeasured_result(
+                2,
+                "t2_no_scoreable_questions",
                 details={
                     "t1_core_exclusion_policy": {
                         **t1_core_exclusion_policy,
@@ -8352,15 +8318,10 @@ class EvalTower:
                 f"requires >= {PROMOTION_EVAL_MIN_N}"
             )
             log.error("T2 promotion eval failed closed: %s", error)
-            return EvalResult(
-                tier=2,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                # ETR-2: too few fresh questions to run ⇒ nothing scored — placeholder.
-                quality_measured=False,
-                quality_unmeasured_reason="t2_promotion_eval_insufficient_questions",
+            # ETR-2: too few fresh questions to run ⇒ nothing scored — placeholder.
+            return _unmeasured_result(
+                2,
+                "t2_promotion_eval_insufficient_questions",
                 details={
                     "promotion_eval_policy": {
                         **promotion_policy,
@@ -8471,15 +8432,7 @@ class EvalTower:
         if not pool:
             log.error("No question pool available for T3")
             # ETR-2: the pool never loaded, so `quality=0` is a placeholder, not a score.
-            return EvalResult(
-                tier=3,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                quality_measured=False,
-                quality_unmeasured_reason="t3_no_question_pool",
-            )
+            return _unmeasured_result(3, "t3_no_question_pool")
 
         requested_n = int(n)
         draw_seed = int(seed)
@@ -8493,15 +8446,10 @@ class EvalTower:
         if not questions:
             error = "question pool has no scoreable tier=3 hard eval items"
             log.error("T3 eval failed closed: %s", error)
-            return EvalResult(
-                tier=3,
-                quality=0,
-                speed=0,
-                cost=0,
-                reliability=0,
-                # ETR-2: zero tier-3 questions drawn ⇒ nothing scored — placeholder.
-                quality_measured=False,
-                quality_unmeasured_reason="t3_no_scoreable_questions",
+            # ETR-2: zero tier-3 questions drawn ⇒ nothing scored — placeholder.
+            return _unmeasured_result(
+                3,
+                "t3_no_scoreable_questions",
                 details={
                     "t3_policy": {
                         "version": "t3-hard-only-v1",
@@ -8743,6 +8691,62 @@ class EvalTower:
             **fold_role_completeness(per_role),
         }
 
+    def _run_role_arm(
+        self,
+        role: str,
+        questions: list[dict[str, Any]],
+        client: "httpx.Client",
+        *,
+        tier: int = 2,
+        label: str,
+        log_every: int = 100,
+        ordinals: Sequence[int] | None = None,
+        skip_empty: bool = False,
+    ) -> tuple[dict[str, Any], list[Any], list[Any], Any]:
+        """Shared per-role arm body for the math/subset/resume entry points.
+
+        Returns ``(fields, results, scored, agg)``. ``fields`` carries the common
+        per-role payload (role, question counts, n_scored/correct/accuracy,
+        reliability, ece/auroc gated on ``confidence_is_real``, confidence source
+        counts, and the question-sidecar status computed ONCE). ``ordinals``
+        stamps ``_ordinal`` per question (resume). ``skip_empty=True`` skips the
+        batch/aggregate when there are no questions (``agg`` is then ``None``).
+        """
+        if ordinals is None:
+            role_qs = [self._with_forced_role(q, role) for q in questions]
+        else:
+            role_qs = [
+                {**self._with_forced_role(q, role), "_ordinal": int(i)}
+                for i, q in zip(ordinals, questions)
+            ]
+        results = (
+            self._eval_batch(role_qs, client, log_every=log_every, label=label)
+            if (role_qs or not skip_empty)
+            else []
+        )
+        agg = self._aggregate(results, tier=tier) if (results or not skip_empty) else None
+        scored = _quality_denominator(results)
+        correct = sum(1 for r in scored if _quality_correct(r))
+        cal_real = bool(agg.details.get("confidence_is_real")) if agg else False
+        sidecar = _question_sidecar_status(results)
+        fields: dict[str, Any] = {
+            "role": role,
+            # EV-14d: requested vs completed, never len(results) alone.
+            **question_count_fields(len(role_qs), len(results)),
+            "n_scored": len(scored),
+            "correct": correct,
+            "accuracy": (correct / len(scored)) if scored else None,
+            "reliability": agg.reliability if agg else 0.0,
+            "ece": (agg.ece if cal_real else None) if agg else None,
+            "auroc": (agg.auroc if cal_real else None) if agg else None,
+            "confidence_is_real": cal_real,
+            "confidence_source_counts": (
+                dict(agg.details.get("confidence_source_counts") or {}) if agg else {}
+            ),
+            **({"question_sidecar_persistence": sidecar} if sidecar is not None else {}),
+        }
+        return fields, results, scored, agg
+
     def eval_math_rebaseline(
         self,
         full: bool = True,
@@ -8813,11 +8817,9 @@ class EvalTower:
         arm_screens: list[dict[str, Any]] = []
         with httpx.Client(timeout=self.timeout) as client:
             for role in roles:
-                role_qs = [self._with_forced_role(q, role) for q in questions]
-                results = self._eval_batch(role_qs, client, log_every=100, label=f"ev11-{role}")
-                agg = self._aggregate(results, tier=2)
-                scored = _quality_denominator(results)
-                correct = sum(1 for r in scored if _quality_correct(r))
+                arm_fields, results, scored, agg = self._run_role_arm(
+                    role, questions, client, tier=2, label=f"ev11-{role}"
+                )
                 arm_label = f"ev11-math-rebaseline::{role}::seed{int(seed)}::{dataset_sha256[:12]}"
                 # EV-11c: ECE/AUROC are decision-grade ONLY when every scored row
                 # carried real (completion-probability geomean) confidence. The math
@@ -8826,28 +8828,10 @@ class EvalTower:
                 # binary-correctness proxy — which makes ECE trivially ~0 and AUROC
                 # degenerate. On a binary/mixed batch we emit None + provenance rather
                 # than a 0.0 placeholder that masqueraded as a measurement (EV-11c).
-                cal_real = bool(agg.details.get("confidence_is_real"))
                 per_role[role] = {
-                    "role": role,
+                    **arm_fields,
                     "arm": arm_label,
-                    # EV-14d: requested vs completed, never len(results) alone.
-                    **question_count_fields(len(role_qs), len(results)),
-                    "n_scored": len(scored),
-                    "correct": correct,
-                    "accuracy": (correct / len(scored)) if scored else None,
                     "quality": agg.quality,
-                    "reliability": agg.reliability,
-                    "ece": agg.ece if cal_real else None,
-                    "auroc": agg.auroc if cal_real else None,
-                    "confidence_is_real": cal_real,
-                    "confidence_source_counts": dict(
-                        agg.details.get("confidence_source_counts") or {}
-                    ),
-                    **(
-                        {"question_sidecar_persistence": _question_sidecar_status(results)}
-                        if _question_sidecar_status(results) is not None
-                        else {}
-                    ),
                     "test_profile": test_profile,
                 }
                 # Per-question correctness vector for the paired screen. Keyed by
@@ -8946,15 +8930,9 @@ class EvalTower:
         adapter = self._load_dataset_adapter(suite)
         all_questions = adapter.extract_all()
 
-        def _identity(q: dict[str, Any]) -> set[str]:
-            return {
-                str(q.get("id", "")).strip(),
-                str(q.get("qid", "")).strip(),
-                str(q.get("stable_qid", "")).strip(),
-                str(q.get("question_id", "")).strip(),
-            } - {""}
-
-        questions = [q for q in all_questions if _identity(q) & want]
+        questions = [
+            q for q in all_questions if _question_identity_set(q, include_computed=False) & want
+        ]
         for q in questions:
             q.setdefault("suite", suite)
             if scoring:
@@ -8969,31 +8947,11 @@ class EvalTower:
         per_role: dict[str, Any] = {}
         with httpx.Client(timeout=self.timeout) as client:
             for role in roles:
-                role_qs = [self._with_forced_role(q, role) for q in questions]
-                results = self._eval_batch(role_qs, client, log_every=100, label=f"retry-{role}")
-                agg = self._aggregate(results, tier=2)
-                scored = _quality_denominator(results)
-                correct = sum(1 for r in scored if _quality_correct(r))
-                cal_real = bool(agg.details.get("confidence_is_real"))
+                arm_fields, results, _scored, _agg = self._run_role_arm(
+                    role, questions, client, tier=2, label=f"retry-{role}"
+                )
                 per_role[role] = {
-                    "role": role,
-                    # EV-14d: requested vs completed, never len(results) alone.
-                    **question_count_fields(len(role_qs), len(results)),
-                    "n_scored": len(scored),
-                    "correct": correct,
-                    "accuracy": (correct / len(scored)) if scored else None,
-                    "reliability": agg.reliability,
-                    "ece": agg.ece if cal_real else None,
-                    "auroc": agg.auroc if cal_real else None,
-                    "confidence_is_real": cal_real,
-                    "confidence_source_counts": dict(
-                        agg.details.get("confidence_source_counts") or {}
-                    ),
-                    **(
-                        {"question_sidecar_persistence": _question_sidecar_status(results)}
-                        if _question_sidecar_status(results) is not None
-                        else {}
-                    ),
+                    **arm_fields,
                     "rows": [_compact_question_result(r) for r in results],
                 }
         return {
@@ -9053,15 +9011,11 @@ class EvalTower:
             )
         completed = {str(x).strip() for x in completed_ids if str(x).strip()}
 
-        def _identity(q: dict[str, Any]) -> set[str]:
-            return {
-                str(q.get("id", "")).strip(),
-                str(q.get("qid", "")).strip(),
-                str(q.get("stable_qid", "")).strip(),
-                str(q.get("question_id", "")).strip(),
-            } - {""}
-
-        remainder = [(i, q) for i, q in enumerate(questions) if not (_identity(q) & completed)]
+        remainder = [
+            (i, q)
+            for i, q in enumerate(questions)
+            if not (_question_identity_set(q, include_computed=False) & completed)
+        ]
         if scoring:
             for _i, q in remainder:
                 q["scoring_method"] = str(scoring)
@@ -9069,40 +9023,20 @@ class EvalTower:
         per_role: dict[str, Any] = {}
         with httpx.Client(timeout=self.timeout) as client:
             for role in roles:
-                role_qs = [
-                    {**self._with_forced_role(q, role), "_ordinal": int(i)} for i, q in remainder
-                ]
-                results = (
-                    self._eval_batch(role_qs, client, log_every=100, label=f"resume-{role}")
-                    if role_qs
-                    else []
+                # EV-14d: the request here is the REMAINDER this resume run drew,
+                # not the whole dataset — a resume is complete when it finishes its
+                # own remainder; `n_total` below carries the dataset view.
+                arm_fields, results, _scored, _agg = self._run_role_arm(
+                    role,
+                    [q for _i, q in remainder],
+                    client,
+                    tier=2,
+                    label=f"resume-{role}",
+                    ordinals=[i for i, _q in remainder],
+                    skip_empty=True,
                 )
-                scored = _quality_denominator(results)
-                correct = sum(1 for r in scored if _quality_correct(r))
-                agg = self._aggregate(results, tier=2) if results else None
-                cal_real = bool(agg.details.get("confidence_is_real")) if agg else False
                 per_role[role] = {
-                    "role": role,
-                    # EV-14d: requested vs completed, never len(results) alone. The
-                    # request here is the REMAINDER this resume run drew, not the
-                    # whole dataset — a resume is complete when it finishes its own
-                    # remainder; `prior_completed`/`n_total` below carry the dataset view.
-                    **question_count_fields(len(role_qs), len(results)),
-                    "n_scored": len(scored),
-                    "correct": correct,
-                    "accuracy": (correct / len(scored)) if scored else None,
-                    "reliability": agg.reliability if agg else 0.0,
-                    "ece": (agg.ece if cal_real else None) if agg else None,
-                    "auroc": (agg.auroc if cal_real else None) if agg else None,
-                    "confidence_is_real": cal_real,
-                    "confidence_source_counts": (
-                        dict(agg.details.get("confidence_source_counts") or {}) if agg else {}
-                    ),
-                    **(
-                        {"question_sidecar_persistence": _question_sidecar_status(results)}
-                        if _question_sidecar_status(results) is not None
-                        else {}
-                    ),
+                    **arm_fields,
                     "rows": [_compact_question_result(r) for r in results],
                 }
         return {
