@@ -5,11 +5,10 @@ All tests use :memory: SQLite and temp directories — no live inference,
 no model loading, no API calls.
 """
 
-import tempfile
-from pathlib import Path
-
 import numpy as np
 import pytest
+
+from tests.support.skill_bank import make_skill_bank
 
 
 # ── SkillBank Tests ──────────────────────────────────────────────────────
@@ -95,19 +94,8 @@ class TestSkillBank:
     """Tests for SkillBank SQLite + FAISS store."""
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
-    @pytest.fixture
-    def bank(self, temp_dir):
-        from orchestration.repl_memory.skill_bank import SkillBank
-
-        return SkillBank(
-            db_path=temp_dir / "skills.db",
-            faiss_path=temp_dir,
-            embedding_dim=128,  # Small for testing
-        )
+    def bank(self, tmp_path):
+        return make_skill_bank(tmp_path)  # Small dim for testing
 
     @pytest.fixture
     def sample_skill(self):
@@ -412,19 +400,8 @@ class TestSkillRetriever:
     """Tests for SkillRetriever."""
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
-    @pytest.fixture
-    def bank(self, temp_dir):
-        from orchestration.repl_memory.skill_bank import SkillBank
-
-        return SkillBank(
-            db_path=temp_dir / "skills.db",
-            faiss_path=temp_dir,
-            embedding_dim=128,
-        )
+    def bank(self, tmp_path):
+        return make_skill_bank(tmp_path)
 
     @pytest.fixture
     def populated_bank(self, bank):
@@ -600,9 +577,8 @@ class TestFAISSCustomFilenames:
     """Test that FAISSEmbeddingStore supports custom filenames."""
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        return tmp_path
 
     def test_custom_filenames(self, temp_dir):
         from orchestration.repl_memory.faiss_store import FAISSEmbeddingStore

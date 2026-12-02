@@ -4,28 +4,20 @@ Unit tests for skill-aware replay engine and SkillBankConfig integration.
 All tests use in-memory stores — no live inference, no API calls.
 """
 
-import tempfile
-from pathlib import Path
-
 import numpy as np
 import pytest
 
-
-@pytest.fixture
-def temp_dir():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
+from tests.support.skill_bank import make_skill_bank
 
 
 @pytest.fixture
-def skill_bank(temp_dir):
-    from orchestration.repl_memory.skill_bank import SkillBank
+def temp_dir(tmp_path):
+    return tmp_path
 
-    return SkillBank(
-        db_path=temp_dir / "skills.db",
-        faiss_path=temp_dir,
-        embedding_dim=128,
-    )
+
+@pytest.fixture
+def skill_bank(tmp_path):
+    return make_skill_bank(tmp_path)
 
 
 def _make_trajectory(task_id="t1", task_type="code", outcome="success",

@@ -5,11 +5,10 @@ Tests the SkillAugmentedRouter, feature flag, and prompt injection wiring.
 All tests use mock objects — no live inference, no API calls.
 """
 
-import tempfile
-from pathlib import Path
-
 import numpy as np
 import pytest
+
+from tests.support.skill_bank import make_skill_bank
 
 
 # ── SkillAugmentedRouter Tests ───────────────────────────────────────────
@@ -19,19 +18,8 @@ class TestSkillAugmentedRouter:
     """Tests for SkillAugmentedRouter in retriever.py."""
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
-    @pytest.fixture
-    def skill_bank(self, temp_dir):
-        from orchestration.repl_memory.skill_bank import SkillBank
-
-        return SkillBank(
-            db_path=temp_dir / "skills.db",
-            faiss_path=temp_dir,
-            embedding_dim=128,
-        )
+    def skill_bank(self, tmp_path):
+        return make_skill_bank(tmp_path)
 
     @pytest.fixture
     def skill_retriever(self, skill_bank):

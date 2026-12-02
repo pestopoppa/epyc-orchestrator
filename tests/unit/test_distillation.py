@@ -6,10 +6,9 @@ All tests use MockTeacher — no live inference, no API calls.
 
 import asyncio
 import json
-import tempfile
-from pathlib import Path
-
 import pytest
+
+from tests.support.skill_bank import make_skill_bank
 
 
 # ── Response Parsing Tests ───────────────────────────────────────────────
@@ -177,19 +176,8 @@ class TestDistillationPipeline:
     """Tests for the full distillation pipeline."""
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
-
-    @pytest.fixture
-    def bank(self, temp_dir):
-        from orchestration.repl_memory.skill_bank import SkillBank
-
-        return SkillBank(
-            db_path=temp_dir / "skills.db",
-            faiss_path=temp_dir,
-            embedding_dim=128,
-        )
+    def bank(self, tmp_path):
+        return make_skill_bank(tmp_path)
 
     def _make_mock_response(self, skills):
         """Build a fenced JSON response from a list of skill dicts."""

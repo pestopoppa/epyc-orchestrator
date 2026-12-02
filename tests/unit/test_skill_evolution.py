@@ -4,27 +4,14 @@ Unit tests for skill evolution monitor.
 All tests use in-memory SkillBank — no live inference.
 """
 
-import tempfile
-from pathlib import Path
-
 import pytest
 
-
-@pytest.fixture
-def temp_dir():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
+from tests.support.skill_bank import make_skill_bank
 
 
 @pytest.fixture
-def skill_bank(temp_dir):
-    from orchestration.repl_memory.skill_bank import SkillBank
-
-    return SkillBank(
-        db_path=temp_dir / "skills.db",
-        faiss_path=temp_dir,
-        embedding_dim=128,
-    )
+def skill_bank(tmp_path):
+    return make_skill_bank(tmp_path)
 
 
 def _make_skill(skill_bank, title, confidence=0.5, retrieval_count=10,

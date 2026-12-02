@@ -4,11 +4,11 @@ Unit tests for FailureBridge (FailureGraph ↔ SkillBank bridge).
 All tests use mock FailureGraph — no Kuzu dependency, no live inference.
 """
 
-import tempfile
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.support.skill_bank import make_skill_bank
 
 
 class MockFailureGraphConn:
@@ -56,20 +56,8 @@ class MockFailureGraph:
 
 
 @pytest.fixture
-def temp_dir():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
-
-
-@pytest.fixture
-def skill_bank(temp_dir):
-    from orchestration.repl_memory.skill_bank import SkillBank
-
-    return SkillBank(
-        db_path=temp_dir / "skills.db",
-        faiss_path=temp_dir,
-        embedding_dim=128,
-    )
+def skill_bank(tmp_path):
+    return make_skill_bank(tmp_path)
 
 
 class TestFailureContextGeneration:
