@@ -26,8 +26,8 @@ from src.embedding_pool.client import PooledEmbeddingClient
 from src.embedding_pool.fake import FakeEmbeddingServers
 from src.embedding_pool.policy import EmbeddingPoolPolicy, POLICY_PATH, load_policy
 from src.embedding_pool.scheduler import EmbeddingScheduler
+from tests.support.topology import NODES, make_topology
 from tests.unit.test_embedder_placement_capture import GATE, T0, _iso, _record, _window
-from tests.unit.test_embedding_pool_scheduler import NODES, make_topology
 
 NOW = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
 GOOD_ENV = {**_CANONICAL_OMP_ENV, "LD_LIBRARY_PATH": f"{_LLVM20_LIBDIR}:/x"}

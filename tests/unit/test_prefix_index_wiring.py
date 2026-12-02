@@ -82,7 +82,7 @@ def test_passthrough_route_feeds_the_index_and_binds_from_slots(monkeypatch, tmp
 
     from src.api import app
     from src.api.routes import passthrough as pt
-    from tests.unit.test_passthrough_route import TIMINGS, FakeLlamaServer
+    from tests.support.fakes import TIMINGS, FakeLlamaServer
 
     srv = FakeLlamaServer()
     try:

@@ -229,7 +229,7 @@ def test_trunk_hold_times_out(monkeypatch):
 
 @pytest.fixture
 def passthrough_env(monkeypatch, tmp_path):
-    from tests.unit.test_passthrough_route import FakeLlamaServer
+    from tests.support.fakes import FakeLlamaServer
     from src.api.routes import passthrough as pt
 
     srv = FakeLlamaServer()

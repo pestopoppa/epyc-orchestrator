@@ -21,7 +21,7 @@ from src.embedding_pool.client import (
 )
 from src.embedding_pool.policy import POLICY_PATH, EmbeddingPoolPolicy, load_policy, parse_policy
 from src.embedding_pool.scheduler import EmbeddingScheduler
-from tests.unit.test_embedding_pool_scheduler import make_topology
+from tests.support.topology import make_topology
 
 REPO = Path(__file__).resolve().parents[2]
 
