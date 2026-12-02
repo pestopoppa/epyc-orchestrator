@@ -234,7 +234,6 @@ from src.autopilot_core.learning_exclusions import (
     row_is_representative_member,
 )
 from src.autopilot_core.multitier_decision import (
-    DEFAULT_MAX_ATTEMPTS_PER_TIER,
     MULTITIER_POLICY_VERSION,
     REQUIRED_VALIDATION_TIERS,
     build_tier_candidate_evidence,
@@ -335,16 +334,16 @@ EXIT_BREADCRUMB_PATH = ORCH_ROOT / "logs" / "autopilot_exit_breadcrumb.jsonl"
 # RENDERED into the planner prompt (the full list is always enforced at dispatch
 # by check_blacklist()). Keeps the unbounded-growth blacklist from dominating the
 # ~80KB prompt. Operator-tunable.
-BLACKLIST_RENDER_CAP = int(os.environ.get("AUTOPILOT_BLACKLIST_RENDER_CAP", "18"))
-MULTITIER_PROMOTION_ENABLED = os.environ.get(
-    "AUTOPILOT_MULTITIER_PROMOTION", "0"
-).strip().lower() in {"1", "true", "yes", "on"}
-MULTITIER_MAX_ATTEMPTS_PER_TIER = int(
-    os.environ.get(
-        "AUTOPILOT_MULTITIER_MAX_ATTEMPTS_PER_TIER",
-        str(DEFAULT_MAX_ATTEMPTS_PER_TIER),
-    )
-)
+try:
+    from autopilot_settings import AutopilotSettings, truthy  # noqa: F401
+except ImportError:  # pragma: no cover - package-path invocation
+    from scripts.autopilot.autopilot_settings import AutopilotSettings, truthy  # noqa: F401
+
+# LOOP-82: every AUTOPILOT_* module knob below is an alias of this one parsed contract.
+SETTINGS = AutopilotSettings.from_env(os.environ)
+BLACKLIST_RENDER_CAP = SETTINGS.blacklist_render_cap
+MULTITIER_PROMOTION_ENABLED = SETTINGS.multitier_promotion
+MULTITIER_MAX_ATTEMPTS_PER_TIER = SETTINGS.multitier_max_attempts_per_tier
 
 
 def _multitier_attempt_cap() -> int:
@@ -424,68 +423,48 @@ class ExitBreadcrumb:
         atexit.register(self.mark_terminal, "interpreter_exit")
 
 
-OPERATOR_OUTBOX_RENDER_CAP = int(os.environ.get("AUTOPILOT_OPERATOR_OUTBOX_RENDER_CAP", "5"))
-PRIOR_DECISION_DIGEST_CAP = int(os.environ.get("AUTOPILOT_PRIOR_DECISION_DIGEST_CAP", "4"))
-PLANNER_JOURNAL_SUMMARY_LIMIT = int(os.environ.get("AUTOPILOT_PLANNER_JOURNAL_SUMMARY_LIMIT", "12"))
-PLANNER_STRUCTURED_INSIGHTS_LIMIT = int(
-    os.environ.get("AUTOPILOT_PLANNER_STRUCTURED_INSIGHTS_LIMIT", "18")
-)
+OPERATOR_OUTBOX_RENDER_CAP = SETTINGS.operator_outbox_render_cap
+PRIOR_DECISION_DIGEST_CAP = SETTINGS.prior_decision_digest_cap
+PLANNER_JOURNAL_SUMMARY_LIMIT = SETTINGS.planner_journal_summary_limit
+PLANNER_STRUCTURED_INSIGHTS_LIMIT = SETTINGS.planner_structured_insights_limit
 BSV3_CONFLICT_POLICY_ENV = "AUTOPILOT_BSV3_CONFLICT_POLICY"
 ORCHESTRATOR_URL = "http://localhost:8000"
-SEQ_BASELINE_PROFILE_LIMIT = int(os.environ.get("AUTOPILOT_SEQ_BASELINE_PROFILE_LIMIT", "120"))
+SEQ_BASELINE_PROFILE_LIMIT = SETTINGS.seq_baseline_profile_limit
 # B4 / SEQ-1: minimum number of incumbent-representative trials the sequential null
 # profile must be built from. Below this the profile is treated as UNAVAILABLE
 # (empty baseline_profile) rather than run against a contaminated/thin mixture,
 # which anti-conservatively depresses the null and accrues wealth too easily. 3
 # mirrors the other reproduction/probe minimums (BASELINE_PROMOTION_REPRO_MIN,
 # HIGHER_TIER_PROBE_MIN_TRIALS_PER_TIER, MAD_MIN_SAMPLES).
-SEQ_BASELINE_PROFILE_MIN_TRIALS = int(
-    os.environ.get("AUTOPILOT_SEQ_BASELINE_PROFILE_MIN_TRIALS", "3")
-)
-SEQ_PRIOR_OBS_LIMIT = int(os.environ.get("AUTOPILOT_SEQ_PRIOR_OBS_LIMIT", "120"))
+SEQ_BASELINE_PROFILE_MIN_TRIALS = SETTINGS.seq_baseline_profile_min_trials
+SEQ_PRIOR_OBS_LIMIT = SETTINGS.seq_prior_obs_limit
 # SEQ-B: minimum number of incumbent-representative trials that must carry a VALID paired
 # rate before the rate axis has a comparator at all. Mirrors SEQ_BASELINE_PROFILE_MIN_TRIALS
 # on the quality axis. Journal evidence: trial 836 ran the rate axis against a comparator
 # built from a SINGLE prior row. Below this the rate comparator is UNAVAILABLE, which omits
 # the axis (conservative: no rate evidence => no baseline ratchet), never substitutes a guess.
-SEQ_BASELINE_RATE_MIN_TRIALS = int(os.environ.get("AUTOPILOT_SEQ_BASELINE_RATE_MIN_TRIALS", "3"))
-SEQ_BASELINE_REFRESH_CADENCE = int(os.environ.get("AUTOPILOT_SEQ_BASELINE_REFRESH_CADENCE", "10"))
+SEQ_BASELINE_RATE_MIN_TRIALS = SETTINGS.seq_baseline_rate_min_trials
+SEQ_BASELINE_REFRESH_CADENCE = SETTINGS.seq_baseline_refresh_cadence
 # AP-55 (b): a baseline-reference draw (the incumbent's seed re-run) measured in a
 # different infra regime cannot anchor a comparison, so a regime change makes a
 # re-run due. The minimum spacing keeps a churning fingerprint (e.g. a tracked file
 # edited under a running daemon) from turning every other trial into a re-run.
-AP55_REGIME_REFRESH_MIN_TRIALS = int(
-    os.environ.get("AUTOPILOT_AP55_REGIME_REFRESH_MIN_TRIALS", "3")
-)
+AP55_REGIME_REFRESH_MIN_TRIALS = SETTINGS.ap55_regime_refresh_min_trials
 # Forced re-runs that never land as a reference (invalid / skipped / blocked eval)
 # are bounded per reference: spaced by AP55_REGIME_REFRESH_MIN_TRIALS trial ids and
 # capped at this many attempts, after which forcing stops (logged) until a new
 # reference draw lands.
-AP55_SEED_RERUN_MAX_ATTEMPTS = int(os.environ.get("AUTOPILOT_AP55_SEED_RERUN_MAX_ATTEMPTS", "3"))
+AP55_SEED_RERUN_MAX_ATTEMPTS = SETTINGS.ap55_seed_rerun_max_attempts
 AP55_SEED_RERUN_ATTEMPTS_STATE_KEY = "ap55_seed_rerun_attempts"
-SEQ_BASELINE_BLOCK_RETRY_CADENCE = int(
-    os.environ.get("AUTOPILOT_SEQ_BASELINE_BLOCK_RETRY_CADENCE", "5")
-)
-SEQ_BASELINE_REFERENCE_STALE_AFTER_S = float(
-    os.environ.get("AUTOPILOT_SEQ_BASELINE_REFERENCE_STALE_AFTER_S", str(48 * 3600))
-)
-SEQ_PROMOTION_FINAL_CONFIRM_E = float(
-    os.environ.get("AUTOPILOT_SEQ_PROMOTION_FINAL_CONFIRM_E", "100")
-)
-SEQ_PROMOTION_DELTA_CI_ALPHA = float(
-    os.environ.get("AUTOPILOT_SEQ_PROMOTION_DELTA_CI_ALPHA", "0.05")
-)
-SEQ_ALPHA_WEALTH_BUDGET = float(os.environ.get("AUTOPILOT_SEQ_ALPHA_WEALTH_BUDGET", "1.0"))
-SEQ_PROMOTION_FRESH_EVAL_TIER = int(os.environ.get("AUTOPILOT_SEQ_PROMOTION_FRESH_EVAL_TIER", "2"))
-SEQ_CANDIDATE_REPLAY_ENABLED = os.environ.get(
-    "AUTOPILOT_SEQ_CANDIDATE_REPLAY", "1"
-).strip().lower() not in {"0", "false", "no", "off"}
-SEQ_CANDIDATE_REPLAY_MIN_COMBINED_E = float(
-    os.environ.get("AUTOPILOT_SEQ_CANDIDATE_REPLAY_MIN_COMBINED_E", "0.9")
-)
-SEQ_CANDIDATE_REPLAY_MIN_QUALITY_E = float(
-    os.environ.get("AUTOPILOT_SEQ_CANDIDATE_REPLAY_MIN_QUALITY_E", "1.0")
-)
+SEQ_BASELINE_BLOCK_RETRY_CADENCE = SETTINGS.seq_baseline_block_retry_cadence
+SEQ_BASELINE_REFERENCE_STALE_AFTER_S = SETTINGS.seq_baseline_reference_stale_after_s
+SEQ_PROMOTION_FINAL_CONFIRM_E = SETTINGS.seq_promotion_final_confirm_e
+SEQ_PROMOTION_DELTA_CI_ALPHA = SETTINGS.seq_promotion_delta_ci_alpha
+SEQ_ALPHA_WEALTH_BUDGET = SETTINGS.seq_alpha_wealth_budget
+SEQ_PROMOTION_FRESH_EVAL_TIER = SETTINGS.seq_promotion_fresh_eval_tier
+SEQ_CANDIDATE_REPLAY_ENABLED = SETTINGS.seq_candidate_replay_enabled
+SEQ_CANDIDATE_REPLAY_MIN_COMBINED_E = SETTINGS.seq_candidate_replay_min_combined_e
+SEQ_CANDIDATE_REPLAY_MIN_QUALITY_E = SETTINGS.seq_candidate_replay_min_quality_e
 # 2026-08-04 — GRACE PERIOD. Below this k, a candidate is replayed REGARDLESS of its
 # accumulated E. Without it the E filters above are applied to a candidate's FIRST
 # sample, and a single noisy observation decides whether it is ever measured again.
@@ -507,13 +486,13 @@ SEQ_CANDIDATE_REPLAY_MIN_QUALITY_E = float(
 # ("no bearing on anytime-validity; confirm_e=20.0, the Ville bound for alpha=0.05,
 # untouched"). Ville holds for any stopping rule; giving a candidate MORE samples
 # cannot inflate the false-positive rate, it only reduces false negatives.
-SEQ_CANDIDATE_REPLAY_MIN_K = int(os.environ.get("AUTOPILOT_SEQ_CANDIDATE_REPLAY_MIN_K", "6"))
+SEQ_CANDIDATE_REPLAY_MIN_K = SETTINGS.seq_candidate_replay_min_k
 # Raised 12 -> 60. The cap must exceed the k at which a real candidate can reach
 # confirm_e, or replay abandons winners just short of the bar: the leading candidate
 # (70902e4b665474e7) reached E_quality 11.55 at k=40 and needed ~9 more trials at its
 # observed growth of 1.0631x/trial. A cap of 12 made confirmation unreachable by
 # construction for every candidate that needed sustained evidence.
-SEQ_CANDIDATE_REPLAY_MAX_K = int(os.environ.get("AUTOPILOT_SEQ_CANDIDATE_REPLAY_MAX_K", "60"))
+SEQ_CANDIDATE_REPLAY_MAX_K = SETTINGS.seq_candidate_replay_max_k
 
 
 def _required_gate_env() -> dict[str, str]:
@@ -624,13 +603,11 @@ MAX_CONSECUTIVE_META = 5
 # are dropped by a guard. These are first-class outcomes: journaled, counted,
 # fingerprinted, blacklisted, and circuit-broken — closing the blind spot that
 # let the planner re-sample an impossible action 119× (graph_router deadlock).
-MAX_CONSECUTIVE_SKIP = int(os.environ.get("AUTOPILOT_MAX_CONSECUTIVE_SKIP", "4"))
+MAX_CONSECUTIVE_SKIP = SETTINGS.max_consecutive_skip
 # A repeated *invalid* signature (stable validator reason, e.g. an unmet flag
 # dependency) is auto-blacklisted at this many occurrences. Only "invalid"
 # outcomes are blacklisted — generic "skipped" ones use too coarse a pattern.
-INVALID_SIGNATURE_BLACKLIST_THRESHOLD = int(
-    os.environ.get("AUTOPILOT_INVALID_BLACKLIST_THRESHOLD", "2")
-)
+INVALID_SIGNATURE_BLACKLIST_THRESHOLD = SETTINGS.invalid_blacklist_threshold
 
 # 2026-06-04 — draft_critique authority. When the binding critic rejects/revises
 # a draft, the SUBSTITUTED action (safe fallback / revised_action) is what runs —
@@ -638,9 +615,7 @@ INVALID_SIGNATURE_BLACKLIST_THRESHOLD = int(
 # or the planner could re-draft the same rejected action forever while the critic
 # silently swaps in seed_batch. A run of consecutive rejected drafts is a stuck
 # planner and halts loudly (mirrors MAX_CONSECUTIVE_META / MAX_CONSECUTIVE_SKIP).
-MAX_CONSECUTIVE_REJECTED_DRAFTS = int(
-    os.environ.get("AUTOPILOT_MAX_CONSECUTIVE_REJECTED_DRAFTS", "4")
-)
+MAX_CONSECUTIVE_REJECTED_DRAFTS = SETTINGS.max_consecutive_rejected_drafts
 
 # 2026-08-04 — the planner's deterministic pre-dispatch guard ("revise/reject must
 # produce a materially different action") used to HALT the daemon on its FIRST hit,
@@ -652,9 +627,7 @@ MAX_CONSECUTIVE_REJECTED_DRAFTS = int(
 # draft — one ordinary critic disagreement stopped the whole loop, which is a large part
 # of why AutoPilot was not ratcheting. Give it the same run-based discipline; a genuine
 # stuck planner still halts, just not on a single event.
-MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS = int(
-    os.environ.get("AUTOPILOT_MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS", "4")
-)
+MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS = SETTINGS.max_consecutive_planner_deterministic_blocks
 
 PLANNER_DETERMINISTIC_BLOCK_STATE_KEY = "consecutive_planner_deterministic_blocks"
 
@@ -716,47 +689,22 @@ SEQ_PROMOTION_DEPENDENT_ACTIONS = {
     "prompt_mutation",
     "structural_experiment",
 }
-SEQ_GATE_PREFLIGHT_ENABLED = os.environ.get(
-    "AUTOPILOT_SEQ_GATE_PREFLIGHT", "1"
-).strip().lower() not in {"0", "false", "no", "off"}
-SEQ_GATE_PREFLIGHT_MIN_SEQ_ROWS = int(
-    os.environ.get("AUTOPILOT_SEQ_GATE_PREFLIGHT_MIN_SEQ_ROWS", "20")
-)
-SEQ_GATE_PREFLIGHT_RECENT_WINDOW = int(
-    os.environ.get("AUTOPILOT_SEQ_GATE_PREFLIGHT_RECENT_WINDOW", "40")
-)
-SEQ_GATE_PREFLIGHT_MAX_RATE_E = float(
-    os.environ.get("AUTOPILOT_SEQ_GATE_PREFLIGHT_MAX_RATE_E", "2.0")
-)
-QUOTA_MEMORY_THRESHOLD = int(os.environ.get("AUTOPILOT_QUOTA_MEMORY_THRESHOLD", "2000"))
-MAX_CONSECUTIVE_PASSIVE = int(os.environ.get("AUTOPILOT_MAX_CONSECUTIVE_PASSIVE", "3"))
-HIGHER_TIER_PROBE_GUARD = os.environ.get(
-    "AUTOPILOT_HIGHER_TIER_PROBE_GUARD", "1"
-).strip().lower() not in {"0", "false", "no", "off"}
-HIGHER_TIER_PROBE_TIERS = tuple(
-    int(part)
-    for part in os.environ.get("AUTOPILOT_HIGHER_TIER_PROBE_TIERS", "2,3").split(",")
-    if part.strip().isdigit() and int(part) > DEFAULT_FRONTIER_TIER
-) or (2, 3)
-HIGHER_TIER_PROBE_MIN_GAP_TRIALS = int(
-    os.environ.get("AUTOPILOT_HIGHER_TIER_PROBE_MIN_GAP_TRIALS", "12")
-)
-HIGHER_TIER_PROBE_STALE_TRIALS = int(
-    os.environ.get("AUTOPILOT_HIGHER_TIER_PROBE_STALE_TRIALS", "24")
-)
-HIGHER_TIER_PROBE_MIN_TRIALS_PER_TIER = int(
-    os.environ.get("AUTOPILOT_HIGHER_TIER_PROBE_MIN_TRIALS_PER_TIER", "3")
-)
+SEQ_GATE_PREFLIGHT_ENABLED = SETTINGS.seq_gate_preflight_enabled
+SEQ_GATE_PREFLIGHT_MIN_SEQ_ROWS = SETTINGS.seq_gate_preflight_min_seq_rows
+SEQ_GATE_PREFLIGHT_RECENT_WINDOW = SETTINGS.seq_gate_preflight_recent_window
+SEQ_GATE_PREFLIGHT_MAX_RATE_E = SETTINGS.seq_gate_preflight_max_rate_e
+QUOTA_MEMORY_THRESHOLD = SETTINGS.quota_memory_threshold
+MAX_CONSECUTIVE_PASSIVE = SETTINGS.max_consecutive_passive
+HIGHER_TIER_PROBE_GUARD = SETTINGS.higher_tier_probe_guard
+HIGHER_TIER_PROBE_TIERS = SETTINGS.higher_tier_probe_tiers
+HIGHER_TIER_PROBE_MIN_GAP_TRIALS = SETTINGS.higher_tier_probe_min_gap_trials
+HIGHER_TIER_PROBE_STALE_TRIALS = SETTINGS.higher_tier_probe_stale_trials
+HIGHER_TIER_PROBE_MIN_TRIALS_PER_TIER = SETTINGS.higher_tier_probe_min_trials_per_tier
 # Internal numeric_trial fallbacks may omit params so Optuna suggests values.
 # Model-authored planner actions must carry one explicit param; the coordinator
 # blocks empty-param planner output before dispatch.
 _FALLBACK_NUMERIC_SURFACES = ("think_harder", "escalation", "monitor", "memrl_retrieval")
-_PLANNER_HINTS_ENABLED = os.environ.get("AUTOPILOT_PLANNER_HINTS", "").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+_PLANNER_HINTS_ENABLED = SETTINGS.planner_hints_enabled
 _PLANNER_SUPPRESSED_NUMERIC_SURFACES: set[str] = set()
 _PLANNER_DENYLISTED_FEATURE_FLAGS: set[str] = set()
 
@@ -5600,12 +5548,7 @@ BASELINE_INFRA_FINGERPRINTS_STATE_KEY = "baseline_infra_fingerprints"
 
 
 def _ap55_seed_rerun_forcing_enabled() -> bool:
-    return os.environ.get("AUTOPILOT_AP55_SEED_RERUN", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return truthy(os.environ.get("AUTOPILOT_AP55_SEED_RERUN", ""))
 
 
 def _ap55_attempt_key(reference: Mapping[str, Any]) -> str:
@@ -6225,8 +6168,8 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
         return default
 
 
-PAUSE_POLL_S = _env_float("AUTOPILOT_PAUSE_POLL_S", 1.0)
-HEALTH_BACKOFF_S = _env_float("AUTOPILOT_HEALTH_BACKOFF_S", 10.0)
+PAUSE_POLL_S = SETTINGS.pause_poll_s
+HEALTH_BACKOFF_S = SETTINGS.health_backoff_s
 # Escalate a health-check outage after this many CONSECUTIVE failures. The count
 # is only meaningful next to the period: one iteration costs HEALTH_BACKOFF_S
 # (10s) plus the health_check(retries=2) probe itself, which spends ~2s on a
@@ -10614,6 +10557,8 @@ def run_loop(
     use_controller: bool = True,
     use_tui: bool = False,
     belief_settings: "_loop_beliefs.BeliefSettings | None" = None,
+    *,
+    settings: AutopilotSettings | None = None,
 ) -> None:
     """Main optimization loop."""
     breadcrumb = ExitBreadcrumb()
@@ -10638,7 +10583,15 @@ def run_loop(
 
     try:
         # Positional on purpose: belief_settings rides the same call shape as the rest.
-        _run_loop_inner(max_trials, dry_run, use_controller, tui, breadcrumb, belief_settings)
+        _run_loop_inner(
+            max_trials,
+            dry_run,
+            use_controller,
+            tui,
+            breadcrumb,
+            belief_settings,
+            **({"settings": settings} if settings is not None else {}),
+        )
     except BaseException as exc:
         breadcrumb.mark_terminal(
             "unhandled_exception",
@@ -10747,6 +10700,8 @@ def _run_loop_inner(
     tui: "AutoPilotTUI | None" = None,
     breadcrumb: ExitBreadcrumb | None = None,
     belief_settings: "_loop_beliefs.BeliefSettings | None" = None,
+    *,
+    settings: AutopilotSettings | None = None,
 ) -> None:
     """Inner loop (separated to ensure TUI cleanup via run_loop's finally)."""
     # Mandatory belief context (operator rules 2026-10-21): every planner turn first runs the
@@ -10757,7 +10712,10 @@ def _run_loop_inner(
     belief_last_degraded_signature: str | None = None
     log.info("Belief reader (mandatory): %s", json.dumps(belief_settings.describe()))
     state = load_state()
-    if MULTITIER_PROMOTION_ENABLED:
+    multitier_enabled = (
+        settings.multitier_promotion if settings is not None else MULTITIER_PROMOTION_ENABLED
+    )
+    if multitier_enabled:
         policy_state = state.get("multitier_promotion_policy")
         ready, reason = _multitier_required_baselines_ready(state)
         if (
@@ -11817,6 +11775,7 @@ def _run_loop_inner(
                     multitier_validation_context=multitier_validation_context,
                     seq_gate_preflight=seq_gate_preflight,
                 ),
+                **({"settings": settings} if settings is not None else {}),
             )
             trial_served_content = state.pop(SERVED_CONTENT_STATE_KEY, None)
             trial_prompt_lint = state.pop(PROMPT_LINT_STATE_KEY, None)

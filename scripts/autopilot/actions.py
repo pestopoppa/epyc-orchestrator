@@ -293,13 +293,16 @@ def _restore_param_preimage(preimage: dict[str, Any]) -> dict[str, Any]:
     return restore_reversible_param_preimage(preimage)
 
 
-def _multitier_runtime_enabled() -> bool:
-    return os.environ.get("AUTOPILOT_MULTITIER_PROMOTION", "0").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+try:
+    from autopilot_settings import AutopilotSettings, truthy as _truthy
+except ImportError:  # pragma: no cover - package-path invocation
+    from scripts.autopilot.autopilot_settings import AutopilotSettings, truthy as _truthy
+
+
+def _multitier_runtime_enabled(settings: AutopilotSettings | None = None) -> bool:
+    if settings is not None:
+        return bool(settings.multitier_promotion)
+    return _truthy(os.environ.get("AUTOPILOT_MULTITIER_PROMOTION", "0"))
 
 
 def _normalize_numeric_trial_params(
@@ -495,6 +498,8 @@ class _ActionContext:
     lh: dict[str, Any] | None = None
     # W3: validated batched restart-class protocol context when capability row declares one.
     restart_protocol: dict[str, Any] | None = None
+    # LOOP-82 B1-11: optional typed autopilot settings (when None, falls back to env).
+    settings: "AutopilotSettings | None" = None
 
 
 # AP-LH-DISTILL action types that carry a harness-layer annotation / replay record.
@@ -1100,7 +1105,7 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
     # on rejection.  KV compaction mutates request-local cache state, while the
     # AP-3 role-restart surface does not yet expose a production-grade inverse;
     # neither may enter the binding promotion path.
-    if _multitier_runtime_enabled() and surface in {
+    if _multitier_runtime_enabled(ctx.settings) and surface in {
         "kv_compaction",
         "spec_decode_role_restart",
     }:
@@ -1123,7 +1128,11 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
                 explicit_params=explicit_params,
                 restart_proto=restart_proto,
             )
-        preimage = _capture_param_preimage(explicit_params) if _multitier_runtime_enabled() else None
+        preimage = (
+            _capture_param_preimage(explicit_params)
+            if _multitier_runtime_enabled(ctx.settings)
+            else None
+        )
         if preimage is not None and preimage.get("status") != "ok":
             return (
                 SkipOutcome(
@@ -1194,7 +1203,7 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
         try:
             preimage = (
                 _capture_param_preimage(dict(trial["params"]))
-                if _multitier_runtime_enabled()
+                if _multitier_runtime_enabled(ctx.settings)
                 else None
             )
         except Exception as exc:
@@ -3939,6 +3948,7 @@ def dispatch_action(
     wait_for_health_fn: Any | None = None,
     autopilot_state_path: Path | None = None,
     registry_path: Path | None = None,
+    settings: "AutopilotSettings | None" = None,
 ) -> tuple[EvalResult | SkipOutcome | None, str]:
     """Execute an action and return (eval_result, species_name).
 
@@ -4034,9 +4044,14 @@ def dispatch_action(
             evo=evo,
             watcher=watcher,
             restart_protocol=restart_protocol,
+            settings=settings,
         )
     else:
-        ctx = replace(ctx, restart_protocol=restart_protocol)
+        ctx = replace(
+            ctx,
+            restart_protocol=restart_protocol,
+            settings=settings if settings is not None else ctx.settings,
+        )
     if hasattr(ctx.tower, "set_trial_context"):
         ctx.tower.set_trial_context(ctx.state.get("trial_counter"))
     rigor_on = _bsv2_rigor_prepare(ctx)

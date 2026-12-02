@@ -44,9 +44,11 @@ across MANY planner turns. So the ablation is a **segment-level** paired compari
 paired eval:
 
 1. Run two autopilot SEGMENTS of equal length N (recommend N ≥ 40 frontier-eligible trials each,
-   sized against the current per-suite resolution so a real effect clears noise): one with
-   `AUTOPILOT_STEPPING_STONES=0`, one with `=1`. Hold everything else fixed (same species budgets,
-   same eval tiers, same seeds where the machinery allows, same served fleet).
+   sized against the current per-suite resolution so a real effect clears noise): select each arm
+   by flipping `"AUTOPILOT_STEPPING_STONES"` (`"0"` vs `"1"`) in
+   `start_authority_daemon.AUTHORITY_ENV` and restarting through the launcher (because
+   `_required_gate_env()` enforces `AUTHORITY_ENV` at daemon startup). Hold everything else fixed
+   (same species budgets, same eval tiers, same seeds where the machinery allows, same served fleet).
 2. Compare the arms on TWO distinct axes:
    - **Trajectory effect** (the whole point of the lane): hypervolume growth rate
      (`ParetoArchive.hypervolume_slope`), frontier-rate, and local-optimum escapes (new distinct
