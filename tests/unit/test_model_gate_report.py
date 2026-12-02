@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 import model_gate_report as report_mod  # noqa: E402
 
 
-def test_build_report_blocks_on_underlying_fable5_gates(monkeypatch, tmp_path: Path) -> None:
+@pytest.fixture(name="report")
+def _fable5_blocked_report(monkeypatch, tmp_path: Path) -> dict:
     config = tmp_path / "classifier_config.yaml"
     config.write_text(
         """
@@ -123,7 +126,7 @@ xmas_routing:
         },
     )
 
-    report = report_mod.build_model_gate_report(
+    return report_mod.build_model_gate_report(
         state={"trial_counter": 896},
         journal_rows=[],
         phase_report={
@@ -217,6 +220,8 @@ xmas_routing:
         include_tool_use_activation=False,
     )
 
+
+def test_fable5_blocked_report_summary(report: dict) -> None:
     assert report["ready"] is False
     assert report["summary"]["ready"] is False
     assert report["summary"]["blocker_count"] == 7
@@ -263,6 +268,9 @@ xmas_routing:
     assert report["summary"]["xmas_mode"] == "off"
     assert report["summary"]["xmas_latest_ab_policy"] == "unknown_legacy"
     assert report["summary"]["xmas_latest_ab_decision_status"] == "hold"
+
+
+def test_fable5_blocked_report_blockers(report: dict) -> None:
     assert "w4_w6_restart_cutover: sequential verdict cutover readiness is blocked" in report[
         "blockers"
     ]
@@ -280,7 +288,10 @@ xmas_routing:
     assert "xmas_production_path: latest X-MAS held-out A/B decision is hold" in report[
         "blockers"
     ]
-    xmas = [section for section in report["sections"] if section["key"] == "xmas_production_path"][0]
+
+
+def test_fable5_blocked_report_xmas_section(report: dict) -> None:
+    xmas =[section for section in report["sections"] if section["key"] == "xmas_production_path"][0]
     assert xmas["details"]["latest_ab_decision_status"] == "hold"
     assert xmas["details"]["latest_ab_policy"] == "unknown_legacy"
     assert xmas["details"]["required_ab_policy"] == (
@@ -291,9 +302,15 @@ xmas_routing:
     assert xmas["details"]["quiet_window_blockers"] == [
         "active AutoPilot process(es): 123"
     ]
+
+
+def test_fable5_blocked_report_phase_health_section(report: dict) -> None:
     assert report["sections"][0]["key"] == "phase_health"
     assert report["sections"][0]["status"] == "ready"
-    restart = [
+
+
+def test_fable5_blocked_report_restart_cutover_section(report: dict) -> None:
+    restart =[
         section for section in report["sections"] if section["key"] == "w4_w6_restart_cutover"
     ][0]
     assert restart["details"]["durable_journal_max_trial_id"] == 895
@@ -320,6 +337,9 @@ xmas_routing:
         "w6_audited_trials": 0,
         "w6_alarm_clearance": 4,
     }
+
+
+def test_fable5_blocked_report_next_action_order(report: dict) -> None:
     assert [action["key"] for action in report["next_actions"]] == [
         "append_baseline_seed_event",
         "continue_w4_w6_accrual",
@@ -328,6 +348,9 @@ xmas_routing:
         "run_xmas_constrained_policy_ab",
         "run_a9_pairwise_collection_window",
     ]
+
+
+def test_fable5_blocked_report_seed_action(report: dict) -> None:
     seed_action = report["next_actions"][0]
     assert seed_action["status"] == "blocked"
     assert seed_action["blocked_by"] == [
@@ -347,6 +370,9 @@ xmas_routing:
         "uv run python scripts/autopilot/restart_readiness_report.py "
         "--json --strict --require-seq-cutover --require-w6-audit --require-current-code"
     )
+
+
+def test_fable5_blocked_report_w4_w6_accrual_action(report: dict) -> None:
     assert report["next_actions"][1]["status"] == "active"
     assert report["next_actions"][1]["evidence"]["trusted_vectors_required"] == 120
     assert report["next_actions"][1]["evidence"]["trusted_vectors_remaining"] == 58
@@ -377,6 +403,9 @@ xmas_routing:
     assert report["next_actions"][1]["follow_up"] == (
         "uv run python scripts/autopilot/model_gate_report.py --json --strict"
     )
+
+
+def test_fable5_blocked_report_ds_e1_kv_action(report: dict) -> None:
     ds_e1 = [
         section for section in report["sections"] if section["key"] == "ds_e1_dynamic_stack"
     ][0]
@@ -394,6 +423,9 @@ xmas_routing:
     assert report["next_actions"][2]["status"] == "blocked"
     assert "$(date -u +%Y%m%dT%H%M%SZ)" in report["next_actions"][2]["follow_up"]
     assert "ds_e1_evidence_packet_20260620.md" not in report["next_actions"][2]["follow_up"]
+
+
+def test_fable5_blocked_report_ri10_canary_action(report: dict) -> None:
     assert report["next_actions"][3]["command"] == (
         "uv run python scripts/analysis/ri10_canary_sample_report.py"
     )
@@ -438,6 +470,9 @@ xmas_routing:
             },
         },
     }
+
+
+def test_fable5_blocked_report_xmas_action(report: dict) -> None:
     xmas_action = report["next_actions"][4]
     assert xmas_action["status"] == "blocked"
     assert xmas_action["blocked_by"] == ["active AutoPilot process(es): 123"]
@@ -450,6 +485,10 @@ xmas_routing:
     assert xmas_action["required_policy"] == "incumbent_constrained_cheapfirst_v2"
     assert f"--prompts {xmas_action['prompt_manifest']}" in xmas_action["command"]
     assert "$(date -u +%Y%m%dT%H%M%SZ)-constrained-policy" in xmas_action["command"]
+
+
+def test_fable5_blocked_report_a9_action(report: dict, tmp_path: Path) -> None:
+    a9_manifest = tmp_path / "offline_reward_pairwise_expanded_gap_collection_manifest.json"
     a9_action = report["next_actions"][5]
     assert a9_action["status"] == "blocked"
     assert a9_action["blocked_by"] == [
