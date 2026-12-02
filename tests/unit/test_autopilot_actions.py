@@ -1560,18 +1560,16 @@ def test_action_gate_check_threads_seq_inputs(monkeypatch) -> None:
     result = _eval_result()
     result.question_results = [{"qid": 1, "ok": True}]
 
-    monkeypatch.setattr(
-        autopilot,
-        "_seq_inputs_for_trial",
-        lambda **kwargs: {
-            "baseline_profile": {1: True},
-            "baseline_task_rate": 12.5,
-            "prior_quality_obs": [(7, 1.2)],
-            "prior_rate_obs": [(8, 0.3)],
-            "candidate": "candidate-x",
-            "core_id": "core-v",
-        },
-    )
+    seq_inputs_fn = lambda **kwargs: {  # noqa: E731
+        "baseline_profile": {1: True},
+        "baseline_task_rate": 12.5,
+        "prior_quality_obs": [(7, 1.2)],
+        "prior_rate_obs": [(8, 0.3)],
+        "candidate": "candidate-x",
+        "core_id": "core-v",
+    }
+    hooks = {n: getattr(autopilot, n) for n in actions.SEQ_HOOK_NAMES}
+    hooks["_seq_inputs_for_trial"] = seq_inputs_fn
     # SEQ-B: the action gate must resolve the PAIRED rate helper, not the Pareto/goodput
     # one. `task_rate_qph_from` divides the decision-partition question count by the full
     # batch's wall clock, which does not match the incumbent comparator
@@ -1586,7 +1584,7 @@ def test_action_gate_check_threads_seq_inputs(monkeypatch) -> None:
 
     verdict = actions._action_gate_check(
         {"type": "prompt_mutation"},
-        _ctx(gate=gate, journal=_FakeJournal()),
+        _ctx(gate=gate, journal=_FakeJournal(), seq_hooks=hooks),
         result,
     )
 
@@ -1607,6 +1605,22 @@ def test_action_gate_check_threads_seq_inputs(monkeypatch) -> None:
         "candidate": "candidate-x",
         "core_id": "core-v",
     }
+
+
+def test_actions_has_no_sys_modules_back_reach() -> None:
+    """LOOP-78 B3-09: actions.py must not reach back into autopilot via sys.modules."""
+    src = Path(actions.__file__).read_text()
+    assert "sys.modules" not in src
+    assert "_autopilot_attr" not in src
+
+
+def test_action_gate_check_without_hooks_falls_back_to_legacy() -> None:
+    gate = _RecordingGate(use_sequential=True)
+    result = _eval_result()
+    actions._action_gate_check(
+        {"type": "prompt_mutation"}, _ctx(gate=gate, journal=_FakeJournal()), result
+    )
+    assert result.details["seq_action_gate_check"]["reason"] == "autopilot_seq_helpers_unavailable"
 
 
 class _FakeSwarm:

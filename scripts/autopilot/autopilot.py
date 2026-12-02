@@ -201,7 +201,7 @@ from state_lock import (
     supersede_pause_lease,
 )
 from state_ownership import clear_halt_latch, halt_latch_message
-from actions import dispatch_action, SkipOutcome, _structural_noop_reason, finalize_numeric_trial, run_numeric_gate_check
+from actions import SEQ_HOOK_NAMES, dispatch_action, SkipOutcome, _structural_noop_reason, finalize_numeric_trial, run_numeric_gate_check
 from actions import (
     PROMPT_LINT_STATE_KEY,
     SERVED_CONTENT_STATE_KEY,
@@ -11775,6 +11775,7 @@ def _run_loop_inner(
                     multitier_validation_context=multitier_validation_context,
                     seq_gate_preflight=seq_gate_preflight,
                 ),
+                seq_hooks={n: globals()[n] for n in SEQ_HOOK_NAMES},
                 **({"settings": settings} if settings is not None else {}),
             )
             trial_served_content = state.pop(SERVED_CONTENT_STATE_KEY, None)

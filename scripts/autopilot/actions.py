@@ -23,6 +23,7 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from config_applicator import apply_params
@@ -267,7 +268,7 @@ SEQ_PROMOTION_RECENT_QID_DAYS = int(os.environ.get("AUTOPILOT_SEQ_PROMOTION_RECE
 def _apply_params(*args, **kwargs):
     """Apply numeric parameters via config_applicator.apply_params.
 
-    B5-04: Direct import replaces the historical sys.modules lookup across
+    B5-04: Direct import replaces the historical module-registry lookup across
     ('scripts.autopilot.autopilot', 'autopilot', '__main__'). Tests should
     patch ``actions.apply_params`` or ``actions._apply_params``.
     """
@@ -500,6 +501,18 @@ class _ActionContext:
     restart_protocol: dict[str, Any] | None = None
     # LOOP-82 B1-11: optional typed autopilot settings (when None, falls back to env).
     settings: "AutopilotSettings | None" = None
+    # LOOP-78 B3-09: W4 sequential-gate helpers injected by autopilot.py (keys: SEQ_HOOK_NAMES).
+    seq_hooks: Mapping[str, Callable[..., Any]] | None = None
+
+
+# Names of the sequential-gate helpers autopilot.py injects via ``seq_hooks``.
+SEQ_HOOK_NAMES = (
+    "_seq_inputs_for_trial",
+    "_quality_exclude_before_ts_from_state",
+    "_seq_speed_cutoff_from_state",
+    "_seq_prepare_cached_verdict",
+    "_seq_attach_rate_era_witness",
+)
 
 
 # AP-LH-DISTILL action types that carry a harness-layer annotation / replay record.
@@ -1705,17 +1718,6 @@ def _build_mutation_context(
     return failure_context, last_per_suite
 
 
-def _autopilot_attr(name: str) -> Any | None:
-    """Resolve helpers from the already-loaded autopilot module without import cycles."""
-    import sys
-
-    for module_name in ("autopilot", "scripts.autopilot.autopilot", "__main__"):
-        mod = sys.modules.get(module_name)
-        if mod is not None and hasattr(mod, name):
-            return getattr(mod, name)
-    return None
-
-
 def _record_seq_action_gate(
     eval_result: EvalResult,
     *,
@@ -1750,15 +1752,16 @@ def _action_gate_check(
             eval_result.gate_verdict = replace(cached, seq=None)
         return ctx.gate.check(eval_result)
 
-    seq_inputs_for_trial = _autopilot_attr("_seq_inputs_for_trial")
+    hooks = getattr(ctx, "seq_hooks", None) or {}
+    seq_inputs_for_trial = hooks.get("_seq_inputs_for_trial")
     # SEQ-B: the paired rate measurement, not the Pareto/goodput one. Must match the
     # incumbent comparator `_seq_inputs_for_trial` builds or an unchanged config scores a
     # rate regression on every trial.
     _seq_rate_fn = seq_task_rate_qph_from
-    quality_cutoff = _autopilot_attr("_quality_exclude_before_ts_from_state")
-    speed_cutoff = _autopilot_attr("_seq_speed_cutoff_from_state")
-    prepare_cache = _autopilot_attr("_seq_prepare_cached_verdict")
-    attach_witness = _autopilot_attr("_seq_attach_rate_era_witness")
+    quality_cutoff = hooks.get("_quality_exclude_before_ts_from_state")
+    speed_cutoff = hooks.get("_seq_speed_cutoff_from_state")
+    prepare_cache = hooks.get("_seq_prepare_cached_verdict")
+    attach_witness = hooks.get("_seq_attach_rate_era_witness")
     if any(helper is None for helper in (
         seq_inputs_for_trial, _seq_rate_fn, quality_cutoff, speed_cutoff,
         prepare_cache, attach_witness,
@@ -3949,6 +3952,7 @@ def dispatch_action(
     autopilot_state_path: Path | None = None,
     registry_path: Path | None = None,
     settings: "AutopilotSettings | None" = None,
+    seq_hooks: Mapping[str, Callable[..., Any]] | None = None,
 ) -> tuple[EvalResult | SkipOutcome | None, str]:
     """Execute an action and return (eval_result, species_name).
 
@@ -4045,12 +4049,14 @@ def dispatch_action(
             watcher=watcher,
             restart_protocol=restart_protocol,
             settings=settings,
+            seq_hooks=seq_hooks,
         )
     else:
         ctx = replace(
             ctx,
             restart_protocol=restart_protocol,
             settings=settings if settings is not None else ctx.settings,
+            seq_hooks=seq_hooks if seq_hooks is not None else ctx.seq_hooks,
         )
     if hasattr(ctx.tower, "set_trial_context"):
         ctx.tower.set_trial_context(ctx.state.get("trial_counter"))

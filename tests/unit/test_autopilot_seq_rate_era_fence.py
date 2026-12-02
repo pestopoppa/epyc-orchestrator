@@ -149,8 +149,10 @@ def test_action_to_main_cache_uses_current_era_and_keeps_witness(tmp_path):
         quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
         question_results=[{"qid": "q1", "correct": True}], eval_wall_s=1800,
     )
-    verdict = actions._action_gate_check(ACTION, SimpleNamespace(gate=gate, state=state,
-                                                               journal=journal), result)
+    seq_hooks = {n: getattr(autopilot, n) for n in actions.SEQ_HOOK_NAMES}
+    verdict = actions._action_gate_check(
+        ACTION, SimpleNamespace(gate=gate, state=state, journal=journal, seq_hooks=seq_hooks), result
+    )
     assert verdict.seq["baseline_task_rate_qph"] == pytest.approx(2)
     assert verdict.seq["k_rate"] == 4
     witness = verdict.seq["rate_era_witness"].copy()
@@ -208,8 +210,10 @@ def test_action_cache_new_speed_boundary_recomputes_without_double_count(tmp_pat
         quality=3, speed=10, cost=0.2, reliability=1, n_questions=1,
         question_results=[{"qid": "q1", "correct": True}], eval_wall_s=900,
     )
-    prior = actions._action_gate_check(ACTION, SimpleNamespace(gate=gate, state=state,
-                                                              journal=journal), result)
+    seq_hooks = {n: getattr(autopilot, n) for n in actions.SEQ_HOOK_NAMES}
+    prior = actions._action_gate_check(
+        ACTION, SimpleNamespace(gate=gate, state=state, journal=journal, seq_hooks=seq_hooks), result
+    )
     assert isinstance(prior, SafetyVerdict) and prior.seq is not None
     old_seq = prior.seq.copy()
     history_before = len(gate._history_for_tier(1))
