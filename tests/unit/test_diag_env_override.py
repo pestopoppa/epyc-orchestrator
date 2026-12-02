@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 import types
 from argparse import Namespace
-from pathlib import Path
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -39,7 +39,9 @@ with patch.object(Path, "read_text", _read_synthetic_meminfo):
 
 from scripts.server import stack_commands
 from scripts.server.stack_env import _CANONICAL_OMP_ENV, _LLVM20_LIBDIR
-from tests.unit.test_launch_env_every_branch import harness  # noqa: F401  (pytest fixture)
+from tests.support import launch_env_helpers as _leh
+
+harness = _leh.harness  # pytest fixture
 
 NOW = datetime(2026, 10, 3, 12, 0, tzinfo=UTC)
 GOOD_ENV = {**_CANONICAL_OMP_ENV, "LD_LIBRARY_PATH": f"{_LLVM20_LIBDIR}:/x"}

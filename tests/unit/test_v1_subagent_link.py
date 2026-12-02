@@ -611,11 +611,13 @@ def test_flag_is_default_off_in_test_and_prod():
 
 
 def test_link_keys_reach_inference_tap_metadata(monkeypatch):
-    from tests.unit.test_openai_client_tool_mode import (
+    from tests.support.openai_tool_helpers import (
         MODEL_TOOL_CALL,
-        READ_TOOL as TM_READ_TOOL,
         _FakeBackend,
         _real_primitives,
+    )
+    from tests.support.openai_tool_helpers import (
+        READ_TOOL as TM_READ_TOOL,
     )
 
     link = _resolve({"x-parent-session-id": PARENT, "X-Session-Id": CHILD}, agent="general")

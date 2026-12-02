@@ -23,6 +23,13 @@ from src.api.routes import openai_compat
 from src.api.state import get_state, reset_state
 from src.features import reset_features
 from src.scheduling.contention_gate import ContentionDenied
+from tests.support.openai_tool_helpers import (
+    BASH_TOOL,
+    MODEL_TOOL_CALL,
+    READ_TOOL,
+    _FakeBackend,
+    _real_primitives,
+)
 
 
 def test_openai_thread_stream_close_waits_for_worker_quiescence():
@@ -49,29 +56,6 @@ def test_openai_thread_stream_close_waits_for_worker_quiescence():
         assert worker_finished.is_set()
 
     asyncio.run(scenario())
-
-READ_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "read",
-        "description": "Read a file",
-        "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"],
-        },
-    },
-}
-BASH_TOOL = {
-    "type": "function",
-    "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}},
-}
-MODEL_TOOL_CALL = {
-    "id": "call_abc",
-    "type": "function",
-    "function": {"name": "read", "arguments": "{\"path\": \"README.md\"}"},
-}
-
 
 # ── route fixtures ───────────────────────────────────────────────────────────
 
@@ -829,55 +813,6 @@ def test_chat_payload_survives_prefix_cache_slot_routing():
 # ── primitives seam: payload binding, batch-only, tool_calls return ─────────
 
 
-class _FakeBackend:
-    def __init__(self, tool_calls):
-        self.tool_calls = tool_calls
-        self.requests: list[Any] = []
-        self.stream_calls = 0
-
-    def infer(self, role_config, request):
-        from src.model_server import InferenceResult
-
-        self.requests.append(request)
-        return InferenceResult(
-            role="frontdoor",
-            output="",
-            tokens_generated=5,
-            output_tokens_reported=5,
-            output_tokens_source="llama_server:/v1/chat/completions.usage.completion_tokens",
-            generation_speed=10.0,
-            elapsed_time=0.1,
-            success=True,
-            completion_reason="tool_calls",
-            tool_calls=list(self.tool_calls),
-        )
-
-    def infer_stream_text(self, role_config, request, on_chunk=None):
-        self.stream_calls += 1
-        if on_chunk is None:
-            raise AssertionError("structured tool path streamed without a chunk observer")
-        from src.model_server import InferenceResult
-
-        on_chunk("visible ")
-        on_chunk("content")
-        self.requests.append(request)
-        return InferenceResult(
-            role="frontdoor", output="visible content", tokens_generated=5,
-            output_tokens_reported=5,
-            output_tokens_source="llama_server:/v1/chat/completions.usage.completion_tokens",
-            generation_speed=10.0, elapsed_time=0.1, success=True,
-            completion_reason="tool_calls", tool_calls=list(self.tool_calls),
-        )
-
-
-def _real_primitives(backend):
-    from src.llm_primitives import LLMPrimitives
-
-    primitives = LLMPrimitives(mock_mode=False, server_urls={})
-    primitives._backends = {"frontdoor": backend}
-    return primitives
-
-
 def test_primitives_chat_completion_call_binds_payload_and_returns_tool_calls():
     backend = _FakeBackend([MODEL_TOOL_CALL])
     primitives = _real_primitives(backend)
@@ -1331,8 +1266,8 @@ def test_guard_flag_is_on_by_default_in_production():
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("case", ["opener", "opener_reasoning", "double_encoded"])
 def test_native_tool_parser_loss_reaches_client_once(client, monkeypatch, tmp_path, case, stream):
-    from src.structured_output import parse_events
     import src.features as feature_module
+    from src.structured_output import parse_events
 
     monkeypatch.setenv("ORCHESTRATOR_PARSE_EVENTS_LOG", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("ORCHESTRATOR_SERVING_CALLS_LOG", str(tmp_path / "serving.jsonl"))
