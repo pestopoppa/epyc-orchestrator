@@ -1,0 +1,1084 @@
+"""Autopilot-plane payload builders extracted from ``dashboard.py`` (LOOP-83 / A1-07)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi.responses import JSONResponse
+
+from scripts.autopilot.state_lock import (
+    OPERATOR_PAUSE_OWNER,
+    clear_pause_lease,
+    supersede_pause_lease,
+)
+from scripts.autopilot.state_ownership import clear_halt_latch, halt_latch_message
+from src.autopilot_core.tier_specs import DEFAULT_FRONTIER_TIER, LEGACY_OBJECTIVE_POLICY
+
+
+def apply_autopilot_control_action(dash_mod: Any,
+    *,
+    action: str,
+    note: str = "",
+    state_path: Path | None = None,
+    audit_path: Path | None = None,
+) -> dict[str, Any]:
+    if state_path is None:
+        state_path = dash_mod._AUTOPILOT_STATE_PATH
+    if audit_path is None:
+        audit_path = dash_mod._AUTOPILOT_CONTROL_AUDIT_PATH
+    _append_jsonl = dash_mod._append_jsonl
+    _atomic_write_json = dash_mod._atomic_write_json
+    _read_json_object = dash_mod._read_json_object
+    _utc_iso = dash_mod._utc_iso
+    state_write_lock = dash_mod.state_write_lock
+    action = str(action or "").strip().lower()
+    if action not in {"pause", "resume"}:
+        raise ValueError("action must be 'pause' or 'resume'")
+    note = str(note or "").strip()[:240]
+    # H4: this dashboard write is one of 5+ processes doing a whole-file
+    # read-modify-write of autopilot_state.json under `uvicorn --workers 6`.
+    # Atomic tmp+replace prevents torn reads but NOT lost updates: without mutual
+    # exclusion this pause/resume, based on a stale read, can clobber (or be
+    # clobbered by) the autopilot daemon's per-trial save or host_health's
+    # cache-flush. Serialize the ENTIRE read→modify→write across processes with
+    # the shared flock. Kept short (no sleeps/inference inside) per the lock
+    # contract; the audit append below runs OUTSIDE the lock. Fails open.
+    with state_write_lock(state_path):
+        state = _read_json_object(state_path)
+        paused_pre = bool(state.get("paused", False))
+        reason_pre = state.get("pause_reason")
+
+        collision: dict[str, Any] | None = None
+        halt_latch: dict[str, Any] | None = None
+        if action == "pause":
+            # Same operator authority as `autopilot.py pause`: SUPERSEDE any
+            # automated pause lease held by an in-flight config-apply or cache
+            # flush, so that operation cannot resume AutoPilot behind this click
+            # when it finishes. Without this the dashboard button is a bypass of
+            # the CLI's interlock.
+            collision = supersede_pause_lease(state, OPERATOR_PAUSE_OWNER)
+            state["pause_reason"] = note or "dashboard operator pause"
+        else:
+            state["paused"] = False
+            clear_pause_lease(state)
+            state.pop("pause_reason", None)
+            # Clearing the skip/meta halt latch is NOT ours to do unilaterally.
+            # `consecutive_skip_actions`, `last_invalid_*` and
+            # `consecutive_meta_actions` are daemon-owned: the AutoPilot daemon
+            # holds them in one in-memory dict for the whole run and rewrites them
+            # wholesale at its next save. This endpoint used to zero them anyway,
+            # report "resume ok", and have the halt reappear seconds later on the
+            # daemon's next save — silent success over a lost write. The gated
+            # helper writes them only when nothing will overwrite us (daemon
+            # absent) and otherwise reports that it delegated to the daemon, which
+            # clears the latch from its own memory on the resume edge.
+            halt_latch = clear_halt_latch(state_path, state)
+
+        _atomic_write_json(state_path, state)
+    row = {
+        "ts": _utc_iso(),
+        "source": "dashboard",
+        "action": action,
+        "note": note,
+        "state_path": str(state_path),
+        "paused_pre": paused_pre,
+        "paused_post": bool(state.get("paused", False)),
+        "pause_reason_pre": reason_pre,
+        "pause_reason_post": state.get("pause_reason"),
+        "pause_collision": collision,
+        "halt_latch": halt_latch,
+        "trial_counter": state.get("trial_counter"),
+    }
+    _append_jsonl(audit_path, row)
+    return {
+        "status": "ok",
+        "action": action,
+        "state_path": str(state_path),
+        "audit_path": str(audit_path),
+        "paused_pre": paused_pre,
+        "paused": bool(state.get("paused", False)),
+        "pause_reason": state.get("pause_reason"),
+        "pause_collision": collision,
+        # Whether the halt latch actually came off, and if not, who will clear it.
+        # A resume that could not clear the latch must SAY SO here; the UI renders
+        # `halt_latch_message`.
+        "halt_latch": halt_latch,
+        "halt_latch_message": halt_latch_message(halt_latch),
+        "dispatch_deficiency": state.get("_dispatch_deficiency"),
+        "trial_counter": state.get("trial_counter"),
+    }
+
+
+def build_autopilot_progress_payload(dash_mod: Any) -> dict[str, Any]:
+    """Live progress estimate for the autopilot's currently-running trial.
+
+    Sources, in priority order:
+      1. For deep_eval/structural_experiment: tails the autopilot stdout log
+         for `Tn progress: X/Y` lines — these are the authoritative per-question
+         completion markers, so percent = X/Y exactly (no estimation) and the
+         tier label is surfaced as `eval_label`.
+      2. Otherwise: full quantile distribution (p25/p50/p75/p90) of historical
+         durations for the same `action_type`, derived from successive
+         `timestamp` deltas in the journal (autopilot runs trials serially,
+         so gap ≈ runtime).
+      3. Fallback: aggregate distribution across all action types.
+
+    The journal schema has NO numeric duration field — only an ISO `timestamp`
+    written when the trial completes. Earlier versions of this endpoint looked
+    for `trial_duration_s`/`wall_time_s`/`duration_s` which don't exist.
+
+    Bar denominator is **p90, not p50**: trial-runtime distributions are
+    heavily right-skewed (rollback has p90 ≈ 6× p50), so a p50 bar saturates
+    to 99% on the majority of trials and conveys nothing. With p90 as the
+    "expected ceiling," ~10% of trials cross into the slow tail (`slow_tail=True`),
+    making that signal actually meaningful. The frontend draws ticks at
+    p25/p50/p75 inside the bar so the operator can see where elapsed sits
+    in the distribution at a glance; `now_percentile` is the precise CDF rank.
+    """
+    _AUTOPILOT_STATE_PATH = dash_mod._AUTOPILOT_STATE_PATH
+    _autopilot_current_code_health = dash_mod._autopilot_current_code_health
+    _autopilot_state_generation = dash_mod._autopilot_state_generation
+    _baseline_promotion_summary = dash_mod._baseline_promotion_summary
+    _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
+    _newest_autopilot_log = dash_mod._newest_autopilot_log
+    _parse_journal_ts = dash_mod._parse_journal_ts
+    _read_autopilot_journal_rows = dash_mod._read_autopilot_journal_rows
+    _record_degraded = dash_mod._record_degraded
+    _stamp = dash_mod._stamp
+    _tail_deep_eval_progress = dash_mod._tail_deep_eval_progress
+    _trial_outcome_summary = dash_mod._trial_outcome_summary
+    logger = dash_mod.logger
+    out: dict[str, Any] = {
+        "in_flight": False,
+        "autopilot_alive": False,
+        "trial_id": None,
+        "action_type": None,
+        "eval_label": None,
+        "started_at": None,
+        "elapsed_s": None,
+        "expected_s": None,  # log_tail: extrapolated projected total; others: p50 (legacy meta label)
+        "percent": None,  # elapsed/p90 * 100 (action_p50/aggregate_p50); X/Y * 100 (log_tail)
+        "recent_avg_duration_s": None,
+        "recent_p25": None,  # distribution quantiles used by the tick-style bar
+        "recent_p50": None,
+        "recent_p75": None,
+        "recent_p90": None,  # bar denominator for action_p50/aggregate_p50
+        "now_percentile": None,  # CDF rank of elapsed within same-action history, 0.0..1.0
+        "slow_tail": False,  # True when elapsed > p90 — bar saturates, signals genuine tail
+        "percent_source": None,  # "log_tail" | "action_p50" | "aggregate_p50" | "fallback"
+        "n_action_type_samples": None,
+        "log_tail_progress": None,  # {"completed": X, "total": Y} when percent_source=log_tail
+        "baseline_promotions": {
+            "count": 0,
+            "recent": [],
+            "latest_trial_id": None,
+            "latest_promotion_trial_id": None,
+            "trials_since_promotion": None,
+        },
+        "outcome_kpis": {
+            "keepable_rate": {
+                "count": 0,
+                "total": 0,
+                "rate": None,
+            },
+            "wasted_eval_rate": {
+                "count": 0,
+                "total": 0,
+                "rate": None,
+            },
+            "learning_excluded_rate": {
+                "count": 0,
+                "total": 0,
+                "rate": None,
+            },
+            "active_trial_count": 0,
+            "regression_per_active_trial": {
+                "count": 0,
+                "total": 0,
+                "rate": None,
+            },
+            "promotions_per_100_active_trials": {
+                "count": 0,
+                "total": 0,
+                "per_100": None,
+            },
+        },
+        "current_code_health": None,
+    }
+    degraded_errors: list[dict[str, str]] = []
+    try:
+        current_code_health = _autopilot_current_code_health(errors=degraded_errors)
+    except TypeError:
+        current_code_health = _autopilot_current_code_health()
+    # Is autopilot alive? Quick pgrep-equivalent
+    try:
+        for p in Path("/proc").iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                cmd = (p / "cmdline").read_bytes().decode(errors="replace")
+            except Exception:
+                continue
+            if "autopilot.py" in cmd and "start" in cmd:
+                out["autopilot_alive"] = True
+                break
+    except Exception as exc:
+        _record_degraded("proc_scan", exc, errors=degraded_errors, logger=logger)
+
+    # Read state.json for in_flight_trial
+    if _AUTOPILOT_STATE_PATH.exists():
+        try:
+            state = json.loads(_AUTOPILOT_STATE_PATH.read_text())
+            in_flight = state.get("in_flight_trial") or {}
+            if in_flight and in_flight.get("trial_id") is not None:
+                started_at = float(in_flight.get("started_at", 0)) or None
+                elapsed = (time.time() - started_at) if started_at else None
+                out.update(
+                    {
+                        "in_flight": True,
+                        "trial_id": in_flight.get("trial_id"),
+                        "action_type": (in_flight.get("action") or {}).get("type"),
+                        "started_at": started_at,
+                        "elapsed_s": elapsed,
+                    }
+                )
+        except Exception as exc:
+            _record_degraded("autopilot_state", exc, errors=degraded_errors, logger=logger)
+
+    # Per-action_type durations from journal: successive-timestamp deltas
+    # (autopilot is serial, so entry[i].timestamp − entry[i-1].timestamp
+    # approximates the runtime of entry[i] modulo ~seconds of dispatch overhead).
+    by_action: dict[str, list[float]] = {}
+    all_durations: list[float] = []
+    raw_entries = _read_autopilot_journal_rows()
+    if raw_entries:
+        try:
+            entries = list(raw_entries)
+            baseline_promotions = _baseline_promotion_summary(
+                raw_entries,
+                current_run_only=True,
+            )
+            outcome_kpis = _trial_outcome_summary(
+                raw_entries,
+                current_run_only=True,
+            )
+            entries = _effective_journal_trial_rows(entries)
+            # Sort by timestamp ascending so deltas make sense even if the
+            # journal was rewritten out-of-order (shouldn't happen, but cheap).
+            entries.sort(key=lambda e: _parse_journal_ts(e.get("timestamp")) or 0)
+            for i in range(1, len(entries)):
+                a = _parse_journal_ts(entries[i].get("timestamp"))
+                b = _parse_journal_ts(entries[i - 1].get("timestamp"))
+                if a is None or b is None:
+                    continue
+                dt = a - b
+                # Drop: negative gaps, sub-30s (likely back-to-back fast failures
+                # or quarantined trials), and >6h (likely overnight pauses or
+                # exogenous-pause windows that don't reflect trial runtime).
+                if not (30 < dt < 6 * 3600):
+                    continue
+                # Trust filter: skip if THIS entry was bug-quarantined
+                if entries[i].get("bug_corrupted_by"):
+                    continue
+                at = entries[i].get("action_type") or "unknown"
+                by_action.setdefault(at, []).append(dt)
+                all_durations.append(dt)
+            out["baseline_promotions"] = baseline_promotions
+            out["outcome_kpis"] = outcome_kpis
+        except Exception as exc:
+            _record_degraded("autopilot_journal", exc, errors=degraded_errors, logger=logger)
+    if current_code_health is not None:
+        out["current_code_health"] = current_code_health
+
+    def _stats(durs: list[float]) -> dict[str, float] | None:
+        if not durs:
+            return None
+        ss = sorted(durs)
+        n = len(ss)
+
+        def q(p: float) -> float:
+            return ss[min(n - 1, int(n * p))]
+
+        return {
+            "p25": q(0.25),
+            "p50": q(0.5),
+            "p75": q(0.75),
+            "p90": q(0.9),
+            "avg": sum(ss) / n,
+            "n": n,
+        }
+
+    def _cdf_rank(value: float, durs: list[float]) -> float | None:
+        # Fraction of past durations <= value. Used so the bar can answer
+        # "where does *now* sit in the historical distribution?" instead of
+        # the meaningless elapsed/p50 ratio. With small n, this is granular
+        # (n=18 → 5.5pp steps) but still strictly more informative than a
+        # saturating bar capped at 99%.
+        if not durs:
+            return None
+        return sum(1 for d in durs if d <= value) / len(durs)
+
+    # 1. Log-tail (authoritative for deep_eval-style multi-question evals)
+    if out["in_flight"] and out["action_type"] in ("deep_eval", "structural_experiment"):
+        log = _newest_autopilot_log()
+        if log:
+            progress = _tail_deep_eval_progress(log)
+            if progress:
+                completed = progress["completed"]
+                total = progress["total"]
+                if total > 0:
+                    pct = (completed / total) * 100.0
+                    out["percent"] = round(min(99.0, max(0.0, pct)), 1)
+                    out["percent_source"] = "log_tail"
+                    out["eval_label"] = progress["eval_label"]
+                    out["log_tail_progress"] = {"completed": completed, "total": total}
+                    # Also extrapolate an expected_s for the meta line:
+                    # if X/Y done in elapsed_s, projected total ≈ elapsed_s × Y/X
+                    if completed > 0 and out["elapsed_s"]:
+                        out["expected_s"] = round(out["elapsed_s"] * total / completed, 1)
+
+    # 2. Action-type-stratified distribution (when log-tail didn't apply)
+    if out["expected_s"] is None and out["in_flight"]:
+        at = out["action_type"] or "unknown"
+        durs = by_action.get(at, [])
+        s = _stats(durs)
+        if s and s["n"] >= 2:
+            out["expected_s"] = round(s["p50"], 1)
+            out["recent_p25"] = round(s["p25"], 1)
+            out["recent_p50"] = round(s["p50"], 1)
+            out["recent_p75"] = round(s["p75"], 1)
+            out["recent_p90"] = round(s["p90"], 1)
+            out["recent_avg_duration_s"] = round(s["avg"], 1)
+            out["n_action_type_samples"] = s["n"]
+            out["percent_source"] = "action_p50"
+            if out["elapsed_s"] is not None:
+                rank = _cdf_rank(out["elapsed_s"], durs)
+                if rank is not None:
+                    out["now_percentile"] = round(rank, 3)
+
+    # 3. Aggregate distribution across all action types
+    if out["expected_s"] is None and out["in_flight"]:
+        s = _stats(all_durations)
+        if s:
+            out["expected_s"] = round(s["p50"], 1)
+            out["recent_p25"] = round(s["p25"], 1)
+            out["recent_p50"] = round(s["p50"], 1)
+            out["recent_p75"] = round(s["p75"], 1)
+            out["recent_p90"] = round(s["p90"], 1)
+            out["recent_avg_duration_s"] = round(s["avg"], 1)
+            out["n_action_type_samples"] = s["n"]
+            out["percent_source"] = "aggregate_p50"
+            if out["elapsed_s"] is not None:
+                rank = _cdf_rank(out["elapsed_s"], all_durations)
+                if rank is not None:
+                    out["now_percentile"] = round(rank, 3)
+
+    # 4. Hard fallback only if we have literally no journal data
+    if out["expected_s"] is None and out["in_flight"]:
+        out["expected_s"] = 1200.0
+        out["percent_source"] = "fallback"
+
+    # Percent: bar fill ratio.
+    #   - log_tail: already set above to X/Y (true progress).
+    #   - action_p50/aggregate_p50: elapsed/p90. p90 is "the slow-tail edge" —
+    #     ~90% of past trials of this action_type finish by then, so the bar
+    #     saturates only when we're genuinely in the tail. Allowed to exceed
+    #     100 (slow_tail=True) so the JS can render "p93+" without lying.
+    #   - fallback: elapsed/1200, clamped at 100.
+    if out["percent"] is None and out["in_flight"] and out["elapsed_s"] is not None:
+        denom = out["recent_p90"] if out["recent_p90"] else out["expected_s"]
+        if denom:
+            pct = (out["elapsed_s"] / denom) * 100.0
+            out["slow_tail"] = pct > 100.0
+            # Cap at 150 — anything beyond is visually identical "deep tail";
+            # the precise number is in elapsed_s if anyone needs it.
+            out["percent"] = round(min(150.0, max(0.0, pct)), 1)
+
+    # H2: shared autopilot-plane epoch (cross-panel coherence cross-check).
+    out["state_generation"] = _autopilot_state_generation()
+    return _stamp(out, "autopilot_progress", errors=degraded_errors)
+
+
+async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: str = "current") -> JSONResponse:
+    """Return the autopilot's Pareto archive for visualization.
+
+    Prefer reconstructing all trusted progress from the append-only journal. This
+    keeps the dashboard useful when autopilot is down and protects the panel
+    from a stale `pareto_archive` cache inside autopilot_state.json.
+
+    Objectives in the current archive follow ``pareto_objective_policy`` from
+    AutoPilot state. Their stable 4D shape is (quality, rate, -cost,
+    reliability), but the rate unit is policy-owned: legacy rows use request
+    t/s while the live W3 policy uses questions/hour.
+
+    `scope` selects the reconstruction window:
+      - "current" (default): the operational current-era progress view —
+        latest trial-id-reset segment, rows before `pareto_exclude_before_ts`
+        dropped. This is the decision-grade view.
+      - "all_eras" (also "all"/"history"): every journaled trial across
+        instrument eras, era-labeled from orchestration/instrument_eras.yaml.
+        Pre-E2 speeds get the codified ×`pareto_pre_epoch_speed_factor`
+        deinflation so the speed axis is comparable; later era boundaries
+        (e.g. the E5 v6+iqk kernel cutover) are labeled, never rescaled.
+        Comparative visualization only — not decision-grade (MEASUREMENT.md:
+        cross-era dominance never gates decisions). Assumes trial ids are
+        monotonic across the retained journal shards (true since the 2026-05
+        scrubs); a future deliberate rewind would interleave this view but
+        leaves scope="current" correct.
+    """
+    _AUTOPILOT_STATE_PATH = dash_mod._AUTOPILOT_STATE_PATH
+    _PARETO_SPEED_DEINFLATE_ERA_ID = dash_mod._PARETO_SPEED_DEINFLATE_ERA_ID
+    _active_pareto_objective_policy = dash_mod._active_pareto_objective_policy
+    _attach_decision_question_mix = dash_mod._attach_decision_question_mix
+    _attach_task_rate_telemetry = dash_mod._attach_task_rate_telemetry
+    _autopilot_era_regions = dash_mod._autopilot_era_regions
+    _autopilot_state_generation = dash_mod._autopilot_state_generation
+    _baseline_promotion_summary = dash_mod._baseline_promotion_summary
+    _decision_question_mix_from_row = dash_mod._decision_question_mix_from_row
+    _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
+    _label_pareto_entries_with_eras = dash_mod._label_pareto_entries_with_eras
+    _objective_policy_comparison_summary = dash_mod._objective_policy_comparison_summary
+    _pareto_from_journal = dash_mod._pareto_from_journal
+    _read_autopilot_journal_rows = dash_mod._read_autopilot_journal_rows
+    _shape_pareto_entry = dash_mod._shape_pareto_entry
+    _stamp = dash_mod._stamp
+    data: dict[str, Any] = {}
+    state_error: str | None = None
+    if _AUTOPILOT_STATE_PATH.exists():
+        try:
+            data = json.loads(_AUTOPILOT_STATE_PATH.read_text())
+        except Exception as exc:
+            state_error = f"failed to parse autopilot_state.json: {exc}"
+
+    state_trial_counter = None
+    try:
+        state_trial_counter = int(data.get("trial_counter"))
+    except (TypeError, ValueError):
+        state_trial_counter = None
+    active_objective_policy, objective_policy_warning = _active_pareto_objective_policy(data)
+
+    # The operator-facing Pareto/GEPA plots are current-run progress charts,
+    # not "this API process since reload" and not all historical campaigns.
+    # Use the latest journal segment after a trial-id reset so restarts inside
+    # the current run survive while pre-current-stack rows stay out.
+    # A deliberate Pareto rebase (e.g. the 2026-06-01 speed double-count correction)
+    # records a stable `pareto_epoch_ts`: trials before it were measured under the old
+    # metric and must NOT be reconstructed onto the frontier (they would dominate the
+    # honest post-fix points on the changed axis). The trial counter is NOT reset on a
+    # rebase, so `current_run_only` alone can't exclude them — scope by timestamp too.
+    pareto_epoch_ts = None
+    try:
+        pareto_epoch_ts = float(data.get("pareto_epoch_ts") or 0.0) or None
+    except (TypeError, ValueError):
+        pareto_epoch_ts = None
+    # Option (iii): rather than EXCLUDING pre-fix trials, keep them but de-inflate their
+    # double-counted speed (factor tunable via state; default 0.5 ≈ the ~2x inflation of
+    # no-thinking eval trials) so the metric correction is visible on the plot.
+    deinflate_factor = 0.5
+    try:
+        deinflate_factor = float(data.get("pareto_pre_epoch_speed_factor", 0.5))
+    except (TypeError, ValueError):
+        deinflate_factor = 0.5
+    try:
+        pareto_exclude_before_ts = float(data.get("pareto_exclude_before_ts") or 0.0) or None
+    except (TypeError, ValueError):
+        pareto_exclude_before_ts = None
+    # Do NOT cap reconstruction at state_trial_counter. The append-only journal —
+    # not the periodically-saved state counter — is the source of truth for
+    # progress (that is the whole reason this endpoint reconstructs from the
+    # journal). `autopilot_state.json` is rewritten every trial in the happy path,
+    # but a crash / SIGKILL / rewind between saves leaves the counter STALE; the
+    # old `max_trial_id=state_trial_counter` cap then silently dropped every
+    # journal row newer than the last save (the recurring "dashboard frozen at
+    # ~700 while the journal holds 1000 trials" report). `current_run_only` +
+    # `pareto_epoch_ts` already scope to the live run, so the cap only ever
+    # truncated real data. We now surface the divergence as a warning instead.
+    # B5-01: the read and the replays run off the event loop (this router shares the API
+    # app with chat; a full replay is seconds of CPU).
+    journal_rows = await asyncio.to_thread(_read_autopilot_journal_rows)
+    state_archive_present = isinstance(data.get("pareto_archive"), dict) and bool(
+        data.get("pareto_archive")
+    )
+    baseline_promotions = _baseline_promotion_summary(
+        journal_rows,
+        current_run_only=True,
+    )
+    all_eras = str(scope).strip().lower() in {"all", "all_eras", "history"}
+    era_regions: list[dict[str, Any]] = []
+    era_registry_error: str | None = None
+    if all_eras:
+        era_regions, era_registry_error = _autopilot_era_regions()
+        # E2 is the only rescaled boundary (see _PARETO_SPEED_DEINFLATE_ERA_ID).
+        # Registry unreadable → fail open WITHOUT deinflation and surface the
+        # error; the state's pareto_epoch_ts is NOT a substitute (it advances on
+        # every rebase — currently the E5 cutover — and would falsify honest
+        # E2..E5 speeds if used as the deinflate boundary here).
+        deinflate_e2_ts = next(
+            (
+                region["from_ts"]
+                for region in era_regions
+                if _PARETO_SPEED_DEINFLATE_ERA_ID in (region.get("era_ids") or [])
+            ),
+            None,
+        )
+        journal_archive = await asyncio.to_thread(
+            _pareto_from_journal,
+            None,
+            current_run_only=False,
+            max_trial_id=None,
+            deinflate_before_ts=deinflate_e2_ts,
+            deinflate_factor=deinflate_factor if deinflate_e2_ts is not None else 1.0,
+            exclude_before_ts=None,
+            # One common, explicitly historical coordinate system for the
+            # cross-era cloud. It is never decision-grade and is not described
+            # as AutoPilot's live frontier.
+            objective_policy=LEGACY_OBJECTIVE_POLICY,
+            rows=journal_rows,
+        )
+        source = "journal_all_eras"
+        source_reason = (
+            "reconstructed from ALL journal shards across instrument eras "
+            "(era-labeled; comparative visualization, not decision-grade)"
+        )
+    else:
+        journal_archive = await asyncio.to_thread(
+            _pareto_from_journal,
+            None,
+            current_run_only=True,
+            max_trial_id=None,
+            deinflate_before_ts=pareto_epoch_ts,
+            deinflate_factor=deinflate_factor,
+            exclude_before_ts=pareto_exclude_before_ts,
+            objective_policy=active_objective_policy,
+            rows=journal_rows,
+        )
+        source = "journal_current_run"
+        source_reason = (
+            "reconstructed from latest trial-id reset segment in autopilot_journal.jsonl"
+        )
+
+    stale_state_warning = None
+    if journal_archive:
+        _j_max = journal_archive.get("journal_max_trial_id")
+        if (
+            state_trial_counter is not None
+            and isinstance(_j_max, int)
+            and state_trial_counter < _j_max
+        ):
+            stale_state_warning = {
+                "state_trial_counter": state_trial_counter,
+                "journal_max_trial_id": _j_max,
+                "detail": (
+                    f"autopilot_state.json trial_counter ({state_trial_counter}) lags "
+                    f"the journal (max trial {_j_max}); showing all journaled trials. "
+                    "State file is likely stale (autopilot crashed or was rewound "
+                    "between saves)."
+                ),
+            }
+
+    if journal_archive:
+        archive = journal_archive
+    elif data:
+        archive = data.get("pareto_archive", {}) or {}
+        source = "state_archive"
+        source_reason = "journal unavailable or no trusted current-run entries"
+    else:
+        return JSONResponse(
+            _stamp(
+                {
+                    "available": False,
+                    "state_generation": _autopilot_state_generation(),
+                    "reason": state_error
+                    or "autopilot_state.json and autopilot_journal.jsonl not found",
+                    "frontier": [],
+                    "dominated": [],
+                    "hypervolume_history": [],
+                },
+                "pareto",
+            )
+        )
+
+    legacy_state_archive_warning = None
+    if source == "state_archive":
+        legacy_state_archive_warning = {
+            "state_archive_present": state_archive_present,
+            "journal_rows_available": len(journal_rows),
+            "detail": (
+                "dashboard fell back to autopilot_state.json:pareto_archive; "
+                "treat this as a legacy state-cache view and run strict archive "
+                "authority validation before using it for decisions"
+            ),
+        }
+
+    canonical_tier = int(archive.get("canonical_tier", DEFAULT_FRONTIER_TIER))
+    active_instrument_eras = (
+        data.get("active_instrument_eras")
+        if isinstance(data.get("active_instrument_eras"), dict)
+        else {}
+    )
+    frontier_rerun_required = (
+        data.get("frontier_rerun_required")
+        if isinstance(data.get("frontier_rerun_required"), dict)
+        else None
+    )
+    multitier_policy = (
+        data.get("multitier_promotion_policy")
+        if isinstance(data.get("multitier_promotion_policy"), dict)
+        else {}
+    )
+    multitier_bundle = (
+        data.get("multitier_baseline_bundle")
+        if isinstance(data.get("multitier_baseline_bundle"), dict)
+        else {}
+    )
+    multitier_pending = (
+        data.get("multitier_pending_validation")
+        if isinstance(data.get("multitier_pending_validation"), dict)
+        else None
+    )
+    multitier_tiers = multitier_bundle.get("tiers") or {}
+    multitier_promotion = {
+        "enabled": multitier_policy.get("enabled") is True,
+        "policy_version": multitier_policy.get("policy_version")
+        or multitier_bundle.get("policy_version"),
+        "required_tiers": multitier_policy.get("required_tiers") or [2, 3],
+        "baseline_tiers": sorted(
+            int(tier)
+            for tier in multitier_tiers
+            if str(tier).isdigit()
+        )
+        if isinstance(multitier_tiers, dict)
+        else [],
+        "status": (
+            str(multitier_pending.get("status") or "pending")
+            if multitier_pending
+            else "ready" if multitier_policy.get("enabled") is True else "disabled"
+        ),
+        "next_tier": multitier_pending.get("next_tier") if multitier_pending else None,
+        "candidate": multitier_pending.get("candidate") if multitier_pending else None,
+        "last_event": data.get("multitier_last_event")
+        if isinstance(data.get("multitier_last_event"), dict)
+        else None,
+    }
+    frontiers_by_tier_raw = archive.get("frontiers_by_tier", {}) or {}
+    hv_history_by_tier_raw = archive.get("hv_history_by_tier", {}) or {}
+    frontier_raw = (
+        frontiers_by_tier_raw.get(str(canonical_tier))
+        or frontiers_by_tier_raw.get(canonical_tier)
+        or archive.get("frontier", [])
+        or []
+    )
+    all_raw = archive.get("all_entries", []) or []
+    t0_audit_raw = archive.get("t0_audit", []) or []
+    t0_audit_shaped = [_shape_pareto_entry(e) for e in t0_audit_raw]
+    hv_history = (
+        hv_history_by_tier_raw.get(str(canonical_tier))
+        or hv_history_by_tier_raw.get(canonical_tier)
+        or archive.get("hypervolume_history", [])
+        or []
+    )
+    frontier = [_shape_pareto_entry(e) for e in frontier_raw]
+    frontiers_by_tier = {
+        str(tier): [_shape_pareto_entry(e) for e in entries]
+        for tier, entries in frontiers_by_tier_raw.items()
+    }
+    frontier_ids = {f["trial_id"] for f in frontier if f["trial_id"] is not None}
+
+    # Dominated entries: newest first, trimmed to max_dominated to bound payload.
+    dominated_only = [e for e in all_raw if e.get("trial_id") not in frontier_ids]
+    dominated_only.sort(key=lambda e: e.get("trial_id") or 0, reverse=True)
+    dominated_shaped = [_shape_pareto_entry(e) for e in dominated_only[:max_dominated]]
+
+    hv_shaped: list[list[float]] = []
+    for h in hv_history:
+        if isinstance(h, (list, tuple)) and len(h) >= 2:
+            try:
+                hv_shaped.append([int(h[0]), float(h[1])])
+            except (TypeError, ValueError):
+                continue
+
+    # Join task_rate/goodput/tokens-per-solved (+ offered_load) back onto every
+    # shipped point from the SAME folded journal rows this panel reconstructs.
+    # These are descriptive companions; current-scope dominance is owned by
+    # ``active_objective_policy`` above.
+    rows_by_tid: dict[int, dict[str, Any]] = {}
+    for row in _effective_journal_trial_rows(journal_rows or []):
+        try:
+            rows_by_tid[int(row.get("trial_id"))] = row
+        except (TypeError, ValueError):
+            continue
+    _attach_task_rate_telemetry(
+        (
+            frontier,
+            dominated_shaped,
+            t0_audit_shaped,
+            *frontiers_by_tier.values(),
+        ),
+        rows_by_tid,
+    )
+    _attach_decision_question_mix(
+        (
+            frontier,
+            dominated_shaped,
+            t0_audit_shaped,
+            *frontiers_by_tier.values(),
+        ),
+        rows_by_tid,
+    )
+    current_decision_question_mix = next(
+        (
+            mix
+            for _, row in sorted(rows_by_tid.items(), reverse=True)
+            if (mix := _decision_question_mix_from_row(row)) is not None
+        ),
+        None,
+    )
+    objective_policy_comparison = _objective_policy_comparison_summary(
+        journal_rows,
+        data,
+        active_objective_policy,
+    )
+
+    # All-era view: stamp every shipped point with its era region, and report
+    # per-region trial ranges so the client can shade era bands on the timeline.
+    eras_payload: list[dict[str, Any]] | None = None
+    if all_eras and era_regions:
+        for entries in (
+            frontier,
+            dominated_shaped,
+            t0_audit_shaped,
+            *frontiers_by_tier.values(),
+        ):
+            _label_pareto_entries_with_eras(entries, era_regions)
+        region_stats: dict[int, dict[str, Any]] = {}
+        seen_trial_ids: set[Any] = set()
+        # `frontier` mirrors the canonical tier of `frontiers_by_tier`, so
+        # iterating the by-tier lists + dominated + t0 covers every point once.
+        for entries in (dominated_shaped, t0_audit_shaped, *frontiers_by_tier.values()):
+            for entry in entries:
+                tid, idx = entry.get("trial_id"), entry.get("era_index")
+                if idx is None or tid is None or tid in seen_trial_ids:
+                    continue
+                seen_trial_ids.add(tid)
+                stats = region_stats.setdefault(
+                    idx, {"n_points": 0, "first_trial_id": None, "last_trial_id": None}
+                )
+                stats["n_points"] += 1
+                stats["first_trial_id"] = (
+                    tid if stats["first_trial_id"] is None else min(stats["first_trial_id"], tid)
+                )
+                stats["last_trial_id"] = (
+                    tid if stats["last_trial_id"] is None else max(stats["last_trial_id"], tid)
+                )
+        eras_payload = [
+            {
+                **region,
+                **region_stats.get(
+                    region["index"],
+                    {"n_points": 0, "first_trial_id": None, "last_trial_id": None},
+                ),
+            }
+            for region in era_regions
+        ]
+
+    return JSONResponse(
+        _stamp(
+            {
+                "available": True,
+                # H2: shared autopilot-plane epoch (cross-panel coherence check).
+                "state_generation": _autopilot_state_generation(),
+                "source": source,
+                "source_reason": source_reason,
+                "scope": "all_eras" if all_eras else "current",
+                "objective_policy": (
+                    LEGACY_OBJECTIVE_POLICY if all_eras else active_objective_policy
+                ),
+                "active_objective_policy": active_objective_policy,
+                "objective_policy_warning": objective_policy_warning,
+                "decision_grade": not all_eras and objective_policy_warning is None,
+                "objective_policy_context": (
+                    "historical_legacy_comparator" if all_eras else "active"
+                ),
+                "active_instrument_eras": active_instrument_eras,
+                "pareto_epoch_ts": pareto_epoch_ts,
+                "pareto_exclude_before_ts": pareto_exclude_before_ts,
+                "frontier_rerun_required": frontier_rerun_required,
+                "multitier_promotion": multitier_promotion,
+                "eras": eras_payload,
+                "era_registry_error": era_registry_error if all_eras else None,
+                # Visibility into why trials may be missing from the frontier, so the
+                # operator never has to guess whether the plot is stale or the data is.
+                "stale_state_warning": stale_state_warning,
+                "legacy_state_archive_warning": legacy_state_archive_warning,
+                "archive_authority": {
+                    "source": source,
+                    "journal_rows_available": len(journal_rows),
+                    "state_archive_present": state_archive_present,
+                    "state_error": state_error,
+                    "using_legacy_state_archive": source == "state_archive",
+                },
+                # Historical comparator only. W3 already flipped; this never
+                # presents a pending decision or gates AutoPilot.
+                "objective_policy_comparison": objective_policy_comparison,
+                # `canonical_tier` / `eval_tier` are OUTER lanes. This is the
+                # latest INNER question-difficulty composition of the core.
+                "current_decision_question_mix": current_decision_question_mix,
+                "state_trial_counter": state_trial_counter,
+                "journal_max_trial_id": archive.get("journal_max_trial_id")
+                if isinstance(archive, dict)
+                else None,
+                "exclusions": archive.get("exclusions") if isinstance(archive, dict) else None,
+                "baseline_promotions": baseline_promotions,
+                "frontier": frontier,
+                "frontiers_by_tier": frontiers_by_tier,
+                "dominated": dominated_shaped,
+                "t0_audit": t0_audit_shaped,
+                "hypervolume_history": hv_shaped,
+                "hv_history_by_tier": hv_history_by_tier_raw,
+                "totals": {
+                    "frontier_size": len(frontier),
+                    "all_entries": len(all_raw),
+                    "hv_points": len(hv_shaped),
+                },
+                "canonical_tier": canonical_tier,
+                "session_start_ts": archive.get("session_start_ts"),
+                "journal_run_start_index": archive.get("journal_run_start_index"),
+                "journal_run_start_trial_id": archive.get("journal_run_start_trial_id"),
+                "journal_run_start_ts": archive.get("journal_run_start_ts"),
+                "objective_axes": [
+                    {"key": "quality", "index": 0, "direction": "max", "label": "quality"},
+                    {
+                        "key": "rate",
+                        "index": 1,
+                        "direction": "max",
+                        "label": (
+                            "median request t/s (historical comparator)"
+                            if all_eras or active_objective_policy == LEGACY_OBJECTIVE_POLICY
+                            else "task rate (questions/hour)"
+                        ),
+                    },
+                    {"key": "neg_cost", "index": 2, "direction": "max", "label": "-cost"},
+                    {"key": "reliability", "index": 3, "direction": "max", "label": "reliability"},
+                ],
+            },
+            "pareto",
+        )
+    )
+
+
+def build_gepa_status_payload(dash_mod: Any) -> dict[str, Any]:
+    """Recent GEPA progress lines + parsed trial state + sentinel completion count."""
+    AUTOPILOT_LOG = dash_mod.AUTOPILOT_LOG
+    _decision_question_mix_from_row = dash_mod._decision_question_mix_from_row
+    _degraded = dash_mod._degraded
+    _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
+    _parse_journal_ts = dash_mod._parse_journal_ts
+    _parse_trial_state = dash_mod._parse_trial_state
+    _read_autopilot_journal_rows = dash_mod._read_autopilot_journal_rows
+    _record_degraded = dash_mod._record_degraded
+    _stamp = dash_mod._stamp
+    _suite_metric_for_dashboard = dash_mod._suite_metric_for_dashboard
+    _todays_progress_log = dash_mod._todays_progress_log
+    logger = dash_mod.logger
+    # Early exits still carry the freshness envelope: a missing/unreadable
+    # autopilot log is exactly the dead-producer case the envelope must report
+    # (an unstamped body hides it from /api/health consumers).
+    if not AUTOPILOT_LOG.exists():
+        return _stamp({"active": False, "lines": [], "state": {}}, "gepa")
+    try:
+        size = AUTOPILOT_LOG.stat().st_size
+        with open(AUTOPILOT_LOG, "rb") as f:
+            if size > 256 * 1024:
+                f.seek(-256 * 1024, 2)
+            tail = f.read().decode("utf-8", errors="ignore")
+    except Exception as exc:
+        payload = _stamp({"active": False, "lines": [], "state": {}}, "gepa")
+        _degraded(payload, "autopilot_log", exc)
+        return payload
+
+    lines = tail.splitlines()
+    gepa_lines = [
+        line
+        for line in lines
+        if "gepa" in line.lower()
+        or "Trial" in line
+        or "sentinel" in line.lower()
+        or "Dispatching action" in line
+        or "prompt_forge" in line
+    ][-30:]
+    trial_state = _parse_trial_state(tail)
+
+    # Sentinel completion progress: count chat-XXX task_completed events since
+    # the last "evaluating baseline" line in the autopilot log.
+    sentinels_done = 0
+    trial_start_ts: float | None = None
+    for line in lines:
+        if "GEPA: evaluating baseline" in line:
+            # Parse the timestamp from the line (format: 2026-05-21 17:24:44,...)
+            m = re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+            if m:
+                try:
+                    trial_start_ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+                except Exception:
+                    pass
+    if trial_start_ts is not None and trial_state.get("baseline_score") is None:
+        # We're mid-baseline: count completed chat tasks since trial_start_ts
+        log_path = _todays_progress_log()
+        if log_path.exists():
+            with open(log_path) as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if e.get("event_type") != "task_completed":
+                        continue
+                    tid = e.get("task_id")
+                    if not tid or not tid.startswith("chat-"):
+                        continue
+                    try:
+                        ts = datetime.fromisoformat(
+                            e["timestamp"].replace("Z", "+00:00")
+                        ).timestamp()
+                    except Exception:
+                        continue
+                    # autopilot log times are local (CEST); JSONL is UTC. Add
+                    # a generous timezone tolerance (7200s = 2h).
+                    if ts >= trial_start_ts - 7200:
+                        sentinels_done += 1
+    trial_state["sentinels_completed"] = sentinels_done
+
+    # Last 10 trials from autopilot_journal for trajectory. Read ALL journal
+    # shards (base + rotations) via the shard-aware helper — a raw byte-tail on
+    # the base file alone silently freezes at the last trial before a rotation
+    # (e.g. trial 999 in autopilot_journal.jsonl while the live run advances in
+    # autopilot_journal_1.jsonl). See _autopilot_journal_shards() for the full
+    # rationale; this is the same stale-panel bug the frontier/trial panels
+    # already fixed by routing through _read_autopilot_journal_rows().
+    degraded_errors: list[dict[str, str]] = []
+    recent_trials: list[dict[str, Any]] = []
+    journal_rows = _read_autopilot_journal_rows()
+    if journal_rows:
+        try:
+            # Include killed/bug-corrupted placeholders here (tagged, not dropped).
+            # They are still excluded from every FRONTIER/HV computation upstream,
+            # but silently filtering them from the trajectory list made the panel
+            # look frozen after a mid-trial kill/restart — the operator's newest
+            # trial simply vanished with no signal it had died. The client greys +
+            # tags these rows so recent activity is always visible.
+            for j in _effective_journal_trial_rows(journal_rows)[-15:]:
+                eval_details = (
+                    j.get("eval_details") if isinstance(j.get("eval_details"), dict) else {}
+                )
+                learning_exclusion = (
+                    eval_details.get("learning_exclusion") if isinstance(eval_details, dict) else {}
+                )
+                if not isinstance(learning_exclusion, dict):
+                    learning_exclusion = {}
+                learning_excluded_by = str(learning_exclusion.get("by") or "").strip()
+                keep_revert_decision = str(j.get("keep_revert_decision") or "").strip()
+                bug_corrupted_by = str(j.get("bug_corrupted_by") or "").strip()
+                recent_trials.append(
+                    {
+                        "trial_id": j.get("trial_id"),
+                        "timestamp": j.get("timestamp", ""),
+                        "species": j.get("species"),
+                        # Tier is REQUIRED context here: quality is scored per-tier and
+                        # is NOT comparable across tiers (T3 expert/hard rows sit well
+                        # below T1 by design), so a tier-less trajectory row reads a
+                        # healthy T3 eval as a quality regression. Default to the
+                        # canonical tier when absent (legacy rows predate the field).
+                        "tier": j.get("tier", DEFAULT_FRONTIER_TIER),
+                        "decision_question_mix": _decision_question_mix_from_row(j),
+                        "quality": j.get("quality"),
+                        "speed": j.get("speed"),
+                        "cost": j.get("cost"),
+                        "reliability": j.get("reliability"),
+                        "pareto_status": j.get("pareto_status"),
+                        "real_suite_v1": _suite_metric_for_dashboard(j, "real_suite_v1"),
+                        # Non-empty when the trial was killed mid-flight or otherwise
+                        # quarantined; the client renders these muted + tagged.
+                        "bug_corrupted_by": bug_corrupted_by or None,
+                        "quarantine_label": (
+                            "killed" if "killed" in bug_corrupted_by else "corrupted"
+                        )
+                        if bug_corrupted_by
+                        else None,
+                        "learning_excluded_by": learning_excluded_by or None,
+                        "keep_revert_decision": keep_revert_decision or None,
+                        "exclusion_label": (
+                            "seq-refuted"
+                            if learning_excluded_by == "seq_refuted"
+                            else (
+                                "excluded"
+                                if learning_excluded_by or keep_revert_decision == "excluded"
+                                else None
+                            )
+                        ),
+                        "description": (j.get("config_snapshot", {}).get("description") or "")[
+                            :140
+                        ],
+                    }
+                )
+        except Exception as exc:
+            _record_degraded("gepa_recent_trials", exc, errors=degraded_errors, logger=logger)
+
+    # GEPA optimizer-provenance windows (display-only honesty labels, 2026-07-26).
+    # Canonical constant lives in scripts/autopilot/optimization_brief.py (cites
+    # the 2026-07-25 GEPA no-op incident); fail-open to [] so a scripts-path
+    # import problem can never break the panel.
+    try:
+        from scripts.autopilot.optimization_brief import GEPA_PROVENANCE_WINDOWS
+
+        all_provenance_windows = list(GEPA_PROVENANCE_WINDOWS)
+    except Exception:
+        all_provenance_windows = []
+
+    # Only ship caveats that apply to at least one row actually rendered in
+    # ``recent_trials``. The historical window remains canonical and will
+    # reappear whenever an affected row is in view; showing it over an entirely
+    # post-fix trajectory falsely claimed that "trials below" were hatched.
+    recent_trial_timestamps = [
+        ts
+        for trial in recent_trials
+        if (ts := _parse_journal_ts(trial.get("timestamp"))) is not None
+    ]
+    provenance_windows = [
+        window
+        for window in all_provenance_windows
+        if any(
+            (window.get("from_ts") is None or ts >= float(window["from_ts"]))
+            and (window.get("until_ts") is None or ts < float(window["until_ts"]))
+            for ts in recent_trial_timestamps
+        )
+    ]
+
+    return _stamp(
+        {
+            "active": bool(gepa_lines),
+            "lines": gepa_lines,
+            "state": trial_state,
+            "recent_trials": recent_trials,
+            "current_decision_question_mix": next(
+                (
+                    trial["decision_question_mix"]
+                    for trial in reversed(recent_trials)
+                    if trial.get("decision_question_mix") is not None
+                ),
+                None,
+            ),
+            # Trials timestamped inside any window carry broken optimizer
+            # provenance (the reflective-mutation path was a no-op); the
+            # client hatches/greys those rows + shows a caveat badge.
+            "provenance_windows": provenance_windows,
+        },
+        "gepa",
+        errors=degraded_errors,
+    )
+

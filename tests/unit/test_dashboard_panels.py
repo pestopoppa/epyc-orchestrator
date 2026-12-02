@@ -20,7 +20,9 @@ from src.api.routes import dashboard as d
 from src.api.routes import dashboard_panels as P
 from src.api.routes import dashboard_topology as dt
 
-_DASHBOARD_SRC = Path(d.__file__).read_text()
+_DASHBOARD_SRC = "\n".join(
+    p.read_text() for p in sorted(Path(d.__file__).parent.glob("dashboard*.py"))
+)
 
 
 @pytest.fixture(autouse=True)
