@@ -1,0 +1,68 @@
+{
+  "inputs": {
+    "harness_adapters_card": "/mnt/raid0/llm/tmp/dive-20261202/sources_w2/harness-adapters-ds.txt",
+    "inkling_card": "/mnt/raid0/llm/tmp/dive-20261202/sources/inkling2-pi-adapted.txt",
+    "licenses_md": "/mnt/raid0/llm/tmp/dive-20261202/sources_w2/ultraterminal-licenses.txt",
+    "pi_adapted_tasks": "/mnt/raid0/llm/tmp/dive-20261202/sources_w2/pi-adapted-tasks.txt",
+    "ultraterm_card": "/mnt/raid0/llm/tmp/dive-20261202/sources/ultraterminal-ds.txt"
+  },
+  "pi_adapted_tasks": {
+    "breakdown": {
+      "cedar_authorization": 549,
+      "openfga": 351,
+      "swe_style": 522,
+      "tasksmith": 9
+    },
+    "swe_style_count": 522,
+    "tasksmith_ids": [
+      "tasksmith-2e594e91712a",
+      "tasksmith-584e4c2811de",
+      "tasksmith-74f059424102",
+      "tasksmith-87ce453762d0",
+      "tasksmith-935610dc9283",
+      "tasksmith-a9cb6b87c28d",
+      "tasksmith-ae872f5c3953",
+      "tasksmith-ca08ab4caec6",
+      "tasksmith-eb64d1312ca8"
+    ],
+    "total_unique_ids": 1431
+  },
+  "reconciliation": {
+    "license_policy": {
+      "inference_only_apache_2_0_adapter": "PERMITTED",
+      "licenses_md_mentions_blanket_license": true,
+      "rule": "no blanket license; every ingested training row requires explicit non-empty source_license_spdx"
+    },
+    "swe_overlap_detail": {
+      "inkling_swe_smith_py_plus_go": 522,
+      "origin_pool": "coding_baseline",
+      "pi_adapted_swe_style_ids": 522,
+      "pool_policy": "training_admissible=false / usage=quarantine_only"
+    },
+    "swe_overlap_verdict": "CONFIRMED_QUARANTINED_POOL_ORIGIN",
+    "tasksmith_overlap_detail": {
+      "action": "fail-closed: block all tasksmith-* IDs from EPYC RLVR/distillation absent a row-level manifest mapping them to coding_additions with valid source_license_spdx",
+      "harness_adapters_marks_quarantine_only": true,
+      "harness_adapters_ultraterminal_mentions": 0,
+      "pi_adapted_tasksmith_ids": 9,
+      "ultraterminal_tasksmith_coding_additions": 14,
+      "ultraterminal_tasksmith_quarantined_coding_baseline": 24
+    },
+    "tasksmith_overlap_verdict": "AMBIGUOUS_REQUIRES_ROW_MANIFEST"
+  },
+  "schema": "ultraterm_quarantine_audit.v1",
+  "ultraterminal_card_pools": {
+    "coding_baseline_flags": {
+      "training_admissible": false,
+      "usage": "quarantine_only"
+    },
+    "pool_counts": {
+      "business_automation": 210,
+      "coding_additions": 14,
+      "coding_baseline": 871,
+      "cyber_authorization": 1000,
+      "knowledge_work": 502
+    },
+    "tasksmith_total": 38
+  }
+}

@@ -151,8 +151,19 @@ def write_capture(
     synthetic: bool = False,
 ) -> dict[str, Any]:
     """Persist rows and the count-integrity verdict; return path/digest/verdict."""
+    # Fail-closed data admission BEFORE any file is written.
+    from src.autopilot_core.data_admission_guard import require_admissible_training_rows
+
+    meta_rows = [
+        m for m in (getattr(mem, "metadata", None) for mem in memories) if isinstance(m, dict)
+    ]
     invocation_id = str(uuid.uuid4())
     rows = [_selected_row(mem) for mem in memories]
+    require_admissible_training_rows(rows, require_spdx_always=False)
+    require_admissible_training_rows(
+        [r for r in projected_records if isinstance(r, dict)], require_spdx_always=False
+    )
+    require_admissible_training_rows(meta_rows, require_spdx_always=False)
     projection_marker_shape_valid = True
     projected_escalation_ids: list[str | None] = []
     for row in projected_records:

@@ -21,6 +21,10 @@ from typing import Any, Iterable
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.autopilot_core.data_admission_guard import (
+    check_training_row_admission,
+    has_external_dataset_provenance,
+)
 from src.autopilot_core.rlvr_tiers import RLVR_REWARD_POLICY, rlvr_reward_from_result
 from scripts.autopilot.experiment_journal import json_sanitize
 
@@ -90,6 +94,17 @@ def export_environment_rows(
     rows: list[dict[str, Any]] = []
     skipped_no_eval = 0
     for index, record in enumerate(records, start=1):
+        candidates = [record]
+        if isinstance(record.get("eval_result"), dict):
+            candidates.append(record["eval_result"])
+        for candidate in candidates:
+            verdict = check_training_row_admission(
+                candidate, require_spdx=has_external_dataset_provenance(candidate)
+            )
+            if not verdict.admitted:
+                raise RLVREnvironmentExportError(
+                    f"data admission rejected: record {index}: {', '.join(verdict.reasons)}"
+                )
         eval_record = _eval_record(record)
         if eval_record is None:
             skipped_no_eval += 1
