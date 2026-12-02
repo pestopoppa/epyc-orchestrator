@@ -119,6 +119,18 @@ class TestExtractFinalFromRaw:
     def test_empty_string(self):
         assert _extract_final_from_raw("") is None
 
+    def test_double_quoted_with_surrounding_text(self):
+        assert _extract_final_from_raw('some text FINAL("answer") more') == "answer"
+
+    def test_triple_quoted_multiline_keeps_all_lines(self):
+        result = _extract_final_from_raw("FINAL('''line one\nline two\nline three''')")
+        assert result is not None
+        assert "line one" in result
+        assert "line three" in result
+
+    def test_whitespace_inside_parens(self):
+        assert _extract_final_from_raw('FINAL( "spaced" )') == "spaced"
+
 
 class TestExtractProseAnswer:
     """Test prose answer extraction."""
@@ -156,6 +168,24 @@ class TestExtractProseAnswer:
     def test_empty_string(self):
         assert _extract_prose_answer("") is None
 
+    def test_i_will_go_with(self):
+        assert _extract_prose_answer("I'll go with B") == "B"
+
+    def test_bare_mcq_letter_fallback(self):
+        assert _extract_prose_answer("some reasoning\nD\nmore text") == "D"
+
+    def test_no_pattern_returns_none(self):
+        assert _extract_prose_answer("This is just some text without an answer pattern.") is None
+
+    def test_i_select(self):
+        assert _extract_prose_answer("I select A") == "A"
+
+    def test_the_correct_answer_is(self):
+        assert _extract_prose_answer("The correct answer is C") == "C"
+
+    def test_the_correct_choice_is(self):
+        assert _extract_prose_answer("The correct choice is B") == "B"
+
 
 class TestRescueFromLastOutput:
     """Test multi-strategy answer rescue."""
@@ -189,6 +219,26 @@ class TestRescueFromLastOutput:
     def test_whitespace_returns_none(self):
         assert _rescue_from_last_output("   \n  ") is None
 
+    def test_final_pattern_amid_reasoning(self):
+        text = 'Some reasoning...\nFINAL("42")\nMore text'
+        assert _rescue_from_last_output(text) == "42"
+
+    def test_prose_after_analysis(self):
+        assert _rescue_from_last_output("After analysis.\nThe answer is D") == "D"
+
+    def test_no_pattern_returns_none(self):
+        assert _rescue_from_last_output("Just some random text without any answer") is None
+
+    def test_no_rescue_possible(self):
+        assert _rescue_from_last_output("I am still thinking about this problem...") is None
+
+    def test_short_code_block_without_letter_ignored(self):
+        assert _rescue_from_last_output("```\nx=1\n```") is None
+
+    def test_prose_takes_priority_over_code(self):
+        text = "The answer is D\n```python\nprint('hello world and some more text')\n```"
+        assert _rescue_from_last_output(text) == "D"
+
 
 class TestResolveAnswer:
     """Test answer resolution from output + tool outputs."""
@@ -207,6 +257,9 @@ class TestResolveAnswer:
 
     def test_whitespace_output_falls_back(self):
         assert _resolve_answer("   ", ["fallback"]) == "fallback"
+
+    def test_whitespace_output_no_tools(self):
+        assert _resolve_answer("   ", []) == ""
 
     def test_none_tool_outputs_filtered(self):
         assert _resolve_answer("", ["good", None, "also good"]) == "good\nalso good"

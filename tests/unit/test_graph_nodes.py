@@ -15,14 +15,10 @@ from src.graph.helpers import (
     _build_think_harder_config,
     _classify_error,
     _detect_role_cycle,
-    _extract_final_from_raw,
-    _extract_prose_answer,
     _frontdoor_repl_non_tool_token_cap,
     _frontdoor_turn_token_cap,
     _is_comment_only,
     _repl_turn_token_cap,
-    _rescue_from_last_output,
-    _resolve_answer,
     _update_workspace_from_turn,
 )
 from src.graph.nodes import (
@@ -475,43 +471,6 @@ class TestEscalationCountIncrement:
         assert state.escalation_count > 0
 
 
-# ── Rescue from last output tests ─────────────────────────────────────
-
-
-class TestRescueFromLastOutput:
-    """Test _rescue_from_last_output() extraction logic."""
-
-    def test_rescues_final_pattern(self):
-        text = 'Some reasoning...\nFINAL("42")\nMore text'
-        assert _rescue_from_last_output(text) == "42"
-
-    def test_rescues_prose_answer(self):
-        text = "After analyzing the options.\nThe answer is D"
-        assert _rescue_from_last_output(text) == "D"
-
-    def test_rescues_code_block(self):
-        text = "Here is the solution:\n```python\ndef solve(n):\n    return n * 2\n```"
-        result = _rescue_from_last_output(text)
-        assert result is not None
-        assert "def solve" in result
-
-    def test_returns_none_on_empty(self):
-        assert _rescue_from_last_output("") is None
-        assert _rescue_from_last_output("   ") is None
-
-    def test_returns_none_on_no_pattern(self):
-        assert _rescue_from_last_output("Just some random text without any answer") is None
-
-    def test_prefers_final_over_prose(self):
-        text = 'The answer is B\nFINAL("C")'
-        assert _rescue_from_last_output(text) == "C"
-
-    def test_small_code_block_ignored(self):
-        text = "```\nx=1\n```"
-        # Code block with < 20 chars should be ignored
-        assert _rescue_from_last_output(text) is None
-
-
 class TestMaxTurnsRescue:
     """Test that max-turns triggers rescue instead of immediate failure."""
 
@@ -647,134 +606,6 @@ class TestClassifyErrorCharacterization:
         assert _classify_error("JSON Validation Failed") == ErrorCategory.SCHEMA
 
 
-class TestExtractFinalFromRawCharacterization:
-    """Characterize FINAL() pattern extraction from raw LLM output."""
-
-    def test_double_quoted(self):
-        assert _extract_final_from_raw('some text FINAL("answer") more') == "answer"
-
-    def test_single_quoted(self):
-        assert _extract_final_from_raw("FINAL('hello')") == "hello"
-
-    def test_triple_single_quoted_multiline(self):
-        text = "FINAL('''line one\nline two\nline three''')"
-        result = _extract_final_from_raw(text)
-        assert result is not None
-        assert "line one" in result
-        assert "line three" in result
-
-    def test_triple_double_quoted_multiline(self):
-        text = 'FINAL("""first\nsecond""")'
-        result = _extract_final_from_raw(text)
-        assert result is not None
-        assert "first" in result
-        assert "second" in result
-
-    def test_unquoted_token(self):
-        assert _extract_final_from_raw("FINAL(42)") == "42"
-
-    def test_no_final_returns_none(self):
-        assert _extract_final_from_raw("no final call here") is None
-
-    def test_empty_string(self):
-        assert _extract_final_from_raw("") is None
-
-    def test_final_with_whitespace(self):
-        result = _extract_final_from_raw('FINAL( "spaced" )')
-        assert result == "spaced"
-
-    def test_final_in_longer_text(self):
-        text = 'Let me compute...\nresult = 42\nFINAL("42")\nDone.'
-        assert _extract_final_from_raw(text) == "42"
-
-
-class TestExtractProseAnswerCharacterization:
-    """Characterize prose answer extraction patterns."""
-
-    def test_the_answer_is(self):
-        assert _extract_prose_answer("The answer is D") == "D"
-
-    def test_i_choose(self):
-        assert _extract_prose_answer("I choose B") == "B"
-
-    def test_answer_colon(self):
-        assert _extract_prose_answer("Answer: C") == "C"
-
-    def test_therefore(self):
-        assert _extract_prose_answer("Therefore, the answer is A") == "A"
-
-    def test_i_will_go_with(self):
-        assert _extract_prose_answer("I'll go with B") == "B"
-
-    def test_my_answer_is(self):
-        assert _extract_prose_answer("My answer is 42") == "42"
-
-    def test_the_correct_option_is(self):
-        assert _extract_prose_answer("The correct option is A") == "A"
-
-    def test_bare_mcq_letter_fallback(self):
-        assert _extract_prose_answer("some reasoning\nD\nmore text") == "D"
-
-    def test_no_pattern_returns_none(self):
-        assert _extract_prose_answer("This is just some text without an answer pattern.") is None
-
-    def test_empty_string(self):
-        assert _extract_prose_answer("") is None
-
-    def test_so_the_answer_is(self):
-        assert _extract_prose_answer("So the answer is B") == "B"
-
-    def test_i_select(self):
-        assert _extract_prose_answer("I select A") == "A"
-
-    def test_the_correct_answer_is(self):
-        assert _extract_prose_answer("The correct answer is C") == "C"
-
-    def test_the_correct_choice_is(self):
-        assert _extract_prose_answer("The correct choice is B") == "B"
-
-
-class TestRescueFromLastOutputCharacterization:
-    """Characterize the last-resort answer rescue pipeline (priority order)."""
-
-    def test_rescue_final(self):
-        text = 'Some reasoning\nFINAL("the answer")\nDone'
-        assert _rescue_from_last_output(text) == "the answer"
-
-    def test_rescue_prose(self):
-        text = "After analysis.\nThe answer is D"
-        assert _rescue_from_last_output(text) == "D"
-
-    def test_rescue_code_block(self):
-        code = "def solution():\n    return [1, 2, 3]\n\nprint(solution())"
-        text = f"Here is my solution:\n```python\n{code}\n```"
-        result = _rescue_from_last_output(text)
-        assert result is not None
-        assert "def solution" in result
-
-    def test_empty_returns_none(self):
-        assert _rescue_from_last_output("") is None
-
-    def test_whitespace_only_returns_none(self):
-        assert _rescue_from_last_output("   \n\t  ") is None
-
-    def test_short_code_block_ignored(self):
-        text = "```\nx = 1\n```"
-        assert _rescue_from_last_output(text) is None
-
-    def test_final_takes_priority_over_prose(self):
-        text = 'The answer is B\nFINAL("A")'
-        assert _rescue_from_last_output(text) == "A"
-
-    def test_prose_takes_priority_over_code(self):
-        text = "The answer is D\n```python\nprint('hello world and some more text')\n```"
-        assert _rescue_from_last_output(text) == "D"
-
-    def test_no_rescue_possible(self):
-        text = "I am still thinking about this problem..."
-        assert _rescue_from_last_output(text) is None
-
-
 class TestIsCommentOnlyCharacterization:
     """Characterize comment-only code detection."""
 
@@ -832,27 +663,3 @@ class TestDetectRoleCycleCharacterization:
 
     def test_empty_list(self):
         assert _detect_role_cycle([]) is False
-
-
-class TestResolveAnswerCharacterization:
-    """Characterize answer resolution from output and tool outputs."""
-
-    def test_output_preferred(self):
-        assert _resolve_answer("hello", ["tool1"]) == "hello"
-
-    def test_tool_output_fallback(self):
-        assert _resolve_answer("", ["tool result"]) == "tool result"
-
-    def test_empty_both(self):
-        assert _resolve_answer("", []) == ""
-
-    def test_strips_whitespace(self):
-        assert _resolve_answer("  answer  ", []) == "answer"
-
-    def test_multiple_tool_outputs(self):
-        result = _resolve_answer("", ["result1", "result2"])
-        assert "result1" in result
-        assert "result2" in result
-
-    def test_whitespace_only_output_uses_tools(self):
-        assert _resolve_answer("   ", []) == ""
