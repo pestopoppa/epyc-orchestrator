@@ -1,23 +1,26 @@
 """Exercise native transport and primitive/cache boundaries without inference."""
 
 import asyncio
-from contextlib import nullcontext
-from dataclasses import replace
 import json
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
 
 from src.api.routes.openai_compat import _client_usage, _default_usage
 from src.backends.llama_server import LlamaServerBackend, ServerConfig
-from src.features import features
 from src.llm_cache import ContentAddressableCache
 from src.llm_primitives import LLMPrimitives
-from src.model_server import InferenceRequest, InferenceResult
+from src.model_server import InferenceRequest
 from src.registry_loader import (
-    AccelerationConfig, MemoryConfig, ModelConfig, PerformanceMetrics, RoleConfig,
+    AccelerationConfig,
+    MemoryConfig,
+    ModelConfig,
+    PerformanceMetrics,
+    RoleConfig,
 )
+from tests.support.usage_helpers import metered_primitives, native_result
 
 
 @pytest.fixture
@@ -108,38 +111,6 @@ def test_interrupted_stream_never_estimates_from_chunks(role):
     assert result.output_tokens_reported is None
     assert result.tokens_generated == 0
     assert result.partial is True
-
-
-def metered_primitives(monkeypatch, results):
-    class Server:
-        def __init__(self):
-            self.calls = []
-
-        def infer(self, role, request):
-            self.calls.append((request.prompt, request.n_tokens))
-            result = results[len(self.calls) - 1]
-            if isinstance(result, Exception):
-                raise result
-            return result
-
-    server = Server()
-    primitives = LLMPrimitives(mock_mode=False, model_server=server)
-    primitives.bind_request_usage()
-    # Bypass admission/host locks, retaining the real cache/attempt/backend seam.
-    monkeypatch.setattr(primitives, "_real_call", primitives._real_call_impl)
-    monkeypatch.setattr(primitives, "_should_rag", lambda role: False)
-    monkeypatch.setattr("src.inference_lock.inference_lock", lambda *a, **kw: nullcontext())
-    monkeypatch.setattr("src.features.features", lambda: replace(features(), content_cache=True, model_fallback=False))
-    return primitives, server
-
-
-def native_result(prompt=11, completion=4):
-    return InferenceResult(
-        role="worker", output="long answer whose chars do not define token counts", tokens_generated=99,
-        generation_speed=1.0, elapsed_time=0.1, success=True,
-        prompt_tokens=prompt, output_tokens_reported=completion,
-        output_tokens_source="llama_server:/completion.tokens_predicted", completion_reason="stop",
-    )
 
 
 def test_real_calls_sum_server_counts_preserve_zero_and_ignore_legacy_counter(monkeypatch):
