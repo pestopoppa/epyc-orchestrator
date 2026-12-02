@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from src.registry import artifact_integrity as ai
-from tests.unit.test_artifact_integrity import TEMPLATE, make_gguf, sha
+from tests.support.artifact_helpers import TEMPLATE, make_gguf, sha
 
 _ROOT = Path(__file__).resolve().parents[2]
 
