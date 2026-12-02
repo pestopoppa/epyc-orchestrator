@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -155,7 +154,7 @@ def _chunk(content, **extra):
 
 
 def _role_config():
-    from tests.unit.test_chat_stream_timings import _role_config as rc
+    from tests.support.stream_fakes import _role_config as rc
 
     return rc()
 
@@ -174,7 +173,9 @@ def _run(lines, captured, flag):
         captured.append(json)
         return stream
 
-    flags = SimpleNamespace(stream_degeneration_guard=flag, logit_probe=False)
+    from src.features import Features
+
+    flags = Features(stream_degeneration_guard=flag, logit_probe=False)
     with patch("src.features.features", lambda: flags), \
             patch.object(backend.client, "stream", side_effect=fake_stream):
         return backend.infer_stream_text(_role_config(), request, on_chunk=lambda c: None), stream

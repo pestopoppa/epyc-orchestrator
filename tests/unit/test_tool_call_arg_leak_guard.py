@@ -91,7 +91,7 @@ def _err() -> httpx.Response:
 
 
 def _role_config():
-    from tests.unit.test_chat_stream_timings import _role_config as rc
+    from tests.support.stream_fakes import _role_config as rc
 
     return rc()
 

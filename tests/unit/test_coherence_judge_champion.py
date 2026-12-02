@@ -457,7 +457,7 @@ def test_streaming_chat_payload_carries_pinned_slot():
 
     from src.backends.llama_server import LlamaServerBackend, ServerConfig
     from src.model_server import InferenceRequest
-    from tests.unit.test_chat_stream_timings import _chunk, _FakeStream, _role_config
+    from tests.support.stream_fakes import _chunk, _FakeStream, _role_config
 
     backend = LlamaServerBackend(config=ServerConfig(base_url="http://127.0.0.1:8199", use_chat_completions=True))
     sent = {}
