@@ -227,13 +227,45 @@ def test_stream_flag_off_unchanged(monkeypatch):
     assert result.failure_reason == "server_error" and metrics.total() == 0
 
 
-def test_no_model_fallback_for_format_failure():
-    """The primitives-level fallback re-raises NativeToolParseLoss subclasses untouched."""
-    import inspect
+def test_no_model_fallback_for_format_failure(monkeypatch):
+    """The primitives-level fallback re-raises NativeToolParseLoss subclasses untouched,
+    without trying any fallback role (while a plain RuntimeError does fall back)."""
+    from types import SimpleNamespace
 
-    from src.llm_primitives import inference
+    from src.llm_primitives import LLMPrimitives
 
-    assert "isinstance(primary_error, NativeToolParseLoss)" in inspect.getsource(inference)
+    class _FormatLoss(NativeToolParseLoss):
+        pass
+
+    prims = LLMPrimitives(mock_mode=False)
+    monkeypatch.setattr(
+        "src.features.features",
+        lambda: SimpleNamespace(model_fallback=True, content_cache=False),
+    )
+    monkeypatch.setattr("src.roles.get_fallback_roles", lambda _role: ["fallback_a"])
+    calls: list[str] = []
+    primary_error: list[RuntimeError] = []
+
+    def call_single(_prompt, role, *_args, **_kwargs):
+        calls.append(role)
+        if role == "primary":
+            raise primary_error[0]
+        return "fallback answer"
+
+    monkeypatch.setattr(prims, "_real_call_single", call_single)
+
+    loss = _FormatLoss("tool call lost")
+    primary_error.append(loss)
+    with pytest.raises(_FormatLoss) as exc:
+        prims._real_call("prompt", "primary")
+    assert exc.value is loss
+    assert calls == ["primary"]  # fallback backend never invoked
+
+    # Control: an infra RuntimeError on the same seam does reach the fallback.
+    calls.clear()
+    primary_error[0] = RuntimeError("primary unavailable")
+    assert prims._real_call("prompt", "primary") == "fallback answer"
+    assert calls == ["primary", "fallback_a"]
 
 
 def test_dashboard_snapshot_shape():

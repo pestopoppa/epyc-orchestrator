@@ -821,24 +821,74 @@ def test_served_content_record_hashes_the_file_on_disk(tmp_path):
 
 
 def test_handlers_hash_after_apply_and_before_eval_without_touching_the_action():
+    import contextlib
+    from types import SimpleNamespace
+
     import actions
 
-    source = Path(actions.__file__).read_text()
-    for handler, apply_call in (
-        ("def _action_prompt_mutation(", "ctx.forge.apply_mutation(mutation)"),
-        ("def _action_gepa_optimize(", "ctx.forge.apply_mutation(mutation)"),
-        (
-            "def _action_code_mutation(",
-            "ctx.forge.apply_code_mutation_in_context(experiment_ctx, mutation)",
-        ),
-    ):
-        body = source[source.index(handler):]
-        body = body[: body.index("\ndef ", 1)]
-        applied = body.index(apply_call)
-        recorded = body.index("_record_served_content(", applied)
-        evaluated = body.index("ctx.tower.hybrid_eval()", applied)
-        assert applied < recorded < evaluated, handler
-        assert 'action["served_content"]' not in body
+    for handler_name in ("_action_prompt_mutation", "_action_gepa_optimize", "_action_code_mutation"):
+        events: list[str] = []
+        sentinel_eval = object()
+
+        mutation = SimpleNamespace(
+            file="orchestration/prompts/frontdoor.md",
+            mutation_type="targeted_fix",
+            description="d",
+            original_content="old",
+            mutated_content="new",
+            safety_valid=True,
+            syntax_valid=True,
+            accepted=True,
+        )
+
+        class _Forge:
+            def propose_mutation(self, **_kw):
+                return mutation
+
+            propose_code_mutation = propose_mutation
+
+            def apply_mutation(self, _m):
+                events.append("apply")
+
+            def apply_code_mutation_in_context(self, _ectx, _m):
+                events.append("apply")
+
+            @contextlib.contextmanager
+            def apply_mutation_isolated(self, _name):
+                yield SimpleNamespace(accept=lambda _msg: None)
+
+            def revert_mutation(self, _m):
+                events.append("revert")
+
+        class _Tower:
+            def hybrid_eval(self):
+                events.append("hybrid_eval")
+                return sentinel_eval
+
+        ctx = SimpleNamespace(
+            forge=_Forge(), tower=_Tower(), state={}, swarm=SimpleNamespace(mark_epoch=lambda *_a: None)
+        )
+        action = {"file": "frontdoor.md", "type": handler_name}
+
+        mp = pytest.MonkeyPatch()
+        try:
+            mp.setattr(actions, "_build_mutation_context", lambda *_a, **_k: ("", {}))
+            mp.setattr(actions, "author_capture_kwargs", lambda *_a, **_k: {})
+            mp.setattr(actions, "_stash_prompt_interference", lambda *_a, **_k: None)
+            mp.setattr(actions, "_skill_efficacy_without_result", lambda *_a, **_k: None)
+            mp.setattr(actions, "_bsv2_baseline_result", lambda *_a, **_k: None)
+            mp.setattr(actions, "_served_prompt_path", lambda *_a, **_k: Path("/tmp/served.md"))
+            mp.setattr(actions, "_record_served_content", lambda *_a, **_k: events.append("record_served_content"))
+            mp.setattr(actions, "MutationTrial", lambda **kw: SimpleNamespace(**kw))
+            # A non-None ladder result makes the handler return the eval right after hybrid_eval.
+            mp.setattr(actions, "_run_acceptance_ladder", lambda *_a, **_k: "rejected")
+            result = getattr(actions, handler_name)(action, ctx)
+        finally:
+            mp.undo()
+
+        assert result[0] is sentinel_eval, handler_name
+        assert events == ["apply", "record_served_content", "hybrid_eval"], handler_name
+        assert "served_content" not in action, handler_name
 
 
 def test_loop_clears_and_pops_the_served_content_around_dispatch(monkeypatch):

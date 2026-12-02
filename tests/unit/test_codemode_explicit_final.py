@@ -70,17 +70,45 @@ def test_flag_on_keeps_error_payload_and_pure_definition_wraps(monkeypatch):
     assert auto_wrap_final("def f():\n    return 1").startswith("FINAL('''")
 
 
-def test_every_call_site_goes_through_the_one_function():
-    """The gate lives inside auto_wrap_final, so the five production call sites inherit it."""
-    import inspect
-    import pathlib
+def test_auto_wrap_final_consults_explicit_final_mode_at_runtime(monkeypatch):
+    """The gate lives inside auto_wrap_final, so every caller inherits it: the mode is read per call."""
+    from src.prompt_builders import code_utils
 
-    root = pathlib.Path(__file__).resolve().parents[2]
-    sites = ["src/graph/helpers.py", "src/api/routes/openai_compat.py", "src/api/routes/chat_pipeline/stages.py",
-             "src/api/routes/chat_delegation.py"]
-    for rel in sites:
-        assert "auto_wrap_final" in (root / rel).read_text(), rel
-    assert "_explicit_final_mode()" in inspect.getsource(auto_wrap_final)
+    seen: list[str] = []
+
+    def fake_mode(mode):
+        def _mode():
+            seen.append(mode)
+            return mode
+
+        return _mode
+
+    tool_call, answer_value = 'list_dir("d")', "x == 5"
+    expected = {
+        "legacy": (f"FINAL({tool_call})", f"FINAL({answer_value})"),
+        "tools": (tool_call, f"FINAL({answer_value})"),
+        "strict": (tool_call, answer_value),
+    }
+    for mode, (tool_out, value_out) in expected.items():
+        monkeypatch.setattr(code_utils, "_explicit_final_mode", fake_mode(mode))
+        assert auto_wrap_final(tool_call) == tool_out, mode
+        assert auto_wrap_final(answer_value) == value_out, mode
+    assert seen == [m for m in expected for _ in range(2)]
+
+    # Real env toggle: flag on vs off flips the same input without any monkeypatching.
+    monkeypatch.undo()
+    monkeypatch.setenv(ENV_EXPLICIT_FINAL, "1")
+    on = auto_wrap_final(tool_call)
+    monkeypatch.setenv(ENV_EXPLICIT_FINAL, "0")
+    off = auto_wrap_final(tool_call)
+    assert (on, off) == (tool_call, f"FINAL({tool_call})")
+
+
+def test_package_reexport_is_the_gated_function():
+    """Production call sites import auto_wrap_final from the package; it must be the gated function."""
+    import src.prompt_builders as pb
+
+    assert pb.auto_wrap_final is auto_wrap_final
 
 
 @pytest.mark.parametrize("code", ["x == 5", "result = compute_answer()", "json.loads(raw)", "len(items)", "total"])
