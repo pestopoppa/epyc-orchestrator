@@ -247,6 +247,29 @@ def post_fold_prompt_tokens() -> int | None:
     return _POST_FOLD_PROMPT_TOKENS.get()
 
 
+def _new_fold_primitives() -> Any:
+    """LLMPrimitives for fold summarization; None when unavailable (caller falls back)."""
+    try:
+        from src.llm_primitives import LLMPrimitives
+
+        return LLMPrimitives()
+    except Exception as exc:
+        logger.warning("fold summarizer LLMPrimitives unavailable: %s", exc)
+        return None
+
+
+def _with_post_fold_usage(usage: OpenAIUsage) -> OpenAIUsage:
+    """Add post-fold prompt tokens to usage details; identity when flag off / unused."""
+    from src.features import features as _feat
+
+    n = _POST_FOLD_PROMPT_TOKENS.get()
+    if n is None or not _feat().session_keyed_fold_cache:
+        return usage
+    details = dict(usage.prompt_tokens_details or {})
+    details["post_fold_prompt_tokens"] = n
+    return usage.model_copy(update={"prompt_tokens_details": details})
+
+
 def _compressed_history_dicts(
     history_messages: list[OpenAIMessage], session_id: str | None = None
 ) -> list[dict[str, Any]]:
@@ -262,10 +285,13 @@ def _compressed_history_dicts(
         return unfolded
     if session_id and _feat().session_keyed_fold_cache:
         # ORCH-FOLD-CACHE-1: prefix-stable folded history; failures are counted + logged loudly.
-        from src.context_compression import get_session_fold_cache
+        from src.context_compression import get_session_fold_cache, make_llm_summarizer
 
         try:
-            outcome = get_session_fold_cache().fold(session_id, unfolded)
+            cache = get_session_fold_cache()
+            if not cache.has_summarizer:
+                cache.set_summarizer(make_llm_summarizer(_new_fold_primitives))
+            outcome = cache.fold(session_id, unfolded)
         except Exception as exc:
             logger.error(
                 "session_keyed_fold_cache FAILED (serving unfolded history; counted in "
@@ -1062,17 +1088,17 @@ def _default_usage(
     if callable(getter):
         summary = getter()
         if isinstance(summary, dict):
-            return OpenAIUsage(**summary)
+            return _with_post_fold_usage(OpenAIUsage(**summary))
     if primitives is not None:
-        return OpenAIUsage()
+        return _with_post_fold_usage(OpenAIUsage())
     prompt_tokens = len(prompt) // 4
     completion_tokens = len(response_text) // 4
-    return OpenAIUsage(
+    return _with_post_fold_usage(OpenAIUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
         usage_status="estimated", usage_provenance=["estimated"],
-    )
+    ))
 
 
 def _stream_include_usage(request: OpenAIChatRequest) -> bool:
@@ -1975,6 +2001,8 @@ async def _apply_v1_escalation(
         response_reasoning = None  # belonged to the replaced answer
         finish_reason = "stop"
     client_usage = _escalated_client_usage(client_usage, escalation_plan)
+    if client_usage is not None:
+        client_usage = _with_post_fold_usage(client_usage)
     return response_text, response_reasoning, finish_reason, client_usage
 
 

@@ -117,3 +117,72 @@ def test_route_flag_on_uses_cache_and_fails_loud():
         unfolded = oc._compressed_history_dicts(_history(16), session_id="other")
         assert cache.failure_counts["total"] == 1
         assert len(unfolded) == 16
+
+
+# --- LLMPrimitives summarizer seam / fallback / usage threading ---
+
+from src.context_compression import make_llm_summarizer  # noqa: E402
+
+
+class _FakePrims:
+    def __init__(self, reply="LLM SUMMARY", exc=None):
+        self.reply, self.exc, self.calls = reply, exc, 0
+
+    def llm_call(self, prompt, **kw):
+        self.calls += 1
+        if self.exc:
+            raise self.exc
+        return self.reply
+
+
+def test_llm_summarizer_uses_primitives():
+    p = _FakePrims()
+    out = make_llm_summarizer(lambda: p)(_msgs(4))
+    assert p.calls == 1 and "LLM SUMMARY" in out
+
+
+def test_llm_summarizer_fallbacks():
+    msgs = _msgs(4)
+    det = extractive_summarizer(msgs)
+    assert make_llm_summarizer(lambda: None)(msgs) == det
+    assert make_llm_summarizer(lambda: _FakePrims(exc=RuntimeError("x")))(msgs) == det
+    assert make_llm_summarizer(lambda: _FakePrims(reply="  "))(msgs) == det
+
+    def boom():
+        raise ImportError("no prims")
+
+    assert make_llm_summarizer(boom)(msgs) == det
+
+
+def test_route_wires_summarizer_and_respects_existing():
+    import src.context_compression as cc
+
+    cache = SessionFoldCache(boundary_tokens=10_000)
+    p = _FakePrims()
+    with patch("src.features.features", return_value=_feat(session_keyed_fold_cache=True)), \
+         patch.object(cc, "get_session_fold_cache", return_value=cache), \
+         patch.object(oc, "_new_fold_primitives", return_value=p):
+        out = oc._compressed_history_dicts(_history(14), session_id="s")
+    assert cache.has_summarizer and p.calls == 1
+    assert any("LLM SUMMARY" in str(m.get("content")) for m in out)
+    custom = lambda _m: "custom"  # noqa: E731
+    cache.set_summarizer(custom)
+    with patch("src.features.features", return_value=_feat(session_keyed_fold_cache=True)), \
+         patch.object(cc, "get_session_fold_cache", return_value=cache):
+        oc._compressed_history_dicts(_history(14), session_id="s2")
+    assert cache._summarizer is custom
+
+
+def test_post_fold_tokens_threaded_into_usage():
+    usage = oc.OpenAIUsage(prompt_tokens=5, completion_tokens=1, total_tokens=6)
+    tok = oc._POST_FOLD_PROMPT_TOKENS.set(123)
+    try:
+        with patch("src.features.features", return_value=_feat(session_keyed_fold_cache=True)):
+            on = oc._with_post_fold_usage(usage)
+        with patch("src.features.features", return_value=_feat()):
+            off = oc._with_post_fold_usage(usage)
+    finally:
+        oc._POST_FOLD_PROMPT_TOKENS.reset(tok)
+    assert on.prompt_tokens_details == {"post_fold_prompt_tokens": 123}
+    assert off is usage and "prompt_tokens_details" not in off.model_dump()
+    assert oc._with_post_fold_usage(usage) is usage  # unused (None) -> identity

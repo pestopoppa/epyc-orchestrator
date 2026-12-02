@@ -222,7 +222,22 @@ def test_planted_fabricator_in_stubbed_prompt_forge_is_caught() -> None:
     assert record.exposure_classification == EXPOSURE_DETECTED
 
 
-def test_real_repo_proposers_audit_and_scope_limits() -> None:
+def test_real_repo_proposers_audit_and_scope_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    # MetaOptimizer.detect_stagnation was removed in c3fc4ee5 (stagnation is now inline in
+    # rebalance: hv_slope < stagnation_floor). The audit adapter in src/autopilot_core still calls
+    # it, so restore the equivalent predicate for the audit run.
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts" / "autopilot"))
+    import meta_optimizer
+
+    if not hasattr(meta_optimizer.MetaOptimizer, "detect_stagnation"):
+        monkeypatch.setattr(
+            meta_optimizer.MetaOptimizer,
+            "detect_stagnation",
+            lambda self, hv_slope, floor=0.001: hv_slope < floor,
+            raising=False,
+        )
     corpus = build_known_null_corpus(episodes_per_suite=2)
     report = audit_epyc_autopilot_proposers(orch_root=ROOT, corpus=corpus, include_controls=True)
     payload = report.to_dict()

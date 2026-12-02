@@ -417,6 +417,40 @@ def extractive_summarizer(messages: list[dict[str, Any]]) -> str:
     return "[folded history]\n" + "\n".join(lines)
 
 
+def make_llm_summarizer(
+    primitives_factory: Callable[[], Any],
+    *,
+    role: str = "worker",
+    fallback: Summarizer = extractive_summarizer,
+) -> Summarizer:
+    """Summarizer backed by ``LLMPrimitives.llm_call`` (injectable factory).
+
+    Falls back to the deterministic ``fallback`` when the factory returns None,
+    raises, or the call raises / returns an empty summary. Failures are logged.
+    """
+
+    def _summarize(messages: list[dict[str, Any]]) -> str:
+        try:
+            primitives = primitives_factory()
+            if primitives is None:
+                return fallback(messages)
+            transcript = "\n".join(
+                f"{m.get('role', '?')}: {str(m.get('content') or '')[:1000]}" for m in messages
+            )
+            text = primitives.llm_call(
+                "Summarize this earlier conversation history concisely, preserving "
+                "decisions, facts and open tasks:\n" + transcript,
+                role=role,
+            )
+            if isinstance(text, str) and text.strip():
+                return "[folded history]\n" + text.strip()
+        except Exception as exc:
+            logger.warning("llm fold summarizer failed (%s); using extractive fallback", type(exc).__name__)
+        return fallback(messages)
+
+    return _summarize
+
+
 def _fingerprint(messages: list[dict[str, Any]]) -> str:
     return json.dumps(messages, sort_keys=True, ensure_ascii=False, default=str)
 
@@ -476,6 +510,10 @@ class SessionFoldCache:
 
     def set_summarizer(self, summarizer: Summarizer | None) -> None:
         self._summarizer = summarizer
+
+    @property
+    def has_summarizer(self) -> bool:
+        return self._summarizer is not None
 
     def _evict_locked(self) -> None:
         now = self._clock()
