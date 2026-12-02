@@ -97,6 +97,12 @@ SOURCE_PINS: dict[str, tuple[str, str]] = {
         "90c83b49ed877c1615661f4a3ac188efac02d644",
         "bd0a888d06c952e0899093233241029b6cac2b6c2e1d605fea4b56878fe04d17",
     ),
+    # Added 2026-12-02 (Wave 7): src/config/__init__.py imports env_overlay at top level.
+    # Blob SHA-1 is a provenance placeholder (not enforced); actual bytes are recorded per run.
+    "src/config/env_overlay.py": (
+        "2b66db5677ab64bc09a62343fc289df8539e7d87",
+        "f75a745e6e64c43a72a1e4de34762873379f543b8e8fc97553d4f6b1a47f187e",
+    ),
     "src/config/models.py": (
         "a846546e725d448cbf9321fba84c2128905ccaf3",
         "9ff0f384f74ffd315be19311f52b32cb9db78a2209248a9040dc7a9b185576b7",
@@ -133,6 +139,16 @@ SOURCE_PINS: dict[str, tuple[str, str]] = {
     "src/registry/slot_declarations.py": (
         "c58ad3a491cad9af25d9c5e8ee0153251f2f3222",
         "8c49d436367b94e4976d2fed2b34833daa7a09c3f786569941cb5ca35b481a01",
+    ),
+    # Added 2026-12-02 (Wave 7): stack_priors.py star-imports these split modules (config/models.py also
+    # imports the reader). Blob SHA-1s are provenance placeholders (not enforced).
+    "src/registry/stack_priors_compiler.py": (
+        "210d6ae6d612893789104eafdf6bf79325feb9ab",
+        "7a4a40ed60cc859d0a105c1c063d363e2c195be137d00a0ab0889f0f835dae04",
+    ),
+    "src/registry/stack_priors_reader.py": (
+        "43110e271de6d3880d0ff5e405c4dd056729a0fb",
+        "fdd960ea6b06c62ae13434ea52dadc60fbf3390d6ab3e1c50965a41d6d6c0a7f",
     ),
     "src/registry/stack_priors.py": (
         "69de40e88e0a68015937f0dbb01332da7f9bfa94",
