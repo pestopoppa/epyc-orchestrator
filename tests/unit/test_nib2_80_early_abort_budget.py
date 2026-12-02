@@ -27,7 +27,7 @@ from src.graph.state import GraphConfig
 from src.graph.graph import orchestration_graph
 from src.roles import Role
 
-from tests.unit.test_graph_nodes import MockREPLResult, make_deps, make_state
+from tests.support.graph_helpers import MockREPLResult, make_deps, make_state
 
 
 class TestEarlyAbortBudget:

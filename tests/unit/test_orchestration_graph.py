@@ -17,7 +17,7 @@ from src.roles import Role
 
 
 # Reuse mock infrastructure from test_graph_nodes
-from tests.unit.test_graph_nodes import (
+from tests.support.graph_helpers import (
     MockREPLResult,
     make_deps,
     make_state,
