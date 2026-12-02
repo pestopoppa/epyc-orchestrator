@@ -439,8 +439,9 @@ def test_main_three_way_tui_progress_updates(file_name, monkeypatch):
         tui_holder["tui"] = tui
         return tui
 
-    tui_mod = ModuleType("seeding_tui")
+    tui_mod = ModuleType("scripts.benchmark.seeding_tui")
     tui_mod.SeedingTUI = _mk_tui
+    monkeypatch.setitem(sys.modules, "scripts.benchmark.seeding_tui", tui_mod)
     monkeypatch.setitem(sys.modules, "seeding_tui", tui_mod)
 
     def _run_once(**kwargs):
@@ -697,7 +698,7 @@ def test_main_three_way_continuous_periodic_hooks_no_trajectories_and_exceptions
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
-def test_main_three_way_debug_replay_skill_metrics_and_evolve_report(file_name, monkeypatch):
+def test_main_three_way_debug_replay_skill_metrics_and_evolve_report(file_name, monkeypatch, capsys):
     mod = _load_module(f"routing_main_debug_skill_metrics_{file_name}", file_name)
     args = _base_args()
     args.three_way = True
@@ -779,12 +780,24 @@ def test_main_three_way_debug_replay_skill_metrics_and_evolve_report(file_name, 
         patch.object(mod.Path, "exists", _exists),
         patch.object(mod, "run_batch_3way", return_value=[]),
         patch.object(mod, "print_3way_summary"),
+        patch.object(mod.logger, "warning") as warn_mock,
     ):
         mod.main()
 
+    out = capsys.readouterr().out
+    assert "REPLAY EVALUATION" in out
+    assert "Trajectories:      1" in out
+    assert "Skills retrieved:  3" in out
+    assert "Skill coverage:    90.0%" in out
+    assert "Avg skills/step:   1.2" in out
+    assert "SKILL EVOLUTION REPORT" in out
+    assert "Promoted:     1" in out
+    assert "Redistill:    skill_a" in out
+    assert not warn_mock.called
+
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
-def test_main_three_way_debug_replay_importerror_fallback(file_name, monkeypatch):
+def test_main_three_way_debug_replay_importerror_fallback(file_name, monkeypatch, capsys):
     mod = _load_module(f"routing_main_debug_import_fallback_{file_name}", file_name)
     args = _base_args()
     args.three_way = True
@@ -837,8 +850,17 @@ def test_main_three_way_debug_replay_importerror_fallback(file_name, monkeypatch
         patch("builtins.__import__", side_effect=_import),
         patch.object(mod, "run_batch_3way", return_value=[]),
         patch.object(mod, "print_3way_summary"),
+        patch.object(mod.logger, "warning") as warn_mock,
     ):
         mod.main()
+
+    out = capsys.readouterr().out
+    # ImportError on skill_replay falls back to the plain ReplayEngine metrics.
+    assert "REPLAY EVALUATION" in out
+    assert "Trajectories:      1" in out
+    assert "Routing accuracy:  100.0%" in out
+    assert "Skills retrieved" not in out
+    assert not warn_mock.called
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
@@ -879,7 +901,7 @@ def test_main_three_way_evolve_no_skills_db_logs_info(file_name, monkeypatch):
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
-def test_main_three_way_debug_replay_path(file_name, monkeypatch):
+def test_main_three_way_debug_replay_path(file_name, monkeypatch, capsys):
     mod = _load_module(f"routing_main_debug_replay_{file_name}", file_name)
     args = _base_args()
     args.three_way = True
@@ -952,8 +974,17 @@ def test_main_three_way_debug_replay_path(file_name, monkeypatch):
         patch.object(mod.Path, "exists", _exists),
         patch.object(mod, "run_batch_3way", return_value=[]),
         patch.object(mod, "print_3way_summary"),
+        patch.object(mod.logger, "warning") as warn_mock,
     ):
         mod.main()
+
+    out = capsys.readouterr().out
+    # skills.db absent -> skill-aware replay skipped, plain ReplayEngine metrics printed.
+    assert "REPLAY EVALUATION" in out
+    assert "Trajectories:      1" in out
+    assert "Cumulative reward: 1.0" in out
+    assert "Skills retrieved" not in out
+    assert not warn_mock.called
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
@@ -1252,13 +1283,15 @@ def test_main_legacy_continuous_unrecoverable_and_recovery_success(file_name):
         patch.object(mod, "_build_retrieval_config_from_args", return_value=_retrieval_config_stub()),
         patch.object(mod, "_deduplicate_roles", return_value=(args.roles, {"frontdoor": "frontdoor"})),
         patch.object(mod, "_check_server_health", side_effect=[False, True]),
-        patch.object(mod, "_attempt_recovery", return_value=True),
-        patch.object(mod, "run_batch", side_effect=lambda **_k: (setattr(mod.state, "shutdown", True), [object()])[1]),
+        patch.object(mod, "_attempt_recovery", return_value=True) as recovery_ok,
+        patch.object(mod, "run_batch", side_effect=lambda **_k: (setattr(mod.state, "shutdown", True), [object()])[1]) as batch_ok,
         patch.object(mod, "print_batch_summary"),
         patch.object(mod.time, "sleep"),
     ):
         mod.state.shutdown = False
         mod.main()
+    recovery_ok.assert_called_once()
+    batch_ok.assert_called_once()
 
 
 @pytest.mark.parametrize("file_name", _ROUTING_FILES)
