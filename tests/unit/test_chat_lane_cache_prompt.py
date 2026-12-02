@@ -13,15 +13,17 @@ import pytest
 
 from src.backends.llama_server import _cache_prompt
 from src.model_server import InferenceRequest
-from tests.unit.test_thinking_roles_chat_lane import (  # noqa: F401 - fixtures by import
+from tests.support import thinking_lane_helpers as _tlh
+from tests.support.thinking_lane_helpers import (
     REGISTRY_CTK,
     _backend,
     _chat_response,
-    _clean_features,
     _FakeStream,
     _sse,
-    role_config,
 )
+
+_clean_features = _tlh._clean_features
+role_config = _tlh.role_config
 
 
 @pytest.mark.parametrize("override,expected", [(None, True), (True, True), (False, False)])

@@ -7,13 +7,19 @@ from unittest.mock import Mock, patch
 import pytest
 
 from src.backends import repl_thinking_budget as budget
-from src.features import Features, _FEATURE_REGISTRY, get_features, reset_features, set_features
+from src.features import _FEATURE_REGISTRY, Features, get_features, reset_features, set_features
 from src.model_server import InferenceRequest
-from tests.unit.test_thinking_roles_chat_lane import (
-    REGISTRY_CTK, _FakeStream, _backend, _chat_response, _sse,
+from tests.support import thinking_lane_helpers as _tlh
+from tests.support.thinking_lane_helpers import (
+    REGISTRY_CTK,
+    _backend,
+    _chat_response,
+    _FakeStream,
+    _sse,
 )
 
-pytest_plugins = ("tests.unit.test_thinking_roles_chat_lane",)
+_clean_features = _tlh._clean_features
+role_config = _tlh.role_config
 
 
 def _flags(headroom: bool) -> None:

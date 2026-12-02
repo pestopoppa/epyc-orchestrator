@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import time
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -11,12 +11,21 @@ import pytest
 from src.backends import repl_thinking_budget as budget
 from src.features import get_features, reset_features, set_features
 from src.model_server import InferenceRequest
-from tests.unit.test_thinking_roles_chat_lane import (
-    REGISTRY_CTK, _FakeBackend, _FakeStream, _backend, _chat_response,
-    _completion_response, _infer, _primitives, _sse,
+from tests.support import thinking_lane_helpers as _tlh
+from tests.support.thinking_lane_helpers import (
+    REGISTRY_CTK,
+    _backend,
+    _chat_response,
+    _completion_response,
+    _FakeBackend,
+    _FakeStream,
+    _infer,
+    _primitives,
+    _sse,
 )
 
-pytest_plugins = ("tests.unit.test_thinking_roles_chat_lane",)
+_clean_features = _tlh._clean_features
+role_config = _tlh.role_config
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +41,7 @@ def turn_on():
 
 
 def test_flag_defaults_off_and_has_own_catalog_entry():
-    from src.features import Features, _FEATURE_REGISTRY
+    from src.features import _FEATURE_REGISTRY, Features
     assert Features().repl_thinking_budget is False
     spec, = [item for item in _FEATURE_REGISTRY if item.name == "repl_thinking_budget"]
     assert spec.default_test is spec.default_prod is False
@@ -278,6 +287,7 @@ def test_explicit_request_reasoning_budget_precedes_router_budget():
 def test_direct_stage_scopes_router_budget_for_all_nested_calls(monkeypatch):
     turn_on()
     from types import SimpleNamespace
+
     from src.api.routes.chat_pipeline import direct_stage
 
     seen = []
@@ -497,6 +507,7 @@ def test_actual_graph_worker_path_carries_concurrent_budgets_and_resets(monkeypa
     """Exercise production to_thread dispatch, disabling its pytest inline shortcut."""
     import threading
     from types import SimpleNamespace
+
     from src.graph.helpers import _call_llm_capturing_meta
 
     turn_on()
@@ -544,9 +555,10 @@ def test_worker_scope_resets_after_backend_failure_in_reused_executor():
 def test_actual_stream_routes_reset_before_yield_error_or_generator_close(monkeypatch, legacy, fail):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     import src.api.routes.chat as chat
-    from src.api.routes.chat_pipeline import stream_adapter
     from src.api.models import ChatRequest
+    from src.api.routes.chat_pipeline import stream_adapter
 
     turn_on()
     observed = []
@@ -559,10 +571,10 @@ def test_actual_stream_routes_reset_before_yield_error_or_generator_close(monkey
     state = MagicMock(progress_logger=None, hybrid_router=None)
     request = ChatRequest(prompt="test", real_mode=True, mock_mode=False, thinking_budget=151,
                           max_turns=1, server_urls={"frontdoor": "http://invalid"})
-    module = chat if legacy else stream_adapter
-    monkeypatch.setattr(module, "REPLEnvironment", MagicMock())
-    monkeypatch.setattr(module, "build_root_lm_prompt", lambda **_: "root")
-    monkeypatch.setattr(module, "build_corpus_context", lambda **_: "")
+    # Legacy chat_stream delegates REPL execution to stream_adapter (A1-06).
+    monkeypatch.setattr(stream_adapter, "REPLEnvironment", MagicMock())
+    monkeypatch.setattr(stream_adapter, "build_root_lm_prompt", lambda **_: "root")
+    monkeypatch.setattr(stream_adapter, "build_corpus_context", lambda **_: "")
     if legacy:
         monkeypatch.setattr(chat, "ensure_memrl_initialized", lambda _: None)
         monkeypatch.setattr(chat, "LLMPrimitives", lambda **_: primitives)
@@ -592,6 +604,7 @@ def test_actual_stream_routes_reset_before_yield_error_or_generator_close(monkey
 def test_actual_nonstream_route_carries_budget_to_graph_worker_and_resets(monkeypatch, cancel):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
+
     from src.api.models import ChatRequest
     from src.api.routes.chat_pipeline import repl_executor
     from src.graph.helpers import _call_llm_capturing_meta
