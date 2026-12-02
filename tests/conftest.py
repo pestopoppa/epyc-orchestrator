@@ -121,10 +121,9 @@ def _import_stack_manifest_off_serving_host() -> None:
 _install_hermetic_kernel_store()
 _import_stack_manifest_off_serving_host()
 
+from src.api.state import AppState  # noqa: E402
 from src.config import reset_config  # noqa: E402
 from src.config.validation import reset_validation_caches  # noqa: E402
-from src.api.state import AppState  # noqa: E402
-
 
 # Memory threshold in GB (fail if less available on production host with -n)
 MEMORY_THRESHOLD_GB = 100
@@ -411,88 +410,42 @@ def _pin_runtime_feature_flags(tmp_path_factory):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _disable_kb_rag_query_length_log():
-    """Keep the suite out of the live KB-RAG query-length telemetry (H2).
+def _disable_live_telemetry_env():
+    """Keep the suite off live host state by forcing each env var to ``"off"``.
 
-    `kb_rag.query()` appends to `data/kb_rag/telemetry/query_lengths.jsonl` by
-    default; a test run from the shared clone would otherwise mix synthetic
-    queries into the production observation. Tests that exercise the log
-    monkeypatch the env var to their own tmp path.
+    Previous values are restored at session teardown. Tests that exercise one of
+    these seams monkeypatch the env var to their own tmp path.
     """
-    from src.retrieval.kb_rag_query_telemetry import LOG_ENV
+    from src.backends.context_limits import LIVE_ENV as CONTEXT_LIMITS_LIVE_ENV
+    from src.backends.serving_calls import LOG_ENV as SERVING_CALLS_LOG_ENV
+    from src.retrieval.kb_rag_query_telemetry import LOG_ENV as KB_RAG_LOG_ENV
+    from src.runtime.gpu_window import PATH_ENV as GPU_WINDOW_PATH_ENV
 
-    previous = os.environ.get(LOG_ENV)
-    os.environ[LOG_ENV] = "off"
+    env_vars = (
+        # H2: kb_rag.query() would append synthetic queries to the live
+        # data/kb_rag/telemetry/query_lengths.jsonl observation.
+        KB_RAG_LOG_ENV,
+        # Every LlamaServerBackend call writes a record to logs/serving_calls;
+        # mocked calls must not mix into the production log.
+        SERVING_CALLS_LOG_ENV,
+        # A real holder=autokernel MI210 window would refuse every test call to
+        # a parked role.
+        GPU_WINDOW_PATH_ENV,
+        # ContextLimitResolver would read n_ctx from the live llama-server
+        # (GET /props); tests must resolve from the registry/injected resolver.
+        CONTEXT_LIMITS_LIVE_ENV,
+    )
+    previous = {name: os.environ.get(name) for name in env_vars}
+    for name in env_vars:
+        os.environ[name] = "off"
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop(LOG_ENV, None)
-        else:
-            os.environ[LOG_ENV] = previous
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _disable_serving_calls_log():
-    """Keep the suite out of the live per-call serving log (``logs/serving_calls``).
-
-    Every ``LlamaServerBackend`` call writes one record; a test run from the shared
-    clone would otherwise mix mocked calls into the production observation. Tests
-    that exercise the log monkeypatch the env var to their own tmp path.
-    """
-    from src.backends.serving_calls import LOG_ENV
-
-    previous = os.environ.get(LOG_ENV)
-    os.environ[LOG_ENV] = "off"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(LOG_ENV, None)
-        else:
-            os.environ[LOG_ENV] = previous
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _disable_live_gpu_window():
-    """Keep the suite off the live MI210 window file (parked roles).
-
-    A real ``holder=autokernel`` window on this host would otherwise refuse every
-    test call to a parked role. Tests that exercise parking point the env var at
-    their own tmp file.
-    """
-    from src.runtime.gpu_window import PATH_ENV
-
-    previous = os.environ.get(PATH_ENV)
-    os.environ[PATH_ENV] = "off"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(PATH_ENV, None)
-        else:
-            os.environ[PATH_ENV] = previous
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _disable_live_context_limit_reads():
-    """Keep the suite off the live stack's ``GET /props`` (context limits).
-
-    ``ContextLimitResolver`` reads each role's per-request n_ctx from the live
-    llama-server; unit tests must resolve from the registry (or from an injected
-    resolver) instead of whatever happens to be serving on this host.
-    """
-    from src.backends.context_limits import LIVE_ENV
-
-    previous = os.environ.get(LIVE_ENV)
-    os.environ[LIVE_ENV] = "off"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(LIVE_ENV, None)
-        else:
-            os.environ[LIVE_ENV] = previous
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 @pytest.fixture(autouse=True)
