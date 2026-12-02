@@ -52,6 +52,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -2470,8 +2471,67 @@ def _eval_slots_active_count(payload: Any) -> int:
     return active
 
 
+_ORIG_HTTPX_GET = httpx.get
+
+
+def _resolve_poll_clock(clock: Callable[[], float] | None) -> Callable[[], float]:
+    # Dynamic lookup (not a definition-time default) so tests that patch
+    # ``time.monotonic`` keep working.
+    return clock if clock is not None else (lambda: time.monotonic())
+
+
+def _resolve_poll_sleep(sleep: Callable[[float], None] | None) -> Callable[[float], None]:
+    return sleep if sleep is not None else (lambda s: time.sleep(s))
+
+
+@contextmanager
+def _eval_poll_http_get(http_get: Callable[..., Any] | None):
+    """Yield a ``get(url, timeout=...)`` callable for one drain wait.
+
+    An injected callable wins.  If ``httpx.get`` was monkeypatched (tests), call
+    it directly.  Otherwise share ONE keep-alive ``httpx.Client`` across every
+    poll/URL of the wait.
+    """
+    if http_get is not None:
+        yield http_get
+        return
+    if httpx.get is not _ORIG_HTTPX_GET:
+        yield lambda url, **kw: httpx.get(url, **kw)
+        return
+    with httpx.Client() as client:
+        yield client.get
+
+
 def _wait_for_eval_backend_drain(
     *,
+    timeout_s: float,
+    stable_s: float | None = None,
+    poll_interval_s: float = 0.5,
+    request_timeout_s: float = 1.0,
+    urls: Sequence[str] | None = None,
+    http_get: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Public entry; resolves injectable seams, then runs the impl."""
+    with _eval_poll_http_get(http_get) as get:
+        return _wait_for_eval_backend_drain_impl(
+            http_get=get,
+            clock=_resolve_poll_clock(clock),
+            sleep=_resolve_poll_sleep(sleep),
+            timeout_s=timeout_s,
+            stable_s=stable_s,
+            poll_interval_s=poll_interval_s,
+            request_timeout_s=request_timeout_s,
+            urls=urls,
+        )
+
+
+def _wait_for_eval_backend_drain_impl(
+    *,
+    http_get: Callable[..., Any],
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
     timeout_s: float,
     stable_s: float | None = None,
     poll_interval_s: float = 0.5,
@@ -2486,7 +2546,7 @@ def _wait_for_eval_backend_drain(
     finalized.  Configured-but-down servers are excluded after discovery;
     losing a server that was live during the certificate fails closed.
     """
-    started = time.monotonic()
+    started = clock()
     deadline = started + max(0.0, float(timeout_s))
     stable_required = (
         _eval_backend_drain_stable_s() if stable_s is None else max(0.0, float(stable_s))
@@ -2500,7 +2560,7 @@ def _wait_for_eval_backend_drain(
 
     for base_url in candidates:
         try:
-            response = httpx.get(
+            response = http_get(
                 f"{str(base_url).rstrip('/')}/slots",
                 timeout=max(0.05, float(request_timeout_s)),
             )
@@ -2517,7 +2577,7 @@ def _wait_for_eval_backend_drain(
         return {
             "success": False,
             "reason": "no_live_eval_backends",
-            "waited_s": round(time.monotonic() - started, 3),
+            "waited_s": round(clock() - started, 3),
             "stable_s": stable_required,
             "ports": [],
             "polls": polls,
@@ -2529,12 +2589,12 @@ def _wait_for_eval_backend_drain(
     idle_since: float | None = None
     poll_errors: dict[str, str] = {}
     while True:
-        now = time.monotonic()
+        now = clock()
         all_idle = True
         current_active: dict[str, int] = {}
         for base_url in live:
             try:
-                response = httpx.get(
+                response = http_get(
                     f"{base_url}/slots",
                     timeout=max(0.05, float(request_timeout_s)),
                 )
@@ -2557,7 +2617,7 @@ def _wait_for_eval_backend_drain(
                 return {
                     "success": True,
                     "reason": "stable_idle",
-                    "waited_s": round(time.monotonic() - started, 3),
+                    "waited_s": round(clock() - started, 3),
                     "stable_s": stable_required,
                     "ports": sorted(int(urlsplit(url).port or 0) for url in live),
                     "polls": polls,
@@ -2568,11 +2628,11 @@ def _wait_for_eval_backend_drain(
                 }
         else:
             idle_since = None
-        if time.monotonic() >= deadline:
+        if clock() >= deadline:
             return {
                 "success": False,
                 "reason": "backend_drain_timeout",
-                "waited_s": round(time.monotonic() - started, 3),
+                "waited_s": round(clock() - started, 3),
                 "stable_s": stable_required,
                 "ports": sorted(int(urlsplit(url).port or 0) for url in live),
                 "polls": polls,
@@ -2581,11 +2641,41 @@ def _wait_for_eval_backend_drain(
                 "discovery_errors": discovery_errors,
                 "poll_errors": poll_errors,
             }
-        time.sleep(max(0.01, float(poll_interval_s)))
+        sleep(max(0.01, float(poll_interval_s)))
 
 
 def _wait_for_eval_api_lifecycle_drain(
     *,
+    api_url: str,
+    batch_id: str,
+    timeout_s: float,
+    stable_s: float | None = None,
+    poll_interval_s: float = 0.5,
+    request_timeout_s: float = 2.0,
+    http_get: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Public entry; resolves injectable seams, then runs the impl."""
+    with _eval_poll_http_get(http_get) as get:
+        return _wait_for_eval_api_lifecycle_drain_impl(
+            http_get=get,
+            clock=_resolve_poll_clock(clock),
+            sleep=_resolve_poll_sleep(sleep),
+            api_url=api_url,
+            batch_id=batch_id,
+            timeout_s=timeout_s,
+            stable_s=stable_s,
+            poll_interval_s=poll_interval_s,
+            request_timeout_s=request_timeout_s,
+        )
+
+
+def _wait_for_eval_api_lifecycle_drain_impl(
+    *,
+    http_get: Callable[..., Any],
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
     api_url: str,
     batch_id: str,
     timeout_s: float,
@@ -2603,7 +2693,7 @@ def _wait_for_eval_api_lifecycle_drain(
     outlives a disconnected client, and is therefore the missing first half of
     the quiescence certificate.
     """
-    started = time.monotonic()
+    started = clock()
     deadline = started + max(0.0, float(timeout_s))
     stable_required = (
         _eval_backend_drain_stable_s() if stable_s is None else max(0.0, float(stable_s))
@@ -2618,9 +2708,9 @@ def _wait_for_eval_api_lifecycle_drain(
     last_error = ""
 
     while True:
-        now = time.monotonic()
+        now = clock()
         try:
-            response = httpx.get(
+            response = http_get(
                 endpoint,
                 timeout=max(0.05, float(request_timeout_s)),
             )
@@ -2650,7 +2740,7 @@ def _wait_for_eval_api_lifecycle_drain(
                 return {
                     "success": False,
                     "reason": "api_lifecycle_sequence_reset",
-                    "waited_s": round(time.monotonic() - started, 3),
+                    "waited_s": round(clock() - started, 3),
                     "stable_s": stable_required,
                     "polls": polls,
                     "batch_id": batch_id,
@@ -2662,7 +2752,7 @@ def _wait_for_eval_api_lifecycle_drain(
                 return {
                     "success": False,
                     "reason": "api_lifecycle_sequence_reset",
-                    "waited_s": round(time.monotonic() - started, 3),
+                    "waited_s": round(clock() - started, 3),
                     "stable_s": stable_required,
                     "polls": polls,
                     "batch_id": batch_id,
@@ -2709,7 +2799,7 @@ def _wait_for_eval_api_lifecycle_drain(
                 return {
                     "success": False,
                     "reason": "api_lifecycle_reducer_degraded",
-                    "waited_s": round(time.monotonic() - started, 3),
+                    "waited_s": round(clock() - started, 3),
                     "stable_s": stable_required,
                     "polls": polls,
                     "batch_id": batch_id,
@@ -2731,7 +2821,7 @@ def _wait_for_eval_api_lifecycle_drain(
                         return {
                             "success": True,
                             "reason": "stable_api_lifecycle_idle",
-                            "waited_s": round(time.monotonic() - started, 3),
+                            "waited_s": round(clock() - started, 3),
                             "stable_s": stable_required,
                             "polls": polls + 1,
                             "batch_id": batch_id,
@@ -2752,7 +2842,7 @@ def _wait_for_eval_api_lifecycle_drain(
             idle_since = None
             last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
         polls += 1
-        if time.monotonic() >= deadline:
+        if clock() >= deadline:
             return {
                 "success": False,
                 "reason": (
@@ -2760,7 +2850,7 @@ def _wait_for_eval_api_lifecycle_drain(
                     if observed_batch
                     else "api_lifecycle_batch_not_observed"
                 ),
-                "waited_s": round(time.monotonic() - started, 3),
+                "waited_s": round(clock() - started, 3),
                 "stable_s": stable_required,
                 "polls": polls,
                 "batch_id": batch_id,
@@ -2769,7 +2859,7 @@ def _wait_for_eval_api_lifecycle_drain(
                 "last_batch": last_batch,
                 "last_error": last_error,
             }
-        time.sleep(max(0.01, float(poll_interval_s)))
+        sleep(max(0.01, float(poll_interval_s)))
 
 
 def _wait_for_eval_quiescence(
@@ -2777,19 +2867,49 @@ def _wait_for_eval_quiescence(
     api_url: str,
     batch_id: str,
     timeout_s: float,
+    http_get: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Require API-handler quiescence, then the unchanged llama slot drain."""
-    started = time.monotonic()
+    """Require API-handler quiescence, then the unchanged llama slot drain.
+
+    One shared keep-alive client (or the injected ``http_get``) serves both
+    inner waits; ``clock``/``sleep`` are threaded through to both.
+    """
+    with _eval_poll_http_get(http_get) as get:
+        return _wait_for_eval_quiescence_impl(
+            api_url=api_url,
+            batch_id=batch_id,
+            timeout_s=timeout_s,
+            http_get=get,
+            clock=_resolve_poll_clock(clock),
+            sleep=_resolve_poll_sleep(sleep),
+        )
+
+
+def _wait_for_eval_quiescence_impl(
+    *,
+    api_url: str,
+    batch_id: str,
+    timeout_s: float,
+    http_get: Callable[..., Any],
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> dict[str, Any]:
+    started = clock()
     lifecycle = _wait_for_eval_api_lifecycle_drain(
         api_url=api_url,
         batch_id=batch_id,
         timeout_s=timeout_s,
+        http_get=http_get,
+        clock=clock,
+        sleep=sleep,
     )
     if not lifecycle.get("success"):
         return {
             "success": False,
             "reason": lifecycle.get("reason") or "api_lifecycle_unproven",
-            "waited_s": round(time.monotonic() - started, 3),
+            "waited_s": round(clock() - started, 3),
             "stable_s": lifecycle.get("stable_s"),
             "ports": [],
             "polls": lifecycle.get("polls", 0),
@@ -2797,11 +2917,13 @@ def _wait_for_eval_quiescence(
             "last_active": {},
             "api_lifecycle": lifecycle,
         }
-    remaining_s = max(0.0, float(timeout_s) - (time.monotonic() - started))
-    slots = _wait_for_eval_backend_drain(timeout_s=remaining_s)
+    remaining_s = max(0.0, float(timeout_s) - (clock() - started))
+    slots = _wait_for_eval_backend_drain(
+        timeout_s=remaining_s, http_get=http_get, clock=clock, sleep=sleep
+    )
     report = dict(slots)
     report["api_lifecycle"] = lifecycle
-    report["waited_s"] = round(time.monotonic() - started, 3)
+    report["waited_s"] = round(clock() - started, 3)
     if report.get("success"):
         report["reason"] = "stable_api_and_backend_idle"
     return report
@@ -6573,53 +6695,60 @@ class EvalTower:
                                 error=str(exc),
                             )
                         finalize_scored(idx, result, generated_at_s=gen_ended_at.pop(idx, None))
+        except BaseException:
+            # B2-07: a mid-batch failure must not leak the sidecar fd.
+            if writer is not None:
+                writer.close()
+            raise
         finally:
             gen_ex.shutdown(wait=False, cancel_futures=True)
             score_ex.shutdown(wait=False, cancel_futures=True)
 
-        # A model-scoring tail can itself hit a client timeout, and generation
-        # transport timeouts can occur in batches without a model judge. Never
-        # finalize either case until the model fleet is proven stably idle.
-        if pre_model_drain_attempted or generation_client_timeout_seen:
-            certify_backend_drain("pre_batch_finalize")
+        try:
+            # A model-scoring tail can itself hit a client timeout, and generation
+            # transport timeouts can occur in batches without a model judge. Never
+            # finalize either case until the model fleet is proven stably idle.
+            if pre_model_drain_attempted or generation_client_timeout_seen:
+                certify_backend_drain("pre_batch_finalize")
 
-        for i, q in enumerate(questions):
-            if results[i] is None:
-                results[i] = self._failed_question_result(
-                    q,
-                    elapsed_s=time.time() - batch_start,
-                    error="eval_cancelled_after_no_progress_timeout",
+            for i, q in enumerate(questions):
+                if results[i] is None:
+                    results[i] = self._failed_question_result(
+                        q,
+                        elapsed_s=time.time() - batch_start,
+                        error="eval_cancelled_after_no_progress_timeout",
+                    )
+                    results[i].eval_concurrency = workers
+                    append_question_result(i, results[i])
+            if log_every and done % log_every:
+                correct_so_far = sum(1 for r in results if r and r.correct)
+                log.info(
+                    "%s progress: %d/%d (%.0f%% correct, concurrency=%d)",
+                    label,
+                    n,
+                    n,
+                    100 * correct_so_far / n,
+                    workers,
                 )
-                results[i].eval_concurrency = workers
-                append_question_result(i, results[i])
-        if log_every and done % log_every:
-            correct_so_far = sum(1 for r in results if r and r.correct)
-            log.info(
-                "%s progress: %d/%d (%.0f%% correct, concurrency=%d)",
-                label,
-                n,
-                n,
-                100 * correct_so_far / n,
-                workers,
-            )
-            self._emit_progress(
-                label=label,
-                completed_questions=n,
-                total_questions=n,
-                correct_questions=correct_so_far,
-                concurrency=workers,
-            )
-        batch_wall_s = time.time() - batch_start
-        out = [r for r in results if r is not None]
-        for r in out:
-            r.eval_concurrency = workers
-            r.eval_wall_s = batch_wall_s
-            r.eval_backend_drain_reports = [dict(item) for item in backend_drain_reports]
-        append_complete_marker(len(out), batch_wall_s)
-        finalize_sidecar_status(len(out))
-        if writer is not None:
-            writer.close()
-        return _EvalBatchResults(out, sidecar_persistence=sidecar_status)
+                self._emit_progress(
+                    label=label,
+                    completed_questions=n,
+                    total_questions=n,
+                    correct_questions=correct_so_far,
+                    concurrency=workers,
+                )
+            batch_wall_s = time.time() - batch_start
+            out = [r for r in results if r is not None]
+            for r in out:
+                r.eval_concurrency = workers
+                r.eval_wall_s = batch_wall_s
+                r.eval_backend_drain_reports = [dict(item) for item in backend_drain_reports]
+            append_complete_marker(len(out), batch_wall_s)
+            finalize_sidecar_status(len(out))
+            return _EvalBatchResults(out, sidecar_persistence=sidecar_status)
+        finally:
+            if writer is not None:
+                writer.close()
 
     def _emit_progress(
         self,
