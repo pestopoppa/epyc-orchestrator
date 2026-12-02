@@ -268,6 +268,14 @@ def _execute_delegated(
     success = not answer.startswith("[ERROR")
     if success:
         answer = _truncate_looped_answer(answer, request.prompt)
+        # TR-4.4: verifier ACCEPT short-circuit annotation (default-OFF; no-op otherwise).
+        _role_comp = getattr(routing, "role_model_composition", None)
+        if _role_comp:
+            from src.routing.role_model_composition import evaluate_verifier_short_circuit
+
+            _sc, _sc_reason = evaluate_verifier_short_circuit(_role_comp, answer)
+            if _sc:
+                delegation_stats["role_aware_short_circuit"] = _sc_reason
 
     elapsed = time.perf_counter() - start_time
     loops = delegation_stats.get("loops", 0)

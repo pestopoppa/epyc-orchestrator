@@ -10,7 +10,11 @@ import pytest
 from src.api.routes.chat_pipeline.routing import _compose_role_model_metadata
 from src.routing.role_model_composition import (
     DEFAULT_PHYSICAL_MODEL_ROLE_AFFINITY,
+    ROLE_TEMPLATE_DIRECTIVES,
+    apply_role_template_guidance,
     compose_role_and_model,
+    evaluate_verifier_short_circuit,
+    extract_prior_role_from_request,
     extract_prior_turn_role,
     role_template_mode,
     should_short_circuit_verifier_accept,
@@ -159,3 +163,42 @@ def test_routing_flag_on_attaches_composition(monkeypatch):
     assert out["template_mode"] == "verification"
     assert out["short_circuit_dispatch"] is False
     assert _compose_role_model_metadata(req, [], "worker") is None
+
+
+_ENV = "ORCHESTRATOR_ROLE_AWARE_ROUTING"
+
+
+@pytest.mark.parametrize("mode", ["planning", "execution", "verification"])
+def test_guidance_flag_off_byte_identical(monkeypatch, mode):
+    monkeypatch.delenv(_ENV, raising=False)
+    assert apply_role_template_guidance("hello", {"template_mode": mode}) == "hello"
+
+
+@pytest.mark.parametrize("mode", ["planning", "execution", "verification"])
+def test_guidance_flag_on_header_and_idempotent(monkeypatch, mode):
+    monkeypatch.setenv(_ENV, "1")
+    out = apply_role_template_guidance("hello", {"template_mode": mode})
+    assert out.startswith(f"[ROLE:{mode}] {ROLE_TEMPLATE_DIRECTIVES[mode]}")
+    assert out.endswith("hello")
+    assert apply_role_template_guidance(out, {"template_mode": mode}) == out
+    assert apply_role_template_guidance("hello", None) == "hello"
+
+
+def test_short_circuit_helper_flag_gated(monkeypatch):
+    comp = {"assigned_role": "verifier"}
+    monkeypatch.delenv(_ENV, raising=False)
+    assert evaluate_verifier_short_circuit(comp, "ACCEPT") == (False, None)
+    monkeypatch.setenv(_ENV, "1")
+    assert evaluate_verifier_short_circuit(comp, "ACCEPT") == (True, "verifier_accept")
+    assert evaluate_verifier_short_circuit(comp, "REJECT") == (False, None)
+    assert evaluate_verifier_short_circuit({"assigned_role": "worker"}, "ACCEPT") == (False, None)
+    assert evaluate_verifier_short_circuit(None, "ACCEPT") == (False, None)
+
+
+def test_extract_prior_role_from_request():
+    meta = SimpleNamespace(metadata={"assigned_role": "thinker"})
+    assert extract_prior_role_from_request(meta) == "thinker"
+    msgs = SimpleNamespace(metadata={}, messages=[{"assigned_role": "worker"}, {"content": "x"}])
+    assert extract_prior_role_from_request(msgs) == "worker"
+    assert extract_prior_role_from_request(SimpleNamespace(metadata=None)) is None
+    assert extract_prior_role_from_request(object()) is None

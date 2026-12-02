@@ -284,7 +284,7 @@ def _compose_role_model_metadata(
     try:
         from src.routing.role_model_composition import (
             compose_role_and_model,
-            extract_prior_turn_role,
+            extract_prior_role_from_request,
         )
 
         roles = [str(r) for r in routing_decision]
@@ -294,7 +294,7 @@ def _compose_role_model_metadata(
             assigned_role=assigned_role,
             selected_server_role=roles[0],
             candidate_server_roles=roles[1:],
-            prior_role=extract_prior_turn_role(getattr(request, "metadata", None)),
+            prior_role=extract_prior_role_from_request(request),
         )
         return composition.to_dict()
     except Exception as exc:

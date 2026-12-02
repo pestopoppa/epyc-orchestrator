@@ -141,6 +141,16 @@ def _execute_direct_with_budget(
     if _agent_block:
         direct_prompt = f"{_agent_block}\n\n{direct_prompt}"
 
+    # TR-4.2: role template guidance (default-OFF; no-op unless flag + composition).
+    _role_comp = getattr(routing, "role_model_composition", None)
+    if _role_comp:
+        from src.classifiers.role_taxonomy import role_aware_routing_enabled
+
+        if role_aware_routing_enabled():
+            from src.routing.role_model_composition import apply_role_template_guidance
+
+            direct_prompt = apply_role_template_guidance(direct_prompt, _role_comp)
+
     # RTE-LOG-1: stage the block layout (hashes and lengths only; never raises).
     from src.backends import prompt_layout
 

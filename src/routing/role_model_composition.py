@@ -26,6 +26,7 @@ from src.classifiers.role_taxonomy import (
     VALID_TRINITY_ROLES,
     TrinityRole,
     normalise_role,
+    role_aware_routing_enabled,
 )
 
 TEMPLATE_PLANNING = "planning"
@@ -232,3 +233,73 @@ def compose_role_and_model(
         short_circuit_reason=reason,
         flag_enabled=flag_enabled,
     )
+
+
+ROLE_TEMPLATE_DIRECTIVES: dict[str, str] = {
+    TEMPLATE_PLANNING: (
+        "Decompose the task into a concise, ordered plan; identify risks and "
+        "dependencies before committing to an approach."
+    ),
+    TEMPLATE_EXECUTION: (
+        "Carry out the task directly and completely; produce the requested "
+        "artifact or answer without re-planning."
+    ),
+    TEMPLATE_VERIFICATION: (
+        "Check the work against the task requirements; reply with an explicit "
+        "ACCEPT or REJECT verdict and a brief justification."
+    ),
+}
+
+
+def _composition_field(composition: Any, name: str) -> Any:
+    if isinstance(composition, Mapping):
+        return composition.get(name)
+    return getattr(composition, name, None)
+
+
+def apply_role_template_guidance(
+    prompt: str, composition: Mapping[str, Any] | RoleModelComposition | None
+) -> str:
+    """Prepend ``[ROLE:<mode>] <directive>``; byte-identical no-op when flag OFF."""
+    if composition is None or not role_aware_routing_enabled():
+        return prompt
+    mode = _composition_field(composition, "template_mode")
+    directive = ROLE_TEMPLATE_DIRECTIVES.get(mode) if isinstance(mode, str) else None
+    if directive is None:
+        return prompt
+    header = f"[ROLE:{mode}] {directive}"
+    if prompt.startswith(header):
+        return prompt
+    return f"{header}\n\n{prompt}"
+
+
+def evaluate_verifier_short_circuit(
+    composition: Mapping[str, Any] | RoleModelComposition | None,
+    verdict_text: str | None,
+) -> tuple[bool, str | None]:
+    """Flag-gated wrapper over ``should_short_circuit_verifier_accept``."""
+    if composition is None or not role_aware_routing_enabled():
+        return False, None
+    role = _composition_field(composition, "assigned_role")
+    if not isinstance(role, str):
+        return False, None
+    return should_short_circuit_verifier_accept(role, verdict_text)
+
+
+def extract_prior_role_from_request(request: Any) -> str | None:
+    """Prior-turn assigned_role from request metadata/messages/history (read-only)."""
+    for attr in ("metadata", "messages", "history", "context"):
+        source = getattr(request, attr, None)
+        if not isinstance(source, (Mapping, list, tuple)):
+            continue
+        role = extract_prior_turn_role(source)
+        if role is not None:
+            return role
+        if isinstance(source, Mapping):
+            for key in ("history", "session_history", "turns", "messages"):
+                nested = source.get(key)
+                if isinstance(nested, (list, tuple)):
+                    role = extract_prior_turn_role(nested)
+                    if role is not None:
+                        return role
+    return None
