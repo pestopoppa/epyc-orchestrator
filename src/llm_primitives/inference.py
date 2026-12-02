@@ -26,6 +26,24 @@ from .call_helpers import AdmissionLease, ChunkObserver
 log = logging.getLogger(__name__)
 
 
+def _tap_record_tool_calls(tap: Any, result: Any, request: Any, *, streamed: bool) -> None:
+    """Write the final response / structured ``tool_calls`` to the tap (HS-19d.P0).
+
+    Streamed turns already wrote prose via ``write_chunk``; only the structured
+    calls are added. ``tool_calls`` is passed to ``write_response`` ONLY when
+    non-empty so duck-typed ``write_response(text)`` stubs and the no-tool tap
+    output stay byte-identical.
+    """
+    raw = getattr(result, "tool_calls", None)
+    calls = [tc for tc in raw if isinstance(tc, dict)] if isinstance(raw, list) else []
+    if calls:
+        tap.write_response("" if streamed else result.output, tool_calls=calls)
+    elif not streamed:
+        tap.write_response(result.output)
+    if getattr(request, "chat_payload", None) is not None:
+        tap.set_metadata(client_tool_calls=[(tc.get("function") or {}).get("name") for tc in calls])
+
+
 def _server_count(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
@@ -1623,14 +1641,7 @@ class InferenceMixin:
                                 else:
                                     result = backend.infer(role_config, request)
                                 _emit_first_output(result.output)
-                                tap.write_response(result.output)
-                                if getattr(request, "chat_payload", None) is not None:
-                                    tap.set_metadata(
-                                        client_tool_calls=[
-                                            (tc.get("function") or {}).get("name")
-                                            for tc in (getattr(result, "tool_calls", None) or [])
-                                        ]
-                                    )
+                            _tap_record_tool_calls(tap, result, request, streamed=can_stream)
                             _emit_first_output(result.output)
                             tap.write_timings(
                                 result.tokens_generated,

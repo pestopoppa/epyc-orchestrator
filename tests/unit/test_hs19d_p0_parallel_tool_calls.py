@@ -245,3 +245,82 @@ def test_primitives_payload_parallel_tool_calls(val):
         assert "parallel_tool_calls" not in seen
     else:
         assert seen["parallel_tool_calls"] is val
+
+
+# --- tap emission wiring (inference.py -> TapWriter) ---
+
+
+class _DuckStub:
+    """Duck-typed tap: write_response(text) without a tool_calls kwarg."""
+
+    def __init__(self):
+        self.seen = []
+
+    def write_chunk(self, c):
+        pass
+
+    def write_response(self, text):
+        self.seen.append(text)
+
+    def set_metadata(self, **kw):
+        self.seen.append(kw)
+
+
+def _drive_tap(tmp_path, *, text, calls, streamed, chunks=()):
+    from types import SimpleNamespace
+
+    from src.llm_primitives.inference import _tap_record_tool_calls
+    from src.runtime.inference_tap import TapWriter
+
+    p = tmp_path / "tap.log"
+    tap = TapWriter(str(p))
+    for c in chunks:
+        tap.write_chunk(c)
+    result = SimpleNamespace(output=text, tool_calls=calls)
+    request = SimpleNamespace(chat_payload={"messages": []})
+    _tap_record_tool_calls(tap, result, request, streamed=streamed)
+    tap.close()
+    return p.read_text(), tap
+
+
+def _audit(out):
+    from src.runtime.inference_tap import parse_tap_tool_calls
+
+    got = parse_tap_tool_calls(out)
+    return got, audit_tap_tool_call_retention([{"tool_calls": got}])
+
+
+def test_tap_nonstream_empty_text_two_parallel_calls(tmp_path):
+    out, tap = _drive_tap(tmp_path, text="", calls=CALLS, streamed=False)
+    got, rep = _audit(out)
+    assert got == CALLS and rep["join_ready"] and rep["retained_tool_calls"] == 2
+    assert not rep["problems"]
+    assert tap._metadata["client_tool_calls"] == ["get_weather", "get_time"]
+
+
+def test_tap_stream_prose_plus_two_calls(tmp_path):
+    out, tap = _drive_tap(
+        tmp_path, text="Let me check.", calls=CALLS, streamed=True, chunks=("Let me ", "check.")
+    )
+    assert "Let me check." in out and "TOOL_CALLS_JSON: " in out
+    got, rep = _audit(out)
+    assert got == CALLS and rep["join_ready"] and rep["retained_tool_calls"] == 2
+    assert tap._metadata["client_tool_calls"] == ["get_weather", "get_time"]
+
+
+@pytest.mark.parametrize("empty", [None, []])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_tap_no_tool_turn_unchanged_and_duck_stub(tmp_path, empty, streamed):
+    from types import SimpleNamespace
+
+    from src.llm_primitives.inference import _tap_record_tool_calls
+
+    chunks = ("plain",) if streamed else ()
+    out, _ = _drive_tap(tmp_path, text="plain", calls=empty, streamed=streamed, chunks=chunks)
+    assert "TOOL_CALLS_JSON" not in out and "plain" in out
+
+    stub = _DuckStub()
+    result = SimpleNamespace(output="plain", tool_calls=empty)
+    _tap_record_tool_calls(stub, result, SimpleNamespace(chat_payload={}), streamed=streamed)
+    meta = {"client_tool_calls": []}
+    assert stub.seen == ([meta] if streamed else ["plain", meta])
