@@ -33,6 +33,8 @@ import yaml
 
 import src.fleet as fleet_mod
 from src.llm_primitives.backend import BackendMixin
+from tests.support.topology import host_fleet_of as _host_fleet_of
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,23 +47,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # both from NUMA_CONFIG so fixture and lock model agree.
 
 
-def _registry_server_mode() -> dict:
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
-
-
 SERVER_MODE = _registry_server_mode()
-
-
-def _host_fleet_of(role: str) -> str:
-    """The server_mode row that physically hosts ``role`` (shared_with/alias_of)."""
-    for host, row in SERVER_MODE.items():
-        if row.get("alias_of"):
-            continue
-        if host == role or role in (row.get("shared_with") or []):
-            return host
-    raise AssertionError(f"registry declares no host fleet for {role!r}")
 
 
 def _bound_roles(host: str) -> list[str]:
@@ -225,7 +211,10 @@ def _wire(monkeypatch, model: _RegionMutexModel) -> None:
         "src.runtime.cpu_region_lock.cpu_region_lock_for_instance",
         lambda role, idx, **kw: model.lock(role, idx),
     )
-    monkeypatch.setattr("src.runtime.cpu_region_lock.active_region_holders", model.holders)
+    monkeypatch.setattr(
+        "src.runtime.cpu_region_lock.active_region_holders",
+        lambda *_a, **_k: model.holders(),
+    )
     monkeypatch.setattr(
         "src.runtime.cpu_region_lock.held_regions_by_role",
         lambda *_a, **_k: model.held_regions(),

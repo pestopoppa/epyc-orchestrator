@@ -7,19 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import yaml
-
+from scripts.autopilot import preflight_audit as _MOD
 from src.autopilot_core.journal_reconstruction import reconstruct_archive_from_journal_rows
 from src.roles import Role
-from scripts.autopilot import preflight_audit as _MOD
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 _ROOT = Path(__file__).resolve().parents[2]
-
-
-def _registry_server_mode() -> dict[str, Any]:
-    return yaml.safe_load(
-        (_ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
 
 
 def _canonical(role: str) -> str:
@@ -388,7 +381,11 @@ blacklist:
         "\n".join(json.dumps(row) for row in rows) + "\n",
         encoding="utf-8",
     )
+    import state_store
+
     monkeypatch.setattr(_MOD, "SCRIPT_DIR", script_dir)
+    monkeypatch.setattr(state_store, "BLACKLIST_PATH", script_dir / "failure_blacklist.yaml")
+    monkeypatch.setattr(state_store, "LEGACY_BLACKLIST_PATH", script_dir / "failure_blacklist.yaml")
 
     assert _MOD.audit_blacklist() is False
 

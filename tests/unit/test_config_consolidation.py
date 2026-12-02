@@ -26,6 +26,7 @@ from src.config import (
     get_config,
     reset_config,
 )
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 
 @pytest.fixture(autouse=True)
@@ -47,15 +48,6 @@ def _clean_config():
 # ----------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    registry = yaml.safe_load(
-        (_REPO_ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )
-    return registry["server_mode"]
 
 
 def _registry_serving_port(role: str) -> int:
@@ -140,12 +132,12 @@ class TestConfigImports:
     def test_all_sections_importable(self):
         """Every new config section must be importable."""
         from src.config import (
-            ServerURLsConfig,
-            TimeoutsConfig,
-            VisionConfig,
             ChatPipelineConfig,
             DelegationConfig,
+            ServerURLsConfig,
             ServicesConfig,
+            TimeoutsConfig,
+            VisionConfig,
         )
 
         for cls in [
@@ -163,8 +155,9 @@ class TestConfigImports:
 
         Exception: Lazy imports inside try/except blocks are allowed for registry loading.
         """
-        import src.config
         import inspect
+
+        import src.config
 
         source = inspect.getsource(src.config)
         # Allow 'from src.' only inside docstrings/comments — not as actual imports
@@ -353,7 +346,7 @@ class TestTimeoutsDefaults:
 
     def test_for_role_matches_role_timeouts(self):
         """for_role() must return same values as ROLE_TIMEOUTS dict."""
-        from src.api.routes.chat_utils import ROLE_TIMEOUTS, DEFAULT_TIMEOUT_S
+        from src.api.routes.chat_utils import DEFAULT_TIMEOUT_S, ROLE_TIMEOUTS
 
         cfg = TimeoutsConfig()
         for role, expected_timeout in ROLE_TIMEOUTS.items():
@@ -957,16 +950,18 @@ class TestWiringChatVision:
 
     def test_vision_module_imports_config(self):
         """chat_vision.py must import get_config."""
-        import src.api.routes.chat_vision as cv
         import inspect
+
+        import src.api.routes.chat_vision as cv
 
         source = inspect.getsource(cv)
         assert "get_config" in source
 
     def test_execute_vision_tool_uses_config_ocr_url(self):
         """_execute_vision_tool references config for OCR URL."""
-        import src.api.routes.chat_vision as cv
         import inspect
+
+        import src.api.routes.chat_vision as cv
 
         source = inspect.getsource(cv._execute_vision_tool)
         assert "get_config" in source
@@ -1015,8 +1010,9 @@ class TestWiringBuiltinTools:
 
     def test_write_json_security_check_uses_config(self):
         """write_json tool should reference config for raid_prefix."""
-        import src.builtin_tools as bt
         import inspect
+
+        import src.builtin_tools as bt
 
         source = inspect.getsource(bt)
         assert "get_config" in source
@@ -1066,7 +1062,7 @@ class TestWiringServices:
 
     def test_vision_config_values_from_config(self):
         """vision/config.py constants must match VisionConfig."""
-        from src.vision.config import MAX_IMAGE_SIZE_MB, MAX_IMAGE_DIMENSION
+        from src.vision.config import MAX_IMAGE_DIMENSION, MAX_IMAGE_SIZE_MB
 
         cfg = get_config().vision
         assert MAX_IMAGE_SIZE_MB == cfg.max_image_size_mb

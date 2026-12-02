@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER_DIR = ROOT / "scripts" / "server"
@@ -27,12 +28,6 @@ stack_numa = importlib.import_module("stack_numa")
 
 def _instances(role: str) -> list[tuple[str, int, int]]:
     return stack_numa.NUMA_CONFIG.get(role, {}).get("instances", [])
-
-
-def _registry_server_mode() -> dict:
-    return yaml.safe_load((ROOT / "orchestration" / "model_registry.yaml").read_text())[
-        "server_mode"
-    ]
 
 
 def _host_of(role: str) -> str:

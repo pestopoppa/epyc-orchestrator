@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.autopilot import optimization_brief as optimization_brief_module
 from src.api.routes import (
     dashboard,
     dashboard_snapshot,
@@ -24,7 +25,8 @@ from src.api.routes import (
     dashboard_tasks,
     dashboard_topology,
 )
-from scripts.autopilot import optimization_brief as optimization_brief_module
+from tests.support.topology import host_fleet_of as _host_fleet_of
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,24 +37,6 @@ ROOT = Path(__file__).resolve().parents[2]
 # its NUMA_CONFIG entry, so those ports resolve to nothing. The fleet is now
 # DERIVED: worker_general's host from orchestration/model_registry.yaml
 # server_mode, its full/sibling ports from NUMA_CONFIG.
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
-
-
-def _host_fleet_of(role: str) -> str:
-    """The server_mode row that physically hosts ``role`` (shared_with/alias_of)."""
-    for host, row in _registry_server_mode().items():
-        if row.get("alias_of"):
-            continue
-        if host == role or role in (row.get("shared_with") or []):
-            return host
-    raise AssertionError(f"registry declares no host fleet for {role!r}")
 
 
 def _full_and_sibling_ports(role: str) -> tuple[int, list[int]]:
@@ -357,8 +341,8 @@ def test_expected_stack_services_are_numa_mode_filtered() -> None:
     # non-full ones, and the two modes never overlap.
     from scripts.server.stack_manifest import (
         HOT_SERVERS,
-        WARM_SERVERS,
         NUMA_CONFIG,
+        WARM_SERVERS,
         _filter_by_numa_mode,
     )
 

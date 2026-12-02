@@ -19,17 +19,18 @@ import pytest
 
 from src.api.routes import dashboard_topology
 from src.api.routes.dashboard import (
+    _filter_instance_regions_for_mode,
+    _lock_root_provenance,
+    _panel_shapes_from_matrix,
+    _placement_telemetry_status,
     _port_role_shape,
     _region_locks_payload,
-    region_locks_snapshot,
-    _filter_instance_regions_for_mode,
-    _shape_for_regions,
     _resolve_pid_to_instance_idx,
-    _panel_shapes_from_matrix,
-    _lock_root_provenance,
-    _placement_telemetry_status,
+    _shape_for_regions,
+    region_locks_snapshot,
 )
 from src.scheduling.contention import ContentionMatrix, InstancePair, Pair, SameRole
+from tests.support.topology import host_fleet_of as _host_fleet_of
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -43,24 +44,6 @@ ROOT = Path(__file__).resolve().parents[2]
 # worker_general per orchestration/model_registry.yaml server_mode. (The 1 full
 # + 4 quarters region maps those tests install stay SYNTHETIC — no live role
 # carries quarters since the 2026-07-30 retirement; only the mode lookup is live.)
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
-
-
-def _host_fleet_of(role: str) -> str:
-    """The server_mode row that physically hosts ``role`` (shared_with/alias_of)."""
-    for host, row in _registry_server_mode().items():
-        if row.get("alias_of"):
-            continue
-        if host == role or role in (row.get("shared_with") or []):
-            return host
-    raise AssertionError(f"registry declares no host fleet for {role!r}")
 
 
 def _mode_filtered_roles() -> tuple[list[str], list[str]]:
@@ -1263,9 +1246,8 @@ class TestNonLockRoleCompleteness:
         2026-08-02. Reading `_SPEECH_ROLES` and `AUX_SERVICES` here keeps the
         expectation honest if another speech service is declared later.
         """
-        from scripts.server.stack_manifest import AUX_SERVICES
-
         import src.api.routes.dashboard as dash_mod
+        from scripts.server.stack_manifest import AUX_SERVICES
 
         return {
             str(getattr(svc, "name", "")): int(svc.port)

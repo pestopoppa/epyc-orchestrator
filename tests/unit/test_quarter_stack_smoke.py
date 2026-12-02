@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 
 import httpx
-import yaml
 
 from scripts.server.stack_manifest import HOT_SERVERS, PORT_MAP, ROLE_LAUNCH_META
 from scripts.server.stack_numa import NUMA_CONFIG
 from scripts.smoke import quarter_stack_smoke as smoke
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 # Ports the stack used to expose and no longer does. 8280/8380 and 8282/8382 were
 # frontdoor and worker_general quarters 4-5; 8385/8485 were ingest_long_context
@@ -20,10 +20,6 @@ from scripts.smoke import quarter_stack_smoke as smoke
 RETIRED_CHAT_PORTS = frozenset({8280, 8380, 8282, 8382, 8385, 8485, 8087})
 
 REGISTRY = Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
-
-
-def _registry_server_mode() -> dict:
-    return yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["server_mode"]
 
 
 class FakeResponse:

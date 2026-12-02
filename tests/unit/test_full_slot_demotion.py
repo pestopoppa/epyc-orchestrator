@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "server"))
 
 ca_mod = importlib.import_module("src.backends.concurrency_aware")
+from scripts.server.stack_numa import NUMA_CONFIG
 from src.backends.concurrency_aware import _get_base_url
 from src.config.models import ServerURLsConfig, reset_stack_prior_server_url_cache
 from src.llm_primitives.backend import BackendMixin
@@ -41,7 +42,7 @@ from src.runtime.instance_topology import (
     get_instance_regions,
     topology_idx_for_port,
 )
-from scripts.server.stack_numa import NUMA_CONFIG
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 WG = "worker_general"
 WM = "worker_math"
@@ -71,14 +72,6 @@ def _fleet_default(role: str) -> str:
     parts = [f"full:http://localhost:{full_port}"]
     parts += [f"http://localhost:{p}" for p in siblings]
     return ",".join(parts)
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
 
 
 def _registry_alias_to_host() -> dict[str, str]:

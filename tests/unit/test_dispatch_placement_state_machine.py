@@ -21,6 +21,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.topology import host_fleet_of as _host_fleet_of
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "server"))
@@ -366,24 +368,6 @@ def test_dispatcher_legacy_path_when_flag_off(monkeypatch: pytest.MonkeyPatch) -
 # topology_role) is that host, exactly as the fleet layer builds it.
 
 
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
-
-
-def _host_fleet_of(role: str) -> str:
-    """The server_mode row that physically hosts ``role`` (shared_with/alias_of)."""
-    for host, row in _registry_server_mode().items():
-        if row.get("alias_of"):
-            continue
-        if host == role or role in (row.get("shared_with") or []):
-            return host
-    raise AssertionError(f"registry declares no host fleet for {role!r}")
-
-
 def _full_port(role: str) -> int:
     import scripts.server.stack_numa as _stack_numa
 
@@ -439,16 +423,15 @@ def test_full_disabled_places_four_concurrent_on_four_quarters(
     SYNTHETIC policy + shape on the LIVE host of worker_general (WG_HOST): no
     live fleet is full_disabled or carries four quarters, so both are injected
     (policy via NUMA_CONFIG[WG_HOST], regions via get_instance_regions)."""
-    from src.scheduling.placement_policy import (
-        RolePlacementPolicy,
-        get_placement_policy,
-    )
-
     # The live host policy is burst_prefer_split (see
     # test_worker_general_live_policy_is_burst_prefer_split). This test keeps
     # pinning the DISPATCH-A fix for the FULL_DISABLED policy itself, so the
     # policy is monkeypatched onto the host rather than read from live config.
     import scripts.server.stack_numa as _stack_numa
+    from src.scheduling.placement_policy import (
+        RolePlacementPolicy,
+        get_placement_policy,
+    )
 
     monkeypatch.setitem(
         _stack_numa.NUMA_CONFIG[WG_HOST], "placement_policy", "full_disabled"

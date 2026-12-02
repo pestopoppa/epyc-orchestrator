@@ -11,6 +11,8 @@ import importlib
 import sys
 from pathlib import Path
 
+from tests.support.topology import host_fleet_of as _host_fleet_of
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "server"))
@@ -27,24 +29,6 @@ stack_numa = importlib.import_module("stack_numa")
 # (KeyError at test time). The roles are now DERIVED: an alias's topology is its
 # registry host's (orchestration/model_registry.yaml server_mode), and "the real
 # multi-instance roles" are whatever NUMA_CONFIG declares with >= 2 instances.
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
-
-
-def _host_fleet_of(role: str) -> str:
-    """The server_mode row that physically hosts ``role`` (shared_with/alias_of)."""
-    for host, row in _registry_server_mode().items():
-        if row.get("alias_of"):
-            continue
-        if host == role or role in (row.get("shared_with") or []):
-            return host
-    raise AssertionError(f"registry declares no host fleet for {role!r}")
 
 
 def _multi_instance_roles() -> list[str]:

@@ -22,6 +22,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.topology import registry_server_mode as _registry_server_mode
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "server"))
 
@@ -45,14 +47,6 @@ contention = importlib.import_module("src.scheduling.contention")
 
 _ALL_REGIONS = frozenset({"q0", "q1", "q2", "q3"})
 _NODE0_HALF = frozenset({"q0", "q1"})
-
-
-def _registry_server_mode() -> dict:
-    import yaml
-
-    return yaml.safe_load(
-        (ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
 
 
 def _frontdoor_fleet() -> set[str]:
@@ -346,9 +340,8 @@ def _pin_full_disabled(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
     the POLICY, not of whichever role happens to carry it this week, so inject
     the policy rather than relaxing the assertions.
     """
-    from src.scheduling.placement_policy import RolePlacementPolicy, get_placement_policy
-
     import scripts.server.stack_numa as _stack_numa
+    from src.scheduling.placement_policy import RolePlacementPolicy, get_placement_policy
 
     monkeypatch.setitem(
         _stack_numa.NUMA_CONFIG[role], "placement_policy", "full_disabled"

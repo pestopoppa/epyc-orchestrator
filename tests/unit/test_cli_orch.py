@@ -4,20 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import yaml
-
 from src import cli_orch
 from src.cli_orch import _fallback_status_targets, _stack_status_targets
 from src.roles import Role
+from tests.support.topology import registry_server_mode as _registry_server_mode
 
 _RETIRED_ARCHITECT_ROLE = "architect_" "coding"
 _ROOT = Path(__file__).resolve().parents[2]
-
-
-def _registry_server_mode() -> dict:
-    return yaml.safe_load(
-        (_ROOT / "orchestration" / "model_registry.yaml").read_text(encoding="utf-8")
-    )["server_mode"]
 
 
 def _registry_host_groups() -> dict[str, tuple[str, int]]:
