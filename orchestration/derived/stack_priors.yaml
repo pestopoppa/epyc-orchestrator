@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-01T23:40:32Z'
+compiled_at: '2026-12-02T09:35:07Z'
 status: compiled
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 5422050790d0862e3d8f8863269b55c0d1eb0cc57a28a4dddfca38fd27537217
-    repo_commit: b8648ee1
+    sha256: 98acc750daa72cdea144296e7d83546544a3aef6d388ec446479d0cd20a3dbc1
+    repo_commit: 386f0e5c
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: a8243bb0617920355e058220ce76c7e1994b7c8535202534864fd5f4c9f51ecb
-    repo_commit: b8648ee1
+    sha256: fae70f93a707fbcfda160bd813fb10cddf5878589c4c7f3e4ebab4baa20cf17a
+    repo_commit: 386f0e5c
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: f7f47cbc4bea3594ce1d258a0eac37e6eb633037a526fe8eb061586197ee4ca5
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   stack_numa:
     path: scripts/server/stack_numa.py
     sha256: a8f988585eae89d4a5352bc22bef52448da9b54f3d6d156e92103436340581e0
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 8ebd0f7e92b5d27b252211bf7e7c912775711db9f0ee8701c908ba96712b4583
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   stack_topology:
     path: orchestration/stack_topology.yaml
     sha256: b97a23da2686c736605ce0f1c2cf40e791f5ceefb0f47b509806a7d1a76b93fb
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
     sha256: dea4bbe1c0b45094bf9a417a1f3126a649eb9bf661f7800d9a2f380fb15ef5c2
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: b8648ee1
+    repo_commit: 386f0e5c
 roles:
   architect_critic:
     role: architect_critic

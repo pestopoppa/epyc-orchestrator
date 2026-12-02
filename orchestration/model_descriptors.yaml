@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-01T23:40:31Z'
+compiled_at: '2026-12-02T09:35:06Z'
 status: compiled
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: b8648ee1
-    sha256: 5422050790d0862e3d8f8863269b55c0d1eb0cc57a28a4dddfca38fd27537217
+    repo_commit: 386f0e5c
+    sha256: 98acc750daa72cdea144296e7d83546544a3aef6d388ec446479d0cd20a3dbc1
   research:
     path: origin/main:orchestration/model_registry.yaml
-    repo_commit: cb8609b13
-    sha256: c7d6b48a94509def674ed5b1864884b6a062cd799bafe7979769edc166a13852
+    repo_commit: '984565877'
+    sha256: 60fc503e7f83a7afdcd937ee841ddc3e012c40f0474489ef5d4a01fc89020cf5
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
