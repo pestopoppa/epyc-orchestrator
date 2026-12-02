@@ -87,6 +87,8 @@ class MultitierState:
         """
         pending["status"] = "rejected_external_change"
         pending["blocked_reason"] = reason
+        public_pending["status"] = "rejected_external_change"
+        public_pending["blocked_reason"] = reason
         self._state[MULTITIER_LAST_REJECTED] = public_pending
         self._state.pop(MULTITIER_ROLLBACK_PENDING, None)
         self._state.pop(MULTITIER_PENDING_VALIDATION, None)
