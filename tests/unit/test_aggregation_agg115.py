@@ -11,8 +11,13 @@ from __future__ import annotations
 import json
 
 from src.aggregation import facts_typed as ft
-from src.aggregation.store import (CANONICAL_RULE_V2, CANONICAL_RULE_V3, CANONICAL_RULES, guard_long_term_debt_label,
-                                   select_canonical)
+from src.aggregation.store import (
+    CANONICAL_RULE_V2,
+    CANONICAL_RULE_V3,
+    CANONICAL_RULES,
+    guard_long_term_debt_label,
+    select_canonical,
+)
 
 
 def _f(fid, value, quote, *, field="long_term_debt", page=1):
@@ -57,7 +62,7 @@ def test_long_term_debt_guard_is_narrow_and_never_empties():
 def test_fill_doc_harvest_is_opt_in(monkeypatch):
     from src.aggregation import FLAG_ENV as LAYER_FLAG
     monkeypatch.setenv(LAYER_FLAG, "1")
-    from tests.unit.test_aggregation_pipeline import CID, DESCS, _two_chunk_store
+    from tests.support.aggregation_helpers import CID, DESCS, _two_chunk_store
 
     class Echo:
         def complete(self, prompt, *, grammar, n_predict, cache_prompt, id_slot):

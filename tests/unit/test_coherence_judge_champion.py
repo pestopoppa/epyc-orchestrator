@@ -505,7 +505,7 @@ def test_long_base_excerpt_is_candidate_independent():
 
 def test_real_native_prompt_keeps_base_prefix_stable(store, log_path):
     """Through the REAL native runner (TD-29 keys): two candidates, one base."""
-    from tests.unit.test_coherence_judge import _NativePrimitives, _Tokenizer
+    from tests.support.coherence_helpers import _NativePrimitives, _Tokenizer
 
     tok = _Tokenizer()
     ids = {text: v[0] for text, v in tok.vocab.items() if len(v) == 1}

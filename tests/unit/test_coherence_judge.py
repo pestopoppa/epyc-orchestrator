@@ -19,6 +19,7 @@ from src.runtime.measurement_windows import WindowHold
 from src.typed_decisions import coherence_judge as cj
 from src.typed_decisions.cloud_judges import CloudJudgeSpec
 from src.typed_decisions.types import Decision, DecisionResult, ParseFailure, QuestionKind
+from tests.support.coherence_helpers import _CUE, _NativePrimitives, _Tokenizer
 
 PAIR = dict(
     prompt="What is 2 + 2?",
@@ -374,36 +375,6 @@ def test_prompt_template_sha_is_stable():
 
 
 # ── the real native runner (TD-29 single-token keys) ──────────────────────
-
-_CUE = 990
-
-
-class _Tokenizer:
-    """Verdict labels are multi-token; A..Z/0..9 keys are single tokens; else one cue id."""
-
-    def __init__(self):
-        from src.typed_decisions.routing_replay import _CODE_ALPHABET
-
-        self.vocab: dict[str, list[int]] = {}
-        for i, label in enumerate(cj.VERDICTS):
-            self.vocab[label] = [100 + i, 200 + i, 300 + i]
-            self.vocab[" " + label] = [110 + i, 200 + i, 300 + i]
-        for i, code in enumerate(_CODE_ALPHABET):
-            self.vocab[code] = [3000 + 2 * i]
-            self.vocab[" " + code] = [3001 + 2 * i]
-
-    def __call__(self, text):
-        return list(self.vocab.get(text, [_CUE]))
-
-
-class _NativePrimitives:
-    def __init__(self, meta):
-        self._last_inference_meta = meta
-        self.calls = []
-
-    def llm_call(self, prompt, **kwargs):
-        self.calls.append({"prompt": prompt, **kwargs})
-        return ""
 
 
 def test_real_native_runner_rekeys_verdicts_and_reads_probs(store, log_path):

@@ -14,11 +14,13 @@ import pytest
 
 from src.aggregation import FLAG_ENV as LAYER_FLAG
 from src.aggregation import facts_det as fd
-from src.aggregation import facts_llm, facts_typed as ft, pipeline as pl, registry
+from src.aggregation import facts_llm, registry
+from src.aggregation import facts_typed as ft
+from src.aggregation import pipeline as pl
 from src.aggregation.store import CANONICAL_RULE, CANONICAL_RULE_V2, CorpusStore, select_canonical
 from src.models.document import DocumentPreprocessResult, Section, TableRef
+from tests.support.aggregation_helpers import CID, DESCS, _two_chunk_store
 
-CID = "c"
 DOC = "BOEING_2022_10K"
 # the amended L4 stage (AGG-1.3/1.4 amendment 2): the file v1 runs. The typed stage and the pipeline switch must not edit it.
 FACTS_LLM_SHA = "c64b7c9ed7df88906d38f07e71c5605bcbb4aae66549452ae42487c257dd7451"
@@ -159,7 +161,6 @@ class TypedBackend:
         return {"text": body, "prompt_tokens": 1000, "cache_n": 10, "decode_tokens": 50, "finish_reason": self.finish}
 
 
-DESCS = {s: f"desc of {s} FY2022" for s in ft.SLOTS}
 WINDOW = {"chunk_id": "h:0001#w0", "doc_hash": "h", "doc_id": "D", "entity": "E", "page_start": 4,
           "text": "CONSOLIDATED BALANCE SHEETS\n(in millions)\nTotal assets 27,165 27,241\nTotal revenues 100 90\n"}
 
@@ -213,17 +214,6 @@ def test_a_cut_or_unparseable_reply_is_bad_and_yields_no_facts():
 def test_keep_slot_gates_a_windows_rows_to_the_fields_that_chose_it():
     f = {"field": "revenue"}
     assert ft.keep_slot(f, {"revenue", "capex"}) and not ft.keep_slot(f, {"capex"})
-
-
-def _two_chunk_store():
-    long_a = "\n".join(f"filler line {i} about nothing in particular" for i in range(40))
-    secs = [Section(id="s1", title="Income", level=1, content="Total revenues 100 90\nNet income 10 9\n" + long_a,
-                    page_start=1, page_end=1),
-            Section(id="s2", title="Balance", level=1, content="Total assets 27,165 27,241\n" + long_a, page_start=2, page_end=2)]
-    st = CorpusStore()
-    st.ingest(DocumentPreprocessResult(original_path="/x/d.pdf", sections=secs, figures=[], total_pages=2, tables=[]),
-              corpus_id=CID, doc_id="D", entity="E")
-    return st
 
 
 def test_windows_union_candidates_and_the_doc_call_plan_dedupe_windows():

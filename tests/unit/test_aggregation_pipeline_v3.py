@@ -13,7 +13,12 @@ from src.aggregation import FLAG_ENV as LAYER_FLAG
 from src.aggregation import facts_det as fd
 from src.aggregation import facts_typed as ft
 from src.aggregation import pipeline as pl
-from src.aggregation.store import CANONICAL_RULE, CANONICAL_RULE_V2, CANONICAL_RULE_V3, CorpusStore, select_canonical
+from src.aggregation.store import (
+    CANONICAL_RULE,
+    CANONICAL_RULE_V2,
+    CANONICAL_RULE_V3,
+    select_canonical,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -68,7 +73,7 @@ class _Echo:
 
 
 def _run(version):
-    from tests.unit.test_aggregation_pipeline import CID, DESCS, _two_chunk_store
+    from tests.support.aggregation_helpers import CID, DESCS, _two_chunk_store
     spec = pl.pipeline_spec(version)
     st = _two_chunk_store()
     out = ft.TypedBackfill(st, _Echo()).fill_doc(CID, ft.split_windows(st, CID), ft.SCHEMA_FIELDS, DESCS, **spec.l4_kwargs())
@@ -89,7 +94,7 @@ def test_v3_fill_doc_harvests_the_unplanned_slot_and_v2_does_not():
 
 def test_v2_output_is_identical_to_the_pre_v3_explicit_call():
     """v2 through the spec == the explicit pre-AGG-1.16 call (no harvest keyword, canonical.v2 + attributable guard)."""
-    from tests.unit.test_aggregation_pipeline import CID, DESCS, _two_chunk_store
+    from tests.support.aggregation_helpers import CID, DESCS, _two_chunk_store
     _out, _c, via_spec, st_a = _run(pl.PIPELINE_V2)
     st_b = _two_chunk_store()
     ft.TypedBackfill(st_b, _Echo()).fill_doc(CID, ft.split_windows(st_b, CID), ft.SCHEMA_FIELDS, DESCS)
@@ -100,7 +105,6 @@ def test_v2_output_is_identical_to_the_pre_v3_explicit_call():
 
 
 def test_v3_canonical_applies_the_long_term_debt_label_guard_through_the_spec():
-    st = CorpusStore()
     rows = [{"corpus_id": "c", "fact_id": fid, "doc_hash": "h", "doc_id": "AMD", "entity": "AMD", "period": "FY2022",
              "field": "long_term_debt", "value": v, "unit": "USD_millions", "quote": q, "page": 1, "confidence": "high",
              "extractor": "l4_llm.v1", "audit_status": "unaudited"}

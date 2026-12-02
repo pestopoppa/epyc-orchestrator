@@ -101,7 +101,7 @@ def test_v1_v2_v3_kwargs_and_records_are_unchanged():
 def test_v4_fill_doc_runs_the_rounded_rule_and_v3_does_not():
     import json  # noqa: PLC0415
 
-    from tests.unit.test_aggregation_pipeline import CID, DESCS, _two_chunk_store  # noqa: PLC0415
+    from tests.support.aggregation_helpers import CID, DESCS, _two_chunk_store  # noqa: PLC0415
 
     class _Echo:
         def complete(self, prompt, *, grammar, n_predict, cache_prompt, id_slot):

@@ -352,7 +352,7 @@ class TestControlTokenNeutralisationAndLint:
             assert sys_ctx.count("<<<END_UNTRUSTED_DATA>>>") == 2  # notice + outer closing fence
 
     def test_boundary_laundering_lint_clean_on_scaffold_composite(self):
-        from tests.unit.test_boundary_laundering_lint import analyze_source
+        from tests.support.boundary_lint_helpers import analyze_source
 
         module_path = (
             Path(__file__).resolve().parents[2]

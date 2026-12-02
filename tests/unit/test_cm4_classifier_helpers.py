@@ -19,7 +19,6 @@ from src.repl_environment.classifier_helpers import (
 from src.routing.uncertainty_escalation import compute_uncertainty
 from src.security.control_tokens import has_control_tokens
 
-
 # ---------------------------------------------------------------------------
 # build_cm4_repl_namespace gating & zero-surface default
 # ---------------------------------------------------------------------------
@@ -286,6 +285,7 @@ def test_score_routing_candidates_custom_scorer_cannot_mutate_inputs():
 
 def test_score_uncertainty_aligns_with_ure1_contract(tmp_path, monkeypatch):
     import math
+
     import src.routing.uncertainty_escalation as ue
 
     shadow_path = tmp_path / "should_not_exist.jsonl"
@@ -348,7 +348,7 @@ def test_score_uncertainty_input_variants_and_validation():
 
 
 def test_classifier_helpers_clean_under_boundary_laundering_lint():
-    from tests.unit.test_boundary_laundering_lint import analyze_source
+    from tests.support.boundary_lint_helpers import analyze_source
 
     src_path = Path(__file__).resolve().parents[2] / "src" / "repl_environment" / "classifier_helpers.py"
     source = src_path.read_text(encoding="utf-8")
