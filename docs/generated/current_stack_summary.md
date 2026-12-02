@@ -9,9 +9,9 @@ uv run python scripts/registry/stack_change_pipeline.py update
 Source: `orchestration/derived/stack_priors.yaml`
 
 Source fingerprints:
-- orchestration/derived/stack_priors.yaml: `cbf5fe85474f6485cb5bbf9da3eeead08a5c9d53d33d12173104eb9773f0d1a5`
-- orchestration/model_registry.yaml: `69bd1e7fc43cde8e7e6fbfc1b9f0a7fdbf41e48b64b2e10fd77f7a99576ac0d0`
-- orchestration/model_descriptors.yaml: `f66bb59823e83fc9cfe4bea7010025d488efc54c95b52220f43fb22605313ac8`
+- orchestration/derived/stack_priors.yaml: `aa3b83c66a8475dd83c41df25277ed7b36247a8319b2f8ae4de3fce52534953e`
+- orchestration/model_registry.yaml: `25b08ccace400d0468230dda0c38837b34d3a182abe9924750026bd60371b7d6`
+- orchestration/model_descriptors.yaml: `ed0aab3ab945e9fe01503b29e345327995ce91641e9a23f6f0bfa28e86dc6268`
 
 | Role | Port | Model | Tier | Acceleration | Requirements | Throughput | Description |
 |---|---:|---|---|---|---|---:|---|
