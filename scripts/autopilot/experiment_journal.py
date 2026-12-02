@@ -2344,6 +2344,7 @@ class ExperimentJournal:
         known_action_types: list[str],
         last_n: int = 30,
         n_sample: int = 3,
+        seed: int | None = None,
     ) -> list[str]:
         """Sample n_sample action types that are under-represented in recent history.
 
@@ -2355,7 +2356,7 @@ class ExperimentJournal:
         import random
         dist = self.action_distribution(last_n=last_n)
         tail = [t for t in known_action_types if dist.get(t, 0) <= 1]
-        random.shuffle(tail)
+        random.Random(seed).shuffle(tail)
         return tail[:n_sample]
 
     def insights_structured_text(

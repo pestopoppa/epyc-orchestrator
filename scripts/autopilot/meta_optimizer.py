@@ -145,14 +145,14 @@ class MetaOptimizer:
 
         return self.budget
 
-    def select_species(self, budget: SpeciesBudget | None = None) -> str:
+    def select_species(self, budget: SpeciesBudget | None = None, seed: int | None = None) -> str:
         """Select next species based on budget weights (weighted random)."""
         import random
 
         b = budget or self.budget
         species = list(b.as_dict().keys())
         weights = list(b.as_dict().values())
-        return random.choices(species, weights=weights, k=1)[0]
+        return random.Random(seed).choices(species, weights=weights, k=1)[0]
 
     def summary(self) -> dict[str, Any]:
         return {

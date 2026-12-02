@@ -22,6 +22,8 @@ Context types:
 import random
 from typing import Optional
 
+_RNG = random.Random()
+
 
 # Constants for token estimation (conservative - 1 token ~ 4 chars)
 CHARS_PER_TOKEN = 4
@@ -62,14 +64,14 @@ TECH_DOC_TOPICS = [
 
 def generate_tech_doc_section() -> str:
     """Generate a technical documentation section."""
-    topic, subtopics = random.choice(TECH_DOC_TOPICS)
+    topic, subtopics = _RNG.choice(TECH_DOC_TOPICS)
     lines = [f"## {topic}\n"]
 
     for subtopic in subtopics:
         lines.append(f"### {subtopic.title()}\n")
         # Generate 3-5 paragraphs per subtopic
-        for _ in range(random.randint(3, 5)):
-            words = random.randint(40, 80)
+        for _ in range(_RNG.randint(3, 5)):
+            words = _RNG.randint(40, 80)
             lines.append(_generate_tech_paragraph(subtopic, words))
         lines.append("")
 
@@ -94,9 +96,9 @@ def _generate_tech_paragraph(topic: str, word_count: int) -> str:
         "Integration testing confirms", "Documentation specifies",
     ]
 
-    result = random.choice(templates)
+    result = _RNG.choice(templates)
     while len(result.split()) < word_count:
-        result += f"{random.choice(filler_words)} {_random_tech_phrase()}. "
+        result += f"{_RNG.choice(filler_words)} {_random_tech_phrase()}. "
 
     return result
 
@@ -106,7 +108,7 @@ def _random_tech_phrase() -> str:
     subjects = ["the service", "each instance", "the controller", "every request", "the handler"]
     verbs = ["processes", "validates", "transforms", "routes", "logs"]
     objects = ["incoming data", "configuration options", "user credentials", "API responses", "system events"]
-    return f"{random.choice(subjects)} {random.choice(verbs)} {random.choice(objects)}"
+    return f"{_RNG.choice(subjects)} {_RNG.choice(verbs)} {_RNG.choice(objects)}"
 
 
 # ============== MEETING NOTES ==============
@@ -126,33 +128,33 @@ NAMES = ["Alice", "Bob", "Carol", "David", "Eve", "Frank", "Grace", "Henry", "Ir
 
 def generate_meeting_notes_section() -> str:
     """Generate meeting notes section with decisions and action items."""
-    topic = random.choice(MEETING_TOPICS)
-    attendees = random.sample(NAMES, random.randint(4, 7))
+    topic = _RNG.choice(MEETING_TOPICS)
+    attendees = _RNG.sample(NAMES, _RNG.randint(4, 7))
 
     lines = [
         f"## Meeting: {topic}",
         f"Attendees: {', '.join(attendees)}",
-        f"Date: 2024-{random.randint(1,12):02d}-{random.randint(1,28):02d}",
+        f"Date: 2024-{_RNG.randint(1,12):02d}-{_RNG.randint(1,28):02d}",
         "",
         "### Discussion Points",
         ""
     ]
 
     # Generate discussion items
-    for i in range(random.randint(3, 6)):
+    for i in range(_RNG.randint(3, 6)):
         lines.append(f"{i+1}. {_generate_discussion_point()}")
         lines.append("")
 
     # Decisions made
     lines.append("### Decisions Made")
-    for i in range(random.randint(2, 4)):
+    for i in range(_RNG.randint(2, 4)):
         lines.append(f"- **Decision {i+1}:** {_generate_decision()}")
     lines.append("")
 
     # Action items
     lines.append("### Action Items")
-    for _ in range(random.randint(3, 5)):
-        assignee = random.choice(attendees)
+    for _ in range(_RNG.randint(3, 5)):
+        assignee = _RNG.choice(attendees)
         lines.append(f"- [ ] {_generate_action_item()} - Assigned to: {assignee}")
 
     return "\n".join(lines)
@@ -167,7 +169,7 @@ def _generate_discussion_point() -> str:
         "Examined security audit findings and remediation steps",
         "Considered resource allocation for the upcoming quarter",
     ]
-    return random.choice(topics) + ". " + _random_tech_phrase().capitalize() + "."
+    return _RNG.choice(topics) + ". " + _random_tech_phrase().capitalize() + "."
 
 
 def _generate_decision() -> str:
@@ -179,7 +181,7 @@ def _generate_decision() -> str:
         "Schedule a follow-up meeting to review progress",
         "Implement the suggested security improvements",
     ]
-    return random.choice(decisions)
+    return _RNG.choice(decisions)
 
 
 def _generate_action_item() -> str:
@@ -193,7 +195,7 @@ def _generate_action_item() -> str:
         "Coordinate with DevOps on infrastructure changes",
         "Review and approve pending pull requests",
     ]
-    return random.choice(items)
+    return _RNG.choice(items)
 
 
 # ============== CODE FILES ==============
@@ -206,7 +208,7 @@ def generate_code_file_section() -> str:
         ("config", ".json", _generate_json_config),
     ]
 
-    lang, ext, generator = random.choice(file_types)
+    lang, ext, generator = _RNG.choice(file_types)
     filename = f"{_random_module_name()}{ext}"
     code = generator()
 
@@ -216,7 +218,7 @@ def generate_code_file_section() -> str:
 def _random_module_name() -> str:
     prefixes = ["data", "user", "api", "auth", "cache", "db", "util", "core", "service"]
     suffixes = ["handler", "manager", "processor", "controller", "helper", "utils", "service"]
-    return f"{random.choice(prefixes)}_{random.choice(suffixes)}"
+    return f"{_RNG.choice(prefixes)}_{_RNG.choice(suffixes)}"
 
 
 def _generate_python_code() -> str:
@@ -224,7 +226,7 @@ def _generate_python_code() -> str:
     class_name = ''.join(word.title() for word in _random_module_name().split('_'))
 
     code = f'''"""
-{class_name} module for handling {random.choice(['data processing', 'API requests', 'user management', 'cache operations'])}.
+{class_name} module for handling {_RNG.choice(['data processing', 'API requests', 'user management', 'cache operations'])}.
 """
 
 import logging
@@ -234,7 +236,7 @@ logger = logging.getLogger(__name__)
 
 
 class {class_name}:
-    """Handles {random.choice(['incoming requests', 'data transformations', 'user operations', 'cache management'])}."""
+    """Handles {_RNG.choice(['incoming requests', 'data transformations', 'user operations', 'cache management'])}."""
 
     def __init__(self, config: Dict):
         self.config = config
@@ -280,7 +282,7 @@ def _generate_javascript_code() -> str:
 
     code = f'''/**
  * {module_name} module
- * Handles {random.choice(['API communication', 'state management', 'data validation', 'UI updates'])}
+ * Handles {_RNG.choice(['API communication', 'state management', 'data validation', 'UI updates'])}
  */
 
 const {{ EventEmitter }} = require('events');
@@ -337,23 +339,23 @@ def _generate_json_config() -> str:
     """Generate JSON configuration."""
     config = {
         "version": "1.0.0",
-        "environment": random.choice(["development", "staging", "production"]),
+        "environment": _RNG.choice(["development", "staging", "production"]),
         "server": {
             "host": "0.0.0.0",
-            "port": random.randint(3000, 9000),
-            "timeout": random.randint(30, 120),
+            "port": _RNG.randint(3000, 9000),
+            "timeout": _RNG.randint(30, 120),
         },
         "database": {
             "host": "db.internal",
             "port": 5432,
-            "pool_size": random.randint(5, 20),
+            "pool_size": _RNG.randint(5, 20),
         },
         "cache": {
             "enabled": True,
-            "ttl": random.randint(300, 3600),
+            "ttl": _RNG.randint(300, 3600),
         },
         "logging": {
-            "level": random.choice(["debug", "info", "warn"]),
+            "level": _RNG.choice(["debug", "info", "warn"]),
             "format": "json",
         },
     }
@@ -372,16 +374,16 @@ def generate_server_log_section() -> str:
     lines = []
 
     # Generate a batch of logs for a time period
-    base_hour = random.randint(0, 23)
-    base_minute = random.randint(0, 50)
+    base_hour = _RNG.randint(0, 23)
+    base_minute = _RNG.randint(0, 50)
 
-    for i in range(random.randint(30, 50)):
+    for i in range(_RNG.randint(30, 50)):
         minute = base_minute + (i // 10)
-        second = random.randint(0, 59)
+        second = _RNG.randint(0, 59)
         timestamp = f"2024-03-15 {base_hour:02d}:{minute:02d}:{second:02d}"
 
-        level = random.choices(LOG_LEVELS, weights=[10, 60, 20, 10])[0]
-        service = random.choice(LOG_SERVICES)
+        level = _RNG.choices(LOG_LEVELS, weights=[10, 60, 20, 10])[0]
+        service = _RNG.choice(LOG_SERVICES)
         message = _generate_log_message(level)
 
         lines.append(f"[{timestamp}] {level:5} [{service}] {message}")
@@ -393,43 +395,43 @@ def _generate_log_message(level: str) -> str:
     """Generate a log message appropriate for the level."""
     if level == "DEBUG":
         messages = [
-            "Processing request batch #{}".format(random.randint(1000, 9999)),
-            "Cache lookup for key: user_{}".format(random.randint(100, 999)),
-            "Query execution time: {}ms".format(random.randint(1, 50)),
-            "Connection pool status: {}/20 active".format(random.randint(1, 20)),
+            "Processing request batch #{}".format(_RNG.randint(1000, 9999)),
+            "Cache lookup for key: user_{}".format(_RNG.randint(100, 999)),
+            "Query execution time: {}ms".format(_RNG.randint(1, 50)),
+            "Connection pool status: {}/20 active".format(_RNG.randint(1, 20)),
         ]
     elif level == "INFO":
         messages = [
             "Request completed successfully (200 OK)",
-            "User authenticated: user_{}".format(random.randint(100, 999)),
+            "User authenticated: user_{}".format(_RNG.randint(100, 999)),
             "Scheduled job completed: daily_cleanup",
-            "New connection established from 10.0.{}.{}".format(random.randint(0, 255), random.randint(0, 255)),
+            "New connection established from 10.0.{}.{}".format(_RNG.randint(0, 255), _RNG.randint(0, 255)),
             "Configuration reloaded",
         ]
     elif level == "WARN":
         messages = [
-            "High memory usage detected: {}%".format(random.randint(75, 95)),
-            "Slow query detected ({}ms)".format(random.randint(500, 2000)),
-            "Rate limit approaching for client_{}".format(random.randint(100, 999)),
-            "Retry attempt {} for external API call".format(random.randint(1, 3)),
+            "High memory usage detected: {}%".format(_RNG.randint(75, 95)),
+            "Slow query detected ({}ms)".format(_RNG.randint(500, 2000)),
+            "Rate limit approaching for client_{}".format(_RNG.randint(100, 999)),
+            "Retry attempt {} for external API call".format(_RNG.randint(1, 3)),
         ]
     else:  # ERROR
         messages = [
             "Connection refused to database",
-            "Authentication failed for user_{}".format(random.randint(100, 999)),
+            "Authentication failed for user_{}".format(_RNG.randint(100, 999)),
             "Request timeout after 30s",
             "Invalid JSON payload received",
             "Service unavailable: external-api",
         ]
 
-    return random.choice(messages)
+    return _RNG.choice(messages)
 
 
 # ============== LEGAL DOCUMENT ==============
 
 def generate_legal_doc_section() -> str:
     """Generate legal/contract style content."""
-    section_num = random.randint(1, 20)
+    section_num = _RNG.randint(1, 20)
 
     lines = [
         f"## Section {section_num}: {_random_legal_title()}",
@@ -437,12 +439,12 @@ def generate_legal_doc_section() -> str:
     ]
 
     # Add subsections
-    for i in range(random.randint(3, 6)):
+    for i in range(_RNG.randint(3, 6)):
         lines.append(f"### {section_num}.{i+1} {_random_legal_subtitle()}")
         lines.append("")
 
         # Legal paragraphs
-        for _ in range(random.randint(2, 4)):
+        for _ in range(_RNG.randint(2, 4)):
             lines.append(_generate_legal_paragraph())
             lines.append("")
 
@@ -462,7 +464,7 @@ def _random_legal_title() -> str:
         "Assignment and Transfer",
         "Compliance Requirements",
     ]
-    return random.choice(titles)
+    return _RNG.choice(titles)
 
 
 def _random_legal_subtitle() -> str:
@@ -474,7 +476,7 @@ def _random_legal_subtitle() -> str:
         "Remedies Available",
         "Survival of Obligations",
     ]
-    return random.choice(subtitles)
+    return _RNG.choice(subtitles)
 
 
 def _generate_legal_paragraph() -> str:
@@ -497,21 +499,21 @@ def _generate_legal_paragraph() -> str:
 
     # Add some monetary amounts and dates
     amounts = [
-        f"${random.randint(1, 100) * 10000:,}",
-        f"${random.randint(1, 50) * 100000:,}",
+        f"${_RNG.randint(1, 100) * 10000:,}",
+        f"${_RNG.randint(1, 50) * 100000:,}",
     ]
     dates = [
-        f"January {random.randint(1, 28)}, 2024",
-        f"March {random.randint(1, 31)}, 2024",
-        f"the {random.randint(1, 30)}th day of {random.choice(['April', 'May', 'June'])}, 2024",
+        f"January {_RNG.randint(1, 28)}, 2024",
+        f"March {_RNG.randint(1, 31)}, 2024",
+        f"the {_RNG.randint(1, 30)}th day of {_RNG.choice(['April', 'May', 'June'])}, 2024",
     ]
 
-    para = f"{random.choice(templates)} {random.choice(continuations)} "
+    para = f"{_RNG.choice(templates)} {_RNG.choice(continuations)} "
 
-    if random.random() > 0.5:
-        para += f"The total liability shall not exceed {random.choice(amounts)}. "
-    if random.random() > 0.5:
-        para += f"This provision shall become effective as of {random.choice(dates)}. "
+    if _RNG.random() > 0.5:
+        para += f"The total liability shall not exceed {_RNG.choice(amounts)}. "
+    if _RNG.random() > 0.5:
+        para += f"This provision shall become effective as of {_RNG.choice(dates)}. "
 
     return para
 
@@ -526,7 +528,7 @@ def generate_business_doc_section() -> str:
         ("Competitor Assessment", _generate_competitor_assessment),
     ]
 
-    title, generator = random.choice(doc_types)
+    title, generator = _RNG.choice(doc_types)
     return f"## {title}\n\n{generator()}"
 
 
@@ -535,16 +537,16 @@ def _generate_quarterly_report() -> str:
     lines = []
 
     lines.append("### Executive Summary\n")
-    lines.append(f"Revenue for the quarter reached ${random.randint(10, 100)}M, "
-                 f"representing a {random.randint(-10, 30)}% change from the previous period. "
-                 f"Operating margin improved to {random.randint(10, 40)}%.\n")
+    lines.append(f"Revenue for the quarter reached ${_RNG.randint(10, 100)}M, "
+                 f"representing a {_RNG.randint(-10, 30)}% change from the previous period. "
+                 f"Operating margin improved to {_RNG.randint(10, 40)}%.\n")
 
     lines.append("### Key Metrics\n")
-    lines.append(f"- Total Revenue: ${random.randint(10, 100)}M")
-    lines.append(f"- Gross Profit: ${random.randint(5, 50)}M")
-    lines.append(f"- Operating Expenses: ${random.randint(3, 20)}M")
-    lines.append(f"- Net Income: ${random.randint(1, 30)}M")
-    lines.append(f"- Customer Count: {random.randint(1000, 50000):,}\n")
+    lines.append(f"- Total Revenue: ${_RNG.randint(10, 100)}M")
+    lines.append(f"- Gross Profit: ${_RNG.randint(5, 50)}M")
+    lines.append(f"- Operating Expenses: ${_RNG.randint(3, 20)}M")
+    lines.append(f"- Net Income: ${_RNG.randint(1, 30)}M")
+    lines.append(f"- Customer Count: {_RNG.randint(1000, 50000):,}\n")
 
     lines.append("### Analysis\n")
     lines.append(_generate_business_paragraph())
@@ -557,8 +559,8 @@ def _generate_market_analysis() -> str:
     lines = []
 
     lines.append("### Market Overview\n")
-    lines.append(f"The total addressable market is estimated at ${random.randint(1, 100)}B, "
-                 f"with a projected CAGR of {random.randint(5, 25)}% over the next five years.\n")
+    lines.append(f"The total addressable market is estimated at ${_RNG.randint(1, 100)}B, "
+                 f"with a projected CAGR of {_RNG.randint(5, 25)}% over the next five years.\n")
 
     lines.append("### Key Trends\n")
     trends = [
@@ -568,7 +570,7 @@ def _generate_market_analysis() -> str:
         "AI/ML adoption growth",
         "Cybersecurity priority increase",
     ]
-    for trend in random.sample(trends, 3):
+    for trend in _RNG.sample(trends, 3):
         lines.append(f"- {trend}")
     lines.append("")
 
@@ -586,11 +588,11 @@ def _generate_competitor_assessment() -> str:
 
     lines.append("### Competitive Landscape\n")
 
-    for comp in random.sample(competitors, 3):
+    for comp in _RNG.sample(competitors, 3):
         lines.append(f"#### {comp}")
-        lines.append(f"- Market share: {random.randint(5, 30)}%")
-        lines.append(f"- Key strength: {random.choice(['Enterprise focus', 'Product innovation', 'Price leadership', 'Customer service'])}")
-        lines.append(f"- Weakness: {random.choice(['Limited scalability', 'Legacy technology', 'Regional focus', 'High costs'])}")
+        lines.append(f"- Market share: {_RNG.randint(5, 30)}%")
+        lines.append(f"- Key strength: {_RNG.choice(['Enterprise focus', 'Product innovation', 'Price leadership', 'Customer service'])}")
+        lines.append(f"- Weakness: {_RNG.choice(['Limited scalability', 'Legacy technology', 'Regional focus', 'High costs'])}")
         lines.append("")
 
     return "\n".join(lines)
@@ -612,7 +614,7 @@ def _generate_business_paragraph() -> str:
         "enabling sustained competitive advantage.",
     ]
 
-    return f"{random.choice(openings)}, {random.choice(continuations)}"
+    return f"{_RNG.choice(openings)}, {_RNG.choice(continuations)}"
 
 
 # ============== MAIN CONTEXT GENERATOR ==============

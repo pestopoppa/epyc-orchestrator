@@ -648,6 +648,7 @@ def judge_pair(
     task_prompt: str,
     baseline_output: str,
     corpus_output: str,
+    seed: int | None = None,
 ) -> JudgeResult | None:
     """Use Claude to judge output quality. Randomizes A/B assignment."""
     import random
@@ -657,7 +658,7 @@ def judge_pair(
     from src.structured_output.repair import fish_json
 
     # Randomize which is A vs B to avoid position bias
-    corpus_is_a = random.random() < 0.5
+    corpus_is_a = random.Random(seed).random() < 0.5
 
     if corpus_is_a:
         output_a, output_b = corpus_output, baseline_output

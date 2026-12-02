@@ -541,7 +541,8 @@ def run_batch_3way(
                             retry_questions.append((fpi, "generalize"))
 
                         # 3. REGRESS: up to 2 previously-passing per affected suite
-                        import random as _retry_rng
+                        import random
+                        _retry_rng = random.Random(f"retry:{debugger.batch_count}:{sorted(affected_suites)}")
                         for rs in affected_suites:
                             candidates = passing_by_suite.get(rs, [])
                             regress_sample = _retry_rng.sample(

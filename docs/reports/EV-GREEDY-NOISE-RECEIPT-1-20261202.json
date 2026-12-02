@@ -1,0 +1,512 @@
+{
+  "cross_device_floor_policy": {
+    "cross_device_floor_pct": [
+      3.8,
+      5.0
+    ],
+    "policy": "MI210-vs-EPYC comparisons MUST NOT be judged against a single-device A/A floor; require an explicit cross-device floor or paired cross-device control.",
+    "required_provenance_fields": [
+      "device",
+      "concurrency",
+      "request_order_seed",
+      "cache_state",
+      "same_device_aa_flip_rate_floor",
+      "same_device_aa_n"
+    ],
+    "same_device_aa_floor_pct": [
+      0.0,
+      0.013
+    ],
+    "source": "arXiv:2612.01085v1 Study B"
+  },
+  "evidence": "EV-GREEDY-NOISE-RECEIPT-1",
+  "fully_compliant": 0,
+  "missing_field_counts": {
+    "cache_state": 39,
+    "concurrency": 39,
+    "device": 38,
+    "request_order_seed": 39,
+    "same_device_aa_flip_rate_floor": 39,
+    "same_device_aa_n": 39
+  },
+  "receipt_summaries": [
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "C27-R5-CPU24T-TBO-ABBA-INK2-GRAM-NODE1.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "KVQ-ROT-KLD-1-27B-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "KVQ-ROT-KLD-1-A3B-CPU24T-NODE1.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "KVQ-ROT-KLD-1-MARGIN-AND-G3-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "NARIQ-KLD-MASK-1.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "POST1129-IQK-FA-A3B-AND-KLD-NODE1.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE10-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE11-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE12-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE13-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE14-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE15-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE16-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE17-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE18-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE19-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE20-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE21-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE22-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE23-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S1-WAVE24-GPU-BW-ABBA-MI210.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-DS41-WAVE7B-ABBA-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE10-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE11-DS41-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE11-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE11-Q38FN-MTP-D5-D32K-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE11-Q38FN-MTP-D5-D64K-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE12-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE13-DS41-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE13-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE14-DS41-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE14-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE7B-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE8-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE9-DS41-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "S2-WAVE9-Q38FN-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "WAVE5-CPU35G-QUANTS-ABBA-24T-NODE1.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "WAVE6-CPU35G-QUANTS-ABBA-48T-NODES23.json",
+      "valid": false
+    },
+    {
+      "missing_fields": [
+        "device",
+        "concurrency",
+        "request_order_seed",
+        "cache_state",
+        "same_device_aa_flip_rate_floor",
+        "same_device_aa_n"
+      ],
+      "receipt": "WAVE6-MMID-UB-CEIL2-PERF-ABBA-MI210.json",
+      "valid": false
+    }
+  ],
+  "receipt_summaries_truncated": false,
+  "research_receipts_dir": "/mnt/raid0/llm/epyc-inference-research/data/c26-campaign-20261130",
+  "scorer_global_rng_clean": true,
+  "scorer_global_rng_violations": [],
+  "scorer_paths_scanned": [
+    "/mnt/raid0/llm/epyc-orchestrator/src/autopilot_core",
+    "/mnt/raid0/llm/epyc-orchestrator/scripts/benchmark",
+    "/mnt/raid0/llm/epyc-orchestrator/scripts/autopilot/experiment_journal.py",
+    "/mnt/raid0/llm/epyc-orchestrator/scripts/autopilot/meta_optimizer.py"
+  ],
+  "total_receipts_audited": 39
+}
