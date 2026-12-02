@@ -252,3 +252,15 @@ def test_all_eras_without_registry_shows_unscaled_with_warning(tmp_path, monkeyp
     pts = {e["trial_id"]: e for lst in ([d["frontier"], d["dominated"]]) for e in lst}
     assert set(pts) == {1, 2, 3, 4}
     assert pts[1]["objectives"][1] == 80.0 and not pts[1]["speed_deinflated"]
+
+
+def test_era_regions_fail_closed_on_malformed_timestamps(tmp_path, monkeypatch):
+    for key in ("from", "until"):
+        text = "eras:\n  - id: Ebad\n    scope: autopilot_speed\n"
+        if key == "until":
+            text += '    from: "2026-06-01T00:00:00Z"\n'
+        text += f'    {key}: "not-a-date"\n'
+        _eras_file(tmp_path, monkeypatch, text)
+        regions, err = dash._autopilot_era_regions()
+        assert regions == []
+        assert err and f"autopilot_speed {key} timestamp" in err

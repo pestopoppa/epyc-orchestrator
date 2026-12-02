@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -135,7 +136,7 @@ def _era_ref(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_scoped_era_rows(
-    scope: str,
+    scope: str | Iterable[str],
     base: dict[str, Any],
     target: Path,
     now: datetime | date | float | int | None,
@@ -173,10 +174,12 @@ def load_scoped_era_rows(
     except ValueError as exc:
         return {**base, "status": "invalid_now", "reason": str(exc)}
 
+    scopes = {scope} if isinstance(scope, str) else set(scope)
     rows: list[dict[str, Any]] = []
     for row in data["eras"]:
-        if not isinstance(row, dict) or str(row.get("scope", "")).strip() != scope:
+        if not isinstance(row, dict) or str(row.get("scope", "")).strip() not in scopes:
             continue
+        row_scope = str(row.get("scope", "")).strip()
         for key in ("from", "until"):
             if _has_boundary(row.get(key)) and _parse_epoch(row.get(key)) is None:
                 return {
@@ -184,7 +187,7 @@ def load_scoped_era_rows(
                     "status": "invalid_registry",
                     "reason": (
                         "instrument-era registry has an invalid "
-                        f"{scope} {key} timestamp "
+                        f"{row_scope} {key} timestamp "
                         f"on era {row.get('id', '<unknown>')!r}"
                     ),
                 }

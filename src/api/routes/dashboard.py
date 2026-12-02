@@ -35,7 +35,6 @@ from typing import Any, Iterable, Literal
 from urllib.parse import quote
 
 import httpx
-import yaml
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
@@ -118,6 +117,7 @@ from src.autopilot_core.journal_reconstruction import (
 from src.autopilot_core.instrument_era_guard import (
     _parse_epoch as core_parse_era_epoch,
     instrument_eras_path,
+    load_scoped_era_rows,
 )
 from src.autopilot_core.learning_exclusions import (
     WITHIN_NOISE_EXCLUSIONS,
@@ -4103,18 +4103,14 @@ def _autopilot_era_regions() -> tuple[list[dict[str, Any]], str | None]:
     (regions, error); on any registry problem the regions are empty and the
     error string is surfaced to the client instead of guessing boundaries.
     """
-    try:
-        data = yaml.safe_load(instrument_eras_path().read_text())
-    except Exception as exc:
-        return [], f"instrument-era registry unavailable: {exc}"
-    if not isinstance(data, dict) or not isinstance(data.get("eras"), list):
-        return [], "instrument-era registry must contain an eras list"
+    loaded = load_scoped_era_rows(_PARETO_ERA_SCOPES, {}, instrument_eras_path(), now=None)
+    if isinstance(loaded, dict):
+        return [], str(loaded.get("reason", "instrument-era registry unavailable"))
+    scoped_rows, _ = loaded
 
     boundaries: dict[float, list[str]] = {}
-    for row in data["eras"]:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("scope", "")).strip() not in _PARETO_ERA_SCOPES:
+    for row in scoped_rows:
+        if row.get("from") is None:
             continue
         from_ts = core_parse_era_epoch(row.get("from"))
         if from_ts is None:

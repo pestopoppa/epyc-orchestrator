@@ -142,3 +142,46 @@ def test_resolves_against_the_live_shipped_registry() -> None:
     assert guard["ok"] is True
     assert guard["era_id"] == "E7-eval-instrument"
     assert guard["boundary_epoch"] == _E7_EPOCH
+
+
+_MULTI_BODY = """
+eras:
+  - id: A
+    from: "2026-06-01T00:00:00Z"
+    scope: autopilot_speed
+  - id: B
+    from: "2026-06-02T00:00:00Z"
+    scope: autopilot_quality
+  - id: C
+    from: "2026-06-03T00:00:00Z"
+    scope: other
+"""
+
+
+def test_load_scoped_era_rows_accepts_multiple_scopes(tmp_path: Path) -> None:
+    from src.autopilot_core.instrument_era_guard import load_scoped_era_rows
+
+    path = _registry(tmp_path, _MULTI_BODY)
+    for scopes in (
+        {"autopilot_speed", "autopilot_quality"},
+        ("autopilot_speed", "autopilot_quality"),
+    ):
+        rows, _ = load_scoped_era_rows(scopes, {}, path, now=_AFTER)
+        assert [r["id"] for r in rows] == ["A", "B"]
+    rows, _ = load_scoped_era_rows("other", {}, path, now=_AFTER)
+    assert [r["id"] for r in rows] == ["C"]
+
+
+def test_load_scoped_era_rows_multi_scope_fails_closed_on_bad_timestamp(tmp_path: Path) -> None:
+    from src.autopilot_core.instrument_era_guard import load_scoped_era_rows
+
+    scopes = {"autopilot_speed", "autopilot_quality"}
+    bad_from = _MULTI_BODY.replace('"2026-06-02T00:00:00Z"', '"garbage"')
+    bad_until = _MULTI_BODY.replace(
+        "    scope: autopilot_quality", '    scope: autopilot_quality\n    until: "garbage"'
+    )
+    for key, body in (("from", bad_from), ("until", bad_until)):
+        res = load_scoped_era_rows(scopes, {}, _registry(tmp_path, body), now=_AFTER)
+        assert isinstance(res, dict)
+        assert res["status"] == "invalid_registry"
+        assert f"autopilot_quality {key} timestamp" in res["reason"]
