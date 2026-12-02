@@ -12,20 +12,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.unit.test_reembed_stores_eg2 import (  # noqa: F401 - fixtures + helpers
+from tests.support import reembed_eg2_helpers as _eg2h
+from tests.support.reembed_eg2_helpers import (
     DOC,
-    FakeEG2,
-    Layout,
     apply_args,
     cli,
-    eg2,
-    layout,
     make_sessions,
-    require_faiss,
-    template,
     tool,
     tree_hash,
 )
+
+eg2 = _eg2h.eg2
+layout = _eg2h.layout
+require_faiss = _eg2h.require_faiss
+template = _eg2h.template
 
 PIN = "68bae29d62fb8c7d23e98d21fd4662753ddd636e6b62b8a70dfe059a9844f216"
 
@@ -136,9 +136,8 @@ def test_b2_strategy_dir_is_its_own_unit_and_migrates_with_the_same_marker(tmp_p
     assert any(t.endswith("description 0 about caching insight 0: prefer X") for t in sent)  # derived title
     assert (tmp_path / "strategies.pre-eg2-b2" / "strategy_embeddings.faiss").exists()
     # the real consumer: marked 256 refuses a default (1024) StrategyStore config
-    from src.embedding_dims import StoreDimensionMismatch
-
     from orchestration.repl_memory.strategy_store import StrategyStore
+    from src.embedding_dims import StoreDimensionMismatch
 
     with pytest.raises(StoreDimensionMismatch):
         StrategyStore(path=live, embedding_dim=1024)

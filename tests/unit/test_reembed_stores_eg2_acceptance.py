@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 import json
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
 
-from tests.unit.test_reembed_stores_eg2 import (
-    FakeEG2,
-    apply_args,
-    cli,
-    eg2 as eg2,
-    layout as layout,
-    require_faiss as require_faiss,
-    template as template,
-    tool,
-)
+from tests.support import reembed_eg2_helpers as _eg2h
+from tests.support.reembed_eg2_helpers import FakeEG2, apply_args, cli, tool
+
+eg2 = _eg2h.eg2
+layout = _eg2h.layout
+require_faiss = _eg2h.require_faiss
+template = _eg2h.template
 
 
 @pytest.mark.parametrize("indices", [[0, 0], [1, 2], [0, None], [True, 0], [0, "1"]])

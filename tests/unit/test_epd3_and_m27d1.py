@@ -292,7 +292,7 @@ class TestReembedStoresEg2SingleConvention:
         self, tmp_path, capsys, monkeypatch
     ):
         pytest.importorskip("faiss")
-        from tests.unit.test_reembed_stores_eg2 import (
+        from tests.support.reembed_eg2_helpers import (
             DOC,
             FakeEG2,
             apply_args,
