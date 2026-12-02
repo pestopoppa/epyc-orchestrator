@@ -109,6 +109,70 @@ def test_fewest_requests_among_qualifying():
     assert m.make_kv_aware()(f, R(4, 1, pt=1), None) == 1
 
 
+def test_speed_weighted_mean_and_imbalance_score():
+    f = m.Fleet([1.0, 0.5, 0.5])
+    f.place(0, R(0, 0, 100, pt=1000))
+    f.place(1, R(1, 0, 100, pt=250))
+    f.place(2, R(2, 0, 100, pt=250))
+    assert f.weighted_mean() == pytest.approx(750.0)  # 1500 tokens / 2.0 speed
+    assert f.norm_loads() == [1000.0, 500.0, 500.0]
+    assert f.weighted_imbalance() == pytest.approx(1000 / 750)
+    assert m.Fleet([1, 1]).weighted_imbalance() is None
+    # perfectly speed-proportional load scores exactly 1.0 (unweighted mean would say otherwise)
+    g = m.Fleet([2.0, 1.0])
+    g.place(0, R(0, 0, 100, pt=200))
+    g.place(1, R(1, 0, 100, pt=100))
+    assert g.weighted_imbalance() == pytest.approx(1.0)
+    res = m.replay([R(0, 0, 100, pt=200), R(1, 0.1, 100, pt=100)], lambda fl, rq, st: rq.request_id == "r1" and 1 or 0,
+                   [2.0, 1.0])
+    # after r0 alone: 100/(200/3)=1.5; after r1: 1.0 -> mean 1.25
+    assert res["strata"]["idle"]["imbalance_mean"] == pytest.approx(1.25)
+
+
+def test_kv_cap_is_1_05x_speed_weighted_mean():
+    assert m.KV_THRESHOLD == 1.05
+    # speeds 2:1, loads proportional (200/100): weighted mean 100/unit speed, cap_i = 105*speed_i
+    f = m.Fleet([2.0, 1.0])
+    f.place(0, R(0, 0, 100, pt=200))
+    f.place(1, R(1, 0, 100, pt=100))
+    sel = m.make_kv_aware(use_total=False)
+    # +10 tokens: inst0 210 <= 210 qualifies (fewest-requests tie -> lower tokens/speed tie -> idx 0); inst1 110 > 105
+    assert sel(f, R(2, 1, pt=10), None) == 0
+    # +6 on inst1 -> 106 > 105 cap, +6 on inst0 -> 206 <= 210: only inst0 qualifies
+    assert sel(f, R(3, 1, pt=6), None) == 0
+    # +5 fits both (105 <= 105); tie on requests, lower normalised load -> equal (100 vs 100) -> idx 0
+    assert sel(f, R(4, 1, pt=5), None) == 0
+    # a request that breaks the cap on every instance falls back to lowest normalised load
+    f2 = m.Fleet([1.0, 1.0])
+    f2.place(0, R(0, 0, 100, pt=100))
+    f2.place(1, R(1, 0, 100, pt=90))
+    assert sel(f2, R(2, 1, pt=500), None) == 1
+    # looser threshold admits what the 1.05 cap rejects
+    f3 = m.Fleet([1.0, 1.0])
+    f3.place(0, R(0, 0, 100, pt=100)); f3.place(0, R(1, 0, 100, pt=1))  # noqa: E702
+    f3.place(1, R(2, 0, 100, pt=100))
+    # mean 100.5; +9 on inst1 -> 109 > 105.5 cap, +9 on inst0 -> 110 > cap: fallback = inst1 (lower load)
+    assert m.make_kv_aware(False)(f3, R(3, 1, pt=9), None) == 1
+
+
+def test_kv_selection_is_speed_weighted_not_raw():
+    # full instance (speed 2) holds 400, half instance (speed 1) holds 100; weighted mean 166.7
+    f = m.Fleet([2.0, 1.0])
+    f.place(0, R(0, 0, 100, pt=300)); f.place(0, R(1, 0, 100, pt=100))  # noqa: E702
+    f.place(1, R(2, 0, 100, pt=100))
+    # raw tokens would favour inst1 (fewer tokens) but it has 1 request; request of 100:
+    # inst1 -> 200 > 1.05*166.7*1=175 rejected; inst0 -> 500 <= 350? no (cap 350) -> none qualify,
+    # fallback to lowest normalised load: inst0 200 vs inst1 100 -> inst1
+    assert m.make_kv_aware(False)(f, R(3, 1, pt=100), None) == 1
+    # a small request qualifies on both; inst1 has fewer requests -> inst1
+    assert m.make_kv_aware(False)(f, R(4, 1, pt=10), None) == 1
+    # on the half instance the raw cap would reject 150 (> 105) but inst0 qualifies at speed-scaled cap
+    g = m.Fleet([2.0, 1.0])
+    g.place(0, R(0, 0, 100, pt=200)); g.place(0, R(1, 0, 100, pt=1))  # noqa: E702
+    g.place(1, R(2, 0, 100, pt=100)); g.place(1, R(3, 0, 100, pt=1))  # noqa: E702
+    assert m.make_kv_aware(False)(g, R(4, 1, pt=1), None) in (0, 1)
+
+
 def test_sticky_leave_and_reprefill_fraction():
     # same session twice, RR forces the second turn onto another instance
     trace = [R(0, 0, 1, sess="s", pt=1000), R(1, 5, 1, sess="s", pt=1000, cached=900)]

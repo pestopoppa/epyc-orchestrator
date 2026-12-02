@@ -132,6 +132,19 @@ class Fleet:
     def in_flight(self) -> int:
         return sum(self.reqs)
 
+    def norm_loads(self) -> list[float]:
+        """Reserved tokens per unit of shape speed."""
+        return [self.tokens[i] / self.speeds[i] for i in range(self.n)]
+
+    def weighted_mean(self) -> float:
+        """Speed-weighted fleet mean load (tokens per unit speed): sum(tokens) / sum(speeds)."""
+        return sum(self.tokens) / sum(self.speeds)
+
+    def weighted_imbalance(self) -> float | None:
+        """max(tokens_i / speed_i) / speed-weighted fleet mean; None when the fleet is empty."""
+        mean = self.weighted_mean()
+        return max(self.norm_loads()) / mean if mean > 0 else None
+
 
 Selector = Callable[[Fleet, Req, int | None], int]
 
@@ -154,17 +167,18 @@ def make_random(seed: int = 0) -> Selector:
 def make_kv_aware(use_total: bool = True, threshold: float = KV_THRESHOLD) -> Selector:
     """Token-balanced rule (WP-15 arm a/b).
 
-    Prefer instances whose speed-normalised tokens + request length stay under
-    ``threshold`` x the fleet mean; among those pick the fewest requests (ties: fewest
-    tokens, lowest index). If none qualify, pick the lowest normalised token load.
+    Instance i qualifies when tokens_i + length <= ``threshold`` x speed_i x the
+    speed-weighted fleet mean (sum(tokens)/sum(speeds)), i.e. the 1.05x cap is scaled by
+    shape speed; an empty instance always qualifies. Among qualifiers pick the fewest
+    requests (ties: lowest normalised tokens, lowest index). If none qualify, pick the
+    lowest normalised token load.
     """
 
     def sel(fleet: Fleet, req: Req, sticky: int | None) -> int:
         length = req.total if use_total else req.prompt_tokens
-        norm = [fleet.tokens[i] / fleet.speeds[i] for i in range(fleet.n)]
-        mean = sum(norm) / fleet.n
-        ok = [i for i in range(fleet.n) if norm[i] + length / fleet.speeds[i] <= threshold * max(mean, 1e-9) + 0.0
-              or fleet.tokens[i] == 0]
+        norm = fleet.norm_loads()
+        cap = threshold * fleet.weighted_mean()
+        ok = [i for i in range(fleet.n) if norm[i] + length / fleet.speeds[i] <= cap or fleet.tokens[i] == 0]
         if ok:
             return min(ok, key=lambda i: (fleet.reqs[i], norm[i], i))
         return min(range(fleet.n), key=lambda i: (norm[i], i))
@@ -197,13 +211,12 @@ def replay(trace: list[Req], selector: Selector, speeds: list[float]) -> dict[st
         regime = _bucket(fleet.in_flight)
         sticky = last_inst.get(req.session) if req.session else None
         inst = selector(fleet, req, sticky)
-        # imbalance measured on speed-normalised tokens after placement
+        # speed-weighted imbalance measured after placement
         fleet.place(inst, req)
-        norm = [fleet.tokens[i] / fleet.speeds[i] for i in range(fleet.n)]
-        mean = sum(norm) / fleet.n
         st = strata.setdefault(regime, {"imb": [], "ratio": [], "left": []})
-        if mean > 0:
-            st["imb"].append(max(norm) / mean)
+        imb = fleet.weighted_imbalance()
+        if imb is not None:
+            st["imb"].append(imb)
         if sticky is not None:
             ret_prompt += req.prompt_tokens
             left = inst != sticky
