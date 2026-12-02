@@ -447,11 +447,22 @@ class TapWriter:
         if chunk:
             self._emit_event("chunk", text=chunk, text_len=len(chunk))
 
-    def write_response(self, text: str) -> None:
-        """Write a complete response when non-stream path is used."""
+    def write_response(
+        self, text: str, *, tool_calls: list[dict[str, Any]] | None = None
+    ) -> None:
+        """Write a complete response when non-stream path is used.
+
+        ``tool_calls`` (optional) records emitted structured tool calls
+        (``id``/``type``/``function.name``/``function.arguments``) as one
+        ``TOOL_CALLS_JSON:`` line, parseable via :func:`parse_tap_tool_calls`.
+        Arguments are never truncated. ``None``/empty leaves output unchanged.
+        """
         if text:
             self._append(text)
             self._emit_event("response", text=text, text_len=len(text))
+        if tool_calls:
+            self._append(f"\n{TOOL_CALLS_MARKER}{_dump_tool_calls(tool_calls)}\n")
+            self._emit_event("tool_calls", tool_calls=tool_calls, count=len(tool_calls))
 
     def write_timings(
         self,
@@ -533,7 +544,9 @@ class _NullWriter:
     def write_chunk(self, chunk: str) -> None:
         pass
 
-    def write_response(self, text: str) -> None:
+    def write_response(
+        self, text: str, *, tool_calls: list[dict[str, Any]] | None = None
+    ) -> None:
         pass
 
     def write_timings(
@@ -551,6 +564,31 @@ class _NullWriter:
 
     def set_metadata(self, **metadata: Any) -> None:
         pass
+
+
+TOOL_CALLS_MARKER = "TOOL_CALLS_JSON: "
+
+
+def _dump_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
+    return json.dumps(tool_calls, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def parse_tap_tool_calls(text_or_section: str) -> list[dict[str, Any]]:
+    """Return tool calls recorded by ``write_response(tool_calls=...)``.
+
+    Scans for ``TOOL_CALLS_JSON:`` lines; malformed lines are skipped.
+    """
+    calls: list[dict[str, Any]] = []
+    for line in (text_or_section or "").splitlines():
+        if not line.startswith(TOOL_CALLS_MARKER):
+            continue
+        try:
+            data = json.loads(line[len(TOOL_CALLS_MARKER):])
+        except ValueError:
+            continue
+        if isinstance(data, list):
+            calls.extend(c for c in data if isinstance(c, dict))
+    return calls
 
 
 @contextmanager

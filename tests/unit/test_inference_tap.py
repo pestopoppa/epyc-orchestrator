@@ -650,3 +650,48 @@ def test_grep_falls_through_to_rotated_sibling(tmp_path):
     (tmp_path / "ev.jsonl.1").write_text('{"request_id":"OLD:1","text":"b"}\n')
     assert "OLD:1" in _grep_lines_reverse(cur, "OLD")
     assert "NEW:1" in _grep_lines_reverse(cur, "NEW")
+
+
+class TestWriteResponseToolCalls:
+    """HS-19d.P0: structured tool_calls retention in the tap."""
+
+    CALLS = [
+        {"id": "call_a", "type": "function",
+         "function": {"name": "task", "arguments": '{"q":"x\\ny","u":"é"}'}},
+        {"id": "call_b", "type": "function",
+         "function": {"name": "read", "arguments": '{"path":"/tmp/a"}'}},
+    ]
+
+    def _run(self, tmp_path, name, **kw):
+        p = tmp_path / name
+        w = TapWriter(str(p))
+        w.write_header("frontdoor")
+        w.write_response("final answer", **kw)
+        w.close()
+        return p.read_text()
+
+    def test_none_and_empty_byte_identical(self, tmp_path):
+        base = self._run(tmp_path, "a.log")
+        # headers carry timestamps/ids; compare the tail after the header
+        for i, kw in enumerate(({"tool_calls": None}, {"tool_calls": []})):
+            out = self._run(tmp_path, f"b{i}.log", **kw)
+            assert "TOOL_CALLS_JSON" not in out
+            assert out.endswith("final answer") and base.endswith("final answer")
+            assert out.count("\n") == base.count("\n")
+
+    def test_roundtrip_and_audit(self, tmp_path):
+        from src.api.routes.v1_parallel_tools_preflight import audit_tap_tool_call_retention
+        from src.runtime.inference_tap import parse_tap_tool_calls
+
+        out = self._run(tmp_path, "c.log", tool_calls=self.CALLS)
+        got = parse_tap_tool_calls(out)
+        assert got == self.CALLS
+        assert [c["id"] for c in got] == ["call_a", "call_b"]
+        audit = audit_tap_tool_call_retention([{"tool_calls": got}])
+        assert audit["join_ready"] and audit["retained_tool_calls"] == 2
+
+    def test_parse_ignores_garbage(self):
+        from src.runtime.inference_tap import parse_tap_tool_calls
+
+        assert parse_tap_tool_calls("") == []
+        assert parse_tap_tool_calls("TOOL_CALLS_JSON: {bad\nplain") == []
