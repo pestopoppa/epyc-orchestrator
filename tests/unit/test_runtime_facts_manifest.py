@@ -511,3 +511,40 @@ roles: {}
         )
         == "quarter"
     )
+
+
+def _selected_for(state, alive: set[int], tmp_path: Path) -> dict:
+    return build_runtime_facts_manifest(
+        state=state,
+        launch_contracts={},
+        stack_priors_path=tmp_path / "missing_priors.yaml",
+        stack_numa_mode=None,
+        tmp_dir=tmp_path,
+        repo_short_sha="abc1234",
+        source="unit-test",
+        pid_alive=_alive_only(alive),
+    )["runtime_stack"]
+
+
+def test_w30_selected_servers_equal_healthy_launched_roles(tmp_path: Path) -> None:
+    """W-30 acceptance: selected_servers == set of healthy launched roles.
+
+    A down stack legitimately yields an empty lineup (intent-not-realized is a
+    property of the stack, not a writer bug); a live stack yields exactly the
+    live roles/ports, and a partially-dead stack drops only the dead ones.
+    """
+    state = _quarter_frontdoor_state()
+
+    full = _selected_for(state, {111, 112, 113}, tmp_path)
+    live_roles = {r for s in full["selected_servers"] for r in s["roles"]}
+    assert live_roles == {"frontdoor", "coder_escalation", "worker_summarize"}
+    assert full["selected_ports"] == [8080, 8180]
+
+    partial = _selected_for(state, {112, 113}, tmp_path)
+    assert partial["selected_ports"] == [8180]
+    assert {r for s in partial["selected_servers"] for r in s["roles"]} == {"frontdoor"}
+
+    down = _selected_for(state, set(), tmp_path)
+    assert down["selected_servers"] == []
+    assert down["selected_ports"] == []
+    assert down["stack_numa_mode"] is None

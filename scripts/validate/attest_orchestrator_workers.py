@@ -151,6 +151,19 @@ def _env_expected_diffs(
     return diffs
 
 
+def _env_heterogeneity(
+    observed: dict[str, dict[str, str | None]],
+    keys: set[str],
+) -> dict[str, dict[str, str | None]]:
+    """Keys whose value differs across workers (W-31: one env across the pool)."""
+    hetero: dict[str, dict[str, str | None]] = {}
+    for name in sorted(keys):
+        values = {pid: env.get(name) for pid, env in observed.items()}
+        if len(set(values.values())) > 1:
+            hetero[name] = values
+    return hetero
+
+
 def build_report(
     *,
     seen: dict[str, dict[str, Any]],
@@ -158,6 +171,7 @@ def build_report(
     expected_env: dict[str, str],
     min_workers: int,
     proc_root: Path = Path("/proc"),
+    compare_env: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     endpoint_errors = {
         pid: data.get("error")
@@ -167,7 +181,7 @@ def build_report(
     worker_pids = [pid for pid, data in seen.items() if not data.get("error") and pid.isdigit()]
     env_observed, proc_errors = _collect_env(
         worker_pids,
-        set(expected_env),
+        set(expected_env) | set(compare_env),
         proc_root=proc_root,
     )
     selected_features = sorted(expected_features)
@@ -178,6 +192,9 @@ def build_report(
         "feature_heterogeneous": _feature_heterogeneity(seen),
         "feature_expected_diffs": _feature_expected_diffs(seen, expected_features),
         "env_expected_diffs": _env_expected_diffs(env_observed, expected_env),
+        "env_heterogeneous": _env_heterogeneity(
+            env_observed, set(expected_env) | set(compare_env)
+        ),
         "endpoint_errors": endpoint_errors,
         "proc_errors": proc_errors,
         "workers": {
@@ -204,6 +221,7 @@ def report_failed(report: dict[str, Any]) -> bool:
         or report["feature_heterogeneous"]
         or report["feature_expected_diffs"]
         or report["env_expected_diffs"]
+        or report.get("env_heterogeneous")
         or report["endpoint_errors"]
         or report["proc_errors"]
         or not report["workers_seen"]
@@ -218,6 +236,10 @@ def main() -> int:
     parser.add_argument("--min-workers", type=int, default=1)
     parser.add_argument("--expect-feature", action="append", default=[])
     parser.add_argument("--expect-env", action="append", default=[])
+    parser.add_argument(
+        "--compare-env", action="append", default=[], metavar="NAME",
+        help="env key that must be identical across all workers (no expected value needed)",
+    )
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"))
     args = parser.parse_args()
 
@@ -227,6 +249,7 @@ def main() -> int:
         expected_env=_parse_env_expect(args.expect_env),
         min_workers=args.min_workers,
         proc_root=args.proc_root,
+        compare_env=frozenset(k.strip() for k in args.compare_env if k.strip()),
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return 1 if report_failed(report) else 0

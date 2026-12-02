@@ -118,3 +118,49 @@ def test_parse_expectations_reject_bad_values() -> None:
         attest._parse_bool_expect(["specialist_routing=maybe"])
     with pytest.raises(SystemExit):
         attest._parse_env_expect(["ORCHESTRATOR_MOCK_MODE"])
+
+
+def test_env_heterogeneity_across_workers_without_expected_values(tmp_path) -> None:
+    seen = {
+        "101": {"pid": 101, "flags": {}, "sources": {}},
+        "102": {"pid": 102, "flags": {}, "sources": {}},
+    }
+    _write_environ(tmp_path, "101", {"ORCHESTRATOR_X": "a", "ORCHESTRATOR_Y": "1"})
+    _write_environ(tmp_path, "102", {"ORCHESTRATOR_X": "b", "ORCHESTRATOR_Y": "1"})
+
+    report = attest.build_report(
+        seen=seen,
+        expected_features={},
+        expected_env={},
+        min_workers=2,
+        proc_root=tmp_path,
+        compare_env={"ORCHESTRATOR_X", "ORCHESTRATOR_Y"},
+    )
+
+    assert report["env_heterogeneous"] == {"ORCHESTRATOR_X": {"101": "a", "102": "b"}}
+    assert attest.report_failed(report)
+
+
+def test_env_identical_and_missing_key_handling(tmp_path) -> None:
+    seen = {
+        "101": {"pid": 101, "flags": {}, "sources": {}},
+        "102": {"pid": 102, "flags": {}, "sources": {}},
+    }
+    _write_environ(tmp_path, "101", {"ORCHESTRATOR_X": "a"})
+    _write_environ(tmp_path, "102", {"ORCHESTRATOR_X": "a"})
+    ok = attest.build_report(
+        seen=seen, expected_features={}, expected_env={}, min_workers=2,
+        proc_root=tmp_path, compare_env={"ORCHESTRATOR_X"},
+    )
+    assert ok["env_heterogeneous"] == {}
+    assert not attest.report_failed(ok)
+
+    # key set in one worker but absent in the other counts as divergence
+    _write_environ(tmp_path, "103", {})
+    seen["103"] = {"pid": 103, "flags": {}, "sources": {}}
+    bad = attest.build_report(
+        seen=seen, expected_features={}, expected_env={}, min_workers=2,
+        proc_root=tmp_path, compare_env={"ORCHESTRATOR_X"},
+    )
+    assert bad["env_heterogeneous"]["ORCHESTRATOR_X"]["103"] is None
+    assert attest.report_failed(bad)
