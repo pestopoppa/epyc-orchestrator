@@ -43,6 +43,47 @@ def policy_document_reason(target_path: str) -> str | None:
     return None
 
 
+# ── Track B (UFH): explicit opt-in user-facing targets; HIL-1 above is untouched ──────────────
+
+UFH_ALLOWED_TARGET_KINDS = frozenset({"ufh_skill", "ufh_prompt_addendum"})
+UFH_SKILL_ROOT = "harness/opencode-skills"
+#: Never a UFH target, anywhere: policy documents plus hook/execution-policy files.
+UFH_FORBIDDEN_NAMES = frozenset({
+    "AGENTS.md", "CLAUDE.md", "HARNESS_RUN_POLICY.md", "settings.json", "settings.local.json",
+    "hooks.json", "approvals.yml", "Makefile",
+})
+UFH_FORBIDDEN_PARTS = frozenset({"hooks", ".hooks", ".claude", "scripts", "bin", ".git", ".github"})
+UFH_ALLOWED_SUFFIXES = frozenset({".md", ".txt"})
+
+
+def validate_ufh_target_path(path: str, *, skill_dir: str = UFH_SKILL_ROOT) -> str:
+    """Return the normalised ``path`` iff it is a markdown/text file strictly under ``skill_dir``.
+
+    Raises ``ValueError`` otherwise. Opt-in Track B helper only: ``ProposerView`` / HIL-1 still
+    refuse every policy document and skill folder; SKILL.md is allowed here ONLY under the root.
+    """
+    raw = str(path)
+    p = PurePosixPath(raw)
+    root = PurePosixPath(skill_dir)
+    if p.is_absolute() or ".." in p.parts or "\\" in raw:
+        raise ValueError(f"UFH: path must be relative and non-traversing: {raw!r}")
+    if p.name in UFH_FORBIDDEN_NAMES or p.name.upper() in {n.upper() for n in UFH_FORBIDDEN_NAMES}:
+        raise ValueError(f"UFH: {p.name} is a forbidden policy/execution file")
+    if any(part in UFH_FORBIDDEN_PARTS for part in p.parts):
+        raise ValueError(f"UFH: hook/script/execution path refused: {raw!r}")
+    if root not in p.parents:
+        raise ValueError(f"UFH: {raw!r} is not under {skill_dir}/")
+    if p.suffix.lower() not in UFH_ALLOWED_SUFFIXES:
+        raise ValueError(f"UFH: only {sorted(UFH_ALLOWED_SUFFIXES)} targets allowed: {raw!r}")
+    return str(p)
+
+
+def validate_ufh_target_kind(kind: str) -> str:
+    if kind not in UFH_ALLOWED_TARGET_KINDS:
+        raise ValueError(f"UFH: target kind {kind!r} not in {sorted(UFH_ALLOWED_TARGET_KINDS)}")
+    return kind
+
+
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

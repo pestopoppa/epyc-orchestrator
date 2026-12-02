@@ -7,6 +7,7 @@ clients to use our orchestrator backend for inference.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -236,7 +237,19 @@ def _record_compression_fallback(exc: BaseException, message_count: int) -> None
 _APPEND_ONLY_FOLD_CHARS = 120000  # history_append_only: B2 fold runs only above this many content chars
 
 
-def _compressed_history_dicts(history_messages: list[OpenAIMessage]) -> list[dict[str, Any]]:
+_POST_FOLD_PROMPT_TOKENS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "post_fold_prompt_tokens", default=None
+)
+
+
+def post_fold_prompt_tokens() -> int | None:
+    """Estimated prompt tokens of the last session-keyed fold in this request (None if unused)."""
+    return _POST_FOLD_PROMPT_TOKENS.get()
+
+
+def _compressed_history_dicts(
+    history_messages: list[OpenAIMessage], session_id: str | None = None
+) -> list[dict[str, Any]]:
     """Return history dicts, B2-compressed when the flag is on and the history is long.
 
     Fail-open on compressor error (see ``_record_compression_fallback``): the
@@ -247,6 +260,22 @@ def _compressed_history_dicts(history_messages: list[OpenAIMessage]) -> list[dic
     unfolded = [_history_message_dict(m) for m in history_messages]
     if not (_feat().context_compression and len(history_messages) > 8):
         return unfolded
+    if session_id and _feat().session_keyed_fold_cache:
+        # ORCH-FOLD-CACHE-1: prefix-stable folded history; failures are counted + logged loudly.
+        from src.context_compression import get_session_fold_cache
+
+        try:
+            outcome = get_session_fold_cache().fold(session_id, unfolded)
+        except Exception as exc:
+            logger.error(
+                "session_keyed_fold_cache FAILED (serving unfolded history; counted in "
+                "SessionFoldCache.failure_counts) session=%s exc_type=%s",
+                session_id, type(exc).__name__, exc_info=True,
+            )
+            _record_compression_fallback(exc, len(history_messages))
+            return unfolded
+        _POST_FOLD_PROMPT_TOKENS.set(outcome.post_fold_prompt_tokens)
+        return outcome.messages
     if _feat().history_append_only:
         # Prefix-cache layout (b): the fold re-renders already-sent turns on every request, so it only runs once
         # the history passes a hard size (then it is one deliberate rewrite, not a per-request one).
@@ -3275,7 +3304,10 @@ async def openai_chat_completions(
             )
 
     history_messages = list(request.messages[:-1])
-    history_messages_dicts = _compressed_history_dicts(history_messages)
+    history_messages_dicts = _compressed_history_dicts(
+        history_messages,
+        session_id=str(request.x_session_id or http_request.headers.get("x-session-id") or "") or None,
+    )
     context_parts = _context_parts_from_history(
         history_messages_dicts,
         request.tools,

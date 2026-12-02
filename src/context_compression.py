@@ -25,9 +25,14 @@ Guarded by ``features().context_compression``.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from dataclasses import dataclass
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from src.repl_environment.types import TOOL_OUTPUT_END, TOOL_OUTPUT_START
@@ -389,3 +394,171 @@ class ContextCompressor:
         estimated_tokens = middle_chars // CHARS_PER_TOKEN
         budget = int(estimated_tokens * self._config.summary_target_ratio)
         return max(MIN_SUMMARY_TOKENS, min(budget, MAX_SUMMARY_TOKENS))
+
+
+# ---------------------------------------------------------------------------
+# ORCH-FOLD-CACHE-1: session-keyed, prefix-preserving fold cache (HS-4 §3.6)
+# ---------------------------------------------------------------------------
+
+Summarizer = Callable[[list[dict[str, Any]]], str]
+
+
+def estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
+    """Cheap char-based token estimate over message contents."""
+    return sum(len(str(m.get("content") or "")) for m in messages) // CHARS_PER_TOKEN
+
+
+def extractive_summarizer(messages: list[dict[str, Any]]) -> str:
+    """Deterministic fallback summary: role + first line of each message."""
+    lines = []
+    for m in messages:
+        first = str(m.get("content") or "").strip().split("\n", 1)[0][:120]
+        lines.append(f"{m.get('role', '?')}: {first}")
+    return "[folded history]\n" + "\n".join(lines)
+
+
+def _fingerprint(messages: list[dict[str, Any]]) -> str:
+    return json.dumps(messages, sort_keys=True, ensure_ascii=False, default=str)
+
+
+@dataclass
+class FoldEntry:
+    watermark: int  # number of original history messages folded into the prefix
+    source_fingerprint: str  # canonical form of the original messages[:watermark]
+    prefix_messages: list[dict[str, Any]]
+    prefix_bytes: str  # canonical serialized folded prefix, re-emitted verbatim
+    created: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True)
+class FoldOutcome:
+    messages: list[dict[str, Any]]
+    refolded: bool
+    watermark: int
+    post_fold_prompt_tokens: int
+
+
+class SessionFoldCache:
+    """Bounded LRU/TTL cache keyed by ``(x_session_id, fold_watermark)``.
+
+    Between fold boundaries the byte-identical folded prefix is re-emitted so
+    the llama-server KV prefix cache keeps hitting; a re-fold happens only when
+    post-watermark growth reaches ``boundary_tokens`` (or the history diverged
+    from what was folded). Failures are counted in ``failure_counts`` and
+    re-raised -- never swallowed here.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 256,
+        ttl_s: float = 3600.0,
+        boundary_tokens: int = 2048,
+        summarizer: Summarizer | None = None,
+        config: CompressorConfig | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max = max(1, max_entries)
+        self._ttl = ttl_s
+        self._boundary = max(1, boundary_tokens)
+        self._summarizer = summarizer
+        self._config = config or CompressorConfig()
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[str, int], FoldEntry] = OrderedDict()
+        self._latest: dict[str, int] = {}
+        self.failure_counts: dict[str, int] = {"total": 0}
+        self.fold_count = 0
+        self.reuse_count = 0
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def set_summarizer(self, summarizer: Summarizer | None) -> None:
+        self._summarizer = summarizer
+
+    def _evict_locked(self) -> None:
+        now = self._clock()
+        for key in [k for k, e in self._entries.items() if now - e.created > self._ttl]:
+            self._drop_locked(key)
+        while len(self._entries) > self._max:
+            self._drop_locked(next(iter(self._entries)))
+
+    def _drop_locked(self, key: tuple[str, int]) -> None:
+        self._entries.pop(key, None)
+        if self._latest.get(key[0]) == key[1]:
+            self._latest.pop(key[0], None)
+
+    def _fold(self, prefix: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cfg = self._config
+        result = ContextCompressor(cfg).compress([dict(m) for m in prefix])
+        folded = result.messages
+        if self._summarizer is not None and len(folded) > cfg.protect_first_n + cfg.protect_last_n:
+            start = align_boundary_forward(folded, min(cfg.protect_first_n, len(folded)))
+            end = max(start, len(folded) - cfg.protect_last_n)
+            if end > start:
+                summary = self._summarizer(folded[start:end])
+                folded = folded[:start] + [{"role": "system", "content": summary}] + folded[end:]
+                folded, _ = sanitize_tool_pairs(folded)
+        return folded
+
+    def fold(self, session_id: str, messages: list[dict[str, Any]]) -> FoldOutcome:
+        """Return prefix-stable folded messages for ``session_id``.
+
+        Raises whatever the compressor/summarizer raises, after counting it.
+        """
+        n = len(messages)
+        with self._lock:
+            self._evict_locked()
+            wm = self._latest.get(session_id)
+            entry = self._entries.get((session_id, wm)) if wm is not None else None
+        if entry is not None and (
+            entry.watermark > n or _fingerprint(messages[: entry.watermark]) != entry.source_fingerprint
+        ):
+            entry = None  # history diverged from what was folded
+        if entry is not None:
+            tail = messages[entry.watermark:]
+            if estimate_message_tokens(tail) < self._boundary:
+                with self._lock:
+                    self.reuse_count += 1
+                    self._entries.move_to_end((session_id, entry.watermark))
+                out = json.loads(entry.prefix_bytes) + [dict(m) for m in tail]
+                return FoldOutcome(out, False, entry.watermark, estimate_message_tokens(out))
+        try:
+            new_wm = max(0, n - self._config.protect_last_n)
+            new_wm = align_boundary_forward(messages, new_wm) if new_wm else 0
+            if new_wm <= 0 or new_wm > n:
+                new_wm = n
+            prefix = self._fold(messages[:new_wm])
+            prefix_bytes = json.dumps(prefix, sort_keys=True, ensure_ascii=False, default=str)
+        except Exception as exc:
+            with self._lock:
+                self.failure_counts["total"] += 1
+                name = type(exc).__name__
+                self.failure_counts[name] = self.failure_counts.get(name, 0) + 1
+            logger.error("session_fold_cache fold FAILED session=%s exc_type=%s detail=%s",
+                         session_id, type(exc).__name__, exc)
+            raise
+        new_entry = FoldEntry(new_wm, _fingerprint(messages[:new_wm]), prefix, prefix_bytes, self._clock())
+        with self._lock:
+            old = self._latest.get(session_id)
+            if old is not None and old != new_wm:
+                self._entries.pop((session_id, old), None)
+            self._entries[(session_id, new_wm)] = new_entry
+            self._latest[session_id] = new_wm
+            self.fold_count += 1
+            self._evict_locked()
+        out = json.loads(prefix_bytes) + [dict(m) for m in messages[new_wm:]]
+        return FoldOutcome(out, True, new_wm, estimate_message_tokens(out))
+
+
+_SESSION_FOLD_CACHE: SessionFoldCache | None = None
+_SESSION_FOLD_CACHE_LOCK = threading.Lock()
+
+
+def get_session_fold_cache() -> SessionFoldCache:
+    global _SESSION_FOLD_CACHE
+    with _SESSION_FOLD_CACHE_LOCK:
+        if _SESSION_FOLD_CACHE is None:
+            _SESSION_FOLD_CACHE = SessionFoldCache()
+        return _SESSION_FOLD_CACHE

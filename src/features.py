@@ -242,6 +242,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("injection_scanning", False, True, "INJECTION_SCANNING", "B7: prompt injection scanning"),
     FeatureSpec("skill_injection_scan", False, False, "SKILL_INJECTION_SCAN", "CT-19b: warn-only injection scan at SkillBank.store / PromptForge failure_context; flags to a ledger, accept/reject unchanged", ("injection_scanning",)),
     FeatureSpec("context_compression", False, False, "CONTEXT_COMPRESSION", "B2: protected-zone compression"),
+    FeatureSpec("session_keyed_fold_cache", False, False, "SESSION_KEYED_FOLD_CACHE", "ORCH-FOLD-CACHE-1 (HS-4 3.6): /v1 history fold keyed by (x_session_id, fold_watermark); re-emits the byte-identical folded prefix between fold boundaries to preserve the llama-server KV prefix cache; fold failures are counted and logged loudly; needs context_compression and an x_session_id; off = per-request B2 fold exactly as before", ("context_compression",)),
     FeatureSpec("user_modeling", False, False, "USER_MODELING", "B1: cross-session user preferences", ("injection_scanning",)),
     FeatureSpec("session_token_budget", False, False, "SESSION_TOKEN_BUDGET", "B5: per-session token budget"),
     # Claude Code Local
@@ -1057,6 +1058,7 @@ class Features:
     injection_scanning: bool = False  # B7: Prompt injection scanning on loaded context
     skill_injection_scan: bool = False  # CT-19b: warn-only scan at skill store / PromptForge failure_context
     context_compression: bool = False  # B2: Protected-zone context compression
+    session_keyed_fold_cache: bool = False  # ORCH-FOLD-CACHE-1: session-keyed prefix-preserving fold cache (default off)
     user_modeling: bool = False  # B1: Cross-session user preference modeling
     session_token_budget: bool = False  # B5: Per-session token budget with compact/stop signals
 

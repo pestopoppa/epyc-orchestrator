@@ -211,6 +211,7 @@ flags:
   serving_calls_json_schema_capture: baseline
   session_compaction: baseline
   session_compaction_llm_index: baseline
+  session_keyed_fold_cache: baseline
   session_log: baseline
   session_log_verbatim: baseline
   session_scratchpad: baseline

@@ -17,6 +17,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+try:
+    from species.prompt_forge_scoped import (
+        PROMPTFORGE_SCOPED_COMPOSER_ENV,  # noqa: F401 - re-exported API
+        run_scoped_propose_compose,
+        scoped_composer_enabled,
+    )
+except ImportError:
+    from scripts.autopilot.species.prompt_forge_scoped import (
+        PROMPTFORGE_SCOPED_COMPOSER_ENV,  # noqa: F401 - re-exported API
+        run_scoped_propose_compose,
+        scoped_composer_enabled,
+    )
+
 log = logging.getLogger("autopilot.prompt_forge")
 
 if TYPE_CHECKING:
@@ -429,6 +442,8 @@ class PromptMutation:
     # RTG-55 MHS-4: prompt-side effect (``MutationEffect``) and its risk weight.
     effect: MutationEffect | None = None
     effect_risk: float | None = None
+    # MHS-13: optional scoped-propose + KEEP_BASE composer verdict metadata.
+    scoped_verdict: dict[str, Any] | None = None
 
 
 @dataclass
@@ -456,6 +471,8 @@ class CodeMutation:
     # HF-DEPLOY-ANCESTRY: sha256 of the content the apply wrote; revert_code_mutation compares it
     # (under deploy_ancestry_guard) so it never overwrites a file that has since moved.
     post_apply_hash: str = ""
+    # MHS-13: optional scoped-propose + KEEP_BASE composer verdict metadata.
+    scoped_verdict: dict[str, Any] | None = None
 
 
 def _content_hash(content: str) -> str:
@@ -723,6 +740,7 @@ class PromptForge:
         eval_tower=None,
         gepa_max_evals: int = 50,
         author_capture_context: dict[str, Any] | None = None,
+        rejected_records: list[dict[str, Any]] | None = None,
     ) -> PromptMutation:
         """Propose a prompt mutation via Claude CLI or GEPA.
 
@@ -794,8 +812,37 @@ class PromptForge:
             )
         except Exception as exc:
             log.warning("Mutation author metadata unavailable (%s)", type(exc).__name__)
-        result = self._invoke_claude(prompt)
-        mutated_content, extracted_ok = self._extract_mutation(result, original)
+        scoped_verdict_dict: dict[str, Any] | None = None
+        if scoped_composer_enabled():
+            verdict = run_scoped_propose_compose(
+                invoke_fn=self._invoke_claude,
+                target_file=target_file,
+                original_content=original,
+                evidence_context=failure_context,
+                rejected_records=rejected_records,
+                description=description,
+                is_code=False,
+                repo_root=PROJECT_ROOT,
+                is_skill_or_template=("skill" in target_file.lower()),
+            )
+            scoped_verdict_dict = verdict.to_dict()
+            if verdict.decision == "KEEP_BASE":
+                mutation = PromptMutation(
+                    file=target_file,
+                    mutation_type=mutation_type,
+                    description=description or f"{mutation_type} on {target_file}",
+                    original_content=original,
+                    mutated_content=original,
+                    safety_valid=True,
+                    safety_reason=f"keep_base:{verdict.abstention_reason or 'unchanged'}",
+                    scoped_verdict=scoped_verdict_dict,
+                )
+                self._attach_prompt_effect(mutation)
+                return mutation
+            mutated_content, extracted_ok = verdict.content, True
+        else:
+            result = self._invoke_claude(prompt)
+            mutated_content, extracted_ok = self._extract_mutation(result, original)
 
         mutation = PromptMutation(
             file=target_file,
@@ -803,6 +850,7 @@ class PromptForge:
             description=description or f"{mutation_type} on {target_file}",
             original_content=original,
             mutated_content=mutated_content,
+            scoped_verdict=scoped_verdict_dict,
         )
         if not extracted_ok:
             # TD-21.27: extraction found nothing usable in the Claude CLI
@@ -1025,11 +1073,20 @@ class PromptForge:
             lines.append(f"Goal: {description}\n")
 
         # Mutation type instructions
-        type_instructions = {
-            "targeted_fix": (
+        targeted_fix_instruction = (
+            (
+                "Inspect any evidence below; if no verified defects are present, "
+                "return DECISION: KEEP_BASE without modifying the prompt. Otherwise "
+                "make minimal, focused edits grounded in observed trajectory moments."
+            )
+            if scoped_composer_enabled()
+            else (
                 "Analyze the failure cases below and make targeted edits to fix "
                 "the specific failure patterns. Keep changes minimal and focused."
-            ),
+            )
+        )
+        type_instructions = {
+            "targeted_fix": targeted_fix_instruction,
             "compress": (
                 "Reduce the token count of this prompt while preserving its behavior. "
                 "Remove redundant instructions, merge similar sections, use concise language."
@@ -1326,6 +1383,7 @@ class PromptForge:
         per_suite_quality: dict[str, float] | None = None,
         description: str = "",
         author_capture_context: dict[str, Any] | None = None,
+        rejected_records: list[dict[str, Any]] | None = None,
     ) -> CodeMutation:
         """Propose a mutation to a Python code file (Tier 2 search space).
 
@@ -1384,8 +1442,29 @@ class PromptForge:
             )
         except Exception as exc:
             log.warning("Mutation author metadata unavailable (%s)", type(exc).__name__)
-        result = self._invoke_claude(prompt)
-        mutated_content, extracted_ok = self._extract_code_mutation(result, original)
+        scoped_verdict_dict: dict[str, Any] | None = None
+        scoped_keep_base = False
+        if scoped_composer_enabled() and mutation_type != "new_file":
+            verdict = run_scoped_propose_compose(
+                invoke_fn=self._invoke_claude,
+                target_file=target_file,
+                original_content=original,
+                evidence_context=failure_context,
+                rejected_records=rejected_records,
+                description=description,
+                is_code=True,
+                repo_root=PROJECT_ROOT,
+                is_skill_or_template=False,
+            )
+            scoped_verdict_dict = verdict.to_dict()
+            if verdict.decision == "KEEP_BASE":
+                scoped_keep_base = True
+                mutated_content, extracted_ok = original, True
+            else:
+                mutated_content, extracted_ok = verdict.content, True
+        else:
+            result = self._invoke_claude(prompt)
+            mutated_content, extracted_ok = self._extract_code_mutation(result, original)
 
         mutation = CodeMutation(
             file=target_file,
@@ -1393,7 +1472,18 @@ class PromptForge:
             description=description or f"{mutation_type} on {target_file}",
             original_content=original,
             mutated_content=mutated_content,
+            scoped_verdict=scoped_verdict_dict,
         )
+        if scoped_keep_base:
+            mutation.syntax_valid = True
+            mutation.safety_valid = True
+            abstention = (scoped_verdict_dict or {}).get("abstention_reason") or "unchanged"
+            mutation.safety_reason = f"keep_base:{abstention}"
+            mutation.effect = MutationEffect.INERT
+            mutation.effect_reason = mutation.safety_reason
+            mutation.effect_risk = mutation_effect_risk(mutation.effect)
+            mutation.screen_stamp = code_mutation_screen_stamp(mutation)
+            return mutation
         if not extracted_ok:
             # TD-21.27: same explicit, counted failure as the prompt-mutation
             # path. `_action_code_mutation` checks `syntax_valid` BEFORE
@@ -1601,12 +1691,22 @@ class PromptForge:
         if description:
             lines.append(f"Goal: {description}\n")
 
-        type_instructions = {
-            "targeted_fix": (
+        targeted_code_instruction = (
+            (
+                "Inspect any evidence below; if no verified defects are present, "
+                "return DECISION: KEEP_BASE without modifying the code. Otherwise "
+                "make minimal, focused edits grounded in observed trajectory moments. "
+                "Do NOT refactor or add features beyond what is grounded."
+            )
+            if scoped_composer_enabled()
+            else (
                 "Analyze the failure cases below and make targeted edits to fix "
                 "specific failure patterns. Keep changes minimal and focused. "
                 "Do NOT refactor or add features beyond what's needed to fix the issue."
-            ),
+            )
+        )
+        type_instructions = {
+            "targeted_fix": targeted_code_instruction,
             "compress": (
                 "Reduce complexity while preserving behavior. Remove dead code, "
                 "simplify conditionals, merge redundant branches."
