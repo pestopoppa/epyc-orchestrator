@@ -213,7 +213,7 @@ class TestCheckpointIntegration:
     """checkpoint()/restore() must carry pickled values and fail closed."""
 
     def _env(self):
-        from tests.unit.test_repl_state_extended import MockREPLEnvironment
+        from tests.support.repl_fakes import MockREPLEnvironment
 
         return MockREPLEnvironment()
 

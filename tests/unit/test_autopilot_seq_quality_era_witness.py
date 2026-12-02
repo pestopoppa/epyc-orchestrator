@@ -3,8 +3,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.test_autopilot_seq_rate_era_fence import (
-    ACTION, BOUNDARY, CANDIDATE, ExperimentJournal, SafetyGate, autopilot, entry, inputs,
+from tests.support.era_fence_helpers import (
+    ACTION,
+    BOUNDARY,
+    CANDIDATE,
+    ExperimentJournal,
+    SafetyGate,
+    autopilot,
+    entry,
+    inputs,
 )
 from tests.unit.autopilot_factories import make_eval_result, make_journal_entry  # noqa: E402
 

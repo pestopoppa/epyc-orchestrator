@@ -22,15 +22,15 @@ from src.api.models.openai import OpenAIChatRequest, OpenAIChatResponse, OpenAIC
 from src.api.state import get_state, reset_state
 from src.features import reset_features
 from src.proactive_delegation import (
+    SUPPRESS_REFUSED_HG2,
+    SUPPRESS_REFUSED_HG3_PREFIX,
     ArchitectReview,
     ArchitectReviewService,
     ReviewDecision,
-    SUPPRESS_REFUSED_HG2,
-    SUPPRESS_REFUSED_HG3_PREFIX,
     normalize_escalation_override,
     resolve_escalation_override,
 )
-from tests.unit.test_v1_escalation import (
+from tests.support.v1_escalation_helpers import (
     FRONTDOOR_ANSWER,
     QUALITY_ANSWER,
     FakePrimitives,
