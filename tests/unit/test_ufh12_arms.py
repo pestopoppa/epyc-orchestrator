@@ -27,7 +27,7 @@ from src.embedding_pool.fake import FakeEmbeddingServers
 from src.embedding_pool.policy import EmbeddingPoolPolicy, POLICY_PATH, load_policy
 from src.embedding_pool.scheduler import EmbeddingScheduler
 from tests.support.topology import NODES, make_topology
-from tests.unit.test_embedder_placement_capture import GATE, T0, _iso, _record, _window
+from tests.support.embedder_capture_helpers import GATE, T0, _iso, _record, _window
 
 NOW = datetime(2026, 9, 27, 12, 0, tzinfo=UTC)
 GOOD_ENV = {**_CANONICAL_OMP_ENV, "LD_LIBRARY_PATH": f"{_LLVM20_LIBDIR}:/x"}
@@ -279,7 +279,7 @@ def test_arm_labels_and_provenance_reach_the_sidecar(tmp_path):
 def test_gate_main_records_arm_provenance_and_refuses_the_wrong_env(tmp_path, monkeypatch):
     import sys
 
-    from tests.unit.test_embedder_placement_capture import _snapshots
+    from tests.support.embedder_capture_helpers import _snapshots
 
     base = _record(load_mode="scheduler")
     seen = {}

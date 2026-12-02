@@ -10,7 +10,7 @@ import yaml
 from scripts.registry import serving_config_registry as scr
 
 # The shapes are reused from the module's own fixture file so the two cannot drift.
-from tests.unit.test_serving_config_registry import _config, _master
+from tests.support.serving_registry_helpers import _config, _master
 
 
 def _files(tmp_path: Path) -> tuple[Path, Path]:
