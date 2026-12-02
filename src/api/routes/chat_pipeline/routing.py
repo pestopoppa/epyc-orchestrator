@@ -273,6 +273,35 @@ def _apply_xmas_enforce_override(
     return [str(suggested_role)], f"xmas_enforce:{routing_strategy}"
 
 
+def _compose_role_model_metadata(
+    request: ChatRequest, routing_decision: list, assigned_role: str
+) -> dict | None:
+    """TR-4.1: role+model composition metadata; None (no-op) when flag is OFF."""
+    from src.classifiers.role_taxonomy import role_aware_routing_enabled
+
+    if not role_aware_routing_enabled():
+        return None
+    try:
+        from src.routing.role_model_composition import (
+            compose_role_and_model,
+            extract_prior_turn_role,
+        )
+
+        roles = [str(r) for r in routing_decision]
+        if not roles:
+            return None
+        composition = compose_role_and_model(
+            assigned_role=assigned_role,
+            selected_server_role=roles[0],
+            candidate_server_roles=roles[1:],
+            prior_role=extract_prior_turn_role(getattr(request, "metadata", None)),
+        )
+        return composition.to_dict()
+    except Exception as exc:
+        log.debug("Role-model composition skipped: %s", exc)
+        return None
+
+
 def _route_request(
     request: ChatRequest,
     state,
@@ -421,6 +450,10 @@ def _route_request(
     with routing_stage_timing.timed("trinity"):
         _assigned_role = classify_trinity_role(request, routing_decision, task_id)
 
+    _role_model_composition = _compose_role_model_metadata(
+        request, routing_decision, _assigned_role
+    )
+
     # Estimated cost (tier weight × prompt tokens / 1M — relative units for Pareto)
     _estimated_cost = estimate_routing_cost(request, state, routing_decision)
 
@@ -495,6 +528,7 @@ def _route_request(
         estimated_cost=_estimated_cost,
         assigned_role=_assigned_role,
         xmas_meta=xmas_meta,
+        role_model_composition=_role_model_composition,
     )
 
 

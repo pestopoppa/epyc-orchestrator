@@ -159,6 +159,9 @@ class RoutingResult:
     # is enabled. Kept with the routing result so downstream execution gates can
     # respect an applied enforce decision without parsing strategy strings.
     xmas_meta: dict | None = None
+    # TR-4.1 role+model composition (RoleModelComposition as dict). None unless
+    # ORCHESTRATOR_ROLE_AWARE_ROUTING is ON.
+    role_model_composition: dict | None = None
     # Set only by the opt-in routing budget policy; None preserves caller/default behavior.
     reasoning_budget: int | None = None
     # Optional policy output, clamped to the decode reserve already used for admission.
