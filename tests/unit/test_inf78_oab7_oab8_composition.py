@@ -35,15 +35,18 @@ import pytest
 from src.api.models import ChatRequest
 from src.api.routes.chat_pipeline import scout_stage as S
 from src.repl_environment import task_root as TR
+from src.repl_environment.context_bundle import PULLS_SCHEMA
 from src.runtime import quiescence as Q
 from src.runtime import trailing_work_witness as W
-from tests.unit.test_oab7_context_bundle import (
-    PULLS_SCHEMA,
+from tests.support.oab_helpers import (
+    KERNEL_C,
     SENTINEL,
+    FakeResolver,
+    ScriptedTransport,
     _payload,
     _RecordingPrimitives,
+    _summary,
 )
-from tests.unit.test_oab8_scouts import KERNEL_C, FakeResolver, ScriptedTransport, _summary
 
 SCRATCH_BASE = Path("/mnt/raid0/llm/tmp")
 SCOUT_HEADER = "## Orchestrator scout findings (INF-78 OAB-8)"

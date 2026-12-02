@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,17 +19,18 @@ from src.repl_environment.context_bundle import (
     ContextPullBudgetExceeded,
     Section,
 )
-from tests.unit.test_oab8_scouts import (  # noqa: F401  (fixtures + helpers)
+from tests.support import oab_helpers as _oab_helpers
+from tests.support.oab_helpers import (  # noqa: F401  (fixtures + helpers)
     FakeResolver,
     ScriptedTransport,
     _no_leaked_scope,
     _run_handle_chat,
     _spec,
     _summary,
-    lane,
-    pipeline,
 )
 
+lane = _oab_helpers.lane
+pipeline = _oab_helpers.pipeline
 
 # ── F8: a cancel while resolve_cap is still in its pool thread must not leak ─────────────
 

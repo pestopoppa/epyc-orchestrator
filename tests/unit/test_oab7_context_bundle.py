@@ -36,35 +36,12 @@ from src.repl_environment.context_bundle import (
     ContextPullBudgetExceeded,
     repl_view,
 )
+from tests.support.oab_helpers import SENTINEL, _payload, _RecordingPrimitives, _run
 
-SENTINEL = "ZQX-SENTINEL-7f3a"
-#: The fixed instruction line every REPL root prompt ends its task with
-#: (PromptBuilder.build_root_lm_prompt).
-ROOT_MARK = "Answer or write code. End with FINAL()."
 DS41_FIXTURE = Path(
     "/mnt/raid0/llm/epyc-inference-research/scripts/kernel_rnd/autokernel/loop/fixtures/"
     "ds41-run8-planner-prompt-node-profile.txt"
 )
-
-
-def _payload(**over):
-    target = {"recipe": {"template": {"model": "Qwen3.8-27B-Q8_0.gguf", "threads": 96},
-                         "build_dir": "/mnt/raid0/llm/build"},
-              "requests": ["a", "b"], "note": "héllo ✓"}
-    sections = [
-        {"name": "preamble", "text": "## Task\nPropose ONE kernel change.\n", "inline": True},
-        {"name": "target", "kind": "json",
-         "text": "## Selected target\n```json\n" + json.dumps(target, indent=2, sort_keys=True)
-                 + "\n```\n",
-         "description": "the target JSON"},
-        {"name": "big", "text": "\n".join(f"row {i}: filler {'x' * 60}" for i in range(400))
-                                + f"\nneedle: {SENTINEL}\n"},
-        {"name": "unicode", "text": "ünïcödé — 三 lines\nsecond\nthird"},
-    ]
-    payload = {"schema": BUNDLE_SCHEMA, "sections": sections,
-               "manifest": {"prompt_sha256": "0" * 64, "source": "test"}}
-    payload.update(over)
-    return payload
 
 
 # ─────────────────────────────────────────────────────────────── round trip / index
@@ -439,62 +416,6 @@ def test_request_contract():
 
 
 # ─────────────────────────────────────────────────────────────── the loop itself
-
-
-class _RecordingPrimitives:
-    """Stands in for LLMPrimitives: records EVERY prompt any role is sent, and plays a
-    scripted model for the root role."""
-
-    def __init__(self, script: list[str]):
-        self.script = list(script)
-        self.calls: list[tuple[str, str]] = []
-        self.total_tokens_generated = 0
-        self.total_prompt_eval_ms = 0.0
-        self.total_generation_ms = 0.0
-        self.total_http_overhead_ms = 0.0
-        self._last_predicted_tps = 0.0
-        self._backends = {}
-        self._early_stop_check = None
-        self.mock_mode = False
-
-    def llm_call(self, prompt, role=None, **kwargs):
-        self.calls.append((str(role), prompt))
-        # Only a REPL root prompt gets the scripted model; repair/summary/compaction
-        # calls (any role) get a reply that parses as nothing.
-        if ROOT_MARK in prompt and self.script:
-            return self.script.pop(0)
-        return "summary"
-
-    def root_prompts(self) -> list[str]:
-        return [p for _, p in self.calls if ROOT_MARK in p]
-
-    def get_cache_stats(self):
-        return {}
-
-    def __getattr__(self, name):          # anything else the pipeline probes
-        return MagicMock()
-
-
-def _state():
-    state = MagicMock()
-    state.tool_registry = None
-    state.script_registry = None
-    state.hybrid_router = None
-    state.session_store = None
-    return state
-
-
-async def _run(request, primitives):
-    from src.api.routes.chat_pipeline.repl_executor import _execute_repl
-    from src.api.routes.chat_utils import RoutingResult
-    from src.roles import Role
-
-    routing = RoutingResult(task_id="oab7-test", task_ir={}, use_mock=False,
-                            routing_strategy="forced", formalization_applied=False,
-                            document_result=None)
-    return await _execute_repl(request=request, routing=routing, primitives=primitives,
-                               state=_state(), start_time=time.perf_counter(),
-                               initial_role=Role.FRONTDOOR)
 
 
 @pytest.mark.asyncio

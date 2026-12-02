@@ -21,7 +21,7 @@ import pytest
 
 from src.api.models import ChatRequest
 from src.features import features, reset_features, set_features
-from tests.unit.test_oab7_context_bundle import _RecordingPrimitives, _run
+from tests.support.oab_helpers import _RecordingPrimitives, _run
 
 SCHEMA = {
     "type": "object",
