@@ -26,6 +26,7 @@ outcome on either path.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 __all__ = [
@@ -42,6 +43,9 @@ __all__ = [
     "DEFAULT_EXCLUDED_DECISION_PARTITIONS",
     "INFRA_PROVENANCE_CLASSES",
     "NON_QUALITY_DISPOSITIONS",
+    "EfficiencyRewardConfig",
+    "compute_efficiency_shaped_reward",
+    "evaluate_generous_budget_non_regression",
     "decision_question_outcomes",
     "forced_role_serving_mismatch",
     "inband_error_text",
@@ -626,3 +630,65 @@ def measurement_disposition(
     if error is not None and str(error).strip():
         return DISPOSITION_TASK_FAILED
     return DISPOSITION_SCORED
+
+
+@dataclass(frozen=True)
+class EfficiencyRewardConfig:
+    enabled: bool = False
+    call_bonus_weight: float = 0.1
+    max_calls: int = 30
+    token_bonus_weight: float = 0.2
+    token_scale: int = 65536
+
+
+def compute_efficiency_shaped_reward(
+    *,
+    solved: bool,
+    tool_calls: int,
+    tokens: int,
+    config: EfficiencyRewardConfig | None = None,
+) -> float:
+    """Binary solved reward; optional (default-OFF) efficiency shaping."""
+    if not solved:
+        return 0.0
+    if config is None or not config.enabled:
+        return 1.0
+    call_term = config.call_bonus_weight * min(
+        1.0, max(0.0, 1.0 - max(0, tool_calls) / float(config.max_calls))
+    )
+    token_term = config.token_bonus_weight * min(
+        1.0, max(0, tokens) / float(config.token_scale)
+    )
+    return 1.0 + call_term + token_term
+
+
+def evaluate_generous_budget_non_regression(
+    *,
+    baseline_short_acc: float | None,
+    candidate_short_acc: float | None,
+    baseline_generous_acc: float | None,
+    candidate_generous_acc: float | None,
+    generous_budget_tokens: int = 262144,
+    generous_budget_hours: float = 4.0,
+    max_regression_pp: float = 1.0,
+) -> dict[str, Any]:
+    """Fail-closed guard: no regression at the generous (256k/4h) budget."""
+
+    def _fail(reason: str) -> dict[str, Any]:
+        return {"ok": False, "admitted": False, "reason": reason}
+
+    if baseline_generous_acc is None or candidate_generous_acc is None:
+        return _fail("missing_generous_metrics")
+    if generous_budget_tokens < 262144 or generous_budget_hours < 4.0:
+        return _fail("undersized_generous_budget")
+    generous_delta_pp = (candidate_generous_acc - baseline_generous_acc) * 100.0
+    short_delta_pp = None
+    if baseline_short_acc is not None and candidate_short_acc is not None:
+        short_delta_pp = (candidate_short_acc - baseline_short_acc) * 100.0
+    result: dict[str, Any] = {
+        "generous_delta_pp": generous_delta_pp,
+        "short_delta_pp": short_delta_pp,
+    }
+    if generous_delta_pp <= -abs(max_regression_pp):
+        return {**_fail("generous_budget_regression"), **result}
+    return {"ok": True, "admitted": True, "reason": "ok", **result}

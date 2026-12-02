@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from src.autopilot_core.journal_fields import as_float
 
@@ -320,3 +320,96 @@ def _clamp01(value: float) -> float:
     if not math.isfinite(value):
         return 0.0
     return max(0.0, min(1.0, value))
+
+
+def wilson_interval(successes: int, total: int, *, z: float = 1.96) -> tuple[float, float]:
+    """Exact Wilson score interval ``(lower, upper)`` clamped to [0, 1]."""
+    if total <= 0:
+        return (0.0, 0.0)
+    n = float(total)
+    p = max(0.0, min(1.0, successes / n))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+@dataclass(frozen=True)
+class LearnabilityScreenResult:
+    task_id: str
+    model_key: str
+    attempts: int
+    passes: int
+    pass_rate: float
+    wilson_low: float
+    wilson_high: float
+    admitted: bool
+    reason: str
+
+
+def _norm_model(value: Any) -> str:
+    return str(value).strip().lower() if value is not None else ""
+
+
+def _row_passed(row: Mapping[str, Any]) -> bool:
+    for key in ("passed", "success", "correct", "solved"):
+        if key in row:
+            return bool(row[key])
+    return False
+
+
+def screen_model_learnability(
+    attempt_records: Iterable[Mapping[str, Any]],
+    target_model: str,
+    *,
+    min_attempts: int = 4,
+    z: float = 1.96,
+) -> dict[str, LearnabilityScreenResult]:
+    """Per-model learnability screen; sibling models' attempts are ignored."""
+    target = _norm_model(target_model)
+    counts: dict[str, list[int]] = {}
+    for row in attempt_records:
+        model = _norm_model(row.get("model") or row.get("model_key") or row.get("trained_model"))
+        if model != target:
+            continue
+        tid = row.get("task_id") or row.get("qid")
+        if tid is None:
+            continue
+        c = counts.setdefault(str(tid), [0, 0])
+        c[0] += 1
+        c[1] += 1 if _row_passed(row) else 0
+    out: dict[str, LearnabilityScreenResult] = {}
+    for tid, (attempts, passes) in counts.items():
+        low, high = wilson_interval(passes, attempts, z=z)
+        if attempts < min_attempts:
+            reason, admitted = "insufficient_attempts", False
+        elif passes == attempts:
+            reason, admitted = "all_pass", False
+        elif passes == 0:
+            reason, admitted = "all_fail", False
+        else:
+            reason, admitted = "admitted", True
+        out[tid] = LearnabilityScreenResult(
+            task_id=tid,
+            model_key=target,
+            attempts=attempts,
+            passes=passes,
+            pass_rate=passes / attempts,
+            wilson_low=low,
+            wilson_high=high,
+            admitted=admitted,
+            reason=reason,
+        )
+    return out
+
+
+def filter_learnable_tasks_for_model(
+    attempt_records: Iterable[Mapping[str, Any]],
+    target_model: str,
+    *,
+    min_attempts: int = 4,
+    z: float = 1.96,
+) -> list[str]:
+    res = screen_model_learnability(attempt_records, target_model, min_attempts=min_attempts, z=z)
+    return sorted(t for t, r in res.items() if r.admitted)

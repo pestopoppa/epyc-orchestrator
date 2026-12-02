@@ -1,0 +1,149 @@
+{
+  "iterations": 100,
+  "request_wall_ms": 250.0,
+  "profiled_wall_ms": 186.683,
+  "total_python_ms_per_request": 1.85859,
+  "python_share_of_request_wall_pct": 0.7434,
+  "top_hotspots": [
+    {
+      "function": "_workload",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/scripts/analysis/orch_hotpath_cprofile.py",
+      "calls": 100,
+      "tottime_ms": 2.9229,
+      "cumtime_ms": 186.6433,
+      "share_of_profile_pct": 100.422,
+      "share_of_request_wall_pct": 0.7466
+    },
+    {
+      "function": "classify",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/repl_environment/classifier_helpers.py",
+      "calls": 400,
+      "tottime_ms": 1.3491,
+      "cumtime_ms": 135.6734,
+      "share_of_profile_pct": 72.998,
+      "share_of_request_wall_pct": 0.5427
+    },
+    {
+      "function": "_heuristic_label_scores",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/repl_environment/classifier_helpers.py",
+      "calls": 400,
+      "tottime_ms": 5.913,
+      "cumtime_ms": 127.5335,
+      "share_of_profile_pct": 68.619,
+      "share_of_request_wall_pct": 0.5101
+    },
+    {
+      "function": "assess_risk",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/classifiers/factual_risk.py",
+      "calls": 400,
+      "tottime_ms": 1.3692,
+      "cumtime_ms": 79.7551,
+      "share_of_profile_pct": 42.912,
+      "share_of_request_wall_pct": 0.319
+    },
+    {
+      "function": "_extract_features",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/classifiers/factual_risk.py",
+      "calls": 400,
+      "tottime_ms": 1.3728,
+      "cumtime_ms": 76.1661,
+      "share_of_profile_pct": 40.981,
+      "share_of_request_wall_pct": 0.3047
+    },
+    {
+      "function": "<method 'search' of 're.Pattern' objects>",
+      "file": "~",
+      "calls": 3600,
+      "tottime_ms": 53.4932,
+      "cumtime_ms": 53.4932,
+      "share_of_profile_pct": 28.782,
+      "share_of_request_wall_pct": 0.214
+    },
+    {
+      "function": "<method 'findall' of 're.Pattern' objects>",
+      "file": "~",
+      "calls": 1600,
+      "tottime_ms": 49.3789,
+      "cumtime_ms": 49.3789,
+      "share_of_profile_pct": 26.568,
+      "share_of_request_wall_pct": 0.1975
+    },
+    {
+      "function": "_event_from",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/trace/ingest_projector.py",
+      "calls": 5000,
+      "tottime_ms": 13.9261,
+      "cumtime_ms": 29.6191,
+      "share_of_profile_pct": 15.936,
+      "share_of_request_wall_pct": 0.1185
+    },
+    {
+      "function": "search",
+      "file": "/home/node/.local/share/uv/python/cpython-3.11.17-linux-x86_64-gnu/lib/python3.11/re/__init__.py",
+      "calls": 1600,
+      "tottime_ms": 0.5723,
+      "cumtime_ms": 15.5875,
+      "share_of_profile_pct": 8.387,
+      "share_of_request_wall_pct": 0.0623
+    },
+    {
+      "function": "loads",
+      "file": "/home/node/.local/share/uv/python/cpython-3.11.17-linux-x86_64-gnu/lib/python3.11/json/__init__.py",
+      "calls": 5000,
+      "tottime_ms": 2.4321,
+      "cumtime_ms": 13.3286,
+      "share_of_profile_pct": 7.171,
+      "share_of_request_wall_pct": 0.0533
+    },
+    {
+      "function": "classify_role",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/classifiers/role_classifier.py",
+      "calls": 400,
+      "tottime_ms": 0.6642,
+      "cumtime_ms": 13.0063,
+      "share_of_profile_pct": 6.998,
+      "share_of_request_wall_pct": 0.052
+    },
+    {
+      "function": "decode",
+      "file": "/home/node/.local/share/uv/python/cpython-3.11.17-linux-x86_64-gnu/lib/python3.11/json/decoder.py",
+      "calls": 5000,
+      "tottime_ms": 4.0298,
+      "cumtime_ms": 10.1525,
+      "share_of_profile_pct": 5.462,
+      "share_of_request_wall_pct": 0.0406
+    },
+    {
+      "function": "_has_verifier_signal",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/classifiers/role_classifier.py",
+      "calls": 400,
+      "tottime_ms": 0.1147,
+      "cumtime_ms": 7.0887,
+      "share_of_profile_pct": 3.814,
+      "share_of_request_wall_pct": 0.0284
+    },
+    {
+      "function": "score_uncertainty",
+      "file": "/mnt/raid0/llm/epyc-orchestrator/src/repl_environment/classifier_helpers.py",
+      "calls": 100,
+      "tottime_ms": 0.6083,
+      "cumtime_ms": 5.0994,
+      "share_of_profile_pct": 2.744,
+      "share_of_request_wall_pct": 0.0204
+    },
+    {
+      "function": "__init__",
+      "file": "<string>",
+      "calls": 5000,
+      "tottime_ms": 2.1745,
+      "cumtime_ms": 5.0069,
+      "share_of_profile_pct": 2.694,
+      "share_of_request_wall_pct": 0.02
+    }
+  ],
+  "gate_verdict": "STOP_ON_FUTILITY",
+  "gate": {
+    "threshold_pct": 10.0,
+    "top_share_pct": 0.7466
+  }
+}
