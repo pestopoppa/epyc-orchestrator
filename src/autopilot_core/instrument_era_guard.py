@@ -10,6 +10,8 @@ from typing import Any
 
 import yaml
 
+from src.autopilot_core.journal_fields import parse_ts
+
 INSTRUMENT_ERAS_ENV = "AUTOPILOT_INSTRUMENT_ERAS_PATH"
 DEFAULT_INSTRUMENT_ERAS_PATH = (
     Path(__file__).resolve().parents[2] / "orchestration" / "instrument_eras.yaml"
@@ -84,31 +86,7 @@ def _now_epoch(now: datetime | date | float | int | None) -> float:
     return parsed
 
 
-def _parse_epoch(value: Any) -> float | None:
-    if value in (None, ""):
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.timestamp()
-    if isinstance(value, date):
-        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc).timestamp()
-    if isinstance(value, (int, float)):
-        return float(value)
-    if not isinstance(value, str):
-        return None
-    raw = value.strip()
-    if not raw:
-        return None
-    if raw.endswith("Z"):
-        raw = f"{raw[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.timestamp()
+_parse_epoch = parse_ts
 
 
 def _is_active(row: dict[str, Any], now_epoch: float) -> bool:

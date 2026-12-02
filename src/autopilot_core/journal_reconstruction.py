@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime
 from typing import Any, Iterable, Sequence
 
 from src.autopilot_core.action_identity import representative_cluster_key
+from src.autopilot_core.journal_fields import parse_ts, trial_id_of
 from src.autopilot_core.learning_exclusions import row_is_representative_member
 from src.autopilot_core.pareto_math import dominates, hypervolume, median_objectives
 from src.autopilot_core.tier_specs import (
@@ -37,11 +37,7 @@ ROLE_RESTART_BOUNDARY_EVENT_TYPES = (
 )
 
 
-def _trial_id_from_row(row: dict[str, Any]) -> int | None:
-    try:
-        return int(row.get("trial_id"))
-    except (TypeError, ValueError):
-        return None
+_trial_id_from_row = trial_id_of
 
 
 def _is_supersession_event(row: dict[str, Any]) -> bool:
@@ -269,16 +265,7 @@ def fold_supersession_events(
 
 def parse_journal_ts(value: Any) -> float | None:
     """Parse a journal timestamp value to Unix seconds."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        except Exception:
-            return None
-    return None
+    return parse_ts(value)
 
 
 def _reference_point_for_policy(objective_policy: str) -> tuple[float, ...]:

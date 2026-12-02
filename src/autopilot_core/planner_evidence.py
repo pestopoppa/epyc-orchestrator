@@ -10,11 +10,11 @@ import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, is_dataclass
-from datetime import datetime
 from statistics import median
 from typing import Any
 
 from src.autopilot_core.action_identity import config_fingerprint_from_row
+from src.autopilot_core.journal_fields import parse_ts, trial_id_of
 from src.autopilot_core.measurement_guards import is_quality_admissible
 from src.autopilot_core.sequential_verdict import (
     DEFAULT_POLICY,
@@ -109,16 +109,7 @@ def _normalize_row(row: Mapping[str, Any] | Any) -> dict[str, Any]:
 
 def _row_epoch(row: Mapping[str, Any]) -> float | None:
     """Parse a journal row's ISO8601 ``timestamp`` to an epoch, or None if unparseable."""
-    raw = row.get("timestamp")
-    if not raw:
-        return None
-    text = str(raw)
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except (TypeError, ValueError):
-        return None
+    return parse_ts(row.get("timestamp"))
 
 
 def _row_is_pre_boundary(row: Mapping[str, Any], exclude_before_ts: float) -> bool:
@@ -542,11 +533,7 @@ def _latest_trial_id(row_or_rows: Mapping[str, Any] | list[dict[str, Any]]) -> i
     return _trial_id(row_or_rows) or -1
 
 
-def _trial_id(row: Mapping[str, Any]) -> int | None:
-    try:
-        return int(row.get("trial_id"))
-    except (TypeError, ValueError):
-        return None
+_trial_id = trial_id_of
 
 
 def _compact_trials(trial_ids: list[int]) -> str:

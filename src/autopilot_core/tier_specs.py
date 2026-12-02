@@ -23,6 +23,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+from src.autopilot_core.journal_fields import as_float
+
 # Canonical 4D objective shape + hypervolume reference point (worst acceptable values).
 # (quality↑, speed↑, -cost↑ i.e. lower cost better, reliability↑)
 DEFAULT_REFERENCE_POINT: tuple[float, ...] = (0.0, 0.0, -1.0, 0.0)
@@ -38,11 +40,7 @@ MIN_FRONTIER_EVAL_TIER = 1
 DEFAULT_FRONTIER_TIER = 1
 
 
-def _as_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+_as_float = as_float
 
 
 # ── RTG-23: absence is not zero, on EVERY axis (2026-09-14) ─────────────────────

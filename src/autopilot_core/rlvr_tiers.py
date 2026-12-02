@@ -12,6 +12,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from src.autopilot_core.journal_fields import as_float
+
 
 RLVR_REWARD_POLICY = "ap27_rlvr_tier_reward_v1"
 
@@ -307,12 +309,7 @@ def _discrimination_component(auroc: float) -> float:
     return _clamp01(auroc)
 
 
-def _as_float(value: Any, default: float = 0.0) -> float:
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return default
-    return out
+_as_float = as_float
 
 
 def _finite(value: float) -> bool:

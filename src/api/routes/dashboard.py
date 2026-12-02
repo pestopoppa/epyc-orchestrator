@@ -114,8 +114,8 @@ from src.autopilot_core.journal_reconstruction import (
     parse_journal_ts as core_parse_journal_ts,
     reconstruct_archive_from_journal_rows,
 )
+from src.autopilot_core.journal_fields import parse_ts as core_parse_era_epoch
 from src.autopilot_core.instrument_era_guard import (
-    _parse_epoch as core_parse_era_epoch,
     instrument_eras_path,
     load_scoped_era_rows,
 )

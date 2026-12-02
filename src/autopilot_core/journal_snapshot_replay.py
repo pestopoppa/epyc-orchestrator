@@ -10,6 +10,7 @@ from typing import Any, Iterable
 
 from src.autopilot_core.action_identity import representative_cluster_key
 from src.autopilot_core.baseline_ledger import canonical_jsonable
+from src.autopilot_core.journal_fields import trial_id_of
 from src.autopilot_core.journal_reconstruction import (
     ROLE_RESTART_BOUNDARY_EVENT_TYPES,
     fold_frontier_entry,
@@ -59,11 +60,7 @@ class JournalSnapshotReplayDiagnostic:
     warnings: list[str] = field(default_factory=list)
 
 
-def _trial_id_from_row(row: dict[str, Any]) -> int | None:
-    try:
-        return int(row.get("trial_id"))
-    except (TypeError, ValueError):
-        return None
+_trial_id_from_row = trial_id_of
 
 
 def _snapshot_event_indices(events: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
