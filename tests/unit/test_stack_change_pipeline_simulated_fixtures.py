@@ -23,11 +23,6 @@ import yaml
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "benchmark"))
 
-from orchestration.repl_memory.q_scorer import (  # noqa: E402
-    PRIOR_SOURCE_STACK_PRIORS,
-    stack_prior_q_scorer_priors_by_role,
-    validate_live_q_scorer_prior_sources,
-)
 from seeding_rewards import (  # noqa: E402
     ALLOW_DEGRADED_CONFIG_KEY,
     MODEL_DESCRIPTORS_CONFIG_KEY,
@@ -38,12 +33,22 @@ from seeding_rewards import (  # noqa: E402
     descriptor_throughput_by_role,
     throughput_prior_provenance,
 )
+
+from orchestration.repl_memory.q_scorer import (  # noqa: E402
+    PRIOR_SOURCE_STACK_PRIORS,
+    stack_prior_q_scorer_priors_by_role,
+    validate_live_q_scorer_prior_sources,
+)
+from scripts.registry import stack_change_pipeline as pipeline  # noqa: E402
 from scripts.registry.stack_change_pipeline import (  # noqa: E402
     SIMULATED_FIXTURE_TARGET,
     StackChangePipelineConfig,
     run_stack_change_pipeline,
 )
-from scripts.registry import stack_change_pipeline as pipeline  # noqa: E402
+from tests.support.stack_pipeline_helpers import (  # noqa: E402, F401
+    _clean_runtime_attestation,
+    _pin_realized_compile_mode,
+)
 
 gen_system_card = importlib.import_module("gen_system_card")
 
@@ -75,38 +80,6 @@ def _restore_evicted_lean_derived_modules():
             sys.modules.pop(n, None)
     if parent is not None and saved_attr is not None:
         parent.stack_manifest = saved_attr
-
-
-@pytest.fixture(autouse=True)
-def _clean_runtime_attestation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pipeline, "_runtime_attestation_warnings", lambda: [])
-    # Unit tests never read the live /proc: pin the declared-env attestation to a clean result.
-    from scripts.server.env_attestation import EnvAttestation
-
-    monkeypatch.setattr(
-        pipeline,
-        "_declared_env_attestation_result",
-        lambda: EnvAttestation(compared=["fixture:0 pid 0 (fixture, 0 declared keys)"]),
-    )
-
-
-@pytest.fixture(autouse=True)
-def _pin_realized_compile_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ESC-8 Fix 6: the update/check compile now resolves the NUMA mode from the
-    realized fleet (a bare TCP probe) or refuses when nothing is listening. Pin
-    it deterministically to the launcher ``full`` default so these simulated
-    fixtures stay hermetic (no live sockets) and keep prior expectations.
-    The guard's launch-view probe is pinned to no-signal for the same reason
-    (env fallback governs, matching the fixtures)."""
-    from scripts.validate import stack_change_guard
-    from src.registry import stack_priors
-
-    # The promotion gate inherits the caller's environment. These simulated
-    # fixtures define a full-topology launch view, so prevent a live quarter
-    # selector from changing their data-only compile fallback.
-    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
-    monkeypatch.setattr(stack_priors, "_realized_compile_numa_mode", lambda **_kw: "full")
-    monkeypatch.setattr(stack_change_guard, "_realized_launch_numa_mode", lambda: None)
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> Path:
@@ -952,12 +925,13 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An isolated master edit reaches the actual recipe launch consumers."""
-    from types import SimpleNamespace
     import builtins
     import socket
+    from types import SimpleNamespace
 
     import src.config
-    from scripts.server import orchestrator_stack as launcher, stack_env
+    from scripts.server import orchestrator_stack as launcher
+    from scripts.server import stack_env
 
     def forbidden(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("fixture must not launch a process or open a socket")

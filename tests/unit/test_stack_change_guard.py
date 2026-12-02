@@ -17,13 +17,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 import types
 from pathlib import Path
 
-import yaml
-
 import pytest
+import yaml
 
 import scripts.validate.stack_change_guard as stack_change_guard
 from scripts.validate.stack_change_guard import (
@@ -40,79 +38,24 @@ from scripts.validate.stack_change_guard import (
     derive_retired_live_roles,
     hardcoded_surface_rule_inventory,
     hardcoded_surface_warning_counts,
-    main as stack_change_guard_main,
     pending_consumer_surfaces,
     scan_hardcoded_surfaces,
     scan_role_fact_surfaces,
-    validate_surface_manifest,
     validate_stack_priors,
+    validate_surface_manifest,
+)
+from scripts.validate.stack_change_guard import (
+    main as stack_change_guard_main,
 )
 from src.registry.stack_priors import STACK_PRIORS_VERSION, stack_priors_contract
+from tests.support import stack_pipeline_helpers as _stack_pipeline_helpers
+
+_synthetic_stack_manifest_inputs = _stack_pipeline_helpers._synthetic_stack_manifest_inputs
 
 
 def _write_yaml(path: Path, data: dict) -> Path:
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return path
-
-
-@pytest.fixture
-def _synthetic_stack_manifest_inputs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Make the two launch-helper controls independent of host RAM/kernel paths.
-
-    stack_manifest reads /proc/meminfo once at import time. The captured GitHub
-    runner has 15.61 GiB while the production capacity contract reserves 64 GiB,
-    so these pure helper tests need a synthetic import-only value. The launch
-    preview also resolves backend directories; empty synthetic backend directories
-    keep that lookup independent of this runner's absent production kernel store.
-    No binary is created or executed. The fixture primes the exact module under a
-    narrowly patched Path.read_text, then removes its cached module/package
-    attribute at teardown so synthetic inputs cannot leak to later tests. Every
-    other path read delegates unchanged. The recipe separately records the
-    runner's physical /proc/meminfo as context.
-    """
-    import importlib
-    from src.registry import kernel_paths
-
-    production_root = tmp_path / "synthetic-kernel-store" / "production"
-    for backend in ("cpu", "gpu", "stt", "tts"):
-        (production_root / backend).mkdir(parents=True)
-    monkeypatch.setattr(kernel_paths, "PRODUCTION_ROOT", production_root)
-
-    module_name = "scripts.server.stack_manifest"
-    missing = object()
-    cached_module = sys.modules.pop(module_name, missing)
-    server_package = sys.modules.get("scripts.server")
-    cached_attribute = (
-        getattr(server_package, "stack_manifest", missing)
-        if server_package is not None
-        else missing
-    )
-    if server_package is not None and cached_attribute is not missing:
-        delattr(server_package, "stack_manifest")
-
-    original_read_text = Path.read_text
-
-    def synthetic_meminfo(path: Path, *args, **kwargs) -> str:
-        if path == Path("/proc/meminfo"):
-            return "MemTotal: 1073741824 kB\n"
-        return original_read_text(path, *args, **kwargs)
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, "read_text", synthetic_meminfo)
-            importlib.import_module(module_name)
-        yield
-    finally:
-        sys.modules.pop(module_name, None)
-        current_package = sys.modules.get("scripts.server")
-        if current_package is not None and hasattr(current_package, "stack_manifest"):
-            delattr(current_package, "stack_manifest")
-        if server_package is not None and cached_attribute is not missing:
-            setattr(server_package, "stack_manifest", cached_attribute)
-        if cached_module is not missing:
-            sys.modules[module_name] = cached_module
 
 
 def _consumer_surface(

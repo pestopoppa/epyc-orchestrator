@@ -2,50 +2,17 @@
 
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
-
 from scripts.registry.stack_change_pipeline import (
-    StackChangePipelineConfig,
     _research_registry_staleness_step,
     main,
     run_stack_change_pipeline,
 )
-
-REL = "orchestration/model_registry.yaml"
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-
-
-def _make_origin_and_clone(tmp_path: Path) -> tuple[Path, Path]:
-    origin = tmp_path / "origin.git"
-    seed = tmp_path / "seed"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
-    (seed / "orchestration").mkdir()
-    (seed / REL).write_text("models: {a: {ctx_checkpoints: 32}}\n")
-    _git(seed, "add", REL)
-    _git(seed, "commit", "-q", "-m", "v1")
-    _git(seed, "remote", "add", "origin", str(origin))
-    _git(seed, "push", "-q", "origin", "main")
-    clone = tmp_path / "clone"
-    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
-    # A later commit lands on origin; the clone does not have it (stale).
-    (seed / REL).write_text("models: {a: {ctx_checkpoints: 32}, b: {}}\n")
-    _git(seed, "commit", "-q", "-am", "v2")
-    _git(seed, "push", "-q", "origin", "main")
-    return clone, seed
-
-
-def _cfg(tmp_path: Path, registry: Path, **kw) -> StackChangePipelineConfig:
-    return StackChangePipelineConfig(
-        mode="check", repo_root=tmp_path, research_registry=registry, **kw
-    )
+from tests.support.stack_pipeline_helpers import (
+    REL,
+    _cfg,
+    _git,
+    _make_origin_and_clone,
+)
 
 
 def test_refuses_stale_registry_naming_both_hashes(tmp_path):

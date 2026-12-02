@@ -6,12 +6,12 @@ that exact suite, so including itself would recurse.
 from __future__ import annotations
 
 import importlib
-from dataclasses import asdict
 import json
 import os
-from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
+from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -21,16 +21,14 @@ from scripts.registry.stack_change_pipeline import (
     run_stack_change_pipeline,
 )
 
-
 # Imported pytest fixtures are enrolled in this module's outer cases too.
 # Merely importing the scenario helpers inside a test does not apply their
 # hermetic runtime-attestation and realized-NUMA fixtures.
-from tests.unit.test_stack_change_pipeline_simulated_fixtures import (
-    _clean_runtime_attestation,
-    _pin_realized_compile_mode,
-)
+from tests.support import stack_pipeline_helpers as _stack_pipeline_helpers
 
-from tests.unit.test_stack_change_guard import _synthetic_stack_manifest_inputs
+_clean_runtime_attestation = _stack_pipeline_helpers._clean_runtime_attestation
+_pin_realized_compile_mode = _stack_pipeline_helpers._pin_realized_compile_mode
+_synthetic_stack_manifest_inputs = _stack_pipeline_helpers._synthetic_stack_manifest_inputs
 
 
 def _capture_report(report, capture_root: Path, label: str):

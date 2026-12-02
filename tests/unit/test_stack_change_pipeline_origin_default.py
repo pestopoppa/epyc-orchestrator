@@ -10,7 +10,7 @@ import pytest
 from scripts.registry import stack_change_pipeline as scp
 from src.registry import research_origin as ro
 from src.registry.model_descriptors import _source_metadata
-from tests.unit.test_stack_change_pipeline_staleness_guard import (
+from tests.support.stack_pipeline_helpers import (
     REL,
     _cfg,
     _git,

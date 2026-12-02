@@ -15,10 +15,9 @@ import pytest
 
 from scripts.server import stack_commands
 from scripts.validate import stack_change_guard
-from src.registry import model_descriptors, registry_compiler
-from src.registry import registry_validator
+from src.registry import model_descriptors, registry_compiler, registry_validator
 from src.registry import research_origin as ro
-from tests.unit.test_stack_change_pipeline_staleness_guard import (
+from tests.support.stack_pipeline_helpers import (
     REL,
     _git,
     _make_origin_and_clone,
