@@ -2,7 +2,6 @@
 Unit tests for FAISS embedding store and EpisodicStore FAISS backend.
 """
 
-import tempfile
 import sqlite3
 from pathlib import Path
 
@@ -15,10 +14,9 @@ class TestFAISSEmbeddingStore:
     """Tests for FAISSEmbeddingStore class."""
 
     @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for test data."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        """Temporary directory for test data."""
+        return tmp_path
 
     @pytest.fixture
     def store(self, temp_dir):
@@ -235,10 +233,9 @@ class TestNumpyEmbeddingStore:
     """Tests for NumpyEmbeddingStore (legacy backend)."""
 
     @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for test data."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        """Temporary directory for test data."""
+        return tmp_path
 
     @pytest.fixture
     def store(self, temp_dir):
@@ -278,10 +275,9 @@ class TestEpisodicStoreWithFAISS:
     """Integration tests for EpisodicStore with FAISS backend."""
 
     @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for test data."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        """Temporary directory for test data."""
+        return tmp_path
 
     @pytest.fixture
     def faiss_store(self, temp_dir):
@@ -543,10 +539,9 @@ class TestBackendEquivalence:
     """Tests to verify FAISS and NumPy backends produce equivalent results."""
 
     @pytest.fixture
-    def temp_dir(self):
-        """Create a temporary directory for test data."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        """Temporary directory for test data."""
+        return tmp_path
 
     def test_search_results_overlap(self, temp_dir):
         """Test that both backends return similar results for the same data."""
@@ -738,9 +733,8 @@ class TestOrphanTmpSweep:
     """
 
     @pytest.fixture
-    def temp_dir(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            yield Path(tmpdir)
+    def temp_dir(self, tmp_path):
+        return tmp_path
 
     @pytest.fixture
     def store(self, temp_dir):

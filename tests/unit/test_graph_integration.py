@@ -8,8 +8,6 @@ Tests the full flow of:
 """
 
 import pytest
-import tempfile
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -31,10 +29,9 @@ from orchestration.repl_memory.retriever import (
 
 
 @pytest.fixture
-def temp_dir():
-    """Create a temporary directory for all storage."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield Path(tmpdir)
+def temp_dir(tmp_path):
+    """Temporary directory for all storage."""
+    return tmp_path
 
 
 @pytest.fixture
