@@ -8,13 +8,12 @@ The Procedure Registry provides deterministic self-management for common orchest
 
 The registry consists of:
 - **ProcedureRegistry** - Loads and validates YAML procedures
-- **ProcedureScheduler** - Handles execution with dependency tracking
 - **11 YAML procedures** - Covering model lifecycle, benchmarking, and quality gates
 - **JSON Schema validation** - Ensures procedure correctness
 
 ## Architecture
 
-The registry is built around five components: a `ProcedureRegistry` that loads and validates YAML procedures, a `ProcedureScheduler` that resolves dependencies and runs jobs, the procedure YAML files themselves, a JSON Schema for validation, and a state directory for checkpointing. Each procedure follows a declarative format with metadata, permissions, typed inputs, steps with failure handling, and optional rollback.
+The registry is built around four components: a `ProcedureRegistry` that loads and validates YAML procedures, the procedure YAML files themselves, a JSON Schema for validation, and a state directory for checkpointing. Each procedure follows a declarative format with metadata, permissions, typed inputs, steps with failure handling, and optional rollback.
 
 <details>
 <summary>Core components and procedure format</summary>
@@ -24,13 +23,12 @@ The registry is built around five components: a `ProcedureRegistry` that loads a
 | Component | Purpose | Location |
 |-----------|---------|----------|
 | `ProcedureRegistry` | Load/validate/execute procedures | `orchestration/procedure_registry.py` |
-| `ProcedureScheduler` | Dependency-aware execution | `orchestration/procedure_scheduler.py` |
 | Procedure data models | `StepResult`, `ProcedureResult`, `ProcedureInput`, `ProcedureStep`, `Procedure`, `ProcedureValidationError`, `ProcedureExecutionError` | `orchestration/procedure_models.py` |
 | Procedure YAMLs | Declarative task definitions | `orchestration/procedures/*.yaml` |
 | Schema | JSON Schema for validation | `orchestration/procedure.schema.json` |
 | State directory | Execution state/checkpoints | `orchestration/procedures/state/` |
 
-**Note (2026-05 refactor, Task J)**: Pure data models were extracted from `procedure_registry.py` into a dedicated `procedure_models.py` module for clearer separation between declarative shape and executor logic. `ProcedureRegistry` and `ProcedureScheduler` remain in their original modules, and every model class is re-exported from `procedure_registry` for backward compatibility — existing `from orchestration.procedure_registry import Procedure, StepResult, ...` imports continue to work unchanged.
+**Note (2026-05 refactor, Task J)**: Pure data models were extracted from `procedure_registry.py` into a dedicated `procedure_models.py` module for clearer separation between declarative shape and executor logic. `ProcedureRegistry` remains in its original module, and every model class is re-exported from `procedure_registry` for backward compatibility — existing `from orchestration.procedure_registry import Procedure, StepResult, ...` imports continue to work unchanged.
 
 ### Procedure Definition Format
 
@@ -240,94 +238,9 @@ result = registry.execute(
 </details>
 </details>
 
-## ProcedureScheduler
-
-The scheduler sits on top of the registry and adds dependency resolution, priority-based ordering, and persistent state. You schedule multiple procedures as jobs, wire them together with `depends_on`, and call `run_all()` to execute the entire DAG. The scheduler saves its state to disk so it can resume after a restart.
-
-<details>
-<summary>Scheduler API and state management</summary>
-
-### Scheduling with Dependencies
-
-<details>
-<summary>Code: scheduling a procedure chain</summary>
-
-```python
-from orchestration.procedure_scheduler import ProcedureScheduler
-
-scheduler = ProcedureScheduler(registry)
-
-# Schedule a chain of procedures
-job1 = scheduler.schedule(
-    "benchmark_new_model",
-    model_path="/path/to/model.gguf",
-    priority=10
-)
-
-job2 = scheduler.schedule(
-    "update_registry_performance",
-    depends_on=[job1],  # Wait for benchmark to complete
-    model_name="NewModel",
-    priority=5
-)
-
-job3 = scheduler.schedule(
-    "add_model_quirks",
-    depends_on=[job2],  # Wait for registry update
-    model_name="NewModel",
-    quirk_description="Requires temp=0.7 for spec decode"
-)
-
-# Execute all scheduled procedures
-results = scheduler.run_all()
-
-for job_id, result in results.items():
-    print(f"{job_id}: {'✓' if result.success else '✗'}")
-```
-
-</details>
-
-### Job Status & Monitoring
-
-<details>
-<summary>Code: job status queries</summary>
-
-```python
-# Check job status
-status = scheduler.get_job_status(job1)
-print(f"Status: {status.status}")  # PENDING, RUNNING, COMPLETED, FAILED, BLOCKED
-
-# Get execution progress
-progress = scheduler.get_progress()
-print(f"Completed: {progress['completed']}/{progress['total']}")
-print(f"Running: {progress['running']}")
-print(f"Blocked: {progress['blocked']}")
-```
-
-</details>
-
-### Persistent State
-
-The scheduler persists state to survive restarts:
-
-<details>
-<summary>Code: state persistence</summary>
-
-```python
-# State is automatically saved to:
-# /mnt/raid0/llm/epyc-orchestrator/orchestration/procedures/state/scheduler.json
-
-# After restart, reload state
-scheduler = ProcedureScheduler(registry, persist_state=True)
-# Automatically resumes pending jobs
-```
-
-</details>
-</details>
-
 ## Approval Workflows
 
-Destructive or sensitive procedures can require explicit approval before they execute. Mark a procedure with `requires_approval: true` and `destructive: true` in its permissions block, and the scheduler will pause execution and return an `ApprovalRequired` checkpoint. You then call `registry.approve()` with the checkpoint ID to resume.
+Destructive or sensitive procedures can require explicit approval before they execute. Mark a procedure with `requires_approval: true` and `destructive: true` in its permissions block, and the registry will pause execution and return an `ApprovalRequired` checkpoint. You then call `registry.approve()` with the checkpoint ID to resume.
 
 <details>
 <summary>Approval flow and permissions</summary>
@@ -428,7 +341,6 @@ Procedures cut token usage by roughly 88% compared to having the LLM reason thro
 <summary>File and resource references</summary>
 
 - **ProcedureRegistry**: `orchestration/procedure_registry.py`
-- **ProcedureScheduler**: `orchestration/procedure_scheduler.py`
 - **Procedure data models**: `orchestration/procedure_models.py` (extracted 2026-05)
 - **Procedure YAMLs**: `orchestration/procedures/*.yaml` (11 files)
 - **Schema**: `orchestration/procedure.schema.json`

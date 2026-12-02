@@ -12,7 +12,6 @@ This folder contains the schemas, validators, configuration, and **self-manageme
 | `model_registry.yaml` | Deterministic model → role mapping with acceleration configs |
 | `procedure.schema.json` | JSON Schema for procedure YAML validation |
 | `procedure_registry.py` | Procedure loader, validator, and executor |
-| `procedure_scheduler.py` | Background job scheduler with pause/resume |
 | `procedures/` | YAML procedure definitions (11 procedures) |
 | `procedures/state/` | Procedure execution state files |
 | `checkpoints/` | Server config checkpoints for hot-swap |
