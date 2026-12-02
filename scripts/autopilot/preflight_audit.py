@@ -26,7 +26,10 @@ from src.registry.stack_priors import (
     stack_prior_primary_port,
     stack_prior_serving,
 )
-from scripts.autopilot.journal_shards import journal_shards, resolve_journal_paths
+from scripts.autopilot.journal_shards import (  # noqa: F401
+    journal_shards,  # re-exported for back-compat
+    resolve_journal_paths,
+)
 from src.autopilot_core.baseline_ledger import canonical_jsonable
 from src.autopilot_core.journal_reconstruction import (
     fold_supersession_events,
@@ -191,7 +194,8 @@ def _jsonl_paths(path: Path) -> list[Path]:
     path keeps its single-file meaning.
     """
     if path.is_dir():
-        return journal_shards(path)
+        base = path / "autopilot_journal.jsonl"
+        return [p for p in resolve_journal_paths(base) if p.is_file()]
     return resolve_journal_paths(path)
 
 

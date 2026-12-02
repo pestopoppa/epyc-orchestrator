@@ -30,7 +30,6 @@ tunables, ``_iter_eval_rows``, the observer) live HERE: patch this module, not
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import logging
 import math
@@ -41,6 +40,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
+
+from src.autopilot_core.question_identity import stable_question_qid  # noqa: E402,F401
 
 log = logging.getLogger("autopilot.prompt_forge")
 
@@ -1141,16 +1142,6 @@ def _iter_eval_rows(path: Path):
     for row in data or []:
         if isinstance(row, dict):
             yield row
-
-
-def stable_question_qid(suite: str, prompt_text: str) -> str:
-    """Text-only question identity; MUST equal ``eval_tower._stable_question_qid``.
-
-    Duplicated rather than imported so the proposer does not import the eval
-    tower; a unit test pins the parity.
-    """
-    payload = f"{suite}\x00{prompt_text}".encode("utf-8", errors="replace")
-    return hashlib.sha1(payload).hexdigest()[:16]
 
 
 def _is_identifier_shaped(raw: str) -> bool:

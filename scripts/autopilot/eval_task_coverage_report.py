@@ -68,19 +68,25 @@ def default_pool_path() -> Path | None:
 
 def resolve_journal_paths(paths: list[Path] | None, journal_dir: Path) -> list[Path]:
     try:
-        from scripts.autopilot.journal_shards import journal_shards
+        from scripts.autopilot.journal_shards import DEFAULT_STEM, DEFAULT_SUFFIX
+        from scripts.autopilot.journal_shards import resolve_journal_paths as _resolve
     except ImportError:
-        from journal_shards import journal_shards
+        from journal_shards import DEFAULT_STEM, DEFAULT_SUFFIX
+        from journal_shards import resolve_journal_paths as _resolve
+
+    def _dir_shards(directory: Path) -> list[Path]:
+        # Delegate to the canonical resolver; drop its non-existent base fallback.
+        return [p for p in _resolve(directory / f"{DEFAULT_STEM}{DEFAULT_SUFFIX}") if p.is_file()]
 
     if paths:
         resolved: list[Path] = []
         for path in paths:
             if path.is_dir():
-                resolved.extend(journal_shards(path))
+                resolved.extend(_dir_shards(path))
             else:
                 resolved.append(path)
         return sorted(dict.fromkeys(resolved), key=_shard_sort_key)
-    return journal_shards(journal_dir)
+    return _dir_shards(journal_dir)
 
 
 def load_jsonl(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
