@@ -909,6 +909,11 @@ def _run_client_tool_completion(
 
     send_tools, pctx = select_native_tools_ex(request.tools, messages, request.tool_choice, scope=str(role))
 
+    ptc_kwargs: dict[str, Any] = (
+        {} if request.parallel_tool_calls is None
+        else {"parallel_tool_calls": request.parallel_tool_calls}
+    )
+
     def _call(msgs: list[dict[str, Any]], tools: Any) -> dict[str, Any]:
         return primitives.chat_completion_call(
             msgs,
@@ -917,6 +922,7 @@ def _run_client_tool_completion(
             tool_choice=request.tool_choice,
             n_tokens=request.max_tokens,
             on_chunk=on_chunk,
+            **ptc_kwargs,
             **sampling_kwargs,
         )
 

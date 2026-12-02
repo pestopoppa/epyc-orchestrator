@@ -158,6 +158,11 @@ class OpenAIChatRequest(BaseModel):
         "default REPL mode 'none' suppresses the rendered tool block and any other value is "
         "rendered as advisory prompt text, not enforced.",
     )
+    parallel_tool_calls: bool | None = Field(
+        default=None,
+        description="OpenAI parallel_tool_calls flag. Forwarded to the backend ONLY with "
+        "x_tool_mode='client' and only when set; omitted otherwise (backend default).",
+    )
     # Extension fields — orchestrator routing overrides
     x_orchestrator_role: str | None = Field(
         default=None,

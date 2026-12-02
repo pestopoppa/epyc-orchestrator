@@ -191,3 +191,57 @@ def test_tap_audit_detects_dropped_and_truncated():
         audit_tap_tool_call_retention([{"parts": [{"type": "task"}], "content": "x"}])["join_ready"]
         is False
     )
+
+
+# --- parallel_tool_calls forwarding (model -> route -> primitives payload) ---
+
+
+def test_request_model_parallel_tool_calls_field():
+    from src.api.models.openai import OpenAIChatRequest
+
+    msgs = [{"role": "user", "content": "hi"}]
+    assert OpenAIChatRequest(messages=msgs).parallel_tool_calls is None
+    assert OpenAIChatRequest(messages=msgs, parallel_tool_calls=True).parallel_tool_calls is True
+    assert OpenAIChatRequest(messages=msgs, parallel_tool_calls=False).parallel_tool_calls is False
+
+
+def _forwarded_kwargs(client, **kw):
+    body = _body(**kw)
+    if body.get("parallel_tool_calls", 0) is None:
+        del body["parallel_tool_calls"]
+    r = client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.text
+    import src.llm_primitives as m
+
+    return m.LLMPrimitives().chat_completion_call.call_args.kwargs
+
+
+@pytest.mark.parametrize("val", [True, False])
+def test_route_forwards_parallel_tool_calls(client, val):
+    assert _forwarded_kwargs(client, parallel_tool_calls=val)["parallel_tool_calls"] is val
+
+
+def test_route_omits_parallel_tool_calls_when_unset(client):
+    assert "parallel_tool_calls" not in _forwarded_kwargs(client, parallel_tool_calls=None)
+
+
+@pytest.mark.parametrize("val", [True, False, None])
+def test_primitives_payload_parallel_tool_calls(val):
+    from src.llm_primitives import LLMPrimitives
+
+    p = LLMPrimitives(mock_mode=False)
+    p.mock_mode = False
+    seen = {}
+
+    def fake_real_call(*_a, **_k):
+        seen.update(p._chat_payload_ctx.get())
+        return "ok"
+
+    p._real_call = fake_real_call
+    p.chat_completion_call(
+        [{"role": "user", "content": "x"}], role="frontdoor", parallel_tool_calls=val
+    )
+    if val is None:
+        assert "parallel_tool_calls" not in seen
+    else:
+        assert seen["parallel_tool_calls"] is val

@@ -1111,6 +1111,7 @@ class LLMPrimitives(
         top_p: float | None = None,
         top_k: int | None = None,
         on_chunk: Callable[[str], None] | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> dict[str, Any]:
         """HS-4 P0.1: one structured chat-completions call (client tool mode).
 
@@ -1145,6 +1146,8 @@ class LLMPrimitives(
             payload["tools"] = tools
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
+        if parallel_tool_calls is not None:
+            payload["parallel_tool_calls"] = parallel_tool_calls
         # The text form is what the prefix-cache slot router hashes and the tap
         # records as the prompt; the backend sends the structured payload.
         trace_prompt = json.dumps(payload, sort_keys=True)
