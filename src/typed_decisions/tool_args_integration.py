@@ -399,6 +399,20 @@ def _run_tool_argument_shadow(
         if "llm_call" in vars(primitives):
             proposal = ShadowArgumentProposal("abstained", None, "instance_llm_call_override")
             raise _ShadowInstanceOverride
+        # copy.copy shares _default_scope and the scope ContextVar object, so
+        # ScopeField writes (total_calls, call_log, ...) would land on the
+        # foreground RequestScope. Give the clone its own scope and ContextVar.
+        if hasattr(primitives, "_request_scope_ctx"):
+            import contextvars
+
+            from src.llm_primitives.request_scope import RequestScope
+
+            shadow_primitives._default_scope = RequestScope(
+                cache_prompt=getattr(primitives, "cache_prompt", None)
+            )
+            shadow_primitives._request_scope_ctx = contextvars.ContextVar(
+                "llm_primitives_shadow_request_scope", default=None
+            )
         shadow_primitives.call_log = []
         shadow_primitives._request_trace_keys = dict(request_trace_keys)
         bind_usage = getattr(shadow_primitives, "bind_request_usage", None)
