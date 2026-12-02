@@ -1,6 +1,6 @@
 """Unit tests never write the LIVE production inference tap.
 
-`tests/unit/conftest.py::_hermetic_inference_tap` turns the tap off for every
+`tests/conftest.py::_hermetic_inference_tap` turns the tap off for every
 unit test. Before it existed, `test_edit_transaction.py`'s concurrent
 `_real_call` test (and others driving the real `_real_call` with mocked
 backends) appended `ROLE=role_a`/`role_b` sections to

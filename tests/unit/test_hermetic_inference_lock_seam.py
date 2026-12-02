@@ -1,7 +1,7 @@
 """TD-21: prove the tests/unit/ hermetic seam actually keeps the real
 inference lock / contention gate out of unit tests.
 
-`tests/unit/conftest.py::_hermetic_inference_lock_and_contention_gate` is an
+`tests/conftest.py::_hermetic_inference_lock_and_contention_gate` is an
 autouse fixture that redirects `ORCHESTRATOR_PATHS_TMP_DIR` and forces
 `ORCHESTRATOR_PER_REGION_LOCKS` off for every test in this directory. This
 module is the seam's own regression test: it drives a REAL `LLMPrimitives`

@@ -182,6 +182,29 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "perf_benchmark: marks timing-sensitive performance benchmarks"
     )
+    config.addinivalue_line(
+        "markers",
+        "real_inference_lock_state: opt out of the hermetic "
+        "inference-lock/contention-gate fixture and exercise the real "
+        "env-derived lock path / gate host reads.",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_kv_slot_io: opt out of the hermetic KV-slot fixture "
+        "(real llama-server slot HTTP helpers + real kv_slots directory).",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_inference_tap: opt out of the hermetic inference-tap "
+        "fixture (real INFERENCE_TAP_* env + real on-disk tap sentinel).",
+    )
+    config.addinivalue_line(
+        "markers",
+        "repl_in_process: the test needs in-process REPL internals that the opt-in contained child lane "
+        "(ORCHESTRATOR_REPL_CHILD_LANE) legitimately replaces (SIGALRM / the in-process deadline handler, mocks of "
+        "the in-process executor, unencodable injected globals, validator message text); pin the lane and the "
+        "validation flag OFF. Not for tool coverage: the lane brokers the full tool surface, so tool tests run in it.",
+    )
 
     # Check available memory only on the production host (not on dev/CI boxes).
     # Downgrade to a warning when running without pytest-xdist (-n).
@@ -468,7 +491,8 @@ def _hermetic_long_prefill_lease(tmp_path_factory):
     production lease (and stall real long prefills) for as long as the test
     holds it. Each test gets its own directory, so a lease a test never releases
     cannot leak into the next one either. Only this module's resolver is
-    patched, never ``ORCHESTRATOR_TMP_DIR`` (see tests/unit/conftest.py for why
+    patched, never ``ORCHESTRATOR_TMP_DIR`` (see the
+    ``_hermetic_inference_lock_and_contention_gate`` fixture in this file for why
     a global tmp-dir override is the wrong seam).
 
     Uses a PRIVATE ``MonkeyPatch``, not the ``monkeypatch`` fixture: requesting
@@ -675,3 +699,127 @@ def _isolate_seeding_batch_telemetry(monkeypatch, tmp_path):
         ):
             monkeypatch.setattr(module, "_BATCH_HISTORY_PATH", path)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _repl_in_process_pin(request, monkeypatch):
+    if request.node.get_closest_marker("repl_in_process") is not None:
+        monkeypatch.setenv("ORCHESTRATOR_REPL_CHILD_LANE", "0")
+        monkeypatch.setenv("ORCHESTRATOR_REPL_TOOL_ARG_VALIDATION", "0")  # also: validator/schema text differs
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_scout_reserve_dir(tmp_path, monkeypatch):
+    """Scout slot reservations are a shared on-disk store; never touch the live one."""
+    monkeypatch.setenv("EPYC_SCOUT_RESERVE_DIR", str(tmp_path / "scout-reserve"))
+    # Same for the host-wide KV-pool token/queue reservations (kv_pool_admission).
+    monkeypatch.setenv("EPYC_KVPOOL_RESERVE_DIR", str(tmp_path / "kvpool-reserve"))
+    yield
+
+
+@pytest.fixture(scope="session")
+def _hermetic_inference_tap_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("hermetic_inference_tap")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_inference_tap(request, monkeypatch, _hermetic_inference_tap_dir):
+    """Keep tests out of the LIVE production inference tap.
+
+    `src.runtime.inference_tap.is_active()` is true when EITHER the
+    `INFERENCE_TAP_FILE` env var is set OR the on-disk sentinel
+    (`<paths.tmp_dir>/.inference_tap_active`, written by the autopilot TUI and
+    left in place on this host) names a tap file. A test that drives the
+    real `LLMPrimitives._real_call()` with mocked backends therefore appended
+    fake sections to the live tap log / `inference_tap_events.jsonl` (the files
+    the dashboard reads as live traffic). This fixture clears the env keys and
+    points the module's cached sentinel path at a file that never exists, so the
+    tap is OFF by default. A test that exercises the tap sets `INFERENCE_TAP_FILE`
+    (or its own `_SENTINEL`) itself; its monkeypatch applies after this one.
+    """
+    if request.node.get_closest_marker("real_inference_tap") is not None:
+        yield
+        return
+    import src.runtime.inference_tap as tap_mod
+
+    monkeypatch.delenv("INFERENCE_TAP_FILE", raising=False)
+    monkeypatch.delenv("INFERENCE_TAP_EVENTS_FILE", raising=False)
+    monkeypatch.setattr(
+        tap_mod, "_SENTINEL", str(_hermetic_inference_tap_dir / ".inference_tap_active")
+    )
+    monkeypatch.setattr(tap_mod, "_sentinel_cache", ("", 0.0))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_kv_slot_io(request, monkeypatch):
+    """Keep tests off the LIVE llama-servers' slot API and slot directory.
+
+    `ConcurrencyAwareBackend` tests build backends on `http://localhost:8070`
+    (+ 8080/8180), the live frontdoor servers on this host. Any test that reached
+    `_migrate_kv` without stubbing the slot helpers made the live :8070 server
+    write/restore/erase real KV slot files (disk-leak audit item 3). The helpers
+    are replaced with offline doubles that fail closed, and the slot-dir resolver
+    returns nothing so no backend lists or sweeps the real directory. A test that
+    stubs the helpers itself overrides these (its monkeypatch applies after this).
+    """
+    if request.node.get_closest_marker("real_kv_slot_io") is not None:
+        yield
+        return
+    import src.backends.concurrency_aware as ca_mod
+    import src.backends.kv_slot_files as ks_mod
+
+    monkeypatch.setattr(ca_mod, "_slot_save", lambda *a, **k: None)
+    monkeypatch.setattr(ca_mod, "_slot_restore", lambda *a, **k: None)
+    monkeypatch.setattr(ca_mod, "_slot_erase", lambda *a, **k: False)
+    monkeypatch.setattr(ks_mod, "default_slot_save_dirs", lambda *roles: [])
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_inference_lock_and_contention_gate(request, tmp_path_factory, monkeypatch):
+    """Keep tests off the host's real inference lock and contention-gate state (TD-21).
+
+    A real `LLMPrimitives._real_call()` with mocked backends still reaches the
+    cross-role contention gate (reads host `/proc/locks` / region-lock files when
+    ORCHESTRATOR_PER_REGION_LOCKS is truthy) and the host-wide fcntl inference lock
+    (`<paths.tmp_dir>/heavy_model.lock`, blocks up to 180s on real sessions).
+
+    Surgical seam, NOT an env override: patches ONLY the `get_config` name binding
+    inside `src.runtime.inference_lock` (`paths.tmp_dir` -> private dir) and swaps
+    the `get_gate()` singleton for one with `active_holders_fn=lambda: {}`. A global
+    env/`reset_config()` override rippled into unrelated `get_config()` consumers
+    and broke `tmp_path` listings, `test_all_paths_on_raid`, etc. Opt out with
+    ``@pytest.mark.real_inference_lock_state``.
+    """
+    if request.node.get_closest_marker("real_inference_lock_state") is not None:
+        yield
+        return
+
+    import src.runtime.inference_lock as rt_lock
+    from src.scheduling import contention_gate as gate_mod
+
+    # A dedicated tmp dir OUTSIDE this test's own `tmp_path`, so a test that
+    # asserts an exact directory listing / file count on its own `tmp_path`
+    # never sees this fixture's scratch directory as a surprise extra entry.
+    lock_dir = tmp_path_factory.mktemp("hermetic_inference_lock")
+
+    real_get_config = rt_lock.get_config
+
+    def _patched_get_config():
+        cfg = real_get_config()
+        patched_paths = dataclasses.replace(cfg.paths, tmp_dir=lock_dir)
+        return dataclasses.replace(cfg, paths=patched_paths)
+
+    monkeypatch.setattr(rt_lock, "get_config", _patched_get_config)
+
+    previous_gate = gate_mod._GATE_SINGLETON
+    with gate_mod._GATE_SINGLETON_LOCK:
+        gate_mod._GATE_SINGLETON = gate_mod.ContentionGate(active_holders_fn=lambda: {})
+
+    try:
+        yield lock_dir
+    finally:
+        with gate_mod._GATE_SINGLETON_LOCK:
+            gate_mod._GATE_SINGLETON = previous_gate

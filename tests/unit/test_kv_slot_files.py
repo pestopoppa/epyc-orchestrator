@@ -349,7 +349,7 @@ def test_unusable_policy_falls_back_to_safe_default(tmp_path):
     assert KS.SAFE_DEFAULT_POLICY.sweep_enabled is False
 
 
-# ── hermetic seam (tests/unit/conftest.py::_hermetic_kv_slot_io) ─────────
+# ── hermetic seam (tests/conftest.py::_hermetic_kv_slot_io) ─────────
 
 
 def test_unit_suite_never_reaches_live_slot_api(monkeypatch):

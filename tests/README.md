@@ -5,7 +5,7 @@
 - Parallel: `pytest tests -n 4` (never `-n auto`; max safe workers is 8, see `tests/conftest.py`).
 
 ## Hermetic harness
-Root `tests/conftest.py` (and `tests/unit/conftest.py`) set session-scoped env/fixtures so tests
+Root `tests/conftest.py` set session-scoped env/fixtures so tests
 never write to production state: progress log dir, trace DB, runtime flags, KB-RAG telemetry,
 serving-calls log, GPU window, context limits, long-prefill lease, inference tap, KV-slot IO and
 inference lock. Each exists because of a past production leak; see the fixture docstring for the
