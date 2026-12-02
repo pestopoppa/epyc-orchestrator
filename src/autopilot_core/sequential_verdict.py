@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
-from .measurement_guards import is_quality_admissible
+from .measurement_guards import decision_question_outcomes, is_quality_admissible
 
 
 log = logging.getLogger(__name__)
@@ -639,11 +639,10 @@ def _coerce_question_results(
         # producer must filter before calling (autopilot._question_outcome_map).
         return {str(qid): bool(correct) for qid, correct in question_results.items()}
     outcomes: dict[str, bool] = {}
-    for item in question_results:
+    rows, _excluded = decision_question_outcomes(list(question_results))
+    for item in rows:
         qid = str(item.get("qid") or item.get("question_id") or "").strip()
         if not qid:
-            continue
-        if not is_quality_admissible(item.get("disposition")):
             continue
         outcomes[qid] = bool(item.get("correct"))
     return outcomes

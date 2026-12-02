@@ -91,6 +91,7 @@ from src.autopilot_core.rlvr_verifiers import (
 )
 from src.autopilot_core.live_reproductions import live_reproductions
 from src.autopilot_core.measurement_guards import (
+    decision_question_outcomes as _decision_question_outcomes,
     is_quality_admissible as _is_quality_admissible,
 )
 from experiment_journal import (
@@ -1541,7 +1542,9 @@ def _blacklisted_action_skip(action: dict[str, Any], blocked_reason: str) -> Ski
     return SkipOutcome("invalid", f"action blacklisted: {blocked_reason}", action_type)
 
 
-def _question_outcome_map(question_results: Any) -> dict[str, bool]:
+def _question_outcome_map(
+    question_results: Any, row_details: Mapping[str, Any] | None = None
+) -> dict[str, bool]:
     """Normalize compact question result rows into a sequential verdict map.
 
     CJ-8: rows whose ``disposition`` carries no quality signal (``infra_failed``,
@@ -1553,15 +1556,11 @@ def _question_outcome_map(question_results: Any) -> dict[str, bool]:
     if not isinstance(question_results, list):
         return {}
     outcomes: dict[str, bool] = {}
-    for item in question_results:
-        if not isinstance(item, dict):
-            continue
+    rows, _excluded = _decision_question_outcomes(question_results, row_details=row_details)
+    for item in rows:
         qid = str(item.get("qid") or item.get("question_id") or "").strip()
-        if not qid:
-            continue
-        if not _is_quality_admissible(item.get("disposition")):
-            continue
-        outcomes[qid] = bool(item.get("correct"))
+        if qid:
+            outcomes[qid] = bool(item.get("correct"))
     return outcomes
 
 

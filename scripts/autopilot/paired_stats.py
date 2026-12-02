@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from src.autopilot_core.measurement_guards import decision_question_outcomes
 from src.autopilot_core.journal_reconstruction import fold_supersession_events
 from src.autopilot_core.typed_outcome import (
     DEFAULT_ALPHA as _TYPED_DEFAULT_ALPHA,
@@ -93,10 +94,10 @@ def extract_question_outcomes(row: dict[str, Any]) -> list[QuestionOutcome]:
         or row.get("question_results")
         or []
     )
+    row_details = eval_details if isinstance(eval_details, Mapping) else None
+    raw_results, _excluded = decision_question_outcomes(raw_results, row_details=row_details)
     outcomes: list[QuestionOutcome] = []
     for item in raw_results:
-        if not isinstance(item, dict):
-            continue
         qid = str(item.get("qid") or item.get("question_id") or "").strip()
         if not qid:
             continue

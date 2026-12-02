@@ -39,8 +39,10 @@ __all__ = [
     "INBAND_ERROR_PREFIX",
     "INFRA_ERROR_PATTERNS",
     "INFRA_FAILURE_REASONS",
+    "DEFAULT_EXCLUDED_DECISION_PARTITIONS",
     "INFRA_PROVENANCE_CLASSES",
     "NON_QUALITY_DISPOSITIONS",
+    "decision_question_outcomes",
     "forced_role_serving_mismatch",
     "inband_error_text",
     "infra_failure_reason",
@@ -168,6 +170,50 @@ def is_quality_admissible(disposition: Any) -> bool:
     """
     text = "" if disposition is None else str(disposition).strip()
     return text not in NON_QUALITY_DISPOSITIONS
+
+
+# B2-M1: partitions that never enter a promotion/verdict decision statistic.
+DEFAULT_EXCLUDED_DECISION_PARTITIONS = frozenset({"tool_sentinel", "audit"})
+
+
+def decision_question_outcomes(
+    question_results: Any,
+    *,
+    excluded_partitions: Any = DEFAULT_EXCLUDED_DECISION_PARTITIONS,
+    row_details: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Filter per-question rows to the decision-eligible set.
+
+    Drops non-mapping rows, rows whose disposition is not quality-admissible
+    (absent disposition stays admissible), and rows in an excluded partition.
+    ``row_details["decision_excluded_partitions"]`` overrides the default set.
+    Returns ``(kept_rows, excluded_counts)``; counts are keyed
+    ``disposition:<d>`` / ``partition:<p>``.
+    """
+    effective = frozenset(str(x) for x in excluded_partitions)
+    if isinstance(row_details, Mapping):
+        override = row_details.get("decision_excluded_partitions")
+        if isinstance(override, (list, set, tuple, frozenset)) and override:
+            effective = frozenset(str(x) for x in override)
+    kept: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    if not isinstance(question_results, (list, tuple)):
+        return kept, counts
+    for qr in question_results:
+        if not isinstance(qr, Mapping):
+            continue
+        disposition = qr.get("disposition")
+        if not is_quality_admissible(disposition):
+            key = f"disposition:{str(disposition).strip()}"
+            counts[key] = counts.get(key, 0) + 1
+            continue
+        partition = str(qr.get("partition") or qr.get("eval_partition") or "").strip()
+        if partition and partition in effective:
+            key = f"partition:{partition}"
+            counts[key] = counts.get(key, 0) + 1
+            continue
+        kept.append(qr if isinstance(qr, dict) else dict(qr))
+    return kept, counts
 
 # The wire names under which the live-serving pipeline stamps a disposition onto
 # a TASK_FAILED progress entry's `completion_meta`, so the asynchronous reward
