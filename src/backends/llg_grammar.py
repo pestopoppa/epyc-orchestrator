@@ -6,10 +6,10 @@ llguidance on its own, but a raw GBNF ``grammar`` stays on the stock sampler:
 ``llama_sampler_init_llg`` (as Lark). This module converts GBNF to that form with
 the vendored upstream converter (llguidance v1.0.1 ``gbnf_to_lark``).
 
-OFF by default. ``ORCHESTRATOR_GRAMMAR_LLGUIDANCE=1`` turns it on, and only for a
-llama-server built with ``LLAMA_LLGUIDANCE``: production v10 is not, and a
-``%llguidance`` grammar there reaches ``GGML_ABORT`` and kills the server (see
-``src/backends/grammar_guard.py``). Stays OFF until the V11-122 serving A/B passes.
+ON by default since ``production-consolidated-v11`` (``32a68f07a``, built with
+``-DLLAMA_LLGUIDANCE=ON``; V11-122-PROMOTE-FLAG). Set
+``ORCHESTRATOR_GRAMMAR_LLGUIDANCE=0`` on any ``v10`` rollback so raw GBNF stays on the
+stock sampler and ``src/backends/grammar_guard.py`` re-arms its ``%llguidance`` guard.
 """
 
 from __future__ import annotations

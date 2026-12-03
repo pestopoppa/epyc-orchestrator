@@ -30,7 +30,18 @@ BAD = '%llguidance {}\nstart: "a"'
 GBNF = 'root ::= "yes" | "no"'
 
 
+@pytest.fixture(autouse=True)
+def _disable_llguidance_for_v10_guard_tests(monkeypatch):
+    # v11 enables ORCHESTRATOR_GRAMMAR_LLGUIDANCE by default; guard rejection tests
+    # exercise the v10-rollback / opted-out posture (=0).
+    monkeypatch.setenv("ORCHESTRATOR_GRAMMAR_LLGUIDANCE", "0")
+
+
 class TestRejectUnsafeGrammar:
+    def test_allows_llguidance_when_v11_flag_default_on(self, monkeypatch):
+        monkeypatch.delenv("ORCHESTRATOR_GRAMMAR_LLGUIDANCE", raising=False)
+        reject_unsafe_grammar(BAD)
+
     def test_rejects_leading_llguidance(self):
         with pytest.raises(HTTPException) as exc:
             reject_unsafe_grammar(BAD)

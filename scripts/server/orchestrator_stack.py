@@ -1554,7 +1554,7 @@ def _resolve_thread_count(role_name: str, numa_instance: int = 0) -> str:
     thread count its NUMA_CONFIG entry actually specifies.
     """
     recipe = recipe_for(role_name)
-    if recipe:
+    if recipe and ("cpu_shape" in recipe or "threads" in recipe):
         shape = recipe.get("cpu_shape")
         if shape not in _CPU_SHAPES:
             raise ValueError(f"{role_name}: undefined recipe cpu_shape {shape!r}")
@@ -2975,6 +2975,11 @@ def start_orchestrator(
     # legacy per-role build (Fix-A delegations + priors alias records) is
     # retained as the rollback substrate until the post-soak §5 cleanup.
     env.setdefault("ORCHESTRATOR_FLEET_LAYER", "1")
+    # V11-122-PROMOTE-FLAG (2026-12-03, production-consolidated-v11 @ 32a68f07a):
+    # v11 is built with -DLLAMA_LLGUIDANCE=ON; default ON so GBNF grammars route
+    # through llguidance (ORCHESTRATOR_TURN1_GRAMMAR remains OFF per decision D2).
+    # Instant rollback on v10: launch with ORCHESTRATOR_GRAMMAR_LLGUIDANCE=0.
+    env.setdefault("ORCHESTRATOR_GRAMMAR_LLGUIDANCE", "1")
     # P6.2-A2 (2026-05-21): frontdoor-specialist verifier loaded by the API
     # service when the gate flag is on. Defaults below put it in SHADOW MODE —
     # the verifier runs and logs P(success) to last_decision_meta but never

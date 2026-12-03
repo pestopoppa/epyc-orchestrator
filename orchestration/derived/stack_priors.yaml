@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-02T14:58:08Z'
+compiled_at: '2026-12-03T09:48:08Z'
 status: compiled
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 25b08ccace400d0468230dda0c38837b34d3a182abe9924750026bd60371b7d6
-    repo_commit: e4d8a034
+    sha256: 56d68ebbc4f63e9e6156c6dc3ea83aeb1f804733d0bdd5de787bc537b1dfbb5e
+    repo_commit: e8030105
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: e239385ced994e1db4e5ae0927c4a0aec23e92914b89e61b4875052ed308c432
-    repo_commit: e4d8a034
+    sha256: 87717584b204bbca823f425ecbc62fcd5b19320429a345b0aca1d5341b8236cc
+    repo_commit: e8030105
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: f7f47cbc4bea3594ce1d258a0eac37e6eb633037a526fe8eb061586197ee4ca5
-    repo_commit: e4d8a034
+    repo_commit: e8030105
   stack_numa:
     path: scripts/server/stack_numa.py
     sha256: a8f988585eae89d4a5352bc22bef52448da9b54f3d6d156e92103436340581e0
-    repo_commit: e4d8a034
+    repo_commit: e8030105
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 8ebd0f7e92b5d27b252211bf7e7c912775711db9f0ee8701c908ba96712b4583
-    repo_commit: e4d8a034
+    repo_commit: e8030105
   stack_topology:
     path: orchestration/stack_topology.yaml
     sha256: b97a23da2686c736605ce0f1c2cf40e791f5ceefb0f47b509806a7d1a76b93fb
-    repo_commit: e4d8a034
+    repo_commit: e8030105
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
-    sha256: dea4bbe1c0b45094bf9a417a1f3126a649eb9bf661f7800d9a2f380fb15ef5c2
-    repo_commit: e4d8a034
+    sha256: 582866822d9708268bc732ad2a5f070100ce5c3ba719e80fe013ddf42b3d8842
+    repo_commit: e8030105
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: e4d8a034
+    repo_commit: e8030105
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: e4d8a034
+    repo_commit: e8030105
 roles:
   architect_critic:
     role: architect_critic
@@ -189,7 +189,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 47.79
+      throughput_tps: 113.78
       quality_overall: null
       quality_by_axis:
         local:
@@ -320,7 +320,7 @@ roles:
       speed:
       - date: '2026-08-22'
         protocol: server_mode throughput
-        value_tps: 47.79
+        value_tps: 113.78
     known_gaps: []
   architect_general:
     role: architect_general
@@ -417,7 +417,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 52.7
+      throughput_tps: 62.06
       quality_overall: null
       quality_by_axis:
         local:
@@ -506,7 +506,7 @@ roles:
       speed:
       - date: '2026-09-14'
         protocol: server_mode throughput
-        value_tps: 52.7
+        value_tps: 62.06
     known_gaps: []
   coder_escalation:
     role: coder_escalation
@@ -607,7 +607,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 47.79
+      throughput_tps: 113.78
       quality_overall: null
       quality_by_axis:
         local:
@@ -738,7 +738,7 @@ roles:
       speed:
       - date: '2026-08-22'
         protocol: server_mode throughput
-        value_tps: 47.79
+        value_tps: 113.78
     known_gaps: []
   frontdoor:
     role: frontdoor
@@ -854,7 +854,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -960,7 +960,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   ingest_long_context:
     role: ingest_long_context
@@ -1061,7 +1061,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 47.79
+      throughput_tps: 113.78
       quality_overall: null
       quality_by_axis:
         local:
@@ -1192,7 +1192,7 @@ roles:
       speed:
       - date: '2026-08-22'
         protocol: server_mode throughput
-        value_tps: 47.79
+        value_tps: 113.78
     known_gaps: []
   qwen36_35b_a3b_mtp_q8_local:
     role: qwen36_35b_a3b_mtp_q8_local
@@ -1233,7 +1233,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -1339,7 +1339,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   qwen38_27b_q8_local:
     role: qwen38_27b_q8_local
@@ -1378,7 +1378,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 47.79
+      throughput_tps: 113.78
       quality_overall: null
       quality_by_axis:
         local:
@@ -1509,7 +1509,7 @@ roles:
       speed:
       - date: '2026-08-22'
         protocol: server_mode throughput
-        value_tps: 47.79
+        value_tps: 113.78
     known_gaps: []
   qwen38_flash_next_ud_iq4xs_local:
     role: qwen38_flash_next_ud_iq4xs_local
@@ -1548,7 +1548,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 52.7
+      throughput_tps: 62.06
       quality_overall: null
       quality_by_axis:
         local:
@@ -1637,7 +1637,7 @@ roles:
       speed:
       - date: '2026-09-14'
         protocol: server_mode throughput
-        value_tps: 52.7
+        value_tps: 62.06
     known_gaps: []
   toolrunner:
     role: toolrunner
@@ -1739,7 +1739,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -1845,7 +1845,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   vision_escalation:
     role: vision_escalation
@@ -2047,7 +2047,7 @@ roles:
       speed:
       - date: '2026-07-31'
         protocol: server_mode throughput
-        value_tps: 112.2
+        value_tps: 95.16
     known_gaps: []
   worker:
     role: worker
@@ -2149,7 +2149,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -2255,7 +2255,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   worker_explore:
     role: worker_explore
@@ -2357,7 +2357,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -2463,7 +2463,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   worker_general:
     role: worker_general
@@ -2565,7 +2565,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -2671,7 +2671,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   worker_math:
     role: worker_math
@@ -2773,7 +2773,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -2879,7 +2879,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   worker_summarize:
     role: worker_summarize
@@ -2981,7 +2981,7 @@ roles:
         tap_safe_non_stream_min_mem_gb: 64.0
         high_cost_min_mem_gb: 60.0
     priors:
-      throughput_tps: 40.22
+      throughput_tps: 74.28
       quality_overall: 0.8387
       quality_by_axis:
         local:
@@ -3087,7 +3087,7 @@ roles:
       speed:
       - date: '2026-05-04'
         protocol: server_mode throughput
-        value_tps: 40.22
+        value_tps: 74.28
     known_gaps: []
   worker_vision:
     role: worker_vision
@@ -3289,6 +3289,6 @@ roles:
       speed:
       - date: '2026-07-31'
         protocol: server_mode throughput
-        value_tps: 112.2
+        value_tps: 95.16
     known_gaps: []
 known_global_gaps: {}

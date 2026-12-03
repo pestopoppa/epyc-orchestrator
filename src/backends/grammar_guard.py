@@ -1,28 +1,29 @@
-"""Reject grammars the frozen production llama-server cannot survive.
+"""Reject ``%llguidance`` grammars when the serving stack is opted out of llguidance.
 
-Production llama-server (``production-consolidated-v10``) is built without
-``LLAMA_LLGUIDANCE``; a grammar string starting with ``%llguidance`` reaches
-``GGML_ABORT`` in ``common/sampling.cpp`` (``common_sampler_init``) and kills
-the whole server process. The kernel fix waits for the next experimental line,
-so every path that forwards a caller-supplied ``grammar`` to a llama-server
-calls :func:`reject_unsafe_grammar` first.
+``production-consolidated-v11`` (``32a68f07a``) is built with ``-DLLAMA_LLGUIDANCE=ON``
+and flips ``ORCHESTRATOR_GRAMMAR_LLGUIDANCE`` default ON (V11-122-PROMOTE-FLAG). On a
+``v10`` rollback (where ``llama-server`` aborts on ``%llguidance``), setting
+``ORCHESTRATOR_GRAMMAR_LLGUIDANCE=0`` re-arms :func:`reject_unsafe_grammar`.
 """
 
 from __future__ import annotations
 
 from fastapi import HTTPException
 
+from src.backends.llg_grammar import llguidance_routing_enabled
+
 LLGUIDANCE_PREFIX = "%llguidance"
 LLGUIDANCE_REJECTED_DETAIL = "llguidance grammars are not supported by this server build"
 
 
 def reject_unsafe_grammar(grammar: str | None) -> None:
-    """Raise HTTP 400 when *grammar* would abort the llama-server process.
+    """Raise HTTP 400 when *grammar* would abort a non-llguidance llama-server.
 
-    Mirrors the server's own test (``compare(0, 11, "%llguidance")``) after
-    stripping leading whitespace, so an indented spelling cannot slip through.
-    ``None``, empty and non-string values pass (non-strings are a different
-    error that the server reports itself).
+    Allowed whenever ``ORCHESTRATOR_GRAMMAR_LLGUIDANCE`` is enabled (default ON on
+    ``v11+``). When disabled (e.g. ``v10`` rollback with ``=0``), mirrors the server's
+    own test (``compare(0, 11, "%llguidance")``) after stripping leading whitespace.
     """
+    if llguidance_routing_enabled():
+        return
     if isinstance(grammar, str) and grammar.lstrip().startswith(LLGUIDANCE_PREFIX):
         raise HTTPException(status_code=400, detail=LLGUIDANCE_REJECTED_DETAIL)
