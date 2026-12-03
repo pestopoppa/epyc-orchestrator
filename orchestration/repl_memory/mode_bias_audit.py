@@ -18,6 +18,7 @@ import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -161,6 +162,11 @@ def _coerce_episode_input(
     )
 
 
+def _exact_threshold(value: float) -> Fraction:
+    """Decimal-exact rational for a threshold (``0.30`` -> ``3/10``, not the binary float)."""
+    return Fraction(str(value))
+
+
 def compute_mode_bias_audit(
     episodes: Sequence[EpisodeSpecificityInput | Mapping[str, Any]],
     *,
@@ -191,11 +197,18 @@ def compute_mode_bias_audit(
 
     coerced = [_coerce_episode_input(ep) for ep in episodes]
     n = len(coerced)
-    live_acc = sum(1 for ep in coerced if ep.live_correct) / n
-    empty_acc = sum(1 for ep in coerced if ep.empty_correct) / n
-    swapped_acc = sum(1 for ep in coerced if ep.swapped_correct) / n
-    dzero = live_acc - empty_acc
-    dswap = live_acc - swapped_acc
+    live_n = sum(1 for ep in coerced if ep.live_correct)
+    empty_n = sum(1 for ep in coerced if ep.empty_correct)
+    swapped_n = sum(1 for ep in coerced if ep.swapped_correct)
+    live_acc = live_n / n
+    empty_acc = empty_n / n
+    swapped_acc = swapped_n / n
+    # Exact rational deltas for threshold gating: float 0.7 - 0.4 == 0.2999...
+    # would falsely flag exactly +30 pp as futile.
+    dzero_exact = Fraction(live_n - empty_n, n)
+    dswap_exact = Fraction(live_n - swapped_n, n)
+    dzero = float(dzero_exact)
+    dswap = float(dswap_exact)
 
     nll_dzeros: list[float] = []
     nll_dswaps: list[float] = []
@@ -230,10 +243,10 @@ def compute_mode_bias_audit(
         per_ep.append(row)
 
     reasons: list[str] = []
-    stop_on_futility = dzero < cfg.min_dzero
+    stop_on_futility = dzero_exact < _exact_threshold(cfg.min_dzero)
     if stop_on_futility:
         reasons.append(f"dzero_below_threshold:{dzero:.4f}<{cfg.min_dzero:.2f}")
-    if dswap < cfg.min_dswap:
+    if dswap_exact < _exact_threshold(cfg.min_dswap):
         reasons.append(f"dswap_below_threshold:{dswap:.4f}<{cfg.min_dswap:.2f}")
 
     nll_dzero_mean: Optional[float] = None
