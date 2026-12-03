@@ -180,6 +180,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("replay_recording", False, False, "REPLAY_RECORDING", "HIL-16: record per-turn model input/output and tool outputs content-addressed for the prefix-preserving replay tier (implies step events)"),
     FeatureSpec("exec_containment", True, True, "EXEC_CONTAINMENT", "SEC-EXEC-3/5: run_shell/run_python_code children run under Landlock+seccomp (no sockets, credential-file read-deny, foreign /proc hidden); fail-closed when the host cannot enforce"),
     FeatureSpec("web_fetch_guard", False, False, "WEB_FETCH_GUARD", "SEC-EXEC-3: web_fetch/fetch_docs deny private, loopback, link-local and metadata destinations (redirect- and DNS-rebinding-safe)"),
+    FeatureSpec("tool_output_envelope", False, False, "TOOL_OUTPUT_ENVELOPE", "SEC-TOOL-OUTPUT-ENVELOPE: provenance-tagged untrusted-data envelope + Instruction Hierarchy framing on tool/CLI/HTTP outputs"),
+    FeatureSpec("tool_output_attest_canary", False, False, "TOOL_OUTPUT_ATTEST_CANARY", "SEC-TOOL-OUTPUT-ENVELOPE: deterministic attestation-canary halt on tool output probing credentials/prompt/metadata/unapproved POST"),
+    FeatureSpec("tool_preexec_gate", False, False, "TOOL_PREEXEC_GATE", "SEC-TOOL-OUTPUT-ENVELOPE: pre-execution gate blocking destructive/outbound write tool calls before dispatch"),
+    FeatureSpec("freehand_turn_resource_meter", False, False, "FREEHAND_TURN_RESOURCE_METER", "UFH-FREEHAND-METER-AND-TIMEOUT-1: append a compact per-turn resource meter (context %, cached-prefix share, elapsed wall, remaining tokens) to turn state/prompt"),
+    FeatureSpec("freehand_clamped_shell_timeout", False, False, "FREEHAND_CLAMPED_SHELL_TIMEOUT", "UFH-FREEHAND-METER-AND-TIMEOUT-1: honour model-requested shell timeouts clamped to [5s, policy_max_s] instead of a fixed 30s"),
     FeatureSpec("exec_write_flags", False, False, "EXEC_WRITE_FLAGS", "SEC-EXEC-7: audit records carry write_outside_root (child audit hook for run_python_code, static check for run_shell)"),
     FeatureSpec("model_fallback", False, True, "MODEL_FALLBACK", "Same-tier alternatives on circuit-open"),
     FeatureSpec("content_cache", False, False, "CONTENT_CACHE", "SHA-256 keyed response cache"),
@@ -978,6 +983,11 @@ class Features:
     replay_recording: bool = False  # HIL-16: content-addressed per-turn recording for replay (default off)
     exec_containment: bool = True  # SEC-EXEC-3/5: Landlock+seccomp for model-exec children (default ON; ORCHESTRATOR_EXEC_CONTAINMENT=0 is the kill switch)
     web_fetch_guard: bool = False  # SEC-EXEC-3: private-range/link-local/metadata deny for web_fetch + fetch_docs (default off)
+    tool_output_envelope: bool = False  # SEC-TOOL-OUTPUT-ENVELOPE: untrusted-data envelope (default off)
+    tool_output_attest_canary: bool = False  # SEC-TOOL-OUTPUT-ENVELOPE: attestation canary (default off)
+    tool_preexec_gate: bool = False  # SEC-TOOL-OUTPUT-ENVELOPE: pre-exec destructive/outbound gate (default off)
+    freehand_turn_resource_meter: bool = False  # UFH-FREEHAND-METER-AND-TIMEOUT-1: per-turn resource meter (default off)
+    freehand_clamped_shell_timeout: bool = False  # UFH-FREEHAND-METER-AND-TIMEOUT-1: clamped model shell timeout (default off)
     exec_write_flags: bool = False  # SEC-EXEC-7: write_outside_root flag in tool-call audit records (default off)
     model_fallback: bool = False  # Try same-tier alternatives on circuit-open
     content_cache: bool = False  # SHA-256 keyed response cache for LLM calls

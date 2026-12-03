@@ -2934,3 +2934,171 @@ def turn1_output_probe(text: Any) -> dict[str, Any]:
         "head": t[:TURN1_PROBE_HEAD_CHARS],
         "truncated": len(t) > TURN1_PROBE_HEAD_CHARS,
     }
+
+
+# ---------------------------------------------------------------------------
+# UFH-FREEHAND-METER-AND-TIMEOUT-1
+#
+# (1) Compact per-turn resource meter, (2) clamped model-requested shell
+# timeouts, (3) explicit preservation of prescriptive scaffolding for local
+# lower-tier Qwen roles.  Both behaviours are gated by default-False flags;
+# with the flags OFF every helper returns its input / the fixed default
+# unchanged (byte-identical).  Neither helper ever removes prompt text: the
+# meter is only *appended* after the existing prompt, so local-role
+# scaffolding and the cached prefix are untouched.
+# ---------------------------------------------------------------------------
+
+#: Lower bound for any model-requested shell timeout (seconds).
+FREEHAND_SHELL_TIMEOUT_MIN_S = 5.0
+#: The legacy fixed shell timeout returned whenever the clamp flag is OFF.
+FREEHAND_SHELL_TIMEOUT_DEFAULT_S = 30.0
+#: ``state.artifacts`` key the meter dict is attached under.
+FREEHAND_METER_ARTIFACT_KEY = "freehand_turn_meter"
+
+_LOCAL_QWEN_RE = re.compile(r"qwen", re.IGNORECASE)
+
+
+def _freehand_flag(name: str, enabled: bool | None) -> bool:
+    if enabled is not None:
+        return bool(enabled)
+    try:
+        from src.features import features as _get_features
+
+        return bool(getattr(_get_features(), name, False))
+    except Exception:
+        return False
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def clamp_shell_timeout(
+    requested_s: Any,
+    *,
+    policy_max_s: float,
+    default_s: float = FREEHAND_SHELL_TIMEOUT_DEFAULT_S,
+    enabled: bool | None = None,
+) -> float:
+    """Resolve the shell timeout for a model-issued command.
+
+    Flag OFF: returns ``default_s`` unchanged (legacy fixed timeout).
+    Flag ON: a finite numeric ``requested_s`` is clamped into
+    ``[FREEHAND_SHELL_TIMEOUT_MIN_S, policy_max_s]``; a missing/invalid
+    request falls back to ``default_s`` clamped into the same band.
+    """
+    if not _freehand_flag("freehand_clamped_shell_timeout", enabled):
+        return default_s
+    lo = FREEHAND_SHELL_TIMEOUT_MIN_S
+    hi = _finite_float(policy_max_s)
+    hi = lo if hi is None or hi < lo else hi
+    req = _finite_float(requested_s)
+    if req is None:
+        req = _finite_float(default_s)
+        if req is None:
+            req = FREEHAND_SHELL_TIMEOUT_DEFAULT_S
+    return min(max(req, lo), hi)
+
+
+def _ratio_pct(num: Any, den: Any) -> int | None:
+    n, d = _finite_float(num), _finite_float(den)
+    if n is None or d is None or d <= 0:
+        return None
+    return int(round(100.0 * min(max(n / d, 0.0), 1.0)))
+
+
+def compute_turn_resource_meter(
+    *,
+    context_tokens: Any = None,
+    context_window: Any = None,
+    cached_prefix_tokens: Any = None,
+    prompt_tokens: Any = None,
+    started_at: Any = None,
+    now: Any = None,
+    token_budget: Any = None,
+    tokens_used: Any = None,
+) -> dict[str, Any]:
+    """Pure computation of the per-turn resource meter (unknown fields → None)."""
+    elapsed = None
+    s, n = _finite_float(started_at), _finite_float(now)
+    if s is not None and n is not None:
+        elapsed = round(max(n - s, 0.0), 1)
+    remaining = None
+    b = _finite_float(token_budget)
+    if b is not None:
+        u = _finite_float(tokens_used) or 0.0
+        remaining = int(max(b - u, 0.0))
+    return {
+        "context_pct": _ratio_pct(context_tokens, context_window),
+        "cached_prefix_pct": _ratio_pct(cached_prefix_tokens, prompt_tokens),
+        "elapsed_s": elapsed,
+        "remaining_tokens": remaining,
+    }
+
+
+def format_turn_resource_meter(meter: dict[str, Any]) -> str:
+    """Render the meter as one compact line, e.g. ``[meter ctx=42% cache=80% t=12.3s left=1200tok]``."""
+
+    def _v(key: str, suffix: str) -> str:
+        val = meter.get(key)
+        return "?" if val is None else f"{val}{suffix}"
+
+    return (
+        f"[meter ctx={_v('context_pct', '%')} cache={_v('cached_prefix_pct', '%')} "
+        f"t={_v('elapsed_s', 's')} left={_v('remaining_tokens', 'tok')}]"
+    )
+
+
+def preserves_prescriptive_scaffolding(role: Any = None, model_name: Any = None) -> bool:
+    """True for local lower-tier (Qwen) roles whose prescriptive scaffolding must stay.
+
+    FreeHand-style minimal prompting reverses on lower-tier local models, so
+    these roles keep their full prescriptive prompt.  The freehand helpers in
+    this module never strip text for *any* role; this predicate exists so
+    callers / future policy can check it explicitly.
+    """
+    for v in (model_name, role):
+        if v is None:
+            continue
+        text = str(getattr(v, "value", v))
+        if _LOCAL_QWEN_RE.search(text):
+            return True
+    return False
+
+
+def attach_turn_resource_meter(
+    state: Any,
+    prompt: str,
+    *,
+    enabled: bool | None = None,
+    **meter_inputs: Any,
+) -> str:
+    """Attach the per-turn meter to ``state`` and append its line to ``prompt``.
+
+    Flag OFF: returns ``prompt`` (same object) and leaves ``state`` untouched.
+    Flag ON: stores the meter dict under ``state.artifacts[FREEHAND_METER_ARTIFACT_KEY]``
+    and returns ``prompt`` + ``"\\n"`` + meter line.  The original prompt is
+    always an exact prefix of the result (no scaffolding removed, cached
+    prefix intact).  Never raises.
+    """
+    if not _freehand_flag("freehand_turn_resource_meter", enabled):
+        return prompt
+    try:
+        meter = compute_turn_resource_meter(**meter_inputs)
+        line = format_turn_resource_meter(meter)
+    except Exception:
+        return prompt
+    try:
+        artifacts = getattr(state, "artifacts", None)
+        if isinstance(artifacts, dict):
+            artifacts[FREEHAND_METER_ARTIFACT_KEY] = dict(meter, line=line)
+    except Exception:
+        pass
+    sep = "" if (not prompt or prompt.endswith("\n")) else "\n"
+    return f"{prompt}{sep}{line}"
