@@ -70,12 +70,14 @@ def test_worker_role_gets_v6_iqk_without_vestigial_ccd_stack() -> None:
     assert "GGML_BARRIER_LOCAL_BETWEEN_OPS" not in env
 
 
-def test_frontdoor_role_gets_no_ggml_env() -> None:
+def test_frontdoor_role_gets_v11_ggml_env_only() -> None:
     env = build_launch_env("frontdoor", base_env={})
+    assert env["GGML_IQK"] == "1"
+    assert env["GGML_NOHUGEPAGE_PROCESS"] == "1"
     for key in env:
-        if key == "GGML_IQK":
+        if key in {"GGML_IQK", "GGML_NOHUGEPAGE_PROCESS"}:
             continue
-        assert not key.startswith("GGML_"), f"frontdoor must not set {key}"
+        assert not key.startswith("GGML_"), f"frontdoor must not set unexpected {key}"
 
 
 def test_explicit_iqk_override_survives_canonical_default() -> None:
@@ -164,11 +166,15 @@ def _non_iqk_ggml(env: dict[str, str]) -> list[str]:
     return [k for k in env if k.startswith("GGML_") and k != "GGML_IQK"]
 
 
-def test_kernel_profile_unset_keeps_v10_frontdoor_clean(monkeypatch) -> None:
+def test_kernel_profile_unset_keeps_v11_frontdoor_to_declared_recipe(monkeypatch) -> None:
     for var in ("EPYC_KERNEL_PROFILE", "EPYC_KERNEL_PROFILE_ROLE", "EPYC_KERNEL_SURFACE"):
         monkeypatch.delenv(var, raising=False)
     assert champion_kernel_profile_env_for("frontdoor") == {}
-    assert _non_iqk_ggml(build_launch_env("frontdoor", base_env={})) == []
+    assert _non_iqk_ggml(build_launch_env("frontdoor", base_env={})) == ["GGML_NOHUGEPAGE_PROCESS"]
+    gpu_env = build_launch_env("architect_critic", base_env={})
+    assert gpu_env["LLAMA_KV_HEAD_MAJOR"] == "1"
+    assert gpu_env["GGML_HIP_I8PC"] == "1"
+    assert "GGML_NOHUGEPAGE_PROCESS" not in gpu_env
 
 
 def test_kernel_profile_ignores_surface_when_profile_unset(monkeypatch) -> None:

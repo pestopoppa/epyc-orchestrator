@@ -38,8 +38,8 @@ _FLAGS = (
             "Fleet layer routing for native batches."),
     EnvFlag("ORCHESTRATOR_FRONTDOOR_TRACE", False, None, "src/llm_primitives/inference.py",
             "Frontdoor request tracing."),
-    EnvFlag("ORCHESTRATOR_GRAMMAR_LLGUIDANCE", False, None, "src/backends/llg_grammar.py",
-            "Route GBNF grammars through llguidance."),
+    EnvFlag("ORCHESTRATOR_GRAMMAR_LLGUIDANCE", True, True, "src/backends/llg_grammar.py",
+            "Route GBNF grammars through llguidance (V11-122-PROMOTE-FLAG, default ON on v11+)."),
 )
 
 ENV_FLAGS: dict[str, EnvFlag] = {f.name: f for f in _FLAGS}

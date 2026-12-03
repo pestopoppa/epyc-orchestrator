@@ -12,8 +12,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-02T11:54:05+00:00
-# Cache key:   83387590e6e58858...
+# Compiled at: 2026-12-03T09:38:45+00:00
+# Cache key:   b88a3de57008b6c9...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_1, embedder_2, embedder_3, embedder_4, embedder_5, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -7355,6 +7355,60 @@ champion_kernel_profiles:
           ds41_48t_mmp0_d0_tg64_tps: 16.77
           ds41_48t_mmp0_d0_tg64_peak_tps: 16.95
           ds41_48t_mmp0_d8k_q8kv_tg64_tps: 15.2
+    v11_20261203:
+      branch: production-consolidated-v11
+      branch_gpu: fork/experimental/c27r6-s1-gpu-bw-20261201
+      branch_cpu: fork/experimental/c27r6-s2-cpu-bw-20261201
+      source_sha: 32a68f07a
+      full_sha: 32a68f07aa52a7ece99bcccd365119071bb7feea
+      llama_version: 10944
+      gpu_parent_sha: 48b191b4c
+      cpu_parent_sha: d8e3ccea4
+      llguidance: true
+      parent_candidate: c27_r12_20261202 (932491382+1818711cf) -> production-consolidated-v10 (ffc1bac82)
+      catalog_ssot: docs/reference/kernel-manifests/serving-configs/C27-r20-gpu.serving-config.json + C27-r7-cpu.serving-config.json (epyc-root)
+      ratification_package: /mnt/raid0/llm/epyc-root/artifacts/operator/v11-ratification-package-20261203-32a68f07a.json
+      promotion_gate_receipt: data/c26-campaign-20261130/V11-UNIFIED-32A68F07A-PROMOTION-GATE.json
+      stores:
+        cpu: /mnt/raid0/llm/kernels/production/cpu
+        gpu: /mnt/raid0/llm/kernels/production/gpu
+        cpu_sealed: /mnt/raid0/llm/kernels/builds/cpu-20261203-32a68f07a-v11/bin
+        gpu_sealed: /mnt/raid0/llm/kernels/builds/gpu-20261203-32a68f07a-v11/bin
+      roles:
+        architect_critic:
+          model: Qwen3.8-27B-Q8_0
+          device: ROCm0
+          surface: MI210_100PCT_VRAM
+          env:
+            LLAMA_KV_HEAD_MAJOR: '1'
+            GGML_HIP_I8PC: '1'
+        coder_escalation:
+          alias_of: architect_critic
+        ingest_long_context:
+          alias_of: architect_critic
+        architect_general:
+          model: Qwen3.8-Flash-Next-UD-IQ4_XS
+          device: cpu
+          surface: CPU_96T_INTERLEAVE
+          env:
+            GGML_FA_SPLIT_KV: '0'
+            GGML_NOHUGEPAGE_PROCESS: '1'
+        frontdoor:
+          model: Qwen3.6-35B-A3B-MTP-Q8_0
+          device: cpu
+          surface: CPU_NUMA_HALF_OR_FULL
+          env:
+            GGML_NOHUGEPAGE_PROCESS: '1'
+        worker_general:
+          alias_of: frontdoor
+        worker_vision:
+          model: Qwen3-VL-30B-A3B-Instruct-Q4_K_M
+          device: cpu
+          surface: CPU_NUMA_HALF_A
+          env:
+            GGML_NOHUGEPAGE_PROCESS: '1'
+        vision_escalation:
+          alias_of: worker_vision
 server_mode:
   frontdoor:
     no_mmap: true
@@ -7428,7 +7482,13 @@ server_mode:
         model_role: qwen36_35b_a3b_mtp_q8_local
         drafter: mtp
         source: stack_topology.drafter_selection
-    throughput: 40.22
+    recipe:
+      recipe_id: frontdoor-35b-a3b-v11-cpu
+      surface: cpu-decode
+      env:
+        GGML_NOHUGEPAGE_PROCESS: '1'
+      measured_on_kernel: 32a68f07a / build 10944 (production-consolidated-v11)
+    throughput: 74.28
     previous_model: Qwen3.5-35B-A3B-UD-Q4_K_M.gguf
     draft_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
   coder_escalation:
@@ -7550,7 +7610,13 @@ server_mode:
     device: none
     acceleration:
       type: baseline
-    throughput: 112.2
+    recipe:
+      recipe_id: worker-vision-vl30b-v11-cpu
+      surface: cpu-decode
+      env:
+        GGML_NOHUGEPAGE_PROCESS: '1'
+      measured_on_kernel: 32a68f07a / build 10944 (production-consolidated-v11)
+    throughput: 95.16
   architect_critic:
     no_mmap: true
     url: http://localhost:8083
@@ -7623,10 +7689,17 @@ server_mode:
         recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
     device: ROCm0
     ngl: all
+    recipe:
+      recipe_id: architect-critic-27b-dflash2-v11-mi210
+      surface: gpu-serving
+      env:
+        LLAMA_KV_HEAD_MAJOR: '1'
+        GGML_HIP_I8PC: '1'
+      measured_on_kernel: 32a68f07a / build 10944 (production-consolidated-v11)
     numa_instances: 1
     numa_ports:
     - 8083
-    throughput: 47.79
+    throughput: 113.78
     previous_model: Qwen3-235B-A22B-Q4_K_M.gguf
     draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
   architect_general:
@@ -7703,13 +7776,14 @@ server_mode:
       flash_attn: true
       env:
         GGML_FA_SPLIT_KV: '0'
-      measured_at_context: 8192
-      measured_on_kernel: ef81196d5 / build 10241 (llama.cpp-experimental champion)
-      measured_artifact: IQ4_XS-uniform single-file (98,392,912,256 B)
+        GGML_NOHUGEPAGE_PROCESS: '1'
+      measured_at_context: 65536
+      measured_on_kernel: 32a68f07a / build 10944 (production-consolidated-v11)
+      measured_artifact: Qwen3.8-Flash-Next-UD-IQ4_XS (3-shard UD set)
     numa_instances: 1
     numa_ports:
     - 8074
-    throughput: 52.7
+    throughput: 62.06
     throughput_measured_at_context: 8192
     benchmark_date: 2026-09-14
     draft_model: /mnt/raid0/llm/models/unsloth/Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf

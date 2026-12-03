@@ -1,4 +1,4 @@
-"""V11-122: GBNF -> %llguidance Lark routing for the turn-1 grammar (flag default OFF)."""
+"""V11-122: GBNF -> %llguidance Lark routing for the turn-1 grammar (default ON on v11+)."""
 from __future__ import annotations
 
 import json
@@ -22,13 +22,21 @@ def _gbnf(shape: str) -> str:
     return reg.generate_gbnf_grammar(None, shape=shape)
 
 
-def test_flag_defaults_off_and_leaves_gbnf_untouched(monkeypatch):
+def test_flag_defaults_on_and_translates_gbnf_on_v11(monkeypatch):
     monkeypatch.delenv(llg_grammar.ENV_FLAG, raising=False)
+    g = _gbnf("legacy")
+    out, fmt = llg_grammar.route_grammar(g)
+    assert fmt == "llguidance"
+    assert out.startswith("%llguidance")
+
+
+def test_flag_off_leaves_gbnf_untouched(monkeypatch):
+    monkeypatch.setenv(llg_grammar.ENV_FLAG, "0")
     g = _gbnf("legacy")
     assert llg_grammar.route_grammar(g) == (g, "gbnf")
 
 
-@pytest.mark.parametrize("val", ["0", "off", "false", ""])
+@pytest.mark.parametrize("val", ["0", "off", "false"])
 def test_flag_off_spellings(monkeypatch, val):
     monkeypatch.setenv(llg_grammar.ENV_FLAG, val)
     assert not llg_grammar.llguidance_routing_enabled()
