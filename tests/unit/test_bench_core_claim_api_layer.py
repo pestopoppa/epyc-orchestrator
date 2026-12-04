@@ -106,7 +106,6 @@ def test_llamacppbackend_cmd_refuses_unobservable_claim(monkeypatch) -> None:
         LlamaCppBackend(_FakeRegistry())._build_command(_FakeRoleConfig(), _FakeRequest(timeout=60))
 
 
-@pytest.mark.asyncio
 async def test_lightonocr_spawn_pinned_off_bench_claim(monkeypatch, tmp_path: Path) -> None:
     """Per-request llama-mtmd-cli spawns get taskset-pinned off a live bench."""
     import src.services.lightonocr_llama_server as ocr_mod
@@ -133,7 +132,6 @@ async def test_lightonocr_spawn_pinned_off_bench_claim(monkeypatch, tmp_path: Pa
     assert captured[0][3] == str(configured_cli)
 
 
-@pytest.mark.asyncio
 async def test_lightonocr_spawn_quiet_path_unchanged(monkeypatch, tmp_path: Path) -> None:
     """No bench -> the spawn argv is the CLI + flags, no taskset prefix."""
     import src.services.lightonocr_llama_server as ocr_mod

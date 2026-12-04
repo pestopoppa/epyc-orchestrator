@@ -7,7 +7,6 @@ and src/proactive_delegation/review_service.py (34% coverage).
 import json
 from unittest.mock import Mock
 
-import pytest
 
 from src.proactive_delegation.delegator import ProactiveDelegator
 from src.roles import Role
@@ -196,7 +195,6 @@ class TestTargetRoleSelection:
 class TestDelegateWorkflow:
     """Test main delegate() workflow."""
 
-    @pytest.mark.asyncio
     async def test_delegate_no_steps(self):
         """Test delegation with empty plan."""
         registry = Mock()
@@ -214,7 +212,6 @@ class TestDelegateWorkflow:
         assert result.task_id == "test123"
         assert result.aggregated_output == "[ERROR: No subtasks in plan]"
 
-    @pytest.mark.asyncio
     async def test_delegate_sequential_execution(self, features_override):
         """Test sequential subtask execution."""
         registry = Mock()
@@ -249,7 +246,6 @@ class TestDelegateWorkflow:
         assert len(result.subtask_results) == 2
         assert result.all_approved is True
 
-    @pytest.mark.asyncio
     async def test_delegate_canonicalizes_worker_explore_actor(self, features_override):
         """Test worker_explore delegates through the live worker_general path."""
         registry = Mock()
@@ -281,7 +277,6 @@ class TestDelegateWorkflow:
 
         assert primitives.llm_call.call_args.kwargs["role"] == "worker_general"
 
-    @pytest.mark.asyncio
     async def test_delegate_canonicalizes_worker_chain_actor(self, features_override):
         """Test generic worker chain names resolve through the live worker role."""
         registry = Mock()
@@ -313,7 +308,6 @@ class TestDelegateWorkflow:
 
         assert primitives.llm_call.call_args.kwargs["role"] == "worker_general"
 
-    @pytest.mark.asyncio
     async def test_delegate_with_progress_logger(self, features_override):
         """Test delegation with progress logging."""
         registry = Mock()

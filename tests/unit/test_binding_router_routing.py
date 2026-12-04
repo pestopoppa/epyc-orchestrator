@@ -75,7 +75,6 @@ async def _isolated_lifespan(monkeypatch, tmp_path, enabled: bool):
         yield state
 
 
-@pytest.mark.asyncio
 async def test_flag_off_keeps_heuristic_route_and_leaves_router_unset(
     monkeypatch, tmp_path
 ):
@@ -95,7 +94,6 @@ async def test_flag_off_keeps_heuristic_route_and_leaves_router_unset(
         assert strategy == "keyword"
 
 
-@pytest.mark.asyncio
 async def test_flag_on_lifespan_router_applies_declared_binding_through_real_route(
     monkeypatch, tmp_path
 ):
@@ -123,7 +121,6 @@ async def test_flag_on_lifespan_router_applies_declared_binding_through_real_rou
         assert strategy == "binding:keyword"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_kwargs", "expected_strategy"),
     [

@@ -58,7 +58,6 @@ def _primitives(backend):
     return primitives
 
 
-@pytest.mark.asyncio
 async def test_length_cutoff_retries_once_and_request_builder_carries_thinking_off(
     graph_ctx, monkeypatch,
 ):
@@ -124,7 +123,6 @@ async def test_length_cutoff_retries_once_and_request_builder_carries_thinking_o
     assert trace["retry_meta"]["completion_reason"] == "stop"
 
 
-@pytest.mark.asyncio
 async def test_length_cutoff_does_not_retry_when_selected_role_cannot_honor_thinking_off(
     graph_ctx, monkeypatch,
 ):
@@ -142,7 +140,6 @@ async def test_length_cutoff_does_not_retry_when_selected_role_cannot_honor_thin
     assert len(backend.requests) == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "output,reason",
     [
@@ -169,7 +166,6 @@ async def test_action_tool_call_and_missing_native_reason_do_not_retry(
     assert len(backend.requests) == 1
 
 
-@pytest.mark.asyncio
 async def test_default_off_is_single_call_even_for_native_length_cutoff(graph_ctx, monkeypatch):
     set_features(get_features(override={"thinking_roles_chat_lane": True}))
     monkeypatch.setattr(cc, "thinking_chat_lane_roles", lambda: {str(Role.ARCHITECT_CRITIC)})
@@ -185,7 +181,6 @@ async def test_default_off_is_single_call_even_for_native_length_cutoff(graph_ct
     assert len(backend.requests) == 1
 
 
-@pytest.mark.asyncio
 async def test_runaway_retry_is_one_shot_even_if_retry_also_hits_length(graph_ctx, monkeypatch):
     _enable_retry()
     monkeypatch.setattr(cc, "thinking_chat_lane_roles", lambda: {str(Role.ARCHITECT_CRITIC)})
@@ -198,7 +193,6 @@ async def test_runaway_retry_is_one_shot_even_if_retry_also_hits_length(graph_ct
     assert len(backend.requests) == 2
 
 
-@pytest.mark.asyncio
 async def test_retry_failure_preserves_primary_and_does_not_execute_retry_output(
     graph_ctx, monkeypatch, caplog,
 ):
