@@ -1,0 +1,75 @@
+"""Production feature-wave overrides (layer 2 of the feature-on decision).
+
+Operator decisions about which ``src.features`` flags the production stack
+turns on, independent of each flag's registry ``default_prod``. This is feature
+POLICY DATA, so it lives under ``src/`` beside the feature registry (A5-16):
+``src.runtime_flag_spec`` and ``scripts/attest/generate_attestation.py`` can read
+it without importing the multi-thousand-line stack launcher and its module graph.
+
+``scripts/server/orchestrator_stack.py`` re-exports both names
+(``PRODUCTION_FEATURE_WAVE_OVERRIDES`` and ``_production_feature_env``) so
+existing ``from scripts.server.orchestrator_stack import ...`` callers keep
+working.
+"""
+
+from __future__ import annotations
+
+PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
+    # Fable5 routing-truth W1: conservative wave-1 production intent.
+    "specialist_routing": True,
+    "model_fallback": True,
+    # Wave-2 paths have been dormant for months; keep them declared-off until
+    # each has its own observation window.
+    "plan_review": False,
+    "architect_delegation": False,
+    "parallel_execution": False,
+    "unified_streaming": False,
+    # Weights have been absent since the 2026-05-25 memory reset.
+    "routing_classifier": False,
+    # OP-51 operator 2026-09-24: enable REPL /chat output_schema validation
+    # (TD-21.1 FINAL() repair + 422-on-exhaustion, orch d7202dc9, evidence-
+    # guarded since 2ffc3f51). Before: /chat force_mode=repl with an
+    # output_schema returned the bare, unvalidated FINAL() value. After: the
+    # value is validated against the caller's JSON Schema, repaired once on
+    # failure, and the response is flagged 422 when still invalid after
+    # exhausting the repair attempt.
+    # OP-51 RE-ENABLED 2026-09-24 after an on/off A/B (15:35Z, region free): 3/3 on ->
+    # HTTP 200 schema-valid {"result": 51}; 3/3 off -> HTTP 200 bare "51". The suspended
+    # 13:41Z failures were a held CPU region (AutoKernel calibration), not this flag.
+    "final_schema_validation": True,
+    # HS-19a stage 1 ("Linked"), operator-approved 2026-09-27 for production: record
+    # harness subagent parent->child session links (x-parent-session-id / body key) in
+    # the inference tap and session log. Metadata only: no routing, admission or
+    # response change (orch f58db8be; 45 unit tests). Enables the HS-19a live run.
+    "v1_subagent_link": True,
+    # UFH-13 TE-1, operator-approved 2026-09-28 for production: /v1 frontdoor
+    # escalation. Opt-in per request (x_escalation=auto|architect_general); a request
+    # without the key is served exactly as with the flag off (orch 280059cc). Enables
+    # the thesis experiment's A2 arm.
+    "v1_escalation": True,
+    # RI-23 / OP-69 option (a), operator-approved 2026-09-29 for production: thinking-on roles
+    # (architect_critic, coder_escalation, ingest_long_context) use the llama-server chat lane so
+    # their template + chat_template_kwargs apply and reasoning is server-split; the review verdict
+    # runs thinking-off with skip_suffix (fixes the RI-22 no-op gate). RI-23b A/B 2026-09-29:
+    # verdicts parse (0/2 -> 2/2), code/ingest/REPL probes correct and faster.
+    "thinking_roles_chat_lane": True,
+    # SEC-EXEC-POST-e, operator-staged 2026-10-22 (step 1 of 3: exec_write_flags, then
+    # web_fetch_guard, then exec_containment; one API reload + live proof each). Audit-only:
+    # tool-call audit records gain write_outside_root (run_python_code: child audit hook;
+    # run_shell: static argv check). No enforcement, no child-env change (SEC-EXEC-7).
+    "exec_write_flags": True,
+}
+
+
+def production_feature_env() -> dict[str, str]:
+    """Complete, attestable ORCHESTRATOR_FEATURE_* block for API workers."""
+    from src.features import FEATURE_ENV_PREFIX, _FEATURE_REGISTRY, _REGISTRY_BY_NAME
+
+    block = {
+        f"{FEATURE_ENV_PREFIX}{spec.env_var}": "1" if spec.default_prod else "0"
+        for spec in _FEATURE_REGISTRY
+    }
+    for name, enabled in PRODUCTION_FEATURE_WAVE_OVERRIDES.items():
+        spec = _REGISTRY_BY_NAME[name]
+        block[f"{FEATURE_ENV_PREFIX}{spec.env_var}"] = "1" if enabled else "0"
+    return block

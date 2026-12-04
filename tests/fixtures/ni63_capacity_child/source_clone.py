@@ -20,6 +20,11 @@ PINNED_APP_COMMIT = "6bb8d860d410217895efb7806e9ef907a62a4350"  # original NI63 
 # The path set defines the reviewed import closure, not a frozen regression target:
 # materialize_source_clone records the actual copied source bytes on every run.
 # Workload fixture and declared capacity-policy pins below remain strict.
+UNPINNED_CURRENT_SOURCES: tuple[str, ...] = (
+    "scripts/server/launch_argv.py",
+    "src/feature_waves.py",
+)
+
 SOURCE_PINS: dict[str, tuple[str, str]] = {
     "scripts/server/bench_core_claim.py": (
         "7c03af5a90825ec7acd46b4ab3b4600828a75eba",
@@ -249,6 +254,23 @@ def materialize_source_clone(
             "sha256": got_sha256,
             "matches_historical_baseline": (got_blob, got_sha256)
             == (expected_blob, expected_sha256),
+        }
+        target = clone / relative
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_bytes(contents)
+        target.chmod(0o600)
+
+    # Current working-tree modules imported by orchestrator_stack.py that have no
+    # historical baseline yet. Copied for import closure only; never reported as pinned.
+    for relative in UNPINNED_CURRENT_SOURCES:
+        source = source_root / relative
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"required current source is absent or linked: {relative}")
+        contents = source.read_bytes()
+        source_identity[relative] = {
+            "git_blob_sha1": _git_blob_sha1(contents),
+            "sha256": hashlib.sha256(contents).hexdigest(),
+            "matches_historical_baseline": False,
         }
         target = clone / relative
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

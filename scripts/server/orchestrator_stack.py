@@ -46,8 +46,12 @@ from typing import Any, Iterable, MutableMapping
 
 _ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
 
-# Add src to path for imports
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+# Script-mode entry (`python3 scripts/server/orchestrator_stack.py ...`): make the
+# repo root importable (first) so `scripts.server.*` / `src.*` resolve. Idempotent: a
+# repeated import does not re-insert the root when it is already first.
+_REPO_ROOT_STR = str(Path(__file__).resolve().parents[2])
+if not sys.path or sys.path[0] != _REPO_ROOT_STR:
+    sys.path.insert(0, _REPO_ROOT_STR)
 
 # Re-exec under the project venv so heavy deps (yaml, faiss, numpy, ...)
 # resolve regardless of the caller's PATH or active interpreter. System
@@ -91,6 +95,19 @@ from scripts.server.stack_env import (
     strip_ambient_ggml,
 )
 from scripts.server.stack_health import wait_for_health as _wait_for_health
+from scripts.server.launch_argv import (  # noqa: F401 - re-exported launcher API
+    GPU_LOG_VERBOSITY_LEVEL,
+    _CPU_DEVICE_TOKENS,
+    _CPU_ONLY_DEVICE_FLAGS,
+    _CPU_ONLY_DRAFT_DEVICE_FLAGS,
+    _NGL_FLAGS,
+    _VERBOSITY_FLAGS,
+    _append_gpu_verbosity_args,
+    _flag_int,
+    _has_verbosity_flag,
+    _is_gpu_role_launch,
+    _last_argv_option_value,
+)
 from scripts.server.fleet_markers import (
     LAUNCH_SOURCE_STACK_COMMANDS as _FLEET_SRC_STACK,
     write_llama_marker as _write_llama_marker,
@@ -171,6 +188,10 @@ from scripts.server.stack_state import (
 )
 from src.config import _registry_timeout
 from src.registry_loader import RegistryLoader
+from src.feature_waves import (  # noqa: F401 - re-exported (runtime_flag_spec, attestation)
+    PRODUCTION_FEATURE_WAVE_OVERRIDES,
+    production_feature_env,
+)
 
 # =============================================================================
 
@@ -211,10 +232,6 @@ def _kernel_server_binary(backend: str) -> Path:
         ) from exc
 
     return server_binary(backend)
-
-
-_CPU_ONLY_DEVICE_FLAGS = ("--device", "-dev")
-_CPU_ONLY_DRAFT_DEVICE_FLAGS = ("--device-draft", "-devd")
 
 
 def _has_any_flag(cmd: list[str], flags: tuple[str, ...]) -> bool:
@@ -262,82 +279,6 @@ def _append_device_args(cmd: list[str], flags: dict[str, Any] | None = None) -> 
         and not _has_any_flag(cmd, _CPU_ONLY_DRAFT_DEVICE_FLAGS)
     ):
         cmd.extend(["--device-draft", declared_draft or declared or "none"])
-
-
-GPU_LOG_VERBOSITY_LEVEL = "4"
-_CPU_DEVICE_TOKENS = frozenset({"none", "null", "cpu", "blas", ""})
-_VERBOSITY_FLAGS = (
-    "-lv",
-    "--verbosity",
-    "--log-verbosity",
-    "-v",
-    "--verbose",
-    "--log-verbose",
-)
-_NGL_FLAGS = ("-ngl", "--n-gpu-layers", "--gpu-layers")
-
-
-def _last_argv_option_value(cmd: list[str], flags: tuple[str, ...]) -> str | None:
-    found: str | None = None
-    for i, tok in enumerate(cmd):
-        if tok in flags and i + 1 < len(cmd):
-            found = cmd[i + 1]
-            continue
-        for flag in flags:
-            if tok.startswith(flag + "="):
-                found = tok.split("=", 1)[1]
-    return found
-
-
-def _has_verbosity_flag(cmd: list[str]) -> bool:
-    for tok in cmd:
-        if tok in _VERBOSITY_FLAGS:
-            return True
-        if any(tok.startswith(flag + "=") for flag in ("-lv", "--verbosity", "--log-verbosity")):
-            return True
-    return False
-
-
-def _is_gpu_role_launch(cmd: list[str], flags: dict[str, Any] | None = None) -> bool:
-    """Return True when the command targets a GPU accelerator device."""
-    dev_val = _last_argv_option_value(cmd, _CPU_ONLY_DEVICE_FLAGS)
-    if dev_val is None and isinstance(flags, dict):
-        raw_dev = flags.get("device")
-        dev_val = raw_dev.strip() if isinstance(raw_dev, str) and raw_dev.strip() else None
-    if dev_val is not None:
-        return dev_val.strip().lower() not in _CPU_DEVICE_TOKENS
-    ngl_val: Any = _last_argv_option_value(cmd, _NGL_FLAGS)
-    if ngl_val is None and isinstance(flags, dict):
-        ngl_val = flags.get("n_gpu_layers")
-    if isinstance(ngl_val, bool):
-        return False
-    if isinstance(ngl_val, int):
-        return ngl_val > 0
-    if isinstance(ngl_val, str):
-        tok = ngl_val.strip().lower()
-        if tok in {"all", "auto"}:
-            return True
-        try:
-            return int(tok) > 0
-        except ValueError:
-            return False
-    return False
-
-
-def _append_gpu_verbosity_args(cmd: list[str], flags: dict[str, Any] | None = None) -> None:
-    """Ensure every GPU role launch emits model-load per-buffer VRAM breakdown (SSU-F10).
-
-    llama-server defaults to verbosity=3 (LOG_DEFAULT_LLAMA), which suppresses
-    LLAMA_LOG_INFO lines (mapped to LOG_LEVEL_TRACE=4 by common_get_verbosity):
-    ``load_tensors:``, ``llama_kv_cache:``, ``llama_memory_recurrent:``, and
-    ``sched_reserve:``. Raising verbosity to 4 on GPU roles restores the full
-    buffer breakdown in the startup log without enabling verbosity=5 debug spam.
-    CPU-only launches are left untouched.
-    """
-    if not _is_gpu_role_launch(cmd, flags):
-        return
-    if not _has_verbosity_flag(cmd):
-        cmd.extend(["--verbosity", GPU_LOG_VERBOSITY_LEVEL])
 
 
 def _repo_short_sha(path: Path | None = None) -> str | None:
@@ -505,17 +446,6 @@ def _warn_if_ubatch_exceeds_batch(
 # model is MoE, and a missed MoE role aborts mid-request. No served role is
 # anywhere near the ceiling today.
 GPU_MMID_UBATCH_CEILING = 16384
-
-
-def _flag_int(cmd: list[str], flags: tuple[str, ...]) -> int | None:
-    value: int | None = None
-    for i, tok in enumerate(cmd[:-1]):
-        if tok in flags:
-            try:
-                value = int(cmd[i + 1])
-            except (TypeError, ValueError):
-                value = None
-    return value
 
 
 def _refuse_gpu_ubatch_above_mmid_ceiling(role_name: str, cmd: list[str]) -> None:
@@ -789,20 +719,19 @@ def _append_runtime_spec_args(cmd: list[str], runtime: dict[str, Any], model_pat
     )
 
 
-# Path/binary constants moved to scripts/server/stack_paths.py (2026-05-22).
-# Manifest (PORT_MAP, ROLE_LAUNCH_META, model paths, classification helpers,
-# validate_model_paths, validate_against_registry, etc.) moved to
-# scripts/server/stack_manifest.py. All names are re-exported via the imports
-# at the top of this file so `from orchestrator_stack import X` works for the
-# registry compiler fallback path (src/registry/registry_compiler.py:266).
+# Path/binary constants live in scripts/server/stack_paths.py; the manifest
+# (PORT_MAP, ROLE_LAUNCH_META, model paths, classification helpers,
+# validate_model_paths, validate_against_registry, ...) lives in
+# scripts/server/stack_manifest.py. src/ never imports this launcher for them
+# (src/registry/registry_compiler.py reads scripts.server.stack_manifest
+# directly). They stay re-exported here (imports above + module __getattr__
+# below) only for launcher-module callers: stack_commands, tests that
+# monkeypatch this module, and the epyc-inference-research snippets that do
+# `import orchestrator_stack as o` (scripts/benchmark/prb_t4_tale_gpu.py).
 #
-# Port topology note: this launcher intentionally no longer owns the static
-# port tables. Full/primary role ports live in stack_manifest.PORT_MAP; NUMA
-# quarter/replica ports and their CPU pinning live in stack_numa.NUMA_CONFIG.
-# Avoid documenting fixed 808x/818x ranges here because the current topology is
-# role-specific (for example 8070 full + 8080/8180/8280/8380 quarters for
-# frontdoor, 8072 full + 8082/8182/8282/8382 quarters for worker_general, and
-# no 8084 architect_coding server).
+# Port topology is declared, not restated here: role ports in
+# stack_manifest.PORT_MAP, NUMA quarter/replica ports and pinning in
+# stack_numa.NUMA_CONFIG, and the fleet layout in orchestration/stack_topology.yaml.
 # =============================================================================
 
 
@@ -2774,52 +2703,6 @@ def _apply_orchestrator_profile(env: dict[str, str], profile: str | None) -> Non
         env.setdefault(key, value)
 
 
-PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
-    # Fable5 routing-truth W1: conservative wave-1 production intent.
-    "specialist_routing": True,
-    "model_fallback": True,
-    # Wave-2 paths have been dormant for months; keep them declared-off until
-    # each has its own observation window.
-    "plan_review": False,
-    "architect_delegation": False,
-    "parallel_execution": False,
-    "unified_streaming": False,
-    # Weights have been absent since the 2026-05-25 memory reset.
-    "routing_classifier": False,
-    # OP-51 operator 2026-09-24: enable REPL /chat output_schema validation
-    # (TD-21.1 FINAL() repair + 422-on-exhaustion, orch d7202dc9, evidence-
-    # guarded since 2ffc3f51). Before: /chat force_mode=repl with an
-    # output_schema returned the bare, unvalidated FINAL() value. After: the
-    # value is validated against the caller's JSON Schema, repaired once on
-    # failure, and the response is flagged 422 when still invalid after
-    # exhausting the repair attempt.
-    # OP-51 RE-ENABLED 2026-09-24 after an on/off A/B (15:35Z, region free): 3/3 on ->
-    # HTTP 200 schema-valid {"result": 51}; 3/3 off -> HTTP 200 bare "51". The suspended
-    # 13:41Z failures were a held CPU region (AutoKernel calibration), not this flag.
-    "final_schema_validation": True,
-    # HS-19a stage 1 ("Linked"), operator-approved 2026-09-27 for production: record
-    # harness subagent parent->child session links (x-parent-session-id / body key) in
-    # the inference tap and session log. Metadata only: no routing, admission or
-    # response change (orch f58db8be; 45 unit tests). Enables the HS-19a live run.
-    "v1_subagent_link": True,
-    # UFH-13 TE-1, operator-approved 2026-09-28 for production: /v1 frontdoor
-    # escalation. Opt-in per request (x_escalation=auto|architect_general); a request
-    # without the key is served exactly as with the flag off (orch 280059cc). Enables
-    # the thesis experiment's A2 arm.
-    "v1_escalation": True,
-    # RI-23 / OP-69 option (a), operator-approved 2026-09-29 for production: thinking-on roles
-    # (architect_critic, coder_escalation, ingest_long_context) use the llama-server chat lane so
-    # their template + chat_template_kwargs apply and reasoning is server-split; the review verdict
-    # runs thinking-off with skip_suffix (fixes the RI-22 no-op gate). RI-23b A/B 2026-09-29:
-    # verdicts parse (0/2 -> 2/2), code/ingest/REPL probes correct and faster.
-    "thinking_roles_chat_lane": True,
-    # SEC-EXEC-POST-e, operator-staged 2026-10-22 (step 1 of 3: exec_write_flags, then
-    # web_fetch_guard, then exec_containment; one API reload + live proof each). Audit-only:
-    # tool-call audit records gain write_outside_root (run_python_code: child audit hook;
-    # run_shell: static argv check). No enforcement, no child-env change (SEC-EXEC-7).
-    "exec_write_flags": True,
-}
-
 LANGGRAPH_PHASE3_LIVE_ENV_VARS: tuple[str, ...] = (
     "ORCHESTRATOR_LANGGRAPH_INGEST",
     "ORCHESTRATOR_LANGGRAPH_WORKER",
@@ -2831,17 +2714,8 @@ LANGGRAPH_PHASE3_LIVE_ENV_VARS: tuple[str, ...] = (
 
 
 def _production_feature_env() -> dict[str, str]:
-    """Complete, attestable ORCHESTRATOR_FEATURE_* block for API workers."""
-    from src.features import FEATURE_ENV_PREFIX, _FEATURE_REGISTRY, _REGISTRY_BY_NAME
-
-    block = {
-        f"{FEATURE_ENV_PREFIX}{spec.env_var}": "1" if spec.default_prod else "0"
-        for spec in _FEATURE_REGISTRY
-    }
-    for name, enabled in PRODUCTION_FEATURE_WAVE_OVERRIDES.items():
-        spec = _REGISTRY_BY_NAME[name]
-        block[f"{FEATURE_ENV_PREFIX}{spec.env_var}"] = "1" if enabled else "0"
-    return block
+    """Complete, attestable ORCHESTRATOR_FEATURE_* block (see src/feature_waves.py)."""
+    return production_feature_env()
 
 
 def _apply_production_feature_env(env: MutableMapping[str, str]) -> None:
