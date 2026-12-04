@@ -6,7 +6,7 @@ WHY THIS EXISTS
 Three layers decide whether a feature is on in production:
 
 1. ``src.features._FEATURE_REGISTRY`` — ``default_prod`` per flag. Tracked.
-2. ``scripts.server.orchestrator_stack.PRODUCTION_FEATURE_WAVE_OVERRIDES`` —
+2. ``src.feature_waves.PRODUCTION_FEATURE_WAVE_OVERRIDES`` —
    launch-time wave gating that overrides (1) in the ``ORCHESTRATOR_FEATURE_*``
    env block. Tracked.
 3. ``orchestration/runtime_flags.json`` — written by the API at runtime
@@ -92,7 +92,7 @@ def registry_flag_names() -> list[str]:
 
 def wave_overrides() -> dict[str, bool]:
     """Launch-time wave gating applied on top of ``default_prod``."""
-    from scripts.server.orchestrator_stack import PRODUCTION_FEATURE_WAVE_OVERRIDES
+    from src.feature_waves import PRODUCTION_FEATURE_WAVE_OVERRIDES
 
     return dict(PRODUCTION_FEATURE_WAVE_OVERRIDES)
 

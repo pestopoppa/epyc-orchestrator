@@ -25,6 +25,7 @@ from typing import Any
 # Helper modules (extracted earlier in the refactor)
 from scripts.server import stack_checkpoint as _stack_checkpoint
 from scripts.server import stack_processes as _stack_processes
+from scripts.server.launch_argv import ServerStartConfig
 from scripts.server.stack_docker import (
     _docker_available,
     docker_container_running,
@@ -130,6 +131,8 @@ def start_orchestrator(*a, **kw):
     return _orchestrator_stack().start_orchestrator(*a, **kw)
 
 
+# Aux-service starters: NOT dead code. cmd_start/cmd_reload resolve them by name via
+# ``globals().get(f"start_{name}")``, and tests monkeypatch them on orchestrator_stack.
 def start_document_formalizer(*a, **kw):
     return _orchestrator_stack().start_document_formalizer(*a, **kw)
 
@@ -180,20 +183,8 @@ def _pids_on_port(*a, **kw):
     return _orchestrator_stack()._pids_on_port(*a, **kw)
 
 
-def _collect_descendants(*a, **kw):
-    return _orchestrator_stack()._collect_descendants(*a, **kw)
-
-
-def _renice_all_threads(*a, **kw):
-    return _orchestrator_stack()._renice_all_threads(*a, **kw)
-
-
 def check_free_memory(*a, **kw):
     return _orchestrator_stack().check_free_memory(*a, **kw)
-
-
-def _apply_orchestrator_profile(*a, **kw):
-    return _orchestrator_stack()._apply_orchestrator_profile(*a, **kw)
 
 
 def _clip_gate_output(text: str, *, max_chars: int = 6000) -> str:
@@ -2122,33 +2113,13 @@ def cmd_start(args: argparse.Namespace) -> int:
                         state[role] = preserved
             continue
 
-        embedding_mode = server.get("embedding", False)
-        worker_pool_mode = server.get("worker_pool", False)
-        worker_type = server.get("worker_type")
-        vision_mode = server.get("vision", False)
-        vision_type = server.get("vision_type")
-        eval_batch_frontdoor_mode = server.get("eval_batch_frontdoor", False)
-        # P2-6/P0-2: flag set only by a ROLE_LAUNCH_META entry with mode
-        # "gpu_shadow_lane" — absent until the lane proposal is applied.
-        gpu_shadow_lane_mode = server.get("gpu_shadow_lane", False)
-        numa_instance = server.get("numa_instance", 0)
-
-        info = start_server(
-            port,
-            roles,
-            registry,
-            args.dev,
-            embedding_mode=embedding_mode,
-            worker_pool_mode=worker_pool_mode,
-            worker_type=worker_type,
-            vision_mode=vision_mode,
-            vision_type=vision_type,
-            eval_batch_frontdoor_mode=eval_batch_frontdoor_mode,
-            gpu_shadow_lane_mode=gpu_shadow_lane_mode,
-            numa_instance=numa_instance,
+        start_cfg = ServerStartConfig.from_server_entry(
+            server,
+            dev_mode=args.dev,
             bench_force=bench_force,
-            **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
+            skip_memory_preflight=skip_memory_preflight,
         )
+        info = start_server(port, roles, registry, **start_cfg.as_kwargs())
         if info:
             state[f"server_{port}"] = info
             # Also map all roles to this server
@@ -2159,11 +2130,11 @@ def cmd_start(args: argparse.Namespace) -> int:
             print(f"  [!] Failed to start server on port {port}")
             # Embedding/worker_pool/vision server failure is non-fatal (fallback available)
             is_optional = (
-                embedding_mode
-                or worker_pool_mode
-                or vision_mode
-                or eval_batch_frontdoor_mode
-                or gpu_shadow_lane_mode
+                start_cfg.embedding_mode
+                or start_cfg.worker_pool_mode
+                or start_cfg.vision_mode
+                or start_cfg.eval_batch_frontdoor_mode
+                or start_cfg.gpu_shadow_lane_mode
             )
             if not args.dev and not is_optional:
                 return 1
@@ -2172,9 +2143,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         # the next one. Concurrent mlock on large models causes crashes even when
         # total RAM is sufficient (race condition during page fault + lock).
         is_small_model = (
-            embedding_mode
-            or (worker_pool_mode and worker_type == "fast")
-            or (vision_mode and vision_type != "escalation")
+            start_cfg.embedding_mode
+            or (start_cfg.worker_pool_mode and start_cfg.worker_type == "fast")
+            or (start_cfg.vision_mode and start_cfg.vision_type != "escalation")
         )
         if i < len(servers_to_start) - 1 and not args.dev and not is_small_model:
             if not wait_for_health(port, timeout=300):
@@ -2646,16 +2617,13 @@ def cmd_reload(args: argparse.Namespace) -> int:
             launched_pids: dict[int, int] = {}
             for port in EMBEDDER_PORTS:
                 role = "embedder" if port == 8090 else f"embedder_{port - 8090}"
-                info = start_server(
-                    port,
-                    [role],
-                    get_registry(),
-                    dev_mode=False,
+                start_cfg = ServerStartConfig(
                     embedding_mode=True,
                     bench_force=bench_force,
-                    **({"env_override": env_override} if env_override else {}),
-                    **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
+                    env_override=env_override or None,
+                    skip_memory_preflight=skip_memory_preflight,
                 )
+                info = start_server(port, [role], get_registry(), **start_cfg.as_kwargs())
                 if info:
                     state[f"server_{port}"] = info
                     state[role] = info
@@ -2752,46 +2720,22 @@ def cmd_reload(args: argparse.Namespace) -> int:
 
             # Find roles and config for this port
             roles = [component]
-            worker_pool_mode = False
-            worker_type = None
-            embedding_mode = False
-            vision_mode = False
-            vision_type = None
-            eval_batch_frontdoor_mode = False
-            # P2-6/P0-2: set only by a gpu_shadow_lane-mode server entry —
-            # absent until the lane proposal is applied.
-            gpu_shadow_lane_mode = False
-
-            numa_instance = 0
+            matched_entry = None
             for server in HOT_SERVERS + WARM_SERVERS:
                 if server["port"] == port:
                     roles = server["roles"]
-                    worker_pool_mode = server.get("worker_pool", False)
-                    worker_type = server.get("worker_type")
-                    embedding_mode = server.get("embedding", False)
-                    vision_mode = server.get("vision", False)
-                    vision_type = server.get("vision_type")
-                    eval_batch_frontdoor_mode = server.get("eval_batch_frontdoor", False)
-                    gpu_shadow_lane_mode = server.get("gpu_shadow_lane", False)
-                    numa_instance = server.get(
-                        "numa_instance", 0
-                    )  # fix: reload must preserve per-quarter -t
+                    matched_entry = server
                     break
+            start_cfg = ServerStartConfig.from_server_entry(
+                matched_entry,
+                bench_force=bench_force,
+                diag_env_override=diag_env or None,
+                skip_memory_preflight=skip_memory_preflight,
+            )
 
             existing_pids = _pids_on_port(port)
             if not skip_memory_preflight:
-                reload_spec = {
-                    "port": port,
-                    "roles": roles,
-                    "embedding": embedding_mode,
-                    "worker_pool": worker_pool_mode,
-                    "worker_type": worker_type,
-                    "vision": vision_mode,
-                    "vision_type": vision_type,
-                    "eval_batch_frontdoor": eval_batch_frontdoor_mode,
-                    "gpu_shadow_lane": gpu_shadow_lane_mode,
-                    "numa_instance": numa_instance,
-                }
+                reload_spec = start_cfg.server_spec(port, roles)
                 decision = _preflight_server_host_memory(
                     reload_spec,
                     get_registry(),
@@ -2812,23 +2756,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
             time.sleep(1)
 
             # Start new
-            info = start_server(
-                port,
-                roles,
-                get_registry(),
-                dev_mode=False,
-                embedding_mode=embedding_mode,
-                worker_pool_mode=worker_pool_mode,
-                worker_type=worker_type,
-                vision_mode=vision_mode,
-                vision_type=vision_type,
-                eval_batch_frontdoor_mode=eval_batch_frontdoor_mode,
-                gpu_shadow_lane_mode=gpu_shadow_lane_mode,
-                numa_instance=numa_instance,
-                bench_force=bench_force,
-                **({"diag_env_override": diag_env} if diag_env else {}),
-                **({"skip_memory_preflight": True} if skip_memory_preflight else {}),
-            )
+            info = start_server(port, roles, get_registry(), **start_cfg.as_kwargs())
             # Every managed llama-server port has at most one diagnostic override record,
             # keyed by the port's canonical component (see _diag_record_key).
             record_key = _diag_record_key(port, roles)

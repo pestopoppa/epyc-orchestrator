@@ -97,6 +97,7 @@ from scripts.server.stack_env import (
 from scripts.server.stack_health import wait_for_health as _wait_for_health
 from scripts.server.launch_argv import (  # noqa: F401 - re-exported launcher API
     GPU_LOG_VERBOSITY_LEVEL,
+    ServerStartConfig,
     _CPU_DEVICE_TOKENS,
     _CPU_ONLY_DEVICE_FLAGS,
     _CPU_ONLY_DRAFT_DEVICE_FLAGS,
@@ -2090,8 +2091,13 @@ def start_server(
     env_override: dict[str, str] | None = None,
     diag_env_override: dict[str, str] | None = None,
     skip_memory_preflight: bool = False,
+    *,
+    config: ServerStartConfig | None = None,
 ) -> ProcessInfo | None:
     """Start a llama-server for the given roles.
+
+    Options may be passed as the legacy keywords/positionals or bundled as
+    ``config=ServerStartConfig(...)`` (A5-19); mixing the two is a TypeError.
 
     ``env_override`` is the one-shot experiment env (UFH-12 arm A3,
     scripts/server/embedder_env_override.py). It is honoured ONLY for embedders
@@ -2104,6 +2110,38 @@ def start_server(
     branch strips the allow-listed diagnostic keys from the inherited env first, so a
     launch without an override always runs the declared env (the restore).
     """
+    if config is not None:
+        legacy = ServerStartConfig(
+            dev_mode=dev_mode,
+            embedding_mode=embedding_mode,
+            worker_pool_mode=worker_pool_mode,
+            worker_type=worker_type,
+            vision_mode=vision_mode,
+            vision_type=vision_type,
+            eval_batch_frontdoor_mode=eval_batch_frontdoor_mode,
+            gpu_shadow_lane_mode=gpu_shadow_lane_mode,
+            numa_instance=numa_instance,
+            bench_force=bench_force,
+            env_override=env_override,
+            diag_env_override=diag_env_override,
+            skip_memory_preflight=skip_memory_preflight,
+        )
+        if legacy != ServerStartConfig():
+            raise TypeError("start_server(): pass options via config= or keywords, not both")
+        dev_mode = config.dev_mode
+        embedding_mode = config.embedding_mode
+        worker_pool_mode = config.worker_pool_mode
+        worker_type = config.worker_type
+        vision_mode = config.vision_mode
+        vision_type = config.vision_type
+        eval_batch_frontdoor_mode = config.eval_batch_frontdoor_mode
+        gpu_shadow_lane_mode = config.gpu_shadow_lane_mode
+        numa_instance = config.numa_instance
+        bench_force = config.bench_force
+        env_override = config.env_override
+        diag_env_override = config.diag_env_override
+        skip_memory_preflight = config.skip_memory_preflight
+
     validate_serving_shape_capacity()
 
     def _memory_preflight_ok(cmd_argv: list[str]) -> bool:

@@ -397,7 +397,7 @@ def load_numa_ports() -> dict[int, dict[str, Any]]:
 
 def load_declared_feature_env() -> dict[str, Any]:
     try:
-        from scripts.server.orchestrator_stack import _production_feature_env
+        from src.feature_waves import production_feature_env
         from src.features import _FEATURE_REGISTRY, runtime_flag_overrides, runtime_flags_path
     except Exception as exc:
         return {
@@ -408,7 +408,7 @@ def load_declared_feature_env() -> dict[str, Any]:
             "flags": {},
         }
 
-    env = _production_feature_env()
+    env = production_feature_env()
     flag_env_names = {
         spec.name: f"ORCHESTRATOR_FEATURE_{spec.env_var}" for spec in _FEATURE_REGISTRY
     }

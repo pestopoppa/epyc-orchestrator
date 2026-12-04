@@ -77,3 +77,61 @@ def test_repo_root_inserted_once_on_sys_path():
 
     assert sys.path.count(oss._REPO_ROOT_STR) >= 1
     assert oss._REPO_ROOT_STR == str(ROOT)
+
+
+def test_flag_spec_and_attestation_read_waves_without_the_launcher():
+    """A5-16: neither consumer imports the stack launcher for wave policy."""
+    for rel in ("src/runtime_flag_spec.py", "scripts/attest/generate_attestation.py"):
+        tree = ast.parse((ROOT / rel).read_text())
+        imported = {
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        assert "scripts.server.orchestrator_stack" not in imported, rel
+        assert "src.feature_waves" in imported, rel
+
+
+def test_stack_commands_has_no_dead_forwarders():
+    """A5-10: every lazy forwarder in stack_commands is actually called there."""
+    import re
+
+    text = (ROOT / "scripts/server/stack_commands.py").read_text()
+    forwarders = re.findall(r"^def (\w+)\(\*a, \*\*kw\):", text, re.M)
+    assert forwarders
+    for name in forwarders:
+        if name.startswith("start_") and 'globals().get(f"start_{' in text:
+            continue  # aux starters resolved by name (cmd_start/cmd_reload)
+        assert len(re.findall(rf"\b{name}\(", text)) > 1, f"dead forwarder {name}"
+
+
+def test_server_start_config_roundtrips_manifest_entry():
+    from scripts.server.launch_argv import ServerStartConfig
+
+    entry = {"port": 8082, "roles": ["worker_explore"], "worker_pool": True,
+             "worker_type": "fast", "numa_instance": 3}
+    cfg = ServerStartConfig.from_server_entry(entry, bench_force=True)
+    assert cfg.worker_pool_mode and cfg.worker_type == "fast" and cfg.numa_instance == 3
+    spec = cfg.server_spec(8082, ["worker_explore"])
+    assert ServerStartConfig.from_server_entry(spec, bench_force=True) == cfg
+    kw = cfg.as_kwargs()
+    assert kw["bench_force"] is True and kw["numa_instance"] == 3
+    assert not {"env_override", "diag_env_override", "skip_memory_preflight"} & kw.keys()
+    assert ServerStartConfig.from_server_entry(None) == ServerStartConfig()
+    assert oss.ServerStartConfig is ServerStartConfig
+
+
+def test_start_server_config_kw_matches_legacy_and_rejects_mixing(monkeypatch):
+    import inspect
+
+    from scripts.server.launch_argv import ServerStartConfig, fields
+
+    params = inspect.signature(oss.start_server).parameters
+    assert [f.name for f in fields(ServerStartConfig)] == list(params)[3:-1]
+    assert params["config"].kind is inspect.Parameter.KEYWORD_ONLY
+
+    monkeypatch.setattr(oss, "validate_serving_shape_capacity", lambda: None)
+    import pytest
+
+    with pytest.raises(TypeError, match="not both"):
+        oss.start_server(1, ["frontdoor"], None, True, config=ServerStartConfig())
