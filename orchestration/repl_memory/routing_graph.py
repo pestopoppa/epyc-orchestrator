@@ -90,7 +90,9 @@ class BipartiteRoutingGraph:
         try:
             import kuzu
         except ImportError as e:
-            raise ImportError("kuzu not installed. Run: pip install 'epyc-orchestrator[graph]'") from e
+            raise ImportError(
+                "kuzu not installed. Run: pip install 'epyc-orchestrator[graph]'"
+            ) from e
 
         self._kuzu = kuzu
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +253,7 @@ class BipartiteRoutingGraph:
         store: Any,
         embedder: Any,
         n_clusters_per_type: int = 20,
+        clustering_backend: str = "minibatch_kmeans",
     ) -> Dict[str, int]:
         """Full rebuild: cluster memories by task_type, create graph structure.
 
@@ -264,11 +267,15 @@ class BipartiteRoutingGraph:
             store: EpisodicStore instance
             embedder: TaskEmbedder instance for embedding task type descriptions
             n_clusters_per_type: Max clusters per task type (dynamic: min 5)
+            clustering_backend: Default MiniBatchKMeans or opt-in spherical e-means.
 
         Returns:
             {"task_types": N, "clusters": M, "edges": E}
         """
         from sklearn.cluster import MiniBatchKMeans
+
+        if clustering_backend not in {"minibatch_kmeans", "emeans_spherical"}:
+            raise ValueError(f"Unknown clustering backend: {clustering_backend}")
 
         # Export all memories with embeddings
         memories = store.get_all_memories()
@@ -315,7 +322,14 @@ class BipartiteRoutingGraph:
                 k = max(5, min(n_clusters_per_type, len(X) // 10))
                 k = min(k, len(X))
 
-                kmeans = MiniBatchKMeans(n_clusters=k, random_state=42, batch_size=min(256, len(X)))
+                if clustering_backend == "emeans_spherical":
+                    from orchestration.repl_memory.emeans_spherical import NumpySphericalEmeans
+
+                    kmeans = NumpySphericalEmeans(n_clusters=k, random_state=42)
+                else:
+                    kmeans = MiniBatchKMeans(
+                        n_clusters=k, random_state=42, batch_size=min(256, len(X))
+                    )
                 labels = kmeans.fit_predict(X)
                 centroids = kmeans.cluster_centers_
 
@@ -343,9 +357,7 @@ class BipartiteRoutingGraph:
                     centroid = embedder.embed_text(desc, side="document")
                 except Exception:
                     centroid = np.zeros(self.embedding_dim, dtype=np.float64)
-                self._create_query_cluster(
-                    cluster_id, desc, centroid, task_type, len(mems)
-                )
+                self._create_query_cluster(cluster_id, desc, centroid, task_type, len(mems))
                 self._compute_performance_edges(cluster_id, mems)
                 clusters_created += 1
 
@@ -354,7 +366,9 @@ class BipartiteRoutingGraph:
 
         logger.info(
             "Graph sync complete: %d task_types, %d clusters, %d edges",
-            task_types_created, clusters_created, edge_count,
+            task_types_created,
+            clusters_created,
+            edge_count,
         )
         return {
             "task_types": task_types_created,
@@ -382,12 +396,22 @@ class BipartiteRoutingGraph:
         )
 
     def _create_query_cluster(
-        self, id: str, rep_text: str, embedding: np.ndarray,
-        task_type_id: str, sample_count: int,
+        self,
+        id: str,
+        rep_text: str,
+        embedding: np.ndarray,
+        task_type_id: str,
+        sample_count: int,
     ) -> None:
         self.conn.execute(
             "CREATE (q:QueryCluster {id: $id, representative_text: $text, embedding: $emb, task_type_id: $tt, sample_count: $cnt})",
-            {"id": id, "text": rep_text, "emb": embedding.tolist(), "tt": task_type_id, "cnt": sample_count},
+            {
+                "id": id,
+                "text": rep_text,
+                "emb": embedding.tolist(),
+                "tt": task_type_id,
+                "cnt": sample_count,
+            },
         )
         # Link to TaskType
         try:
@@ -417,10 +441,16 @@ class BipartiteRoutingGraph:
             if not role:
                 continue
 
-            stats = role_stats.setdefault(role, {
-                "successes": 0, "total": 0, "q_sum": 0.0,
-                "latency_sum": 0.0, "latency_count": 0,
-            })
+            stats = role_stats.setdefault(
+                role,
+                {
+                    "successes": 0,
+                    "total": 0,
+                    "q_sum": 0.0,
+                    "latency_sum": 0.0,
+                    "latency_count": 0,
+                },
+            )
             stats["total"] += 1
             q = getattr(mem, "q_value", 0.5)
             stats["q_sum"] += q
@@ -439,13 +469,20 @@ class BipartiteRoutingGraph:
             success_rate = stats["successes"] / stats["total"]
             avg_q = stats["q_sum"] / stats["total"]
             avg_latency = (
-                stats["latency_sum"] / stats["latency_count"]
-                if stats["latency_count"] > 0 else 0.0
+                stats["latency_sum"] / stats["latency_count"] if stats["latency_count"] > 0 else 0.0
             )
             try:
                 self.conn.execute(
                     "MATCH (r:LLMRole {id: $rid}), (q:QueryCluster {id: $qid}) CREATE (r)-[:PERFORMANCE_ON {success_rate: $sr, avg_q_value: $aq, avg_latency_s: $al, sample_count: $sc, last_updated: $lu}]->(q)",
-                    {"rid": role, "qid": cluster_id, "sr": success_rate, "aq": avg_q, "al": avg_latency, "sc": stats["total"], "lu": now},
+                    {
+                        "rid": role,
+                        "qid": cluster_id,
+                        "sr": success_rate,
+                        "aq": avg_q,
+                        "al": avg_latency,
+                        "sc": stats["total"],
+                        "lu": now,
+                    },
                 )
             except Exception as e:
                 # LLMRole node may not exist yet — that's fine, edges will be
@@ -454,9 +491,7 @@ class BipartiteRoutingGraph:
 
     def _count_edges(self) -> int:
         try:
-            result = self.conn.execute(
-                "MATCH ()-[r:PERFORMANCE_ON]->() RETURN COUNT(r) as cnt"
-            )
+            result = self.conn.execute("MATCH ()-[r:PERFORMANCE_ON]->() RETURN COUNT(r) as cnt")
             rows = result.get_as_df()
             return int(rows.iloc[0]["cnt"]) if len(rows) > 0 else 0
         except Exception:
@@ -494,7 +529,15 @@ class BipartiteRoutingGraph:
 
         self.conn.execute(
             "CREATE (r:LLMRole {id: $id, description: $d, embedding: $emb, port: $port, tokens_per_second: $tps, memory_tier: $tier, memory_gb: $gb})",
-            {"id": role_id, "d": description, "emb": embedding.tolist(), "port": port, "tps": tps, "tier": tier, "gb": gb},
+            {
+                "id": role_id,
+                "d": description,
+                "emb": embedding.tolist(),
+                "port": port,
+                "tps": tps,
+                "tier": tier,
+                "gb": gb,
+            },
         )
 
     def get_llm_embeddings(self) -> Dict[str, np.ndarray]:
@@ -503,9 +546,7 @@ class BipartiteRoutingGraph:
         Returns:
             {role_id: embedding_array}
         """
-        result = self.conn.execute(
-            "MATCH (r:LLMRole) RETURN r.id, r.embedding"
-        )
+        result = self.conn.execute("MATCH (r:LLMRole) RETURN r.id, r.embedding")
         rows = result.get_as_df()
         out = {}
         for _, row in rows.iterrows():
@@ -513,7 +554,9 @@ class BipartiteRoutingGraph:
         return out
 
     def get_query_cluster_for_embedding(
-        self, embed: np.ndarray, task_type: str,
+        self,
+        embed: np.ndarray,
+        task_type: str,
     ) -> Optional[str]:
         """Find nearest QueryCluster by cosine similarity within a task type.
 
@@ -560,14 +603,16 @@ class BipartiteRoutingGraph:
         rows = result.get_as_df()
         edges = []
         for _, row in rows.iterrows():
-            edges.append({
-                "from_role": row["r.id"],
-                "to_cluster": row["q.id"],
-                "success_rate": float(row["p.success_rate"]),
-                "avg_q_value": float(row["p.avg_q_value"]),
-                "avg_latency_s": float(row["p.avg_latency_s"]),
-                "sample_count": int(row["p.sample_count"]),
-            })
+            edges.append(
+                {
+                    "from_role": row["r.id"],
+                    "to_cluster": row["q.id"],
+                    "success_rate": float(row["p.success_rate"]),
+                    "avg_q_value": float(row["p.avg_q_value"]),
+                    "avg_latency_s": float(row["p.avg_latency_s"]),
+                    "sample_count": int(row["p.sample_count"]),
+                }
+            )
         return edges
 
     def get_node_features(self) -> Dict[str, np.ndarray]:
@@ -589,9 +634,7 @@ class BipartiteRoutingGraph:
             ("query_cluster", "QueryCluster"),
             ("llm_role", "LLMRole"),
         ]:
-            result = self.conn.execute(
-                f"MATCH (n:{table}) RETURN n.id, n.embedding ORDER BY n.id"
-            )
+            result = self.conn.execute(f"MATCH (n:{table}) RETURN n.id, n.embedding ORDER BY n.id")
             rows = result.get_as_df()
             if len(rows) == 0:
                 features[node_type] = np.zeros((0, self.embedding_dim), dtype=np.float64)
@@ -651,9 +694,15 @@ class BipartiteRoutingGraph:
                 po_features.append([e["success_rate"], norm_lat])
 
         return {
-            "belongs_to": np.array([bt_src, bt_dst], dtype=np.int64) if bt_src else np.zeros((2, 0), dtype=np.int64),
-            "performance_on": np.array([po_src, po_dst], dtype=np.int64) if po_src else np.zeros((2, 0), dtype=np.int64),
-            "performance_features": np.array(po_features, dtype=np.float64) if po_features else np.zeros((0, 2), dtype=np.float64),
+            "belongs_to": np.array([bt_src, bt_dst], dtype=np.int64)
+            if bt_src
+            else np.zeros((2, 0), dtype=np.int64),
+            "performance_on": np.array([po_src, po_dst], dtype=np.int64)
+            if po_src
+            else np.zeros((2, 0), dtype=np.int64),
+            "performance_features": np.array(po_features, dtype=np.float64)
+            if po_features
+            else np.zeros((0, 2), dtype=np.float64),
         }
 
     def get_stats(self) -> Dict[str, Any]:
