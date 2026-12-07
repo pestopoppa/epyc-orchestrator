@@ -22,6 +22,7 @@ from src.exceptions import (
 from src.scheduling import gate_observation
 
 from .call_helpers import AdmissionLease, ChunkObserver
+from .phase_sampler import PhaseSamplerConfig, PhaseSamplerState, apply_phase_sampler_payload
 
 log = logging.getLogger(__name__)
 
@@ -570,6 +571,9 @@ def _request_trace_keys(owner: Any) -> dict[str, Any]:
 class InferenceMixin:
     """Mixin for real inference methods."""
 
+    # HARNESS-PHASE-SAMPLER-SEAM-1: opt-in; None or enabled=False changes nothing.
+    phase_sampler: PhaseSamplerConfig | None = None
+
     def _stage_serving_caller(
         self, role: str, request: Any, backend_url: str | None, port: int | None
     ) -> None:
@@ -865,6 +869,8 @@ class InferenceMixin:
                 top_k=top_k,
                 thinking_budget=current_budget(),
             )
+            if self.phase_sampler is not None:
+                sampling_key += self.phase_sampler.cache_key()
             cache_key = ContentAddressableCache.make_key(
                 prompt,
                 role,
@@ -1303,6 +1309,13 @@ class InferenceMixin:
             **({"chat_template_kwargs": ctk_override} if ctk_override is not None else {}),
             **({"thinking_budget": thinking_budget} if thinking_budget is not None else {}),
         )
+        # A structured chat payload is templated server-side, so `prompt` cannot
+        # tell us the reasoning state: leave its sampling alone.
+        phase_cfg = self.phase_sampler
+        if phase_cfg is not None and phase_cfg.enabled and chat_payload is None:
+            state = PhaseSamplerState(phase_cfg, prompt, temperature)
+            fields = apply_phase_sampler_payload({"temperature": temperature}, phase_cfg, state)
+            request.temperature = fields["temperature"]
         # Dynamic attrs consumed by ConcurrencyAwareBackend's dispatch-time
         # placement-aware contention gate. The local dataclass has no slots.
         request.request_priority = self.get_request_priority()
