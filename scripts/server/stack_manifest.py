@@ -24,6 +24,7 @@ correct and a local literal won anyway. Data does not invite that.
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1684,6 +1685,7 @@ def serving_shape_instances() -> list[dict]:
                     "kv_quant": kv_quant,
                     "kv_gib": round(kv_gib_for(role, n_ctx, kv_quant), 4),
                     "vram_non_kv_gib": shape.get("vram_non_kv_gib"),
+                    "vram_runtime_growth_gib": shape.get("vram_runtime_growth_gib", 0.0),
                     "host_weights_gib": master_declared(role, "memory_gb")[0],
                     "no_mmap": bool(master_declared(role, "no_mmap")[0]),
                 }
@@ -1714,7 +1716,7 @@ def serving_shape_capacity_report() -> dict:
     second capacity model: that module already owns "does the resident set fit",
     including the declared 63.98 GiB total, the 2.0 GiB first-execution headroom
     and the alias-collapse rule. It is handed a SYNTHETIC `server_mode` in which
-    each GPU role's VRAM is `vram_non_kv_gib + kv_gib` for its declared shape,
+    each GPU role's VRAM includes non-KV, KV, and runtime growth for its shape,
     with `priors={}` so it cannot reach past the closed world it was given.
 
     Host has no such helper — device_model is VRAM-only — so the host sum lives
@@ -1733,11 +1735,22 @@ def serving_shape_capacity_report() -> dict:
         if not isinstance(non_kv, (int, float)) or non_kv <= 0:
             missing_vram.append(row["role"])
             continue
+        growth = row.get("vram_runtime_growth_gib", 0.0)
+        if (
+            isinstance(growth, bool)
+            or not isinstance(growth, (int, float))
+            or not math.isfinite(growth)
+            or growth < 0
+        ):
+            raise ValueError(
+                f"stack_manifest: GPU role '{row['role']}' has invalid "
+                "`serving_shape.vram_runtime_growth_gib`; expected a finite non-negative number."
+            )
         # One entry per SERVER (primary role only — aliases are never in
         # role_launch_meta), so vram_fit's alias collapse has nothing to collapse
         # and cannot double-count a shared process.
         synthetic_server_mode[row["role"]] = {
-            "vram_gib": round(float(non_kv) + row["kv_gib"], 4)
+            "vram_gib": round(float(non_kv) + row["kv_gib"] + growth, 4)
         }
     if missing_vram:
         raise ValueError(
@@ -1827,7 +1840,7 @@ def validate_serving_shape_capacity() -> None:
             f"device ROCm0 (GPU) OVERSUBSCRIBED by {overage:.2f} GiB: declared lineup needs "
             f"{fit.required_gib:.2f} GiB but the budget is {fit.budget_gib:.2f} GiB "
             f"({fit.capacity_gib:.2f} GiB capacity from {fit.capacity_source} minus "
-            f"{fit.headroom_gib:.2f} GiB headroom). Per role (weights+KV): {detail}. "
+            f"{fit.headroom_gib:.2f} GiB headroom). Per role (weights+KV+runtime growth): {detail}. "
             f"Reason: {fit.reason or 'n/a'}. Lower `serving_shape.n_ctx`, or quantise "
             f"`serving_shape.kv_quant` further, for a role on this device."
         )
