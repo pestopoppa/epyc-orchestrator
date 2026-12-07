@@ -185,3 +185,100 @@ def test_missing_or_failed_native_verifier_cannot_confirm(verifier):
     registry.finish("a", "owner-a")  # owner termination is not native drain
     witness = NativeDrainWitness("a", "server", "task-42", command.nonce, "absent", "b" * 64)
     assert not registry.confirm_native_drain(command, "owner-a", witness)
+
+
+def test_coordinator_selection_save_requeue_and_starvation_cap():
+    import asyncio
+
+    from src.scheduling.kv_preemption import PreemptionCoordinator
+
+    async def run():
+        registry = AttemptRegistry(verify_drain=lambda _: True)
+        registry.register(attempt("a", priority=-1, sequence=5))
+        registry.register(attempt("b", priority=-1, sequence=7))
+        registry.register(attempt("c", priority=0, sequence=20))
+        saves, cancels = [], []
+
+        async def save(slot, filename):
+            saves.append((slot, filename))
+
+        async def cancel(command):
+            cancels.append(command)
+            return NativeDrainWitness(command.victim.attempt_id, command.victim.server_url,
+                                      command.server_task_id, command.nonce, "terminal", "a" * 64)
+
+        coordinator = PreemptionCoordinator(registry, cancel_fn=cancel, slot_save_fn=save)
+        kwargs = dict(waiter_id="w", server_url="server", priority=0, queue_sequence=1,
+                      slot_id=3, filename="state.bin")
+        victim, repeated = await asyncio.gather(coordinator.preempt(**kwargs),
+                                                coordinator.preempt(**kwargs))
+        assert victim == repeated
+        assert victim.attempt_id == "b"
+        assert saves == [(3, "state.bin")]
+        assert len(cancels) == 1
+        assert (await coordinator.pop_requeue()).request_id == "request-b"
+        assert await coordinator.preempt(**kwargs) == victim
+        assert await coordinator.pop_requeue() is None
+        registry.register(replace(attempt("b", priority=-1, sequence=7),
+                                  attempt_id="b2", preemptions=1))
+        for i in range(5):
+            selected = await coordinator.preempt(waiter_id=f"pressure-{i}", server_url="server",
+                                                  priority=10, queue_sequence=0)
+            assert selected is None or selected.request_id != "request-b"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("save_mode", ["error", "timeout", "none"])
+def test_coordinator_save_failure_falls_back_to_cancel(save_mode):
+    import asyncio
+
+    from src.scheduling.kv_preemption import PreemptionCoordinator
+
+    async def run():
+        registry = AttemptRegistry(verify_drain=lambda _: True)
+        registry.register(attempt("a"))
+        calls = []
+
+        async def save(slot, filename):
+            calls.append((slot, filename))
+            if save_mode == "error":
+                raise OSError("save failed")
+            await asyncio.sleep(1)
+
+        async def cancel(command):
+            return NativeDrainWitness("a", "server", command.server_task_id, command.nonce,
+                                      "absent", "b" * 64)
+
+        coordinator = PreemptionCoordinator(registry, cancel_fn=cancel,
+                                            slot_save_fn=None if save_mode == "none" else save,
+                                            save_timeout=0.001)
+        victim = await coordinator.preempt(waiter_id="w", server_url="server", priority=0,
+                                           queue_sequence=1, slot_id=1, filename="save")
+        assert victim.request_id == "request-a"
+        assert (await coordinator.pop_requeue()) == victim
+        assert len(calls) == (0 if save_mode == "none" else 1)
+
+    asyncio.run(run())
+
+
+def test_coordinator_does_not_requeue_without_verified_drain():
+    import asyncio
+
+    from src.scheduling.kv_preemption import PreemptionCoordinator
+
+    async def run():
+        registry = AttemptRegistry(verify_drain=lambda _: False)
+        registry.register(attempt("a"))
+
+        async def cancel(command):
+            return NativeDrainWitness("a", "server", command.server_task_id, command.nonce,
+                                      "terminal", "a" * 64)
+
+        coordinator = PreemptionCoordinator(registry, cancel_fn=cancel)
+        with pytest.raises(ValueError, match="drain"):
+            await coordinator.preempt(waiter_id="w", server_url="server", priority=0,
+                                      queue_sequence=1)
+        assert await coordinator.pop_requeue() is None
+
+    asyncio.run(run())

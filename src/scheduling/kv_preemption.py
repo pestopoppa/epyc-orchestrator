@@ -1,9 +1,9 @@
-"""Owner-bound, in-process KV preemption *selection*; no runtime wiring.
+"""Owner-bound, in-process KV preemption primitives; no runtime wiring.
 
-This registry never cancels work, releases reservations, requeues requests or
-establishes that a server has stopped. An owner must use the same registry lock
-boundary before exposing output. Owner IDs are correlation tokens supplied by
-trusted callers, not a cross-process authentication mechanism.
+The registry selects victims and verifies drain evidence; the coordinator uses
+injected owner callbacks and a local retry queue. Neither releases reservations.
+Owners must use the registry commit boundary before exposing output. Owner IDs
+are correlation tokens supplied by trusted callers, not authentication.
 """
 
 from __future__ import annotations
@@ -268,3 +268,67 @@ class AttemptRegistry:
                 return entry.drain_witness == witness
             entry.drain_witness = witness
             return True
+
+
+class PreemptionCoordinator:
+    """Coordinate owner cancellation and a process-local, idempotent retry queue.
+
+    Callbacks are async. ``cancel_fn`` must cancel the owner task and return a
+    native drain witness for the supplied command; the registry independently
+    verifies it before a retry is exposed. Consumers must retain the attempt's
+    incremented preemption count when registering the retry. This coordinator is
+    process-local and does not release server reservations.
+    """
+
+    def __init__(self, registry: AttemptRegistry, *, cancel_fn, slot_save_fn=None,
+                 save_timeout: float = 1.0):
+        import asyncio
+
+        if save_timeout <= 0:
+            raise ValueError("save_timeout must be positive")
+        self._registry = registry
+        self._cancel_fn = cancel_fn
+        self._slot_save_fn = slot_save_fn
+        self._save_timeout = save_timeout
+        self._lock = asyncio.Lock()
+        self._queued: dict[str, Victim] = {}
+        self._completed: set[str] = set()
+
+    async def preempt(self, *, waiter_id: str, server_url: str, priority: int,
+                      queue_sequence: int, slot_id=None, filename=None) -> Victim | None:
+        """Select and cancel a victim, then queue it only after verified drain.
+
+        Retries of the same selection are serialized; failed cancellation or
+        drain verification leaves the selection available for another retry.
+        Slot saves are optional and failures never prevent cancellation.
+        """
+        import asyncio
+
+        async with self._lock:
+            victim = self._registry.select(waiter_id=waiter_id, server_url=server_url,
+                                           priority=priority, queue_sequence=queue_sequence)
+            if victim is None or victim.attempt_id in self._completed:
+                return victim
+            command = self._registry.begin_cancel(victim, victim.owner_id)
+            if self._slot_save_fn is not None and slot_id is not None and filename is not None:
+                try:
+                    await asyncio.wait_for(self._slot_save_fn(slot_id, filename),
+                                           timeout=self._save_timeout)
+                except Exception:
+                    pass
+            witness = await self._cancel_fn(command)
+            self._registry.acknowledge_cancel(command, victim.owner_id)
+            if not self._registry.confirm_native_drain(command, victim.owner_id, witness):
+                raise ValueError("native drain could not be verified")
+            self._registry.finish(victim.attempt_id, victim.owner_id)
+            self._queued.setdefault(victim.request_id, victim)
+            self._completed.add(victim.attempt_id)
+            return victim
+
+    async def pop_requeue(self) -> Victim | None:
+        """Remove the oldest queued victim; its request_id remains unchanged."""
+        async with self._lock:
+            if not self._queued:
+                return None
+            request_id = next(iter(self._queued))
+            return self._queued.pop(request_id)
