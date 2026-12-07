@@ -1,9 +1,7 @@
 """HARNESS-PHASE-SAMPLER-SEAM-1: reasoning-state phase temperature seam (default OFF).
 
-A request carries one ``temperature``: the one for the phase the prompt leaves the
-model in. Switching inside a generation needs the decoder to drive
-:class:`PhaseSamplerState` with its sampled / accepted token IDs; sending a payload
-to llama-server does not do that.
+The optional wire fields let llama-server switch temperatures during generation.
+The local state also supports decoders that step over accepted token IDs.
 
 Stdlib only.
 """
@@ -120,16 +118,43 @@ class PhaseSamplerState:
 def apply_phase_sampler_payload(
     payload: dict[str, Any],
     cfg: PhaseSamplerConfig | None,
-    state: PhaseSamplerState | None,
+    state: PhaseSamplerState | None = None,
 ) -> dict[str, Any]:
     """Return llama-server request fields for the state's current phase.
 
     Disabled: ``payload`` itself, untouched. Enabled: a copy whose ``temperature``
     follows the phase; the payload's own ``temperature`` is the client value.
     """
-    if cfg is None or not cfg.enabled or state is None:
+    if cfg is None or not cfg.enabled:
         return payload
-    temperature = cfg.temperature_for(state.in_think, payload.get("temperature"))
-    if temperature is None:
-        return dict(payload)
-    return {**payload, "temperature": temperature}
+    result = dict(payload)
+    if state is not None:
+        temperature = cfg.temperature_for(state.in_think, payload.get("temperature"))
+        if temperature is not None:
+            result["temperature"] = temperature
+        result["prompt_in_think"] = bool(state.in_think)
+    if cfg.thinking_temperature is not None:
+        result["thinking_temperature"] = cfg.thinking_temperature
+    if cfg.answer_temperature is not None:
+        result["answer_temperature"] = cfg.answer_temperature
+    if cfg.think_open_token_ids:
+        result["think_open_token_ids"] = sorted(cfg.think_open_token_ids)
+    if cfg.think_close_token_ids:
+        result["think_close_token_ids"] = sorted(cfg.think_close_token_ids)
+    return result
+
+
+def parse_phase_sampler_telemetry(response: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract well-formed llama-server phase sampler telemetry."""
+    if not isinstance(response, dict) or not isinstance(response.get("timings"), dict):
+        return None
+    phase = response["timings"].get("phase_sampler")
+    if not isinstance(phase, dict):
+        return None
+    if (
+        not isinstance(phase.get("in_think"), bool)
+        or type(phase.get("transitions")) is not int
+        or type(phase.get("temperature")) not in (int, float)
+    ):
+        return None
+    return phase
