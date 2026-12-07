@@ -776,6 +776,28 @@ def log_routing_start(
     )
 
 
+def _derived_prefill_allowance_s(request: ChatRequest, role: str) -> int:
+    """Measured silent-prefill seconds for ``role``'s server(s); 0 when unknown.
+
+    No KV-cache credit exists at routing time, so prompt + context count as uncached.
+    The resolver caps tokens at the window and the result at ``MAX_ALLOWANCE_S``.
+    """
+    try:
+        from src.backends.serving_params import get_serving_params_resolver
+        from src.config import get_config
+
+        tokens = _ceil_div(
+            len(request.prompt or "") + len(request.context or ""),
+            CONSERVATIVE_CHARS_PER_TOKEN,
+        )
+        urls = get_config().server_urls.as_dict().get(role)
+        allowance = get_serving_params_resolver().prefill_allowance(urls, tokens)
+        return int(allowance["allowance_s"]) if allowance else 0
+    except Exception:
+        log.debug("Derived prefill allowance unavailable for %s", role, exc_info=True)
+        return 0
+
+
 def resolve_timeout(request: ChatRequest, routing_decision: list) -> int:
     """Compute role-specific timeout with request-level budget.
 
@@ -797,9 +819,15 @@ def resolve_timeout(request: ChatRequest, routing_decision: list) -> int:
     being force-failed. Only self-declared ``eval_batch`` requests and
     ``task_root``-scoped agentic requests (INF-78 OAB-1, R3) can lengthen their
     budget; all other traffic keeps the exact DOWN-only ``min`` clamp.
+
+    With ``derived_prefill_timeout`` on (UFH14-B1d Option A, default off), the
+    measured prefill allowance is added to the role SLA before the rules above, so
+    a request-supplied ``timeout_s`` is still honored.
     """
     role_str = str(routing_decision[0]) if routing_decision else str(Role.FRONTDOOR)
     timeout_s = role_timeout_for(role_str)
+    if features().derived_prefill_timeout:
+        timeout_s += _derived_prefill_allowance_s(request, role_str)
     if request.timeout_s is not None:
         if (
             str(getattr(request, "workload_class", "") or "") == "eval_batch"
