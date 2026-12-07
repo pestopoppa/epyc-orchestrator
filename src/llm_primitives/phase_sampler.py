@@ -144,6 +144,34 @@ def apply_phase_sampler_payload(
     return result
 
 
+_CLIENT_BUDGET_KEYS = ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens")
+
+
+def apply_reasoning_budget_payload(
+    payload: dict[str, Any],
+    reasoning_budget: int | None = None,
+    budget_message: str | None = None,
+) -> dict[str, Any]:
+    """Add llama-server reasoning budget request fields; unconfigured is a no-op.
+
+    The budget is sent as ``reasoning_budget_tokens``: llama-server ignores a request
+    field named ``reasoning_budget``. 0 ends thinking immediately. -1 is unrestricted,
+    though the chat lane then falls back to the server's ``--reasoning-budget``.
+    A budget or message already in ``payload`` is kept.
+    """
+    if reasoning_budget is None and budget_message is None:
+        return payload
+    result = dict(payload)
+    if reasoning_budget is not None:
+        if type(reasoning_budget) is not int or reasoning_budget < -1:
+            raise ValueError(f"reasoning_budget must be an int >= -1, got {reasoning_budget!r}")
+        if all(payload.get(key) is None for key in _CLIENT_BUDGET_KEYS):
+            result["reasoning_budget_tokens"] = reasoning_budget
+    if budget_message is not None and payload.get("reasoning_budget_message") is None:
+        result["reasoning_budget_message"] = budget_message
+    return result
+
+
 def parse_phase_sampler_telemetry(response: dict[str, Any] | None) -> dict[str, Any] | None:
     """Extract well-formed llama-server phase sampler telemetry."""
     if not isinstance(response, dict) or not isinstance(response.get("timings"), dict):

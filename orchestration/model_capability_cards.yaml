@@ -63,11 +63,16 @@ models:
     arch_type: null
     optimal_solo_shape: null
     numa_splitting_potential: null
-    per_shape_np_optima: {}
+    # MI210 Window 2/3 measurements. Values are slot counts; rates are in policy_quirks.
+    per_shape_np_optima: {mi210_np4: 4, mi210_np8: 8}
     ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
     spec_dec_recipe: {method: null, n_max: null, p_min: null, accept_rates: null}
     platform_top_specs: {}
-    policy_quirks: []
+    policy_quirks:
+      - "mi210_np4: ~60 t/s/slot; 30001 tok in ~483s, inside the 600s wall clock"
+      - "mi210_np8: ~35 t/s/slot; -np 8 wall-clock timeout trap for >20k-token reasoning responses (600s ends them above ~21k tok)"
+      - "stability workaround: run with --no-mmap --cache-ram 0 until PFXC-SAVE-2 folds"
+      - "recommended soft reasoning_budget: 4096-8192 interactive, 16384 architect, so open-ended prompts close </think> instead of hitting max_tokens with empty content"
     swap_cost_hot_s: null
     partial_offload_curve: null
 role_references:

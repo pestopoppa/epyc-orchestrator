@@ -798,7 +798,30 @@ def _derived_prefill_allowance_s(request: ChatRequest, role: str) -> int:
         return 0
 
 
-def resolve_timeout(request: ChatRequest, routing_decision: list) -> int:
+def derive_decode_timeout_s(
+    max_tokens: int,
+    slot_tps: float,
+    floor_s: float = 0.0,
+    safety_factor: float = 1.25,
+) -> float:
+    """Seconds to decode ``max_tokens`` at the per-slot rate, padded, at least ``floor_s``.
+
+    ``slot_tps`` is one slot's throughput, not the server aggregate.
+    """
+    if max_tokens < 0:
+        raise ValueError(f"max_tokens must be >= 0, got {max_tokens!r}")
+    if not math.isfinite(slot_tps) or slot_tps <= 0:
+        raise ValueError(f"slot_tps must be finite and > 0, got {slot_tps!r}")
+    if not math.isfinite(safety_factor) or safety_factor <= 0:
+        raise ValueError(f"safety_factor must be finite and > 0, got {safety_factor!r}")
+    return max(float(floor_s), max_tokens / slot_tps * safety_factor)
+
+
+def resolve_timeout(
+    request: ChatRequest,
+    routing_decision: list,
+    decode_estimate: tuple[int, float] | None = None,
+) -> int:
     """Compute role-specific timeout with request-level budget.
 
     Standard traffic clamps DOWN to the role SLA: a request-supplied
@@ -823,11 +846,17 @@ def resolve_timeout(request: ChatRequest, routing_decision: list) -> int:
     With ``derived_prefill_timeout`` on (UFH14-B1d Option A, default off), the
     measured prefill allowance is added to the role SLA before the rules above, so
     a request-supplied ``timeout_s`` is still honored.
+
+    ``decode_estimate`` (opt-in, ``(max_tokens, slot_tps)``) raises the budget to at
+    least the derived decode time, also before the ``timeout_s`` rules.
     """
     role_str = str(routing_decision[0]) if routing_decision else str(Role.FRONTDOOR)
     timeout_s = role_timeout_for(role_str)
     if features().derived_prefill_timeout:
         timeout_s += _derived_prefill_allowance_s(request, role_str)
+    if decode_estimate is not None:
+        max_tokens, slot_tps = decode_estimate
+        timeout_s = math.ceil(derive_decode_timeout_s(max_tokens, slot_tps, floor_s=timeout_s))
     if request.timeout_s is not None:
         if (
             str(getattr(request, "workload_class", "") or "") == "eval_batch"
