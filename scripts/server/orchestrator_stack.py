@@ -3136,14 +3136,34 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
         if actual == frozen_v1 or actual != thread_flag["binary_sha256"] or b"--threads" not in binary:
             raise ValueError("TTS binary is not the pinned future thread-flag kernel")
         argv.extend(["--threads", str(thread_flag["threads"])])
+    elif (threads := _tts_env_native_threads(service)) is not None:
+        if service.backend != "tts" or tree is None:
+            raise ValueError("explicit TTS threads require the TTS backend")
+        if "--threads" in argv:
+            raise ValueError("duplicate TTS --threads")
+        # Without the shim, a binary that lacks the option has no thread cap.
+        if b"--threads" not in Path(argv[0]).read_bytes():
+            raise ValueError("TTS binary does not support --threads")
+        argv.extend(["--threads", str(threads)])
     return argv, ld_paths, tree
+
+
+def _tts_env_native_threads(service) -> int | None:
+    """Thread count when ORCHESTRATOR_TTS_NATIVE_THREADS=1 opts TTS in, else None."""
+    if service.name != "tts" or os.environ.get("ORCHESTRATOR_TTS_NATIVE_THREADS") != "1":
+        return None
+    # Same count the shim yields: qwentts uses hardware_concurrency()/2.
+    declared = str((service.env or {}).get("SHIM_NPROCS", ""))
+    if not declared.isdecimal() or int(declared) < 2:
+        raise ValueError("native TTS threads need a declared SHIM_NPROCS >= 2")
+    return int(declared) // 2
 
 
 def _build_aux_env(service, ld_paths: list[str]) -> dict[str, str]:
     """Compose the launch environment for one aux service."""
     spec = service._replace(ld_library_path=tuple(ld_paths))
     env = build_service_env(spec, os.environ.copy())
-    if _tts_thread_flag(service) is not None:
+    if _tts_thread_flag(service) is not None or _tts_env_native_threads(service) is not None:
         # Remove only the historical TTS shim, never a different preload.
         preload = env.get("LD_PRELOAD", "")
         if preload not in ("", "/mnt/raid0/llm/cache/shims/nprocs_shim.so"):

@@ -21,6 +21,8 @@ def _threads(entry: dict, name: str) -> int | None:
     argv = [str(t) for t in entry.get("argv", [])]
     if name == "whisper":
         return int(argv[argv.index("-t") + 1]) if "-t" in argv else None
+    if "--threads" in argv:
+        return int(argv[argv.index("--threads") + 1])
     flag = entry.get("tts_thread_flag")
     if isinstance(flag, dict):
         return flag.get("threads")
