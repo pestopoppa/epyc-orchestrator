@@ -871,6 +871,39 @@ Rules:
         force_verdict: bool = False,
         sampling_metadata: dict[str, Any] | None = None,
     ) -> ArchitectReview:
+        """Grade ``output``; EV-23 policy semantics apply when the flag is ON."""
+        from src.proactive_delegation.semantics_serving import apply_semantics, serving_enabled
+
+        result = self._review_majority(
+            spec,
+            subtask,
+            output,
+            quick_mode=quick_mode,
+            session_id=session_id,
+            trial_id=trial_id,
+            executor_model_id=executor_model_id,
+            turn_ordinal=turn_ordinal,
+            force_verdict=force_verdict,
+            sampling_metadata=sampling_metadata,
+        )
+        if not serving_enabled():
+            return result
+        return apply_semantics(result, spec, subtask, output)
+
+    def _review_majority(
+        self,
+        spec: dict[str, Any],
+        subtask: dict[str, Any],
+        output: str,
+        quick_mode: bool | None = None,
+        *,
+        session_id: Any | None = None,
+        trial_id: int | None = None,
+        executor_model_id: str | None = None,
+        turn_ordinal: Any | None = None,
+        force_verdict: bool = False,
+        sampling_metadata: dict[str, Any] | None = None,
+    ) -> ArchitectReview:
         """Grade ``output``; with ``review_majority_k > 1`` take the majority of k passes.
 
         k == 1 (default) is exactly one ``_review_once`` call. For k > 1, k

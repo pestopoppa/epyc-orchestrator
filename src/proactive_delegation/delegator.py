@@ -53,6 +53,7 @@ from src.proactive_delegation.complexity import (
     ROLE_MAPPING,
     classify_task_complexity,
 )
+from src.proactive_delegation.semantics_serving import serving_enabled
 from src.proactive_delegation.review_service import (
     AggregationService,
     ArchitectReviewService,
@@ -553,9 +554,10 @@ class ProactiveDelegator:
                 aggregate_rejected = aggregate_review.decision in (
                     ReviewDecision.REJECT,
                     ReviewDecision.REJECT_TO_EMPTY,
-                )
+                ) or (serving_enabled() and aggregate_review.decision != ReviewDecision.APPROVE)
             except Exception as e:
                 logger.warning("Final-aggregate review failed: %s", e)
+                aggregate_rejected = serving_enabled()
 
         result.all_approved = (
             all(r.success or getattr(r, 'partial', False) for r in result.subtask_results)

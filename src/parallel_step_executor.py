@@ -474,6 +474,8 @@ class StepExecutor:
         if self.review_service is not None and not review_allowed:
             self.reviews_skipped += 1
         if self.review_service is not None and review_allowed:
+            from src.proactive_delegation.semantics_serving import serving_enabled
+
             ctx = self.iteration_context
             signature = None
             if ctx is not None and getattr(ctx, "decision_cache_enabled", False):
@@ -506,10 +508,29 @@ class StepExecutor:
                         error=f"Rejected: {review.feedback}",
                         elapsed_seconds=elapsed,
                     )
+                elif serving_enabled():
+                    # EV-23: no fix loop here, so an unapproved step cannot succeed.
+                    return SubtaskResult(
+                        subtask_id=step_id,
+                        role=role,
+                        output=output,
+                        success=False,
+                        error=f"Not approved ({review.decision.value}): {review.feedback}",
+                        elapsed_seconds=elapsed,
+                    )
                 # REQUEST_CHANGES and ESCALATE: accept output as-is in parallel mode
                 # (full iteration loop is in ProactiveDelegator's sequential path)
             except Exception as e:
                 logger.warning("Review failed for step %s: %s", step_id, e)
+                if serving_enabled():
+                    return SubtaskResult(
+                        subtask_id=step_id,
+                        role=role,
+                        output=output,
+                        success=False,
+                        error=f"Review failed: {e}",
+                        elapsed_seconds=elapsed,
+                    )
 
         return SubtaskResult(
             subtask_id=step_id,

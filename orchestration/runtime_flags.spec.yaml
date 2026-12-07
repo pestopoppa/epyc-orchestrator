@@ -195,6 +195,7 @@ flags:
   review_before_commit_targeted_gate: baseline
   review_decision_enforce: baseline
   review_decision_shadow: baseline
+  review_semantics_serving: baseline
   ri25_delegation_record_capture: baseline
   role_aware_compaction: baseline
   routing_classifier: baseline

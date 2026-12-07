@@ -385,6 +385,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # scripts/review/review_replay_50.py, so the flag is declarative only and attesting it
     # on uvicorn workers proves nothing about TM-8 coverage. Do not use it as a gate.
     FeatureSpec("review_decision_shadow", False, False, "REVIEW_DECISION_SHADOW", "RD-5: declarative only (A4-M2) — no runtime code reads it; shadow_decide runs unconditionally from the offline replay. Decoupled from plan_review→memrl (no dependencies)."),
+    FeatureSpec("review_semantics_serving", False, False, "REVIEW_SEMANTICS_SERVING", "EV-23: apply the policy reducer / authority / durable escalation sink to live delegation reviews (narrow-only, fail-closed). Default OFF."),
     FeatureSpec("review_decision_enforce", False, False, "REVIEW_DECISION_ENFORCE", "RD-5: ACT on review-plane decisions. Default OFF and BLOCKED on the H-LB LB-6 latency/sampling budget gate — do not enable until that gate passes."),
     # gpu-serving-tie-in-program P0-7: role-agnostic GPU-resident shadow lane
     # (MI210). Default-off in BOTH test and prod. Gates only the lane's
@@ -950,6 +951,9 @@ class Features:
 
     # Phase 7: Parallel step execution (wave-based dependency ordering)
     parallel_execution: bool = False  # Enable wave-based step execution in ProactiveDelegator
+
+    # EV-23: reviewer-plane semantics on the serving path
+    review_semantics_serving: bool = False  # Reducer/authority/escalation sink on live reviews
 
     # Phase 8: Persona registry (dynamic prompt specialization)
     personas: bool = False  # Enable persona-based system prompt overlays
