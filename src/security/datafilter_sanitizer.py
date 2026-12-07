@@ -597,6 +597,10 @@ class DataFilterSanitizer:
                 "n_predict": self.max_tokens,
                 "stop": stop_tokens,
             }
+            if prompt.startswith(LLAMA31_BEGIN_OF_TEXT):
+                # The framed prompt already carries its own <|begin_of_text|>;
+                # stop llama-server from prepending a second BOS (W check_double_bos_eos).
+                payload["add_bos"] = False
             if self.http_client_factory is not None:
                 with self.http_client_factory() as client:
                     resp = client.post(

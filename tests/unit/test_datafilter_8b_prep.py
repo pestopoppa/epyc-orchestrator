@@ -349,6 +349,25 @@ class TestShadowModeAndOrchestratorWiring:
         assert tel.latency_ms >= 0.0
         assert tel.backend == "llama_server_completion"
 
+    def test_completion_payload_disables_add_bos_for_raw_begin_of_text_prompt(self):
+        seen_requests: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"content": "Oslo: 4 C."})
+
+        transport = httpx.MockTransport(handler)
+        sanitizer = dfs.DataFilterSanitizer(
+            server_url="http://127.0.0.1:8090",
+            http_client_factory=lambda: httpx.Client(transport=transport),
+            shadow_only=True,
+        )
+        sanitizer._call_completion("<|begin_of_text|>raw framed prompt")
+
+        assert len(seen_requests) == 1
+        assert seen_requests[0]["prompt"].startswith("<|begin_of_text|>")
+        assert seen_requests[0]["add_bos"] is False
+
     def test_shadow_mode_fails_open_on_backend_error(self):
         def failing_client(_prompt: str, _stop: list[str]) -> str:
             raise httpx.ConnectError("mock server down")
