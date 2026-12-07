@@ -80,6 +80,18 @@ LIGHTON_DPI = 200
 LIGHTON_MAX_SIDE_PX = 1540
 LIGHTON_MAX_TOKENS = 4096
 
+# PaddleOCR-VL backend (EV-26, default OFF). Replaces the OCR fallback only when
+# opted in; any failure falls back to the existing LightOnOCR path.
+PADDLEOCR_VL_BACKEND_ENV = "ORCHESTRATOR_PADDLEOCR_VL_BACKEND"
+PADDLEOCR_VL_URL_ENV = "ORCHESTRATOR_PADDLEOCR_VL_URL"  # llama-server base URL (required)
+PADDLEOCR_VL_MODEL_PATH_ENV = "ORCHESTRATOR_PADDLEOCR_VL_MODEL_PATH"
+PADDLEOCR_VL_MMPROJ_PATH_ENV = "ORCHESTRATOR_PADDLEOCR_VL_MMPROJ_PATH"
+PADDLEOCR_VL_TIMEOUT_S_ENV = "ORCHESTRATOR_PADDLEOCR_VL_TIMEOUT_S"
+PADDLEOCR_VL_DIR = "/mnt/raid0/llm/models/PaddleOCR-VL-1.6-GGUF"
+PADDLEOCR_VL_MODEL_PATH = f"{PADDLEOCR_VL_DIR}/PaddleOCR-VL-1.6-GGUF.gguf"
+PADDLEOCR_VL_MMPROJ_PATH = f"{PADDLEOCR_VL_DIR}/PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+PADDLEOCR_VL_MAX_TOKENS = 4096
+
 if TYPE_CHECKING:
     from src.models.odl_structured import ODLStructuredDocument
 
@@ -121,6 +133,10 @@ class LightOnOCRError(RuntimeError):
 
 class LiteParseUnavailableError(RuntimeError):
     """The ``liteparse`` package is not installed (only raised when that path runs)."""
+
+
+class PaddleOCRVLError(RuntimeError):
+    """PaddleOCR-VL unconfigured/unavailable or returned unusable output."""
 
 
 @dataclass
@@ -190,6 +206,31 @@ def figures_from_lighton_pages(page_texts: dict[int, str]) -> list[ExtractedFigu
     return figures
 
 
+def otsl_to_markdown(text: str) -> str:
+    """Convert PaddleOCR-VL table tokens (OTSL) to a markdown table.
+
+    Merged-cell continuations become empty cells. Text without the tokens is
+    returned unchanged.
+    """
+    if "<fcel>" not in text and "<ecel>" not in text:
+        return text
+    import re
+
+    rows: list[list[str]] = []
+    for line in text.split("<nl>"):
+        parts = re.split(r"<(fcel|ecel|lcel|ucel|xcel)>", line)
+        cells = [
+            value.strip().replace("|", "\\|").replace("\n", " ") if tag == "fcel" else ""
+            for tag, value in zip(parts[1::2], parts[2::2])
+        ]
+        if cells:
+            rows.append(cells)
+    width = max(len(r) for r in rows)
+    lines = ["| " + " | ".join(r + [""] * (width - len(r))) + " |" for r in rows]
+    lines.insert(1, "|" + " --- |" * width)
+    return "\n".join(lines)
+
+
 class PDFRouter:
     """Routes PDF processing to optimal extraction method."""
 
@@ -198,6 +239,10 @@ class PDFRouter:
         lightonocr_url: str | None = None,
         temp_dir: str | None = None,
         pdftotext_path: str | None = None,
+        enable_paddleocr_vl: bool = False,
+        paddleocr_vl_url: str | None = None,
+        paddleocr_vl_model_path: str | None = None,
+        paddleocr_vl_mmproj_path: str | None = None,
     ):
         """Initialize PDF router.
 
@@ -205,6 +250,11 @@ class PDFRouter:
             lightonocr_url: URL of LightOnOCR server for OCR fallback
             temp_dir: Directory for temporary files
             pdftotext_path: Path to pdftotext binary
+            enable_paddleocr_vl: Opt in to PaddleOCR-VL for the OCR fallback
+                (also enabled by ORCHESTRATOR_PADDLEOCR_VL_BACKEND=1)
+            paddleocr_vl_url: Base URL of a llama-server serving PaddleOCR-VL
+            paddleocr_vl_model_path: GGUF model the server is expected to load
+            paddleocr_vl_mmproj_path: Matching multimodal projector GGUF
         """
         import tempfile
 
@@ -228,6 +278,10 @@ class PDFRouter:
         # Page cap for the LightOnOCR/LiteParse route (API DocumentProcessRequest.max_pages).
         # OCR cost is per page, so this is what bounds a document's total time.
         self.max_pages: int | None = None
+        self.enable_paddleocr_vl = enable_paddleocr_vl
+        self.paddleocr_vl_url = paddleocr_vl_url
+        self.paddleocr_vl_model_path = paddleocr_vl_model_path
+        self.paddleocr_vl_mmproj_path = paddleocr_vl_mmproj_path
 
         # Check for PyMuPDF
         try:
@@ -1127,6 +1181,152 @@ class PDFRouter:
             page_texts=page_texts,
         )
 
+    # ------------------------------------------------------------------
+    # PaddleOCR-VL (opt-in)
+    # ------------------------------------------------------------------
+
+    def _paddleocr_vl_enabled(self) -> bool:
+        if self.enable_paddleocr_vl:
+            return True
+        from src.flag_env import flag_env
+
+        return flag_env().get(PADDLEOCR_VL_BACKEND_ENV, "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+
+    @staticmethod
+    def _crop_region(png: bytes, region: BoundingBox) -> tuple[bytes, BoundingBox]:
+        """Crop a 0-1 normalized region; returns the PNG and its pixel-sized bbox."""
+        import io
+
+        from PIL import Image
+
+        x0, y0, x1, y1 = (min(max(v, 0.0), 1.0) for v in (region.x0, region.y0, region.x1, region.y1))
+        with Image.open(io.BytesIO(png)) as im:
+            width, height = im.size
+            box = (round(x0 * width), round(y0 * height), round(x1 * width), round(y1 * height))
+            if box[2] <= box[0] or box[3] <= box[1]:
+                raise PaddleOCRVLError(f"degenerate region on page {region.page}")
+            buf = io.BytesIO()
+            im.crop(box).save(buf, format="PNG")
+        bbox = BoundingBox(
+            x0=x0, y0=y0, x1=x1, y1=y1, page=region.page,
+            width_px=box[2] - box[0], height_px=box[3] - box[1],
+        )
+        return buf.getvalue(), bbox
+
+    async def _paddleocr_request(self, client, base_url: str, png: bytes, prompt: str) -> str:
+        """One OpenAI-compatible multimodal request (temperature 0)."""
+        import base64
+
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        payload = {
+            "model": "paddleocr-vl-1.6",
+            "temperature": 0,
+            "max_tokens": PADDLEOCR_VL_MAX_TOKENS,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        }
+        resp = await client.post(f"{base_url}/v1/chat/completions", json=payload)
+        if resp.status_code != 200:
+            raise PaddleOCRVLError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+        choice = resp.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise PaddleOCRVLError("output truncated at max_tokens")
+        content = choice["message"]["content"] or ""
+        if not isinstance(content, str):
+            raise PaddleOCRVLError("malformed response content")
+        return content.strip()
+
+    async def _extract_with_paddleocr(
+        self, pdf_path: Path, table_regions: Sequence[BoundingBox] | None = None
+    ) -> tuple[str, list[ExtractedFigure], float]:
+        """Extract via PaddleOCR-VL on a llama-server.
+
+        Without ``table_regions`` every page is OCRed and no figures are returned
+        (the model emits no boxes in this mode). With them, only those crops are
+        read as tables, ordered by (page, y0, x0), one figure record per region.
+
+        Never raises for backend problems: disabled, unconfigured, missing model
+        files, unreachable or unusable output all give ``("", [], latency_ms)``.
+        Any failing page or region fails the whole document.
+
+        Returns:
+            (text, figures, latency_ms)
+        """
+        start = time.perf_counter()
+        self._last_page_texts = {}
+
+        def elapsed() -> float:
+            return (time.perf_counter() - start) * 1000
+
+        if not self._paddleocr_vl_enabled():
+            return "", [], 0.0
+
+        try:
+            import httpx
+
+            base_url = (
+                self.paddleocr_vl_url or os.environ.get(PADDLEOCR_VL_URL_ENV, "")
+            ).strip().rstrip("/")
+            if not base_url:
+                raise PaddleOCRVLError(f"{PADDLEOCR_VL_URL_ENV} is not set")
+            for artifact in (
+                self.paddleocr_vl_model_path
+                or os.environ.get(PADDLEOCR_VL_MODEL_PATH_ENV)
+                or PADDLEOCR_VL_MODEL_PATH,
+                self.paddleocr_vl_mmproj_path
+                or os.environ.get(PADDLEOCR_VL_MMPROJ_PATH_ENV)
+                or PADDLEOCR_VL_MMPROJ_PATH,
+            ):
+                if not Path(artifact).is_file():
+                    raise PaddleOCRVLError(f"model artifact missing: {artifact}")
+            timeout = float(os.environ.get(PADDLEOCR_VL_TIMEOUT_S_ENV, "300"))
+
+            pages = self._render_pages_for_ocr(pdf_path)
+            if not pages:
+                raise PaddleOCRVLError("no pages rendered")
+
+            jobs: list[tuple[int, bytes, str]] = []
+            figures: list[ExtractedFigure] = []
+            if table_regions is None:
+                jobs = [(n, png, "OCR:") for n, png in enumerate(pages, start=1)]
+            else:
+                for region in sorted(table_regions, key=lambda r: (r.page, r.y0, r.x0)):
+                    if not 1 <= region.page <= len(pages):
+                        raise PaddleOCRVLError(f"region page {region.page} not rendered")
+                    crop, bbox = self._crop_region(pages[region.page - 1], region)
+                    jobs.append((region.page, crop, "Table Recognition:"))
+                    figures.append(ExtractedFigure(index=len(figures) + 1, bbox=bbox))
+
+            page_parts: dict[int, list[str]] = {}
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                for page_no, png, prompt in jobs:
+                    out = await self._paddleocr_request(client, base_url, png, prompt)
+                    if table_regions is not None:
+                        if not out:
+                            raise PaddleOCRVLError(f"empty table output on page {page_no}")
+                        out = otsl_to_markdown(out)
+                    page_parts.setdefault(page_no, []).append(out)
+
+            page_texts = {n: "\n\n".join(parts) for n, parts in page_parts.items()}
+            text = "\n\n".join(page_texts.values())
+            if not text.strip():
+                raise PaddleOCRVLError("empty text")
+        except Exception as e:
+            logger.warning("PaddleOCR-VL failed for %s: %s", pdf_path.name, e)
+            return "", [], elapsed()
+
+        self._last_page_texts = page_texts
+        return text, figures, elapsed()
+
     async def extract(
         self,
         pdf_path: str | Path,
@@ -1251,6 +1451,27 @@ class PDFRouter:
                     structured_data=structured_data,
                 )
 
+        # Opt-in PaddleOCR-VL OCR backend; on failure continue to LightOnOCR.
+        if self._paddleocr_vl_enabled():
+            text, _, _ = await self._extract_with_paddleocr(pdf_path)
+            if text:
+                page_texts = dict(self._last_page_texts)
+                quality_score, _ = self._assess_text_quality(text)
+                return PDFExtractionResult(
+                    text=text,
+                    figures=self._extract_figures_pymupdf(
+                        pdf_path, self._figure_dir(pdf_path, save_figures)
+                    )
+                    if extract_figures
+                    else [],
+                    page_count=max(page_count, len(page_texts)),
+                    method="paddleocr-vl",
+                    quality_score=quality_score,
+                    latency_ms=(time.perf_counter() - total_start) * 1000,
+                    ocr_required=True,
+                    page_texts=page_texts,
+                )
+
         # Step 2: Fall back to LightOnOCR
         logger.info(f"Using LightOnOCR for {pdf_path.name} (OCR required)")
 
@@ -1275,6 +1496,13 @@ class PDFRouter:
             latency_ms=total_latency,
             ocr_required=True,
         )
+
+    def _figure_dir(self, pdf_path: Path, save_figures: bool) -> Path | None:
+        if not save_figures:
+            return None
+        out = self.temp_dir / pdf_path.stem
+        out.mkdir(parents=True, exist_ok=True)
+        return out
 
     def extract_sync(
         self,
