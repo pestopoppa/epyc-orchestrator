@@ -28,7 +28,9 @@ ARMS_V1 = ("A", "B", "C1", "C2")
 # B2 = B1 + turn memory; C3 = B2 + typed stubs + hardened picker + pre-exec name repair.
 ARMS_V2 = ("A_pick", "B1", "B2", "C3")
 ARMS = ARMS_V1 + ARMS_V2
+ARMS = ARMS + ("compact",)
 REPL_ARMS = ("B", "C1", "C2", "B1", "B2", "C3")
+REPL_ARMS = REPL_ARMS + ("compact",)
 K_SELECTED = 8
 MAX_TURNS_REPL = 12
 MAX_TURNS_A = 40
@@ -49,6 +51,7 @@ ARM_ENV: dict[str, dict[str, str]] = {
     "C3": {_F + "REPL_EXPLICIT_FINAL": "1", _F + "CODEMODE_PROMPT": "v2", _F + "REPL_TURN_MEMORY": str(V2_MEMORY_TURNS),
            _F + "CODEMODE_STUBS": "1", _F + "STRUCTURED_READ_ONLY": "1", _F + "TOOL_SELECTOR": "embed"},
 }
+ARM_ENV["compact"] = dict(ARM_ENV["C3"])
 # Flags that must NOT leak into a v1 arm run in the same process.
 _ALL_FLAGS = sorted({k for env in ARM_ENV.values() for k in env} | {_F + "TOOL_SELECTOR"})
 
@@ -243,6 +246,15 @@ def compact_tools(world: World, desc_chars: int = 80) -> list[dict[str, str]]:
     return [{"name": t["name"], "description": " ".join(str(t.get("description", "")).split())[:desc_chars]} for t in world.tool_dicts()]
 
 
+def compact_catalog(tools: list[dict[str, Any]], selected: list[str]) -> str:
+    """Render selected C3 tools without schemas; discovery supplies schemas on demand."""
+    chosen = set(selected)
+    lines = ["Tools (Python REPL):", "Use describe_tool(name) for a tool's schema; list_tools() discovers all tools.",
+             "Execute Python, print intermediate results, and finish with FINAL(answer)."]
+    lines.extend(f"{t['name']}: {' '.join(str(t.get('description', '')).split())}" for t in tools if t["name"] in chosen)
+    return "\n".join(lines)
+
+
 def run_arm_a_pick(task: Task, world: World, llm: Any, seed: int) -> dict[str, Any]:
     """Arm A with the tool list produced by ``tool_selector.select_native_tools_ex`` (core pin, adaptive k, family cap, ladder,
     frozen pick, server-side list_tools / search_tools / describe_tool, one re-pick on an unknown name): the same code path as
@@ -398,7 +410,7 @@ def run_arm_repl(task: Task, world: World, llm: Any, seed: int, arm: str, select
     from src.prompt_builders.code_utils import auto_wrap_final, extract_code_from_response
     from scripts.benchmark.codemode_ab.validate import repair_tool_names
 
-    v2 = arm in ARMS_V2
+    v2 = arm in ARMS_V2 or arm == "compact"
     env = make_repl(world, bind_names, compact_list_tools=v2)
     cfg = PromptConfig(style=PromptStyle.MINIMAL, codemode=True)  # (codemode=True only matters with ORCHESTRATOR_CODEMODE_PROMPT=v2) exactly what src/graph/helpers.py builds live
     if v2:
@@ -409,7 +421,7 @@ def run_arm_repl(task: Task, world: World, llm: Any, seed: int, arm: str, select
            "tools_prompt_chars": 0, "transcript": [], "name_repairs": 0}
     prev_flag = os.environ.get(ts.ENV_FLAG)
     if selection_block is not None:  # arms C1/C2/C3: the flag-gated builder hook, exactly as production would use it
-        os.environ[ts.ENV_FLAG] = {"C1": ts.VARIANT_EMBED, "C2": ts.VARIANT_ONESHOT, "C3": ts.VARIANT_EMBED}[arm]
+        os.environ[ts.ENV_FLAG] = {"C1": ts.VARIANT_EMBED, "C2": ts.VARIANT_ONESHOT, "C3": ts.VARIANT_EMBED, "compact": ts.VARIANT_EMBED}[arm]
         ts.set_selector_provider(lambda _task: selection_block)
     elif arm not in ARM_ENV or ts.ENV_FLAG not in ARM_ENV[arm]:
         os.environ.pop(ts.ENV_FLAG, None)
@@ -446,7 +458,7 @@ def run_arm_repl(task: Task, world: World, llm: Any, seed: int, arm: str, select
             extracted = extract_code_from_response(rep.content)
             code = auto_wrap_final(extracted)
             wrapped = code != extracted and "FINAL(" in code and "FINAL(" not in extracted
-            if arm == "C3" and code.strip():
+            if arm in ("C3", "compact") and code.strip():
                 code, repairs = repair_tool_names(code, known)
                 rec["name_repairs"] += len(repairs)
                 tturn["name_repairs"] = repairs
@@ -527,11 +539,12 @@ def _run_episode(task: Task, arm: str, world: World, llm: Any, seed: int, *, sel
         sel_info = {**selector_recall(task, sel.selected), "variant": sel.variant, "k": sel.k, "elapsed_ms": sel.elapsed_ms,
                     "selector_in_tokens": sel.selector_in_tokens, "selector_out_tokens": sel.selector_out_tokens,
                     "fallback": sel.fallback, "detail": sel.detail}
-    elif arm == "C3":
+    elif arm in ("C3", "compact"):
         from src.prompt_builders.tool_selector import render_tools_block
 
         bind, sel_info = pick_for_repl(task, world, selectors or {})
-        block = render_tools_block(world.stub_tool_dicts(), bind)
+        block = (compact_catalog(world.stub_tool_dicts(), bind) if arm == "compact"
+                 else render_tools_block(world.stub_tool_dicts(), bind))
     if arm == "A":
         rec = run_arm_a(task, world, llm, seed)
     elif arm == "A_pick":
@@ -571,7 +584,7 @@ def _run_episode(task: Task, arm: str, world: World, llm: Any, seed: int, *, sel
         "failed_snippet_rate": nfail / turns,  # arm A: failed tool calls per turn; B/C: failed snippets per turn (unit differs, see PREDECLARED)
         "unit_of_turn": "assistant_message" if is_a else "repl_turn",
         "turn_failure_reasons": reasons, "final_kind": final_kind(transcript, rec["end_reason"]), "transcript_turns": len(transcript),
-        "max_turns": MAX_TURNS_A if is_a else (MAX_TURNS_V2 if arm in ARMS_V2 else MAX_TURNS_REPL),
+        "max_turns": MAX_TURNS_A if is_a else (MAX_TURNS_V2 if arm in ARMS_V2 or arm == "compact" else MAX_TURNS_REPL),
         **am, "selector": sel_info, "tools_prompt_chars": rec["tools_prompt_chars"], "_transcript": transcript,
     }
 
