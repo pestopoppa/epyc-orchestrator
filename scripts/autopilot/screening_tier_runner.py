@@ -61,6 +61,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -637,6 +638,100 @@ def summarize_pairing(
         "consistency_rate": consistency_rate(decisions),
         "observation_only": True,  # pre-P-REV-1 (MEASUREMENT.md)
     }
+
+
+def _screening_interval(rate: Any, n: Any) -> dict[str, Any] | None:
+    """Recover a binomial count from a screening result and compute Wilson 95%."""
+    if type(n) is not int or n <= 0 or isinstance(rate, bool):
+        return None
+    if not isinstance(rate, (int, float)) or not math.isfinite(rate) or not 0 <= rate <= 1:
+        return None
+    successes = round(rate * n)
+    if not math.isclose(rate * n, successes, abs_tol=1e-6):
+        return None
+    p = successes / n
+    z = 1.959963984540054
+    denominator = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denominator
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+    return {"estimate": p, "ci95": [max(0.0, center - half), min(1.0, center + half)], "n": n}
+
+
+def evaluate_screening_promotion(
+    results: Iterable[dict[str, Any]], *, min_n: int = 1
+) -> list[dict[str, Any]]:
+    """Evaluate result rows for confirmation; uncertain or incomplete evidence is held.
+
+    Costs are nonnegative per-pairing values in ``review_decision_latency_ms``,
+    ``tokens``, and/or ``compute``. All candidates must have the same cost axes.
+    A witness must have non-overlapping favorable Wilson intervals on every
+    quality axis and no higher cost on any axis. This deliberately retains
+    small-sample ties; screening promotion is not a production verdict.
+    """
+    if type(min_n) is not int or min_n < 1:
+        raise ValueError("min_n must be a positive integer")
+    rows = list(results)
+    ids = [row.get("pairing_id") for row in rows]
+    if any(not isinstance(pid, str) or not pid for pid in ids) or len(set(ids)) != len(ids):
+        raise ValueError("pairing_id values must be unique nonempty strings")
+    cost_names = ("review_decision_latency_ms", "tokens", "compute")
+    cost_axes = {name for name in cost_names if any(row.get(name) is not None for row in rows)}
+    output = []
+    for row in sorted(rows, key=lambda item: item["pairing_id"]):
+        fail_n, pass_n = row.get("n_gate_fail"), row.get("n_gate_pass")
+        total = fail_n + pass_n if type(fail_n) is int and type(pass_n) is int else None
+        metrics = {
+            "FA": _screening_interval(row.get("reviewer_fa_rate"), fail_n),
+            "FR": _screening_interval(row.get("reviewer_fr_rate"), pass_n),
+            "CR": _screening_interval(row.get("consistency_rate"), total),
+        }
+        costs = {name: row.get(name) for name in sorted(cost_axes)}
+        valid_costs = bool(costs) and all(
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and value >= 0
+            for value in costs.values()
+        )
+        valid = valid_costs and all(m is not None and m["n"] >= min_n for m in metrics.values())
+        output.append(
+            {
+                "pairing_id": row["pairing_id"],
+                "metrics": metrics,
+                "costs": costs,
+                "decision": "PROMOTE" if valid else "HOLD",
+                "reason": "pareto_frontier" if valid else "insufficient_or_invalid_evidence",
+                "dominance_witnesses": [],
+            }
+        )
+    for candidate in output:
+        if candidate["decision"] == "HOLD":
+            continue
+        for witness in output:
+            if witness is candidate or witness["reason"] == "insufficient_or_invalid_evidence":
+                continue
+            a, b = witness["metrics"], candidate["metrics"]
+            if (
+                all(a[k]["ci95"][1] <= b[k]["ci95"][0] for k in ("FA", "FR"))
+                and a["CR"]["ci95"][0] >= b["CR"]["ci95"][1]
+                and all(witness["costs"][k] <= candidate["costs"][k] for k in cost_axes)
+            ):
+                candidate["dominance_witnesses"].append(witness["pairing_id"])
+        if candidate["dominance_witnesses"]:
+            candidate["decision"] = "DROP"
+            candidate["reason"] = "dominated"
+    return output
+
+
+def pareto_frontier_candidates(
+    results: Iterable[dict[str, Any]], *, min_n: int = 1
+) -> list[dict[str, Any]]:
+    """Return eligible, non-dominated candidates in deterministic pairing order."""
+    return [
+        row
+        for row in evaluate_screening_promotion(results, min_n=min_n)
+        if row["decision"] == "PROMOTE"
+    ]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
