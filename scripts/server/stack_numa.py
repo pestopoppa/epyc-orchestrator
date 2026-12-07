@@ -648,3 +648,16 @@ def _numa_prefix(role: str, instance_idx: int = 0) -> list[str]:
 
 
 _assert_instance_invariants()
+
+
+def resolve_numa_config_from_cards(role: str, model_id: str | None = None) -> dict:
+    """Opt in to model placement metadata; legacy role wiring remains separate."""
+    from src.config.model_capability_cards import resolve_role_capability
+
+    card = resolve_role_capability(role, model_id)
+    return {
+        "model_id": card.model_id,
+        "optimal_solo_shape": card.optimal_solo_shape,
+        "numa_splitting_potential": card.numa_splitting_potential,
+        "per_shape_np_optima": dict(card.per_shape_np_optima),
+    }

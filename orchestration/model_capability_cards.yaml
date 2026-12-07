@@ -1,0 +1,86 @@
+# Serving defaults transcribed from model_registry.yaml; null means unmeasured/unknown.
+models:
+  Qwen3.6-35B-A3B:
+    model_id: Qwen3.6-35B-A3B
+    quant: Q8_0
+    family: Qwen3.6
+    arch_type: moe
+    optimal_solo_shape: NUMA_FULL
+    numa_splitting_potential: half
+    per_shape_np_optima: {full: 4, half: 1}
+    ctx_kv_config: {ctx_size: 262144, kv_cache_type: {k: q8_0, v: q8_0}, cache_ram_policy: "32768 MiB"}
+    spec_dec_recipe: {method: draft-mtp, n_max: 4, p_min: 0.75, accept_rates: null}
+    platform_top_specs: {cpu: "frontdoor-35b-a3b-v11-cpu"}
+    policy_quirks: [no_mmap]
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+  Qwen3.8-27B:
+    model_id: Qwen3.8-27B
+    quant: Q8_0
+    family: Qwen3.8
+    arch_type: dense
+    optimal_solo_shape: GPU_Q1_LANE
+    numa_splitting_potential: null
+    per_shape_np_optima: {}
+    ctx_kv_config: {ctx_size: 393216, kv_cache_type: {k: q8_0, v: q8_0}, cache_ram_policy: "65536 MiB; idle slots disabled"}
+    spec_dec_recipe: {method: draft-dflash, n_max: 7, p_min: null, accept_rates: null}
+    platform_top_specs: {mi210: "architect-critic-27b-dflash2-v11-mi210"}
+    policy_quirks: [no_mmap, unified_kv]
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+  Qwen3.8-Flash-Next:
+    model_id: Qwen3.8-Flash-Next
+    quant: UD-IQ4_XS
+    family: Qwen3.8
+    arch_type: qwen4exp
+    optimal_solo_shape: NUMA_FULL
+    numa_splitting_potential: null
+    per_shape_np_optima: {full: 1}
+    ctx_kv_config: {ctx_size: 262144, kv_cache_type: {k: f16, v: f16}, cache_ram_policy: "32768 MiB"}
+    spec_dec_recipe: {method: draft-mtp, n_max: 4, p_min: 0.5, accept_rates: null}
+    platform_top_specs: {cpu: "qwen38-flash-next-cpu-mtp"}
+    policy_quirks: [no_mmap, GGML_FA_SPLIT_KV=0]
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+  Qwen3-VL-30B-A3B-Instruct:
+    model_id: Qwen3-VL-30B-A3B-Instruct
+    quant: Q4_K_M
+    family: Qwen3-VL
+    arch_type: qwen3vlmoe
+    optimal_solo_shape: null
+    numa_splitting_potential: null
+    per_shape_np_optima: {}
+    ctx_kv_config: {ctx_size: 65536, kv_cache_type: {k: q8_0, v: q8_0}, cache_ram_policy: null}
+    spec_dec_recipe: {method: baseline, n_max: null, p_min: null, accept_rates: null}
+    platform_top_specs: {cpu: "worker-vision-vl30b-v11-cpu"}
+    policy_quirks: []
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+  Qwen4-35B-A3B:
+    model_id: Qwen4-35B-A3B
+    quant: null
+    family: Qwen4
+    arch_type: null
+    optimal_solo_shape: null
+    numa_splitting_potential: null
+    per_shape_np_optima: {}
+    ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
+    spec_dec_recipe: {method: null, n_max: null, p_min: null, accept_rates: null}
+    platform_top_specs: {}
+    policy_quirks: []
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+role_references:
+  frontdoor: Qwen3.6-35B-A3B
+  worker: Qwen3.6-35B-A3B
+  worker_general: Qwen3.6-35B-A3B
+  worker_summarize: Qwen3.6-35B-A3B
+  worker_explore: Qwen3.6-35B-A3B
+  worker_math: Qwen3.6-35B-A3B
+  toolrunner: Qwen3.6-35B-A3B
+  architect_critic: Qwen3.8-27B
+  coder_escalation: Qwen3.8-27B
+  ingest_long_context: Qwen3.8-27B
+  architect_general: Qwen3.8-Flash-Next
+  worker_vision: Qwen3-VL-30B-A3B-Instruct
+  vision_escalation: Qwen3-VL-30B-A3B-Instruct
