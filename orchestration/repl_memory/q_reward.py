@@ -12,6 +12,7 @@ aren't pure config-only math.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .progress_logger import EventType, ProgressEntry
@@ -137,6 +138,8 @@ def compute_reward(
         only at the same ratified boundary that turns duration on):
         cost_ratio = actual_elapsed / expected_elapsed,
         penalty = cost_penalty_lambda * max(0, cost_ratio - 1.0).
+        Composite metrics may supply gpu_generation_ms and gpu_cost_weight
+        (default 1.0); the weighted GPU time adds to the elapsed cost.
       - Both are only applied when quality reward > 0 (correct answers).
       - While `cost_lambda_duration > 0`: `task_duration_s=None` (caller did
         not wire it) or a role with no `baseline_duration_by_role` entry
@@ -295,6 +298,21 @@ def compute_reward(
             elapsed = gen_ms / 1000.0
         else:
             elapsed = cost_metrics.get("elapsed_seconds", 0)
+
+        # A composite's elapsed time is the entire request window, including
+        # the GPU stage. The extra term prices GPU occupancy, not more latency.
+        gpu_ms = cost_metrics.get("gpu_generation_ms", 0)
+        if not isinstance(gpu_ms, (int, float)) or not math.isfinite(gpu_ms) or gpu_ms < 0:
+            raise ValueError("gpu_generation_ms must be finite and non-negative")
+        if gpu_ms > 0:
+            gpu_weight = cost_metrics.get("gpu_cost_weight", 1.0)
+            if (
+                not isinstance(gpu_weight, (int, float))
+                or not math.isfinite(gpu_weight)
+                or gpu_weight < 0
+            ):
+                raise ValueError("gpu_cost_weight must be finite and non-negative")
+            elapsed += gpu_weight * gpu_ms / 1000.0
 
         # Dimension 1: Latency penalty (tokens/sec). RTG-09: paired with
         # Dimension 0 above -- demoted to a secondary signal only at the same

@@ -395,6 +395,13 @@ def execute_scaffold_then_nothink(
         "scaffold_elapsed_s": scaffold_elapsed_s,
         "beneficiary_elapsed_s": beneficiary_elapsed_s,
         "total_elapsed_s": total_elapsed_s,
+        # Episodic cost uses the full request window for speed and separately
+        # charges the reasoner's reported GPU generation occupancy.
+        "cost_metrics": {
+            "elapsed_seconds": total_elapsed_s,
+            "tokens_generated": beneficiary_decode_tokens,
+            "gpu_generation_ms": scaffold_extra.get("generation_ms", 0),
+        },
     }
     if scaffold_extra:
         trace_metadata["scaffold_stage_meta"] = scaffold_extra

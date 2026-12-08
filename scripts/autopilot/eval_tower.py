@@ -3293,6 +3293,23 @@ def _eval_reconnect_cost_from_response(resp: Mapping[str, Any]) -> EvalReconnect
     return EvalReconnectCost(attempts, backoff_s, reason)
 
 
+def _response_cost_tier(resp: dict[str, Any]) -> int:
+    """Price T2.2 composite GPU residency one tier above the beneficiary, capped at 4.
+
+    A passthrough is not a composite. Unknown beneficiary tiers still incur a
+    nonzero residency charge; non-composite responses retain their existing tier.
+    """
+    tier = resp.get("cost_tier", 0)
+    metadata = resp.get("trace_metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    stage = resp.get("composite_stage") or metadata.get("composite_stage")
+    if stage == "scaffold_then_nothink":
+        from src.autopilot_core.scaffold_nothink_composite import composite_cost_tier
+
+        return composite_cost_tier(_nonnegative_int(tier))
+    return tier
+
+
 @dataclass
 class QuestionResult:
     question_id: str
@@ -5522,7 +5539,7 @@ class EvalTower:
             tokens_generated=outcome.tokens,
             elapsed_s=outcome.elapsed,
             route_used=str(resp.get("routed_to") or resp.get("model") or provenance_role),
-            cost_tier=resp.get("cost_tier", 0),
+            cost_tier=_response_cost_tier(resp),
             scoring_method=scoring_method,
             partial=bool(resp.get("partial", False)),
             degraded=bool(resp.get("degraded", False)),
