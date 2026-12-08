@@ -546,16 +546,21 @@ async def _route_request_async(
     the awaiting task's ``ContextVar`` so downstream ``_select_mode`` and
     response telemetry observe the request-local timings.
     """
+    from orchestration.repl_memory.embedder import request_embedding_cache, routing_embedding_cache
+
     fn = route_fn or _route_request
+    routing_embedding_cache.set(None)
 
-    def _run() -> tuple[RoutingResult, routing_stage_timing.RoutingStageTiming | None]:
-        if routing_path is None:
-            result = fn(request, state)
-        else:
-            result = fn(request, state, routing_path=routing_path)
-        return result, routing_stage_timing.current()
+    def _run():
+        with request_embedding_cache() as cache:
+            if routing_path is None:
+                result = fn(request, state)
+            else:
+                result = fn(request, state, routing_path=routing_path)
+            return result, routing_stage_timing.current(), cache
 
-    result, thread_timing = await asyncio.to_thread(_run)
+    result, thread_timing, cache = await asyncio.to_thread(_run)
+    routing_embedding_cache.set(cache)
     if (
         thread_timing is not None
         and getattr(thread_timing, "task_id", None) == getattr(result, "task_id", None)

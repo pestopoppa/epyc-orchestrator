@@ -21,7 +21,9 @@ import logging
 import os
 import subprocess
 import threading
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -180,6 +182,34 @@ class EmbeddingConfig:
             self.truncate_dim = default_truncate_dim()
         if self.truncate_dim and self.embedding_dim == LEGACY_EMBEDDING_DIM:
             self.embedding_dim = int(self.truncate_dim)
+
+
+@dataclass
+class RequestEmbeddingCache:
+    """Embeddings and counters for one routing request."""
+
+    hits: int = 0
+    misses: int = 0
+    values: dict = field(default_factory=dict)
+
+
+_active_embedding_cache: ContextVar[Optional[RequestEmbeddingCache]] = ContextVar(
+    "active_embedding_cache", default=None
+)
+routing_embedding_cache: ContextVar[Optional[RequestEmbeddingCache]] = ContextVar(
+    "routing_embedding_cache", default=None
+)
+
+
+@contextmanager
+def request_embedding_cache(cache: Optional[RequestEmbeddingCache] = None):
+    """Limit memoization to this scope, optionally sharing a request cache."""
+    cache = cache if cache is not None else RequestEmbeddingCache()
+    token = _active_embedding_cache.set(cache)
+    try:
+        yield cache
+    finally:
+        _active_embedding_cache.reset(token)
 
 
 class TaskEmbedder:
@@ -486,7 +516,7 @@ class TaskEmbedder:
             Embedding vector (normalized)
         """
         text = self._serialize_task_ir(task_ir)
-        return self._generate_embedding(text, side)
+        return self._cached_prompt_embedding(text, side)
 
     def embed_failure_context(
         self, failure_context: Dict[str, Any], side: Optional[str] = None
@@ -529,7 +559,21 @@ class TaskEmbedder:
         Returns:
             Embedding vector (normalized)
         """
-        return self._generate_embedding(text, side)
+        return self._cached_prompt_embedding(text, side)
+
+    def _cached_prompt_embedding(self, text: str, side: Optional[str]) -> np.ndarray:
+        cache = _active_embedding_cache.get()
+        if cache is None:
+            return self._generate_embedding(text, side)
+        # Serialized TaskIR text includes task type and priority; preserve it exactly.
+        key = (self, text, side)
+        if key in cache.values:
+            cache.hits += 1
+            return cache.values[key].copy()
+        cache.misses += 1
+        value = self._generate_embedding(text, side)
+        cache.values[key] = value.copy()
+        return value
 
     def _get_parallel_client(self):
         """Get or create parallel embedder client (lazy initialization)."""

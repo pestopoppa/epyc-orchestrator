@@ -184,7 +184,13 @@ def _select_mode(
                 "context_length": len(context) if context else 0,
             }
             task_ir = canonicalize_task_ir(task_ir)
-            _routing, _strategy, mode = state.hybrid_router.route_with_mode(task_ir)
+            from orchestration.repl_memory.embedder import (
+                request_embedding_cache,
+                routing_embedding_cache,
+            )
+
+            with request_embedding_cache(routing_embedding_cache.get()):
+                _routing, _strategy, mode = state.hybrid_router.route_with_mode(task_ir)
             # Map legacy "react" to "repl" (React is now unified)
             if mode == "react":
                 mode = "repl"
