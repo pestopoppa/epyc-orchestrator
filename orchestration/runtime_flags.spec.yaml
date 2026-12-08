@@ -229,6 +229,7 @@ flags:
   special_token_defang: baseline
   specialist_routing: baseline
   spill_extractive_summary: baseline
+  stable_head_system_message: baseline
   staged_rewards: baseline
   state_history_snapshots: baseline
   step_event_logging: baseline

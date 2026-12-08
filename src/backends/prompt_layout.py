@@ -49,6 +49,8 @@ KINDS = (
 NON_LEARNING_SOURCES = frozenset({"smoke", "probe", "health"})
 SOURCES = ("interactive", "autopilot", "benchmark", "repl_experiment", "smoke", "probe", "health")
 HEAD_CHARS = 256
+# UFH14-B4b: boundary between the stable head (end of ``## Rules``) and the volatile tail.
+STABLE_HEAD_SPLIT_MARKER = "\n<!--epyc:stable-head-split-->"
 MAX_AGE_S = 600.0
 
 _lock = threading.Lock()
@@ -109,6 +111,22 @@ async def source_stream(iterator: Any, source: str | None):
 
 def enabled() -> bool:
     return os.environ.get(LOG_ENV, "").strip().lower() not in _OFF
+
+
+def split_stable_head_messages(
+    prompt: str, *, marker: str = STABLE_HEAD_SPLIT_MARKER,
+) -> list[dict[str, str]]:
+    """Pure: split a marked prompt into ``[system, user]`` chat messages.
+
+    The first marker is the boundary (the builder's precedes all untrusted text);
+    later ones are removed.  Without a marker, or with a blank head or tail, the
+    whole prompt is one user message with markers removed.
+    """
+    head, _, tail = prompt.partition(marker)
+    tail = tail.replace(marker, "")
+    if not head.strip() or not tail.strip():
+        return [{"role": "user", "content": prompt.replace(marker, "")}]
+    return [{"role": "system", "content": head}, {"role": "user", "content": tail.lstrip("\n")}]
 
 
 def h12(text: str) -> str:

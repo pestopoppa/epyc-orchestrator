@@ -160,6 +160,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("architect_delegation", False, True, "ARCHITECT_DELEGATION", "Architect delegation", ("memrl",)),
     FeatureSpec("parallel_execution", False, True, "PARALLEL_EXECUTION", "Wave-based step execution", ("architect_delegation",)),
     FeatureSpec("personas", False, False, "PERSONAS", "Persona registry", ("memrl",)),
+    FeatureSpec("stable_head_system_message", False, False, "STABLE_HEAD_SYSTEM_MESSAGE", "UFH14-B4b (R2): the root LM prompt carries a split marker after its ## Rules head, for a [system, user] chat split. No backend consumes the split yet: do not enable in serving, the marker would reach the model. Off = byte-identical"),
     FeatureSpec("staged_rewards", False, False, "STAGED_REWARDS", "PARL-inspired annealing", ("memrl",)),
     # MemRL Distillation
     FeatureSpec("routing_classifier", False, False, "ROUTING_CLASSIFIER", "ColBERT-Zero routing classifier"),
@@ -959,6 +960,7 @@ class Features:
     personas: bool = False  # Enable persona-based system prompt overlays
 
     # Phase 9: Staged reward shaping (PARL-inspired explore→exploit annealing)
+    stable_head_system_message: bool = False  # UFH14-B4b: split marker after the root LM stable head (default off)
     staged_rewards: bool = False  # Anneal exploration bonus in Q-value updates
 
     # MemRL Distillation: offline-trained routing classifier (ColBERT-Zero inspired)

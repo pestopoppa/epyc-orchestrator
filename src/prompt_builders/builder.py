@@ -15,6 +15,7 @@ from pathlib import Path
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from src.backends.prompt_layout import STABLE_HEAD_SPLIT_MARKER
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.prompt_builders.types import (
     EscalationPrompt,
@@ -432,7 +433,16 @@ class PromptBuilder:
         # so REPL turns share a longer KV-cache prefix (see to_string docs).
         _stable = _get_features().prefix_stable_order
         text = prompt.to_string(prefix_stable=_stable, stable_prefix=_stable_prefix)
-        _record_root_lm_layout(prompt, text, _stable, turn, routing_context, _tool_output_block, _stable_prefix)
+        _split_at, _marker = 0, ""
+        if getattr(_get_features(), "stable_head_system_message", False) and prompt.rules:
+            # UFH14-B4b: system/tools/rules lead every layout, so their rendering is a prefix of ``text``.
+            _head = RootLMPrompt(system=prompt.system, tools=prompt.tools, rules=prompt.rules).to_string()
+            _split_at, _marker = len(_head), STABLE_HEAD_SPLIT_MARKER
+            text = _head + _marker + text[_split_at:].replace(_marker, "")
+        _record_root_lm_layout(
+            prompt, text, _stable, turn, routing_context, _tool_output_block, _stable_prefix,
+            split_at=_split_at, split_len=len(_marker),
+        )
         return text
 
     def build_escalation_prompt(
@@ -958,6 +968,8 @@ def _record_root_lm_layout(
     prompt: RootLMPrompt, text: str, prefix_stable: bool, turn: int, routing_context: str,
     tool_output: str = "",
     stable_prefix: bool = False,
+    split_at: int = 0,
+    split_len: int = 0,
 ) -> None:
     """RTE-LOG-1: stage the block layout of a rendered Root LM prompt (hashes only).
 
@@ -970,6 +982,8 @@ def _record_root_lm_layout(
         if not prompt_layout.enabled():
             return
         spans = prompt.section_spans(prefix_stable, stable_prefix)
+        if split_len:  # UFH14-B4b: sections after the split marker sit ``split_len`` later
+            spans = [(k, a + split_len, b + split_len) if a >= split_at else (k, a, b) for k, a, b in spans]
         routing = f"## Routing Intelligence\n{routing_context}" if routing_context else ""
         named = []
         # Carve each sub-block out of the context span so the kinds never overlap.
