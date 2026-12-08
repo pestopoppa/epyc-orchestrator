@@ -138,7 +138,9 @@ def _build_minimal_clean_repo(root: Path) -> None:
         root / "orchestration" / "stack_change_surface_manifest.yaml",
         {
             "surfaces": [{"rule_id": "retired_role_in_active_code", "promotion_blocker": True}],
-            "consumer_surfaces": [{"name": "routing_prior_consumers", "migration_state": "migrated"}],
+            "consumer_surfaces": [
+                {"name": "routing_prior_consumers", "migration_state": "migrated"}
+            ],
         },
     )
 
@@ -158,12 +160,11 @@ def test_promotion_gate_coverage_positive_and_negative_controls(tmp_path: Path) 
     (pos_repo / "scripts" / "benchmark" / "gated.sh").write_text(
         "#!/bin/bash\n"
         "bash verify_ggml_linkage.sh /mnt/raid0/llm/kernels/production/cpu/llama-server /dir\n"
-        "\"$LLAMA_SERVER\" -m /models/m.gguf --port 8070\n",
+        '"$LLAMA_SERVER" -m /models/m.gguf --port 8070\n',
         encoding="utf-8",
     )
     (pos_repo / "scripts" / "benchmark" / "probe_only.py").write_text(
-        "import subprocess\n"
-        "subprocess.run(['pgrep', '-af', 'llama-server'])\n",
+        "import subprocess\nsubprocess.run(['pgrep', '-af', 'llama-server'])\n",
         encoding="utf-8",
     )
     pos = sla.audit_promotion_gate_coverage(pos_repo)
@@ -207,6 +208,33 @@ def test_promotion_gate_coverage_syntax_error_fails_closed(tmp_path: Path) -> No
     res = sla.audit_promotion_gate_coverage(repo)
     assert res["is_insufficient"] is True
     assert res["parse_error_count"] == 1
+
+
+def test_w4_swap_ci_coverage_detects_dedicated_and_parametrized_cases(tmp_path: Path) -> None:
+    fixture = tmp_path / "tests/unit/test_stack_change_pipeline_simulated_fixtures.py"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(
+        "import pytest\n"
+        '_CASES = {"frontdoor": (), "ingest": ()}\n'
+        '_UNUSED = {"speech": ()}\n'
+        '@pytest.mark.parametrize("case", list(_CASES))\n'
+        "def test_simulated_swap(case): pass\n"
+        '@pytest.mark.parametrize("case", ["vision"])\n'
+        "def test_another_swap(case): pass\n"
+        "def test_simulated_worker_swap(): pass\n"
+        "def helper_architect(): pass\n",
+        encoding="utf-8",
+    )
+    result = sla.audit_w4_swap_ci_coverage(tmp_path)
+    assert set(result["covered_role_classes"]) == {
+        "frontdoor",
+        "worker",
+        "vision",
+        "long_context_ingest",
+    }
+    assert set(result["missing_role_classes"]) == {"architect", "critic", "speech"}
+    assert result["matched_tests"]["frontdoor"] == ["test_simulated_swap[frontdoor]"]
+    assert result["matched_tests"]["worker"] == ["test_simulated_worker_swap"]
 
 
 def test_w4_swap_ci_all_7_role_classes_witnesses() -> None:

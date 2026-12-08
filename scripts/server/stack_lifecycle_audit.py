@@ -189,9 +189,7 @@ def check_json_hygiene(payload: Any) -> dict[str, Any]:
     tmp_hits = _TMP_DIR_RE.findall(raw)
     belief_hits = _BELIEF_TAG_RE.findall(raw)
     overlong_floats = [
-        tok
-        for tok in re.findall(r"\b\d+\.\d+\b", raw)
-        if len(tok.split(".", 1)[1]) > 6
+        tok for tok in re.findall(r"\b\d+\.\d+\b", raw) if len(tok.split(".", 1)[1]) > 6
     ]
     clean = not (long_digits or tmp_hits or belief_hits or overlong_floats)
     return {
@@ -336,7 +334,9 @@ def _analyze_python_entrypoint(path: Path, rel_path: str, category: str) -> dict
         gate_status = "offline_non_launch"
 
     ratification_risk = gate_status == "direct_bypass_candidate" and (
-        emits_metrics or bool(legacy_paths) or category in {"bench_canonical", "llama_bench_wrapper", "benchmark_driver"}
+        emits_metrics
+        or bool(legacy_paths)
+        or category in {"bench_canonical", "llama_bench_wrapper", "benchmark_driver"}
     )
 
     return {
@@ -362,12 +362,8 @@ def _analyze_shell_entrypoint(path: Path, rel_path: str, category: str) -> dict[
     var_defs: dict[str, str] = {}
     launch_lines: list[int] = []
     found_binaries: set[str] = set()
-    bin_re = re.compile(
-        r"\b(" + "|".join(re.escape(b) for b in RUNTIME_BINARIES) + r")\b"
-    )
-    inspect_re = re.compile(
-        r"\b(" + "|".join(re.escape(t) for t in _INSPECT_ONLY_TOOLS) + r")\b"
-    )
+    bin_re = re.compile(r"\b(" + "|".join(re.escape(b) for b in RUNTIME_BINARIES) + r")\b")
+    inspect_re = re.compile(r"\b(" + "|".join(re.escape(t) for t in _INSPECT_ONLY_TOOLS) + r")\b")
     assign_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
 
     for lineno, raw_line in enumerate(lines, 1):
@@ -388,15 +384,14 @@ def _analyze_shell_entrypoint(path: Path, rel_path: str, category: str) -> dict[
         matches = bin_re.findall(line_expanded)
         if matches and (
             not m_assign
-            or any(op in stripped for op in ("$LLAMA", "$BIN", "$PROD_", "llama-bench", "llama-server", "llama-cli"))
+            or any(
+                op in stripped
+                for op in ("$LLAMA", "$BIN", "$PROD_", "llama-bench", "llama-server", "llama-cli")
+            )
         ):
             # Distinguish pure variable assignment from invocation lines when possible,
             # while still flagging scripts that define and invoke a binary directly.
-            is_exec_line = (
-                not m_assign
-                or "$(" in stripped
-                or "`" in stripped
-            )
+            is_exec_line = not m_assign or "$(" in stripped or "`" in stripped
             if is_exec_line:
                 launch_lines.append(lineno)
                 found_binaries.update(matches)
@@ -414,7 +409,9 @@ def _analyze_shell_entrypoint(path: Path, rel_path: str, category: str) -> dict[
         gate_status = "offline_non_launch"
 
     ratification_risk = gate_status == "direct_bypass_candidate" and (
-        emits_metrics or bool(legacy_paths) or category in {"bench_canonical", "llama_bench_wrapper", "benchmark_driver"}
+        emits_metrics
+        or bool(legacy_paths)
+        or category in {"bench_canonical", "llama_bench_wrapper", "benchmark_driver"}
     )
 
     return {
@@ -546,9 +543,7 @@ def audit_promotion_gate_coverage(
 
 def audit_w4_swap_ci_coverage(repo_root: Path) -> dict[str, Any]:
     """Inspect existing simulated swap-CI fixture coverage across the 7 role classes."""
-    fixture_path = (
-        repo_root / "tests" / "unit" / "test_stack_change_pipeline_simulated_fixtures.py"
-    )
+    fixture_path = repo_root / "tests" / "unit" / "test_stack_change_pipeline_simulated_fixtures.py"
     if not fixture_path.exists():
         return {
             "box_id": "Finish W4 swap-CI",
@@ -561,11 +556,47 @@ def audit_w4_swap_ci_coverage(repo_root: Path) -> dict[str, Any]:
 
     text = fixture_path.read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(text, filename=str(fixture_path))
-    test_names = [
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
-    ]
+    test_names = []
+    dictionaries = {
+        target.id: node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+            continue
+        test_names.append(node.name)
+        for decorator in node.decorator_list:
+            if not (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Attribute)
+                and isinstance(decorator.func.value.value, ast.Name)
+                and decorator.func.value.value.id == "pytest"
+                and decorator.func.value.attr == "mark"
+                and decorator.func.attr == "parametrize"
+                and len(decorator.args) >= 2
+            ):
+                continue
+            values = decorator.args[1]
+            if (
+                isinstance(values, ast.Call)
+                and isinstance(values.func, ast.Name)
+                and values.func.id == "list"
+                and len(values.args) == 1
+                and isinstance(values.args[0], ast.Name)
+            ):
+                values = dictionaries.get(values.args[0].id, values)
+            cases = (
+                values.keys
+                if isinstance(values, ast.Dict)
+                else (values.elts if isinstance(values, (ast.List, ast.Tuple)) else [])
+            )
+            for case in cases:
+                if isinstance(case, ast.Constant) and isinstance(case.value, str):
+                    test_names.append(f"{node.name}[{case.value}]")
 
     role_class_patterns: dict[str, tuple[str, ...]] = {
         "frontdoor": ("frontdoor",),
@@ -828,15 +859,10 @@ def _run_llm_role_class_swap_witness(
             and q_src == PRIOR_SOURCE_STACK_PRIORS
             and not q_errors
         )
-        summary_moved = (
-            spec["after_model"] in summary_md
-            and spec["before_model"] not in summary_md
-        )
+        summary_moved = spec["after_model"] in summary_md and spec["before_model"] not in summary_md
         gate_passed = gate_ok.ok and (not gate_fail.ok)
 
-        passed = all(
-            [descriptors_moved, priors_moved, q_scorer_moved, summary_moved, gate_passed]
-        )
+        passed = all([descriptors_moved, priors_moved, q_scorer_moved, summary_moved, gate_passed])
         return {
             "role_class": role_class,
             "eval_role": eval_role,
@@ -882,21 +908,15 @@ def _validate_aux_manifest_dict(manifest: dict[str, Any]) -> list[str]:
             continue
 
         if port in seen_ports:
-            errors.append(
-                f"aux_services port collision on {port}: {seen_ports[port]} vs {name}"
-            )
+            errors.append(f"aux_services port collision on {port}: {seen_ports[port]} vs {name}")
         seen_ports[port] = name
 
         pm_port = port_map.get(name)
         is_optional = bool(entry.get("optional", False))
         if pm_port is not None and pm_port != port:
-            errors.append(
-                f"aux_services[{name}] port {port} != port_map[{name}]={pm_port!r}"
-            )
+            errors.append(f"aux_services[{name}] port {port} != port_map[{name}]={pm_port!r}")
         if is_optional and name not in port_map:
-            errors.append(
-                f"aux_services[{name}] is optional but absent from port_map"
-            )
+            errors.append(f"aux_services[{name}] is optional but absent from port_map")
 
         backend = entry.get("backend")
         verify_linkage = entry.get("verify_ggml_linkage", False)
@@ -957,7 +977,16 @@ def _run_speech_swap_witness() -> dict[str, Any]:
                 "port": 9000,
                 "optional": True,
                 "backend": "stt",
-                "argv": ["whisper-server", "-m", "/models/ggml-large-v3-turbo.bin", "--port", "9000", "-t", "24", "-ng"],
+                "argv": [
+                    "whisper-server",
+                    "-m",
+                    "/models/ggml-large-v3-turbo.bin",
+                    "--port",
+                    "9000",
+                    "-t",
+                    "24",
+                    "-ng",
+                ],
                 "cpuset": "0-23",
                 "env": {"HIP_VISIBLE_DEVICES": "-1"},
                 "cwd": "/llm/whisper.cpp",
@@ -972,7 +1001,13 @@ def _run_speech_swap_witness() -> dict[str, Any]:
                 "port": 9002,
                 "optional": True,
                 "backend": "tts",
-                "argv": ["tts-server", "--model", "/models/qwen-talker-0.6b-Q8_0.gguf", "--port", "9002"],
+                "argv": [
+                    "tts-server",
+                    "--model",
+                    "/models/qwen-talker-0.6b-Q8_0.gguf",
+                    "--port",
+                    "9002",
+                ],
                 "cpuset": "24-39",
                 "env": {"GGML_BACKEND": "CPU", "HIP_VISIBLE_DEVICES": "-1"},
                 "cwd": "/llm/qwentts.cpp",
@@ -1155,9 +1190,7 @@ def audit_pid_and_reload_contracts(repo_root: Path) -> dict[str, Any]:
     warnings: list[str] = []
 
     funcs = {
-        node.name: ast.unparse(node)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef)
+        node.name: ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
     }
 
     if "pids_on_port" not in funcs:
@@ -1174,9 +1207,7 @@ def audit_pid_and_reload_contracts(repo_root: Path) -> dict[str, Any]:
     for fname, body in funcs.items():
         for bad in ("pkill", "pgrep", "killall"):
             if bad in body:
-                errors.append(
-                    f"forbidden name-pattern process kill/probe ({bad}) in {fname}()"
-                )
+                errors.append(f"forbidden name-pattern process kill/probe ({bad}) in {fname}()")
 
     return {
         "passed": len(errors) == 0,
@@ -1281,9 +1312,7 @@ def audit_stack_lifecycle_invariants(repo_root: Path) -> dict[str, Any]:
     # 1. ROLE_LAUNCH_META <-> NUMA_CONFIG bijection and port collisions.
     for role in numa_cfg:
         if role not in role_meta:
-            blocking_errors.append(
-                f"numa_config[{role}] missing matching role_launch_meta entry"
-            )
+            blocking_errors.append(f"numa_config[{role}] missing matching role_launch_meta entry")
     primary_ports: dict[int, str] = {}
     for role, meta in role_meta.items():
         if meta.get("no_numa"):
@@ -1358,9 +1387,7 @@ def audit_stack_lifecycle_invariants(repo_root: Path) -> dict[str, Any]:
         role for role, meta in role_meta.items() if meta.get("tier") == "warm" and role in hot_roles
     ]
     if warm_in_hot_roles:
-        blocking_errors.append(
-            f"warm-tier roles present in hot_roles: {sorted(warm_in_hot_roles)}"
-        )
+        blocking_errors.append(f"warm-tier roles present in hot_roles: {sorted(warm_in_hot_roles)}")
 
     prior_roles = priors_data.get("roles") or {}
     default_launch_stamped = any(
