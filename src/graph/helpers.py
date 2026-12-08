@@ -1543,6 +1543,30 @@ def _drop_stale_layout() -> None:
         pass
 
 
+async def _graph_routing_kwargs(ctx: Any, role: Any) -> dict[str, str]:
+    """RI-20: ``{"routing_context": ...}`` for the graph's turn-0 root prompt (paired A/B), else ``{}``.
+
+    Default OFF. An explicit ``routing_context`` on state/deps wins; otherwise it is built
+    as streaming does, from the REPL's hybrid router.
+    """
+    state, deps = ctx.state, ctx.deps
+    if os.environ.get("ORCHESTRATOR_GRAPH_ROUTING_INTELLIGENCE") != "1" or state.turns != 1:
+        return {}
+    text = getattr(state, "routing_context", "") or getattr(deps, "routing_context", "")
+    router = getattr(deps.repl, "_hybrid_router", None)
+    if not text and router is not None:
+        from src.prompt_builders.builder import build_routing_context
+
+        text = await run_blocking(
+            deps,
+            build_routing_context,
+            role=role,
+            hybrid_router=router,
+            task_description=state.prompt,
+        )
+    return {"routing_context": text} if text else {}
+
+
 async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bool, dict]:
     """Execute one LLM → REPL turn.
 
@@ -1758,6 +1782,8 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             role=str(role),
             # codemode fix 2: only passed with ORCHESTRATOR_REPL_TURN_MEMORY>0 (else the call is byte-identical)
             **_turn_memory_kwargs(state),
+            # RI-20: only passed with ORCHESTRATOR_GRAPH_ROUTING_INTELLIGENCE=1, turn 0
+            **(await _graph_routing_kwargs(ctx, role)),
         )
         # Programmatic feedback uses the existing request-local StepEventLog. It is default-off
         # with step-event logging; consumed facts are bounded and carry evidence, not diagnoses.
