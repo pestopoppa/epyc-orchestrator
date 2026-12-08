@@ -522,22 +522,36 @@ def _bootstrap_port_listening(port: int) -> bool:
         return False
 
 
+def _warn_if_env_contradicts_runtime_facts(manifest_mode: str | None) -> None:
+    """Surface an ambient launch-intent env that disagrees with accepted facts."""
+    env_mode = os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE", "").strip().lower()
+    if env_mode and manifest_mode and env_mode != manifest_mode:
+        _LOGGER.warning(
+            "ORCHESTRATOR_STACK_NUMA_MODE=%s disagrees with runtime facts (%s); "
+            "using the runtime-facts lineup",
+            env_mode,
+            manifest_mode,
+        )
+
+
 def _bootstrap_runtime_selected_servers() -> list[dict[str, Any]] | None:
     """Read fresh realized facts without importing ``scripts.server``.
 
     During API module bootstrap, importing the canonical runtime-facts reader
     can recurse through ``stack_paths -> src.config``.  This small stdlib-only
-    reader accepts full, quarter, and both manifests, validates their declared
-    mode against launch intent, and probes every quarterable host-role group.
+    reader accepts full, quarter, and both manifests and probes every quarterable
+    host-role group. A contradicting ambient env is reported, never a veto.
+
+    The path must match ``stack_paths._get_paths()["tmp_dir"]``, where the launcher
+    writes the manifest; ``TMPDIR`` is unrelated to it.
     """
-    declared_mode = os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE", "").strip().lower()
-    if declared_mode and declared_mode not in {"full", "quarter", "both"}:
-        return None
     llm_root = os.environ.get("ORCHESTRATOR_PATHS_LLM_ROOT", "/mnt/raid0/llm")
-    tmp_dir = Path(os.environ.get("TMPDIR", f"{llm_root}/tmp"))
+    tmp_dir = Path(os.environ.get("ORCHESTRATOR_PATHS_TMP_DIR", f"{llm_root}/tmp"))
     path = tmp_dir / "orchestrator_runtime_facts.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
         runtime_stack = payload.get("runtime_stack")
         if (
             payload.get("schema") != "epyc.orchestrator.runtime_facts"
@@ -546,9 +560,10 @@ def _bootstrap_runtime_selected_servers() -> list[dict[str, Any]] | None:
         ):
             return None
         manifest_mode = runtime_stack.get("stack_numa_mode")
-        if manifest_mode not in {"full", "quarter", "both"}:
+        if not isinstance(manifest_mode, str):
             return None
-        if declared_mode and manifest_mode != declared_mode:
+        manifest_mode = manifest_mode.strip().lower()
+        if manifest_mode not in {"full", "quarter", "both"}:
             return None
         selected_ports = runtime_stack.get("selected_ports")
         selected_servers = runtime_stack.get("selected_servers")
@@ -599,6 +614,7 @@ def _bootstrap_runtime_selected_servers() -> list[dict[str, Any]] | None:
         for ports in host_ports.values():
             if not ports or not any(_bootstrap_port_listening(port) for port in ports):
                 return None
+        _warn_if_env_contradicts_runtime_facts(manifest_mode)
         return normalized
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -648,10 +664,12 @@ def _runtime_or_env_selected_servers() -> list[dict[str, Any]] | None:
         # realized ports; an inherited env value is launch intent only.
         try:
             from scripts.server.runtime_facts_manifest import (
+                read_runtime_stack_numa_mode,
                 read_runtime_stack_selected_servers,
             )
 
             candidate = read_runtime_stack_selected_servers()
+            manifest_mode = read_runtime_stack_numa_mode()
         except Exception as exc:
             _LOGGER.warning(
                 "runtime-facts selected-servers read failed (%s: %s)",
@@ -661,6 +679,7 @@ def _runtime_or_env_selected_servers() -> list[dict[str, Any]] | None:
             candidate = None
         if candidate is not None:
             if _selected_servers_are_live(candidate):
+                _warn_if_env_contradicts_runtime_facts(manifest_mode)
                 return candidate
             _LOGGER.warning(
                 "runtime-facts lineup rejected: host-role ports not listening; "

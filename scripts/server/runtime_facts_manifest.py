@@ -349,7 +349,8 @@ def write_runtime_facts_manifest(
 def _load_manifest_payload(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
+        # ValueError covers JSONDecodeError AND UnicodeDecodeError (non-UTF-8 bytes).
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -400,7 +401,7 @@ def _normalized_selected_servers(runtime_stack: Mapping[str, Any]) -> list[dict[
 
     declared_ports: list[int] = []
     for port in selected_ports:
-        if isinstance(port, bool) or not isinstance(port, int):
+        if _int_port(port) is None:
             return None
         declared_ports.append(port)
 
@@ -411,7 +412,7 @@ def _normalized_selected_servers(runtime_stack: Mapping[str, Any]) -> list[dict[
             return None
         port = server.get("port")
         roles = server.get("roles")
-        if isinstance(port, bool) or not isinstance(port, int):
+        if _int_port(port) is None:
             return None
         if not isinstance(roles, list) or not roles:
             return None
@@ -428,7 +429,8 @@ def _normalized_selected_servers(runtime_stack: Mapping[str, Any]) -> list[dict[
         return None
     if sorted(observed_ports) != sorted(declared_ports):
         return None
-    return normalized
+    # An empty lineup describes no fleet; it must never read as "nothing expected".
+    return normalized or None
 
 
 def read_runtime_stack_selected_servers(
@@ -439,7 +441,7 @@ def read_runtime_stack_selected_servers(
     """Read validated runtime-selected stack servers from the manifest.
 
     Returns None when the manifest is absent, malformed, stale relative to the
-    launcher state file, or internally inconsistent. Callers should then fall
+    launcher state file, internally inconsistent, or names no servers. Callers should then fall
     back to their static source of truth instead of inferring runtime facts.
     """
     path = manifest_path or runtime_facts_manifest_path()

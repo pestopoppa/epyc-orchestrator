@@ -256,6 +256,20 @@ def _env_declared_numa_mode() -> str | None:
     return normalized if normalized in VALID_STACK_NUMA_MODES else None
 
 
+# Last-logged state per contradiction kind. Resolution runs at poll rate (2 Hz per
+# worker), so a persistent contradiction warns once per CHANGE, not once per call.
+_CONTRADICTION_LOG_STATE: dict[str, Any] = {}
+
+
+def _warn_contradiction_on_change(kind: str, state: Any, message: str, *args: Any) -> None:
+    """Warn when ``state`` is truthy and differs from the last one seen for ``kind``."""
+    if _CONTRADICTION_LOG_STATE.get(kind) == state:
+        return
+    _CONTRADICTION_LOG_STATE[kind] = state
+    if state:
+        logger.warning(message, *args)
+
+
 def active_stack_numa_mode_resolution() -> dict[str, Any]:
     """Resolve the stack NUMA mode the dashboard should render, realized-fleet first.
 
@@ -275,6 +289,8 @@ def active_stack_numa_mode_resolution() -> dict[str, Any]:
       * ``mode``          — the string the surfaces render.
       * ``source``        — ``realized_fleet`` / ``runtime_manifest`` / ``env`` / ``default``.
       * ``realized`` / ``manifest`` / ``env`` — each source's value (str | None).
+      * ``manifest_rejected`` — a manifest file exists but failed validation
+        (distinguishes corrupt/stale facts from a manifest that was never written).
       * ``disagreements`` — human-readable lower-precedence contradictions.
     """
     realized = _cached_realized_numa_mode()
@@ -301,11 +317,20 @@ def active_stack_numa_mode_resolution() -> dict[str, Any]:
         for label, value in lower
         if value is not None and value != mode
     ]
+    _warn_contradiction_on_change(
+        "numa_mode",
+        (mode, source, *disagreements) if disagreements else None,
+        "stack NUMA mode %r (source: %s) is contradicted: %s",
+        mode,
+        source,
+        "; ".join(disagreements),
+    )
     return {
         "mode": mode,
         "source": source,
         "realized": realized,
         "manifest": manifest,
+        "manifest_rejected": manifest is None and _runtime_facts_manifest_present(),
         "env": env,
         "disagreements": disagreements,
     }
@@ -321,6 +346,39 @@ def active_stack_numa_mode() -> str:
     spawn-time planning.
     """
     return active_stack_numa_mode_resolution()["mode"]
+
+
+def _runtime_facts_manifest_present() -> bool:
+    try:
+        return _call_runtime_facts_manifest_path().exists()
+    except Exception:
+        return False
+
+
+def _runtime_lineup_matching_fleet() -> list[dict[str, Any]] | None:
+    """The validated runtime-facts lineup, unless the realized fleet contradicts it.
+
+    Applies the resolver's precedence (realized fleet > manifest) to the lineup
+    itself. The ambient env is deliberately not consulted: it is launch intent and
+    must not hide launcher-recorded facts. ``None`` means callers filter the static
+    stack manifest by :func:`active_stack_numa_mode`.
+    """
+    servers = _call_read_runtime_stack_selected_servers()
+    if not servers:
+        return None
+    realized = _cached_realized_numa_mode()
+    if realized is None:
+        return servers
+    manifest_mode = _call_read_runtime_stack_numa_mode()
+    contradicted = manifest_mode != realized
+    _warn_contradiction_on_change(
+        "lineup",
+        (manifest_mode, realized) if contradicted else None,
+        "runtime-facts lineup ignored: manifest mode %r contradicts realized fleet %r",
+        manifest_mode,
+        realized,
+    )
+    return None if contradicted else servers
 
 
 def _fail_closed_runtime_stack_numa_mode() -> str | None:
@@ -343,11 +401,7 @@ def _fail_closed_runtime_stack_numa_mode() -> str | None:
     if isinstance(mode, str) and mode and lineup_ok:
         return mode.strip().lower()
 
-    try:
-        manifest_present = _call_runtime_facts_manifest_path().exists()
-    except Exception:
-        manifest_present = False
-    if manifest_present:
+    if _runtime_facts_manifest_present():
         logger.warning(
             "runtime-facts manifest rejected (fail-closed: stack_numa_mode=%r, "
             "selected lineup %s); falling back to dashboard NUMA_CONFIG default",
@@ -369,8 +423,8 @@ def _manifest_server_label(server: dict[str, Any]) -> str:
 
 
 def _manifest_port_hints(numa_mode: str | None = None) -> dict[int, str]:
-    if numa_mode is None and os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE") is None:
-        runtime_servers = _call_read_runtime_stack_selected_servers()
+    if numa_mode is None:
+        runtime_servers = _runtime_lineup_matching_fleet()
         if runtime_servers is not None:
             hints: dict[int, str] = {}
             for server in runtime_servers:
@@ -949,8 +1003,8 @@ def _load_state_services(state_path: Path) -> list[dict[str, Any]]:
 
 def expected_stack_services(numa_mode: str | None = None) -> list[dict[str, Any]]:
     """Expected stack servers from the launch manifest, including unloaded ports."""
-    if numa_mode is None and "ORCHESTRATOR_STACK_NUMA_MODE" not in os.environ:
-        runtime_servers = _call_read_runtime_stack_selected_servers()
+    if numa_mode is None:
+        runtime_servers = _runtime_lineup_matching_fleet()
         if runtime_servers is not None:
             return _expected_services_from_manifest_servers(runtime_servers)
 

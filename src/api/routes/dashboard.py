@@ -2225,6 +2225,7 @@ async def gpu_window_health() -> JSONResponse:
 async def node_detail(port: int) -> JSONResponse:
     """Full detail for one topology node: health, slots, recent decisions routed to it."""
     label = _port_hint(port)
+    numa_resolution = active_stack_numa_mode_resolution()
     # PID + cmd from ps
     proc_info: dict[str, Any] = {}
     try:
@@ -2328,6 +2329,8 @@ async def node_detail(port: int) -> JSONResponse:
             "port": port,
             "label": label,
             "role": role_base,
+            "stack_numa_mode": numa_resolution["mode"],
+            "stack_numa_mode_provenance": numa_resolution,
             "color": _role_color(label),
             "process": proc_info,
             "health_status": health_status,

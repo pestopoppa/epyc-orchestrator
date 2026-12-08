@@ -123,8 +123,13 @@ def test_are_live_no_host_discriminator_cold_start_is_accepted() -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_probe(monkeypatch):
-    """Never touch a real socket; default to 'all dead' unless a test overrides."""
+def _isolate_probe(monkeypatch, tmp_path):
+    """Never touch a real socket; default to 'all dead' unless a test overrides.
+
+    Also keeps the bootstrap reader off this host's runtime facts: a contradicting
+    env no longer vetoes them, so a live manifest would otherwise win in every test.
+    """
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_port_listening", _all_dead)
     models._PORT_LISTENING_CACHE.clear()
     yield
@@ -174,7 +179,7 @@ def test_env_unset_manifest_dead_ports_rejected(tmp_path, monkeypatch, caplog) -
     monkeypatch.delenv("ORCHESTRATOR_STACK_NUMA_MODE", raising=False)
     # Keep the generic bootstrap reader from consuming this host's facts; this
     # test exercises the legacy runtime-manifest producer below.
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_port_listening", _quarters_live)
     _patch_runtime_facts(
         monkeypatch,
@@ -198,7 +203,7 @@ def test_env_unset_manifest_all_dead_is_cold_start_accepted(tmp_path, monkeypatc
     anywhere → the manifest lineup is the launcher's own cold-start intent and
     is accepted (not vetoed), instead of falling through to stale priors."""
     monkeypatch.delenv("ORCHESTRATOR_STACK_NUMA_MODE", raising=False)
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_port_listening", _all_dead)
     manifest = [
         _server(8070, "frontdoor"),
@@ -229,7 +234,7 @@ def test_env_full_cold_start_accepts_env_lineup(monkeypatch) -> None:
 def test_env_unset_manifest_live_ports_returned(tmp_path, monkeypatch) -> None:
     """env unset + runtime-facts naming live quarter host ports → returned."""
     monkeypatch.delenv("ORCHESTRATOR_STACK_NUMA_MODE", raising=False)
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_port_listening", _quarters_live)
     live_lineup = [
         _server(8082, "worker_general"),
@@ -269,7 +274,7 @@ def test_bootstrap_runtime_facts_accepts_quarter_without_scripts_server_imports(
         _server(8185, "ingest_long_context"),
     ]
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "quarter")
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_bootstrap_port_listening", _quarters_live)
     (tmp_path / "orchestrator_runtime_facts.json").write_text(
         json.dumps(_runtime_facts("quarter", servers)),
@@ -307,7 +312,7 @@ def test_bootstrap_runtime_facts_preserves_realized_full_and_both_modes(
     tmp_path, monkeypatch, mode, servers
 ) -> None:
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", mode)
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     monkeypatch.setattr(models, "_bootstrap_port_listening", _fulls_live)
     # A partially initialized scripts.server module must not affect the
     # stdlib-only bootstrap reader.
@@ -328,7 +333,7 @@ def test_bootstrap_runtime_facts_rejects_stale_or_dead_facts(tmp_path, monkeypat
         _server(8185, "ingest_long_context"),
     ]
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "quarter")
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
     facts = tmp_path / "orchestrator_runtime_facts.json"
     facts.write_text(json.dumps(_runtime_facts("quarter", servers)), encoding="utf-8")
     log_dir = tmp_path / "logs"

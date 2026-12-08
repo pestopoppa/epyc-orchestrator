@@ -419,21 +419,21 @@ def test_expected_stack_services_uses_runtime_facts_manifest(monkeypatch) -> Non
     }]
 
 
-def test_expected_stack_services_env_override_skips_runtime_facts_manifest(monkeypatch) -> None:
+def test_expected_stack_services_env_does_not_hide_runtime_facts_manifest(monkeypatch) -> None:
+    """W-35: an ambient env used to bypass the launcher-recorded lineup entirely."""
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
-    # Neutralize the realized-first mode resolver's manifest read (audit C1) so the
-    # env mode drives filtering; the fail_reader below then proves the *separate*
-    # runtime-selected-servers branch of expected_stack_services is not taken.
-    monkeypatch.setattr(dashboard_topology, "_fail_closed_runtime_stack_numa_mode", lambda: None)
-
-    def fail_reader():
-        raise AssertionError("env override should use static manifest")
-
     monkeypatch.setattr(
         dashboard_topology,
         "read_runtime_stack_selected_servers",
-        fail_reader,
+        lambda: [{"port": 8080, "roles": ["frontdoor"], "numa_instance": 1}],
     )
+
+    assert [s["port"] for s in dashboard_topology.expected_stack_services()] == [8080]
+
+
+def test_expected_stack_services_env_filters_static_manifest_without_facts(monkeypatch) -> None:
+    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
+    monkeypatch.setattr(dashboard_topology, "read_runtime_stack_selected_servers", lambda: None)
 
     ports = {service["port"] for service in dashboard_topology.expected_stack_services()}
 
@@ -469,9 +469,8 @@ def test_port_hint_uses_runtime_selected_servers_when_env_unset(monkeypatch) -> 
     assert dashboard_topology._port_hint(8080) == "frontdoor.q0"
 
 
-def test_expected_stack_services_include_embedder_fleet(monkeypatch) -> None:
-    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "both")
-    services = dashboard_topology.expected_stack_services()
+def test_expected_stack_services_include_embedder_fleet() -> None:
+    services = dashboard_topology.expected_stack_services("both")
     embedders = [s for s in services if s.get("embedding")]
 
     assert [s["port"] for s in embedders] == [

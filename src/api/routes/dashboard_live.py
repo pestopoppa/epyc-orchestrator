@@ -452,6 +452,7 @@ def build_topology_activity_payload(dash_mod: Any,
     _todays_progress_log = dash_mod._todays_progress_log
     base_role = dash_mod.base_role
     expected_stack_services = dash_mod.expected_stack_services
+    numa_resolution = dash_mod.active_stack_numa_mode_resolution()
     now = now or time.time()
     if structured_requests is None:
         structured_tail = _read_tap_events_tail(_INFERENCE_TAP_EVENTS_PATH, max_bytes=1024 * 1024)
@@ -747,6 +748,8 @@ def build_topology_activity_payload(dash_mod: Any,
     return _stamp(
         {
             "per_role": out,
+            "stack_numa_mode": numa_resolution["mode"],
+            "stack_numa_mode_provenance": numa_resolution,
             "window_s": window_s,
             "now": now,
             # Names the SOURCE of the busy/idle claim so the operator can tell
