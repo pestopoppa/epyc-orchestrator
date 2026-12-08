@@ -152,6 +152,89 @@ DEFAULT_EVAL_ROLE = "frontdoor"
 DEFAULT_REGISTRY_PATH = ORCH_ROOT / "orchestration" / "model_registry.yaml"
 
 
+SKILL_BANK_ARMS = ("no_skill", "original_skill", "simple_rewrite", "optimizer")
+
+
+def evaluate_skill_bank_benchmark(
+    arms: dict[str, list[dict[str, Any]]],
+    split_provenance: dict[str, list[str]],
+) -> dict[str, Any]:
+    """Validate and score a four-arm, held-out skill-bank benchmark.
+
+    Each arm contains one row per held-out item with ``item_id``, boolean
+    ``correct``, and integer prompt/completion/total token counts. Provenance
+    must explicitly specify ``held_out`` and at least one of ``train`` or
+    ``tuning`` (an empty training set is allowed). Results are observations;
+    GO means only that optimizer accuracy strictly exceeds the rewrite.
+    """
+    missing = set(SKILL_BANK_ARMS) - set(arms)
+    if missing:
+        raise ValueError(f"missing required arms: {sorted(missing)}")
+    if "held_out" not in split_provenance or not ({"train", "tuning"} & split_provenance.keys()):
+        raise ValueError("explicit held_out and train or tuning split provenance required")
+
+    def item_ids(value: Any, name: str, *, allow_empty: bool) -> set[str]:
+        if not isinstance(value, list) or any(
+            not isinstance(x, str) or not x.strip() for x in value
+        ):
+            raise ValueError(f"{name} must be a list of non-empty item IDs")
+        ids = set(value)
+        if len(ids) != len(value) or (not allow_empty and not ids):
+            raise ValueError(f"{name} must contain unique item IDs and cannot be empty")
+        return ids
+
+    held_out = item_ids(split_provenance["held_out"], "held_out", allow_empty=False)
+    for split in ("train", "tuning"):
+        if split in split_provenance:
+            if held_out & item_ids(split_provenance[split], split, allow_empty=True):
+                raise ValueError(f"{split} overlaps held_out")
+
+    metrics: dict[str, dict[str, Any]] = {}
+    for arm in SKILL_BANK_ARMS:
+        rows = arms[arm]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError(f"{arm} must contain item rows")
+        ids = item_ids([row.get("item_id") for row in rows], arm, allow_empty=False)
+        if ids != held_out:
+            raise ValueError(f"{arm} item IDs must match the held_out split and all arms")
+        solved = 0
+        total = 0
+        for row in rows:
+            if not isinstance(row.get("correct"), bool):
+                raise ValueError(f"{arm} correct must be boolean")
+            counts = [row.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
+            if any(type(n) is not int or n < 0 for n in counts):
+                raise ValueError(f"{arm} requires non-negative integer token accounting")
+            if counts[0] + counts[1] != counts[2]:
+                raise ValueError(f"{arm} total_tokens must equal prompt plus completion tokens")
+            solved += row["correct"]
+            total += counts[2]
+        metrics[arm] = {
+            "accuracy": solved / len(rows),
+            "solved": solved,
+            "mean_tokens": total / len(rows),
+            "total_tokens": total,
+            "tokens_per_solved_task": total / solved if solved else None,
+        }
+
+    optimizer = metrics["optimizer"]
+    comparisons = {
+        baseline: {
+            "delta_accuracy": optimizer["accuracy"] - metrics[baseline]["accuracy"],
+            "token_overhead": optimizer["total_tokens"] - metrics[baseline]["total_tokens"],
+            "mean_token_overhead": optimizer["mean_tokens"] - metrics[baseline]["mean_tokens"],
+        }
+        for baseline in ("simple_rewrite", "original_skill", "no_skill")
+    }
+    return {
+        "verdict": "GO"
+        if comparisons["simple_rewrite"]["delta_accuracy"] > 0
+        else "NO_GAIN_OVER_REWRITE",
+        "arms": metrics,
+        "optimizer_vs": comparisons,
+        "held_out_item_ids": sorted(held_out),
+        "observation_only": True,
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -351,9 +434,7 @@ def split_questions(
     return buckets
 
 
-def build_test_profile(
-    *, split: str, seed: int, eval_role: str, n: int
-) -> str:
+def build_test_profile(*, split: str, seed: int, eval_role: str, n: int) -> str:
     """Eval-profile identity shared by BOTH arms of a split.
 
     Encodes the scoring/sampling conditions that must match for a valid paired
@@ -429,9 +510,7 @@ class ArmOutcome:
     question_results: list[dict[str, Any]]
 
     def profile(self) -> ComparisonProfile:
-        return ComparisonProfile(
-            dataset_sha256=self.dataset_sha256, test_profile=self.test_profile
-        )
+        return ComparisonProfile(dataset_sha256=self.dataset_sha256, test_profile=self.test_profile)
 
     def vector(self, trial_id: int = 0) -> dict[str, QuestionOutcome]:
         vec: dict[str, QuestionOutcome] = {}
@@ -557,9 +636,7 @@ def compute_paired_efficacy(
     (skill-ON − skill-OFF) accuracy. Returns a pre-decision OBSERVATION dict.
     """
     if off_arm.split != on_arm.split:
-        raise ValueError(
-            f"paired arms disagree on split: {off_arm.split!r} != {on_arm.split!r}"
-        )
+        raise ValueError(f"paired arms disagree on split: {off_arm.split!r} != {on_arm.split!r}")
     if require_matched:
         # Raises PairedComparisonMismatchError on dataset/profile drift — refuse to
         # pair arms that were not scored on the same questions under the same profile.
@@ -774,9 +851,7 @@ def resolve_paired_plan(
     jobs: list[dict[str, Any]] = []
     for split in splits:
         qids = split_qids[split]
-        profile = build_test_profile(
-            split=split, seed=seed, eval_role=eval_role, n=n_per_arm
-        )
+        profile = build_test_profile(split=split, seed=seed, eval_role=eval_role, n=n_per_arm)
         ds_sha = dataset_sha256(qids)
         for label, skill_enabled in arm_map.items():
             jobs.append(
@@ -843,8 +918,6 @@ def resolve_paired_plan(
 # ══════════════════════════════════════════════════════════════════════════════
 # Execution bridge (env-gated; deferred EvalTower import; NEVER run in tests)
 # ══════════════════════════════════════════════════════════════════════════════
-
-
 
 
 def _default_arm_eval(
@@ -933,9 +1006,16 @@ def execute_paired_ab(
         )
 
         off_arm = arm_eval_fn(
-            label=ARM_SKILL_OFF, split=split, skill_enabled=False,
-            model=plan.model, quant=plan.quant, dataset_sha256=ds_sha,
-            test_profile=profile, n=n, seed=plan.seed, tower=tower,
+            label=ARM_SKILL_OFF,
+            split=split,
+            skill_enabled=False,
+            model=plan.model,
+            quant=plan.quant,
+            dataset_sha256=ds_sha,
+            test_profile=profile,
+            n=n,
+            seed=plan.seed,
+            tower=tower,
         )
         applied = False
         if plan.skill is not None and skill_apply_fn is not None:
@@ -943,9 +1023,16 @@ def execute_paired_ab(
             applied = True
         try:
             on_arm = arm_eval_fn(
-                label=ARM_SKILL_ON, split=split, skill_enabled=True,
-                model=plan.model, quant=plan.quant, dataset_sha256=ds_sha,
-                test_profile=profile, n=n, seed=plan.seed, tower=tower,
+                label=ARM_SKILL_ON,
+                split=split,
+                skill_enabled=True,
+                model=plan.model,
+                quant=plan.quant,
+                dataset_sha256=ds_sha,
+                test_profile=profile,
+                n=n,
+                seed=plan.seed,
+                tower=tower,
             )
         finally:
             if applied and skill_revert_fn is not None:
@@ -966,8 +1053,6 @@ def execute_paired_ab(
             _append_jsonl(Path(output_path), res)
         _append_jsonl(Path(output_path), result)
     return result
-
-
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1063,9 +1148,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--n", type=int, default=50, help="per-arm question budget")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--eval-role", default=DEFAULT_EVAL_ROLE, help="role the arms evaluate (model/quant index)")
-    p.add_argument("--model", default=None, help="override model index (else resolved from registry)")
-    p.add_argument("--quant", default=None, help="override quant index (else resolved from registry)")
+    p.add_argument(
+        "--eval-role", default=DEFAULT_EVAL_ROLE, help="role the arms evaluate (model/quant index)"
+    )
+    p.add_argument(
+        "--model", default=None, help="override model index (else resolved from registry)"
+    )
+    p.add_argument(
+        "--quant", default=None, help="override quant index (else resolved from registry)"
+    )
     p.add_argument("--regress-threshold", type=float, default=0.10)
     p.add_argument(
         "--per-suite-negative-delta-guard",
@@ -1077,7 +1168,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow a neutral (~0) aggregate delta to accept (neutrality probe)",
     )
-    p.add_argument("--output", default=None, help="JSONL path for per-arm + paired results (execute path only)")
+    p.add_argument(
+        "--output", default=None, help="JSONL path for per-arm + paired results (execute path only)"
+    )
     p.add_argument(
         "--run",
         action="store_true",
@@ -1089,11 +1182,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _config_from_args(args: argparse.Namespace) -> PairedPlan:
     arm_map = parse_arms(args.arms)
     splits = [s.strip() for s in str(args.splits).split(",") if s.strip()]
-    suites = (
-        {s.strip() for s in str(args.suites).split(",") if s.strip()}
-        if args.suites
-        else None
-    )
+    suites = {s.strip() for s in str(args.suites).split(",") if s.strip()} if args.suites else None
     corpus = resolve_corpus(
         core_id=args.core_id,
         questions_path=args.questions,
