@@ -22,6 +22,8 @@ from src.escalation import (
     EscalationContext,
     EscalationPolicy,
 )
+from src.features import features
+from src.graph.helpers import apply_cot_prefix
 from src.llm_primitives import LLMPrimitives
 from src.prompt_builders import (
     auto_wrap_final,
@@ -467,10 +469,12 @@ async def _stream_repl(
             decision = EscalationPolicy().decide(esc_ctx)
 
             if decision.should_think_harder and decision.config_override:
-                # Same model, boosted config — prepend CoT, don't escalate
+                # Same model, boosted config; optionally keep CoT at the prompt tail.
                 cot_prefix = decision.config_override.get("cot_prefix", "")
                 if cot_prefix:
-                    escalation_prompt = cot_prefix + root_prompt
+                    escalation_prompt = apply_cot_prefix(
+                        root_prompt, cot_prefix, at_tail=features().per_query_material_at_tail
+                    )
                 log.info("Think-harder in stream: %s", decision.reason)
             elif decision.should_escalate and decision.target_role:
                 current_role = str(decision.target_role)

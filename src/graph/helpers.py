@@ -1518,10 +1518,20 @@ def _trajectory_note_compressor(state: Any, seconds: float) -> None:
         pass
 
 
+def apply_cot_prefix(prompt: str, cot_prefix: str, *, at_tail: bool) -> str:
+    """Apply a per-query CoT nudge, preserving legacy bytes unless tail mode is on."""
+    if not cot_prefix:
+        return prompt
+    if not at_tail:
+        return cot_prefix + prompt
+    separator = "" if not prompt or prompt.endswith("\n") else "\n"
+    return prompt + separator + cot_prefix
+
+
 def _rebase_prompt_layout(final_prompt: str, base_prompt: str) -> None:
     """RTE-LOG-1: move the builder's staged block layout onto the REPL prompt actually sent.
 
-    Handles a ``cot_prefix`` ahead of the builder text, riders after it and escalation
+    Handles a ``cot_prefix`` before or after the builder text, riders and escalation
     compression (see ``prompt_layout.rebase_layout``). Log-only; never raises.
     """
     try:
@@ -1896,7 +1906,9 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     if state.think_harder_config:
         cot_prefix = state.think_harder_config.get("cot_prefix", "")
         if cot_prefix:
-            prompt = cot_prefix + prompt
+            prompt = apply_cot_prefix(
+                prompt, cot_prefix, at_tail=_get_features().per_query_material_at_tail
+            )
         n_tokens = state.think_harder_config.get("n_tokens")
         if n_tokens:
             llm_kwargs["n_tokens"] = n_tokens

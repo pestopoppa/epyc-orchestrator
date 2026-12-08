@@ -315,6 +315,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("dcp_colbert_prior_decisions", False, False, "DCP_COLBERT_PRIOR_DECISIONS", "TOC-CMP-13: optional fail-closed ColBERT KB prior-decisions retriever source in delegation context pre-assembly; requires dcp_pre_assembly (default off)", ("dcp_pre_assembly",)),
     FeatureSpec("review_before_commit_consult", False, False, "REVIEW_BEFORE_COMMIT_CONSULT", "P2 internal interaction: architect_general review_before_commit consult at the edit-transaction seam"),
     FeatureSpec("review_before_commit_targeted_gate", False, False, "REVIEW_BEFORE_COMMIT_TARGETED_GATE", "J17: restrict review_before_commit consults to high-risk edit shapes"),
+    FeatureSpec("per_query_material_at_tail", False, False, "PER_QUERY_MATERIAL_AT_TAIL", "UFH14-B4d: append per-query CoT nudges after the prompt to preserve its stable cache prefix"),
     # RTE-Prefix (repl-turn-efficiency): render the fixed sections (task,
     # instruction) BEFORE the per-turn-mutating sections (state, context,
     # reference_code) in RootLMPrompt.to_string(), so successive REPL turns
@@ -1165,6 +1166,9 @@ class Features:
     # Default OFF in both test and prod; get_pooled_embedder()/get_sync_embedder()
     # return None while off, so no live path changes until a consumer migrates.
     repl_embedding_pool: bool = False
+
+    # UFH14-B4d: per-query CoT nudges at the prompt tail (default off).
+    per_query_material_at_tail: bool = False
 
     # RTE-Prefix (repl-turn-efficiency): render fixed prompt sections (task,
     # instruction) BEFORE per-turn-mutating ones (state, context,

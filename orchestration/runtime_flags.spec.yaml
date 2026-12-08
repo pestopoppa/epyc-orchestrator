@@ -158,6 +158,7 @@ flags:
   personas: baseline
   plan_review: baseline
   predispatch_risk_classifier: baseline
+  per_query_material_at_tail: baseline
   prefix_len_router: baseline
   prefix_stable_order: baseline
   process_reward_telemetry: baseline
