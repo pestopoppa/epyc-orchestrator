@@ -1,4 +1,8 @@
 """Offline contract for the optional compact C3 catalog."""
+import os
+
+import pytest
+
 from scripts.benchmark.codemode_ab.arms import ARM_ENV, arm_env, compact_catalog
 from scripts.benchmark.codemode_ab.compact_prompt_audit import classify, reduction
 from src.prompt_builders.tool_selector import render_tools_block
@@ -26,3 +30,11 @@ def test_reduction_and_thresholds():
     assert classify(24.99) == "intermediate"
     assert classify(10) == "intermediate"
     assert classify(9.99) == "futility"
+
+
+@pytest.mark.parametrize("arm", ["C3", "compact"])
+def test_ambient_compact_prompt_flag_does_not_leak_into_arm(monkeypatch, arm):
+    monkeypatch.setenv("ORCHESTRATOR_CODEMODE_PROMPT_COMPACT", "1")
+    with arm_env(arm):
+        assert "ORCHESTRATOR_CODEMODE_PROMPT_COMPACT" not in os.environ
+    assert os.environ["ORCHESTRATOR_CODEMODE_PROMPT_COMPACT"] == "1"

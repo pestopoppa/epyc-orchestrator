@@ -53,7 +53,7 @@ ARM_ENV: dict[str, dict[str, str]] = {
 }
 ARM_ENV["compact"] = dict(ARM_ENV["C3"])
 # Flags that must NOT leak into a v1 arm run in the same process.
-_ALL_FLAGS = sorted({k for env in ARM_ENV.values() for k in env} | {_F + "TOOL_SELECTOR"})
+_ALL_FLAGS = sorted({k for env in ARM_ENV.values() for k in env} | {_F + "TOOL_SELECTOR", _F + "CODEMODE_PROMPT_COMPACT"})
 
 
 @contextlib.contextmanager
