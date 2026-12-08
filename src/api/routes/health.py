@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,13 @@ _RUNTIME_SELECTED_ROLE_ALIASES = {
 _DEFAULT_STACK_PRIORS_PATH = (
     Path(__file__).resolve().parents[3] / "orchestration" / "derived" / "stack_priors.yaml"
 )
+
+
+def _default_stack_priors_path() -> Path:
+    """Resolve the environment override at call time, preserving the checkout default."""
+    override = os.environ.get("ORCHESTRATOR_PATHS_STACK_PRIORS_PATH", "")
+    return Path(override) if override.strip() else _DEFAULT_STACK_PRIORS_PATH
+
 
 # Cache knowledge tool status at module load to avoid repeated import checks
 _knowledge_tools_status: dict[str, Any] | None = None
@@ -150,10 +158,12 @@ def _first_backend_url(url: str) -> str:
 
 
 def _stack_prior_backend_urls(
-    stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH,
+    stack_priors_path: Path | None = None,
 ) -> dict[str, str]:
     """Return live backend probe targets from generated stack priors."""
-    roles = live_stack_default_launch_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(
+        stack_priors_path if stack_priors_path is not None else _default_stack_priors_path()
+    )
     if not roles:
         logger.warning("Using fallback health probes; no live stack-prior backend roles found")
         return {}
@@ -177,7 +187,7 @@ def _stack_prior_backend_urls(
 
 
 def _runtime_selected_backend_urls(
-    stack_priors_path: Path = _DEFAULT_STACK_PRIORS_PATH,
+    stack_priors_path: Path | None = None,
 ) -> tuple[dict[str, str], set[str]] | None:
     """Resolve live role probes from the validated launcher runtime facts.
 
@@ -213,7 +223,9 @@ def _runtime_selected_backend_urls(
     if not selected_ports_by_role:
         return None
 
-    roles = live_stack_default_launch_role_records(stack_priors_path)
+    roles = live_stack_default_launch_role_records(
+        stack_priors_path if stack_priors_path is not None else _default_stack_priors_path()
+    )
     if not roles:
         return None
     roles_by_url: dict[str, list[str]] = {}
@@ -271,15 +283,15 @@ async def _probe_core_backends(
     stack_priors_path: Path | None = None,
 ) -> dict[str, Any]:
     """Probe live backend roles for liveness."""
-    effective_priors_path = stack_priors_path or _DEFAULT_STACK_PRIORS_PATH
+    effective_priors_path = (
+        stack_priors_path if stack_priors_path is not None else _default_stack_priors_path()
+    )
     runtime_resolution = _runtime_selected_backend_urls(effective_priors_path)
     missing_roles: set[str] = set()
     if runtime_resolution is not None:
         backend_urls, missing_roles = runtime_resolution
     else:
-        backend_urls = (
-            _stack_prior_backend_urls(effective_priors_path) or _fallback_backend_urls()
-        )
+        backend_urls = _stack_prior_backend_urls(effective_priors_path) or _fallback_backend_urls()
     probes: dict[str, Any] = {}
     tasks = []
     role_list = []
