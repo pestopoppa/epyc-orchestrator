@@ -27,6 +27,7 @@ does not stop any running servers — intended for CI / pre-flight.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -200,7 +201,7 @@ def _discover_active_instances() -> list[dict[str, Any]]:
     On dry-run callsites where the state file is missing this returns
     an empty list — safe default.
     """
-    state_path = _REPO_ROOT / "orchestrator_state.json"
+    state_path = Path(os.environ.get("ORCHESTRATOR_PATHS_LOG_DIR") or _REPO_ROOT / "logs") / "orchestrator_state.json"
     if not state_path.exists():
         return []
     try:

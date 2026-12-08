@@ -18,7 +18,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Callable
 
 import httpx
 
@@ -177,18 +177,7 @@ def _same_role_matrix_allows_eval_fanout(
 
 
 def _runtime_facts_stack_numa_mode() -> str | None:
-    """Return the runtime-facts stack NUMA mode ONLY when the manifest passes the
-    same fail-closed contract the URL reader (read_runtime_stack_selected_servers)
-    enforces: a concrete expected mode string AND a non-empty selected-server
-    lineup consistent with the declared ports.
-
-    WP-14: the launcher can leave a phantom full-era lineup behind (the real
-    current shape is stack_numa_mode=None, selected_ports=[], full-era
-    selected_servers). read_runtime_stack_numa_mode() alone would silently treat
-    that as "not quarter" and mis-size eval fan-out onto a single quarter. Mirror
-    the URL reader's rejection here and fall back to
-    ORCHESTRATOR_STACK_NUMA_MODE / NUMA_CONFIG with one loud log line.
-    """
+    """Return the mode only when the canonical reader accepts the fleet lineup."""
     try:
         from scripts.server.runtime_facts_manifest import (
             read_runtime_stack_numa_mode,
@@ -198,25 +187,13 @@ def _runtime_facts_stack_numa_mode() -> str | None:
     except Exception:
         return None
 
-    def _read(reader: Callable[..., Any]) -> Any:
-        try:
-            value = reader()
-        except Exception:
-            return None
-        if value:
-            return value
-        try:
-            return reader(state_file=None)
-        except TypeError:
-            return value
-        except Exception:
-            return None
-
-    mode = _read(read_runtime_stack_numa_mode)
-    servers = _read(read_runtime_stack_selected_servers)
-    lineup_ok = isinstance(servers, list) and bool(servers)
-    if isinstance(mode, str) and mode and lineup_ok:
-        return mode.strip().lower()
+    try:
+        servers = read_runtime_stack_selected_servers()
+        mode = read_runtime_stack_numa_mode() if servers else None
+    except Exception:
+        mode = None
+    if mode:
+        return mode
 
     try:
         manifest_present = runtime_facts_manifest_path().exists()
@@ -224,10 +201,8 @@ def _runtime_facts_stack_numa_mode() -> str | None:
         manifest_present = False
     if manifest_present:
         log.warning(
-            "runtime-facts manifest rejected (fail-closed: stack_numa_mode=%r, "
-            "selected lineup %s); falling back to ORCHESTRATOR_STACK_NUMA_MODE/NUMA_CONFIG",
-            mode,
-            "present" if lineup_ok else "empty/inconsistent",
+            "runtime-facts manifest rejected (fail-closed); "
+            "falling back to ORCHESTRATOR_STACK_NUMA_MODE/NUMA_CONFIG",
         )
     return None
 
