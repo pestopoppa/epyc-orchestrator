@@ -109,6 +109,8 @@ flags:
   exec_write_flags: baseline
   explicit_repl_max_tokens_contract: baseline
   final_schema_validation: baseline
+  freehand_clamped_shell_timeout: baseline
+  freehand_turn_resource_meter: baseline
   generalized_interrupts: baseline
   generation_monitor: baseline
   gpu_np_budget_admission: baseline
@@ -154,11 +156,11 @@ flags:
     expected: on
     reason: "STACKCHG-OCR-LIGHTON-20261117 (operator-approved 2026-11-17): scripts/server/orchestrator_stack.py env.setdefault ORCHESTRATOR_PDF_ROUTE_LIGHTON=1 routes needs_ocr PDFs to the LightOnOCR-2-1B aux server. The code default stays off; revert by relaunch/reload with the env =0 or POST /config."
     since: 2026-11-17
+  per_query_material_at_tail: baseline
   per_turn_self_check_noul: baseline
   personas: baseline
   plan_review: baseline
   predispatch_risk_classifier: baseline
-  per_query_material_at_tail: baseline
   prefix_len_router: baseline
   prefix_stable_order: baseline
   process_reward_telemetry: baseline
@@ -250,9 +252,12 @@ flags:
   tool_call_arg_leak_guard: baseline
   tool_call_parse_error_retry: baseline
   tool_denial_names_allowed: baseline
+  tool_output_attest_canary: baseline
   tool_output_bound: baseline
   tool_output_compression: baseline
+  tool_output_envelope: baseline
   tool_picker_crc_calibration: baseline
+  tool_preexec_gate: baseline
   tool_process_cpu_pin: baseline
   tool_result_clearing: baseline
   tool_selector: baseline

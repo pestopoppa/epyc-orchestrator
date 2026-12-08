@@ -1,8 +1,8 @@
 # epyc-orchestrator
 
-Hierarchical multi-model orchestration for **CPU-only local LLM inference** on AMD EPYC. Routes tasks across 20 llama-server ports + 3 infrastructure services with automatic escalation, speculative decoding, KV-cache compression, a learned routing classifier, episodic memory, and a continuously-running autonomous-optimization loop (AutoPilot).
+Hierarchical multi-model orchestration for **local LLM inference** on AMD EPYC (CPU) and AMD Instinct (GPU). Routes tasks across 20 llama-server ports + 3 infrastructure services with automatic escalation, speculative decoding, KV-cache compression, a learned routing classifier, episodic memory, and a continuously-running autonomous-optimization loop (AutoPilot).
 
-Running on a single AMD EPYC 9655 (96C/192T, 1.13 TB DDR5-5600). No GPU.
+Running on a single AMD EPYC 9655 (96C/192T, 1.13 TB DDR5-5600) with one AMD Instinct MI210 (gfx90a) GPU (hardware verified 2026-12-08).
 
 ---
 
