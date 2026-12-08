@@ -67,6 +67,66 @@ import yaml
 import eval_tower_trace_feedback
 from safety_gate import EvalResult
 try:
+    from eval_tower_concurrency import (  # noqa: F401 - re-export
+        ConcurrencyDecision,
+        _live_role_ports,
+        _iso_within_days,
+        _runtime_facts_stack_numa_mode,
+        _EVAL_FANOUT_UNKNOWN_MODE,
+        _valid_stack_numa_modes,
+        _resolve_stack_numa_mode_for_fanout,
+        _full_first_live_concurrency,
+        _eval_scoring_concurrency,
+        _eval_concurrency as _eval_concurrency_impl,
+        _live_safe_concurrency as _live_safe_concurrency_impl,
+        _same_role_certification_allows_eval_fanout as _same_role_certification_allows_eval_fanout_impl,
+        _same_role_matrix_allows_eval_fanout as _same_role_matrix_allows_eval_fanout_impl,
+        decide_eval_concurrency as _decide_eval_concurrency_impl,
+    )
+except ImportError:  # pragma: no cover - package-qualified fallback
+    from scripts.autopilot.eval_tower_concurrency import (  # noqa: F401 - re-export
+        ConcurrencyDecision,
+        _live_role_ports,
+        _iso_within_days,
+        _runtime_facts_stack_numa_mode,
+        _EVAL_FANOUT_UNKNOWN_MODE,
+        _valid_stack_numa_modes,
+        _resolve_stack_numa_mode_for_fanout,
+        _full_first_live_concurrency,
+        _eval_scoring_concurrency,
+        _eval_concurrency as _eval_concurrency_impl,
+        _live_safe_concurrency as _live_safe_concurrency_impl,
+        _same_role_certification_allows_eval_fanout as _same_role_certification_allows_eval_fanout_impl,
+        _same_role_matrix_allows_eval_fanout as _same_role_matrix_allows_eval_fanout_impl,
+        decide_eval_concurrency as _decide_eval_concurrency_impl,
+    )
+try:
+    from eval_tower_rubric import (  # noqa: F401 - re-export
+        _RUBRIC_THRESHOLD_WARNED_SUITES,
+        _is_rubric_scored_question,
+        _warn_rubric_threshold_suite,
+        _configured_rubric_judge_roles,
+        _rubric_judge_validity_gate_enabled,
+        _filter_validated_rubric_judge_roles,
+        _rubric_judge_timeout_s,
+        _extract_json_object,
+        _scores_from_rubric_payload,
+        _parse_rubric_judge_scores,
+    )
+except ImportError:  # pragma: no cover - package-qualified fallback
+    from scripts.autopilot.eval_tower_rubric import (  # noqa: F401 - re-export
+        _RUBRIC_THRESHOLD_WARNED_SUITES,
+        _is_rubric_scored_question,
+        _warn_rubric_threshold_suite,
+        _configured_rubric_judge_roles,
+        _rubric_judge_validity_gate_enabled,
+        _filter_validated_rubric_judge_roles,
+        _rubric_judge_timeout_s,
+        _extract_json_object,
+        _scores_from_rubric_payload,
+        _parse_rubric_judge_scores,
+    )
+try:
     from tool_use_divergence_report import (
         format_tool_use_divergence_observe_line,
         summarize_tool_use_trajectory_divergence,
@@ -81,11 +141,6 @@ log = logging.getLogger("autopilot.eval")
 
 # Opt-in path to serving-call receipts for advisory review of completed trials.
 _SERVING_PHASE_LOG_ENV = "AUTOPILOT_SERVING_PHASE_SHADOW_LOG"
-
-# RC-12 (audit 2026-09-08): suites that scored rubric questions without ever
-# declaring a pass threshold. Warned once per suite; the defaulted 0.60 is a
-# threshold nobody chose and must not be silent.
-_RUBRIC_THRESHOLD_WARNED_SUITES: set[str] = set()
 
 SENTINEL_PATH = Path(__file__).resolve().parent / "sentinel_questions.yaml"
 # Tool-use sentinels (suite: tool_use) — impossible to pass without a real
@@ -799,44 +854,6 @@ def _require_math_verify() -> None:
             "back to exact_match (that fallback no-ops the whole math suite). Install "
             "it into the eval venv with `pip install math-verify`."
         ) from exc
-
-
-def _is_rubric_scored_question(q: dict) -> bool:
-    scoring_method = str(q.get("scoring_method", ""))
-    if scoring_method == "rubric":
-        return True
-    suite = str(q.get("suite", ""))
-    expected_contains = q.get("expected_contains")
-    return suite.startswith("deep_research") and isinstance(expected_contains, list)
-
-
-def _warn_rubric_threshold_suite(q: dict, undeclared: bool) -> None:
-    """Warn once per suite that rubric rows rest on an undeclared threshold.
-
-    RC-12 (audit 2026-09-08): a defaulted threshold is a choice nobody made.
-    The warning names the suite and the remediation; a per-question repeat is
-    noise, so the first occurrence per suite (per process) is enough.
-    """
-    suite = str(q.get("suite") or "unknown")
-    if suite in _RUBRIC_THRESHOLD_WARNED_SUITES:
-        return
-    _RUBRIC_THRESHOLD_WARNED_SUITES.add(suite)
-    if undeclared:
-        log.warning(
-            "rubric suite %r is scored with the UNDECLARED default pass threshold "
-            "0.60 — declare scoring_config['rubric_pass_threshold'] AND "
-            "scoring_config['rubric_threshold_rationale'] per suite (RC-12); until "
-            "then these rows carry rubric_threshold_source=undeclared-default-0.60 "
-            "and certify nothing decision-grade",
-            suite,
-        )
-    else:
-        log.warning(
-            "rubric suite %r declares rubric_pass_threshold but no "
-            "rubric_threshold_rationale (RC-12) — name the derivation in "
-            "scoring_config['rubric_threshold_rationale']",
-            suite,
-        )
 
 
 def _is_scoreable_question(q: dict) -> bool:
@@ -2037,348 +2054,41 @@ def _eval_question_timeout_s(prompt: str, base_timeout_s: int | float) -> int:
 DEFAULT_TIMEOUT = _default_eval_timeout()
 
 
-# Concurrent fan-out for sentinel/pool evaluations.
-#
-# Default behavior (J6/WP-7): matrix-aware topology safe-N from the bottleneck
-# role (`AUTOPILOT_EVAL_BOTTLENECK_ROLE`, default "frontdoor"). The topology
-# cap is the physical ceiling, and the same-role contention matrix must be
-# certified fresh + ALLOW for background/eval traffic before the default rises
-# above serial. Missing/stale/invalid matrix evidence fails closed to 1.
-#
-# Operators can still override via `AUTOPILOT_EVAL_CONCURRENCY=N`. The env
-# override always wins, even over the topology/matrix cap, because some
-# test/diag paths intentionally exceed it (e.g. WP-3 migration smoke tests).
-#
-def _live_role_ports(numa_config: dict, role: str) -> set[int]:
-    instances = ((numa_config or {}).get(role) or {}).get("instances") or []
-    live_ports: set[int] = set()
-    for entry in instances:
-        if not entry or len(entry) < 2:
-            continue
-        try:
-            port = int(entry[1])
-        except (TypeError, ValueError):
-            continue
-        try:
-            resp = httpx.get(f"http://localhost:{port}/health", timeout=0.5)
-            if resp.status_code == 200:
-                live_ports.add(port)
-        except Exception:
-            continue
-    return live_ports
-
-
-def _iso_within_days(value: str, days: int) -> bool:
-    if not value:
-        return False
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    age_s = (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()
-    return 0 <= age_s <= days * 86400
-
-
+# Fan-out policy lives in eval_tower_concurrency. These wrappers bind the
+# dependencies through this module's globals so overrides here still apply.
 def _same_role_certification_allows_eval_fanout(
     role: str, *, matrix: object, numa_config: dict
 ) -> bool:
-    try:
-        from src.scheduling.contention import (
-            MATRIX_STALENESS_DAYS,
-            PairDecision,
-            TrafficClass,
-            pair_policy,
-            role_topology_fingerprint,
-        )
-    except Exception:
-        return False
-
-    get_cert = getattr(matrix, "get_same_role_certification", None)
-    cert = get_cert(role) if callable(get_cert) else None
-    if cert is None or getattr(cert, "verdict", "") != "allow":
-        return False
-    if pair_policy(role, role, TrafficClass.BACKGROUND, matrix=matrix) != PairDecision.ALLOW:
-        return False
-    if not _iso_within_days(str(getattr(cert, "measured_at", "")), MATRIX_STALENESS_DAYS):
-        return False
-
-    live_ports = _live_role_ports(numa_config, role)
-    if not live_ports:
-        return False
-    certified_ports = set(getattr(cert, "live_ports", ()) or ())
-    if certified_ports and certified_ports != live_ports:
-        return False
-    role_hash = role_topology_fingerprint(numa_config, role, live_ports=live_ports)
-    return role_hash == getattr(cert, "topology_hash", "")
+    return _same_role_certification_allows_eval_fanout_impl(
+        role, matrix=matrix, numa_config=numa_config, live_role_ports=_live_role_ports
+    )
 
 
-# Reference certified safe-N: frontdoor=3, ingest_long_context=3,
-# vision_escalation=3, worker_general=1, architect_general=1, worker_vision=1.
-# (Historical labels: architect_general here was the :8083 27B, which serves
-# architect_critic since the 2026-09-27 ARCHITECT SWAP.)
 def _same_role_matrix_allows_eval_fanout(role: str) -> bool:
-    try:
-        from scripts.server.stack_numa import NUMA_CONFIG  # type: ignore[import-not-found]
-        from src.scheduling.contention import (
-            MatrixStatus,
-            PairDecision,
-            TrafficClass,
-            load_contention_matrix,
-            matrix_status,
-            pair_policy,
-            topology_fingerprint_for_matrix,
-        )
-
-        matrix = load_contention_matrix()
-        current_hash = topology_fingerprint_for_matrix(NUMA_CONFIG, matrix)
-        status = matrix_status(current_topology_hash=current_hash)
-        if status == MatrixStatus.OK:
-            return (
-                pair_policy(role, role, TrafficClass.BACKGROUND, matrix=matrix)
-                == PairDecision.ALLOW
-            )
-        if status != MatrixStatus.STALE:
-            return False
-        return _same_role_certification_allows_eval_fanout(
-            role,
-            matrix=matrix,
-            numa_config=NUMA_CONFIG,
-        )
-    except Exception:
-        return False
-
-
-def _runtime_facts_stack_numa_mode() -> str | None:
-    """Return the runtime-facts stack NUMA mode ONLY when the manifest passes the
-    same fail-closed contract the URL reader (read_runtime_stack_selected_servers)
-    enforces: a concrete expected mode string AND a non-empty selected-server
-    lineup consistent with the declared ports.
-
-    WP-14: the launcher can leave a phantom full-era lineup behind (the real
-    current shape is stack_numa_mode=None, selected_ports=[], full-era
-    selected_servers). read_runtime_stack_numa_mode() alone would silently treat
-    that as "not quarter" and mis-size eval fan-out onto a single quarter. Mirror
-    the URL reader's rejection here and fall back to
-    ORCHESTRATOR_STACK_NUMA_MODE / NUMA_CONFIG with one loud log line.
-    """
-    try:
-        from scripts.server.runtime_facts_manifest import (
-            read_runtime_stack_numa_mode,
-            read_runtime_stack_selected_servers,
-            runtime_facts_manifest_path,
-        )
-    except Exception:
-        return None
-
-    def _read(reader: Callable[..., Any]) -> Any:
-        try:
-            value = reader()
-        except Exception:
-            return None
-        if value:
-            return value
-        try:
-            return reader(state_file=None)
-        except TypeError:
-            return value
-        except Exception:
-            return None
-
-    mode = _read(read_runtime_stack_numa_mode)
-    servers = _read(read_runtime_stack_selected_servers)
-    lineup_ok = isinstance(servers, list) and bool(servers)
-    if isinstance(mode, str) and mode and lineup_ok:
-        return mode.strip().lower()
-
-    try:
-        manifest_present = runtime_facts_manifest_path().exists()
-    except Exception:
-        manifest_present = False
-    if manifest_present:
-        log.warning(
-            "runtime-facts manifest rejected (fail-closed: stack_numa_mode=%r, "
-            "selected lineup %s); falling back to ORCHESTRATOR_STACK_NUMA_MODE/NUMA_CONFIG",
-            mode,
-            "present" if lineup_ok else "empty/inconsistent",
-        )
-    return None
-
-
-# Sentinel for "the stack NUMA mode governing eval fan-out could not be
-# determined". It is deliberately NOT a member of VALID_STACK_NUMA_MODES so it
-# can never be mistaken for a declared mode.
-_EVAL_FANOUT_UNKNOWN_MODE = "unknown"
-
-
-def _valid_stack_numa_modes() -> frozenset[str]:
-    """The launcher's stack NUMA-mode vocabulary, read from its owner.
-
-    ``scripts/server/stack_numa_mode.py`` is the single definition (and it is
-    what ``orchestrator_stack.py --numa-mode`` validates against). Imported
-    lazily so this module stays import-safe outside the orchestrator tree; the
-    literal is a last-resort mirror, not a second source of truth.
-
-    NOTE: ``half`` is NOT a mode. It is a cpu_shape_class (stack_numa.py
-    ``_SHAPE_CLASSES``). On the current 1-full + 2-halves fleet the halves are
-    the "quarter" (non-full sibling) instances in MODE terms.
-    """
-    try:
-        from scripts.server.stack_numa_mode import (  # type: ignore[import-not-found]
-            VALID_STACK_NUMA_MODES,
-        )
-
-        return frozenset(VALID_STACK_NUMA_MODES)
-    except Exception:
-        return frozenset({"full", "quarter", "both"})
-
-
-def _resolve_stack_numa_mode_for_fanout(raw: object) -> tuple[str, str]:
-    """Classify a raw stack NUMA mode into ``(mode, reason)`` for fan-out sizing.
-
-    ``mode`` is a member of ``VALID_STACK_NUMA_MODES`` when the value is
-    recognised, otherwise ``_EVAL_FANOUT_UNKNOWN_MODE``. ``reason`` is one of
-    ``declared`` / ``unset`` / ``unrecognised``.
-
-    This exists so "I could not tell what the fleet is" is a STRUCTURAL result
-    rather than an implicit fall-through. The predecessor was
-    ``str(mode or "").strip().lower() == "quarter"``: an equality test against
-    one mode whose else-branch silently absorbed ``full``, ``both``, unset AND
-    typos into the same conservative answer, so a fan-out of 1 could not be
-    distinguished from a fan-out of 1 that means "unknown fleet".
-    """
-    text = "" if raw is None else str(raw).strip().lower()
-    if not text:
-        return (_EVAL_FANOUT_UNKNOWN_MODE, "unset")
-    if text in _valid_stack_numa_modes():
-        return (text, "declared")
-    return (_EVAL_FANOUT_UNKNOWN_MODE, "unrecognised")
-
-
-def _full_first_live_concurrency(live_regions: Sequence[frozenset[str]], topology_cap: int) -> int:
-    """Largest disjoint live set reachable under the dispatcher's full-first policy.
-
-    Instance 0 is the full instance by NUMA_CONFIG convention, so it is always
-    accepted first and everything overlapping it is excluded — which is why the
-    result is 1 whenever the full instance is live and covers every region.
-    Bounded by ``topology_cap`` (``compute_max_safe_concurrency``).
-    """
-    if topology_cap <= 1 or not live_regions:
-        return 1
-
-    accepted_union: set[str] = set(live_regions[0])
-    live_cap = 1
-    for regions in sorted(
-        live_regions[1:],
-        key=lambda r: (bool(accepted_union & r), sorted(r)),
-    ):
-        if not regions or accepted_union & regions:
-            continue
-        accepted_union |= regions
-        live_cap += 1
-        if live_cap >= topology_cap:
-            break
-    return max(1, min(topology_cap, live_cap))
+    return _same_role_matrix_allows_eval_fanout_impl(
+        role, certification_allows=_same_role_certification_allows_eval_fanout
+    )
 
 
 def _live_safe_concurrency(role: str, topology_cap: int) -> int:
-    """Bound eval fan-out by the currently reachable role instances.
+    return _live_safe_concurrency_impl(
+        role,
+        topology_cap,
+        live_role_ports=_live_role_ports,
+        runtime_mode=_runtime_facts_stack_numa_mode,
+    )
 
-    Static topology can say a role is safe at N>1 while the live stack is
-    intentionally launched in full-only mode. In that case, concurrent evals
-    pile onto one llama-server and can corrupt evidence with 5xx/timeouts.
 
-    Per-mode semantics (modes: ``full`` / ``quarter`` / ``both``):
-      * ``quarter`` — the full instance is NOT launched, so the full-first
-        dispatcher policy has nothing to bind to and the ceiling is the largest
-        disjoint subset of the LIVE instances. Deliberately not bounded by
-        ``topology_cap``, which models full-first.
-      * ``full`` — only the full instance is live; one live instance, cap 1.
-      * ``both`` — full AND siblings live; full-first binds, so the cap is the
-        ``topology_cap``-bounded greedy from the full instance.
-      * unset / unrecognised — the conservative ``both`` bound is used, but it
-        is reported LOUDLY (see below), because a cap of 1 that means "could
-        not determine the fleet mode" is otherwise indistinguishable from a cap
-        of 1 that means "one usable slot". WP-14's fail-closed value is kept;
-        only its silence is removed.
-    """
-    if os.environ.get("AUTOPILOT_EVAL_REQUIRE_LIVE_FLEET", "1") == "0":
-        return topology_cap
-    try:
-        from scripts.server.stack_numa import NUMA_CONFIG  # type: ignore[import-not-found]
-        from src.runtime.instance_topology import cpu_list_to_regions
-        from src.runtime.instance_topology import compute_max_disjoint_live_concurrency
-    except Exception:
-        return 1
+def _eval_concurrency(roles: Sequence[str] | None = None) -> int:
+    return _eval_concurrency_impl(
+        roles,
+        matrix_allows=_same_role_matrix_allows_eval_fanout,
+        live_safe=_live_safe_concurrency,
+    )
 
-    instances = ((NUMA_CONFIG or {}).get(role) or {}).get("instances") or []
-    if not instances:
-        return 1
 
-    live_regions: list[frozenset[str]] = []
-    live_ports = _live_role_ports(NUMA_CONFIG, role)
-    for entry in instances:
-        if not entry or len(entry) < 2:
-            continue
-        try:
-            port = int(entry[1])
-        except (TypeError, ValueError):
-            continue
-        if port not in live_ports:
-            continue
-        live_regions.append(cpu_list_to_regions(str(entry[0])))
-
-    if not live_regions:
-        return 1
-    if len(live_regions) == 1:
-        # Exactly one live instance: the cap is 1 by construction and no NUMA
-        # mode can raise it. Return before mode resolution so single-instance
-        # roles (architect_general, worker_vision, ...) never raise a spurious
-        # "unknown fleet mode" alarm.
-        return 1
-
-    raw_stack_numa_mode = _runtime_facts_stack_numa_mode()
-    if raw_stack_numa_mode is None:
-        raw_stack_numa_mode = os.environ.get("ORCHESTRATOR_STACK_NUMA_MODE")
-    stack_numa_mode, mode_reason = _resolve_stack_numa_mode_for_fanout(raw_stack_numa_mode)
-
-    if stack_numa_mode == "quarter":
-        return compute_max_disjoint_live_concurrency(
-            NUMA_CONFIG,
-            role,
-            live_ports=live_ports,
-        )
-
-    bounded = _full_first_live_concurrency(live_regions, topology_cap)
-
-    if stack_numa_mode == _EVAL_FANOUT_UNKNOWN_MODE:
-        # FAIL LOUD. The value returned is still the conservative full-first
-        # bound (WP-14 fail-closed), but an undetermined mode is a
-        # misconfiguration, not a measurement, and it silently costs fan-out.
-        try:
-            disjoint = compute_max_disjoint_live_concurrency(
-                NUMA_CONFIG, role, live_ports=live_ports
-            )
-        except Exception:
-            disjoint = bounded
-        log.error(
-            "eval fan-out: stack NUMA mode %s (raw=%r); role=%r holding the "
-            "conservative full-first bound N=%d while the largest disjoint LIVE "
-            "subset is %d (live ports %s). This N means 'could not determine the "
-            "fleet mode', NOT a measured slot ceiling — set "
-            "ORCHESTRATOR_STACK_NUMA_MODE to one of %s or repair the "
-            "runtime-facts manifest.",
-            mode_reason,
-            raw_stack_numa_mode,
-            role,
-            bounded,
-            disjoint,
-            sorted(live_ports),
-            "/".join(sorted(_valid_stack_numa_modes())),
-        )
-
-    return bounded
+def decide_eval_concurrency(roles: Sequence[str] | None = None) -> ConcurrencyDecision:
+    return _decide_eval_concurrency_impl(roles, ladder=_eval_concurrency)
 
 
 @dataclass(frozen=True)
@@ -3174,68 +2884,6 @@ def _model_scoring_concurrency(questions: Sequence[Mapping[str, Any]], scoring_w
             lane = _eval_resource_lane({"force_role": role, "prompt": ""})
             capacities[lane.key] = 1
     return max(1, min(max(1, int(scoring_workers)), sum(capacities.values()) or 1))
-
-
-def _eval_concurrency(roles: Sequence[str] | None = None) -> int:
-    raw = os.environ.get("AUTOPILOT_EVAL_CONCURRENCY")
-    if raw is not None:
-        try:
-            return max(1, int(raw))
-        except (TypeError, ValueError):
-            pass  # fall through to topology default
-
-    role_candidates = [str(r).strip() for r in (roles or []) if str(r).strip()]
-    if not role_candidates:
-        role_candidates = [os.environ.get("AUTOPILOT_EVAL_BOTTLENECK_ROLE", "frontdoor")]
-
-    try:
-        from src.runtime.instance_topology import max_safe_concurrency
-    except Exception:
-        return 1
-
-    caps: list[int] = []
-    for role in role_candidates:
-        try:
-            topology_cap = max(1, max_safe_concurrency(role))
-            if not _same_role_matrix_allows_eval_fanout(role):
-                caps.append(1)
-                continue
-            caps.append(_live_safe_concurrency(role, topology_cap))
-        except Exception:
-            caps.append(1)
-    return max(1, min(caps or [1]))
-
-
-def _eval_scoring_concurrency(generation_workers: int) -> int:
-    """Width of the client-side SCORING pool for the ``_eval_batch`` workers>1 path.
-
-    Scoring for suites like HE-R+ (code_execution) is pure client CPU — the scorer
-    subprocesses a sandbox — so it does NOT consume the inference fan-out budget
-    that caps generation at ``_eval_concurrency``. Decoupling lets scoring run
-    wider than the topology-derived generation width so a scoring-bound suite stops
-    idling the serving fleet.
-
-    Default: ``min(16, os.cpu_count() // 12)``, but never below the generation
-    width so the pipeline can never be narrower than the pre-split single-pool
-    executor. Operators override via ``AUTOPILOT_EVAL_SCORING_CONCURRENCY`` (also
-    floored at the generation width — this env raises scoring throughput, it does
-    not change the inference-contention-capped generation width).
-    """
-    gen = max(1, int(generation_workers))
-    raw = os.environ.get("AUTOPILOT_EVAL_SCORING_CONCURRENCY", "").strip()
-    if raw:
-        try:
-            override = int(raw)
-        except ValueError:
-            log.warning(
-                "Invalid AUTOPILOT_EVAL_SCORING_CONCURRENCY=%r; using default",
-                raw,
-            )
-        else:
-            return max(gen, override)
-    cpu = os.cpu_count() or 1
-    default = min(16, max(1, cpu // 12))
-    return max(gen, default)
 
 
 # ── EV-14d: a short draw must never score as a complete result ────────────────
@@ -4643,134 +4291,6 @@ def _bitwise_generation_spec_kwargs() -> dict[str, int]:
     return _bitwise_spec_kwargs()
 
 
-def _configured_rubric_judge_roles() -> list[str]:
-    raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_ROLES", "").strip()
-    if not raw:
-        return []
-    return [role.strip() for role in raw.split(",") if role.strip()]
-
-
-def _rubric_judge_validity_gate_enabled() -> bool:
-    try:
-        from src.flag_env import flag_env
-
-        raw = str(flag_env().get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", "")).strip().lower()
-    except Exception:
-        raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _filter_validated_rubric_judge_roles(
-    roles: list[str],
-    *,
-    quality_axis_enabled: bool = True,
-) -> tuple[list[str], str]:
-    """EV-16 (S3-EV-02): fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES."""
-    if not roles or not _rubric_judge_validity_gate_enabled():
-        return roles, "validity_gate_disabled"
-    try:
-        from scripts.benchmark.ev16_rubric_judge_validity import evaluate_rubric_judge_validity
-    except ImportError:
-        from ev16_rubric_judge_validity import evaluate_rubric_judge_validity  # type: ignore[import-not-found]
-
-    receipt_path = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_VALIDITY_RECEIPT", "").strip() or None
-    decision = evaluate_rubric_judge_validity(
-        judge_roles=roles,
-        receipt=receipt_path,
-        quality_axis_enabled=quality_axis_enabled,
-    )
-    if not decision.allowed:
-        log.warning(
-            "EV-16 fail-closed refusal for AUTOPILOT_RUBRIC_JUDGE_ROLES=%r: %s",
-            roles,
-            decision.reason,
-        )
-        return [], decision.reason
-    return list(decision.validated_roles), decision.reason
-
-
-def _rubric_judge_timeout_s(default_timeout: int) -> int:
-    raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_TIMEOUT_S", "").strip()
-    if not raw:
-        return default_timeout
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        log.warning("Invalid AUTOPILOT_RUBRIC_JUDGE_TIMEOUT_S=%r; using default", raw)
-        return default_timeout
-
-
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-    candidates = [cleaned]
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if 0 <= start < end:
-        candidates.append(cleaned[start : end + 1])
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
-
-
-def _scores_from_rubric_payload(parsed: Mapping[str, Any]) -> dict[str, float]:
-    """Validate/clamp a parsed ``{"scores": {dim: value}}`` payload.
-
-    Factored out of ``_parse_rubric_judge_scores`` (TD-21.15) so the
-    ``CONSTRAIN_JUDGE_OUTPUT`` repair path (``_rubric_scores_for_answer``),
-    which already has a schema-validated dict from ``parse_with_repair``, can
-    reuse the exact same per-dimension range check instead of round-tripping
-    back through JSON text.
-    """
-    raw_scores = parsed.get("scores")
-    if not isinstance(raw_scores, dict):
-        return {}
-    scores: dict[str, float] = {}
-    rejected: list[str] = []
-    for key, value in raw_scores.items():
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(numeric):
-            continue
-        # SCORE-07 (audit 2026-07-20): VALIDATE the judge's declared [0,1] scale,
-        # do NOT clamp. Clamping let a 0-10-scale judge answering "7" saturate to
-        # a perfect 1.0 on every dimension. An out-of-range value is instead
-        # REJECTED (treated as unparseable for that dimension) so the dimension
-        # falls back to the deterministic heuristic path. In-range values —
-        # including the exact 0.0 and 1.0 boundaries — are unchanged.
-        if numeric < 0.0 or numeric > 1.0:
-            rejected.append(str(key))
-            continue
-        scores[str(key)] = numeric
-    if rejected:
-        log.warning(
-            "rubric judge scale drift: rejected %d out-of-[0,1] dimension score(s): %s",
-            len(rejected),
-            ", ".join(sorted(rejected)),
-        )
-    return scores
-
-
-def _parse_rubric_judge_scores(text: str) -> dict[str, float]:
-    parsed = _extract_json_object(text)
-    if not parsed:
-        return {}
-    return _scores_from_rubric_payload(parsed)
-
-
 def _derive_question_confidence(
     *,
     scoring_method: str,
@@ -4836,7 +4356,7 @@ class EvalTower:
     def __init__(
         self,
         url: str = ORCHESTRATOR_URL,
-        timeout: int = DEFAULT_TIMEOUT,
+        timeout: int | None = None,
         sentinel_path: Path | None = None,
         on_question: "Callable[[str], None] | None" = None,
         on_progress: "Callable[[dict[str, Any]], None] | None" = None,
@@ -4853,7 +4373,7 @@ class EvalTower:
             interleave callback writes.
         """
         self.url = url
-        self.timeout = timeout
+        self.timeout = _default_eval_timeout() if timeout is None else timeout
         self._sentinel_path = sentinel_path or SENTINEL_PATH
         self._sentinels: list[dict] | None = None
         self._sentinels_mtime_ns: int | None = None
