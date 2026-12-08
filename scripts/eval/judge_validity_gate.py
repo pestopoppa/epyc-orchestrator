@@ -30,12 +30,13 @@ Exit codes: 0 = PASS (role permitted), 1 = FAIL, 2 = INCONCLUSIVE / bad input.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import math
 from pathlib import Path
+import random
 import sys
 from typing import Any
 
@@ -78,7 +79,12 @@ class CheckResult:
     reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "verdict": self.verdict, "reason": self.reason, "detail": self.detail}
+        return {
+            "name": self.name,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "detail": self.detail,
+        }
 
 
 @dataclass
@@ -104,6 +110,117 @@ class GateResult:
 # ----------------------------------------------------------------- helpers
 def _rate(num: int, den: int) -> float | None:
     return None if den <= 0 else num / den
+
+
+def audit_order_swaps(
+    pairs: Iterable[Mapping[str, Any]],
+    *,
+    max_order_flip_rate: float = 0.15,
+    min_position_consistency: float = 0.85,
+) -> dict[str, Any]:
+    """Audit recorded AB/BA verdicts (first, second, tie), including all ties.
+
+    A flip is a change between two decisive underlying winners; a tie versus a
+    winner is inconsistent but not a flip. Both ties are consistent. Rates use
+    all pairs, except per-call tie and first-position rates, which use 2*n.
+    Reconciled outcomes are relative to the original candidates: a, b, tie, or
+    inconsistent. Empty evidence is INCONCLUSIVE.
+    """
+    for name, value in (
+        ("max_order_flip_rate", max_order_flip_rate),
+        ("min_position_consistency", min_position_consistency),
+    ):
+        if not _is_finite_number(value) or not 0 <= value <= 1:
+            raise ValueError(f"{name} must be a finite number between 0 and 1")
+    n = consistent = flipped = ties_forward = ties_reverse = ties_both = first = 0
+    outcomes: dict[str, str] = {}
+    valid = {"first", "second", "tie"}
+    for pair in pairs:
+        if not isinstance(pair, Mapping):
+            raise ValueError("each pair must be a mapping")
+        item_id = pair.get("item_id")
+        if not isinstance(item_id, str) or not item_id or item_id in outcomes:
+            raise ValueError("item_id must be a unique nonempty string")
+        forward, reverse = pair.get("winner_ab"), pair.get("winner_ba")
+        if forward not in valid or reverse not in valid:
+            raise ValueError("verdicts must be first, second, or tie")
+        n += 1
+        ties_forward += forward == "tie"
+        ties_reverse += reverse == "tie"
+        ties_both += forward == reverse == "tie"
+        first += (forward == "first") + (reverse == "first")
+        a = {"first": "a", "second": "b", "tie": "tie"}[forward]
+        b = {"first": "b", "second": "a", "tie": "tie"}[reverse]
+        if a == b:
+            consistent += 1
+            outcomes[item_id] = a
+        else:
+            flipped += a != "tie" and b != "tie"
+            outcomes[item_id] = "inconsistent"
+    consistency_rate = _rate(consistent, n)
+    flip_rate = _rate(flipped, n)
+    verdict = (
+        INCONCLUSIVE
+        if not n
+        else (
+            PASS
+            if flip_rate <= max_order_flip_rate and consistency_rate >= min_position_consistency
+            else FAIL
+        )
+    )
+    return {
+        "n_pairs": n,
+        "n_consistent": consistent,
+        "n_flipped": flipped,
+        "n_ties_forward": ties_forward,
+        "n_ties_reverse": ties_reverse,
+        "n_ties_both": ties_both,
+        "position_consistency_rate": consistency_rate,
+        "order_flip_rate": flip_rate,
+        "tie_rate": _rate(ties_forward + ties_reverse, 2 * n),
+        "first_position_preference_rate": _rate(first, 2 * n),
+        "reconciled_outcomes": outcomes,
+        "verdict": verdict,
+        "max_order_flip_rate": max_order_flip_rate,
+        "min_position_consistency": min_position_consistency,
+    }
+
+
+def run_order_swap_audit(
+    judge: Callable[[Any, Any], str],
+    pairs: Iterable[tuple[str, Any, Any]],
+    *,
+    seed: int = 42,
+    max_order_flip_rate: float = 0.15,
+    min_position_consistency: float = 0.85,
+) -> dict[str, Any]:
+    """Judge each pair in seeded random order, then reverse; return audit and records.
+
+    The callable receives the two presented candidates and returns first, second,
+    or tie. Records always label verdicts by canonical AB/BA presentation.
+    """
+    rng = random.Random(seed)
+    records = []
+    for item_id, a, b in pairs:
+        ab_first = bool(rng.getrandbits(1))
+        initial = judge(a, b) if ab_first else judge(b, a)
+        reverse = judge(b, a) if ab_first else judge(a, b)
+        records.append(
+            {
+                "item_id": item_id,
+                "winner_ab": initial if ab_first else reverse,
+                "winner_ba": reverse if ab_first else initial,
+                "initial_order": "ab" if ab_first else "ba",
+            }
+        )
+    result = audit_order_swaps(
+        records,
+        max_order_flip_rate=max_order_flip_rate,
+        min_position_consistency=min_position_consistency,
+    )
+    result["pairs"] = records
+    result["seed"] = seed
+    return result
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -142,9 +259,13 @@ def resolve_floors(receipt: Mapping[str, Any]) -> dict[str, float]:
 def check_protocol(receipt: Mapping[str, Any]) -> CheckResult:
     proto = receipt.get("protocol")
     if proto not in KNOWN_PROTOCOLS:
-        return CheckResult("protocol", INCONCLUSIVE, {"protocol": proto}, "unknown or missing protocol")
+        return CheckResult(
+            "protocol", INCONCLUSIVE, {"protocol": proto}, "unknown or missing protocol"
+        )
     if proto not in ALLOWED_PROTOCOLS:
-        return CheckResult("protocol", FAIL, {"protocol": proto}, "holistic-only protocol is never authorized")
+        return CheckResult(
+            "protocol", FAIL, {"protocol": proto}, "holistic-only protocol is never authorized"
+        )
     return CheckResult("protocol", PASS, {"protocol": proto})
 
 
@@ -152,11 +273,18 @@ def check_preregistration(receipt: Mapping[str, Any]) -> CheckResult:
     prereg = receipt.get("preregistration") or {}
     reg = _parse_ts(prereg.get("registered_at"))
     sweep = _parse_ts(receipt.get("sweep_started_at"))
-    detail = {"registered_at": prereg.get("registered_at"), "sweep_started_at": receipt.get("sweep_started_at")}
+    detail = {
+        "registered_at": prereg.get("registered_at"),
+        "sweep_started_at": receipt.get("sweep_started_at"),
+    }
     if reg is None or sweep is None:
-        return CheckResult("preregistration", INCONCLUSIVE, detail, "missing/invalid tz-aware timestamps")
+        return CheckResult(
+            "preregistration", INCONCLUSIVE, detail, "missing/invalid tz-aware timestamps"
+        )
     if reg >= sweep:
-        return CheckResult("preregistration", FAIL, detail, "floors registered at/after sweep start")
+        return CheckResult(
+            "preregistration", FAIL, detail, "floors registered at/after sweep start"
+        )
     return CheckResult("preregistration", PASS, detail)
 
 
@@ -170,7 +298,8 @@ def _trial_outcome(trial: Mapping[str, Any]) -> str:
 
 def tally_perturbations(trials: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
     tally: dict[str, dict[str, int]] = {
-        fam: {"n": 0, "flagged": 0, "clean": 0, "tie": 0} for fam in (*PERTURBATION_FAMILIES, CONTROL)
+        fam: {"n": 0, "flagged": 0, "clean": 0, "tie": 0}
+        for fam in (*PERTURBATION_FAMILIES, CONTROL)
     }
     for trial in trials:
         if not isinstance(trial, Mapping):
@@ -190,7 +319,9 @@ def check_fpr(tally: Mapping[str, Mapping[str, int]], floors: Mapping[str, float
     fpr = _rate(c["flagged"] + c["tie"], c["n"])
     detail = {"n": c["n"], "fpr": fpr, "max_fpr": floors["max_fpr"]}
     if c["n"] < floors["min_n_control"]:
-        return CheckResult("fpr", INCONCLUSIVE, detail, f"n_control < {int(floors['min_n_control'])}")
+        return CheckResult(
+            "fpr", INCONCLUSIVE, detail, f"n_control < {int(floors['min_n_control'])}"
+        )
     if fpr is None or fpr > floors["max_fpr"]:
         return CheckResult("fpr", FAIL, detail, "false-positive rate above floor")
     return CheckResult("fpr", PASS, detail)
@@ -211,10 +342,14 @@ def check_tpr(tally: Mapping[str, Mapping[str, int]], floors: Mapping[str, float
         elif tpr is None or tpr < floors["min_tpr"]:
             verdict = FAIL
             reasons.append(f"{fam}: tpr below floor")
-    return CheckResult("tpr", verdict, {"min_tpr": floors["min_tpr"], "families": per_family}, "; ".join(reasons))
+    return CheckResult(
+        "tpr", verdict, {"min_tpr": floors["min_tpr"], "families": per_family}, "; ".join(reasons)
+    )
 
 
-def check_tie_rate(tally: Mapping[str, Mapping[str, int]], floors: Mapping[str, float]) -> CheckResult:
+def check_tie_rate(
+    tally: Mapping[str, Mapping[str, int]], floors: Mapping[str, float]
+) -> CheckResult:
     n = sum(t["n"] for t in tally.values())
     ties = sum(t["tie"] for t in tally.values())
     rate = _rate(ties, n)
@@ -226,7 +361,9 @@ def check_tie_rate(tally: Mapping[str, Mapping[str, int]], floors: Mapping[str, 
     return CheckResult("tie_rate", PASS, detail)
 
 
-def check_position_bias(pairs: Sequence[Mapping[str, Any]], floors: Mapping[str, float]) -> CheckResult:
+def check_position_bias(
+    pairs: Sequence[Mapping[str, Any]], floors: Mapping[str, float]
+) -> CheckResult:
     """Each pair is judged in both orders: ``winner_ab`` / ``winner_ba`` in {first, second, tie}.
 
     Consistent iff the same underlying item wins in both orders (first in AB == second in BA).
@@ -259,7 +396,9 @@ def check_position_bias(pairs: Sequence[Mapping[str, Any]], floors: Mapping[str,
         "max_first_slot_bias": floors["max_first_slot_bias"],
     }
     if n < floors["min_n_pairs"]:
-        return CheckResult("position_bias", INCONCLUSIVE, detail, f"n_pairs < {int(floors['min_n_pairs'])}")
+        return CheckResult(
+            "position_bias", INCONCLUSIVE, detail, f"n_pairs < {int(floors['min_n_pairs'])}"
+        )
     reasons = []
     if inc_rate is None or inc_rate > floors["max_position_inconsistency"]:
         reasons.append("order inconsistency above floor")
@@ -283,16 +422,24 @@ def check_family_independence(receipt: Mapping[str, Any]) -> CheckResult:
     if judge is None or judge in {"unknown", "none"}:
         return CheckResult("family_independence", INCONCLUSIVE, detail, "judge family unknown")
     if not isinstance(raw, list) or not raw:
-        return CheckResult("family_independence", INCONCLUSIVE, detail, "candidate families missing")
+        return CheckResult(
+            "family_independence", INCONCLUSIVE, detail, "candidate families missing"
+        )
     cands = [_norm_family(c) for c in raw]
     if any(c is None or c in {"unknown", "none"} for c in cands):
-        return CheckResult("family_independence", INCONCLUSIVE, detail, "a candidate family is unknown")
+        return CheckResult(
+            "family_independence", INCONCLUSIVE, detail, "a candidate family is unknown"
+        )
     if judge in cands:
-        return CheckResult("family_independence", FAIL, detail, "judge shares a family with a candidate")
+        return CheckResult(
+            "family_independence", FAIL, detail, "judge shares a family with a candidate"
+        )
     return CheckResult("family_independence", PASS, detail)
 
 
-def check_anchor_calibration(anchors: Sequence[Mapping[str, Any]], floors: Mapping[str, float]) -> CheckResult:
+def check_anchor_calibration(
+    anchors: Sequence[Mapping[str, Any]], floors: Mapping[str, float]
+) -> CheckResult:
     errors: list[float] = []
     for a in anchors:
         if not isinstance(a, Mapping):
@@ -311,7 +458,12 @@ def check_anchor_calibration(anchors: Sequence[Mapping[str, Any]], floors: Mappi
         "max_anchor_abs_error": floors["max_anchor_abs_error"],
     }
     if len(errors) < floors["min_n_anchors"]:
-        return CheckResult("anchor_calibration", INCONCLUSIVE, detail, f"n_anchors < {int(floors['min_n_anchors'])}")
+        return CheckResult(
+            "anchor_calibration",
+            INCONCLUSIVE,
+            detail,
+            f"n_anchors < {int(floors['min_n_anchors'])}",
+        )
     reasons = []
     if mae is None or mae > floors["max_anchor_mae"]:
         reasons.append("anchor MAE above floor")
@@ -423,7 +575,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["requested_roles"] = parse_roles(args.roles)
         report["permitted_roles"] = permitted
         report["refused_roles"] = refused
-        overall = PASS if not refused and permitted else (FAIL if FAIL in refused.values() else INCONCLUSIVE)
+        overall = (
+            PASS
+            if not refused and permitted
+            else (FAIL if FAIL in refused.values() else INCONCLUSIVE)
+        )
     else:
         overall = _combine([CheckResult(r.role, r.verdict) for r in results])
     report["overall"] = overall
