@@ -83,6 +83,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import sqlite3
@@ -93,6 +94,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import mean, pstdev
 from typing import Any
 
 from src import spec_policy
@@ -138,7 +140,137 @@ __all__ = [
     "run_replay",
     "run_row",
     "sample_rows",
+    "evaluate_route_matrix",
 ]
+
+
+def evaluate_route_matrix(
+    fit: Mapping[str, Mapping[str, tuple[float, float]]],
+    test: Mapping[str, Mapping[str, tuple[float, float]]],
+    assignments: Mapping[str, str],
+    *,
+    shuffles: int = 1000,
+    seed: int = 0,
+    cost_weight: float = 0.0,
+) -> dict[str, Any]:
+    """Evaluate complete per-item arm (quality, cost) outcomes offline.
+
+    Select the single arm on fit mean quality minus ``cost_weight`` times
+    mean cost; ties use lexical arm order. Fit and test item IDs must be
+    disjoint. Shuffle intervals are empirical 2.5/97.5 percentiles of the
+    replicate means, describing the assignment null, not sampling uncertainty.
+    Quality is higher-is-better and cost is lower-is-better.
+    """
+    if not fit or not test or set(fit) & set(test):
+        raise ValueError("fit and test must be nonempty and have disjoint item IDs")
+    if not isinstance(shuffles, int) or isinstance(shuffles, bool) or shuffles < 1:
+        raise ValueError("shuffles must be a positive integer")
+    if not math.isfinite(cost_weight) or cost_weight < 0:
+        raise ValueError("cost_weight must be finite and nonnegative")
+    arms = sorted(next(iter(fit.values())))
+    if not arms:
+        raise ValueError("at least one arm is required")
+    for matrix in (fit, test):
+        for outcomes in matrix.values():
+            if set(outcomes) != set(arms):
+                raise ValueError("every item must have outcomes for exactly the same arms")
+            for quality, cost in outcomes.values():
+                if not math.isfinite(quality) or not math.isfinite(cost) or cost < 0:
+                    raise ValueError("outcomes must have finite quality and nonnegative cost")
+    if set(assignments) != set(test) or any(a not in arms for a in assignments.values()):
+        raise ValueError("assignments must name a valid arm for every test item")
+
+    def score(
+        matrix: Mapping[str, Mapping[str, tuple[float, float]]], choices: Mapping[str, str]
+    ) -> dict[str, float]:
+        values = [matrix[item][choices[item]] for item in sorted(matrix)]
+        return {"quality": mean(v[0] for v in values), "cost": mean(v[1] for v in values)}
+
+    fit_scores = {arm: score(fit, dict.fromkeys(fit, arm)) for arm in arms}
+    best = max(arms, key=lambda a: fit_scores[a]["quality"] - cost_weight * fit_scores[a]["cost"])
+    singles = {arm: score(test, dict.fromkeys(test, arm)) for arm in arms}
+    router = score(test, assignments)
+    items = sorted(test)
+    original = [assignments[item] for item in items]
+    counts = dict(sorted(Counter(original).items()))
+    rng = random.Random(seed)
+    replicates = []
+    for _ in range(shuffles):
+        shuffled = original.copy()
+        rng.shuffle(shuffled)
+        choices = dict(zip(items, shuffled))
+        replicates.append(
+            {
+                **score(test, choices),
+                "assignments": choices,
+                "counts": dict(sorted(Counter(shuffled).items())),
+            }
+        )
+
+    def distribution(metric: str) -> dict[str, Any]:
+        values = sorted(rep[metric] for rep in replicates)
+        return {
+            "mean": mean(values),
+            "std": pstdev(values),
+            "ci_95": [
+                values[int(0.025 * (len(values) - 1))],
+                values[math.ceil(0.975 * (len(values) - 1))],
+            ],
+        }
+
+    shuffle = {metric: distribution(metric) for metric in ("quality", "cost")}
+    shuffle.update(
+        {
+            "seed": seed,
+            "replicates": replicates,
+            "counts": counts,
+            "shares_preserved": all(rep["counts"] == counts for rep in replicates),
+        }
+    )
+    shuffle_point = {metric: shuffle[metric]["mean"] for metric in ("quality", "cost")}
+
+    def compare(other: Mapping[str, float]) -> dict[str, Any]:
+        q, c = router["quality"] - other["quality"], router["cost"] - other["cost"]
+        return {
+            "quality_delta": q,
+            "cost_delta": c,
+            "strictly_beats": q > 0 and c < 0,
+            "pareto_dominates": q >= 0 and c <= 0 and (q > 0 or c < 0),
+        }
+
+    points = {
+        **{f"single:{arm}": value for arm, value in singles.items()},
+        "router": router,
+        "shuffle": shuffle_point,
+    }
+
+    def dominates(a: Mapping[str, float], b: Mapping[str, float]) -> bool:
+        return (
+            a["quality"] >= b["quality"]
+            and a["cost"] <= b["cost"]
+            and (a["quality"] > b["quality"] or a["cost"] < b["cost"])
+        )
+
+    comparisons = {"best_single": compare(singles[best]), "shuffle": compare(shuffle_point)}
+    return {
+        "router": router,
+        "best_single": {
+            "arm": best,
+            "fit": fit_scores[best],
+            "test": singles[best],
+            "cost_weight": cost_weight,
+        },
+        "shuffle": shuffle,
+        "frontier": {
+            name: point
+            for name, point in points.items()
+            if not any(dominates(other, point) for other in points.values())
+        },
+        "comparisons": comparisons,
+        "beats_both": all(c["strictly_beats"] for c in comparisons.values()),
+        "dominates_both": all(c["pareto_dominates"] for c in comparisons.values()),
+    }
+
 
 # ── constants ─────────────────────────────────────────────────────────────
 
