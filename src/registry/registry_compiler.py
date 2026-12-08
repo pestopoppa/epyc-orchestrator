@@ -27,6 +27,7 @@ schema change when you need to inspect or re-sync generated output).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import os
@@ -46,6 +47,11 @@ from src.registry.drafter_selection import (
     selection_cache_bytes,
 )
 from src.registry.serving_alternates import validate_registry_alternates
+from src.registry.surface_derivation import (
+    alias_hosts,
+    project_alias_models,
+    validate_alias_numa,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MASTER_PATH = Path(
@@ -198,6 +204,7 @@ def _resolve_role_dependencies(master: dict, active_roles: set[str]) -> set[str]
     will fail when the launcher tries to look it up.
     """
     resolved = set(active_roles)
+    owners = alias_hosts(master)
     roles_section = master.get("roles") or {}
     server_mode = master.get("server_mode") or {}
 
@@ -206,6 +213,10 @@ def _resolve_role_dependencies(master: dict, active_roles: set[str]) -> set[str]
     while changed:
         changed = False
         for r in list(resolved):
+            host = owners.get(r)
+            if host and host not in resolved:
+                resolved.add(host)
+                changed = True
             for source in (roles_section.get(r), server_mode.get(r)):
                 if not isinstance(source, dict):
                     continue
@@ -297,6 +308,12 @@ def active_roles_from_launch_meta(
     return active
 
 
+def _validate_alias_topology(master: dict[str, Any], topology_path: Path | None) -> None:
+    path = topology_path or DEFAULT_TOPOLOGY_PATH
+    topology = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+    validate_alias_numa(master, (topology or {}).get("numa_config") or {})
+
+
 def compile_lean(
     master_path: Path | None,
     active_roles: set[str],
@@ -332,6 +349,9 @@ def compile_lean(
     if not isinstance(master, dict):
         raise ValueError(f"master registry at {effective_master} did not parse to a dict")
 
+    _validate_alias_topology(master, topology_path)
+    master = copy.deepcopy(master)
+    project_alias_models(master)
     needed = _resolve_role_dependencies(master, active_roles)
 
     for warning in _warn_unlisted_sections(master):
@@ -462,6 +482,9 @@ def load_or_compile(
         if not effective_master.exists():
             raise FileNotFoundError(f"master registry not found: {effective_master}")
 
+        _validate_alias_topology(
+            yaml.safe_load(effective_master.read_text(encoding="utf-8")), topology_path
+        )
         current_key = cache_key(effective_master, active_roles, topology_path)
         cached_key = (
             cache_key_path.read_text().strip()

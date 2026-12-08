@@ -311,6 +311,13 @@ def _check_numa_ports_vs_topology(
             "refusing instead."
         ]
 
+    from src.registry.surface_derivation import validate_alias_numa
+
+    try:
+        validate_alias_numa(registry, numa_config)
+    except ValueError as exc:
+        errors.append(str(exc))
+
     server_mode = registry.get("server_mode") or {}
     server_roles = {k: v for k, v in server_mode.items() if isinstance(v, dict)}
 

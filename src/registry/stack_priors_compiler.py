@@ -2549,6 +2549,10 @@ def compile_stack_priors(
     strict_duration_baselines: bool = False,
 ) -> dict[str, Any]:
     registry = _load_yaml(registry_path)
+    from src.registry.surface_derivation import validate_alias_numa
+
+    topology = _load_yaml(DEFAULT_STACK_TOPOLOGY)
+    validate_alias_numa(registry, topology.get("numa_config") or {})
     descriptors = _load_yaml(descriptor_path)
 
     registry_roles = registry.get("roles") or {}

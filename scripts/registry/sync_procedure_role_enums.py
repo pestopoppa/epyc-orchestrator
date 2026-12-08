@@ -154,12 +154,12 @@ def _replace_schema_permission_enum_text(text: str, roles: list[str]) -> str:
     if enum_idx is None:
         raise ProcedureRoleSyncError("procedure schema permissions.roles has no enum")
 
-    enum_indent = _leading_spaces(lines[enum_idx])
-    suffix = "," if lines[enum_idx].rstrip().endswith(",") else ""
-    replacement = f"{' ' * enum_indent}\"enum\": {_inline_json_list(roles)}{suffix}"
-    return "\n".join(lines[:enum_idx] + [replacement] + lines[enum_idx + 1 :]) + (
-        "\n" if text.endswith("\n") else ""
-    )
+    # Decode the entire JSON value: enums may span multiple lines. Replacing
+    # only the first line left the old array tail behind and corrupted JSON.
+    offset = sum(len(line) for line in text.splitlines(keepends=True)[:enum_idx])
+    value_start = text.index("[", offset)
+    _, consumed = json.JSONDecoder().raw_decode(text[value_start:])
+    return text[:value_start] + _inline_json_list(roles) + text[value_start + consumed :]
 
 
 def sync_procedure_role_enums(

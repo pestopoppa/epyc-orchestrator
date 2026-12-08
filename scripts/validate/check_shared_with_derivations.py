@@ -67,6 +67,10 @@ from typing import Any, Iterable
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from src.registry.surface_derivation import alias_hosts  # noqa: E402
+
 DEFAULT_MASTER_REGISTRY = Path(
     "/mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml"
 )
@@ -333,17 +337,13 @@ class Derivation:
 
 
 def derive(sources: Sources) -> Derivation:
-    d = Derivation()
-    for host, cfg in sources.server_mode.items():
-        shared = cfg.get("shared_with")
-        if not isinstance(shared, list):
-            continue
-        aliases = [str(a) for a in shared if isinstance(a, str)]
-        if not aliases:
-            continue
-        d.host_to_aliases[host] = aliases
-        for alias in aliases:
-            d.alias_to_host[alias] = host
+    try:
+        owners = alias_hosts(sources.master)
+    except ValueError as exc:
+        raise SourceError(str(exc)) from exc
+    d = Derivation(alias_to_host=owners)
+    for alias, host in owners.items():
+        d.host_to_aliases.setdefault(host, []).append(alias)
     return d
 
 

@@ -631,7 +631,6 @@ def _lean_registry_step(
             status="ok",
             details=["skipped: no research (master) registry configured"],
         )
-    bootstrap_warnings: list[str] = []
     try:
         from src.registry.registry_compiler import (
             active_roles_from_launch_meta,
@@ -649,28 +648,7 @@ def _lean_registry_step(
         if config.roles is not None:
             active = set(config.roles)
         else:
-            try:
-                from scripts.server.stack_manifest import ROLE_LAUNCH_META
-            except ValueError as import_exc:
-                if check:
-                    raise
-                # BOOTSTRAP (STACKCHG-DFLASH2-20261003). stack_manifest validates the
-                # launcher against the LEAN at import — the very file this step is about
-                # to regenerate. A change that flips a field both sides declare (here
-                # worker_vision tier hot -> warm) is refused against the STALE lean, so
-                # the lean could never be recompiled and the pipeline could never apply
-                # it. During `update` only, derive the same active set from the same
-                # inputs _build_role_launch_meta uses — launch_manifest role_launch_meta
-                # plus MASTER server_mode.<role>.shared_with — compile, and let the later
-                # steps re-import stack_manifest against the fresh lean (a failed import
-                # is not cached), where every import-time gate runs for real.
-                ROLE_LAUNCH_META = _launch_meta_from_sources(config)
-                bootstrap_warnings.append(
-                    "BOOTSTRAP: stack_manifest refused to import against the stale lean "
-                    f"({str(import_exc).splitlines()[-1].strip()[:240]}); active set derived "
-                    "from launch_manifest.yaml + master shared_with. Later steps re-import "
-                    "against the regenerated lean."
-                )
+            ROLE_LAUNCH_META = _launch_meta_from_sources(config)
             active = active_roles_from_launch_meta(ROLE_LAUNCH_META)
         cache_path = config.lean_registry.parent / ".lean_cache_key"
         topology = _topology_path(config)
@@ -750,7 +728,6 @@ def _lean_registry_step(
     return PipelineStep(
         name="lean_registry",
         status="ok",
-        warnings=bootstrap_warnings,
         details=details,
     )
 
@@ -789,24 +766,14 @@ def _launch_meta_from_sources(config: StackChangePipelineConfig) -> dict[str, di
     """ROLE_LAUNCH_META's role/alias skeleton, read from its SOURCES without importing
     stack_manifest (whose import-time gates read the lean being regenerated).
 
-    Mirrors stack_manifest._build_role_launch_meta/_derived_aliases: role keys and their
-    meta from launch_manifest.yaml `role_launch_meta`; aliases = `launcher_only_aliases`
-    then MASTER `server_mode.<role>.shared_with`. Only the keys
-    active_roles_from_launch_meta reads are produced.
+    Both check and update use the same shared_with projection from the master;
+    importing the old lean's launch metadata would omit newly moved aliases.
     """
     manifest = _load_yaml(config.repo_root / "orchestration" / "launch_manifest.yaml") or {}
     master = _load_yaml(config.research_registry) or {}
-    server_mode = master.get("server_mode") or {}
-    out: dict[str, dict] = {}
-    for role, declared in (manifest.get("role_launch_meta") or {}).items():
-        meta = dict(declared) if isinstance(declared, dict) else {}
-        extras = [str(a) for a in meta.pop("launcher_only_aliases", None) or []]
-        shared = (server_mode.get(role) or {}).get("shared_with") or []
-        aliases = extras + [str(a) for a in shared if isinstance(a, str) and a not in extras]
-        if aliases:
-            meta["shared_with_first_n"] = aliases
-        out[str(role)] = meta
-    return out
+    from src.registry.surface_derivation import derive_launch_manifest
+
+    return derive_launch_manifest(master, manifest)["role_launch_meta"]
 
 
 def _check_descriptors(config: StackChangePipelineConfig) -> PipelineStep:
@@ -1059,6 +1026,10 @@ def _update_operator_summary(config: StackChangePipelineConfig) -> PipelineStep:
 def _shared_with_derivations_step(config: StackChangePipelineConfig) -> PipelineStep:
     """Recompute the five surfaces that restate `shared_with` and diff them.
 
+    Update materializes alias ports and removes alias launch entries using the
+    compiler's shared projection. Check is read-only and refuses artifact drift.
+    NUMA wiring is validated before any materialization and is never auto-fixed.
+
     RUNS FIRST, before the lean compile, because every one of these disagreements
     is visible from the hand-edited sources alone. On 2026-09-22 they surfaced one
     class per pipeline run -- nine runs, one error each, with the stack down --
@@ -1099,11 +1070,19 @@ def _shared_with_derivations_step(config: StackChangePipelineConfig) -> Pipeline
             details=[f"source not present in this config: {path}" for path in missing],
         )
     try:
+        if config.mode == "update":
+            from scripts.registry.sync_launch_manifest_aliases import sync_launch_manifest_aliases
+
+            sync_launch_manifest_aliases(
+                master_path=config.research_registry,
+                manifest_path=manifest_path,
+                topology_path=topology_path,
+            )
         sources = load_shared_with_sources(
             config.research_registry, manifest_path, topology_path
         ).attach_models_py(models_path)
         findings = check_shared_with_derivations(sources)
-    except SharedWithSourceError as exc:
+    except (SharedWithSourceError, ValueError, OSError) as exc:
         return PipelineStep(
             name="shared_with_derivations", status="failed", errors=[str(exc)]
         )
@@ -1713,8 +1692,18 @@ def run_stack_change_pipeline(config: StackChangePipelineConfig) -> PipelineRepo
         descriptor_step = _update_descriptors(config)
         report.steps.append(descriptor_step)
         if descriptor_step.ok:
-            report.steps.append(_update_stack_priors(config, numa_resolution))
-            report.steps.append(_procedure_enums(config, check=False))
+            priors_step = _update_stack_priors(config, numa_resolution)
+            report.steps.append(priors_step)
+            if priors_step.ok:
+                report.steps.append(_procedure_enums(config, check=False))
+            else:
+                report.steps.append(
+                    PipelineStep(
+                        name="procedure_enums",
+                        status="failed",
+                        errors=["skipped: stack priors did not compile"],
+                    )
+                )
             report.steps.append(_update_operator_summary(config))
         else:
             report.steps.append(
