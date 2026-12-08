@@ -395,12 +395,18 @@ def execute_scaffold_then_nothink(
         "scaffold_elapsed_s": scaffold_elapsed_s,
         "beneficiary_elapsed_s": beneficiary_elapsed_s,
         "total_elapsed_s": total_elapsed_s,
-        # Episodic cost uses the full request window for speed and separately
-        # charges the reasoner's reported GPU generation occupancy.
+        # Price the full request window and the reasoner's GPU occupancy.
+        # Fall back to the measured reasoner call when GPU timing is absent.
         "cost_metrics": {
+            "role": cfg.beneficiary_role,
             "elapsed_seconds": total_elapsed_s,
             "tokens_generated": beneficiary_decode_tokens,
-            "gpu_generation_ms": scaffold_extra.get("generation_ms", 0),
+            "gpu_generation_ms": (
+                scaffold_extra["generation_ms"]
+                if scaffold_extra.get("generation_ms") is not None
+                else scaffold_elapsed_s * 1000.0
+            ),
+            "gpu_generation_ms_measured": scaffold_extra.get("generation_ms") is None,
         },
     }
     if scaffold_extra:
