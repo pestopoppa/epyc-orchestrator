@@ -9,6 +9,9 @@ import pytest
 
 from src.autopilot_core.scaffold_nothink_composite import (
     PROTOCOL_ID,
+    NOTHINK_SATURATION_THRESHOLD,
+    MIN_PAIRS_PER_ELIGIBLE_CLASS,
+    QUALITY_PARITY_MARGIN,
     SCAFFOLD_ELIGIBLE_ACTION,
     BlendedCost,
     CompositeConfig,
@@ -287,7 +290,23 @@ def _pair(tc, eligible, b_ok=True, c_ok=True, base=DEAR, cand=CHEAP):
 
 
 def _good_pairs():
-    return [_pair("math", True) for _ in range(20)] + [_pair("trivia", False) for _ in range(5)]
+    return [_pair("math", True) for _ in range(60)] + [_pair("trivia", False) for _ in range(5)]
+
+
+def test_protocol_id_and_approved_thresholds():
+    proto = MeasurementProtocol()
+    assert PROTOCOL_ID == proto.protocol_id == "epyc.scaffold_deploy_gate.v1"
+    assert NOTHINK_SATURATION_THRESHOLD == 0.90
+    assert MIN_PAIRS_PER_ELIGIBLE_CLASS == proto.min_pairs_per_eligible_class == 60
+    assert QUALITY_PARITY_MARGIN == proto.quality_parity_margin == 0.02
+    assert proto.operator_approved is False
+
+
+def test_gate_minimum_pairs_boundary():
+    proto = MeasurementProtocol(operator_approved=True)
+    pairs = [_pair("math", True) for _ in range(60)]
+    assert "insufficient_pairs:math" in evaluate_deploy_gate(proto, pairs[:59])["blockers"]
+    assert "insufficient_pairs:math" not in evaluate_deploy_gate(proto, pairs)["blockers"]
 
 
 def test_gate_passes_when_all_conditions_met():

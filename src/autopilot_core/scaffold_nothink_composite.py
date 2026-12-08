@@ -566,16 +566,23 @@ def write_eligibility_report(table: Mapping[str, Any], out_dir: Path, stem: str)
 # T5.1 -- codified deploy-gate measurement protocol
 # ---------------------------------------------------------------------------
 
-PROTOCOL_ID = "SCAFFOLD-NOTHINK-DEPLOY-GATE-v1"
+PROTOCOL_ID = "epyc.scaffold_deploy_gate.v1"
+NOTHINK_SATURATION_THRESHOLD = 0.90
+MIN_PAIRS_PER_ELIGIBLE_CLASS = 60
+QUALITY_PARITY_MARGIN = 0.02
 
 
 @dataclass(frozen=True)
 class MeasurementProtocol:
-    """Deploy-gate recipe: quality parity + blended cost + no saturated regression."""
+    """Protocol thresholds and settings for the preliminary point-estimate evaluator.
+
+    Saturation means nothink accuracy >= NOTHINK_SATURATION_THRESHOLD on a
+    separate calibration split. The evaluator below does not classify cells.
+    """
 
     protocol_id: str = PROTOCOL_ID
-    min_pairs_per_eligible_class: int = 20
-    quality_parity_margin: float = 0.02  # candidate acc >= baseline acc - margin
+    min_pairs_per_eligible_class: int = MIN_PAIRS_PER_ELIGIBLE_CLASS
+    quality_parity_margin: float = QUALITY_PARITY_MARGIN  # candidate acc >= baseline acc - margin
     saturated_regression_margin: float = 0.0
     max_median_cost_ratio: float = 1.0  # median(candidate/baseline blended ms) must be < this
     gpu_weight: float = 1.0
@@ -601,7 +608,11 @@ def _acc(xs: Sequence[bool]) -> float:
 
 
 def evaluate_deploy_gate(protocol: MeasurementProtocol, pairs: Sequence[GatePair]) -> dict[str, Any]:
-    """Evaluate paired (baseline=ownthink, candidate=composite) trials. Fail-closed."""
+    """Evaluate paired ownthink/composite point estimates, not the protocol gate.
+
+    This preliminary check lacks the nothink arm, confidence intervals, and
+    other protocol requirements; a pass is not a valid deploy-gate verdict.
+    """
     blockers: list[str] = []
     if not protocol.operator_approved:
         blockers.append("protocol_not_operator_approved")
