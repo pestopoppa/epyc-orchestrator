@@ -7548,6 +7548,8 @@ def _run_manifest_source_paths() -> dict[str, Path]:
         "autopilot": Path(__file__),
         "controller_io": Path(controller_io.__file__),
         "eval_tower": SCRIPT_DIR / "eval_tower.py",
+        "eval_tower_concurrency": SCRIPT_DIR / "eval_tower_concurrency.py",
+        "eval_tower_rubric": SCRIPT_DIR / "eval_tower_rubric.py",
     }
 
 

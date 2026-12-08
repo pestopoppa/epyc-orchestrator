@@ -80,6 +80,8 @@ AUTOPILOT_RUNTIME_SOURCE_PATHS = (
     ORCH_ROOT / "scripts" / "autopilot" / "config_applicator.py",
     ORCH_ROOT / "scripts" / "autopilot" / "controller_io.py",
     ORCH_ROOT / "scripts" / "autopilot" / "eval_tower.py",
+    ORCH_ROOT / "scripts" / "autopilot" / "eval_tower_concurrency.py",
+    ORCH_ROOT / "scripts" / "autopilot" / "eval_tower_rubric.py",
     ORCH_ROOT / "scripts" / "autopilot" / "experiment_journal.py",
     ORCH_ROOT / "scripts" / "autopilot" / "planner_coordinator.py",
     ORCH_ROOT / "scripts" / "autopilot" / "planner_providers.py",

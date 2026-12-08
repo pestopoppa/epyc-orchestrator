@@ -405,6 +405,13 @@ def test_phase_health_default_runtime_sources_include_planner_and_seeding_module
     assert "planner_evidence.py" in checked
 
 
+def test_phase_health_runtime_sources_include_eval_tower_split_modules():
+    for name in ("eval_tower_concurrency.py", "eval_tower_rubric.py"):
+        path = phase_status.ORCH_ROOT / "scripts" / "autopilot" / name
+        assert path in phase_status.AUTOPILOT_RUNTIME_SOURCE_PATHS
+        assert path.is_file()
+
+
 def test_phase_health_report_exposes_allowlisted_autopilot_env_flags(tmp_path, monkeypatch):
     snapshot = tmp_path / "phase.json"
     snapshot.write_text(

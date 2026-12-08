@@ -17,6 +17,15 @@ import eval_tower_concurrency as conc  # noqa: E402
 import eval_tower_rubric as rubric  # noqa: E402
 
 
+def test_split_modules_are_run_manifest_sources() -> None:
+    from autopilot import _run_manifest_source_paths
+
+    sources = _run_manifest_source_paths()
+    for name in ("eval_tower_concurrency", "eval_tower_rubric"):
+        assert sources[name] == AUTOPILOT / f"{name}.py"
+        assert sources[name].is_file()
+
+
 @pytest.mark.parametrize(
     "name",
     [
