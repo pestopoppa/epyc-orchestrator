@@ -18,7 +18,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api import app
+from src.api import app, create_app
+from src.api.rate_limit import RateLimitMiddleware
 from src.api.routes import openai_compat
 from src.api.state import get_state, reset_state
 from src.features import reset_features
@@ -66,12 +67,27 @@ def client(monkeypatch):
     reset_features()
     reset_state()
     get_state()
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(create_app(), raise_server_exceptions=False) as c:
         state = get_state()
         if state.registry is None:
             state.registry = MagicMock()
         yield c
     reset_features()
+
+
+def test_client_isolated_from_exhausted_global_rate_limit(client, monkeypatch):
+    # Earlier tests can exhaust the process-wide app's synthetic peer bucket.
+    stack = app.build_middleware_stack()
+    middleware = stack
+    while not isinstance(middleware, RateLimitMiddleware):
+        middleware = middleware.app
+    middleware._buckets["testclient"].tokens = 0
+    middleware._buckets["testclient"].refill_rate = 0
+    monkeypatch.setattr(app, "middleware_stack", stack)
+
+    with TestClient(app, raise_server_exceptions=False) as shared_client:
+        assert shared_client.get("/v1/models").status_code == 429
+    assert client.get("/v1/models").status_code == 200
 
 
 def _install(monkeypatch, *, result=None, side_effect=None) -> MagicMock:
