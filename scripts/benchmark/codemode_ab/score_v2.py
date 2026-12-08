@@ -29,7 +29,7 @@ from typing import Any
 from scripts.benchmark.codemode_ab import score
 
 CONTRASTS_V2 = {"Q1a": ("B1", "B"), "Q2": ("B2", "B1"), "Q2b": ("C3", "B2"), "Q3": ("C3", "A_pick"), "Q3a": ("C3", "A"),
-                "QP": ("A_pick", "A")}
+                "QP": ("A_pick", "A"), "CM_COMPACT": ("C3_compact", "C3")}
 FUT_SUCC = 0.05
 RATIO_EPS = 0.10
 # harm stops for the hardened picker on the direct-call path (QP), per model
@@ -78,6 +78,20 @@ def evaluate(records: list[dict[str, Any]], stage_upto: int = 3) -> dict[str, An
                          if mm == m and arm == xa and pred(x) and (m, tid, sd, ya) in idx]
                 if pairs:
                     out["paired_success_tokens"][f"{m}|{cname}|{sname}"] = paired_success_token_ratio(pairs)
+                    if cname == "CM_COMPACT":
+                        cell = out["cells"][f"{m}|{cname}|{sname}"]
+                        baseline = sum(y["in_tokens"] for _, y in pairs)
+                        compact = sum(x["in_tokens"] for x, _ in pairs)
+                        cut = 100.0 * (baseline - compact) / baseline if baseline > 0 else None
+                        eligible = cell["verdict"] != "underpowered" and cut is not None
+                        answer = bool(eligible and cut >= 25.0 and cell["d_success"] >= 0)
+                        futility = bool(eligible and cut < 10.0)
+                        cell.update(c3_input_tokens_per_episode=baseline / len(pairs),
+                                    c3_compact_input_tokens_per_episode=compact / len(pairs),
+                                    input_tokens_delta_per_episode=(compact - baseline) / len(pairs),
+                                    token_cut_pct=cut, stop_on_answer=answer, stop_on_futility=futility,
+                                    decision=("stop_on_answer" if answer else "stop_on_futility" if futility
+                                              else "intermediate" if eligible else "underpowered"))
     out["interim"] = {"n20": interim(out, "n_le_20"), "n50": interim(out, "n_eq_50", n50=True)}
     out["harm"] = {m: harm_check(recs, m) for m in out["models"]}
     out["end_reasons"] = reasons_table(recs)
