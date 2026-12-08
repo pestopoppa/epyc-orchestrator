@@ -41,6 +41,7 @@ class OrchestrationSubDecision(str, Enum):
     COMMUNICATE = "communicate"
     AGGREGATE = "aggregate"
     STOP = "stop"
+    SCAFFOLD_ELIGIBLE = "scaffold_eligible"
 
 
 # Default for events that are NOT sub-decisions (most rows). Stored as NULL
@@ -98,9 +99,7 @@ DELEGATE_TOKENS = (
     "child_kani_spawn",
     "redel_delegate",
 )
-SPAWN_TOKENS = (
-    "spawn",
-)
+SPAWN_TOKENS = ("spawn",)
 AGGREGATE_TOKENS = (
     "aggregate",
     "merge_results",
@@ -138,6 +137,8 @@ def classify_sub_decision(
     to a sentinel string — the column's polarity treats NULL as absence, not
     as a default.
     """
+    if action_type and action_type.strip().lower() == "scaffold_eligible":
+        return OrchestrationSubDecision.SCAFFOLD_ELIGIBLE.value
     text = " ".join(filter(None, [action, action_type])).lower()
     if not text:
         return None

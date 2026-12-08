@@ -82,7 +82,7 @@ def apply_td_update(
         New Q-value clamped to [0, 1].
     """
     if temporal_decay_rate is not None and days_elapsed > 0:
-        old_q = 0.5 + (old_q - 0.5) * (temporal_decay_rate ** days_elapsed)
+        old_q = 0.5 + (old_q - 0.5) * (temporal_decay_rate**days_elapsed)
     new_q = old_q + learning_rate * (reward - old_q)
     return max(0.0, min(1.0, new_q))
 
@@ -113,7 +113,6 @@ def _exclusive_file_lock(path: Path):
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-
 class DegenerateEmbeddingError(ValueError):
     """Raised when a write would persist an unusable embedding vector."""
 
@@ -140,7 +139,11 @@ def _embedding_rejection_reason(embedding, context) -> Optional[str]:
     try:
         from orchestration.repl_memory.memory_record import record_from_legacy_context
 
-        text = record_from_legacy_context(context).embedding_text() if isinstance(context, dict) else ""
+        text = (
+            record_from_legacy_context(context).embedding_text()
+            if isinstance(context, dict)
+            else ""
+        )
     except Exception:  # never let the guard itself break a write
         return None
     if text and is_hash_fallback_embedding(text, embedding):
@@ -172,7 +175,7 @@ class MemoryEntry:
     id: str
     embedding: Optional[np.ndarray]  # Task embedding vector (may be None if not loaded)
     action: str  # Routing decision, escalation action, or exploration code
-    action_type: str  # "routing", "escalation", or "exploration"
+    action_type: str  # Includes "scaffold_eligible" alongside routing and other actions.
     context: Dict[str, Any]  # Original task context (task_type, objective, etc.)
     outcome: Optional[str] = None  # "success", "failure", or None if pending
     q_value: float = 0.5  # Initial Q-value (neutral)
@@ -274,7 +277,9 @@ class EpisodicStore:
             self._faiss_lock_path = self.storage_dir / ".episodic_faiss.lock"
         else:
             self.storage_dir = self.db_path.parent if self.db_path.suffix == ".db" else self.db_path
-            self.sqlite_path = self.db_path if self.db_path.suffix == ".db" else self.db_path / "episodic.db"
+            self.sqlite_path = (
+                self.db_path if self.db_path.suffix == ".db" else self.db_path / "episodic.db"
+            )
             self.embeddings_path = embeddings_path or DEFAULT_EMBEDDINGS_PATH
             self._faiss_lock_path = None
 
@@ -362,12 +367,14 @@ class EpisodicStore:
         """Initialize FAISS or NumPy embedding store."""
         if self.use_faiss:
             from .faiss_store import FAISSEmbeddingStore
+
             self._embedding_store: Union[FAISSEmbeddingStore, NumpyEmbeddingStore] = (
                 FAISSEmbeddingStore(path=self.storage_dir, dim=self.embedding_dim)
             )
             logger.info("Initialized FAISS embedding store at %s", self.storage_dir)
         else:
             from .faiss_store import NumpyEmbeddingStore
+
             self._embedding_store = NumpyEmbeddingStore(
                 path=self.storage_dir, dim=self.embedding_dim
             )
@@ -404,7 +411,7 @@ class EpisodicStore:
         Args:
             embedding: Task embedding vector
             action: The action taken (routing, escalation decision, or exploration code)
-            action_type: "routing", "escalation", or "exploration"
+            action_type: Decision type, including "scaffold_eligible".
             context: Original task context
             outcome: Optional immediate outcome
             initial_q: Initial Q-value
@@ -414,7 +421,8 @@ class EpisodicStore:
                 "worker"). Pass via normalise_role() at call sites where the
                 source string may be untrusted.
             sub_decision: Optional orchestration sub-decision label, one of
-                {"spawn","delegate","communicate","aggregate","stop"}. Default
+                {"spawn","delegate","communicate","aggregate","stop",
+                "scaffold_eligible"}. Default
                 None means "this event is not a sub-decision" — opposite
                 polarity to assigned_role. Pass via normalise_subdecision() at
                 call sites where the source string may be untrusted.
@@ -424,6 +432,19 @@ class EpisodicStore:
         """
         if not is_indexed_action_type(action_type):
             raise ValueError("action_type must be a nonempty string for indexed episodic memory")
+
+        if action_type == "scaffold_eligible":
+            from src.autopilot_core.scaffold_nothink_composite import DIFFICULTY_BANDS
+
+            if not isinstance(context.get("task_class"), str) or not context["task_class"].strip():
+                raise ValueError("scaffold eligibility requires a task_class")
+            if context.get("difficulty_band") not in DIFFICULTY_BANDS:
+                raise ValueError("invalid scaffold eligibility difficulty_band")
+            if action not in {"apply_scaffold", "skip_scaffold"}:
+                raise ValueError("invalid scaffold eligibility action")
+            if sub_decision not in (None, "scaffold_eligible"):
+                raise ValueError("invalid scaffold eligibility sub_decision")
+            sub_decision = "scaffold_eligible"
 
         memory_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
@@ -791,6 +812,29 @@ class EpisodicStore:
         results.sort(key=lambda m: m.similarity_score, reverse=True)
         return results[:k]
 
+    def update_scaffold_eligibility(
+        self,
+        memory_id: str,
+        *,
+        scaffold_correct: bool,
+        baseline_correct: bool,
+        scaffold_cost_ratio: float,
+        baseline_cost_ratio: float,
+        learning_rate: float = 0.1,
+    ) -> float:
+        """Apply the composite's signed reward to an eligibility memory's [0, 1] Q."""
+        from src.autopilot_core.scaffold_nothink_composite import scaffold_reward
+
+        memory = self.get_by_id(memory_id)
+        if memory is None or memory.action_type != "scaffold_eligible":
+            raise ValueError("memory is not a scaffold eligibility decision")
+        reward = scaffold_reward(
+            scaffold_correct, baseline_correct, scaffold_cost_ratio, baseline_cost_ratio
+        )
+        if memory.action == "skip_scaffold":
+            reward = -reward
+        return self.update_q_value(memory_id, (reward + 1.0) / 2.0, learning_rate)
+
     def update_q_value(
         self,
         memory_id: str,
@@ -919,9 +963,7 @@ class EpisodicStore:
         """
         role = (assigned_role or "").strip() or None
         sd = (sub_decision or "").strip() or None
-        work_in = {
-            k: v for k, v in (work or {}).items() if v not in (None, "", [], {})
-        }
+        work_in = {k: v for k, v in (work or {}).items() if v not in (None, "", [], {})}
         if role is None and sd is None and not work_in:
             return False
 
@@ -1101,7 +1143,9 @@ class EpisodicStore:
         return row[0] if row else 0
 
     def count_by_combo(
-        self, action: str, task_type: Optional[str] = None,
+        self,
+        action: str,
+        task_type: Optional[str] = None,
     ) -> int:
         """Count memories matching action and optional task_type in context.
 
@@ -1240,10 +1284,7 @@ class EpisodicStore:
                 """,
             ).fetchall()
 
-        return {
-            row[0]: (row[1], row[2], row[3])
-            for row in rows
-        }
+        return {row[0]: (row[1], row[2], row[3]) for row in rows}
 
 
 # Symptom patterns for failure detection (raw strings kept for readability)
@@ -1262,8 +1303,7 @@ _SYMPTOM_PATTERN_STRINGS: Dict[str, str] = {
 
 # Pre-compiled patterns (compiled once at module load, not per call)
 SYMPTOM_PATTERNS: Dict[str, re.Pattern] = {
-    name: re.compile(pattern, re.IGNORECASE)
-    for name, pattern in _SYMPTOM_PATTERN_STRINGS.items()
+    name: re.compile(pattern, re.IGNORECASE) for name, pattern in _SYMPTOM_PATTERN_STRINGS.items()
 }
 
 
@@ -1365,13 +1405,17 @@ class GraphEnhancedStore:
                 try:
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(
-                        self._update_graphs(memory_id, action, action_type, context, outcome, task_type)
+                        self._update_graphs(
+                            memory_id, action, action_type, context, outcome, task_type
+                        )
                     )
                     self._pending_updates.append(task)
                 except RuntimeError:
                     # No running loop - run synchronously in a new loop
                     asyncio.run(
-                        self._update_graphs(memory_id, action, action_type, context, outcome, task_type)
+                        self._update_graphs(
+                            memory_id, action, action_type, context, outcome, task_type
+                        )
                     )
             except Exception as e:
                 logger.warning("Failed to schedule graph updates: %s", e)

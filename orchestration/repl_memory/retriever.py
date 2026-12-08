@@ -147,7 +147,9 @@ class TwoPhaseRetriever:
         with self._state_lock:
             warm_key = self._last_server_slot
             default_prompt_tokens = self._last_prefix_tokens
-        prompt_tokens = int(context.get("prompt_tokens", default_prompt_tokens) or default_prompt_tokens)
+        prompt_tokens = int(
+            context.get("prompt_tokens", default_prompt_tokens) or default_prompt_tokens
+        )
         est = score_server_slot_affinity(
             cand_key,
             warm_key=warm_key,
@@ -248,6 +250,41 @@ class TwoPhaseRetriever:
             candidate_value=candidate_value,
         )
 
+    def retrieve_for_scaffold_eligibility(
+        self,
+        task_ir: Dict[str, Any],
+        task_class: str,
+        difficulty_band: str,
+    ) -> List[RetrievalResult]:
+        """Find semantically similar decisions in the exact eligibility cell."""
+        from src.autopilot_core.scaffold_nothink_composite import DIFFICULTY_BANDS
+
+        if not task_class or difficulty_band not in DIFFICULTY_BANDS:
+            raise ValueError("valid task_class and difficulty_band required")
+        embedding = self.embedder.embed_task_ir(task_ir, side="query")
+        # Fetch the complete index before applying cell filters: unrelated nearest
+        # neighbors must not hide a matching cell or leak their Q into it.
+        candidates = self.store.retrieve_by_similarity(
+            embedding, k=self.store.count(), action_type="scaffold_eligible"
+        )
+        results = []
+        for memory in candidates:
+            if (
+                memory.sub_decision != "scaffold_eligible"
+                or memory.context.get("task_class") != task_class
+                or memory.context.get("difficulty_band") != difficulty_band
+                or memory.similarity_score < self.config.min_similarity
+            ):
+                continue
+            score = (
+                self.config.q_weight * memory.q_value
+                + (1 - self.config.q_weight) * memory.similarity_score
+            )
+            results.append(RetrievalResult(memory, memory.similarity_score, memory.q_value, score))
+        results.sort(key=lambda result: result.combined_score, reverse=True)
+        self._apply_confidence(results)
+        return results[: self.config.top_n]
+
     def retrieve_for_escalation(
         self,
         failure_context: Dict[str, Any],
@@ -341,9 +378,7 @@ class TwoPhaseRetriever:
         # Compute similarities for candidates
         query_norm = embedding / (np.linalg.norm(embedding) + 1e-8)
         results = []
-        pref_perf, pref_cost, pref_active = _routing_preference_weights(
-            routing_preferences
-        )
+        pref_perf, pref_cost, pref_active = _routing_preference_weights(routing_preferences)
         cost_tau = float(getattr(self.config, "cost_tau", 1.0))
 
         for memory in candidates:
@@ -377,10 +412,7 @@ class TwoPhaseRetriever:
                     logger.debug("Candidate scorer failed; using empirical Q", exc_info=True)
 
             # Phase 2: Legacy combined score retained for compatibility.
-            combined = (
-                self.config.q_weight * selection_q
-                + (1 - self.config.q_weight) * similarity
-            )
+            combined = self.config.q_weight * selection_q + (1 - self.config.q_weight) * similarity
             p_warm, warm_cost, cold_cost = self._estimate_cost_components(memory)
             expected_cost = p_warm * warm_cost + (1.0 - p_warm) * cold_cost
             # Selection score is quality-cost objective.
@@ -530,7 +562,8 @@ class TwoPhaseRetriever:
         # NULL update_count/q_value; treat as unobserved rather than crashing
         # the whole routing path (72x 500s on /chat before this guard).
         observed_count = sum(
-            1 for r in results
+            1
+            for r in results
             if (r.memory.update_count or 0) > 0
             or abs((r.memory.q_value if r.memory.q_value is not None else 0.5) - 0.5) > 0.1
         )
@@ -670,9 +703,7 @@ class RuleBasedRouter:
         """
         task_type = task_ir.get("task_type", "chat")
         priority = task_ir.get("priority", "interactive")
-        has_images = any(
-            inp.get("type") == "image" for inp in task_ir.get("inputs", [])
-        )
+        has_images = any(inp.get("type") == "image" for inp in task_ir.get("inputs", []))
 
         # Check routing hints
         for hint in self.routing_hints:
@@ -683,17 +714,13 @@ class RuleBasedRouter:
             else:
                 condition = hint.get("if", "")
                 use = hint.get("use", ["frontdoor"])
-            if self._evaluate_condition(
-                condition, task_type, priority, has_images, task_ir
-            ):
+            if self._evaluate_condition(condition, task_type, priority, has_images, task_ir):
                 return use
 
         # Default routing
         return ["frontdoor"]
 
-    def route_with_mode(
-        self, task_ir: Dict[str, Any]
-    ) -> Tuple[List[str], str]:
+    def route_with_mode(self, task_ir: Dict[str, Any]) -> Tuple[List[str], str]:
         """Route using rule-based hints with mode selection.
 
         Mode is selected based on task characteristics:
@@ -720,17 +747,28 @@ class RuleBasedRouter:
 
         # File operations → REPL
         file_indicators = [
-            "read file", "list files", "explore", "scan",
-            "write to", "save to", "open the file",
+            "read file",
+            "list files",
+            "explore",
+            "scan",
+            "write to",
+            "save to",
+            "open the file",
         ]
         if any(ind in objective for ind in file_indicators):
             return routing, "repl"
 
         # Tool-needing queries → ReAct
         react_indicators = [
-            "search", "look up", "find information",
-            "current date", "current time", "calculate",
-            "search arxiv", "search papers", "wikipedia",
+            "search",
+            "look up",
+            "find information",
+            "current date",
+            "current time",
+            "calculate",
+            "search arxiv",
+            "search papers",
+            "wikipedia",
         ]
         if any(ind in objective for ind in react_indicators):
             return routing, "react"
@@ -799,8 +837,11 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
         # TTL caches for graph lookups (5-20ms -> <1ms for cache hits)
         try:
             from cachetools import TTLCache
+
             self._failure_cache: Optional[TTLCache] = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl)
-            self._confidence_cache: Optional[TTLCache] = TTLCache(maxsize=cache_maxsize, ttl=cache_ttl)
+            self._confidence_cache: Optional[TTLCache] = TTLCache(
+                maxsize=cache_maxsize, ttl=cache_ttl
+            )
         except ImportError:
             # cachetools not installed - fall back to no caching
             self._failure_cache = None
@@ -882,9 +923,7 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
         # Compute similarities for candidates
         query_norm = embedding / (np.linalg.norm(embedding) + 1e-8)
         results = []
-        pref_perf, pref_cost, pref_active = _routing_preference_weights(
-            routing_preferences
-        )
+        pref_perf, pref_cost, pref_active = _routing_preference_weights(routing_preferences)
         cost_tau = float(getattr(self.config, "cost_tau", 1.0))
 
         for memory in candidates:
@@ -901,8 +940,7 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
 
             # Phase 2: Combine similarity and Q-value
             combined = (
-                self.config.q_weight * memory.q_value
-                + (1 - self.config.q_weight) * similarity
+                self.config.q_weight * memory.q_value + (1 - self.config.q_weight) * similarity
             )
 
             # Phase 3: Graph-enhanced scoring (with caching)
@@ -912,9 +950,7 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
             failure_penalty = self._get_failure_penalty(memory.action)
 
             # Get hypothesis confidence with caching
-            hypothesis_confidence = self._get_hypothesis_confidence(
-                memory.action, task_type or ""
-            )
+            hypothesis_confidence = self._get_hypothesis_confidence(memory.action, task_type or "")
 
             # Add warnings for low confidence (not cached - rare case)
             if hypothesis_confidence < 0.2 and self.hypothesis_graph is not None and task_type:
@@ -1062,9 +1098,7 @@ class SkillAugmentedRouter:
         """Delegate to HybridRouter (unchanged interface)."""
         return self.hybrid_router.route(task_ir)
 
-    def route_with_skills(
-        self, task_ir: Dict[str, Any]
-    ) -> Tuple[List[str], str, str, List[str]]:
+    def route_with_skills(self, task_ir: Dict[str, Any]) -> Tuple[List[str], str, str, List[str]]:
         """
         Route with skill context for prompt injection.
 
@@ -1093,9 +1127,7 @@ class SkillAugmentedRouter:
 
         return routing_decision, strategy, skill_context, skill_ids
 
-    def route_with_mode(
-        self, task_ir: Dict[str, Any]
-    ) -> Tuple[List[str], str, str]:
+    def route_with_mode(self, task_ir: Dict[str, Any]) -> Tuple[List[str], str, str]:
         """Delegate to HybridRouter.route_with_mode (unchanged interface)."""
         return self.hybrid_router.route_with_mode(task_ir)
 
