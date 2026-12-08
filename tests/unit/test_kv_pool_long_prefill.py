@@ -213,7 +213,7 @@ class TestLongPrefillRule:
         now = [1000.0]
         pool = SharedKVPoolAdmission(occupancy=lambda u: None, clock=lambda: now[0])
         # A reliable cache estimate leaves 20k uncached in an 80k-token prompt.
-        monkeypatch.setattr(pool, "_credit", lambda *_args: (20_000, {}))
+        monkeypatch.setattr(pool, "_credit", lambda *_args, **_kwargs: (20_000, {}))
         ticket = pool.acquire(URL, 80_000, POOL, timeout_s=0)
         # Existing rate_at scales 1000 t/s at 20k down to 500 t/s at 80k: 40 s, not 20 s.
         now[0] += 39.9

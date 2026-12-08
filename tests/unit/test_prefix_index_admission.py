@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -156,6 +157,65 @@ def test_lpm_pass_happens_and_each_waiter_is_passed_at_most_once(monkeypatch):
     assert pool._lpm_skips[100] == 1
     pool._lpm_score[102] = 3000
     assert pool._admissible(URL, 102, [100, 102], 50, False, 1000, None) == "wait"  # budget spent
+
+
+@pytest.mark.parametrize("source", ["fp_history", "slots_text", "prefix_index"])
+def test_kpf27_branch_b_preserves_the_best_credit_source(monkeypatch, source):
+    monkeypatch.setenv(kpa.KV_POOL_CACHE_CREDIT_MARGIN_ENV, "100")
+    slots = Slots()
+    trunk = _doc("best", 900)
+    prompt = trunk + "new question"
+    _seed_slot(trunk, 2, slots)
+    history_chars = len(prompt) if source == "fp_history" else len(trunk) // 2
+    match = SimpleNamespace(
+        matched_chars=history_chars, tokens_per_char=lambda: 0.25, age_s=0, tokens_since=0,
+    )
+    slot_text = prompt if source == "slots_text" else trunk[:len(trunk) // 2]
+
+    def occupancy(url):
+        occ = slots(url)
+        return replace(occ, slots=tuple(
+            replace(s, prompt_text=slot_text) if s.slot_id == 2 else s for s in occ.slots
+        ))
+
+    pool = SharedKVPoolAdmission(
+        occupancy=occupancy, cross_process=False, cross_process_reserve=False,
+        history=SimpleNamespace(lookup=lambda url, ladder: (match, None)),
+    )
+    ticket = pool.acquire(
+        URL, 20000, 393216, prompt_text=prompt, prefix_key=prompt,
+        prefix_ladder={"chars": len(prompt)}, timeout_s=0,
+    )
+    try:
+        record = pool.admission_record(ticket)
+        assert record["cache_credit_source"] == source
+        assert record["prefix_index"]["match"]["source"] == "slot_idle"
+        assert record["prefix_index"]["fork_credit_tokens"] == 0
+        assert pool.in_flight_tokens(URL) == 20000  # idle reuse only sizes prefill
+        assert record["prefill_tokens_est"] < 300
+    finally:
+        pool.release(URL, ticket)
+
+
+@pytest.mark.parametrize("score,head_want,verdict", [
+    (2047, 900, "wait"), (2048, 900, "lpm"), (4096, 800, "wait"),
+])
+def test_kpf27_branch_b_default_lpm_floor_and_fitting_head(score, head_want, verdict):
+    pool = SharedKVPoolAdmission(
+        occupancy=Slots(), cross_process=False, cross_process_reserve=False,
+    )
+    with pool._cond:
+        pool._inflight[URL] = {99: 200}
+        pool._waiting[100] = (head_want, False)
+        pool._lpm_score.update({100: 0, 101: score})
+        assert pool._admissible(URL, 101, [100, 101], 50, False, 1000, None) == verdict
+        if verdict == "lpm":
+            assert pool._lpm_skips[100] == 1
+            # A second matching arrival cannot repeatedly starve the cold head.
+            pool._lpm_score[102] = score + 1
+            assert pool._admissible(URL, 102, [100, 102], 50, False, 1000, None) == "wait"
+        else:
+            assert pool._lpm_skips == {}
 
 
 #: A P1 server's ``/props.slot_fork`` with the fork on: fork features follow it.
