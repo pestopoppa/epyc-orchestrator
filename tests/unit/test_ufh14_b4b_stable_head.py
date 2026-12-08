@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import time
 
+import httpx
 import pytest
 import yaml
 
 from src import features as features_mod
 from src.backends import prompt_layout
+from src.backends.llama_server import LlamaServerBackend
 from src.backends.prompt_layout import STABLE_HEAD_SPLIT_MARKER as MARKER
 from src.backends.prompt_layout import split_stable_head_messages
 from src.prompt_builders import builder as builder_mod
+from src.model_server import InferenceRequest
+from src.registry_loader import (
+    AccelerationConfig,
+    MemoryConfig,
+    ModelConfig,
+    PerformanceMetrics,
+    RoleConfig,
+)
 
 FLAG = "stable_head_system_message"
 ORDERS = [(False, False), (True, False), (False, True)]  # (prefix_stable_order, prompt_stable_prefix)
@@ -110,3 +122,66 @@ def test_flag_registration():
     assert getattr(features_mod.Features(), FLAG) is False
     path = Path(__file__).resolve().parents[2] / "orchestration" / "runtime_flags.spec.yaml"
     assert yaml.safe_load(path.read_text())["flags"][FLAG] == "baseline"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scenario", ["off", "marked", "unmarked", "explicit"])
+def test_chat_wire_messages(monkeypatch, build, stream, scenario):
+    flags = features_mod.Features(stable_head_system_message=scenario != "off")
+    monkeypatch.setattr(features_mod, "features", lambda: flags)
+    if scenario == "off":
+        def unexpected_split(_prompt):
+            pytest.fail("split must not run when the flag is off")
+
+        monkeypatch.setattr(prompt_layout, "split_stable_head_messages", unexpected_split)
+    role = RoleConfig(
+        name="test_role", tier="C", description="test",
+        model=ModelConfig(name="test", path="test.gguf", quant="Q4", size_gb=1.0),
+        acceleration=AccelerationConfig(type="baseline", temperature=0.0),
+        performance=PerformanceMetrics(baseline_tps=10.0),
+        memory=MemoryConfig(residency="hot"),
+    )
+    backend = LlamaServerBackend(base_url="http://test:8080")
+    captured = []
+
+    def reply(request):
+        captured.append(json.loads(request.content)["messages"])
+        if stream:
+            return httpx.Response(200, text=(
+                'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+                'data: [DONE]\n\n'
+            ))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+        })
+
+    prompts = ([build(on=True), build(on=True, query="Other", turn=2)]
+               if scenario == "marked" else [f"literal{MARKER}text" if scenario in {
+                   "off", "explicit"
+               } else "unmarked prompt"])
+    explicit = [{"role": "user", "content": f"explicit{MARKER}content"}]
+    with httpx.Client(base_url="http://test:8080", transport=httpx.MockTransport(reply)) as client:
+        monkeypatch.setattr(backend, "client", client)
+        for prompt in prompts:
+            request = InferenceRequest(role=role.name, prompt=prompt)
+            if scenario == "explicit":
+                request.chat_payload = {"messages": explicit}
+            if stream:
+                result = backend._infer_stream_text_chat_completions(role, request, None, time.time())
+            else:
+                result = backend._infer_chat_completions(role, request, time.time())
+            assert result.success
+
+    if scenario == "marked":
+        for prompt, messages in zip(prompts, captured):
+            head, tail = prompt.strip().split(MARKER, 1)
+            assert messages == [
+                {"role": "system", "content": head},
+                {"role": "user", "content": tail.lstrip("\n")},
+            ]
+        assert captured[0][0] == captured[1][0]
+        assert captured[0][1] != captured[1][1]
+    elif scenario == "explicit":
+        assert captured == [explicit]
+    else:
+        assert captured == [[{"role": "user", "content": prompts[0]}]]

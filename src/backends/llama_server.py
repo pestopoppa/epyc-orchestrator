@@ -937,6 +937,12 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        from src.features import features
+
+        if chat_payload is None and features().stable_head_system_message:
+            from src.backends.prompt_layout import split_stable_head_messages
+
+            payload["messages"] = split_stable_head_messages(user_content)
 
         try:
             http_start = time.perf_counter()
@@ -1625,7 +1631,7 @@ class LlamaServerBackend(ModelBackend):
         """
         import json as _json
 
-        payload, user_content, _ = build_chat_payload(
+        payload, user_content, chat_payload = build_chat_payload(
             role_config,
             request,
             base_url=self.config.base_url,
@@ -1637,6 +1643,12 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        from src.features import features
+
+        if chat_payload is None and features().stable_head_system_message:
+            from src.backends.prompt_layout import split_stable_head_messages
+
+            payload["messages"] = split_stable_head_messages(user_content)
 
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
