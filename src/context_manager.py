@@ -21,7 +21,10 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.context_compression import BookmarkError, BookmarkKind, BookmarkPointer, BookmarkStore
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,7 @@ class ContextConfig:
     auto_summarize: bool = True  # Auto-summarize large entries
     summary_threshold: int = 5000  # Summarize entries larger than this
     artifact_base_path: Path = field(default_factory=lambda: _ctx_artifacts_path())
+    bookmarking_enabled: bool = False  # Explicit process-local experiment only
 
 
 def _ctx_artifacts_path() -> Path:
@@ -119,6 +123,27 @@ class ContextManager:
         self._entries: dict[str, ContextEntry] = {}
         self._order: list[str] = []  # Insertion order for iteration
         self._total_size: int = 0
+        self.bookmark_store: BookmarkStore | None = None
+        if self.config.bookmarking_enabled:
+            from src.context_compression import BookmarkStore
+
+            self.bookmark_store = BookmarkStore()
+
+    def create_bookmark(
+        self, payload: str | bytes, *, kind: BookmarkKind = "tool_output", summary_line: str = ""
+    ) -> BookmarkPointer:
+        """Explicitly retain an observation without changing set/get or prompts."""
+        if self.bookmark_store is None:
+            raise ContextManagerError("Bookmarking is disabled")
+        return self.bookmark_store.create_bookmark(payload, kind=kind, summary_line=summary_line)
+
+    def restore_bookmark(self, bookmark_id: str) -> bytes | BookmarkError:
+        """Single-call historical recovery; disabled/unknown pointers fail closed."""
+        from src.context_compression import BookmarkError
+
+        if self.bookmark_store is None:
+            return BookmarkError(bookmark_id, "MISSING_POINTER")
+        return self.bookmark_store.restore_bookmark(bookmark_id)
 
     def set(
         self,

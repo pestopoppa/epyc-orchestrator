@@ -25,6 +25,7 @@ Guarded by ``features().context_compression``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -32,8 +33,8 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
 from src.repl_environment.types import TOOL_OUTPUT_END, TOOL_OUTPUT_START
 
@@ -60,6 +61,101 @@ TOOL_OUTPUT_AGE_THRESHOLD = 8
 
 # Chars-per-token rough estimate (for budget calculations without tokenizer)
 CHARS_PER_TOKEN = 4
+
+
+BookmarkKind = Literal["tool_output", "file_read", "trace", "summary"]
+
+
+@dataclass(frozen=True)
+class BookmarkPointer:
+    """An observation identity, never a claim about the current file contents."""
+
+    bookmark_id: str
+    kind: BookmarkKind
+    byte_len: int
+    token_est: int
+    sha256_12: str
+    summary_line: str
+    recoverable: Literal[True] = field(default=True, init=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def placeholder(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
+
+
+@dataclass(frozen=True)
+class BookmarkError:
+    """Fail-closed restoration result; no replacement text is invented."""
+
+    bookmark_id: str
+    code: Literal["MISSING_POINTER", "STALE_DIGEST"]
+
+
+class BookmarkStore:
+    """Explicit, process-local opt-in store; no global store or disk side effects.
+
+    Full SHA-256 is kept privately; the short digest is only a display hint.
+    Instances must be retained for as long as their pointers are advertised.
+    Nothing here automatically rewrites a production prompt.
+    """
+
+    def __init__(self) -> None:
+        self._pointers: dict[str, BookmarkPointer] = {}
+        self._payloads: dict[str, bytes] = {}
+        self._digests: dict[str, str] = {}
+
+    def create_bookmark(
+        self, payload: str | bytes, *, kind: BookmarkKind = "tool_output", summary_line: str = ""
+    ) -> BookmarkPointer:
+        if kind not in ("tool_output", "file_read", "trace", "summary"):
+            raise ValueError(f"Unsupported bookmark kind: {kind}")
+        if not isinstance(payload, (str, bytes)):
+            raise TypeError("Bookmark payload must be str or bytes")
+        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+        digest = hashlib.sha256(raw).hexdigest()
+        # Sequence identity distinguishes observations with identical bytes.
+        bookmark_id = f"bm-{len(self._pointers) + 1:08d}-{digest[:12]}"
+        pointer = BookmarkPointer(
+            bookmark_id,
+            kind,
+            len(raw),
+            (len(raw) + 3) // 4,
+            digest[:12],
+            " ".join(summary_line.split())[:240],
+        )
+        self._pointers[bookmark_id] = pointer
+        self._payloads[bookmark_id] = raw
+        self._digests[bookmark_id] = digest
+        return pointer
+
+    def restore_bookmark(self, bookmark_id: str) -> bytes | BookmarkError:
+        pointer = self._pointers.get(bookmark_id)
+        raw = self._payloads.get(bookmark_id)
+        digest = self._digests.get(bookmark_id)
+        if pointer is None or raw is None or digest is None:
+            return BookmarkError(bookmark_id, "MISSING_POINTER")
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual != digest or actual[:12] != pointer.sha256_12 or len(raw) != pointer.byte_len:
+            return BookmarkError(bookmark_id, "STALE_DIGEST")
+        return raw
+
+
+def create_bookmark(
+    store: BookmarkStore,
+    payload: str | bytes,
+    *,
+    kind: BookmarkKind = "tool_output",
+    summary_line: str = "",
+) -> BookmarkPointer:
+    """Create a pointer only in a caller-supplied store."""
+    return store.create_bookmark(payload, kind=kind, summary_line=summary_line)
+
+
+def restore_bookmark(store: BookmarkStore, bookmark_id: str) -> bytes | BookmarkError:
+    """Restore exact historical bytes in one call, or return a typed error."""
+    return store.restore_bookmark(bookmark_id)
 
 
 # ---------------------------------------------------------------------------
