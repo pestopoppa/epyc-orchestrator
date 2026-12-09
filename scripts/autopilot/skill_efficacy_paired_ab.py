@@ -64,6 +64,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -234,6 +236,178 @@ def evaluate_skill_bank_benchmark(
         "optimizer_vs": comparisons,
         "held_out_item_ids": sorted(held_out),
         "observation_only": True,
+    }
+
+
+def evaluate_partitioned_regression_gate(
+    partitions: dict[str, list[dict[str, Any]]],
+    *,
+    tau: float,
+    tau_grid: list[float],
+) -> dict[str, Any]:
+    """Gate paired replay rows (item_id, original, candidate), with fixed tolerances.
+
+    Scores are booleans; negative delta means candidate accuracy regressed.
+    Supply tau and the audit grid before running the replay.
+    """
+    if (
+        not math.isfinite(tau)
+        or not 0 <= tau <= 1
+        or not tau_grid
+        or any(not math.isfinite(t) or not 0 <= t <= 1 for t in tau_grid)
+    ):
+        raise ValueError("tau and nonempty tau_grid must contain values in [0, 1]")
+    diagnostics: dict[str, Any] = {}
+    failures: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name in ("target", "historical", "cluster_adjacent"):
+        rows = partitions.get(name)
+        if not isinstance(rows, list) or not rows:
+            failures.append(
+                {"partition": name, "reason": "missing or empty partition", "delta": None}
+            )
+            continue
+        ids = [row.get("item_id") if isinstance(row, dict) else None for row in rows]
+        if (
+            any(not isinstance(i, str) or not i.strip() for i in ids)
+            or len(set(ids)) != len(ids)
+            or seen.intersection(ids)
+        ):
+            failures.append(
+                {
+                    "partition": name,
+                    "reason": "invalid, duplicate or overlapping item IDs",
+                    "delta": None,
+                }
+            )
+            continue
+        seen.update(ids)
+        if any(type(row.get(key)) is not bool for row in rows for key in ("original", "candidate")):
+            failures.append({"partition": name, "reason": "invalid paired scores", "delta": None})
+            continue
+        delta = (
+            sum(row["candidate"] for row in rows) - sum(row["original"] for row in rows)
+        ) / len(rows)
+        diagnostics[name] = {"delta": delta, "n": len(rows)}
+        if name != "target" and delta < -tau:
+            failures.append(
+                {"partition": name, "reason": "regression exceeds tolerance", "delta": delta}
+            )
+    structural = any(f["delta"] is None for f in failures)
+    sweep = [
+        {
+            "tau": t,
+            "admitted": not structural
+            and all(
+                diagnostics[name]["delta"] >= -t for name in ("historical", "cluster_adjacent")
+            ),
+        }
+        for t in tau_grid
+    ]
+    admitted = not failures
+    return {
+        "admitted": admitted,
+        "action": "admit_candidate" if admitted else "retain_original",
+        "tau": tau,
+        "partitions": diagnostics,
+        "failures": failures,
+        "tau_sensitivity": sweep,
+    }
+
+
+def lint_injected_skill_doc_tags(doc: str) -> dict[str, Any]:
+    """Check XML-like tags in an injected document, including forbidden controls."""
+    issues: list[dict[str, Any]] = []
+    stack: list[tuple[str, int]] = []
+    tag_pattern = re.compile(r"<(/?)([A-Za-z_][\w:.-]*)([^<>]*?)>")
+    for match in tag_pattern.finditer(doc):
+        closing, name, suffix = match.groups()
+        index = match.start()
+        if name in {"tool_call", "think"} or (closing and name.startswith("call:")):
+            issues.append({"index": index, "tag": match.group(), "reason": "forbidden control tag"})
+        if closing:
+            if suffix.strip() or not stack or stack[-1][0] != name:
+                issues.append(
+                    {"index": index, "tag": match.group(), "reason": "mismatched closing tag"}
+                )
+            else:
+                stack.pop()
+        elif not suffix.rstrip().endswith("/"):
+            stack.append((name, index))
+    for name, index in stack:
+        issues.append({"index": index, "tag": name, "reason": "unclosed tag"})
+    for match in re.finditer(r"</?(?:call:|tool_call\b|think\b)[^<>]*(?:$|(?=<))", doc):
+        issues.append({"index": match.start(), "tag": match.group(), "reason": "malformed tag"})
+    return {"valid": not issues, "issues": issues}
+
+
+def check_backend_error_uniformity(
+    records: list[dict[str, Any]],
+    *,
+    window_size: int = 10,
+    max_rate_spike: float = 0.3,
+    max_arm_disparity: float = 0.2,
+    max_streak: int = 3,
+) -> dict[str, Any]:
+    """Audit ordered records with explicit boolean backend_error and arm fields.
+
+    Windows use zero-based inclusive start and exclusive end indices. Thresholds
+    are absolute error-rate differences and should be fixed before evaluation.
+    """
+    if (
+        type(window_size) is not int
+        or window_size < 1
+        or type(max_streak) is not int
+        or max_streak < 1
+        or not math.isfinite(max_rate_spike)
+        or not math.isfinite(max_arm_disparity)
+        or not 0 <= max_rate_spike <= 1
+        or not 0 <= max_arm_disparity <= 1
+    ):
+        raise ValueError("invalid uniformity thresholds")
+    if not records or any(
+        not isinstance(r, dict)
+        or type(r.get("backend_error")) is not bool
+        or not isinstance(r.get("arm"), str)
+        or not r["arm"].strip()
+        for r in records
+    ):
+        return {
+            "uniform": False,
+            "issues": [{"reason": "missing or invalid records"}],
+            "windows": [],
+        }
+    errors = [r["backend_error"] for r in records]
+    rate = sum(errors) / len(errors)
+    windows: list[dict[str, Any]] = []
+    width = min(window_size, len(records))
+    for start in range(len(records) - width + 1):
+        local = sum(errors[start : start + width]) / width
+        if local - rate > max_rate_spike:
+            windows.append(
+                {"start": start, "end": start + width, "rate": local, "reason": "rate spike"}
+            )
+    start = None
+    for i, error in enumerate(errors + [False]):
+        if error and start is None:
+            start = i
+        elif not error and start is not None:
+            if i - start >= max_streak and rate < 1:
+                windows.append({"start": start, "end": i, "reason": "error streak"})
+            start = None
+    arms: dict[str, list[bool]] = {}
+    for record in records:
+        arms.setdefault(record["arm"], []).append(record["backend_error"])
+    rates = {arm: sum(values) / len(values) for arm, values in arms.items()}
+    issues = []
+    if len(rates) > 1 and max(rates.values()) - min(rates.values()) > max_arm_disparity:
+        issues.append({"reason": "cross-arm error rate disparity", "rates": rates})
+    return {
+        "uniform": not windows and not issues,
+        "baseline_rate": rate,
+        "arm_rates": rates,
+        "windows": windows,
+        "issues": issues,
     }
 
 
@@ -1176,6 +1350,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=f"attempt execution (STILL env-gated by {SKILL_EFFICACY_AB_INFERENCE_ENV}=1; else dry-run)",
     )
+    p.add_argument(
+        "--preflight-json",
+        help="JSON file with partitions, tau, tau_grid, skill_docs and/or error_records",
+    )
     return p
 
 
@@ -1211,13 +1389,39 @@ def _config_from_args(args: argparse.Namespace) -> PairedPlan:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
+        preflight = {}
+        if args.preflight_json:
+            data = json.loads(Path(args.preflight_json).read_text())
+            if "partitions" in data:
+                preflight["regression_gate"] = evaluate_partitioned_regression_gate(
+                    data["partitions"], tau=data["tau"], tau_grid=data["tau_grid"]
+                )
+            if "skill_docs" in data:
+                preflight["skill_docs"] = [
+                    lint_injected_skill_doc_tags(doc) for doc in data["skill_docs"]
+                ]
+            if "error_records" in data:
+                preflight["backend_errors"] = check_backend_error_uniformity(data["error_records"])
+            if not preflight:
+                raise ValueError("preflight input has no recognized checks")
         plan = _config_from_args(args)
-    except ValueError as exc:
+    except (ValueError, KeyError, TypeError, OSError) as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
         return 2
 
+    blocked = (
+        any(not d["valid"] for d in preflight.get("skill_docs", []))
+        or ("backend_errors" in preflight and not preflight["backend_errors"]["uniform"])
+        or ("regression_gate" in preflight and not preflight["regression_gate"]["admitted"])
+    )
+    if blocked:
+        print(json.dumps({"preflight": preflight, "blocked": True}, indent=2))
+        return 2
     if not args.run:
-        print(json.dumps(plan.to_dict(), indent=2, sort_keys=True, default=str))
+        payload = plan.to_dict()
+        if preflight:
+            payload["preflight"] = preflight
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
         return 0
 
     # --run: still env-gated; falls back to dry-run when the flag is unset.
@@ -1226,6 +1430,8 @@ def main(argv: list[str] | None = None) -> int:
         output_path=Path(args.output) if args.output else None,
         attempt_run=True,
     )
+    if preflight:
+        result["preflight"] = preflight
     print(json.dumps(result, indent=2, sort_keys=True, default=str))
     return 0
 
