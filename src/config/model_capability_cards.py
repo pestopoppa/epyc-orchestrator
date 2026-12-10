@@ -46,7 +46,20 @@ class OffloadPoint(StrictModel):
     decode_tps: NonNegative
 
 
+class SamplerDefaults(StrictModel):
+    temperature: NonNegative
+    top_p: Probability
+    top_k: Annotated[int, Field(ge=0)]
+    min_p: Probability
+
+
 class ModelCapability(StrictModel):
+    sampler: SamplerDefaults | None = None
+    sampler_source: NonEmpty | None = None
+    device: NonEmpty | None = None
+    slot_decode_tps: dict[NonEmpty, Annotated[float, Field(gt=0, allow_inf_nan=False)]] = Field(
+        default_factory=dict
+    )
     model_id: NonEmpty
     quant: NonEmpty | None
     family: NonEmpty
@@ -112,3 +125,8 @@ def contention_pair_key(
 ) -> tuple[tuple[str, str], tuple[str, str]]:
     """Canonical, unambiguous pair of model/shape identities."""
     return tuple(sorted(((model_a, shape_a), (model_b, shape_b))))
+
+
+def get_model_sampler(model_id: str) -> SamplerDefaults | None:
+    """Official sampler metadata, or None for cards without published defaults."""
+    return load_model_capability_cards().models[model_id].sampler

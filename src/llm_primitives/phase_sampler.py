@@ -9,6 +9,7 @@ Stdlib only.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -186,3 +187,22 @@ def parse_phase_sampler_telemetry(response: dict[str, Any] | None) -> dict[str, 
     ):
         return None
     return phase
+
+
+def role_reasoning_budget(role: str) -> int | None:
+    """Default-off soft budget; per-role override accepts -1, 0, or positive tokens."""
+    if os.environ.get("ORCHESTRATOR_QWEN4_REASONING_BUDGET") != "1":
+        return None
+    override = os.environ.get(f"ORCHESTRATOR_QWEN4_REASONING_BUDGET_{role.upper()}")
+    if override is not None:
+        try:
+            budget = int(override)
+            if budget >= -1:
+                return budget
+        except ValueError:
+            pass
+    if role.startswith("architect_") or role == "coder_escalation":
+        return 16384
+    if role == "frontdoor" or role == "worker" or role.startswith("worker_"):
+        return 8192
+    return None

@@ -33,6 +33,7 @@ from src.api.routes.chat_pipeline.routing_decision import (
     estimate_routing_cost,
     fence_nonserving_route,
     log_routing_start,
+    resolve_decode_estimate,
     resolve_timeout,
     select_initial_route,
 )
@@ -495,7 +496,12 @@ def _route_request(
     )
 
     # Compute role-specific timeout
-    timeout_s = resolve_timeout(request, routing_decision)
+    decode_estimate = resolve_decode_estimate(request, routing_decision, getattr(state, "registry", None))
+    timeout_s = (
+        resolve_timeout(request, routing_decision, decode_estimate=decode_estimate)
+        if decode_estimate is not None
+        else resolve_timeout(request, routing_decision)
+    )
 
     # Detect tool requirement for forced tool use
     from src.api.routes.chat_routing import detect_tool_requirement

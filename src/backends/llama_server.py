@@ -1474,6 +1474,28 @@ class LlamaServerBackend(ModelBackend):
         request.seed. top_k/top_p/repeat_penalty are pinned to identical values
         on both endpoints unless the request explicitly overrides top_k/top_p.
         """
+        from src.llm_primitives.phase_sampler import (
+            apply_reasoning_budget_payload,
+            role_reasoning_budget,
+        )
+
+        budget = role_reasoning_budget(str(role_config.name))
+        if os.environ.get("ORCHESTRATOR_QWEN4_REASONING_BUDGET") == "1":
+            # Preserve explicit budgets from structured payloads and request fields.
+            for source in (getattr(request, "chat_payload", None), getattr(request, "extra", None)):
+                if isinstance(source, dict):
+                    for key in ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens"):
+                        if source.get(key) is not None:
+                            payload.setdefault(key, source[key])
+            for key in ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens"):
+                value = getattr(request, key, None)
+                if value is not None:
+                    payload.setdefault(key, value)
+            explicit = getattr(request, "thinking_budget", None)
+            payload.update(
+                apply_reasoning_budget_payload(payload, explicit if explicit is not None else budget)
+            )
+
         sampler = resolve_sampler_params(role_config, request)
         if sampler["temperature"] is not None:
             payload["temperature"] = sampler["temperature"]

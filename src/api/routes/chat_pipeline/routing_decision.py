@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -796,6 +797,40 @@ def _derived_prefill_allowance_s(request: ChatRequest, role: str) -> int:
     except Exception:
         log.debug("Derived prefill allowance unavailable for %s", role, exc_info=True)
         return 0
+
+
+def resolve_decode_estimate(
+    request: ChatRequest, routing_decision: list, registry=None
+) -> tuple[int, float] | None:
+    """Opt-in per-slot estimate; never interpret aggregate registry t/s as slot t/s.
+
+    Unknown slot shapes use the slowest measured card rate. Missing metadata uses
+    35 t/s and a 32k output reserve for requests without a positive token limit.
+    """
+    if os.environ.get("ORCHESTRATOR_DECODE_RATE_TIMEOUT") != "1":
+        return None
+    role = str(routing_decision[0]) if routing_decision else "frontdoor"
+    tokens = request.max_tokens
+    slot_tps = 35.0
+    try:
+        from src.config.model_capability_cards import load_model_capability_cards
+
+        cards = load_model_capability_cards()
+        cfg = registry.get_role(role) if registry is not None else None
+        model_id = getattr(getattr(cfg, "model", None), "name", None)
+        card = cards.models.get(model_id) or cards.resolve_role_capability(role)
+        if card.slot_decode_tps:
+            slot_tps = min(card.slot_decode_tps.values())
+        # Only an explicitly per-slot measurement may override the card fallback.
+        measured = getattr(getattr(cfg, "performance", None), "slot_tps", None)
+        if isinstance(measured, (int, float)) and not isinstance(measured, bool):
+            if math.isfinite(measured) and measured > 0:
+                slot_tps = float(measured)
+        if tokens is None or tokens <= 0:
+            tokens = getattr(getattr(cfg, "generation_defaults", None), "n_tokens", None)
+    except (KeyError, OSError, ValueError, AttributeError):
+        log.debug("Decode estimate metadata unavailable for %s", role, exc_info=True)
+    return (tokens if tokens is not None and tokens > 0 else 32768, slot_tps)
 
 
 def derive_decode_timeout_s(
