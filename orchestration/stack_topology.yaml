@@ -95,7 +95,7 @@ numa_config:
   architect_general:
     instances:
       - {cpu_shape: NUMA_FULL, port: 8074}   # 1×96t physical cores, all 4 NUMA nodes
-    mlock: true
+    mlock: false  # 501 GB mlock fails with ENOMEM in the container
     numa_pre_evict_gib: 40   # INF-70/C7 CPU role: force even interleave (see header)
     numactl_policy: interleave=all   # wraps launch with `numactl --interleave=all --`
     # spec_overrides {draft_max: 4, p_split: 0} retired (DRAFT-SEL-2): folded into

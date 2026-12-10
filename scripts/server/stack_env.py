@@ -125,6 +125,14 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
     # MI210 27B on :8083 (now architect_critic) has no block, as it had none while it
     # was architect_general. BINDING follows the PROCESS.
     "architect_general": {
+        "GGML_IQK_MXFP4_ZMM": "1",
+        "GGML_IQK_MXFP4_FUSE_UPGATE": "1",
+        "GGML_FA_MQA512": "1",
+        "GGML_MOE_WSUM_FOLD": "1",
+        "GGML_IQK_SLAB_WEIGHTED_ALL": "1",
+        "GGML_NOHUGEPAGE_PROCESS": "1",
+        "LLAMA_DSV41_FUSED_INDEXER": "1",
+        "LLAMA_DSV41_CAND_COMPACT": "1",
         "LLAMA_DSV41_SPARSE": "1",
         "HIP_VISIBLE_DEVICES": "-1",
         "OMP_NUM_THREADS": "96",

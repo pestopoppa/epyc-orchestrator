@@ -934,6 +934,15 @@ def test_append_runtime_kv_args_emits_declared_kv_unified_both_ways(
     assert cmd == ["-ctk", "q8_0", "-ctv", "q8_0", *expected_tail]
 
 
+def test_frontdoor_compiled_cache_emits_split_kv() -> None:
+    cache = _stack_prior_role("frontdoor")["serving"]["launch"]["runtime"]["cache"]
+    assert cache["kv_unified"] is False
+    cmd: list[str] = []
+    oss._append_runtime_kv_args(cmd, cache)
+    assert "--no-kv-unified" in cmd
+    assert "--kv-unified" not in cmd
+
+
 def test_append_runtime_kv_args_emits_declared_draft_kv_types() -> None:
     cmd: list[str] = []
     oss._append_runtime_kv_args(

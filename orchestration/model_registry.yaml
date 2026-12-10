@@ -2,9 +2,9 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-rollout-2mi210-eir/orchestration/model_registry.yaml
+# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-v12-followup-eir/orchestration/model_registry.yaml
 # canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-rollout-2mi210-orch/orchestration/stack_topology.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-v12-followup-orch/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -13,8 +13,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-10T15:47:13+00:00
-# Cache key:   eebcf9891f6a93cb...
+# Compiled at: 2026-12-10T18:20:53+00:00
+# Cache key:   9f026b7d4fb20c2d...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_1, embedder_2, embedder_3, embedder_4, embedder_5, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -7418,7 +7418,9 @@ server_mode:
     slots: 4
     cache_ram: 32768
     ctx_checkpoints: 32
+    kv_unified: false
     serving_shape:
+      kv_unified: false
       n_ctx: 262144
       slots_by_shape:
         gpu_host_lane: 4
@@ -7830,6 +7832,7 @@ server_mode:
     gpu_device: 1
 roles:
   frontdoor:
+    kv_unified: false
     tier: A
     description: 'v12: always-resident Qwen4 Q8 + MTP on MI210 #0; worker aliases share :8070.'
     agent_file_compression_operating_point: aggressive

@@ -2290,7 +2290,7 @@ def start_server(
         print(f"    PID: {proc.pid}")
         print("    Waiting for health...")
 
-        if wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 180)):
+        if wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300)):
             if not _post_health_affinity_gate(
                 proc.pid, spawn_prefix, f"eval-batch frontdoor :{port}", log_file
             ):
@@ -2750,7 +2750,7 @@ def start_server(
 
     # Wait for health
     print("    Waiting for health...")
-    if wait_for_health(port, timeout=180):
+    if wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300)):
         if not _post_health_affinity_gate(
             proc.pid, spawn_prefix, f"llama-server :{port}", log_file
         ):

@@ -21,6 +21,7 @@ def test_frontdoor_resident_gpu0():
     row = doc["server_mode"]["frontdoor"]
     assert "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf" in row["model_path"]
     assert "/tmp/" not in row["model_path"]
+    assert row["serving_shape"]["kv_unified"] is False
     assert row["device"] == "ROCm0"
     assert row["gpu_device"] == 0
     assert numa.NUMA_CONFIG["frontdoor"]["instances"] == [("40-47,136-143", 8070, 8)]
@@ -73,10 +74,21 @@ def test_cpu_architect_target_only():
     assert numa.NUMA_INSTANCE_SHAPES["architect_general"] == ("NUMA_FULL",)
     cfg = numa.NUMA_CONFIG["architect_general"]
     assert cfg["numactl_policy"] == "interleave=all"
-    assert cfg["mlock"] is True and cfg["numa_pre_evict_gib"] == 40
+    assert cfg["mlock"] is False and cfg["numa_pre_evict_gib"] == 40
     env = build_launch_env("architect_general", {})
     assert env["HIP_VISIBLE_DEVICES"] == "-1"
     assert env["LLAMA_DSV41_SPARSE"] == "1"
+    assert env["GGML_IQK_MXFP4_ZMM"] == "1"
+    assert env["GGML_IQK_MXFP4_FUSE_UPGATE"] == "1"
+    for key in (
+        "GGML_FA_MQA512",
+        "GGML_MOE_WSUM_FOLD",
+        "GGML_IQK_SLAB_WEIGHTED_ALL",
+        "GGML_NOHUGEPAGE_PROCESS",
+        "LLAMA_DSV41_FUSED_INDEXER",
+        "LLAMA_DSV41_CAND_COMPACT",
+    ):
+        assert env[key] == "1"
     assert env["OMP_NUM_THREADS"] == "96"
     topology = yaml.safe_load((ROOT / "orchestration/stack_topology.yaml").read_text())
     assert topology["drafter_selection"]["architect_general"] == "none"
