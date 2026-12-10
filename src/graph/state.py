@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
 
 from src.escalation import ErrorCategory
+from src.graph.prefix_freeze import current_authority_spans
 from src.roles import Role
 
 if TYPE_CHECKING:
@@ -98,6 +99,8 @@ class TaskState:
     task_id: str = ""
     prompt: str = ""
     context: str = ""
+    # Trusted system/developer messages of the request; survive compaction verbatim.
+    authority_spans: list[dict[str, str]] = field(default_factory=current_authority_spans)
     current_role: Role | str = Role.FRONTDOOR
     consecutive_failures: int = 0
     total_repl_failures: int = 0

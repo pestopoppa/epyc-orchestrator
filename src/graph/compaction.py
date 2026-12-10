@@ -12,6 +12,7 @@ from typing import Any
 
 from src.roles import Role
 from src.security.control_tokens import neutralise_control_tokens
+from src.graph.prefix_freeze import defang_authority_markers, render_authority_blocks
 from src.graph.state import TaskState
 from src.graph.turn.blocking import use_inline_calls_in_tests as _use_inline_calls_in_tests
 
@@ -473,6 +474,13 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
         if getattr(flags, "compaction_failed_action_ledger", False) is True:
             # HAR-COMPACT-LEDGER-1: failed actions + pinned pointers survive byte-exact.
             state.context = apply_integrity(old_context, state.context)
+
+        # Only structured request spans are protected; look-alike markers in the
+        # index, tail or ledger are defanged.
+        authority = render_authority_blocks(getattr(state, "authority_spans", None))
+        state.context = defang_authority_markers(state.context)
+        if authority:
+            state.context = f"{authority}\n\n{state.context}"
 
         state.compaction_count += 1
         state.last_compaction_turn = state.turns

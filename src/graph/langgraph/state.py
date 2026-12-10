@@ -125,6 +125,7 @@ class OrchestratorState(TypedDict, total=False):
     task_id: str
     prompt: str
     context: str
+    authority_spans: list[dict[str, str]]
     task_type: str
     task_ir: dict[str, Any]
 

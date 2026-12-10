@@ -61,6 +61,7 @@ from src.api.streaming_bridge import drain_thread_task
 from src.autopilot_core.measurement_guards import inband_error_text
 from src.env_parsing import env_bool
 from src.exceptions import AdmissionDenied, AdmissionDeniedText, ContextOverflowError
+from src.graph.prefix_freeze import AUTHORITY_ROLES, set_request_authority_spans
 from src.proactive_delegation.escalation_override import normalize_escalation_override
 from src.prompt_builders import (
     auto_wrap_final,
@@ -555,8 +556,13 @@ def _context_parts_from_history(
     tool_choice: str | dict[str, Any] | None,
 ) -> list[str]:
     context_parts: list[str] = []
+    # Stable prefix first: the tool catalog follows the leading system/developer
+    # messages and precedes the growing history.
+    catalog_at: int | None = None
     for msg in history_messages:
         role = str(msg.get("role", "user"))
+        if catalog_at is None and role not in AUTHORITY_ROLES:
+            catalog_at = len(context_parts)
         content = str(msg.get("content", ""))
         tool_calls = msg.get("tool_calls")
         if role == "tool":
@@ -576,7 +582,9 @@ def _context_parts_from_history(
 
     native_tools = _format_native_tools_for_repl(tools, tool_choice)
     if native_tools:
-        context_parts.append(native_tools)
+        context_parts.insert(
+            len(context_parts) if catalog_at is None else catalog_at, native_tools
+        )
     return context_parts
 
 
@@ -2431,7 +2439,8 @@ class _V1SessionLifecycle:
                             f"{msg.role.capitalize()}: "
                             + neutralise_control_tokens(msg.text)
                         )
-                    context_parts = recalled_parts + context_parts
+                    # Without history, context_parts holds only the tool catalog (stable prefix).
+                    context_parts = context_parts + recalled_parts
                     context = "\n\n".join(context_parts) if context_parts else None
                     if client_mode:
                         recalled_client_msgs: list[dict[str, Any]] = []
@@ -3336,6 +3345,8 @@ async def openai_chat_completions(
         history_messages,
         session_id=str(request.x_session_id or http_request.headers.get("x-session-id") or "") or None,
     )
+    # From the unfolded request messages: folding must not rewrite authority.
+    set_request_authority_spans([_history_message_dict(m) for m in history_messages])
     context_parts = _context_parts_from_history(
         history_messages_dicts,
         request.tools,
