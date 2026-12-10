@@ -58,6 +58,33 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     # tool-call audit records gain write_outside_root (run_python_code: child audit hook;
     # run_shell: static argv check). No enforcement, no child-env change (SEC-EXEC-7).
     "exec_write_flags": True,
+    # Bucket A1: wired deterministic fixes from the 2026-12-08 flag triage;
+    # operator-authorized 2026-12-10 post-reboot 2x MI210 v12 rollout.
+    "accurate_token_counting": True,
+    "chat_finish_reason": True,
+    "codemode_guards": True,
+    "compaction_failed_action_ledger": True,
+    "delegation_untrusted_data_field": True,
+    "derived_prefill_timeout": True,
+    "empty_output_vacuity_guard": True,
+    "explicit_repl_max_tokens_contract": True,
+    "harness_failure_ratio_guard": True,
+    "patch_pre_gate_dispatch": True,
+    "prefix_len_router": True,
+    "repl_answer_force": True,
+    "repl_explicit_egress_bounds": True,
+    "repl_plan_narration_nudge": True,
+    "repl_syntax_loop_breaker": True,
+    "repl_think_fence_continue": True,
+    # HOLD: test_repl_tool_arg_validation::test_missing_and_extra_arguments_keep_python_errors
+    # fails with validation enabled: peek(1, 2, 3, 4) succeeds instead of raising TypeError.
+    "repl_tool_arg_validation": False,
+    "stream_degeneration_guard": True,
+    "test_result_skip_aware": True,
+    "thinking_budget_headroom": True,
+    "tool_call_arg_leak_guard": True,
+    "tool_call_parse_error_retry": True,
+    "web_fetch_guard": True,
 }
 
 

@@ -34,6 +34,10 @@
 
 version: 1
 
+# Bucket A1 (2026-12-08 triage, operator-authorized 2026-12-10 post-reboot
+# 2x MI210 v12 rollout) follows src/feature_waves.py through baseline.
+# Includes its explicit repl_tool_arg_validation hold for the failing arity test.
+# Bucket B/C posture and existing explicit pins are unchanged.
 flags:
   accurate_token_counting: baseline
   agent_file_injection: baseline
