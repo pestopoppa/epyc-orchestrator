@@ -239,33 +239,32 @@ def evaluate_skill_bank_benchmark(
     }
 
 
-def evaluate_partitioned_regression_gate(
-    partitions: dict[str, list[dict[str, Any]]],
-    *,
-    tau: float,
-    tau_grid: list[float],
-) -> dict[str, Any]:
-    """Gate paired replay rows (item_id, original, candidate), with fixed tolerances.
+_GATE_PARTITIONS = ("target", "historical", "cluster_adjacent")
+_GUARD_PARTITIONS = ("historical", "cluster_adjacent")
+_PROVENANCE_SCOPE = ("device", "workload", "model", "software")
 
-    Scores are booleans; negative delta means candidate accuracy regressed.
-    Supply tau and the audit grid before running the replay.
-    """
-    if (
-        not math.isfinite(tau)
-        or not 0 <= tau <= 1
-        or not tau_grid
-        or any(not math.isfinite(t) or not 0 <= t <= 1 for t in tau_grid)
-    ):
-        raise ValueError("tau and nonempty tau_grid must contain values in [0, 1]")
+
+def _is_number(value: Any, low: float = 0.0, high: float = math.inf) -> bool:
+    """True for a finite non-bool int/float inside [low, high]."""
+    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+
+
+def _failure(partition: str, kind: str, reason: str, delta: float | None = None) -> dict[str, Any]:
+    return {"partition": partition, "class": kind, "reason": reason, "delta": delta}
+
+
+def _score_partitions(
+    partitions: Any,
+) -> tuple[dict[str, Any], dict[str, set[str]], list[dict[str, Any]]]:
+    """Validate paired rows; return per-partition deltas, item IDs and failures."""
     diagnostics: dict[str, Any] = {}
+    item_ids: dict[str, set[str]] = {}
     failures: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for name in ("target", "historical", "cluster_adjacent"):
-        rows = partitions.get(name)
+    for name in _GATE_PARTITIONS:
+        rows = partitions.get(name) if isinstance(partitions, dict) else None
         if not isinstance(rows, list) or not rows:
-            failures.append(
-                {"partition": name, "reason": "missing or empty partition", "delta": None}
-            )
+            failures.append(_failure(name, "integration_failure", "missing or empty partition"))
             continue
         ids = [row.get("item_id") if isinstance(row, dict) else None for row in rows]
         if (
@@ -274,44 +273,261 @@ def evaluate_partitioned_regression_gate(
             or seen.intersection(ids)
         ):
             failures.append(
-                {
-                    "partition": name,
-                    "reason": "invalid, duplicate or overlapping item IDs",
-                    "delta": None,
-                }
+                _failure(name, "integration_failure", "invalid, duplicate or overlapping item IDs")
             )
             continue
         seen.update(ids)
         if any(type(row.get(key)) is not bool for row in rows for key in ("original", "candidate")):
-            failures.append({"partition": name, "reason": "invalid paired scores", "delta": None})
+            failures.append(_failure(name, "integration_failure", "invalid paired scores"))
             continue
         delta = (
             sum(row["candidate"] for row in rows) - sum(row["original"] for row in rows)
         ) / len(rows)
         diagnostics[name] = {"delta": delta, "n": len(rows)}
-        if name != "target" and delta < -tau:
+        item_ids[name] = set(ids)
+    return diagnostics, item_ids, failures
+
+
+def _delta_failures(
+    diagnostics: dict[str, Any], *, tau: float, min_target_delta: float
+) -> list[dict[str, Any]]:
+    failures: list[dict[str, Any]] = []
+    for name, entry in diagnostics.items():
+        delta = entry["delta"]
+        if name != "target":
+            if delta < -tau:
+                failures.append(
+                    _failure(name, "historical_regression", "regression exceeds tolerance", delta)
+                )
+        elif delta < 0:
+            failures.append(_failure(name, "target_regression", "target score regressed", delta))
+        elif delta <= 0 or delta < min_target_delta:
             failures.append(
-                {"partition": name, "reason": "regression exceeds tolerance", "delta": delta}
+                _failure(
+                    name,
+                    "insufficient_target_gain",
+                    "target improvement below predeclared minimum",
+                    delta,
+                )
             )
-    structural = any(f["delta"] is None for f in failures)
-    sweep = [
-        {
-            "tau": t,
-            "admitted": not structural
-            and all(
-                diagnostics[name]["delta"] >= -t for name in ("historical", "cluster_adjacent")
-            ),
-        }
-        for t in tau_grid
-    ]
+    return failures
+
+
+def evaluate_partitioned_regression_gate(
+    partitions: dict[str, list[dict[str, Any]]],
+    *,
+    tau: float,
+    tau_grid: list[float],
+    min_target_delta: float = 0.0,
+    confirmation: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
+    require_confirmation: bool = False,
+    aa_noise_floor: float | None = None,
+    noise_floor_multiplier: float = 1.0,
+    timing: dict[str, float] | None = None,
+    max_slowdown: float = 0.0,
+) -> dict[str, Any]:
+    """Gate paired replay rows (item_id, original, candidate), with fixed tolerances.
+
+    Scores are booleans; negative delta means candidate accuracy regressed.
+    Supply every threshold and the audit grid before running the replay.
+
+    The target delta must always be strictly positive, and at least
+    ``min_target_delta``. ``confirmation`` is an independent back-to-back re-run
+    (partitions over the same item IDs, or a zero-argument hook returning them);
+    when supplied it must pass the same checks, and ``require_confirmation``
+    rejects its absence. With ``aa_noise_floor`` the regression tolerance is
+    ``max(tau, noise_floor_multiplier * aa_noise_floor)``: note that this widens
+    the tolerance, which ``warnings`` reports. ``timing`` optionally rejects a
+    measured slowdown (``reference_s``, ``candidate_s``) beyond ``max_slowdown``.
+    """
+    if (
+        not _is_number(tau, 0, 1)
+        or not tau_grid
+        or any(not _is_number(t, 0, 1) for t in tau_grid)
+    ):
+        raise ValueError("tau and nonempty tau_grid must contain values in [0, 1]")
+    if not _is_number(min_target_delta, 0, 1):
+        raise ValueError("min_target_delta must be in [0, 1]")
+    if aa_noise_floor is not None and not _is_number(aa_noise_floor, 0, 1):
+        raise ValueError("aa_noise_floor must be in [0, 1]")
+    if not _is_number(noise_floor_multiplier) or not _is_number(max_slowdown):
+        raise ValueError("noise_floor_multiplier and max_slowdown must be finite and >= 0")
+    if type(require_confirmation) is not bool:
+        raise ValueError("require_confirmation must be a boolean")
+
+    warnings: list[str] = []
+    noise_tau = 0.0
+    if aa_noise_floor is not None:
+        noise_tau = min(1.0, noise_floor_multiplier * aa_noise_floor)
+        if tau < aa_noise_floor:
+            warnings.append("tau_below_aa_noise_floor")
+    effective_tau = max(tau, noise_tau)
+
+    diagnostics, item_ids, failures = _score_partitions(partitions)
+    failures += _delta_failures(
+        diagnostics, tau=effective_tau, min_target_delta=min_target_delta
+    )
+    if aa_noise_floor is not None and "target" in diagnostics:
+        if 0 < diagnostics["target"]["delta"] <= aa_noise_floor:
+            warnings.append("target_gain_within_aa_noise_floor")
+
+    if timing is not None:
+        reference = timing.get("reference_s") if isinstance(timing, dict) else None
+        candidate = timing.get("candidate_s") if isinstance(timing, dict) else None
+        if not _is_number(reference) or not _is_number(candidate) or not reference or not candidate:
+            failures.append(_failure("timing", "integration_failure", "invalid timing result"))
+        elif math.log(candidate / reference) > math.log1p(max_slowdown):
+            failures.append(_failure("timing", "measured_slowdown", "slowdown exceeds margin"))
+
+    # Re-run only when no tau in the audit could rescue a structural/target failure.
+    confirmable = all(f["class"] == "historical_regression" for f in failures)
+    confirm_diagnostics: dict[str, Any] = {}
+    confirm_failures: list[dict[str, Any]] = []
+    status = "not_run" if confirmation is not None else "not_supplied"
+    if confirmation is not None and confirmable:
+        rerun: Any = confirmation
+        try:
+            if callable(confirmation):
+                rerun = confirmation()
+        except Exception as exc:  # noqa: BLE001 - a broken re-run hook must fail closed
+            rerun = None
+            confirm_failures.append(
+                _failure("confirmation", "integration_failure", f"re-run hook failed: {exc!r}")
+            )
+        if not confirm_failures:
+            confirm_diagnostics, rerun_ids, confirm_failures = _score_partitions(rerun)
+            if not confirm_failures and (
+                rerun is partitions
+                or any(rerun[n] is partitions[n] for n in _GATE_PARTITIONS)
+                or rerun_ids != item_ids
+            ):
+                confirm_failures.append(
+                    _failure(
+                        "confirmation",
+                        "unconfirmed",
+                        "re-run is not independent or covers different item IDs",
+                    )
+                )
+            confirm_failures += _delta_failures(
+                confirm_diagnostics, tau=effective_tau, min_target_delta=min_target_delta
+            )
+        status = "failed" if confirm_failures else "confirmed"
+        failures += [{**f, "stage": "confirmation"} for f in confirm_failures]
+
+    unconfirmed = status != "confirmed" and (require_confirmation or confirmation is not None)
+    if unconfirmed:
+        failures.append(
+            _failure("confirmation", "unconfirmed", "independent confirmation not passed")
+        )
+
+    def admitted_at(t: float) -> bool:
+        tolerance = max(t, noise_tau)
+        # Only historical-regression (and its derived "unconfirmed") depends on tau.
+        if any(f["class"] not in ("historical_regression", "unconfirmed") for f in failures):
+            return False
+        if any(f["class"] == "unconfirmed" and f["reason"].startswith("re-run") for f in failures):
+            return False
+        if (require_confirmation or confirmation is not None) and not confirm_diagnostics:
+            return False
+        return all(
+            run[name]["delta"] >= -tolerance
+            for run in (diagnostics, confirm_diagnostics)
+            if run
+            for name in _GUARD_PARTITIONS
+        )
+
+    sweep = [{"tau": t, "admitted": admitted_at(t)} for t in tau_grid]
     admitted = not failures
+    classes = list(dict.fromkeys(f["class"] for f in failures))
     return {
         "admitted": admitted,
         "action": "admit_candidate" if admitted else "retain_original",
         "tau": tau,
+        "effective_tau": effective_tau,
+        "aa_noise_floor": aa_noise_floor,
+        "min_target_delta": min_target_delta,
         "partitions": diagnostics,
+        "confirmation": {"status": status, "partitions": confirm_diagnostics},
         "failures": failures,
+        "rejection_classes": classes,
+        "warnings": warnings,
         "tau_sensitivity": sweep,
+    }
+
+
+def check_reopen_protect(
+    new_verdict: Callable[[Any], bool],
+    *,
+    reopen: list[dict[str, Any]],
+    protect: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Replay a changed verifier rule over paired Reopen/Protect cases.
+
+    Rows carry ``case_id``, ``case``, boolean ``expected`` (ground truth) and
+    boolean ``prior_verdict`` (the old rule). Reopen rows are known misses the
+    new rule must catch; Protect rows were correct and must stay unchanged.
+    """
+    issues: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name, rows, was_correct in (("reopen", reopen, False), ("protect", protect, True)):
+        if not isinstance(rows, list) or not rows:
+            issues.append({"set": name, "reason": "missing or empty set"})
+            continue
+        for row in rows:
+            case_id = row.get("case_id") if isinstance(row, dict) else None
+            if (
+                not isinstance(case_id, str)
+                or not case_id.strip()
+                or case_id in seen
+                or "case" not in row
+                or type(row.get("expected")) is not bool
+                or type(row.get("prior_verdict")) is not bool
+                or (row["prior_verdict"] == row["expected"]) is not was_correct
+            ):
+                issues.append({"set": name, "case_id": case_id, "reason": "invalid case"})
+                continue
+            seen.add(case_id)
+            try:
+                verdict = new_verdict(row["case"])
+            except Exception as exc:  # noqa: BLE001 - verifier errors fail closed
+                issues.append({"set": name, "case_id": case_id, "reason": f"error: {exc!r}"})
+                continue
+            if type(verdict) is not bool or verdict != row["expected"]:
+                reason = "known miss not caught" if name == "reopen" else "correct verdict changed"
+                issues.append({"set": name, "case_id": case_id, "reason": reason})
+    return {"passed": not issues, "issues": issues}
+
+
+def build_experience_record(
+    gate_result: dict[str, Any],
+    *,
+    device: str,
+    workload: str,
+    model: str,
+    software: str,
+) -> dict[str, Any]:
+    """Build a scoped write-back record for an admitted AND confirmed gate result.
+
+    Raises ``ValueError`` otherwise. The record only orders later search; it
+    never promotes a candidate without a local replay.
+    """
+    scope = {"device": device, "workload": workload, "model": model, "software": software}
+    blank = [k for k in _PROVENANCE_SCOPE if not isinstance(scope[k], str) or not scope[k].strip()]
+    if blank:
+        raise ValueError(f"unscoped experience write-back; missing: {blank}")
+    if (
+        gate_result.get("admitted") is not True
+        or gate_result.get("confirmation", {}).get("status") != "confirmed"
+    ):
+        raise ValueError("unconfirmed or rejected result cannot be written back")
+    return {
+        "scope": scope,
+        "tau": gate_result["tau"],
+        "effective_tau": gate_result["effective_tau"],
+        "aa_noise_floor": gate_result["aa_noise_floor"],
+        "partitions": gate_result["partitions"],
+        "confirmation": gate_result["confirmation"],
+        "requires_local_replay": True,
     }
 
 
@@ -1352,7 +1568,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--preflight-json",
-        help="JSON file with partitions, tau, tau_grid, skill_docs and/or error_records",
+        help="JSON file with partitions, tau, tau_grid (plus optional gate guards), "
+        "skill_docs and/or error_records",
     )
     return p
 
@@ -1393,8 +1610,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.preflight_json:
             data = json.loads(Path(args.preflight_json).read_text())
             if "partitions" in data:
+                optional = (
+                    "min_target_delta",
+                    "confirmation",
+                    "require_confirmation",
+                    "aa_noise_floor",
+                    "noise_floor_multiplier",
+                    "timing",
+                    "max_slowdown",
+                )
                 preflight["regression_gate"] = evaluate_partitioned_regression_gate(
-                    data["partitions"], tau=data["tau"], tau_grid=data["tau_grid"]
+                    data["partitions"],
+                    tau=data["tau"],
+                    tau_grid=data["tau_grid"],
+                    **{key: data[key] for key in optional if key in data},
                 )
             if "skill_docs" in data:
                 preflight["skill_docs"] = [
