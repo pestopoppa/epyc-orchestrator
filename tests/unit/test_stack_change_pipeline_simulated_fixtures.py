@@ -69,9 +69,7 @@ def _restore_evicted_lean_derived_modules():
     names = pipeline._LEAN_DERIVED_MODULES
     saved = {n: sys.modules[n] for n in names if n in sys.modules}
     parent = sys.modules.get("scripts.server")
-    saved_attr = (
-        vars(parent).get("stack_manifest") if parent is not None else None
-    )
+    saved_attr = vars(parent).get("stack_manifest") if parent is not None else None
     yield
     for n in names:
         if n in saved:
@@ -664,6 +662,7 @@ def _config(tmp_path: Path, *, mode: str, roles: set[str]) -> StackChangePipelin
             procedure=procedure,
             schema=schema,
             surface_exceptions=tmp_path / "missing_exceptions.yaml",
+            accepted_gaps=tmp_path / "missing_accepted_gaps.yaml",
             roles=roles,
             allow_known_gaps=True,
             numa_mode="full",
@@ -681,6 +680,7 @@ def _config(tmp_path: Path, *, mode: str, roles: set[str]) -> StackChangePipelin
         procedure=procedure,
         schema=schema,
         surface_exceptions=tmp_path / "missing_exceptions.yaml",
+        accepted_gaps=tmp_path / "missing_accepted_gaps.yaml",
         roles=roles,
         allow_known_gaps=True,
         # NIB2-69: no stack_topology.yaml in the fixture repo, so the evaluated
@@ -933,6 +933,10 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
     from scripts.server import orchestrator_stack as launcher
     from scripts.server import stack_env
 
+    # This fixture intentionally models a CPU recipe, independent of production's GPU frontdoor.
+    monkeypatch.setitem(launcher.NUMA_CONFIG, "frontdoor", {"instances": [("0-95", 8070, 96)]})
+    monkeypatch.setitem(launcher.NUMA_INSTANCE_SHAPES, "frontdoor", ("NUMA_FULL",))
+
     def forbidden(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("fixture must not launch a process or open a socket")
 
@@ -966,26 +970,39 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
     master = tmp_path / "master" / "model_registry.yaml"
     _base_frontdoor_registry(master)
     source = yaml.safe_load(master.read_text(encoding="utf-8"))
-    recipe_a = {"cpu_shape": "NUMA_FULL", "threads": 96,
-                "env": {"GGML_FA_SPLIT_KV": "0"}}
+    recipe_a = {"cpu_shape": "NUMA_FULL", "threads": 96, "env": {"GGML_FA_SPLIT_KV": "0"}}
     source["server_mode"]["frontdoor"]["recipe"] = recipe_a
     _write_yaml(master, source)
-    config = StackChangePipelineConfig(**{
-        **config.__dict__, "research_registry": master,
-        "allow_stale_research_registry": True,  # disposable offline source only
-    })
-    assert all(path.resolve().is_relative_to(tmp_path.resolve()) for path in (
-        master, config.lean_registry, config.descriptors, config.stack_priors,
-        config.operator_summary, config.procedure, config.schema,
-    ))
+    config = StackChangePipelineConfig(
+        **{
+            **config.__dict__,
+            "research_registry": master,
+            "allow_stale_research_registry": True,  # disposable offline source only
+        }
+    )
+    assert all(
+        path.resolve().is_relative_to(tmp_path.resolve())
+        for path in (
+            master,
+            config.lean_registry,
+            config.descriptors,
+            config.stack_priors,
+            config.operator_summary,
+            config.procedure,
+            config.schema,
+        )
+    )
     generated = pipeline._lean_registry_step(config, check=False)
     assert generated.status == "ok", generated.errors
 
     def observe(expected: dict[str, Any]) -> None:
         # Redirect the configuration path only; the real loader opens the generated file.
         with monkeypatch.context() as patch:
-            patch.setattr(src.config, "get_config", lambda: SimpleNamespace(
-                paths=SimpleNamespace(registry_path=config.lean_registry)))
+            patch.setattr(
+                src.config,
+                "get_config",
+                lambda: SimpleNamespace(paths=SimpleNamespace(registry_path=config.lean_registry)),
+            )
             assert stack_env.recipe_for("frontdoor") == expected
             assert stack_env.recipe_env_for("frontdoor") == expected["env"]
             env = stack_env.build_launch_env("frontdoor", {"GGML_AMBIENT_TEST": "1"})
@@ -1000,8 +1017,11 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
     observe(recipe_a)
     lean_a = config.lean_registry.read_bytes()
     # B is a synthetic control, not a proposed or measured production recipe.
-    recipe_b = {"cpu_shape": "NUMA_FULL", "threads": 96,
-                "env": {"GGML_FA_SPLIT_KV": "1", "GGML_W4_CONTROL": "b"}}
+    recipe_b = {
+        "cpu_shape": "NUMA_FULL",
+        "threads": 96,
+        "env": {"GGML_FA_SPLIT_KV": "1", "GGML_W4_CONTROL": "b"},
+    }
     source["server_mode"]["frontdoor"]["recipe"] = recipe_b
     _write_yaml(master, source)
     check = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
@@ -1014,28 +1034,31 @@ def test_simulated_recipe_swap_tracks_compiled_registry_in_process(
     observe(recipe_b)
     # Exercise the real documented precedence with a temporary role override.
     with monkeypatch.context() as patch:
-        patch.setattr(src.config, "get_config", lambda: SimpleNamespace(
-            paths=SimpleNamespace(registry_path=config.lean_registry)))
+        patch.setattr(
+            src.config,
+            "get_config",
+            lambda: SimpleNamespace(paths=SimpleNamespace(registry_path=config.lean_registry)),
+        )
         patch.setitem(stack_env._ROLE_ENV_BLOCKS, "frontdoor", {"GGML_W4_CONTROL": "role"})
         assert stack_env.recipe_env_for("frontdoor")["GGML_W4_CONTROL"] == "b"
         assert stack_env.build_launch_env("frontdoor", {})["GGML_W4_CONTROL"] == "role"
 
-    source["server_mode"]["frontdoor"]["recipe"] = {
-        **recipe_b, "cpu_shape": "W4_UNDEFINED"}
+    source["server_mode"]["frontdoor"]["recipe"] = {**recipe_b, "cpu_shape": "W4_UNDEFINED"}
     _write_yaml(master, source)
     assert pipeline._lean_registry_step(config, check=False).status == "ok"
     with monkeypatch.context() as patch:
-        patch.setattr(src.config, "get_config", lambda: SimpleNamespace(
-            paths=SimpleNamespace(registry_path=config.lean_registry)))
+        patch.setattr(
+            src.config,
+            "get_config",
+            lambda: SimpleNamespace(paths=SimpleNamespace(registry_path=config.lean_registry)),
+        )
         with pytest.raises(ValueError, match="undefined recipe cpu_shape"):
             launcher._resolve_thread_count("frontdoor")
 
 
 def _verify_frontdoor_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
-    assert [model["model_id"] for model in descriptors["models"]] == [
-        "qwen3.6-35b-a3b-q4_k_m"
-    ]
+    assert [model["model_id"] for model in descriptors["models"]] == ["qwen3.6-35b-a3b-q4_k_m"]
     priors = yaml.safe_load(config.stack_priors.read_text(encoding="utf-8"))
     assert set(priors["roles"]) == roles
     for role in roles:
@@ -1082,9 +1105,7 @@ def _verify_frontdoor_swap_consumers(
 
 def _verify_worker_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
-    assert [model["model_id"] for model in descriptors["models"]] == [
-        "gemma4-26b-a4b-q8_0"
-    ]
+    assert [model["model_id"] for model in descriptors["models"]] == ["gemma4-26b-a4b-q8_0"]
     priors = yaml.safe_load(config.stack_priors.read_text(encoding="utf-8"))
     assert set(priors["roles"]) == roles
     for role in roles:
@@ -1184,9 +1205,7 @@ def _verify_vision_swap_consumers(
 
 def _verify_ingest_swap_priors(config: Any, roles: set[str]) -> dict[str, Any]:
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
-    assert [model["model_id"] for model in descriptors["models"]] == [
-        "qwen3-next-80b-a3b-q8_0"
-    ]
+    assert [model["model_id"] for model in descriptors["models"]] == ["qwen3-next-80b-a3b-q8_0"]
     priors = yaml.safe_load(config.stack_priors.read_text(encoding="utf-8"))
     role = priors["roles"]["ingest_long_context"]
     assert set(priors["roles"]) == roles
@@ -1316,7 +1335,10 @@ def test_simulated_swap_updates_generated_consumers_with_approval(
     assert not check_report.ok
     descriptor_step = next(step for step in check_report.steps if step.name == "descriptors")
     assert any("descriptor artifact is stale:" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
+    assert any(
+        "descriptor update would remove existing model_id" in error
+        for error in descriptor_step.errors
+    )
     assert config.descriptors.read_text(encoding="utf-8") == descriptors_before
     assert config.stack_priors.read_text(encoding="utf-8") == priors_before
 
@@ -1376,9 +1398,16 @@ def test_simulated_swap_updates_generated_consumers_with_approval(
     promotion_step = next(step for step in swap_check_report.steps if step.name == "promotion_gate")
     assert promotion_step.status == "ok"
     assert any("promotion gate ok" in detail for detail in promotion_step.details)
-    assert any(step.name == "operator_summary" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "q_scorer_priors" and step.status == "ok" for step in swap_check_report.steps)
-    assert any(step.name == "runtime_attestation" and step.status == "ok" for step in swap_check_report.steps)
+    assert any(
+        step.name == "operator_summary" and step.status == "ok" for step in swap_check_report.steps
+    )
+    assert any(
+        step.name == "q_scorer_priors" and step.status == "ok" for step in swap_check_report.steps
+    )
+    assert any(
+        step.name == "runtime_attestation" and step.status == "ok"
+        for step in swap_check_report.steps
+    )
 
 
 def test_simulated_shared_runtime_aliases_compile_as_one_runtime_descriptor(
@@ -1392,9 +1421,7 @@ def test_simulated_shared_runtime_aliases_compile_as_one_runtime_descriptor(
 
     assert report.ok
     descriptors = yaml.safe_load(config.descriptors.read_text(encoding="utf-8"))
-    assert [model["model_id"] for model in descriptors["models"]] == [
-        "gemma4-26b-a4b-q4_k_m"
-    ]
+    assert [model["model_id"] for model in descriptors["models"]] == ["gemma4-26b-a4b-q4_k_m"]
     model = descriptors["models"][0]
     assert model["role_bindings"]["roles"] == [
         "frontdoor",
@@ -1625,21 +1652,22 @@ def test_simulated_context_kv_and_acceleration_drift_are_rejected(
     # own :8072 runtime; since 860b0b2d worker_general is an alias on :8070 and
     # WP-13 validates the shared process's RUNTIME once, on the host's row, so
     # the spec flag goes on frontdoor — same detector, the row that owns it.
-    assert payload["roles"]["frontdoor"]["serving"]["launch"]["runtime"]["flags"]["spec"][
-        "enabled"
-    ] is True
-    payload["roles"]["frontdoor"]["serving"]["launch"]["runtime"]["flags"]["spec"][
-        "enabled"
-    ] = False
+    assert (
+        payload["roles"]["frontdoor"]["serving"]["launch"]["runtime"]["flags"]["spec"]["enabled"]
+        is True
+    )
+    payload["roles"]["frontdoor"]["serving"]["launch"]["runtime"]["flags"]["spec"]["enabled"] = (
+        False
+    )
     # Context drift stays on the ALIAS: an alias's declared context IS judged
     # against its host's launch context.
     payload["roles"]["worker_general"]["serving"]["effective_context_tokens"] = 8192
     payload["roles"]["architect_general"]["serving"]["launch"]["runtime"]["flags"][
         "override_kv"
     ] = []
-    payload["roles"]["worker_vision"]["serving"]["launch"]["requirements"][
-        "mmproj_path"
-    ] = "/tmp/stale-mmproj.gguf"
+    payload["roles"]["worker_vision"]["serving"]["launch"]["requirements"]["mmproj_path"] = (
+        "/tmp/stale-mmproj.gguf"
+    )
     # Spurious-override detector. This corruption used to be written onto
     # vision_escalation, but the 2026-07-31 unification made that role an alias:
     # WP-13 deliberately validates an alias's RUNTIME once, on its host's row
@@ -1647,9 +1675,9 @@ def test_simulated_context_kv_and_acceleration_drift_are_rejected(
     # runtime corruption written to the alias is no longer observable anywhere.
     # The row that owns the :8086 runtime is worker_vision, so the fabricated
     # override goes there — same detector, correct row.
-    payload["roles"]["worker_vision"]["serving"]["launch"]["runtime"]["flags"][
-        "override_kv"
-    ] = ["stale.vision_override=int:1"]
+    payload["roles"]["worker_vision"]["serving"]["launch"]["runtime"]["flags"]["override_kv"] = [
+        "stale.vision_override=int:1"
+    ]
     _write_yaml(config.stack_priors, payload)
 
     check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})

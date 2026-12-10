@@ -46,12 +46,16 @@ from scripts.server.stack_env import _CANONICAL_OMP_ENV, _LLVM20_LIBDIR, _role_e
 
 @dataclass
 class EnvAttestation:
-    compared: list[str] = field(default_factory=list)      # "name:port pid N (k keys)"
+    compared: list[str] = field(default_factory=list)  # "name:port pid N (k keys)"
     not_attested: list[str] = field(default_factory=list)  # no declared env contract
-    errors: list[str] = field(default_factory=list)        # declared key missing/different, or unreadable
-    expected: list[str] = field(default_factory=list)      # deviations covered by a live override record
-    override_record: dict | None = None                    # the embedder env override record read, if any
-    diag_records: list[dict] = field(default_factory=list)  # per-component diagnostic override records
+    errors: list[str] = field(default_factory=list)  # declared key missing/different, or unreadable
+    expected: list[str] = field(
+        default_factory=list
+    )  # deviations covered by a live override record
+    override_record: dict | None = None  # the embedder env override record read, if any
+    diag_records: list[dict] = field(
+        default_factory=list
+    )  # per-component diagnostic override records
 
     @property
     def verdict(self) -> str:
@@ -62,12 +66,16 @@ class EnvAttestation:
 
 def read_environ(pid: int) -> dict[str, str]:
     raw = Path(f"/proc/{pid}/environ").read_bytes()
-    return dict(item.decode(errors="replace").split("=", 1) for item in raw.split(b"\0") if b"=" in item)
+    return dict(
+        item.decode(errors="replace").split("=", 1) for item in raw.split(b"\0") if b"=" in item
+    )
 
 
 def _cmdline(pid: int) -> str:
     try:
-        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        return (
+            Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        )
     except OSError:
         return ""
 
@@ -76,7 +84,9 @@ def _alive(pid: int) -> bool:
     return pid > 0 and Path(f"/proc/{pid}").exists()
 
 
-def declared_env_for(name: str, role: str, cmdline: str, aux_services: dict) -> tuple[dict[str, str], bool] | None:
+def declared_env_for(
+    name: str, role: str, cmdline: str, aux_services: dict
+) -> tuple[dict[str, str], bool] | None:
     """(declared env, is_llama_server) for one managed process, or None when nothing is declared."""
     if name in aux_services or role in aux_services:
         spec = aux_services.get(name) or aux_services.get(role)
@@ -84,6 +94,11 @@ def declared_env_for(name: str, role: str, cmdline: str, aux_services: dict) -> 
     if "llama-server" in cmdline:
         declared = dict(_CANONICAL_OMP_ENV)
         declared.update(_role_env_overrides(role))
+        from scripts.server.stack_numa import gpu_device_for_role
+
+        device = gpu_device_for_role(role)
+        if device is not None:
+            declared["HIP_VISIBLE_DEVICES"] = str(device)
         return declared, True
     return None
 
@@ -109,13 +124,21 @@ def _diag_expiry_note(records: list[dict], *, pid: int, key: str, got: str | Non
 
     for rec in records:
         if is_expired(rec) and names_pid(rec, pid) and (rec.get("env") or {}).get(key) == got:
-            return (f" -- override record {rec.get('experiment_id')!r} ({rec.get('component')}) EXPIRED at "
-                    f"{rec.get('expires_at')}: restore with `{rec.get('restore')}`")
+            return (
+                f" -- override record {rec.get('experiment_id')!r} ({rec.get('component')}) EXPIRED at "
+                f"{rec.get('expires_at')}: restore with `{rec.get('restore')}`"
+            )
     return ""
 
 
-def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
-           override_record=_READ_OVERRIDE, diag_records=_READ_OVERRIDE) -> EnvAttestation:
+def attest(
+    state: dict,
+    *,
+    aux_services: dict | None = None,
+    pids_on_port=None,
+    override_record=_READ_OVERRIDE,
+    diag_records=_READ_OVERRIDE,
+) -> EnvAttestation:
     """Compare every live managed process's environ with the env the stack declares for it.
 
     `state` maps name -> ProcessInfo-like (role, pid, port). Several names share one process
@@ -130,14 +153,18 @@ def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
         try:
             override_record = _read_override_record()
         except Exception as exc:  # noqa: BLE001 — an unreadable record covers nothing, loudly
-            out.errors.append(f"embedder env override record unreadable ({exc}); no deviation is expected")
+            out.errors.append(
+                f"embedder env override record unreadable ({exc}); no deviation is expected"
+            )
             override_record = None
     out.override_record = override_record
     if diag_records is _READ_OVERRIDE:
         try:
             diag_records = _read_diag_records()
         except Exception as exc:  # noqa: BLE001 — an unreadable record covers nothing, loudly
-            out.errors.append(f"diagnostic env override records unreadable ({exc}); no deviation is expected")
+            out.errors.append(
+                f"diagnostic env override records unreadable ({exc}); no deviation is expected"
+            )
             diag_records = []
     diag_records = list(diag_records or [])
     out.diag_records = diag_records
@@ -146,6 +173,7 @@ def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
 
     def _diag_cover(pid: int, key: str, got: str | None) -> dict | None:
         return next((r for r in diag_records if covers(r, pid=pid, key=key, live_value=got)), None)
+
     by_pid: dict[int, tuple[str, object]] = {}
     for name, info in sorted(state.items()):
         pid = int(getattr(info, "pid", -1))
@@ -172,28 +200,38 @@ def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
         try:
             live = read_environ(pid)
         except OSError as exc:
-            out.errors.append(f"{tag}: cannot read /proc/{pid}/environ ({exc.__class__.__name__}); could not check")
+            out.errors.append(
+                f"{tag}: cannot read /proc/{pid}/environ ({exc.__class__.__name__}); could not check"
+            )
             continue
         for key, want in sorted(declared.items()):
             got = live.get(key)
             if got != want:
-                drift = (f"{tag} ({role}): declared {key}={want!r} but live has "
-                         + ("it MISSING" if got is None else f"{key}={got!r}"))
+                drift = f"{tag} ({role}): declared {key}={want!r} but live has " + (
+                    "it MISSING" if got is None else f"{key}={got!r}"
+                )
                 if covers(override_record, pid=pid, key=key, live_value=got):
                     out.expected.append(
                         f"{drift} -- EXPECTED under experiment "
-                        f"{override_record.get('experiment_id')!r} (expires {override_record.get('expires_at')})")
+                        f"{override_record.get('experiment_id')!r} (expires {override_record.get('expires_at')})"
+                    )
                     continue
                 diag = _diag_cover(pid, key, got)
                 if diag is not None:
                     out.expected.append(
                         f"{drift} -- EXPECTED (declared, time-bound) under experiment "
-                        f"{diag.get('experiment_id')!r} on {diag.get('component')} (expires {diag.get('expires_at')})")
+                        f"{diag.get('experiment_id')!r} on {diag.get('component')} (expires {diag.get('expires_at')})"
+                    )
                     continue
-                if override_record and is_expired(override_record) and \
-                        (override_record.get("env") or {}).get(key) == got:
-                    drift += (f" -- override record {override_record.get('experiment_id')!r} EXPIRED at "
-                              f"{override_record.get('expires_at')}: restore with `reload embedders`")
+                if (
+                    override_record
+                    and is_expired(override_record)
+                    and (override_record.get("env") or {}).get(key) == got
+                ):
+                    drift += (
+                        f" -- override record {override_record.get('experiment_id')!r} EXPIRED at "
+                        f"{override_record.get('expires_at')}: restore with `reload embedders`"
+                    )
                 else:
                     drift += _diag_expiry_note(diag_records, pid=pid, key=key, got=got)
                 out.errors.append(drift)
@@ -203,20 +241,29 @@ def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
             if got is None:
                 continue
             if covers(override_record, pid=pid, key=key, live_value=got):
-                out.expected.append(f"{tag} ({role}): undeclared {key}={got!r} -- EXPECTED under "
-                                    f"experiment {override_record.get('experiment_id')!r}")
+                out.expected.append(
+                    f"{tag} ({role}): undeclared {key}={got!r} -- EXPECTED under "
+                    f"experiment {override_record.get('experiment_id')!r}"
+                )
                 continue
-            failure = (f"{tag} ({role}): undeclared {key}={got!r} is live without a valid covering "
-                       "override record")
-            if (override_record
-                    and (override_record.get("env") or {}).get(key) == got):
+            failure = (
+                f"{tag} ({role}): undeclared {key}={got!r} is live without a valid covering "
+                "override record"
+            )
+            if override_record and (override_record.get("env") or {}).get(key) == got:
                 if is_expired(override_record):
-                    failure += (f" -- override record {override_record.get('experiment_id')!r} EXPIRED at "
-                                f"{override_record.get('expires_at')}: restore with `reload embedders`")
+                    failure += (
+                        f" -- override record {override_record.get('experiment_id')!r} EXPIRED at "
+                        f"{override_record.get('expires_at')}: restore with `reload embedders`"
+                    )
                 else:
-                    recorded_pids = sorted({int(value) for value in (override_record.get("pids") or {}).values()})
-                    failure += (f" -- override record {override_record.get('experiment_id')!r} does not cover "
-                                f"pid {pid} (recorded pids: {recorded_pids}); restore with `reload embedders`")
+                    recorded_pids = sorted(
+                        {int(value) for value in (override_record.get("pids") or {}).values()}
+                    )
+                    failure += (
+                        f" -- override record {override_record.get('experiment_id')!r} does not cover "
+                        f"pid {pid} (recorded pids: {recorded_pids}); restore with `reload embedders`"
+                    )
             out.errors.append(failure)
         if is_llama:
             # Diagnostic keys are never declared: any one live on a llama-server must be explained
@@ -230,16 +277,20 @@ def attest(state: dict, *, aux_services: dict | None = None, pids_on_port=None,
                     out.expected.append(
                         f"{tag} ({role}): undeclared diagnostic {key}={got!r} -- EXPECTED (declared, "
                         f"time-bound) under experiment {diag.get('experiment_id')!r} on "
-                        f"{diag.get('component')} (expires {diag.get('expires_at')})")
+                        f"{diag.get('component')} (expires {diag.get('expires_at')})"
+                    )
                     continue
                 out.errors.append(
                     f"{tag} ({role}): undeclared diagnostic {key}={got!r} is live with no covering "
-                    "override record" + _diag_expiry_note(diag_records, pid=pid, key=key, got=got))
+                    "override record" + _diag_expiry_note(diag_records, pid=pid, key=key, got=got)
+                )
         n = len(declared)
         if is_llama:
             n += 1
             if _LLVM20_LIBDIR not in live.get("LD_LIBRARY_PATH", "").split(os.pathsep):
-                out.errors.append(f"{tag} ({role}): LD_LIBRARY_PATH lacks the declared {_LLVM20_LIBDIR}")
+                out.errors.append(
+                    f"{tag} ({role}): LD_LIBRARY_PATH lacks the declared {_LLVM20_LIBDIR}"
+                )
         out.compared.append(f"{tag} ({role}, {n} declared keys)")
     return out
 
@@ -250,11 +301,16 @@ def main(argv: list[str] | None = None) -> int:
     from scripts.server.stack_state import load_state_file
 
     ap = argparse.ArgumentParser(description="Declared-vs-live launch env attestation (read-only).")
-    ap.add_argument("--state-file", type=Path, default=None,
-                    help="orchestrator_state.json (default: this tree's logs/orchestrator_state.json)")
+    ap.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="orchestrator_state.json (default: this tree's logs/orchestrator_state.json)",
+    )
     args = ap.parse_args(argv)
     if args.state_file is None:
         from scripts.server.orchestrator_stack import STATE_FILE
+
         args.state_file = STATE_FILE
     from scripts.server.orchestrator_stack import _pids_on_port
 
@@ -269,14 +325,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  ERROR         {line}")
     if result.override_record is not None:
         rec = result.override_record
-        print(f"  override-record experiment={rec.get('experiment_id')!r} env={rec.get('env')} "
-              f"expires_at={rec.get('expires_at')}")
+        print(
+            f"  override-record experiment={rec.get('experiment_id')!r} env={rec.get('env')} "
+            f"expires_at={rec.get('expires_at')}"
+        )
     for rec in result.diag_records:
-        print(f"  diag-override-record component={rec.get('component')!r} experiment={rec.get('experiment_id')!r} "
-              f"env={rec.get('env')} expires_at={rec.get('expires_at')}")
-    print(f"declared_env_attestation: {result.verdict} "
-          f"({len(result.compared)} compared, {len(result.not_attested)} not attested, {len(result.errors)} errors, "
-          f"{len(result.expected)} expected deviations)")
+        print(
+            f"  diag-override-record component={rec.get('component')!r} experiment={rec.get('experiment_id')!r} "
+            f"env={rec.get('env')} expires_at={rec.get('expires_at')}"
+        )
+    print(
+        f"declared_env_attestation: {result.verdict} "
+        f"({len(result.compared)} compared, {len(result.not_attested)} not attested, {len(result.errors)} errors, "
+        f"{len(result.expected)} expected deviations)"
+    )
     return {"ok": 0, "failed": 1}.get(result.verdict, 2)
 
 

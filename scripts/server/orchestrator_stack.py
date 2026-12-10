@@ -172,6 +172,7 @@ from scripts.server.stack_numa import (
     MLOCK_ROLES,
     NUMA_CONFIG,
     NUMA_INSTANCE_SHAPES,
+    localize_gpu_devices,
     _CPU_SHAPES,
     _numa_prefix,
 )
@@ -207,6 +208,7 @@ _WORKER_GENERAL_DEGRADED_FALLBACK = {
     "kv_type_v": "q8_0",
     "context_tokens": 16384,
 }
+
 
 def _kernel_server_binary(backend: str) -> Path:
     """Resolve a production server binary by BACKEND, or RAISE.
@@ -275,9 +277,8 @@ def _append_device_args(cmd: list[str], flags: dict[str, Any] | None = None) -> 
 
     if not _has_any_flag(cmd, _CPU_ONLY_DEVICE_FLAGS):
         cmd.extend(["--device", declared or "none"])
-    if (
-        ("--spec-type" in cmd or "-md" in cmd)
-        and not _has_any_flag(cmd, _CPU_ONLY_DRAFT_DEVICE_FLAGS)
+    if ("--spec-type" in cmd or "-md" in cmd) and not _has_any_flag(
+        cmd, _CPU_ONLY_DRAFT_DEVICE_FLAGS
     ):
         cmd.extend(["--device-draft", declared_draft or declared or "none"])
 
@@ -962,7 +963,11 @@ def _build_vision_command(port: int, vision_type: str | None, numa_instance: int
                 str(port),
                 "-np",
                 _resolve_parallel_slots(
-                    cache, role_name, port, numa_instance, "vision",
+                    cache,
+                    role_name,
+                    port,
+                    numa_instance,
+                    "vision",
                     vision_type="escalation",
                 ),
                 "-c",
@@ -1167,9 +1172,7 @@ def _build_worker_general_command(
             "draft_max",
             _WORKER_GENERAL_DEGRADED_FALLBACK["draft_max"],
         ),
-        draft_min=_runtime_nonnegative_int(spec, "draft_min", "")
-        if "draft_min" in spec
-        else None,
+        draft_min=_runtime_nonnegative_int(spec, "draft_min", "") if "draft_min" in spec else None,
         draft_p_min=_runtime_number_string(
             spec,
             "draft_p_min",
@@ -1232,8 +1235,12 @@ def _build_worker_general_command(
             # reintroduce a literal here.
             "-np",
             _resolve_parallel_slots(
-                cache, "worker_general", port, numa_instance,
-                "worker_pool", worker_type="explore",
+                cache,
+                "worker_general",
+                port,
+                numa_instance,
+                "worker_pool",
+                worker_type="explore",
             ),
             "-c",
             _runtime_positive_int(
@@ -1311,9 +1318,7 @@ def _build_eval_batch_frontdoor_command(port: int, numa_instance: int = 0) -> li
     # -b either, so the same n_batch=2048 default clamp applies to its -ub as
     # to the main role builder's. The degraded-fallback literal below tracks
     # DEFAULT_UBATCH_TOKENS (now the clamp value) rather than a stale 8192.
-    eval_batch_frontdoor_ubatch = _runtime_positive_int(
-        cache, "ubatch", DEFAULT_UBATCH_TOKENS
-    )
+    eval_batch_frontdoor_ubatch = _runtime_positive_int(cache, "ubatch", DEFAULT_UBATCH_TOKENS)
     _warn_if_ubatch_exceeds_batch("eval_batch_frontdoor", eval_batch_frontdoor_ubatch)
     cmd = [
         binary,
@@ -1352,12 +1357,14 @@ def _build_eval_batch_frontdoor_command(port: int, numa_instance: int = 0) -> li
         cmd.extend(["--flash-attn", "on"])
     if flags.get("jinja", True) is True:
         cmd.append("--jinja")
-    if cache.get("mlock", True) is True:
+    if NUMA_CONFIG["eval_batch_frontdoor"].get("mlock", False) is True:
         cmd.append("--mlock")
     if cache.get("no_mmap", False) is True:
         cmd.append("--no-mmap")
-    _append_runtime_serving_flags(cmd, flags)
-    _append_runtime_spec_args(cmd, runtime, model_path)
+    # This explicit CPU eval lane borrows the model, not the resident GPU slot.
+    eval_flags = {**flags, "device": "none", "device_draft": "none", "ngl": 0}
+    _append_runtime_serving_flags(cmd, eval_flags)
+    cmd.extend(["--device", "none"])
     reasoning = flags.get("reasoning")
     if isinstance(reasoning, str) and reasoning:
         cmd.extend(["--reasoning", reasoning])
@@ -1412,9 +1419,7 @@ def _build_gpu_shadow_lane_command(port: int, numa_instance: int = 0) -> list[st
         "-np",
         _runtime_positive_int(cache, "slots", GPU_SHADOW_LANE_FALLBACK_SLOTS),
         "-c",
-        _runtime_positive_int(
-            cache, "context_tokens", GPU_SHADOW_LANE_FALLBACK_CONTEXT_TOKENS
-        ),
+        _runtime_positive_int(cache, "context_tokens", GPU_SHADOW_LANE_FALLBACK_CONTEXT_TOKENS),
         "-t",
         _resolve_thread_count("gpu_shadow_lane", numa_instance),
         "-tb",
@@ -1493,10 +1498,16 @@ def _resolve_thread_count(role_name: str, numa_instance: int = 0) -> str:
             raise ValueError(f"{role_name}: recipe threads disagree with cpu_shape {shape!r}")
         cfg = NUMA_CONFIG.get(role_name)
         shapes = NUMA_INSTANCE_SHAPES.get(role_name, [])
-        if (not cfg or not 0 <= numa_instance < len(cfg["instances"])
-                or numa_instance >= len(shapes) or shapes[numa_instance] != shape
-                or cfg["instances"][numa_instance][0] != cpus):
-            raise ValueError(f"{role_name}: recipe cpu_shape disagrees with instance {numa_instance}")
+        if (
+            not cfg
+            or not 0 <= numa_instance < len(cfg["instances"])
+            or numa_instance >= len(shapes)
+            or shapes[numa_instance] != shape
+            or cfg["instances"][numa_instance][0] != cpus
+        ):
+            raise ValueError(
+                f"{role_name}: recipe cpu_shape disagrees with instance {numa_instance}"
+            )
         return str(threads)
     numa_cfg = NUMA_CONFIG.get(role_name)
     if numa_cfg and numa_cfg["instances"]:
@@ -1858,12 +1869,13 @@ def build_server_command(
         if prepare_runtime_dirs:
             cmd = _build_role_command(role_config, port, numa_instance)
         else:
-            cmd = _build_role_command(
-                role_config, port, numa_instance, prepare_runtime_dirs=False)
+            cmd = _build_role_command(role_config, port, numa_instance, prepare_runtime_dirs=False)
     # Pass the role's DECLARED device down. Every builder above is covered, not just
     # the two that emit `--device` themselves — a declaration must not depend on
     # which launch shape a role happens to use.
     prior_flags = _runtime_flags(_stack_prior_launch(prior_role)[1]) if prior_role else None
+    if eval_batch_frontdoor_mode:
+        prior_flags = {**(prior_flags or {}), "device": "none", "device_draft": "none"}
     _append_device_args(cmd, prior_flags)
     _append_gpu_verbosity_args(cmd, prior_flags)
     # MMID-UB-CEIL-1: refuse a GPU launch whose effective ubatch would abort mul_mat_id.
@@ -1891,7 +1903,9 @@ def _truthy_env(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def verify_launch_witness_logs(role: str, log_file: Path | str, *, enforce: bool | None = None) -> dict[str, Any] | None:
+def verify_launch_witness_logs(
+    role: str, log_file: Path | str, *, enforce: bool | None = None
+) -> dict[str, Any] | None:
     """Post-launch hook: scan the server startup log for required/forbidden witness lines.
 
     Delegates to ``verify_post_launch_health``. ``enforce`` defaults to
@@ -1915,7 +1929,14 @@ def verify_launch_witness_logs(role: str, log_file: Path | str, *, enforce: bool
     return result
 
 
-def maybe_wrap_region_lock(cmd: list[str], *, surface: str | None, numa_binding: str = "", threads: int | None = None, role: str | None = None) -> list[str]:
+def maybe_wrap_region_lock(
+    cmd: list[str],
+    *,
+    surface: str | None,
+    numa_binding: str = "",
+    threads: int | None = None,
+    role: str | None = None,
+) -> list[str]:
     """Wrap ``cmd`` in the static 4-slot region-lock when ``EPYC_USE_REGION_LOCK=1``; else return it unchanged."""
     from src.runtime import serving_profile_guard as _guard
 
@@ -1935,7 +1956,10 @@ def _verify_artifact_integrity(
     Under pytest the check is skipped unless ``ARTIFACT_INTEGRITY_ENFORCE_IN_TESTS=1``, so unit tests that
     build commands for fixture roles never hash or stat live weights.
     """
-    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("ARTIFACT_INTEGRITY_ENFORCE_IN_TESTS") != "1":
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("ARTIFACT_INTEGRITY_ENFORCE_IN_TESTS") != "1"
+    ):
         return []
     from src.registry import artifact_integrity as _ai
 
@@ -1954,6 +1978,7 @@ def _refuse_on_artifact_integrity_error(fn):
     The raise happens inside ``build_server_command``, always before ``subprocess.Popen``; this wrapper
     only converts it into the same "role did not start" result every other refusal returns, and records it.
     """
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         from src.registry.artifact_integrity import ArtifactIntegrityError
@@ -1966,10 +1991,17 @@ def _refuse_on_artifact_integrity_error(fn):
             try:
                 LOG_DIR.mkdir(parents=True, exist_ok=True)
                 with open(LOG_DIR / "artifact_integrity_refusals.jsonl", "a") as fh:
-                    fh.write(json.dumps({
-                        "ts": datetime.now().isoformat(), "kind": type(exc).__name__,
-                        "roles": list(roles or []), "error": str(exc),
-                    }) + "\n")
+                    fh.write(
+                        json.dumps(
+                            {
+                                "ts": datetime.now().isoformat(),
+                                "kind": type(exc).__name__,
+                                "roles": list(roles or []),
+                                "error": str(exc),
+                            }
+                        )
+                        + "\n"
+                    )
             except OSError:
                 pass
             return None
@@ -2043,8 +2075,10 @@ def thinkprm_eval_config(*, log_path: Path, generation_drained: bool = False):
     cpu_store = paths.llm_root / "kernels/production/cpu"
     return ProcessVerifierConfig(
         model=paths.models_dir / "ThinkPRM-1.5B" / "ThinkPRM-1.5B-Q4_K_M.gguf",
-        server=cpu_store / "llama-server", library_dir=cpu_store,
-        log_path=log_path, generation_drained=generation_drained,
+        server=cpu_store / "llama-server",
+        library_dir=cpu_store,
+        log_path=log_path,
+        generation_drained=generation_drained,
     )
 
 
@@ -2162,8 +2196,10 @@ def start_server(
         raise ValueError("env_override is only honoured for embedders (embedding_mode=True)")
     if diag_env_override:
         if embedding_mode:
-            raise ValueError("diag_env_override is not honoured for embedders "
-                             "(they take the OpenMP env_override)")
+            raise ValueError(
+                "diag_env_override is not honoured for embedders "
+                "(they take the OpenMP env_override)"
+            )
         from scripts.server.env_override import LLAMA_SERVER, validate_env
 
         diag_env_override = validate_env(diag_env_override, LLAMA_SERVER)
@@ -2226,14 +2262,19 @@ def start_server(
 
         _rotate_log_before_launch(log_file)
         with open(log_file, "a") as log:
-            env = build_launch_env(source_role, os.environ.copy())
+            env = build_launch_env(primary_role, os.environ.copy())
             # No binary override on this branch either; strip ambient GGML_* like every
             # other branch (2026-09-26).
-            _strip_ambient_ggml(env, {**recipe_env_for(source_role), **_role_env_overrides(source_role)}, label="eval_batch")
+            _strip_ambient_ggml(
+                env,
+                {**recipe_env_for(source_role), **_role_env_overrides(source_role)},
+                label="eval_batch",
+            )
             _apply_diag_env_override(env, diag_env_override)
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
             apply_pinned_launch_env(env, spawn_prefix)
+            cmd = localize_gpu_devices(cmd, source_role if gpu_shadow_lane_mode else roles[0])
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
@@ -2317,6 +2358,7 @@ def start_server(
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
             apply_pinned_launch_env(env, spawn_prefix)
+            cmd = localize_gpu_devices(cmd, source_role if gpu_shadow_lane_mode else roles[0])
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
@@ -2401,6 +2443,7 @@ def start_server(
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
             apply_pinned_launch_env(env, spawn_prefix)
+            cmd = localize_gpu_devices(cmd, source_role if gpu_shadow_lane_mode else roles[0])
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
@@ -2466,7 +2509,11 @@ def start_server(
             env = build_launch_env(roles[0], os.environ.copy())
             # The embedding branch has no binary override, so it used to pass ambient GGML_*
             # straight through. Strip it like every other branch (2026-09-26).
-            _strip_ambient_ggml(env, {**recipe_env_for(roles[0]), **_role_env_overrides(roles[0])}, label="embedding")
+            _strip_ambient_ggml(
+                env,
+                {**recipe_env_for(roles[0]), **_role_env_overrides(roles[0])},
+                label="embedding",
+            )
             _apply_diag_env_override(env, None)  # strip only: embedders take no diagnostic override
             if env_override:
                 # One-shot experiment env (UFH-12 A3): applied last, recorded by the caller in
@@ -2477,6 +2524,7 @@ def start_server(
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
             apply_pinned_launch_env(env, spawn_prefix)
+            cmd = localize_gpu_devices(cmd, source_role if gpu_shadow_lane_mode else roles[0])
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
@@ -2566,6 +2614,7 @@ def start_server(
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
             apply_pinned_launch_env(env, spawn_prefix)
+            cmd = localize_gpu_devices(cmd, source_role if gpu_shadow_lane_mode else roles[0])
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
@@ -2684,6 +2733,7 @@ def start_server(
         # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
         # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
         apply_pinned_launch_env(env, spawn_prefix)
+        cmd = localize_gpu_devices(cmd, primary_role)
         _launch = _log_banner.write_launch_banner(
             log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
         )
@@ -3086,17 +3136,22 @@ def _tts_thread_flag(service) -> dict[str, Any] | None:
     if service.name != "tts":
         return None
     from scripts.server.stack_manifest import _MANIFEST
+
     entries = [entry for entry in _MANIFEST["aux_services"] if entry.get("name") == "tts"]
     if len(entries) != 1:
         raise ValueError("expected exactly one TTS manifest entry")
     flag = entries[0].get("tts_thread_flag")
     if flag is None:
         return None
-    if (service.backend != "tts" or not isinstance(flag, dict)
-            or set(flag) != {"threads", "binary_sha256"}
-            or type(flag.get("threads")) is not int or flag["threads"] <= 0
-            or not isinstance(flag.get("binary_sha256"), str)
-            or re.fullmatch(r"[0-9a-f]{64}", flag["binary_sha256"]) is None):
+    if (
+        service.backend != "tts"
+        or not isinstance(flag, dict)
+        or set(flag) != {"threads", "binary_sha256"}
+        or type(flag.get("threads")) is not int
+        or flag["threads"] <= 0
+        or not isinstance(flag.get("binary_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", flag["binary_sha256"]) is None
+    ):
         raise ValueError("tts_thread_flag requires positive threads and exact binary_sha256")
     return dict(flag)
 
@@ -3133,7 +3188,11 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
             raise ValueError("duplicate TTS --threads")
         binary = Path(argv[0]).read_bytes()
         actual = hashlib.sha256(binary).hexdigest()
-        if actual == frozen_v1 or actual != thread_flag["binary_sha256"] or b"--threads" not in binary:
+        if (
+            actual == frozen_v1
+            or actual != thread_flag["binary_sha256"]
+            or b"--threads" not in binary
+        ):
             raise ValueError("TTS binary is not the pinned future thread-flag kernel")
         argv.extend(["--threads", str(thread_flag["threads"])])
     elif (threads := _tts_env_native_threads(service)) is not None:
@@ -3297,9 +3356,7 @@ def _aux_spawn_prefix(service: Any, *, bench_force: bool) -> list[str] | None:
     return ["taskset", "-c", cpuset]
 
 
-def _embedding_spawn_prefix(
-    port: int, placement: Any, *, bench_force: bool
-) -> list[str] | None:
+def _embedding_spawn_prefix(port: int, placement: Any, *, bench_force: bool) -> list[str] | None:
     """Spawn prefix for an embedder with a declared placement; None = refuse.
 
     `numactl --membind=<node> -- taskset -c <cpuset>`: the node is the single
@@ -3403,8 +3460,7 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
 
     print(f"    PID: {proc.pid}")
     print(
-        f"    Waiting for health (path={service.health_path}, "
-        f"timeout={service.health_timeout}s)..."
+        f"    Waiting for health (path={service.health_path}, timeout={service.health_timeout}s)..."
     )
 
     if wait_for_health(service.port, timeout=service.health_timeout, path=service.health_path):
@@ -3548,7 +3604,6 @@ def __getattr__(name: str):
     raise AttributeError(f"module 'scripts.server.orchestrator_stack' has no attribute {name!r}")
 
 
-
 # --------------------------------------------------------------------------- #
 # SS-BENCH-GATE: refuse a lifecycle action while a pinned CPU bench is running.
 # --------------------------------------------------------------------------- #
@@ -3601,9 +3656,7 @@ def _placement_from_prefix(prefix: list[str]) -> str | None:
     idx = prefix.index("taskset")
     if len(prefix) > idx + 2 and prefix[idx + 1] == "-c":
         return prefix[idx + 2]
-    raise BenchPlacementRefusal(
-        f"taskset prefix without a `-c <cpu_list>` argument: {prefix!r}"
-    )
+    raise BenchPlacementRefusal(f"taskset prefix without a `-c <cpu_list>` argument: {prefix!r}")
 
 
 def _bench_guarded_numa_prefix(
@@ -3633,7 +3686,6 @@ def _bench_guarded_numa_prefix(
     if pinned is None:
         return prefix
     return ["taskset", "-c", pinned]
-
 
 
 def _cmd_validate_only(args) -> int:
@@ -3667,7 +3719,7 @@ def _cmd_validate_only(args) -> int:
 
 # --- operator-stop marker (read by src/runtime/gpu_window_executor.py watchdog) ---
 OPERATOR_STOP_ENV = "GPU_WINDOW_STACK_STOP_FILE"
-OPERATOR_STOP_ROLES = ("server_8083", "coder_escalation")
+OPERATOR_STOP_ROLES = ("server_8083", "architect_critic", "coder_escalation", "ingest_long_context")
 
 
 def operator_stop_marker_path() -> Path:
@@ -3861,6 +3913,9 @@ def main() -> int:
 
     # Stop command
     stop_parser = subparsers.add_parser("stop", help="Stop components")
+    stop_parser.add_argument(
+        "--only", nargs="+", help="Stop only the named roles and their host processes"
+    )
     stop_parser.add_argument("--all", action="store_true", help="Stop all components")
     stop_parser.add_argument("components", nargs="*", help="Components to stop")
     stop_parser.add_argument(
@@ -3950,9 +4005,27 @@ def main() -> int:
             ),
         )
 
+    swap_parser = subparsers.add_parser(
+        "swap-gpu1", help="Release GPU 1 and optionally start one managed tenant"
+    )
+    swap_parser.add_argument(
+        "role", help="architect_critic, worker_vision, their aliases, or release"
+    )
+    swap_parser.add_argument("--allow-during-bench", action="store_true")
     subparsers.add_parser("status", help="Show status")
 
     args = parser.parse_args()
+    if args.command == "stop" and args.only:
+        if args.all or args.components:
+            parser.error("stop --only cannot be combined with --all or positional components")
+        args.components = args.only
+    if args.command == "swap-gpu1":
+        from scripts.server.stack_numa import gpu1_slot_roles
+        from scripts.server.stack_commands import cmd_swap_gpu1
+
+        if not guard_against_running_bench("swap-gpu1", args.allow_during_bench):
+            return 2
+        return cmd_swap_gpu1(args.role, gpu1_slot_roles())
 
     # The default start already selects the HOT tier.  Keep --hot-only as an
     # explicit, compatible spelling of that choice, but refuse combinations
@@ -4026,9 +4099,7 @@ def main() -> int:
         and getattr(args, "only", None)
         and getattr(args, "profile", None) is not None
     ):
-        print(
-            "[REFUSED] start --profile configures the orchestrator API, which --only skips."
-        )
+        print("[REFUSED] start --profile configures the orchestrator API, which --only skips.")
         return 2
 
     if (
@@ -4175,7 +4246,9 @@ def main() -> int:
                 else:
                     clear_operator_stop_marker()
             elif rc == 0 and args.command == "start" and not getattr(args, "validate_only", False):
-                clear_operator_stop_marker()
+                requested = set(getattr(args, "only", None) or [])
+                if not requested or requested.intersection(OPERATOR_STOP_ROLES):
+                    clear_operator_stop_marker()
             return rc
         elif args.command == "status":
             return cmd_status(args)

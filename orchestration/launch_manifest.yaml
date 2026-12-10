@@ -343,7 +343,7 @@ models:
       # launch today -- but it named an ABSENT file, which is exactly the shape that
       # makes a launcher surface lie. Repointed at the artifact the lane actually
       # resolves to, so the entry stays valid if the pool path is reactivated.
-    explore: /mnt/raid0/llm/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf
+    explore: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
     fast: "{model_base}/QuantFactory/Qwen2.5-Coder-1.5B-GGUF/Qwen2.5-Coder-1.5B.Q4_K_M.gguf"
 
   # Draft model for MTP speculative decoding on explore worker.

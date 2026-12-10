@@ -161,12 +161,13 @@ def test_frontdoor_first_instance_is_the_full_machine() -> None:
     candidates once the remaining test fixtures stop naming them.
     """
     cpu_list, _, threads = NUMA_CONFIG["frontdoor"]["instances"][0]
-    assert (cpu_list, threads) == NUMA_FULL
-    assert NUMA_CONFIG["frontdoor"]["numactl_policy_instances"][0] == "interleave=all"
+    assert (cpu_list, threads) == stack_numa.GPU_Q1_LANE
+    assert NUMA_CONFIG["frontdoor"]["numactl_policy"] == "membind=1"
 
 
 _E22 = {
     "GPU_Q1_LANE": ("40-47,136-143", 8, "gpu_host_lane"),
+    "GPU_Q2_LANE": ("64-71,160-167", 8, "gpu_host_lane"),
     "GPU_LOCAL_Q1": ("24-47", 24, "gpu_host_lane"),
     "HYBRID_NODE0_16T": ("0-15", 16, "gpu_host_lane"),
     "CPU_24T_Q0": ("0-23", 24, "quarter"),

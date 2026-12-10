@@ -85,7 +85,12 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
     # the GGML_EP_* stack was sitting at 12.6 t/s under sustained single-instance
     # full-NUMA load. Hypothesis: the EP stack assumed the older binary / different
     # NUMA wiring. Re-verify before re-enabling.
-    "frontdoor": {},
+    # 2026-12-10 v12 MI210 #0 (ROCm0, NUMA 1 GPU_Q1_LANE membind=1) Qwen4-35B-A3B-Q8_0:
+    # S1 live v12 probe measured +33.3% d32k decode (112.4 -> 149.8 t/s) and +56.3% pp32k
+    # (1,652 -> 2,581 t/s) by eliminating cross-IF hops on host-mmapped PLE tensors.
+    "frontdoor": {
+        "LLAMA_PLE_PINNED": "1",
+    },
     "frontdoor_ep_stack_disabled_2026_05_11": {
         "GGML_EP_N_INSTANCES": "2",
         "GGML_EP_NUMA_PIN": "1",
@@ -119,7 +124,11 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
     # moved with the process from "architect_critic" to "architect_general". The
     # MI210 27B on :8083 (now architect_critic) has no block, as it had none while it
     # was architect_general. BINDING follows the PROCESS.
-    "architect_general": {},
+    "architect_general": {
+        "LLAMA_DSV41_SPARSE": "1",
+        "HIP_VISIBLE_DEVICES": "-1",
+        "OMP_NUM_THREADS": "96",
+    },
     # Hybrid SSM dense (Nemotron-9B-v2-class) — c3 = CPU1 stack + mbind off.
     # Activate when a hybrid_ssm_dense model is rostered.
     # 2026-06-26 v6 cutover: removed GGML_CCD_POOLS / GGML_CCD_WORK_DIST /
@@ -466,8 +475,10 @@ def _surface_matches(entry_surface: object, wanted: str) -> bool:
     want = _SURFACE_ALIASES.get(wanted.strip().lower(), wanted.strip()).upper()
     if not have or not want:
         return False
-    return have == want or (want.endswith("_") and have.startswith(want)) or (
-        want in _SURFACE_ALIASES.values() and want in have
+    return (
+        have == want
+        or (want.endswith("_") and have.startswith(want))
+        or (want in _SURFACE_ALIASES.values() and want in have)
     )
 
 
@@ -496,13 +507,15 @@ def champion_kernel_profile_env_for(
         return {}
     import yaml
 
-    path = Path(registry_path) if registry_path else (
-        Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+    path = (
+        Path(registry_path)
+        if registry_path
+        else (Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml")
     )
     if not path.is_file():
         return {}
     doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    profiles = ((doc.get("champion_kernel_profiles") or {}).get("profiles") or {})
+    profiles = (doc.get("champion_kernel_profiles") or {}).get("profiles") or {}
     prof = profiles.get(selected)
     if not isinstance(prof, dict):
         raise ValueError(f"unknown champion kernel profile {selected!r}; valid: {sorted(profiles)}")
@@ -579,7 +592,9 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
         env["GGML_IQK"] = explicit_iqk
     env.update(recipe_env_for(role))
     env.update(_role_env_overrides(role))
-    profile_name = (base_env or {}).get("EPYC_KERNEL_PROFILE") or os.environ.get("EPYC_KERNEL_PROFILE", "").strip()
+    profile_name = (base_env or {}).get("EPYC_KERNEL_PROFILE") or os.environ.get(
+        "EPYC_KERNEL_PROFILE", ""
+    ).strip()
     if profile_name:
         env.update(
             champion_kernel_profile_env_for(
@@ -589,6 +604,14 @@ def build_launch_env(role: str, base_env: dict[str, str] | None = None) -> dict[
                 surface=(base_env or {}).get("EPYC_KERNEL_SURFACE"),
             )
         )
+    from scripts.server.stack_numa import gpu_device_for_role
+
+    gpu_device = gpu_device_for_role(role)
+    if gpu_device is not None:
+        env["HIP_VISIBLE_DEVICES"] = str(gpu_device)
+        # Avoid an inherited ROCr/CUDA mask selecting a different card first.
+        env.pop("ROCR_VISIBLE_DEVICES", None)
+        env.pop("CUDA_VISIBLE_DEVICES", None)
     # The pool launcher passes "worker" for every worker type, including those
     # with distinct models. Only the launch role's own declaration applies here.
     preserve = chat_template_preservation_for_role(role, inherit_host=False)

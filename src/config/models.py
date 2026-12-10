@@ -248,10 +248,7 @@ def _get_default_stack_priors_path() -> str:
 # and diffs it. Do not hand-edit a row to today's ports: move the role in the registry,
 # run the checker, and copy the value it prints as `expected`.
 _LEGACY_SERVER_URL_FALLBACKS: dict[str, str] = {
-    "frontdoor": (
-        "full:http://localhost:8070,http://localhost:8080,"
-        "http://localhost:8180"
-    ),
+    "frontdoor": "http://localhost:8070",
     # 2026-08-01 W1 CUTOVER: coder_escalation left the frontdoor fleet for
     # architect_general's single GPU process (since the 2026-09-27 ARCHITECT SWAP
     # that process serves architect_critic; same :8083). It has no half-fleet siblings — the
@@ -265,14 +262,8 @@ _LEGACY_SERVER_URL_FALLBACKS: dict[str, str] = {
     # cutover; these three rows were not, and kept resolving to a retired fleet in
     # exactly the degraded mode this table exists to serve. Value = frontdoor's, by
     # derivation and not by copy.
-    "worker_general": (
-        "full:http://localhost:8070,http://localhost:8080,"
-        "http://localhost:8180"
-    ),
-    "worker_math": (
-        "full:http://localhost:8070,http://localhost:8080,"
-        "http://localhost:8180"
-    ),
+    "worker_general": "http://localhost:8070",
+    "worker_math": "http://localhost:8070",
     # 2026-08-03: RESTORED. `ServerURLsConfig.toolrunner` used to ask for the
     # literal "worker_general"; the 2026-08-01 W1 cutover repointed it at its OWN
     # name so the alias resolves through the registry-derived tables — but did not
@@ -285,14 +276,11 @@ _LEGACY_SERVER_URL_FALLBACKS: dict[str, str] = {
     # runtime facts). That is the hazard the `architect_critic` comment two fields
     # below already warns about. Value mirrors worker_general, its shared process,
     # which is byte-identical to the pre-cutover delegation.
-    "toolrunner": (
-        "full:http://localhost:8070,http://localhost:8080,"
-        "http://localhost:8180"
-    ),
+    "toolrunner": "http://localhost:8070",
     "worker_vision": "http://localhost:8086",
     "vision_escalation": "http://localhost:8086",  # 2026-08-01 W1: alias, same process (was :8087)
     "worker_fast": "http://localhost:8102",
-    "worker_summarize": "full:http://localhost:8070,http://localhost:8080,http://localhost:8180",  # frontdoor-fleet alias, parity-guarded
+    "worker_summarize": "http://localhost:8070",  # frontdoor-fleet alias, parity-guarded
     # 2026-09-27 ARCHITECT SWAP (operator-decided): the role labels swapped over
     # unchanged processes. architect_general = Qwen3.8-Flash-Next UD-IQ4_XS on the
     # full CPU instance (:8074); architect_critic = Qwen3.8-27B Q8 on the MI210
@@ -569,7 +557,10 @@ def _bootstrap_runtime_selected_servers() -> list[dict[str, Any]] | None:
         selected_servers = runtime_stack.get("selected_servers")
         if not isinstance(selected_ports, list) or not isinstance(selected_servers, list):
             return None
-        if any(isinstance(port, bool) or not isinstance(port, int) or port <= 0 for port in selected_ports):
+        if any(
+            isinstance(port, bool) or not isinstance(port, int) or port <= 0
+            for port in selected_ports
+        ):
             return None
         declared_ports = set(selected_ports)
         if len(declared_ports) != len(selected_ports):
@@ -766,7 +757,9 @@ def _selected_server_url_values(selected_servers: list[dict[str, Any]] | None) -
             # without the key behaves exactly as before.
             topology_role = server.get("topology_role")
             lookup_role = (
-                topology_role if isinstance(topology_role, str) and topology_role else canonical_role
+                topology_role
+                if isinstance(topology_role, str) and topology_role
+                else canonical_role
             )
             cfg = NUMA_CONFIG.get(lookup_role) if isinstance(NUMA_CONFIG, dict) else None
             full_idx = cfg.get("full_instance_idx") if isinstance(cfg, dict) else None
@@ -861,7 +854,9 @@ def _server_url_default(name: str) -> str:
     canonical = _canonical_server_url_name(name)
     if canonical in urls:
         return urls[canonical]
-    alias = _STACK_PRIOR_SERVER_URL_ALIASES.get(name) or _STACK_MANIFEST_SERVER_URL_ALIASES.get(name)
+    alias = _STACK_PRIOR_SERVER_URL_ALIASES.get(name) or _STACK_MANIFEST_SERVER_URL_ALIASES.get(
+        name
+    )
     if alias and alias in urls:
         return urls[alias]
     return _LEGACY_SERVER_URL_FALLBACKS[alias or canonical]
@@ -906,7 +901,9 @@ class PathsConfig:
     )
     """Cache directory."""
 
-    tmp_dir: Path = field(default_factory=lambda: __import__("src.runtime.paths", fromlist=["tmp_dir"]).tmp_dir())
+    tmp_dir: Path = field(
+        default_factory=lambda: __import__("src.runtime.paths", fromlist=["tmp_dir"]).tmp_dir()
+    )
     """Temporary files directory."""
 
     registry_path: Path = field(
@@ -952,7 +949,8 @@ class PathsConfig:
     artifacts_dir: Path = field(
         default_factory=lambda: Path(
             os.environ.get(
-                "ORCHESTRATOR_PATHS_ARTIFACTS_DIR", f"{_get_default_llm_root()}/tmp/claude/artifacts"
+                "ORCHESTRATOR_PATHS_ARTIFACTS_DIR",
+                f"{_get_default_llm_root()}/tmp/claude/artifacts",
             )
         )
     )
@@ -969,9 +967,7 @@ class PathsConfig:
 
     model_base: Path = field(
         default_factory=lambda: Path(
-            os.environ.get(
-                "ORCHESTRATOR_PATHS_MODEL_BASE", f"{_get_default_llm_root()}/models"
-            )
+            os.environ.get("ORCHESTRATOR_PATHS_MODEL_BASE", f"{_get_default_llm_root()}/models")
         )
     )
     """Base directory for models (consolidated root 2026-07-30; the old
@@ -1045,9 +1041,7 @@ class ServerURLsConfig:
     worker_explore: str = field(default_factory=lambda: _server_url_default("worker_explore"))
     worker_math: str = field(default_factory=lambda: _server_url_default("worker_math"))
     worker_vision: str = field(default_factory=lambda: _server_url_default("worker_vision"))
-    vision_escalation: str = field(
-        default_factory=lambda: _server_url_default("vision_escalation")
-    )
+    vision_escalation: str = field(default_factory=lambda: _server_url_default("vision_escalation"))
     worker_coder: str = field(default_factory=lambda: _server_url_default("worker_coder"))
     worker_fast: str = field(default_factory=lambda: _server_url_default("worker_fast"))
     # 2026-08-01: asks for its own name; the resolver derives the frontdoor host from
@@ -1117,9 +1111,7 @@ class TimeoutsConfig:
     worker_fast: int = field(
         default_factory=lambda: int(_registry_timeout("roles", "worker_fast", 30))
     )
-    frontdoor: int = field(
-        default_factory=lambda: int(_registry_timeout("roles", "frontdoor", 90))
-    )
+    frontdoor: int = field(default_factory=lambda: int(_registry_timeout("roles", "frontdoor", 90)))
     coder_escalation: int = field(
         default_factory=lambda: int(_registry_timeout("roles", "coder_escalation", 120))
     )
@@ -1135,9 +1127,7 @@ class TimeoutsConfig:
     architect_critic: int = field(
         default_factory=lambda: int(_registry_timeout("roles", "architect_critic", 600))
     )
-    default_request: int = field(
-        default_factory=lambda: int(_registry_timeout("", "default", 600))
-    )
+    default_request: int = field(default_factory=lambda: int(_registry_timeout("", "default", 600)))
     """Fallback for unknown roles."""
 
     # Backend timeouts (read from registry.timeouts.server.*)
@@ -1417,13 +1407,17 @@ class DelegationConfig:
         default_factory=lambda: _review_plane_int("REVIEW_SAMPLING_SEED", 0, 0, 2**31 - 1)
     )
     quick_mode_tiering_enabled: bool = field(
-        default_factory=lambda: _env_bool_rp("ORCHESTRATOR_DELEGATION_QUICK_MODE_TIERING_ENABLED", False)
+        default_factory=lambda: _env_bool_rp(
+            "ORCHESTRATOR_DELEGATION_QUICK_MODE_TIERING_ENABLED", False
+        )
     )
     quick_mode_max_complexity: int = field(
         default_factory=lambda: _review_plane_int("QUICK_MODE_MAX_COMPLEXITY", 2, 0, 3)
     )
     fanout_effort_scaling_enabled: bool = field(
-        default_factory=lambda: _env_bool_rp("ORCHESTRATOR_DELEGATION_FANOUT_EFFORT_SCALING_ENABLED", False)
+        default_factory=lambda: _env_bool_rp(
+            "ORCHESTRATOR_DELEGATION_FANOUT_EFFORT_SCALING_ENABLED", False
+        )
     )
     fanout_max_calls_ceiling: int = field(
         default_factory=lambda: _review_plane_int("FANOUT_MAX_CALLS_CEILING", 24, 1, 100)
@@ -1519,38 +1513,60 @@ class ServicesConfig:
         )
     )
     max_archive_size: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_SIZE", str(500 * 1024 * 1024)))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_SIZE", str(500 * 1024 * 1024))
+        )
     )
     max_extracted_size: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_MAX_EXTRACTED_SIZE", str(1024 * 1024 * 1024)))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_EXTRACTED_SIZE", str(1024 * 1024 * 1024))
+        )
     )
     max_archive_files: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_FILES", "1000"))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_FILES", "1000")
+        )
     )
     max_archive_single_file: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_SINGLE_FILE", str(100 * 1024 * 1024)))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_SINGLE_FILE", str(100 * 1024 * 1024))
+        )
     )
     max_archive_compression_ratio: float = field(
-        default_factory=lambda: float(os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_COMPRESSION_RATIO", "100.0"))
+        default_factory=lambda: float(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_COMPRESSION_RATIO", "100.0")
+        )
     )
     max_archive_recursion_depth: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_RECURSION_DEPTH", "2"))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_MAX_ARCHIVE_RECURSION_DEPTH", "2")
+        )
     )
 
     pdf_min_entropy: float = field(
-        default_factory=lambda: float(os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_ENTROPY", "3.5"))
+        default_factory=lambda: float(
+            os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_ENTROPY", "3.5")
+        )
     )
     pdf_max_garbage_ratio: float = field(
-        default_factory=lambda: float(os.environ.get("ORCHESTRATOR_SERVICES_PDF_MAX_GARBAGE_RATIO", "0.15"))
+        default_factory=lambda: float(
+            os.environ.get("ORCHESTRATOR_SERVICES_PDF_MAX_GARBAGE_RATIO", "0.15")
+        )
     )
     pdf_min_word_length_avg: float = field(
-        default_factory=lambda: float(os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_WORD_LENGTH_AVG", "2.5"))
+        default_factory=lambda: float(
+            os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_WORD_LENGTH_AVG", "2.5")
+        )
     )
     pdf_min_text_length: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_TEXT_LENGTH", "100"))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_PDF_MIN_TEXT_LENGTH", "100")
+        )
     )
     pdftotext_timeout_seconds: int = field(
-        default_factory=lambda: int(os.environ.get("ORCHESTRATOR_SERVICES_PDFTOTEXT_TIMEOUT_SECONDS", "30"))
+        default_factory=lambda: int(
+            os.environ.get("ORCHESTRATOR_SERVICES_PDFTOTEXT_TIMEOUT_SECONDS", "30")
+        )
     )
 
     pdf_router_temp_dir: Path = field(
@@ -1766,7 +1782,9 @@ class OrchestratorConfigData:
     session_persistence: SessionPersistenceConfigData = field(
         default_factory=SessionPersistenceConfigData
     )
-    session_lifecycle: SessionLifecycleConfigData = field(default_factory=SessionLifecycleConfigData)
+    session_lifecycle: SessionLifecycleConfigData = field(
+        default_factory=SessionLifecycleConfigData
+    )
     health_tracker: HealthTrackerConfigData = field(default_factory=HealthTrackerConfigData)
     external_backends: ExternalBackendsConfig = field(default_factory=ExternalBackendsConfig)
     voice: VoiceRoutingConfigData = field(default_factory=VoiceRoutingConfigData)

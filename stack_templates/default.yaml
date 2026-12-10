@@ -88,7 +88,7 @@ roles:
   # `stale_role_fact_table`. Restate them from the compiled artifact; do not
   # hand-maintain them.
   frontdoor:
-    model: Qwen3.6-35B-A3B-MTP-Q8_0   # 2026-08-01: was Qwen3.6-35B-A3B-Q8_0 (the NON-MTP GGUF, a different file)
+    model: Qwen4-35B-A3B-Q8_0   # 2026-08-01: was Qwen3.6-35B-A3B-Q8_0 (the NON-MTP GGUF, a different file)
     quant: Q8_0
     tier: HOT
     ram_gb: 37
@@ -129,8 +129,8 @@ roles:
     # process on :8074 (was architect_critic 2026-08-01 → 2026-09-27; the 122B that
     # used to sit on architect_general before that). Terminal rung of the
     # escalation ladder.
-    model: Qwen3.8-Flash-Next-UD-IQ4_XS   # 2026-09-22: was Qwen3.5-122B-A10B (retired)
-    quant: UD-IQ4_XS
+    model: DeepSeek-V4.1-Flash-1017-MXFP4   # 2026-09-22: was Qwen3.5-122B-A10B (retired)
+    quant: MXFP4
     tier: HOT
     ram_gb: 69
     # full instance (:8074 FULL, 96t): derived from numa_config (P1-4)

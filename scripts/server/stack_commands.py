@@ -260,7 +260,9 @@ def _run_stack_change_launch_gate(args: argparse.Namespace) -> bool:
     print("[stack-change-gate]   work: the cure for drift is a restart, and the gate refuses")
     print("[stack-change-gate]   the launch that would perform it. Stop first, then start:")
     print("[stack-change-gate]     orchestrator_stack.py stop --all && orchestrator_stack.py start")
-    print("[stack-change-gate]   With nothing live there is no drift to detect, so the gate passes.")
+    print(
+        "[stack-change-gate]   With nothing live there is no drift to detect, so the gate passes."
+    )
     return False
 
 
@@ -309,7 +311,7 @@ def _cmdline_flag_values(cmdline: list[str], *flags: str) -> list[str]:
         for flag in flags:
             prefix = flag + "="
             if token.startswith(prefix):
-                values.append(token[len(prefix):])
+                values.append(token[len(prefix) :])
     return values
 
 
@@ -340,11 +342,11 @@ def _stack_prior_launch_contracts(path: Path | None = None) -> dict[str, dict[st
         launch = serving.get("launch") if isinstance(serving, dict) else None
         requirements = launch.get("requirements") if isinstance(launch, dict) else None
         runtime = launch.get("runtime") if isinstance(launch, dict) else None
-        cleaned_requirements = {
-            str(key): str(value)
-            for key, value in requirements.items()
-            if value is not None
-        } if isinstance(requirements, dict) else {}
+        cleaned_requirements = (
+            {str(key): str(value) for key, value in requirements.items() if value is not None}
+            if isinstance(requirements, dict)
+            else {}
+        )
         contracts_by_role[str(role)] = {
             "requirements": cleaned_requirements,
             "runtime": runtime if isinstance(runtime, dict) else {},
@@ -455,13 +457,11 @@ def _attestation_warning(
         return f"{name} pid {info.pid} expected {expected}; live cmdline has {actual_models}"
     if attestation == "mmproj-drift":
         expected = Path(str(launch_requirements.get("mmproj_path") or "")).name
-        actual_mmproj = ", ".join(
-            Path(token).name for token in _cmdline_flag_values(cmdline, "--mmproj")
-        ) or "no --mmproj"
-        return (
-            f"{name} pid {info.pid} expected mmproj {expected}; "
-            f"live cmdline has {actual_mmproj}"
+        actual_mmproj = (
+            ", ".join(Path(token).name for token in _cmdline_flag_values(cmdline, "--mmproj"))
+            or "no --mmproj"
         )
+        return f"{name} pid {info.pid} expected mmproj {expected}; live cmdline has {actual_mmproj}"
     return None
 
 
@@ -477,10 +477,7 @@ def _runtime_value_warning(
     expected: Any,
     actual: Any,
 ) -> str:
-    return (
-        f"{name} pid {info.pid} runtime {label} expected {expected}; "
-        f"live cmdline has {actual}"
-    )
+    return f"{name} pid {info.pid} runtime {label} expected {expected}; live cmdline has {actual}"
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +592,11 @@ _RUNTIME_FIELD_CHECKS: dict[str, tuple[str, tuple[str, ...], str]] = {
     # -ngl is the sharpest of the three and sits on the same failure path as `device`:
     # without it a server takes `--device ROCm0`, offloads nothing, and is a GPU launch
     # in name only — indistinguishable, to the old checklist, from a healthy one.
-    "runtime.flags.n_gpu_layers": ("int_or_token_flag", ("-ngl", "--n-gpu-layers", "--gpu-layers"), ""),
+    "runtime.flags.n_gpu_layers": (
+        "int_or_token_flag",
+        ("-ngl", "--n-gpu-layers", "--gpu-layers"),
+        "",
+    ),
     "runtime.flags.image_min_tokens": ("int_flag", ("--image-min-tokens",), ""),
     "runtime.flags.cache_ram": ("int_flag", ("--cache-ram",), ""),
     # A BOOLEAN with two spellings whose live truth also depends on --cache-ram
@@ -644,7 +645,11 @@ _RUNTIME_FIELD_CHECKS: dict[str, tuple[str, tuple[str, ...], str]] = {
     "runtime.flags.spec.draft_p_split": ("float_flag", ("--draft-p-split",), ""),
     "runtime.flags.spec.ngram_mod_n_min": ("positive_int_flag", ("--spec-ngram-mod-n-min",), ""),
     "runtime.flags.spec.ngram_mod_n_max": ("positive_int_flag", ("--spec-ngram-mod-n-max",), ""),
-    "runtime.flags.spec.ngram_mod_n_match": ("positive_int_flag", ("--spec-ngram-mod-n-match",), ""),
+    "runtime.flags.spec.ngram_mod_n_match": (
+        "positive_int_flag",
+        ("--spec-ngram-mod-n-match",),
+        "",
+    ),
     # The launcher takes `-md` from spec.draft_model_path while the dedicated draft
     # check above reads requirements.draft_model_path. Two declarations of one fact:
     # compare them, so a divergence is a finding rather than a check aimed at the
@@ -755,9 +760,7 @@ def _process_environ(pid: int) -> dict[str, str] | None:
         raw = Path(f"/proc/{pid}/environ").read_text(errors="replace")
     except OSError:
         return None
-    return dict(
-        entry.split("=", 1) for entry in raw.split("\0") if "=" in entry
-    )
+    return dict(entry.split("=", 1) for entry in raw.split("\0") if "=" in entry)
 
 
 def _derived_runtime_field_warnings(
@@ -844,7 +847,9 @@ def _derived_runtime_field_warnings(
                         f"live {var} is {live or 'unset'}"
                     )
                 continue
-            expected_entries = [str(entry) for entry in value] if isinstance(value, list) else [str(value)]
+            expected_entries = (
+                [str(entry) for entry in value] if isinstance(value, list) else [str(value)]
+            )
             live_entries = (live or "").split(":")
             if live_entries[: len(expected_entries)] != expected_entries:
                 warnings.append(
@@ -885,9 +890,11 @@ def _derived_runtime_field_warnings(
 
         actual = _last_cmdline_flag_value(cmdline, *flags)
         if actual != expected_token:
-            warnings.append(_runtime_value_warning(
-                name, info, label, expected_token, actual or f"no {flags[0]}"
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name, info, label, expected_token, actual or f"no {flags[0]}"
+                )
+            )
 
     return warnings
 
@@ -970,6 +977,28 @@ def _live_checkpoint_min_step(cmdline: list[str]) -> int | None:
         return None
 
 
+def _physical_device_token(token: str | None, info: ProcessInfo) -> str | None:
+    """Resolve a process-local ROCm ordinal through its actual HIP mask."""
+    if not isinstance(token, str) or not token.startswith("ROCm"):
+        return token
+    from scripts.server.env_attestation import read_environ
+
+    try:
+        mask = read_environ(info.pid).get("HIP_VISIBLE_DEVICES")
+    except OSError:
+        return token  # declared-env attestation separately reports unreadable processes
+    if not mask:
+        return token
+    devices = [part.strip() for part in mask.split(",")]
+    try:
+        index = int(token[4:])
+    except ValueError:
+        return token
+    if any(not part.isdecimal() for part in devices) or not 0 <= index < len(devices):
+        return f"unavailable {token} under HIP_VISIBLE_DEVICES={mask}"
+    return f"ROCm{devices[index]}"
+
+
 def _runtime_attestation_warnings(
     name: str,
     info: ProcessInfo,
@@ -990,18 +1019,20 @@ def _runtime_attestation_warnings(
     if isinstance(binary_path, str) and binary_path:
         actual_binary = cmdline[0]
         if actual_binary != binary_path:
-            warnings.append(_runtime_value_warning(
-                name, info, "binary_path", Path(binary_path).name, Path(actual_binary).name
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name, info, "binary_path", Path(binary_path).name, Path(actual_binary).name
+                )
+            )
 
     model_path = requirements.get("model_path")
     if isinstance(model_path, str) and model_path:
         model_values = _cmdline_flag_values(cmdline, "-m", "--model")
         if not any(_cmdline_has_path([value], model_path) for value in model_values):
             actual = ", ".join(Path(value).name for value in model_values) or "no -m"
-            warnings.append(_runtime_value_warning(
-                name, info, "model_path", Path(model_path).name, actual
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "model_path", Path(model_path).name, actual)
+            )
 
     draft_model_path = requirements.get("draft_model_path")
     if isinstance(draft_model_path, str) and draft_model_path:
@@ -1017,18 +1048,20 @@ def _runtime_attestation_warnings(
         )
         if not has_explicit_draft and not has_embedded_nextn_spec:
             actual = ", ".join(Path(value).name for value in draft_values) or "no -md"
-            warnings.append(_runtime_value_warning(
-                name, info, "draft_model_path", Path(draft_model_path).name, actual
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name, info, "draft_model_path", Path(draft_model_path).name, actual
+                )
+            )
 
     mmproj_path = requirements.get("mmproj_path")
     if isinstance(mmproj_path, str) and mmproj_path:
         mmproj_values = _cmdline_flag_values(cmdline, "--mmproj")
         if not any(_cmdline_has_path([value], mmproj_path) for value in mmproj_values):
             actual = ", ".join(Path(value).name for value in mmproj_values) or "no --mmproj"
-            warnings.append(_runtime_value_warning(
-                name, info, "mmproj_path", Path(mmproj_path).name, actual
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "mmproj_path", Path(mmproj_path).name, actual)
+            )
 
     cache = runtime.get("cache")
     flags = runtime.get("flags")
@@ -1047,9 +1080,9 @@ def _runtime_attestation_warnings(
             continue
         actual = _last_cmdline_flag_value(cmdline, *flag_names)
         if actual != str(expected):
-            warnings.append(_runtime_value_warning(
-                name, info, key, expected, actual or f"no {flag_names[0]}"
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, key, expected, actual or f"no {flag_names[0]}")
+            )
 
     # `-np`, PER INSTANCE. 2026-08-02: this used to sit in `scalar_flags` above and
     # compare the live `-np` against the ROLE-level `runtime.cache.slots`. Once a
@@ -1072,9 +1105,9 @@ def _runtime_attestation_warnings(
     if expected_slots is not None:
         actual = _last_cmdline_flag_value(cmdline, "-np", "--parallel")
         if actual != str(expected_slots):
-            warnings.append(_runtime_value_warning(
-                name, info, "slots", expected_slots, actual or "no -np"
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "slots", expected_slots, actual or "no -np")
+            )
 
     for key, flag_name in {"no_mmap": "--no-mmap", "mlock": "--mlock"}.items():
         expected = cache.get(key)
@@ -1093,9 +1126,9 @@ def _runtime_attestation_warnings(
     if isinstance(expected_kvu, bool):
         actual_kvu = _live_kv_unified(cmdline)
         if actual_kvu != expected_kvu:
-            warnings.append(_runtime_value_warning(
-                name, info, "kv_unified", expected_kvu, actual_kvu
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "kv_unified", expected_kvu, actual_kvu)
+            )
 
     # cache_idle_slots: compared against what the server RESOLVED (last flag, else on;
     # off whenever --cache-ram is 0), not flag presence. STACKCHG-8083BATCH-20261004.
@@ -1103,9 +1136,9 @@ def _runtime_attestation_warnings(
     if isinstance(expected_cis, bool):
         actual_cis = _live_cache_idle_slots(cmdline)
         if actual_cis != expected_cis:
-            warnings.append(_runtime_value_warning(
-                name, info, "cache_idle_slots", expected_cis, actual_cis
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "cache_idle_slots", expected_cis, actual_cis)
+            )
 
     # ctx_checkpoints: compared against what the server RESOLVED (last flag, else the
     # kernel default), so a pre-reload server on the default 32 is clean when 32 is
@@ -1115,26 +1148,31 @@ def _runtime_attestation_warnings(
     if isinstance(expected_ckpt, int) and not isinstance(expected_ckpt, bool):
         actual_ckpt = _live_ctx_checkpoints(cmdline)
         if actual_ckpt != expected_ckpt:
-            warnings.append(_runtime_value_warning(
-                name, info, "ctx_checkpoints", expected_ckpt, actual_ckpt
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "ctx_checkpoints", expected_ckpt, actual_ckpt)
+            )
 
     expected_cms = flags.get("checkpoint_min_step")
     if isinstance(expected_cms, int) and not isinstance(expected_cms, bool):
         actual_cms = _live_checkpoint_min_step(cmdline)
         if actual_cms != expected_cms:
-            warnings.append(_runtime_value_warning(
-                name, info, "checkpoint_min_step", expected_cms, actual_cms
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "checkpoint_min_step", expected_cms, actual_cms)
+            )
 
     slot_save_path = cache.get("slot_save_path")
     if isinstance(slot_save_path, str) and slot_save_path:
         actual = _last_cmdline_flag_value(cmdline, "--slot-save-path")
         if actual is None or not _cmdline_has_path([actual], slot_save_path):
-            warnings.append(_runtime_value_warning(
-                name, info, "slot_save_path", Path(slot_save_path).name,
-                Path(actual).name if actual else "no --slot-save-path",
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name,
+                    info,
+                    "slot_save_path",
+                    Path(slot_save_path).name,
+                    Path(actual).name if actual else "no --slot-save-path",
+                )
+            )
 
     # 2026-08-01: `device` was the ONE declared field this table never checked. That
     # omission is why a role could run on the wrong processor while attesting clean:
@@ -1156,16 +1194,18 @@ def _runtime_attestation_warnings(
         if isinstance(declared_device, str) and declared_device.strip()
         else None
     )
-    actual_device = _last_cmdline_flag_value(cmdline, "--device", "-dev")
+    actual_device = _physical_device_token(
+        _last_cmdline_flag_value(cmdline, "--device", "-dev"), info
+    )
     if declared_device is not None:
         if actual_device != declared_device:
-            warnings.append(_runtime_value_warning(
-                name, info, "device", declared_device, actual_device or "no --device"
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name, info, "device", declared_device, actual_device or "no --device"
+                )
+            )
     elif actual_device is not None and actual_device != "none":
-        warnings.append(_runtime_value_warning(
-            name, info, "device", "none", actual_device
-        ))
+        warnings.append(_runtime_value_warning(name, info, "device", "none", actual_device))
 
     # The draft device follows the target's device unless a role declares its own.
     declared_draft_device = flags.get("device_draft")
@@ -1175,25 +1215,30 @@ def _runtime_attestation_warnings(
         else declared_device
     )
     if _cmdline_flag_values(cmdline, "--spec-type") or _cmdline_flag_values(cmdline, "-md"):
-        actual_draft_device = _last_cmdline_flag_value(cmdline, "--device-draft", "-devd")
+        actual_draft_device = _physical_device_token(
+            _last_cmdline_flag_value(cmdline, "--device-draft", "-devd"), info
+        )
         if declared_draft_device is not None:
             if actual_draft_device != declared_draft_device:
-                warnings.append(_runtime_value_warning(
-                    name, info, "device_draft", declared_draft_device,
-                    actual_draft_device or "no --device-draft",
-                ))
+                warnings.append(
+                    _runtime_value_warning(
+                        name,
+                        info,
+                        "device_draft",
+                        declared_draft_device,
+                        actual_draft_device or "no --device-draft",
+                    )
+                )
         elif actual_draft_device is not None and actual_draft_device != "none":
-            warnings.append(_runtime_value_warning(
-                name, info, "device_draft", "none", actual_draft_device
-            ))
+            warnings.append(
+                _runtime_value_warning(name, info, "device_draft", "none", actual_draft_device)
+            )
 
     flash_attn = flags.get("flash_attn")
     if isinstance(flash_attn, bool):
         actual = _last_cmdline_flag_value(cmdline, "--flash-attn") == "on"
         if actual != flash_attn:
-            warnings.append(_runtime_value_warning(
-                name, info, "flash_attn", flash_attn, actual
-            ))
+            warnings.append(_runtime_value_warning(name, info, "flash_attn", flash_attn, actual))
     jinja = flags.get("jinja")
     if isinstance(jinja, bool):
         actual = "--jinja" in cmdline
@@ -1203,31 +1248,34 @@ def _runtime_attestation_warnings(
     if reasoning is not None:
         actual = _last_cmdline_flag_value(cmdline, "--reasoning")
         if actual != str(reasoning):
-            warnings.append(_runtime_value_warning(
-                name, info, "reasoning", reasoning, actual or "no --reasoning"
-            ))
+            warnings.append(
+                _runtime_value_warning(
+                    name, info, "reasoning", reasoning, actual or "no --reasoning"
+                )
+            )
 
     override_kv = flags.get("override_kv", [])
-    expected_overrides = sorted(str(value) for value in override_kv) if isinstance(
-        override_kv, list
-    ) else []
+    expected_overrides = (
+        sorted(str(value) for value in override_kv) if isinstance(override_kv, list) else []
+    )
     actual_overrides = sorted(_cmdline_flag_values(cmdline, "--override-kv"))
     if actual_overrides != expected_overrides:
-        warnings.append(_runtime_value_warning(
-            name, info, "override_kv", expected_overrides, actual_overrides
-        ))
+        warnings.append(
+            _runtime_value_warning(name, info, "override_kv", expected_overrides, actual_overrides)
+        )
 
     spec = flags.get("spec")
     spec = spec if isinstance(spec, dict) else {}
     expected_spec_enabled = spec.get("enabled") is True
     actual_spec_enabled = bool(
-        _cmdline_flag_values(cmdline, "-md")
-        or _cmdline_flag_values(cmdline, "--spec-type")
+        _cmdline_flag_values(cmdline, "-md") or _cmdline_flag_values(cmdline, "--spec-type")
     )
     if actual_spec_enabled != expected_spec_enabled:
-        warnings.append(_runtime_value_warning(
-            name, info, "spec.enabled", expected_spec_enabled, actual_spec_enabled
-        ))
+        warnings.append(
+            _runtime_value_warning(
+                name, info, "spec.enabled", expected_spec_enabled, actual_spec_enabled
+            )
+        )
     if expected_spec_enabled:
         for key, flag_names in {
             "type": ("--spec-type",),
@@ -1247,17 +1295,17 @@ def _runtime_attestation_warnings(
                 expected = "draft-mtp"
             actual = _last_cmdline_flag_value(cmdline, *flag_names)
             if actual != str(expected):
-                warnings.append(_runtime_value_warning(
-                    name, info, f"spec.{key}", expected, actual or f"no {flag_names[0]}"
-                ))
+                warnings.append(
+                    _runtime_value_warning(
+                        name, info, f"spec.{key}", expected, actual or f"no {flag_names[0]}"
+                    )
+                )
 
     # Everything above is the checks that were written by hand. This closes the loop
     # over the fields the PRODUCER declared: it verifies the ones the table can map
     # and REPORTS the ones nothing maps. Appended last so the established warnings
     # keep their existing order and text.
-    warnings.extend(
-        _derived_runtime_field_warnings(name, info, cmdline, requirements, runtime)
-    )
+    warnings.extend(_derived_runtime_field_warnings(name, info, cmdline, requirements, runtime))
     return warnings
 
 
@@ -1710,9 +1758,7 @@ def _validate_active_template_for_launch(args: argparse.Namespace) -> bool:
     profile = getattr(args, "stack_profile", None) or get_active_profile()
     try:
         template = load_template(profile)
-        registry_path = (
-            Path(_PATHS["model_registry"]) if _PATHS.get("model_registry") else None
-        )
+        registry_path = Path(_PATHS["model_registry"]) if _PATHS.get("model_registry") else None
         result = validate_template(template, registry_path)
     except Exception as exc:  # noqa: BLE001 — an unloadable active profile cannot launch
         print(f"[stack-template] ERROR: could not validate active profile {profile!r}: {exc}")
@@ -1912,7 +1958,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                     )
                     print("    Or re-run with --repair-embeddings to auto-repair.")
             elif repair_embeddings:
-                print("[0.7] --repair-embeddings: episodic FAISS already healthy; no repair needed.")
+                print(
+                    "[0.7] --repair-embeddings: episodic FAISS already healthy; no repair needed."
+                )
             print()
         except ImportError as exc:
             # Maintenance script not present (older deployment) — proceed without check.
@@ -1968,6 +2016,23 @@ def cmd_start(args: argparse.Namespace) -> int:
     # `start --only <role>` that conflicts with the live fleet is refused so it
     # cannot stamp overlapping full instances next to live halves (kill chain A2).
     numa_mode = getattr(args, "numa_mode", None)
+    from scripts.server.stack_numa import gpu1_slot_roles
+
+    slot_roles = set(gpu1_slot_roles())
+    requested_slot = [
+        server for server in servers_to_start if slot_roles.intersection(server["roles"])
+    ]
+    if len(requested_slot) > 1:
+        print("[REFUSED] GPU 1 tenants are exclusive; use swap-gpu1 <role>.")
+        return 2
+    if requested_slot:
+        target_port = requested_slot[0]["port"]
+        for server in HOT_SERVERS + WARM_SERVERS:
+            if slot_roles.intersection(server["roles"]) and server["port"] != target_port:
+                if _pids_on_port(server["port"]):
+                    print("[REFUSED] GPU 1 is occupied; use swap-gpu1 <role>.")
+                    return 2
+
     only = getattr(args, "only", None)
     realized_mode: str | None = None
     if numa_mode is None or only:
@@ -2319,7 +2384,13 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if args.all:
         targets = list(state.keys())
     elif args.components:
-        targets = args.components
+        targets = []
+        for component in args.components:
+            port = _reload_server_port(component)
+            if port is not None:
+                targets.append(f"server_{port}")
+            else:
+                targets.append(component)
     else:
         print("Specify --all or component names")
         return 1
@@ -2391,7 +2462,7 @@ def _reload_server_port(component: str) -> int | None:
     if component in PORT_MAP:
         return PORT_MAP[component]
     if component.startswith("server_"):
-        suffix = component[len("server_"):]
+        suffix = component[len("server_") :]
         if suffix.isdigit():
             port = int(suffix)
             if any(server["port"] == port for server in HOT_SERVERS + WARM_SERVERS):
@@ -2411,8 +2482,10 @@ def _diag_record_key(port: int, roles: list[str]) -> str:
 def _diag_override_target(component: str) -> tuple[int, list[str], str] | str:
     """(port, roles, record key) for a component that may take ``--diag-env-override``,
     or the reason it may not. Only a managed, non-embedder llama-server qualifies."""
-    if component in ("embedders", "orchestrator") or component in AUX_SERVICES or any(
-        component == svc["name"] for svc in DOCKER_SERVICES
+    if (
+        component in ("embedders", "orchestrator")
+        or component in AUX_SERVICES
+        or any(component == svc["name"] for svc in DOCKER_SERVICES)
     ):
         return f"{component!r} is not a llama-server model component"
     port = _reload_server_port(component)
@@ -2422,8 +2495,10 @@ def _diag_override_target(component: str) -> tuple[int, list[str], str] | str:
     if entry is None:
         return f"{component!r} (:{port}) is not a managed llama-server entry"
     if entry.get("embedding", False):
-        return (f"{component!r} (:{port}) is an embedder; embedders take only "
-                "`reload embedders --embedder-env-override`")
+        return (
+            f"{component!r} (:{port}) is an embedder; embedders take only "
+            "`reload embedders --embedder-env-override`"
+        )
     roles = list(entry["roles"])
     return port, roles, _diag_record_key(port, roles)
 
@@ -2435,8 +2510,13 @@ def _deployed_ref_file() -> Path:
 def _current_code_ref() -> str | None:
     """Full HEAD sha of the orchestrator tree being deployed (None if unresolvable)."""
     try:
-        r = subprocess.run(["git", "-C", str(_PATHS["project_root"]), "rev-parse", "HEAD"],
-                           text=True, capture_output=True, check=False, timeout=5)
+        r = subprocess.run(
+            ["git", "-C", str(_PATHS["project_root"]), "rev-parse", "HEAD"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() or None if r.returncode == 0 else None
@@ -2466,15 +2546,21 @@ def _ancestry_refusal(ref: str | None, last: str | None) -> str | None:
     if not ref or not last or ref == last:
         return None
     try:
-        r = subprocess.run(["git", "-C", str(_PATHS["project_root"]), "merge-base", "--is-ancestor", last, ref],
-                           capture_output=True, check=False, timeout=10)
+        r = subprocess.run(
+            ["git", "-C", str(_PATHS["project_root"]), "merge-base", "--is-ancestor", last, ref],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode == 0:
         return None
     if r.returncode == 1:
-        return (f"code ref {ref[:12]} is not a descendant of the last-deployed ref {last[:12]} "
-                "(rollback or divergent checkout); pass --allow-rollback to override")
+        return (
+            f"code ref {ref[:12]} is not a descendant of the last-deployed ref {last[:12]} "
+            "(rollback or divergent checkout); pass --allow-rollback to override"
+        )
     return None  # ref unknown to this clone etc.: cannot prove a rollback
 
 
@@ -2521,8 +2607,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
     diag_items = list(getattr(args, "diag_env_override", None) or [])
     experiment_id = getattr(args, "experiment_id", None)
     if override_items and diag_items:
-        print("[REFUSED] --embedder-env-override and --diag-env-override are separate experiments; "
-              "give one")
+        print(
+            "[REFUSED] --embedder-env-override and --diag-env-override are separate experiments; "
+            "give one"
+        )
         return 2
     try:
         env_override = _emb_override.parse_overrides(override_items)
@@ -2534,8 +2622,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
     diag_env: dict[str, str] = {}
     if diag_items:
         if len(args.components) != 1:
-            print("[REFUSED] --diag-env-override applies to exactly one llama-server model component "
-                  f"(got components {list(args.components)})")
+            print(
+                "[REFUSED] --diag-env-override applies to exactly one llama-server model component "
+                f"(got components {list(args.components)})"
+            )
             return 2
         refusal = _diag_override_target(args.components[0])
         if isinstance(refusal, str):
@@ -2560,8 +2650,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
             return 2
     elif env_override:
         if list(args.components) != ["embedders"]:
-            print("[REFUSED] --embedder-env-override applies only to `reload embedders` on its own "
-                  f"(got components {list(args.components)})")
+            print(
+                "[REFUSED] --embedder-env-override applies only to `reload embedders` on its own "
+                f"(got components {list(args.components)})"
+            )
             return 2
         if not (experiment_id and str(experiment_id).strip()):
             print("[REFUSED] --embedder-env-override needs --experiment-id")
@@ -2572,8 +2664,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
             print(f"[REFUSED] --override-ttl-s must be in (0, {_emb_override.MAX_TTL_S:.0f}]")
             return 2
     elif experiment_id:
-        print("[REFUSED] --experiment-id without --embedder-env-override or --diag-env-override "
-              "records nothing")
+        print(
+            "[REFUSED] --experiment-id without --embedder-env-override or --diag-env-override "
+            "records nothing"
+        )
         return 2
 
     for component in args.components:
@@ -2583,8 +2677,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
         if component == "embedders":
             print("  Reloading all 6 BGE embedder instances...")
             if env_override:
-                print(f"  [EXPERIMENT {experiment_id}] env override {env_override} "
-                      f"(expires in {ttl_s:.0f}s; restore = plain `reload embedders`)")
+                print(
+                    f"  [EXPERIMENT {experiment_id}] env override {env_override} "
+                    f"(expires in {ttl_s:.0f}s; restore = plain `reload embedders`)"
+                )
 
             # Kill by state file entries
             for port in EMBEDDER_PORTS:
@@ -2594,8 +2690,10 @@ def cmd_reload(args: argparse.Namespace) -> int:
                     if _verify_state_pid(state[key])[0]:
                         kill_process(state[key].pid)
                     else:
-                        print(f"[STALE] {key} PID {state[key].pid} is not this server; "
-                              "state entry dropped")
+                        print(
+                            f"[STALE] {key} PID {state[key].pid} is not this server; "
+                            "state entry dropped"
+                        )
                     del state[key]
                 if role in state:
                     del state[role]
@@ -2635,19 +2733,28 @@ def cmd_reload(args: argparse.Namespace) -> int:
                 # Record even a partial launch: every pid that got the override deviates.
                 if launched_pids:
                     rec = _emb_override.write_active(
-                        experiment_id=str(experiment_id), env=env_override, pids=launched_pids,
-                        ttl_s=ttl_s, argv=list(sys.argv))
-                    print(f"  [EXPERIMENT] recorded {_emb_override.record_path()} "
-                          f"(expires_at {rec['expires_at']})")
+                        experiment_id=str(experiment_id),
+                        env=env_override,
+                        pids=launched_pids,
+                        ttl_s=ttl_s,
+                        argv=list(sys.argv),
+                    )
+                    print(
+                        f"  [EXPERIMENT] recorded {_emb_override.record_path()} "
+                        f"(expires_at {rec['expires_at']})"
+                    )
             else:
                 # A plain reload IS the restore: archive any recorded override with a readback.
                 cleared = _emb_override.clear(
                     reason="restored by plain `reload embedders`",
-                    readback_after=_emb_override.readback(launched_pids))
+                    readback_after=_emb_override.readback(launched_pids),
+                )
                 if cleared is not None:
-                    print("  [EXPERIMENT] override record cleared "
-                          f"({(cleared.get('record') or {}).get('experiment_id')}); "
-                          f"archived to {_emb_override.history_path()}")
+                    print(
+                        "  [EXPERIMENT] override record cleared "
+                        f"({(cleared.get('record') or {}).get('experiment_id')}); "
+                        f"archived to {_emb_override.history_path()}"
+                    )
             if success_count == 0:
                 return 1
             continue
@@ -2762,27 +2869,40 @@ def cmd_reload(args: argparse.Namespace) -> int:
             record_key = _diag_record_key(port, roles)
             if diag_env and info:
                 rec = _env_override.write_active(
-                    component=record_key, component_class=_env_override.LLAMA_SERVER,
-                    experiment_id=str(experiment_id), env=diag_env, pids={int(port): int(info.pid)},
-                    port=port, ttl_s=ttl_s, argv=list(sys.argv),
+                    component=record_key,
+                    component_class=_env_override.LLAMA_SERVER,
+                    experiment_id=str(experiment_id),
+                    env=diag_env,
+                    pids={int(port): int(info.pid)},
+                    port=port,
+                    ttl_s=ttl_s,
+                    argv=list(sys.argv),
                     owner=override_owner,
-                    restore=f"orchestrator_stack.py reload {component} (no override flags)")
-                print(f"  [EXPERIMENT {experiment_id}] diagnostic env override {diag_env} recorded in "
-                      f"{_env_override.record_path(record_key)} (expires_at {rec['expires_at']}; "
-                      f"restore = plain `reload {component}`)")
+                    restore=f"orchestrator_stack.py reload {component} (no override flags)",
+                )
+                print(
+                    f"  [EXPERIMENT {experiment_id}] diagnostic env override {diag_env} recorded in "
+                    f"{_env_override.record_path(record_key)} (expires_at {rec['expires_at']}; "
+                    f"restore = plain `reload {component}`)"
+                )
             elif not diag_env and _env_override.record_path(record_key).exists():
                 # A plain reload IS the restore: archive the record with a readback of the
                 # relaunched process (or of nothing, when the relaunch failed -- the process the
                 # override reached is gone either way).
                 live_pid = int(info.pid) if info else None
                 cleared = _env_override.clear(
-                    record_key, reason=f"restored by plain `reload {component}`",
+                    record_key,
+                    reason=f"restored by plain `reload {component}`",
                     readback_after=_env_override.readback(
-                        {int(port): live_pid}, sorted(_env_override.diagnostic_keys())))
+                        {int(port): live_pid}, sorted(_env_override.diagnostic_keys())
+                    ),
+                )
                 if cleared is not None:
-                    print("  [EXPERIMENT] diagnostic override record cleared "
-                          f"({(cleared.get('record') or {}).get('experiment_id')}); "
-                          f"archived to {_env_override.history_path(record_key)}")
+                    print(
+                        "  [EXPERIMENT] diagnostic override record cleared "
+                        f"({(cleared.get('record') or {}).get('experiment_id')}); "
+                        f"archived to {_env_override.history_path(record_key)}"
+                    )
             if info:
                 state[key] = info
                 for role in roles:
@@ -2938,8 +3058,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             attestation_warnings.extend(_affinity_attestation_warnings(name, info))
 
         print(
-            f"{name:<25} {info.port:<8} {pid_str:<10} {status:<10} "
-            f"{attestation:<12} {model[:30]}"
+            f"{name:<25} {info.port:<8} {pid_str:<10} {status:<10} {attestation:<12} {model[:30]}"
         )
 
     for role in unavailable_optional_roles:
@@ -3123,3 +3242,40 @@ __checkpoint_hooks__ = {
     "list": checkpoint_list,
     "delete": checkpoint_delete,
 }
+
+
+def cmd_swap_gpu1(role: str, slot_roles: tuple[str, ...]) -> int:
+    """Stop only GPU-1 managed hosts, then reload the requested tenant.
+
+    ``release`` leaves GPU 1 available for external OCR, speech and S1 windows.
+    GPU 0 and its worker aliases are never targets of this operation.
+    """
+    servers = [
+        server
+        for server in HOT_SERVERS + WARM_SERVERS
+        if set(slot_roles).intersection(server["roles"])
+    ]
+    target = next((server for server in servers if role in server["roles"]), None)
+    if role != "release" and target is None:
+        print(f"[REFUSED] {role!r} is not a managed GPU-1 tenant")
+        return 2
+    from scripts.server.orchestrator_stack import (
+        write_operator_stop_marker,
+        clear_operator_stop_marker,
+    )
+
+    write_operator_stop_marker(["server_8083"], reason="GPU-1 dynamic slot window")
+    components = [f"server_{server['port']}" for server in servers]
+    rc = cmd_stop(argparse.Namespace(all=False, components=components))
+    if rc:
+        return rc
+    # Do not start a new tenant until the old listeners have actually exited.
+    if any(_pids_on_port(server["port"]) for server in servers):
+        print("[REFUSED] GPU-1 tenant still listening after stop")
+        return 2
+    if target is None:
+        return 0
+    rc = cmd_reload(argparse.Namespace(components=[f"server_{target['port']}"], profile=None))
+    if rc == 0 and "architect_critic" in target["roles"]:
+        clear_operator_stop_marker()
+    return rc

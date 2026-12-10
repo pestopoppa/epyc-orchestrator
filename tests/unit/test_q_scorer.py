@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+import yaml
 import pytest
 from unittest.mock import MagicMock
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
-_RETIRED_ARCHITECT_ROLE = "architect_" "coding"
+_RETIRED_ARCHITECT_ROLE = "architect_coding"
 
 from orchestration.repl_memory import q_scorer as q_scorer_module
 from orchestration.repl_memory.q_scorer import (
@@ -229,7 +230,15 @@ class TestScoringConfigDefaults:
         assert expected_roles, (
             "compiled stack priors have no live q_scorer roles; test would be vacuous"
         )
-        assert set(cfg.baseline_tps_by_role.keys()) == expected_roles
+        compiled = yaml.safe_load(DEFAULT_STACK_PRIORS_PATH.read_text())["roles"]
+        unpriced = {
+            role
+            for role in expected_roles
+            if compiled[role]["priors"].get("throughput_tps") is None
+        }
+        assert set(cfg.baseline_tps_by_role.keys()) == expected_roles - unpriced
+        for role in unpriced:
+            assert cfg.baseline_tps_source_by_role[role] == "unscored"
         assert "worker" not in cfg.baseline_tps_by_role, (
             "'worker' is a host-only registry/launch-manifest alias for the "
             "shared frontdoor process, not a Role or a q_scorer scoring role "
@@ -257,9 +266,7 @@ class TestScoringConfigDefaults:
         cfg = ScoringConfig()
         compiled = yaml.safe_load(DEFAULT_STACK_PRIORS_PATH.read_text()) or {}
         records = compiled.get("roles") or {}
-        assert records, (
-            "compiled stack priors have no roles block; test would be vacuous"
-        )
+        assert records, "compiled stack priors have no roles block; test would be vacuous"
 
         live_roles = _live_stack_q_scorer_roles(DEFAULT_STACK_PRIORS_PATH)
         assert live_roles, "no live q_scorer roles resolved; test would be vacuous"
@@ -288,7 +295,13 @@ class TestScoringConfigDefaults:
     def test_default_config_exposes_stack_prior_sources(self):
         cfg = ScoringConfig()
 
-        assert cfg.baseline_tps_source_by_role["frontdoor"] == PRIOR_SOURCE_STACK_PRIORS
+        compiled = yaml.safe_load(DEFAULT_STACK_PRIORS_PATH.read_text())["roles"]["frontdoor"]
+        expected = (
+            "unscored"
+            if compiled["priors"]["throughput_tps"] is None
+            else PRIOR_SOURCE_STACK_PRIORS
+        )
+        assert cfg.baseline_tps_source_by_role["frontdoor"] == expected
         assert cfg.memory_cost_source_by_role["frontdoor"] == PRIOR_SOURCE_STACK_PRIORS
         assert cfg.prior_degraded_reason is None
 
@@ -357,21 +370,40 @@ class TestScoringConfigDefaults:
             },
         )
 
+        artifact = yaml.safe_load(priors_path.read_text())
+        artifact["roles"]["frontdoor"]["priors"].pop("throughput_tps")
+        priors_path.write_text(yaml.safe_dump(artifact))
         priors = stack_prior_q_scorer_priors_by_role(priors_path)
 
         assert priors.baseline_tps_by_role["frontdoor"] == pytest.approx(
             FALLBACK_BASELINE_TPS_BY_ROLE["frontdoor"]
         )
         assert priors.baseline_tps_source_by_role["frontdoor"] == PRIOR_SOURCE_DEGRADED_FALLBACK
-        assert priors.baseline_quality_source_by_role["frontdoor"] == PRIOR_SOURCE_STACK_PRIORS
-        assert priors.memory_cost_source_by_role["frontdoor"] == PRIOR_SOURCE_STACK_PRIORS
-        assert priors.uses_degraded_fallback is True
-        assert validate_live_q_scorer_prior_sources(priors_path) == [
-            "live q_scorer role 'frontdoor' uses throughput source "
-            "degraded_fallback; expected stack_priors"
-        ]
-        with pytest.raises(QScorerPriorSourceError, match="live q_scorer role 'frontdoor'"):
+        assert "missing field 'throughput_tps'" in priors.degraded_reason
+        errors = validate_live_q_scorer_prior_sources(priors_path)
+        assert len(errors) == 1 and "missing field 'throughput_tps'" in errors[0]
+        with pytest.raises(QScorerPriorSourceError, match="throughput_tps"):
             require_live_q_scorer_stack_priors(priors_path)
+
+    def test_stack_prior_explicit_unknown_speed_is_unscored(self, tmp_path):
+        priors_path = _write_stack_priors(
+            tmp_path / "stack_priors.yaml",
+            {
+                "frontdoor": _minimal_stack_prior_record(
+                    "frontdoor",
+                    throughput_tps=None,
+                    quality_overall=0.91,
+                    memory_cost=1.0,
+                ),
+            },
+        )
+
+        priors = stack_prior_q_scorer_priors_by_role(priors_path)
+
+        assert "frontdoor" not in priors.baseline_tps_by_role
+        assert priors.baseline_tps_source_by_role["frontdoor"] == "unscored"
+        assert validate_live_q_scorer_prior_sources(priors_path) == []
+        require_live_q_scorer_stack_priors(priors_path)
 
     def test_stack_prior_priors_fall_back_when_artifact_missing(self, tmp_path):
         missing = tmp_path / "missing_stack_priors.yaml"
@@ -380,12 +412,8 @@ class TestScoringConfigDefaults:
 
         assert "worker_explore" not in FALLBACK_BASELINE_TPS_BY_ROLE
         assert "worker_explore" not in FALLBACK_MEMORY_COST_BY_ROLE
-        assert priors.baseline_tps_by_role == _with_q_scorer_aliases(
-            FALLBACK_BASELINE_TPS_BY_ROLE
-        )
-        assert priors.memory_cost_by_role == _with_q_scorer_aliases(
-            FALLBACK_MEMORY_COST_BY_ROLE
-        )
+        assert priors.baseline_tps_by_role == _with_q_scorer_aliases(FALLBACK_BASELINE_TPS_BY_ROLE)
+        assert priors.memory_cost_by_role == _with_q_scorer_aliases(FALLBACK_MEMORY_COST_BY_ROLE)
         assert priors.baseline_tps_source_by_role["frontdoor"] == PRIOR_SOURCE_DEGRADED_FALLBACK
         assert priors.memory_cost_source_by_role["frontdoor"] == PRIOR_SOURCE_DEGRADED_FALLBACK
         assert priors.degraded_reason is not None
@@ -454,7 +482,11 @@ roles:
             assert costs[role] == pytest.approx(1.0)
         assert _RETIRED_ARCHITECT_ROLE not in costs
 
-    def test_descriptor_priors_overlay_clean_existing_roles(self, tmp_path):
+    def test_descriptor_priors_overlay_clean_existing_roles(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "orchestration.repl_memory.q_scorer._baseline_quality_by_role",
+            lambda: {"frontdoor": 0.8},
+        )
         descriptor_path = tmp_path / "model_descriptors.yaml"
         descriptor_path.write_text(
             """
@@ -484,7 +516,11 @@ models:
         assert "not_a_q_scorer_role" not in priors.baseline_tps_by_role
         assert "not_a_q_scorer_role" not in priors.baseline_quality_by_role
 
-    def test_descriptor_priors_skip_role_server_conflicts(self, tmp_path):
+    def test_descriptor_priors_skip_role_server_conflicts(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "orchestration.repl_memory.q_scorer._baseline_quality_by_role",
+            lambda: {"worker_math": 0.8},
+        )
         registry_path = tmp_path / "model_registry.yaml"
         registry_path.write_text(
             """
@@ -529,6 +565,7 @@ models:
         assert got != pytest.approx(0.99), "conflicted descriptor quality leaked through"
         assert 0.0 < got <= 1.0
         from orchestration.repl_memory.q_scorer import _baseline_quality_by_role
+
         assert got == pytest.approx(_baseline_quality_by_role()["worker_math"])
 
     def test_descriptor_priors_fall_back_when_descriptor_missing(self, tmp_path):
@@ -631,9 +668,7 @@ class TestRegistryTpsProvenance:
         assert distinct.unseparated is False
         assert distinct.carries_optimization_evidence is True
 
-        substituted = _performance_tps(
-            "worker_vision", {"performance": {"baseline_tps": 60.0}}
-        )
+        substituted = _performance_tps("worker_vision", {"performance": {"baseline_tps": 60.0}})
         assert substituted is not None
         # Numeric behaviour is deliberately UNCHANGED: baseline still stands in.
         assert substituted.value == pytest.approx(60.0)
@@ -659,9 +694,7 @@ class TestRegistryTpsProvenance:
         registry_path = _write_registry(
             tmp_path / "model_registry.yaml",
             {
-                "worker_vision": {
-                    "performance": {"optimized_tps": 112.2, "baseline_tps": 112.2}
-                },
+                "worker_vision": {"performance": {"optimized_tps": 112.2, "baseline_tps": 112.2}},
                 "vision_escalation": {
                     "performance": {"optimized_tps": 112.2, "baseline_tps": 60.0}
                 },
@@ -705,9 +738,9 @@ class TestRegistryTpsProvenance:
             registry_baseline_tps_priors(registry_path)
 
         messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any(
-            "worker_vision" in m and "UNOPTIMIZED baseline_tps" in m for m in messages
-        ), f"substitution was not logged; got {messages!r}"
+        assert any("worker_vision" in m and "UNOPTIMIZED baseline_tps" in m for m in messages), (
+            f"substitution was not logged; got {messages!r}"
+        )
 
     def test_unseparated_pair_is_logged_not_silent(self, tmp_path, caplog):
         registry_path = _write_registry(
@@ -810,8 +843,7 @@ class TestRegistryTpsProvenance:
             assert floats[target_role] == pytest.approx(legacy)
             checked += 1
         assert checked >= 2, (
-            f"only {checked} live roles exercised the performance path; "
-            "this test would be vacuous"
+            f"only {checked} live roles exercised the performance path; this test would be vacuous"
         )
 
     def test_live_registry_coincidences_are_classified_not_hidden(self):
@@ -1015,9 +1047,7 @@ class TestComputeRewardWithCost:
 # ===== Multi-dimensional cost model tests =====
 
 
-def _compiled_quality_prior(
-    role: str, record: dict[str, Any]
-) -> tuple[float | None, str | None]:
+def _compiled_quality_prior(role: str, record: dict[str, Any]) -> tuple[float | None, str | None]:
     """Re-derive q_scorer's quality projection for ONE compiled priors record.
 
     Mirrors the loader's two layers in orchestration/repl_memory/q_scorer.py:
@@ -1082,7 +1112,9 @@ def test_non_live_quality_never_enters_live_or_degraded_role_maps(tmp_path):
     candidate = {
         "deployment_status": "benchmark_or_candidate",
         "priors": {"quality_for_role": {"value": 0.99}},
-        "serving": {"launch": {"requirements": {"model_path": "/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf"}}},
+        "serving": {
+            "launch": {"requirements": {"model_path": "/models/Qwen3.6-35B-A3B-MTP-Q8_0.gguf"}}
+        },
     }
     priors = {
         "roles": {
@@ -1221,13 +1253,14 @@ class TestMultiDimensionalCost:
             f"{sorted(set(cfg.baseline_quality_by_role) ^ set(expected))}"
         )
 
-        # Existing teeth, kept against the same data: worker_explore is the
-        # q_scorer action label aliased onto worker_general's live priors.
-        assert "worker_explore" in cfg.baseline_quality_by_role
-        assert cfg.baseline_quality_by_role["worker_explore"] == pytest.approx(
-            cfg.baseline_quality_by_role["worker_general"]
-        )
-        assert cfg.baseline_quality_source_by_role["worker_explore"] == PRIOR_SOURCE_STACK_PRIORS
+        # Aliases share a measured prior, or both omit an unmeasured one.
+        if "worker_general" in cfg.baseline_quality_by_role:
+            assert (
+                cfg.baseline_quality_by_role["worker_explore"]
+                == cfg.baseline_quality_by_role["worker_general"]
+            )
+        else:
+            assert "worker_explore" not in cfg.baseline_quality_by_role
 
     def test_config_has_memory_costs(self):
         cfg = ScoringConfig()
@@ -1254,7 +1287,13 @@ class TestMultiDimensionalCost:
 
     def test_quality_gap_penalty_worker(self):
         """Worker action label shares generated worker_general quality."""
-        s = _scorer()
+        s = _scorer(
+            ScoringConfig(
+                baseline_tps_by_role={"worker_explore": 60.7},
+                baseline_quality_by_role={"worker_explore": 0.9},
+                memory_cost_by_role={"worker_explore": 1.0},
+            )
+        )
         # worker_explore at 60.7 t/s, 607 tokens in 10s -> exactly at expected speed.
         cost = {"tokens_generated": 607, "elapsed_seconds": 10.0, "role": "worker_explore"}
         r = s._compute_reward(_make_outcome("success"), [], [], cost_metrics=cost)
@@ -1295,7 +1334,13 @@ class TestMultiDimensionalCost:
 
     def test_worker_beats_architect_on_simple_task(self):
         """Worker on simple task should get higher reward than architect."""
-        s = _scorer()
+        s = _scorer(
+            ScoringConfig(
+                baseline_tps_by_role={"worker_explore": 60.7, "architect_general": 6.75},
+                baseline_quality_by_role={"worker_explore": 0.9, "architect_general": 0.94},
+                memory_cost_by_role={"worker_explore": 1.0, "architect_general": 1.0},
+            )
+        )
         # Worker at expected speed, correct
         worker_cost = {"tokens_generated": 607, "elapsed_seconds": 10.0, "role": "worker_explore"}
         worker_r = s._compute_reward(_make_outcome("success"), [], [], cost_metrics=worker_cost)
@@ -1344,7 +1389,8 @@ def _make_task_entry(data: dict | None = None) -> _FakeEntry:
 
 
 def _make_routing_entry(
-    action: str = "frontdoor", memory_id: str | None = "m-selected",
+    action: str = "frontdoor",
+    memory_id: str | None = "m-selected",
 ) -> _FakeEntry:
     """Create a fake routing_decision entry."""
     entry = _FakeEntry(
@@ -1773,7 +1819,8 @@ class TestMeasuredQualityAndFailClosed:
 
     def test_unmeasured_role_drops_degraded_seed_value(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
-            q_scorer_module, "_baseline_quality_by_role",
+            q_scorer_module,
+            "_baseline_quality_by_role",
             lambda priors=None: {"architect_general": 0.94},
         )
         path = _write_stack_priors(tmp_path / "sp.yaml", self._records())

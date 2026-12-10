@@ -232,6 +232,7 @@ NUMA_HALF_B = ("48-95,144-191", 48)
 # Physical cores only (no SMT siblings), matching src/runtime/partition_slots.py.
 E22_ERA_ID = "E22-cpu-membw-ddr5-5600-20261129"
 GPU_Q1_LANE = ("40-47,136-143", 8)  # PCIe-local MI210 node-1 host lane, membind=1
+GPU_Q2_LANE = ("64-71,160-167", 8)  # PCIe-local MI210 node-2 host lane, membind=2
 GPU_LOCAL_Q1 = ("24-47", 24)  # full PCIe-local MI210 node-1 quarter
 HYBRID_NODE0_16T = ("0-15", 16)  # node-0 16T hybrid / MI210 companion
 CPU_24T_Q0 = ("0-23", 24)
@@ -243,6 +244,7 @@ CPU_48T_HALF_B = ("48-95", 48)
 
 E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
     "GPU_Q1_LANE": GPU_Q1_LANE,
+    "GPU_Q2_LANE": GPU_Q2_LANE,
     "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
     "HYBRID_NODE0_16T": HYBRID_NODE0_16T,
     "CPU_24T_Q0": CPU_24T_Q0,
@@ -254,6 +256,7 @@ E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
 }
 E22_SHAPE_CLASSES: dict[str, str] = {
     "GPU_Q1_LANE": "gpu_host_lane",
+    "GPU_Q2_LANE": "gpu_host_lane",
     "GPU_LOCAL_Q1": "gpu_host_lane",
     "HYBRID_NODE0_16T": "gpu_host_lane",
     "CPU_24T_Q0": "quarter",
@@ -308,8 +311,7 @@ def e22_shape_for_slot(slot_name: str) -> dict[str, object]:
 # Before today 15/19 instances violated the thread rule and 17/19 the policy
 # rule, including exactly the two measured at 2.16x and 1.85x below canonical.
 # All 13 current instances satisfy both.
-_NPS4_NODES = {0: "0-23,96-119", 1: "24-47,120-143",
-               2: "48-71,144-167", 3: "72-95,168-191"}
+_NPS4_NODES = {0: "0-23,96-119", 1: "24-47,120-143", 2: "48-71,144-167", 3: "72-95,168-191"}
 
 
 def _parse_cpus(spec: str) -> set[int]:
@@ -451,6 +453,7 @@ _ROLE_FIELDS = frozenset(
         "numactl_policy_instances",
         "mlock",
         "gpu_host_lane",
+        "gpu_device",
         "spec_overrides",
         # INF-70/C7, opt-in, default absent (= 0 = off). GiB of free memory to
         # force onto EVERY NUMA node before this role's server is launched.
@@ -464,7 +467,9 @@ _ROLE_FIELDS = frozenset(
 )
 
 
-def _load_numa_config(path: Path | None = None) -> tuple[dict[str, dict], dict[str, tuple[str, ...]]]:
+def _load_numa_config(
+    path: Path | None = None,
+) -> tuple[dict[str, dict], dict[str, tuple[str, ...]]]:
     """Load the declared per-role NUMA wiring from stack_topology.yaml.
 
     Returns ``(NUMA_CONFIG, shape_names_by_role)``. The second element preserves
@@ -516,7 +521,9 @@ def _load_numa_config(path: Path | None = None) -> tuple[dict[str, dict], dict[s
         role_shapes: list[str] = []
         for idx, entry in enumerate(raw_instances):
             if not isinstance(entry, dict):
-                raise ValueError(f"stack_numa: numa_config['{role}'].instances[{idx}] must be a mapping")
+                raise ValueError(
+                    f"stack_numa: numa_config['{role}'].instances[{idx}] must be a mapping"
+                )
             unknown = set(entry) - _INSTANCE_FIELDS
             if unknown:
                 raise ValueError(
@@ -569,6 +576,7 @@ def instance_shape_class(role: str, instance_idx: int = 0) -> str | None:
     if not classes or not (0 <= instance_idx < len(classes)):
         return None
     return classes[instance_idx]
+
 
 # Roles that should use --mlock (requires ulimit -l unlimited in launch env)
 MLOCK_ROLES = {role for role, cfg in NUMA_CONFIG.items() if cfg.get("mlock")}
@@ -661,3 +669,48 @@ def resolve_numa_config_from_cards(role: str, model_id: str | None = None) -> di
         "numa_splitting_potential": card.numa_splitting_potential,
         "per_shape_np_optima": dict(card.per_shape_np_optima),
     }
+
+
+def gpu_device_for_role(role: str) -> int | None:
+    """Physical HIP ordinal; aliases inherit their launching host's placement."""
+    from src.registry.registry_loader import load_server_mode
+
+    rows = load_server_mode()
+    row = rows.get(role, {})
+    host = row.get("alias_of") if isinstance(row, dict) else None
+    if not host:
+        host = next(
+            (
+                name
+                for name, cfg in rows.items()
+                if isinstance(cfg, dict) and role in (cfg.get("shared_with") or [])
+            ),
+            role,
+        )
+    value = NUMA_CONFIG.get(host, {}).get("gpu_device")
+    if value is None and isinstance(row, dict):
+        value = row.get("gpu_device")
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < -1):
+        raise ValueError(f"invalid gpu_device for {role}: {value!r}")
+    return value
+
+
+def gpu1_slot_roles() -> tuple[str, ...]:
+    """Only managed GPU-1 hosts; aliases resolve through these processes."""
+    return tuple(role for role, cfg in NUMA_CONFIG.items() if cfg.get("gpu_device") == 1)
+
+
+def localize_gpu_devices(cmd: list[str], role: str) -> list[str]:
+    """HIP visibility renumbers the selected physical card to local ROCm0."""
+    device = gpu_device_for_role(role)
+    localized = list(cmd)
+    if device is None or device < 0:
+        return localized
+    for flag in ("--device", "--device-draft"):
+        if flag in localized:
+            index = localized.index(flag) + 1
+            if localized[index] == f"ROCm{device}":
+                localized[index] = "ROCm0"
+            elif localized[index] != "none":
+                raise ValueError(f"{role}: {flag} crosses the isolated GPU slot")
+    return localized

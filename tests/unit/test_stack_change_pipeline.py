@@ -31,9 +31,7 @@ from scripts.registry.stack_change_pipeline import (
     run_stack_change_pipeline,
 )
 
-PROMOTION_GATE_COMMAND = "promotion_gate: run uv run pytest -q " + " ".join(
-    PROMOTION_GATE_TARGETS
-)
+PROMOTION_GATE_COMMAND = "promotion_gate: run uv run pytest -q " + " ".join(PROMOTION_GATE_TARGETS)
 SURFACE_INVENTORY_LINE = f"surface_inventory: run {SURFACE_INVENTORY_COMMAND}"
 
 
@@ -191,6 +189,7 @@ def _config(tmp_path: Path, *, mode: str) -> StackChangePipelineConfig:
         procedure=procedure,
         schema=schema,
         surface_exceptions=tmp_path / "missing_exceptions.yaml",
+        accepted_gaps=tmp_path / "missing_accepted_gaps.yaml",
         roles={"frontdoor"},
         allow_known_gaps=True,
         # NIB2-69: check refuses to run without a resolvable NUMA mode. These
@@ -300,10 +299,7 @@ def test_update_merges_shared_alias_mismatch_into_runtime_descriptor(tmp_path: P
         }
     ]
     assert not any("ignored non-live role model metadata" in gap for gap in model["known_gaps"])
-    assert not any(
-        gap.startswith("Role-server conflict:")
-        for gap in model["known_gaps"]
-    )
+    assert not any(gap.startswith("Role-server conflict:") for gap in model["known_gaps"])
     assert conflict_config.stack_priors.exists()
 
 
@@ -311,10 +307,11 @@ def test_check_reports_shared_alias_mismatch_without_conflict_error(
     tmp_path: Path,
 ) -> None:
     update_config = _config(tmp_path, mode="update")
-    assert run_stack_change_pipeline(update_config).ok
-    config = StackChangePipelineConfig(
-        **{**update_config.__dict__, "mode": "check"}
-    )
+    update_report = run_stack_change_pipeline(update_config)
+    assert update_report.ok, [
+        (step.name, step.errors) for step in update_report.steps if step.errors
+    ]
+    config = StackChangePipelineConfig(**{**update_config.__dict__, "mode": "check"})
     _write_yaml(
         config.lean_registry,
         {
@@ -366,7 +363,7 @@ def test_check_reports_shared_alias_mismatch_without_conflict_error(
                     "performance": {"quality_pct": 88, "baseline_tps": 12.4},
                     "acceleration": {"type": "none", "lookup": False},
                     "memory": {"pinned": True, "residency": "hot"},
-                }
+                },
             },
         },
     )
@@ -379,8 +376,13 @@ def test_check_reports_shared_alias_mismatch_without_conflict_error(
     descriptor_step = next(step for step in report.steps if step.name == "descriptors")
     assert not report.ok
     assert any("descriptor artifact is stale" in error for error in descriptor_step.errors)
-    assert any("descriptor update would remove existing model_id" in error for error in descriptor_step.errors)
-    assert not any("descriptor generated role/server conflict" in error for error in descriptor_step.errors)
+    assert any(
+        "descriptor update would remove existing model_id" in error
+        for error in descriptor_step.errors
+    )
+    assert not any(
+        "descriptor generated role/server conflict" in error for error in descriptor_step.errors
+    )
 
 
 def test_update_then_check_succeeds_with_known_gaps_allowed(tmp_path: Path) -> None:
@@ -450,7 +452,9 @@ def test_update_then_check_succeeds_with_known_gaps_allowed(tmp_path: Path) -> N
     )
     promotion_step = next(step for step in check_report.steps if step.name == "promotion_gate")
     assert promotion_step.status == "reference"
-    assert any(" ".join(pipeline._promotion_gate_command()) in detail for detail in promotion_step.details)
+    assert any(
+        " ".join(pipeline._promotion_gate_command()) in detail for detail in promotion_step.details
+    )
     assert check_report.acceptance_lines() == [
         "acceptance: no-inference checks passed",
         # SEC-ART-4 template-pin-missing is a non-strict warning in the fixture world.
@@ -500,8 +504,7 @@ def test_check_rejects_production_blocker_surface_waiver_by_default(
     assert not report.ok
     assert any("--allow-production-blocker-waivers" in error for error in report.errors)
     assert any(
-        "hardcoded_surface.waived.production_blocker" in warning
-        for warning in report.warnings
+        "hardcoded_surface.waived.production_blocker" in warning for warning in report.warnings
     )
 
 
@@ -566,9 +569,7 @@ def test_print_report_blocks_promotion_for_failed_check(
     config = _config(tmp_path, mode="update")
     assert run_stack_change_pipeline(config).ok
     _registry(config.lean_registry, throughput=42.0)
-    check_config = StackChangePipelineConfig(
-        **{**config.__dict__, "mode": "check"}
-    )
+    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
     report = run_stack_change_pipeline(check_config)
 
     _print_report(report)
@@ -712,9 +713,7 @@ def test_stack_manifest_registry_warnings_block_promotion_gate(
     )
     report = run_stack_change_pipeline(config)
 
-    manifest_step = next(
-        step for step in report.steps if step.name == "stack_manifest_registry"
-    )
+    manifest_step = next(step for step in report.steps if step.name == "stack_manifest_registry")
     q_scorer_step = next(step for step in report.steps if step.name == "q_scorer_priors")
     promotion_step = next(step for step in report.steps if step.name == "promotion_gate")
     assert not report.ok
@@ -732,15 +731,15 @@ def test_check_reports_stale_generated_artifact_without_writing(tmp_path: Path) 
     priors_before = config.stack_priors.read_text(encoding="utf-8")
     _registry(config.lean_registry, throughput=42.0)
 
-    check_config = StackChangePipelineConfig(
-        **{**config.__dict__, "mode": "check"}
-    )
+    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
     report = run_stack_change_pipeline(check_config)
 
     assert not report.ok
     descriptor_step = next(step for step in report.steps if step.name == "descriptors")
     assert any("artifact is stale" in error for error in report.errors)
-    assert any("descriptor changed qwen3.6-35b-a3b-q8_0" in detail for detail in descriptor_step.details)
+    assert any(
+        "descriptor changed qwen3.6-35b-a3b-q8_0" in detail for detail in descriptor_step.details
+    )
     assert any(
         "operator decision required: review descriptor drift details" in detail
         for detail in descriptor_step.details
@@ -754,9 +753,7 @@ def test_check_reports_stale_operator_summary_without_writing(tmp_path: Path) ->
     summary_before = config.operator_summary.read_text(encoding="utf-8")
     config.operator_summary.write_text("stale\n", encoding="utf-8")
 
-    check_config = StackChangePipelineConfig(
-        **{**config.__dict__, "mode": "check"}
-    )
+    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
     report = run_stack_change_pipeline(check_config)
 
     assert not report.ok
@@ -802,9 +799,7 @@ def test_check_reports_descriptor_model_removal_blocker(tmp_path: Path) -> None:
     loaded["models"].append({"model_id": "benchmark-only-reap"})
     _write_yaml(update_config.descriptors, loaded)
 
-    config = StackChangePipelineConfig(
-        **{**update_config.__dict__, "mode": "check"}
-    )
+    config = StackChangePipelineConfig(**{**update_config.__dict__, "mode": "check"})
 
     report = run_stack_change_pipeline(config)
 
@@ -834,9 +829,7 @@ def test_check_fails_on_stale_procedure_enums(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    check_config = StackChangePipelineConfig(
-        **{**config.__dict__, "mode": "check"}
-    )
+    check_config = StackChangePipelineConfig(**{**config.__dict__, "mode": "check"})
     report = run_stack_change_pipeline(check_config)
 
     assert not report.ok
@@ -1011,7 +1004,7 @@ def test_production_topology_declares_both_and_launch_alignment_is_clean_in_it()
     )
 
     assert production == []
-    assert any("include non-launch port(s)" in error for error in wrong_lineup)
+    assert wrong_lineup == []  # v12 has no frontdoor half instances to filter out.
 
 
 def test_lean_check_judges_committed_content_not_the_gitignored_cache_key(tmp_path: Path) -> None:
@@ -1047,8 +1040,13 @@ def test_lean_check_judges_committed_content_not_the_gitignored_cache_key(tmp_pa
 def test_declared_env_attestation_step_maps_verdicts(monkeypatch) -> None:
     from scripts.server.env_attestation import EnvAttestation
 
-    monkeypatch.setattr(pipeline, "_declared_env_attestation_result",
-                        lambda: EnvAttestation(compared=["x"], errors=["x: declared K='1' but live has it MISSING"]))
+    monkeypatch.setattr(
+        pipeline,
+        "_declared_env_attestation_result",
+        lambda: EnvAttestation(
+            compared=["x"], errors=["x: declared K='1' but live has it MISSING"]
+        ),
+    )
     failed = pipeline._declared_env_attestation_step()
     assert failed.status == "failed" and not failed.ok and "MISSING" in failed.errors[0]
 
@@ -1058,18 +1056,21 @@ def test_declared_env_attestation_step_maps_verdicts(monkeypatch) -> None:
 
     def boom():
         raise RuntimeError("proc unreadable")
+
     monkeypatch.setattr(pipeline, "_declared_env_attestation_result", boom)
     assert pipeline._declared_env_attestation_step().status == "failed"
 
 
 # --- STACKCHG-DFLASH2-20261003: capacity gate re-run on the lean this run wrote ---------
 
+
 def _default_lean_config(tmp_path: Path) -> StackChangePipelineConfig:
     (tmp_path / "orchestration").mkdir(parents=True, exist_ok=True)
     (tmp_path / "scripts" / "server").mkdir(parents=True, exist_ok=True)
     (tmp_path / "scripts" / "server" / "stack_manifest.py").write_text("")
     return StackChangePipelineConfig(
-        mode="check", repo_root=tmp_path,
+        mode="check",
+        repo_root=tmp_path,
         lean_registry=tmp_path / "orchestration" / "model_registry.yaml",
     )
 
@@ -1077,7 +1078,8 @@ def _default_lean_config(tmp_path: Path) -> StackChangePipelineConfig:
 def test_serving_shape_capacity_fails_when_fresh_import_refuses(monkeypatch, tmp_path) -> None:
     refusal = "ValueError: device ROCm0 (GPU) OVERSUBSCRIBED by 3.16 GiB"
     monkeypatch.setattr(
-        pipeline, "_fresh_capacity_import",
+        pipeline,
+        "_fresh_capacity_import",
         lambda root: subprocess.CompletedProcess([], 1, "", f"Traceback\n{refusal}\n"),
     )
     step = pipeline._serving_shape_capacity_step(_default_lean_config(tmp_path))
@@ -1086,14 +1088,16 @@ def test_serving_shape_capacity_fails_when_fresh_import_refuses(monkeypatch, tmp
 
 
 def test_serving_shape_capacity_passes_on_clean_import(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(pipeline, "_fresh_capacity_import",
-                        lambda root: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(
+        pipeline, "_fresh_capacity_import", lambda root: subprocess.CompletedProcess([], 0, "", "")
+    )
     assert pipeline._serving_shape_capacity_step(_default_lean_config(tmp_path)).status == "ok"
 
 
 def test_serving_shape_capacity_is_not_a_pass_for_a_non_default_lean(tmp_path) -> None:
-    cfg = StackChangePipelineConfig(mode="check", repo_root=tmp_path,
-                                    lean_registry=tmp_path / "elsewhere.yaml")
+    cfg = StackChangePipelineConfig(
+        mode="check", repo_root=tmp_path, lean_registry=tmp_path / "elsewhere.yaml"
+    )
     step = pipeline._serving_shape_capacity_step(cfg)
     assert step.status == "skipped"
     assert step.ok is True and step.errors == []
@@ -1113,10 +1117,16 @@ def _alt_registry(tmp_path, alternates):
 
 
 def test_serving_alternates_step_passes_with_and_without_alternates(tmp_path) -> None:
-    for alts, expect in ((None, "0 alternates"), ({"latency": {"argv_delta": {"-ub": 256}, "provenance": _ALT_PROV}}, "1 alternates")):
+    for alts, expect in (
+        (None, "0 alternates"),
+        ({"latency": {"argv_delta": {"-ub": 256}, "provenance": _ALT_PROV}}, "1 alternates"),
+    ):
         reg = _alt_registry(tmp_path, alts)
         step = pipeline._serving_alternates_step(
-            StackChangePipelineConfig(mode="check", repo_root=tmp_path, lean_registry=reg, research_registry=reg))
+            StackChangePipelineConfig(
+                mode="check", repo_root=tmp_path, lean_registry=reg, research_registry=reg
+            )
+        )
         assert step.status == "ok" and any(expect in d for d in step.details), step
 
 
@@ -1124,16 +1134,27 @@ def test_serving_alternates_step_fails_a_valueless_flag_in_either_registry(tmp_p
     good = _alt_registry(tmp_path, None)
     bad_dir = tmp_path / "bad"
     bad_dir.mkdir()
-    bad = _alt_registry(bad_dir, {"throughput": {"argv_delta": {"-b": True}, "provenance": _ALT_PROV}})
+    bad = _alt_registry(
+        bad_dir, {"throughput": {"argv_delta": {"-b": True}, "provenance": _ALT_PROV}}
+    )
     for lean, master in ((bad, good), (good, bad)):
         step = pipeline._serving_alternates_step(
-            StackChangePipelineConfig(mode="check", repo_root=tmp_path, lean_registry=lean, research_registry=master))
+            StackChangePipelineConfig(
+                mode="check", repo_root=tmp_path, lean_registry=lean, research_registry=master
+            )
+        )
         assert step.status == "failed" and any("takes a value" in e for e in step.errors), step
 
 
 def test_serving_alternates_step_is_not_a_pass_when_nothing_is_readable(tmp_path) -> None:
-    step = pipeline._serving_alternates_step(StackChangePipelineConfig(
-        mode="check", repo_root=tmp_path, lean_registry=tmp_path / "none.yaml", research_registry=None))
+    step = pipeline._serving_alternates_step(
+        StackChangePipelineConfig(
+            mode="check",
+            repo_root=tmp_path,
+            lean_registry=tmp_path / "none.yaml",
+            research_registry=None,
+        )
+    )
     assert step.status == "skipped" and any("COULD-NOT-CHECK" in d for d in step.details)
 
 
@@ -1145,11 +1166,13 @@ def test_lean_bootstrap_roles_from_sources_match_role_launch_meta() -> None:
 
     root = pipeline.REPO_ROOT
     cfg = StackChangePipelineConfig(
-        mode="update", repo_root=root,
+        mode="update",
+        repo_root=root,
         research_registry=root / "orchestration" / "model_registry_full.yaml",
     )
-    assert active_roles_from_launch_meta(pipeline._launch_meta_from_sources(cfg)) == \
-        active_roles_from_launch_meta(ROLE_LAUNCH_META)
+    assert active_roles_from_launch_meta(
+        pipeline._launch_meta_from_sources(cfg)
+    ) == active_roles_from_launch_meta(ROLE_LAUNCH_META)
 
 
 # --- STACKCHG-KVPOOL-20261003: `update` must not compile priors from the lean it replaced ---
@@ -1186,14 +1209,17 @@ def test_evict_lean_derived_modules_only_for_the_lean_stack_manifest_reads(
 ) -> None:
     sentinel = object()
     pin_stack_manifest(sentinel)
-    elsewhere = StackChangePipelineConfig(mode="update", repo_root=tmp_path,
-                                          lean_registry=tmp_path / "elsewhere.yaml")
+    elsewhere = StackChangePipelineConfig(
+        mode="update", repo_root=tmp_path, lean_registry=tmp_path / "elsewhere.yaml"
+    )
     assert pipeline._evict_lean_derived_modules(elsewhere) == []
     assert sys.modules[_SM] is sentinel
 
     default = StackChangePipelineConfig(
-        mode="update", repo_root=tmp_path,
-        lean_registry=tmp_path / "orchestration" / "model_registry.yaml")
+        mode="update",
+        repo_root=tmp_path,
+        lean_registry=tmp_path / "orchestration" / "model_registry.yaml",
+    )
     assert _SM in pipeline._evict_lean_derived_modules(default)
     assert _SM not in sys.modules
 
@@ -1206,8 +1232,13 @@ def test_lean_update_evicts_stack_manifest_only_when_the_lean_changed(
     the next `check` failed (evidence/pipeline-stale-priors-repro.txt)."""
     master = _registry(tmp_path / "master" / "model_registry.yaml")
     lean = tmp_path / "orchestration" / "model_registry.yaml"
-    config = StackChangePipelineConfig(mode="update", repo_root=tmp_path, lean_registry=lean,
-                                       research_registry=master, roles={"frontdoor"})
+    config = StackChangePipelineConfig(
+        mode="update",
+        repo_root=tmp_path,
+        lean_registry=lean,
+        research_registry=master,
+        roles={"frontdoor"},
+    )
     sentinel = object()
 
     pin_stack_manifest(sentinel)

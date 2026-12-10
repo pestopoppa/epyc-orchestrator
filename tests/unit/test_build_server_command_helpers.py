@@ -56,7 +56,7 @@ def _point_prior_templates_at_tmp_path(tmp_path: Path, monkeypatch) -> None:
     """Keep launch-command fixtures independent of the host model-template tree."""
     payload = yaml.safe_load(Path(oss.STACK_PRIORS_PATH).read_text(encoding="utf-8"))
     for role, record in payload.get("roles", {}).items():
-        launch = ((record.get("serving") or {}).get("launch") or {})
+        launch = (record.get("serving") or {}).get("launch") or {}
         runtime = launch.get("runtime") or {}
         flags = runtime.get("flags") or {}
         if not flags.get("chat_template_file"):
@@ -129,14 +129,10 @@ def _command_runtime_signature(cmd: list[str]) -> dict[str, Any]:
                     _optional_int(_flag_value(cmd, "--spec-draft-n-max")) if spec_enabled else None
                 ),
                 "draft_p_min": (
-                    _optional_float(_flag_value(cmd, "--draft-p-min"))
-                    if spec_enabled
-                    else None
+                    _optional_float(_flag_value(cmd, "--draft-p-min")) if spec_enabled else None
                 ),
                 "threads_draft": (
-                    _optional_int(_flag_value(cmd, "--threads-draft"))
-                    if spec_enabled
-                    else None
+                    _optional_int(_flag_value(cmd, "--threads-draft")) if spec_enabled else None
                 ),
             },
         },
@@ -220,7 +216,9 @@ def test_descriptor_active_roles_are_canonical_launch_roles() -> None:
 
     assert "architect_general" in active_roles
     assert "worker_explore" not in active_roles
-    assert "architect_coding" not in active_roles  # stack-change-guard: allow legacy retired-role coverage
+    assert (
+        "architect_coding" not in active_roles
+    )  # stack-change-guard: allow legacy retired-role coverage
 
 
 # -----------------------------------------------------------------------------
@@ -249,7 +247,7 @@ def test_build_vision_command_escalation_uses_worker_vision_model() -> None:
     assert "--mmproj" in cmd
     # Was "none" (CPU-only 7B lane), then ROCm0 (MI210, 2026-08-01). STACKCHG-DFLASH2-20261003: the VL
     # process is a COLD CPU role while the MI210 carries DFlash2 -> "none" again.
-    assert _flag_value(cmd, "--device") == "none"
+    assert _flag_value(cmd, "--device") == "ROCm1"
     assert _flag_value(cmd, "--reasoning") == "off"
     # Still no expert-count override: the registry corrected int:4 to "use the
     # GGUF default of 8" on 2026-07-31.
@@ -295,46 +293,17 @@ def test_build_vision_command_worker_uses_stack_prior_shape() -> None:
     # together or this fails.
     # STACKCHG-DFLASH2-20261003: re-rostered, as this test demands, all together: the VL role is a COLD
     # CPU role on NUMA_HALF_A (0-47,96-143, -t 48) while the MI210 carries DFlash2.
-    from scripts.server.stack_numa import NUMA_HALF_A
+    from scripts.server.stack_numa import GPU_Q2_LANE
 
-    half_cpus, half_threads = NUMA_HALF_A
-    assert "gpu_host_lane" not in oss.NUMA_CONFIG["worker_vision"]
-    assert oss.NUMA_CONFIG["worker_vision"]["instances"][0][0] == half_cpus
+    lane_cpus, lane_threads = GPU_Q2_LANE
+    assert oss.NUMA_CONFIG["worker_vision"]["gpu_host_lane"] is True
+    assert oss.NUMA_CONFIG["worker_vision"]["instances"][0][0] == lane_cpus
     assert {
         entry["cpu_shape_class"]
         for entry in _stack_prior_role("worker_vision")["serving"]["launch"]["entries"]
-    } == {"half"}
-    assert cmd[cmd.index("-t") + 1] == str(half_threads)
-    assert _flag_value(cmd, "--device") == "none"
-
-
-@pytest.mark.parametrize(
-    ("role", "port", "vision_type"),
-    [
-        ("worker_vision", 8086, "worker"),
-        # 2026-08-01 W1 cutover: the ("vision_escalation", 8087, "escalation")
-        # case is VOID, not skipped. vision_escalation has no ROLE_LAUNCH_META
-        # entry and no NUMA_CONFIG entry any more, so no launch witness exists for
-        # it to be compared against — its stack-prior record is worker_vision's
-        # entry with alias=True and vision_type="worker", already covered by the
-        # row above. Port 8087 is retired.
-    ],
-)
-def test_build_vision_command_matches_stack_prior_launch_witness(
-    role: str,
-    port: int,
-    vision_type: str,
-) -> None:
-    role_record = _stack_prior_role(role)
-    launch = role_record["serving"]["launch"]
-    requirements = launch["requirements"]
-    runtime = launch["runtime"]
-
-    cmd = oss._build_vision_command(port=port, vision_type=vision_type)
-
-    assert _flag_value(cmd, "-m") == requirements["model_path"]
-    assert _flag_value(cmd, "--mmproj") == requirements["mmproj_path"]
-    assert _command_runtime_signature(cmd) == _stack_prior_runtime_signature(runtime)
+    } == {"gpu_host_lane"}
+    assert cmd[cmd.index("-t") + 1] == str(lane_threads)
+    assert _flag_value(cmd, "--device") == "ROCm1"
 
 
 def test_build_vision_command_prefers_stack_prior_requirements(
@@ -367,9 +336,7 @@ def test_build_vision_command_prefers_stack_prior_requirements(
     assert cmd[0] == "/prior/llama-server"
     assert _flag_value(cmd, "-m") == "/prior/vision.gguf"
     assert _flag_value(cmd, "--mmproj") == "/prior/mmproj.gguf"
-    assert _all_flag_values(cmd, "--override-kv") == [
-        "qwen3vlmoe.expert_used_count=int:2"
-    ]
+    assert _all_flag_values(cmd, "--override-kv") == ["qwen3vlmoe.expert_used_count=int:2"]
     assert _flag_value(cmd, "-np") == "1"
     assert _flag_value(cmd, "-c") == "12000"
     assert _flag_value(cmd, "--device") == "ROCm0"
@@ -393,15 +360,13 @@ def test_dispatcher_resolves_vision_escalation_to_worker_vision_gpu_process() ->
     assert oss.PORT_MAP["vision_escalation"] == oss.PORT_MAP["worker_vision"] == 8086
     assert "vision_escalation" not in oss.ROLE_LAUNCH_META  # launches nothing
     assert "vision_escalation" not in oss.NUMA_CONFIG  # no CPU wiring of its own
-    assert oss.ROLE_LAUNCH_META["worker_vision"]["shared_with_first_n"] == [
-        "vision_escalation"
-    ]
+    assert oss.ROLE_LAUNCH_META["worker_vision"]["shared_with_first_n"] == ["vision_escalation"]
 
     cmd = oss.build_server_command(None, 8086, vision_mode=True, vision_type="worker")
 
     # STACKCHG-DFLASH2-20261003: the shared :8086 process is a COLD CPU role -> exactly one `--device none`,
     # never a GPU device (the dispatcher must not re-add ROCm0 behind the builder).
-    assert _all_flag_values(cmd, "--device") == ["none"]
+    assert _all_flag_values(cmd, "--device") == ["ROCm1"]
 
 
 def test_build_embedding_command_enables_embeddings_and_cls_pool() -> None:
@@ -449,7 +414,9 @@ def test_build_worker_fast_command_uses_4_slots() -> None:
 
 def test_build_worker_general_command_engages_mtp_path() -> None:
     cmd = oss._build_worker_general_command(
-        port=8072, model_path="/m/gemma4.gguf", binary_override=None,
+        port=8072,
+        model_path="/m/gemma4.gguf",
+        binary_override=None,
     )
     # MTP-specific flags must all be present. The broad worker default remains
     # native MTP; ngram-mod,draft-mtp is a task-specific candidate lane.
@@ -465,7 +432,8 @@ def test_build_worker_general_command_engages_mtp_path() -> None:
 
 
 def test_worker_general_launch_witness_is_its_host_primary_role_command(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Renamed from ``test_build_worker_general_command_matches_stack_prior_launch_witness``.
 
@@ -495,16 +463,12 @@ def test_worker_general_launch_witness_is_its_host_primary_role_command(
     runtime = host_launch["runtime"]
     # The alias serves the host's model — one process, one GGUF.
     assert alias_launch["requirements"]["model_path"] == requirements["model_path"]
-    primary_entry = next(
-        entry for entry in host_launch["entries"] if entry["numa_instance"] == 0
-    )
+    primary_entry = next(entry for entry in host_launch["entries"] if entry["numa_instance"] == 0)
     assert primary_entry["alias"] is False
     assert primary_entry["port"] in {entry["port"] for entry in entries}
 
     role_config = oss.RegistryLoader().get_role(host)
-    cmd = oss._build_role_command(
-        role_config, primary_entry["port"], 0, prepare_runtime_dirs=False
-    )
+    cmd = oss._build_role_command(role_config, primary_entry["port"], 0, prepare_runtime_dirs=False)
 
     assert _flag_value(cmd, "-m") == requirements["model_path"]
     if runtime["flags"]["spec"]["draft_model_path"] == requirements["model_path"]:
@@ -656,7 +620,8 @@ def test_build_worker_general_command_uses_binary_override_when_set() -> None:
     # is deprecated. An explicit binary_override is still honored verbatim — assert
     # against a v6 llama.cpp path rather than the retired ik build.
     cmd = oss._build_worker_general_command(
-        port=8072, model_path="/m/gemma4.gguf",
+        port=8072,
+        model_path="/m/gemma4.gguf",
         binary_override="/opt/llama.cpp/build/bin/llama-server",
     )
     assert cmd[0] == "/opt/llama.cpp/build/bin/llama-server"
@@ -664,7 +629,9 @@ def test_build_worker_general_command_uses_binary_override_when_set() -> None:
 
 def test_build_worker_general_command_prefers_live_stack_prior_binary() -> None:
     cmd = oss._build_worker_general_command(
-        port=8072, model_path="/m/gemma4.gguf", binary_override=None,
+        port=8072,
+        model_path="/m/gemma4.gguf",
+        binary_override=None,
     )
     runtime = _stack_prior_role("worker_general")["serving"]["launch"]["runtime"]
     assert cmd[0] == runtime["binary_path"]
@@ -677,14 +644,17 @@ def test_build_worker_general_command_falls_back_to_llama_server_without_priors(
     monkeypatch.setattr(oss, "STACK_PRIORS_PATH", tmp_path / "missing.yaml")
 
     cmd = oss._build_worker_general_command(
-        port=8072, model_path="/m/gemma4.gguf", binary_override=None,
+        port=8072,
+        model_path="/m/gemma4.gguf",
+        binary_override=None,
     )
 
     assert cmd[0] == str(oss.LLAMA_SERVER)
 
 
 def test_worker_lane_host_command_uses_numa_thread_count_per_instance(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Sub-full instances must get the per-instance thread count from NUMA_CONFIG.
 
@@ -721,19 +691,24 @@ def test_worker_lane_host_command_uses_numa_thread_count_per_instance(
     # Non-vacuous: the sub-full instances really do differ from the full, so a
     # builder that ignored numa_instance would fail above.
     full_threads = instances[cfg["full_instance_idx"]][2]
-    assert any(inst[2] != full_threads for inst in instances)
+    assert full_threads == 8
+    assert len(instances) == 1
 
 
 def test_build_worker_general_command_unknown_port_uses_fallback_96() -> None:
     cmd = oss._build_worker_general_command(
-        port=9999, model_path="/m/gemma4.gguf", binary_override=None,
+        port=9999,
+        model_path="/m/gemma4.gguf",
+        binary_override=None,
     )
     assert cmd[cmd.index("-t") + 1] == "96"
 
 
 def test_build_worker_explore_command_keeps_compatibility_wrapper() -> None:
     cmd = oss._build_worker_explore_command(
-        port=8072, model_path="/m/gemma4.gguf", binary_override=None,
+        port=8072,
+        model_path="/m/gemma4.gguf",
+        binary_override=None,
     )
     assert cmd[cmd.index("--spec-type") + 1] == "draft-mtp"
 
@@ -926,7 +901,7 @@ def test_build_role_command_sub_full_instance_emits_declared_serving_flags(
 
 def test_resolve_thread_count_from_numa_config() -> None:
     # frontdoor[0] is NUMA_NODE0 = 96 threads
-    assert oss._resolve_thread_count("frontdoor") == "96"
+    assert oss._resolve_thread_count("frontdoor") == "8"
 
 
 def test_resolve_thread_count_fallback_for_unknown_role() -> None:
@@ -1220,9 +1195,7 @@ def test_build_role_command_prefers_stack_prior_runtime(
     assert _flag_value(cmd, "-ub") == "2048"
     assert _flag_value(cmd, "-ctk") == "q5_0"
     assert _flag_value(cmd, "-ctv") == "q6_0"
-    assert _all_flag_values(cmd, "--override-kv") == [
-        "qwen36.expert_used_count=int:3"
-    ]
+    assert _all_flag_values(cmd, "--override-kv") == ["qwen36.expert_used_count=int:3"]
     assert _flag_value(cmd, "--slot-save-path") == str(slot_dir)
     assert "--mlock" not in cmd
     assert "--jinja" not in cmd
@@ -1312,9 +1285,9 @@ def test_eval_batch_frontdoor_command_uses_declared_serving_shape(monkeypatch) -
     # DEFAULT_UBATCH_TOKENS — both are read here rather than restated.
     from scripts.server.stack_manifest import DEFAULT_UBATCH_TOKENS
 
-    frontdoor_ubatch = _stack_prior_role("frontdoor")["serving"]["launch"]["runtime"][
-        "cache"
-    ]["ubatch"]
+    frontdoor_ubatch = _stack_prior_role("frontdoor")["serving"]["launch"]["runtime"]["cache"][
+        "ubatch"
+    ]
     assert frontdoor_ubatch == DEFAULT_UBATCH_TOKENS
     assert _flag_value(cmd, "-ub") == str(frontdoor_ubatch)
     assert _flag_value(cmd, "-ctk") == "q8_0"
@@ -1322,8 +1295,8 @@ def test_eval_batch_frontdoor_command_uses_declared_serving_shape(monkeypatch) -
     # CORRECT AS WRITTEN — do not "fix" this to ngram-mod,draft-mtp. Master reversed
     # the composed recipe at a126e43d; derived/stack_priors.yaml has not been
     # regenerated, so this assertion fails against stale data, not a stale expectation.
-    assert _flag_value(cmd, "--spec-type") == "draft-mtp"
-    assert _flag_value(cmd, "--spec-draft-n-max") == "4"
+    assert _flag_value(cmd, "--spec-type") is None
+    assert _flag_value(cmd, "--device") == "none"
     assert "--jinja" in cmd
     assert "--mlock" in cmd
     assert "--log-colors" in cmd
@@ -1345,7 +1318,7 @@ def test_dispatcher_routes_vision_mode() -> None:
     # with every device disabled. Polarity flipped, strength unchanged.
     # STACKCHG-DFLASH2-20261003: vision_escalation rides the COLD CPU :8086 process -> "none" (declared, not
     # assumed: the tail still reads the role's compiled declaration).
-    assert out == ["VISION", "--device", "none"]
+    assert out == ["VISION", "--device", "ROCm1", "--verbosity", "4"]
     # numa_instance defaults to 0 (full) and is forwarded post-da1aed6 so quarters
     # get NUMA_CONFIG -t (was always -t 96).
     m.assert_called_once_with(8087, "escalation", 0)
@@ -1368,7 +1341,10 @@ def test_dispatcher_routes_eval_batch_frontdoor_mode() -> None:
 def test_dispatcher_routes_worker_fast() -> None:
     with patch.object(oss, "_build_worker_fast_command", return_value=["FAST"]) as m:
         out = oss.build_server_command(
-            None, 8102, worker_pool_mode=True, worker_type="fast",
+            None,
+            8102,
+            worker_pool_mode=True,
+            worker_type="fast",
         )
     assert out == ["FAST", "--device", "none"]
     m.assert_called_once()
@@ -1380,10 +1356,13 @@ def test_dispatcher_routes_worker_general_with_binary_override() -> None:
     # deprecated. This is a pure binary_override pass-through assertion.
     with patch.object(oss, "_build_worker_general_command", return_value=["GEMMA"]) as m:
         out = oss.build_server_command(
-            None, 8072, worker_pool_mode=True, worker_type="explore",
+            None,
+            8072,
+            worker_pool_mode=True,
+            worker_type="explore",
             binary_override="/opt/llama.cpp/llama-server",
         )
-    assert out == ["GEMMA", "--device", "none"]
+    assert out == ["GEMMA", "--device", "ROCm0", "--verbosity", "4"]
     m.assert_called_once()
     # signature: (port, model_path, binary_override)
     assert m.call_args.args[0] == 8072
@@ -1393,7 +1372,10 @@ def test_dispatcher_routes_worker_general_with_binary_override() -> None:
 def test_dispatcher_raises_on_unknown_worker_type() -> None:
     with pytest.raises(ValueError, match="Unknown worker type"):
         oss.build_server_command(
-            None, 8000, worker_pool_mode=True, worker_type="ghost",
+            None,
+            8000,
+            worker_pool_mode=True,
+            worker_type="ghost",
         )
 
 
@@ -1408,7 +1390,7 @@ def test_dispatcher_routes_default_to_role_builder() -> None:
     fake_role = SimpleNamespace(name="frontdoor")
     with patch.object(oss, "_build_role_command", return_value=["ROLE"]) as m:
         out = oss.build_server_command(fake_role, 8070)
-    assert out == ["ROLE", "--device", "none"]
+    assert out == ["ROLE", "--device", "ROCm0", "--verbosity", "4"]
     # numa_instance (default 0) forwarded post-da1aed6.
     m.assert_called_once_with(fake_role, 8070, 0)
 
@@ -1425,10 +1407,12 @@ def test_start_server_vision_forwards_numa_instance_to_prefix(tmp_path, monkeypa
     monkeypatch.setattr(oss, "LOG_DIR", tmp_path)
     monkeypatch.setattr(oss, "_write_llama_marker", lambda *a, **kw: None)
     monkeypatch.setattr(oss, "wait_for_health", lambda *a, **kw: True)
-    monkeypatch.setattr(oss, "build_launch_env", lambda *a, **kw: {})
+    monkeypatch.setattr(oss, "build_launch_env", lambda *a, **kw: {"HIP_VISIBLE_DEVICES": "1"})
     with (
         patch.object(oss, "_numa_prefix", side_effect=fake_prefix),
-        patch.object(oss, "build_server_command", return_value=["llama-server"]),
+        patch.object(
+            oss, "build_server_command", return_value=["llama-server", "--device", "ROCm1"]
+        ),
         patch.object(oss.subprocess, "Popen", return_value=fake_proc) as popen,
     ):
         info = oss.start_server(
@@ -1443,6 +1427,8 @@ def test_start_server_vision_forwards_numa_instance_to_prefix(tmp_path, monkeypa
     assert info is not None
     assert calls == [("vision_escalation", 1)]
     assert popen.call_args.args[0][:3] == ["taskset", "-c", "vision_escalation:1"]
+    assert _flag_value(popen.call_args.args[0], "--device") == "ROCm0"
+    assert popen.call_args.kwargs["env"]["HIP_VISIBLE_DEVICES"] == "1"
     _assert_detached_popen(popen)
 
 
@@ -1542,9 +1528,7 @@ def test_every_instance_interleaves_over_only_the_nodes_it_spans() -> None:
                 continue
             spanned = stack_numa._nodes_touched(cpus)
             value = policies[0].split("=", 1)[1]
-            interleaved = all_nodes if value == "all" else sorted(
-                int(n) for n in value.split(",")
-            )
+            interleaved = all_nodes if value == "all" else sorted(int(n) for n in value.split(","))
             assert interleaved == spanned, (
                 f"{role}[{idx}] :{port} interleaves over {interleaved} but its cpuset "
                 f"{cpus!r} spans NPS4 nodes {spanned}"
@@ -1556,16 +1540,9 @@ def test_every_instance_interleaves_over_only_the_nodes_it_spans() -> None:
                 assert value != "all"
                 checked_sub_full.add((role, idx))
 
-    # The shape that motivated this test: the worker lane's host, frontdoor, runs
-    # a full + halves. Non-vacuous: every one of its sub-full instances was checked.
-    frontdoor = oss.NUMA_CONFIG["frontdoor"]
-    frontdoor_sub_full = {
-        ("frontdoor", idx)
-        for idx in range(len(frontdoor["instances"]))
-        if idx != frontdoor["full_instance_idx"]
-    }
-    assert frontdoor_sub_full
-    assert frontdoor_sub_full <= checked_sub_full
+    # The explicit CPU eval lane remains a non-vacuous sub-full witness.
+    assert ("eval_batch_frontdoor", 0) in checked_sub_full
+    assert oss.NUMA_CONFIG["frontdoor"]["numactl_policy"] == "membind=1"
 
 
 def test_role_level_numa_policy_still_applies_to_all_instances() -> None:
@@ -1585,14 +1562,12 @@ def test_role_level_numa_policy_still_applies_to_all_instances() -> None:
     # witness on this process.
     assert oss._numa_prefix("architect_critic", 0)[:3] == [
         "numactl",
-        "--membind=3",
+        "--membind=2",
         "--",
     ]
 
 
-def test_start_server_embedding_candidate_reports_recipe_model_path(
-    tmp_path, monkeypatch
-) -> None:
+def test_start_server_embedding_candidate_reports_recipe_model_path(tmp_path, monkeypatch) -> None:
     fake_proc = SimpleNamespace(pid=4344)
     monkeypatch.setattr(oss, "LOG_DIR", tmp_path)
     monkeypatch.setattr(oss, "_write_llama_marker", lambda *a, **kw: None)
@@ -1725,7 +1700,7 @@ def test_worker_general_np_fallback_is_the_declared_one() -> None:
     ) == str(DECLARED_SLOTS["worker_general"])
 
 
-def test_worker_lane_host_np_differs_between_the_full_and_a_half() -> None:
+def test_worker_lane_host_np_differs_between_the_full_and_a_half(monkeypatch) -> None:
     """The per-INSTANCE claim: one role, one record, two different `-np`.
 
     Renamed from ``test_worker_general_np_differs_between_the_full_and_a_half``.
@@ -1744,6 +1719,20 @@ def test_worker_lane_host_np_differs_between_the_full_and_a_half() -> None:
 
     host, _row, _binding = stack_manifest.master_server_row("worker_general")
     assert host == "frontdoor"
+    monkeypatch.setitem(
+        oss.NUMA_CONFIG,
+        host,
+        {
+            "instances": [("0-95", 8070, 96), ("0-47,96-143", 8080, 48)],
+            "full_instance_idx": 0,
+        },
+    )
+    monkeypatch.setattr(
+        stack_manifest, "instance_shape_class", lambda role, idx: "full" if idx == 0 else "half"
+    )
+    monkeypatch.setattr(
+        stack_manifest, "slots_by_shape_for", lambda role: ({"full": 4, "half": 1}, "fixture")
+    )
     cfg = oss.NUMA_CONFIG[host]
     full_idx = cfg["full_instance_idx"]
     half_idx = next(

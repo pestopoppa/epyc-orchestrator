@@ -109,10 +109,20 @@ def _emit_structured_baseline_warnings(
         scope = entry.get("scope", "role")
         if scope == "role":
             reasons = entry.get("reasons") or []
-            if not any(
-                r in ("model_changed", "window_before_lineup", "window_before_era", "no_model_stamp", "role_not_bound")
-                for r in reasons
-            ) and entry.get("event") != "duration_baseline_missing":
+            if (
+                not any(
+                    r
+                    in (
+                        "model_changed",
+                        "window_before_lineup",
+                        "window_before_era",
+                        "no_model_stamp",
+                        "role_not_bound",
+                    )
+                    for r in reasons
+                )
+                and entry.get("event") != "duration_baseline_missing"
+            ):
                 continue
         logger.warning(
             "duration_baseline_staleness event=%s mode=%s role=%s stamped_model=%s "
@@ -160,10 +170,10 @@ def _load_duration_baselines(
     root = Path(__file__).resolve().parents[2]
     priors_p = stack_priors_path or (root / "orchestration" / "derived" / "stack_priors.yaml")
     eras_p = eras_path or (root / "orchestration" / "instrument_eras.yaml")
-    desc_p = descriptors_path if descriptors_path is not None else (
-        root / "orchestration" / "model_descriptors.yaml"
-        if not priors_p.exists()
-        else None
+    desc_p = (
+        descriptors_path
+        if descriptors_path is not None
+        else (root / "orchestration" / "model_descriptors.yaml" if not priors_p.exists() else None)
     )
 
     # RTG-DUR-1 freshness rule, DEFAULT OFF (ORCHESTRATOR_DURATION_BASELINE_FRESHNESS).
@@ -212,9 +222,7 @@ def _load_duration_baselines(
                 doc, bindings, report=report, enforce=True
             )
             parts = [f"{r}: {','.join(why)}" for r, why in sorted(stale.items())]
-            parts.extend(
-                f"model:{m}: {','.join(why)}" for m, why in sorted(stale_models.items())
-            )
+            parts.extend(f"model:{m}: {','.join(why)}" for m, why in sorted(stale_models.items()))
             summary = "; ".join(parts)
             return by_role, by_model, f"duration baselines stale, dropped ({summary})"
 
@@ -297,6 +305,7 @@ def load_duration_baselines_by_model(
         now=now,
     )
     return by_model, reason
+
 
 FALLBACK_BASELINE_TPS_BY_ROLE: Dict[str, float] = {
     "frontdoor": 12.7,
@@ -496,10 +505,7 @@ def _baseline_quality_by_role(priors: dict | None = None) -> Dict[str, float]:
 
         # FALLBACK: model-keyed table, for a priors file predating the axis
         # fields. Still model-keyed, never role-keyed.
-        req = (
-            ((record.get("serving") or {}).get("launch") or {}).get("requirements")
-            or {}
-        )
+        req = ((record.get("serving") or {}).get("launch") or {}).get("requirements") or {}
         model_path = req.get("model_path")
         if not isinstance(model_path, str) or not model_path:
             continue
@@ -507,6 +513,7 @@ def _baseline_quality_by_role(priors: dict | None = None) -> Dict[str, float]:
         if quality is not None:
             out[role] = quality
     return out
+
 
 FALLBACK_MEMORY_COST_BY_ROLE: Dict[str, float] = {
     "frontdoor": 1.0,
@@ -617,9 +624,7 @@ MEASURED_QUALITY_BY_MODEL_ID: Dict[str, Dict[str, Any]] = {
 #                       optimization evidence; it is indistinguishable from a
 #                       genuinely-optimized role unless the loader says so.
 PRIOR_SOURCE_REGISTRY_OPTIMIZED_TPS = "registry_performance_optimized_tps"
-PRIOR_SOURCE_REGISTRY_BASELINE_TPS_SUBSTITUTED = (
-    "registry_performance_baseline_tps_substituted"
-)
+PRIOR_SOURCE_REGISTRY_BASELINE_TPS_SUBSTITUTED = "registry_performance_baseline_tps_substituted"
 PRIOR_SOURCE_REGISTRY_TPS_UNSEPARATED = "registry_performance_tps_unseparated"
 
 
@@ -640,9 +645,7 @@ def _materialize_q_scorer_role_aliases(values: Dict[str, Any]) -> Dict[str, Any]
 
 def _materialize_q_scorer_priors(priors: QScorerPriors) -> QScorerPriors:
     return QScorerPriors(
-        baseline_tps_by_role=_materialize_q_scorer_role_aliases(
-            priors.baseline_tps_by_role
-        ),
+        baseline_tps_by_role=_materialize_q_scorer_role_aliases(priors.baseline_tps_by_role),
         baseline_quality_by_role=_materialize_q_scorer_role_aliases(
             priors.baseline_quality_by_role
         ),
@@ -676,9 +679,7 @@ class QScorerPriors:
     degraded_reason: str | None = None
     # role -> provenance record for quality values that came from
     # MEASURED_QUALITY_BY_MODEL_ID (report path + date). Empty otherwise.
-    baseline_quality_provenance_by_role: Dict[str, Dict[str, Any]] = field(
-        default_factory=dict
-    )
+    baseline_quality_provenance_by_role: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @property
     def uses_degraded_fallback(self) -> bool:
@@ -698,16 +699,13 @@ def _fallback_q_scorer_priors(*, degraded_reason: str | None = None) -> QScorerP
             baseline_quality_by_role=_baseline_quality_by_role(),
             memory_cost_by_role=dict(FALLBACK_MEMORY_COST_BY_ROLE),
             baseline_tps_source_by_role={
-                role: PRIOR_SOURCE_DEGRADED_FALLBACK
-                for role in FALLBACK_BASELINE_TPS_BY_ROLE
+                role: PRIOR_SOURCE_DEGRADED_FALLBACK for role in FALLBACK_BASELINE_TPS_BY_ROLE
             },
             baseline_quality_source_by_role={
-                role: PRIOR_SOURCE_DEGRADED_FALLBACK
-                for role in _baseline_quality_by_role()
+                role: PRIOR_SOURCE_DEGRADED_FALLBACK for role in _baseline_quality_by_role()
             },
             memory_cost_source_by_role={
-                role: PRIOR_SOURCE_DEGRADED_FALLBACK
-                for role in FALLBACK_MEMORY_COST_BY_ROLE
+                role: PRIOR_SOURCE_DEGRADED_FALLBACK for role in FALLBACK_MEMORY_COST_BY_ROLE
             },
             degraded_reason=degraded_reason,
         )
@@ -755,7 +753,10 @@ def _load_model_descriptors(descriptor_path: Path) -> list[dict[str, Any]]:
 
 def _descriptor_has_role_server_conflict(descriptor: dict[str, Any]) -> bool:
     serving = descriptor.get("serving", {})
-    if isinstance(serving, dict) and serving.get("numa_policy") == "unresolved_role_server_conflict":
+    if (
+        isinstance(serving, dict)
+        and serving.get("numa_policy") == "unresolved_role_server_conflict"
+    ):
         return True
 
     gaps = descriptor.get("known_gaps", [])
@@ -811,9 +812,7 @@ def stack_prior_q_scorer_priors_by_role(
         live_role_records = _load_valid_stack_prior_role_records(stack_priors_path)
     except Exception as exc:
         logger.warning("Using fallback q_scorer priors; stack-priors load failed: %s", exc)
-        return _fallback_q_scorer_priors(
-            degraded_reason=f"stack-priors load failed: {exc}"
-        )
+        return _fallback_q_scorer_priors(degraded_reason=f"stack-priors load failed: {exc}")
 
     if not live_role_records:
         return _fallback_q_scorer_priors(
@@ -835,6 +834,12 @@ def stack_prior_q_scorer_priors_by_role(
             for target_role in target_roles:
                 tps_by_role[target_role] = tps
                 tps_sources[target_role] = PRIOR_SOURCE_STACK_PRIORS
+        elif "throughput_tps" in priors and priors["throughput_tps"] is None:
+            # A newly staged model has no measured speed. Never score it using
+            # a predecessor's degraded-table rate; q_reward skips absent terms.
+            for target_role in target_roles:
+                tps_by_role.pop(target_role, None)
+                tps_sources[target_role] = PRIOR_SOURCE_UNSCORED
         # quality_for_role FIRST: the role-relevant axis, which is the whole
         # point of the per-axis work. quality_overall is the fleet-wide
         # aggregate and is the right answer only when no rankable role axis
@@ -968,7 +973,8 @@ def validate_live_q_scorer_prior_sources(
     role_records = (priors_doc.get("roles") or {}) if isinstance(priors_doc, dict) else {}
 
     def _declared_null(role: str, prior_name: str) -> bool:
-        if prior_name != "quality":
+        key = {"quality": "quality_overall", "throughput": "throughput_tps"}.get(prior_name)
+        if key is None:
             return False
         record = role_records.get(role)
         if not isinstance(record, dict):
@@ -976,7 +982,7 @@ def validate_live_q_scorer_prior_sources(
         block = record.get("priors")
         if not isinstance(block, dict):
             return False
-        return "quality_overall" in block and block.get("quality_overall") is None
+        return key in block and block.get(key) is None
 
     for role in sorted(_live_stack_q_scorer_roles(stack_priors_path)):
         for prior_name, source_by_role in source_maps:
@@ -1044,9 +1050,7 @@ def descriptor_q_scorer_priors_by_role(
     # this dataclass already has. Roles the registry did not speak to keep the
     # historical PRIOR_SOURCE_REGISTRY label (see registry_baseline_tps_priors).
     tps_sources = {role: prior.source for role, prior in tps_priors.items()}
-    quality_sources = {
-        role: PRIOR_SOURCE_DEGRADED_FALLBACK for role in quality_by_role
-    }
+    quality_sources = {role: PRIOR_SOURCE_DEGRADED_FALLBACK for role in quality_by_role}
     memory_sources = {role: PRIOR_SOURCE_REGISTRY for role in memory_by_role}
 
     known_tps_roles = set(tps_by_role)
@@ -1199,8 +1203,10 @@ def _performance_tps(
     if optimized is None and baseline is None:
         return None
 
-    if optimized is not None and baseline is not None and math.isclose(
-        optimized, baseline, rel_tol=1e-9, abs_tol=0.0
+    if (
+        optimized is not None
+        and baseline is not None
+        and math.isclose(optimized, baseline, rel_tol=1e-9, abs_tol=0.0)
     ):
         source = PRIOR_SOURCE_REGISTRY_TPS_UNSEPARATED
         value = optimized
@@ -1470,7 +1476,7 @@ class ScoringConfig:
     # Multi-dimensional cost weights (tunable).
     # cost_lambda_latency is the existing cost_penalty_lambda.
     cost_lambda_quality_gap: float = 0.10  # Penalize using higher-quality model than needed
-    cost_lambda_memory: float = 0.05       # Penalize non-HOT residency when HOT sufficient
+    cost_lambda_memory: float = 0.05  # Penalize non-HOT residency when HOT sufficient
 
     # Delegation/teacher attribution shaping.
     delegation_misattribution_penalty: float = 0.10
@@ -1651,10 +1657,20 @@ class QScorer:
 
         # The explicit request tag is journaled at dispatch, so this also protects
         # idle replay after the request context and process have gone away.
-        start_data = task_started.data if task_started and isinstance(task_started.data, dict) else {}
-        if isinstance(start_data.get("request_source"), str) and start_data["request_source"] in {"smoke", "probe", "health"}:
-            return {"memories_updated": 0, "memories_created": 0,
-                    "skipped": "non_learning_request_source", "reward": None}
+        start_data = (
+            task_started.data if task_started and isinstance(task_started.data, dict) else {}
+        )
+        if isinstance(start_data.get("request_source"), str) and start_data["request_source"] in {
+            "smoke",
+            "probe",
+            "health",
+        }:
+            return {
+                "memories_updated": 0,
+                "memories_created": 0,
+                "skipped": "non_learning_request_source",
+                "reward": None,
+            }
 
         # An INFRA failure is the ABSENCE of a measurement, never a bad one, so
         # it must not reach the reward writer at all. The serving pipeline
@@ -1692,9 +1708,7 @@ class QScorer:
         # silently defaulting.
         task_duration_s: Optional[float] = None
         if task_started and task_started.timestamp and task_outcome.timestamp:
-            task_duration_s = (
-                task_outcome.timestamp - task_started.timestamp
-            ).total_seconds()
+            task_duration_s = (task_outcome.timestamp - task_started.timestamp).total_seconds()
             if task_duration_s < 0:
                 # Clock skew / out-of-order replay -- not a real duration.
                 task_duration_s = None
@@ -1722,7 +1736,10 @@ class QScorer:
                 action_str = ",".join(routing) if isinstance(routing, list) else str(routing)
             if action_str and task_type:
                 reward = self.staged_scorer.compute_staged_reward(
-                    reward, action_str, task_type, self.store,
+                    reward,
+                    action_str,
+                    task_type,
+                    self.store,
                 )
 
         # DAR-2/DAR-3: Reward adjustment (feature-flagged).
@@ -1732,20 +1749,28 @@ class QScorer:
         if routing_decision and task_started:
             if SPO_PLUS_ENABLED:
                 ranking_adj = self._compute_spo_plus_adjustment(
-                    task_started, routing_decision, reward,
+                    task_started,
+                    routing_decision,
+                    reward,
                     margin=SPO_PLUS_MARGIN,
                 )
                 ranking_source = "spo_plus"
             elif CONTRASTIVE_Q_UPDATES:
                 ranking_adj = self._compute_contrastive_adjustment(
-                    task_started, routing_decision, reward,
+                    task_started,
+                    routing_decision,
+                    reward,
                 )
                 ranking_source = "contrastive"
 
             if abs(ranking_adj) > 0.001:
                 logger.info(
                     "DAR %s: adj=%.4f reward=%.3f→%.3f task=%s",
-                    ranking_source, ranking_adj, reward, reward + ranking_adj, task_id,
+                    ranking_source,
+                    ranking_adj,
+                    reward,
+                    reward + ranking_adj,
+                    task_id,
                 )
 
         reward_for_update = max(-1.0, min(1.0, reward + ranking_adj))
@@ -1780,7 +1805,10 @@ class QScorer:
         # `assigned_role` — see _update_escalation_memory.
         for escalation in escalations:
             esc_result = self._update_escalation_memory(
-                task_id, escalation, reward, routing_decision=routing_decision,
+                task_id,
+                escalation,
+                reward,
+                routing_decision=routing_decision,
             )
             result["memories_updated"] += esc_result.get("memories_updated", 0)
             result["memories_created"] += esc_result.get("memories_created", 0)
@@ -1853,8 +1881,13 @@ class QScorer:
     ) -> float:
         """Compute reward — delegates to q_reward.compute_reward (Task-G refactor)."""
         return _compute_reward_impl(
-            task_outcome, gate_results, escalations, plan_reviews, cost_metrics,
-            config=self.config, task_duration_s=task_duration_s,
+            task_outcome,
+            gate_results,
+            escalations,
+            plan_reviews,
+            cost_metrics,
+            config=self.config,
+            task_duration_s=task_duration_s,
         )
 
     def _compute_contrastive_adjustment(
@@ -1894,7 +1927,9 @@ class QScorer:
 
         # Retrieve similar routing memories
         candidates = self.store.retrieve_by_similarity(
-            embedding, k=10, action_type="routing",
+            embedding,
+            k=10,
+            action_type="routing",
         )
         if not candidates:
             return 0.0
@@ -1977,7 +2012,9 @@ class QScorer:
             return 0.0
 
         candidates = self.store.retrieve_by_similarity(
-            embedding, k=10, action_type="routing",
+            embedding,
+            k=10,
+            action_type="routing",
         )
         if not candidates:
             return 0.0
@@ -2060,7 +2097,9 @@ class QScorer:
             if memory:
                 old_q = memory.q_value
                 new_q = self.store.update_q_value(
-                    memory_id, reward, self.config.learning_rate,
+                    memory_id,
+                    reward,
+                    self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
                 routing = (
@@ -2073,9 +2112,7 @@ class QScorer:
                     memory_id,
                     routing_decision,
                     task_outcome,
-                    sub_decision=_sub_decision_from_entry(
-                        action, "routing", routing_decision
-                    ),
+                    sub_decision=_sub_decision_from_entry(action, "routing", routing_decision),
                 )
                 self.logger.log_memory_update(memory_id, old_q, new_q, reward, task_id)
                 result["memories_updated"] = 1
@@ -2094,20 +2131,18 @@ class QScorer:
                 # Without find-or-update this branch writes directly, so its
                 # only embedding is document-side. The lookup path starts query-side.
                 embedding_side = "query" if self._q_td_write_enabled else "document"
-                embedding = self.embedder.embed_task_ir(
-                    task_context, side=embedding_side
-                )
+                embedding = self.embedder.embed_task_ir(task_context, side=embedding_side)
 
                 # Store new memory
                 routing = routing_decision.data.get("routing", [])
                 action = ",".join(routing) if isinstance(routing, list) else str(routing)
-                sub_decision = _sub_decision_from_entry(
-                    action, "routing", routing_decision
-                )
+                sub_decision = _sub_decision_from_entry(action, "routing", routing_decision)
 
                 if self._q_td_write_enabled:
                     existing_id = self._find_existing_memory(
-                        embedding, action, task_context.get("objective"),
+                        embedding,
+                        action,
+                        task_context.get("objective"),
                         action_type="routing",
                     )
                     if existing_id is not None:
@@ -2115,7 +2150,9 @@ class QScorer:
                         if memory is not None:
                             old_q = memory.q_value
                             new_q = self.store.update_q_value(
-                                existing_id, reward, self.config.learning_rate,
+                                existing_id,
+                                reward,
+                                self.config.learning_rate,
                                 temporal_decay_rate=self.config.temporal_decay_rate,
                             )
                             self._merge_update_metadata(
@@ -2125,7 +2162,11 @@ class QScorer:
                                 sub_decision=sub_decision,
                             )
                             self.logger.log_memory_update(
-                                existing_id, old_q, new_q, reward, task_id,
+                                existing_id,
+                                old_q,
+                                new_q,
+                                reward,
+                                task_id,
                             )
                             result["memories_updated"] = 1
                             return result
@@ -2157,8 +2198,7 @@ class QScorer:
                     # rows can be separated without a retrieval-side change.
                     extra=(
                         {"request_source": task_context["request_source"]}
-                        if _source_label_on()
-                        and task_context.get("request_source")
+                        if _source_label_on() and task_context.get("request_source")
                         else None
                     ),
                     answer=work.get("answer"),
@@ -2174,9 +2214,7 @@ class QScorer:
                     getattr(getattr(self.embedder, "config", None), "truncate_dim", None)
                 )
                 if seam_enabled and self._q_td_write_enabled:
-                    stored_embedding = self.embedder.embed_task_ir(
-                        task_context, side="document"
-                    )
+                    stored_embedding = self.embedder.embed_task_ir(task_context, side="document")
                 memory_id = self.store.store(
                     embedding=stored_embedding,
                     action=action,
@@ -2285,7 +2323,9 @@ class QScorer:
             return None
         try:
             candidates = self.store.retrieve_by_similarity(
-                embedding, k=self._q_td_match_k, action_type=action_type,
+                embedding,
+                k=self._q_td_match_k,
+                action_type=action_type,
             )
         except Exception:
             return None
@@ -2324,7 +2364,9 @@ class QScorer:
             if memory:
                 old_q = memory.q_value
                 new_q = self.store.update_q_value(
-                    memory_id, reward, self.config.learning_rate,
+                    memory_id,
+                    reward,
+                    self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
                 # Escalation rows carry no `work` payload; the tri-role and
@@ -2349,9 +2391,7 @@ class QScorer:
             # Without find-or-update this branch writes directly, so its only
             # embedding is document-side. The lookup path starts query-side.
             embedding_side = "query" if self._q_td_write_enabled else "document"
-            embedding = self.embedder.embed_failure_context(
-                failure_context, side=embedding_side
-            )
+            embedding = self.embedder.embed_failure_context(failure_context, side=embedding_side)
             action = esc_action
 
             # Same append-only defect the routing path had: the sole production
@@ -2363,7 +2403,9 @@ class QScorer:
             # exact-match rule keys on the same field it will later be stored under.
             if self._q_td_write_enabled:
                 existing_id = self._find_existing_memory(
-                    embedding, action, escalation.data.get("reason"),
+                    embedding,
+                    action,
+                    escalation.data.get("reason"),
                     action_type="escalation",
                 )
                 if existing_id is not None:
@@ -2371,7 +2413,9 @@ class QScorer:
                     if memory is not None:
                         old_q = memory.q_value
                         new_q = self.store.update_q_value(
-                            existing_id, reward, self.config.learning_rate,
+                            existing_id,
+                            reward,
+                            self.config.learning_rate,
                             temporal_decay_rate=self.config.temporal_decay_rate,
                         )
                         self._merge_update_metadata(
@@ -2381,7 +2425,11 @@ class QScorer:
                             sub_decision=sub_decision,
                         )
                         self.logger.log_memory_update(
-                            existing_id, old_q, new_q, reward, task_id,
+                            existing_id,
+                            old_q,
+                            new_q,
+                            reward,
+                            task_id,
                         )
                         result["memories_updated"] = 1
                         return result
@@ -2493,9 +2541,8 @@ class QScorer:
             objective=task_description,
             task_type=task_type,
         ).embedding_text()
-        if (
-            is_degenerate_embedding(emb_array) is not None
-            or is_hash_fallback_embedding(embedding_text, emb_array)
+        if is_degenerate_embedding(emb_array) is not None or is_hash_fallback_embedding(
+            embedding_text, emb_array
         ):
             logger.warning("Refusing external Q-score with a fallback or degenerate embedding")
             return result
@@ -2537,7 +2584,9 @@ class QScorer:
             if memory_identity == expected_identity:
                 old_q = mem.q_value
                 new_q = self.store.update_q_value(
-                    mem.id, reward, self.config.learning_rate,
+                    mem.id,
+                    reward,
+                    self.config.learning_rate,
                     temporal_decay_rate=self.config.temporal_decay_rate,
                 )
                 if sub_decision is not None:
@@ -2557,7 +2606,9 @@ class QScorer:
                         task_id="external",
                         memory_id=mem.id,
                         data={
-                            "old_q": old_q, "new_q": new_q, "reward": reward,
+                            "old_q": old_q,
+                            "new_q": new_q,
+                            "reward": reward,
                             "reward_provenance": reward_journal_provenance(context, action),
                         },
                     )
@@ -2585,8 +2636,13 @@ class QScorer:
             # split this contract exists to close.
             work = extract_work(context)
             metrics_excluded = (
-                "task_type", "objective", "priority", "task_description", "source",
-                "work", *WORK_KEYS,
+                "task_type",
+                "objective",
+                "priority",
+                "task_description",
+                "source",
+                "work",
+                *WORK_KEYS,
             )
             record = build_memory_record(
                 objective=task_description,
@@ -2596,11 +2652,7 @@ class QScorer:
                 tool_calls=work.get("tool_calls"),
                 repl_steps=work.get("repl_steps"),
                 reasoning=work.get("reasoning"),
-                metrics={
-                    k: v
-                    for k, v in context.items()
-                    if k not in metrics_excluded
-                },
+                metrics={k: v for k, v in context.items() if k not in metrics_excluded},
             )
             # This branch only runs for a new record. Re-embed as a document
             # under EG2; otherwise retain the legacy one-call vector.
@@ -2608,9 +2660,7 @@ class QScorer:
             if generated_embedding and getattr(
                 getattr(self.embedder, "config", None), "truncate_dim", None
             ):
-                stored_embedding = self.embedder.embed_task_ir(
-                    task_ir, side="document"
-                )
+                stored_embedding = self.embedder.embed_task_ir(task_ir, side="document")
 
             memory_id = self.store.store(
                 embedding=stored_embedding,
@@ -2743,8 +2793,6 @@ class QScorer:
             "memories_updated": int(store_res.get("memories_updated", 0)),
             "memories_created": int(store_res.get("memories_created", 0)),
         }
-
-
 
 
 # ClaudeAsJudge moved to q_judge.py (2026-05-22 Task-G refactor).

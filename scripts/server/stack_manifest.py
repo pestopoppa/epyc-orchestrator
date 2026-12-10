@@ -161,9 +161,7 @@ def _load_master_registry(path: Path | None = None) -> dict:
         raise ValueError(f"stack_manifest: {registry_path} did not parse to a mapping")
     server_mode = document.get("server_mode")
     if not isinstance(server_mode, dict) or not server_mode:
-        raise ValueError(
-            f"stack_manifest: {registry_path} has no usable `server_mode:` section"
-        )
+        raise ValueError(f"stack_manifest: {registry_path} has no usable `server_mode:` section")
     return document
 
 
@@ -414,7 +412,9 @@ def _validate_aux_services() -> None:
         if role not in PORT_MAP:
             problems.append(f"optional auxiliary role {role!r} is absent from PORT_MAP")
     if problems:
-        raise ValueError("stack_manifest: aux service declaration is incoherent: " + "; ".join(problems))
+        raise ValueError(
+            "stack_manifest: aux service declaration is incoherent: " + "; ".join(problems)
+        )
 
 
 _validate_aux_services()
@@ -459,6 +459,7 @@ SERIAL_ROLES = set(_MANIFEST["serial_roles"])
 #   b) Add a role_launch_meta entry with tier/mode/aliases.
 # A consistency check (`_validate_role_classification()` below) catches
 # common mismatches at module load time.
+
 
 def _derived_aliases(role: str, meta: dict) -> list[str]:
     """Aliases that ride this role's process: launcher-only extras, then master's.
@@ -507,7 +508,6 @@ def _build_role_launch_meta() -> dict[str, dict]:
 
 
 ROLE_LAUNCH_META: dict[str, dict] = _build_role_launch_meta()
-
 
 
 # =============================================================================
@@ -576,7 +576,9 @@ def _load_embedding_placement(
     if declared is None:
         declared = {}
     if not isinstance(declared, dict):
-        raise ValueError("launch_manifest: embedding.placement must be a mapping of port -> {cpuset}")
+        raise ValueError(
+            "launch_manifest: embedding.placement must be a mapping of port -> {cpuset}"
+        )
     problems: list[str] = []
     out: dict[int, EmbedderPlacement] = {}
     folded_by_port: dict[int, set[int]] = {}
@@ -586,7 +588,9 @@ def _load_embedding_placement(
             problems.append(f":{port} has a placement but no embedding recipe")
             continue
         if not isinstance(entry, dict) or set(entry) != {"cpuset"}:
-            problems.append(f":{port} placement must be exactly {{cpuset: <cpu list>}}, got {entry!r}")
+            problems.append(
+                f":{port} placement must be exactly {{cpuset: <cpu list>}}, got {entry!r}"
+            )
             continue
         cpuset = str(entry["cpuset"]).strip()
         if not _EMBED_CPUSET_RE.fullmatch(cpuset):
@@ -594,11 +598,15 @@ def _load_embedding_placement(
             continue
         cpus = _parse_cpus(cpuset)
         if max(cpus) >= _HOST_LOGICAL_CPUS:
-            problems.append(f":{port} cpuset {cpuset!r} names a cpu beyond 0-{_HOST_LOGICAL_CPUS - 1}")
+            problems.append(
+                f":{port} cpuset {cpuset!r} names a cpu beyond 0-{_HOST_LOGICAL_CPUS - 1}"
+            )
             continue
         nodes = _nodes_touched(cpuset)
         if len(nodes) != 1:
-            problems.append(f":{port} cpuset {cpuset!r} spans NPS4 nodes {nodes}; an embedder must sit in one")
+            problems.append(
+                f":{port} cpuset {cpuset!r} spans NPS4 nodes {nodes}; an embedder must sit in one"
+            )
             continue
         threads = int(recipes[port].get("threads", 0))
         if threads != len(cpus):
@@ -612,10 +620,12 @@ def _load_embedding_placement(
         problems.append(f"pool ports without a declared placement: {missing}")
     ports = sorted(folded_by_port)
     for i, a in enumerate(ports):
-        for b in ports[i + 1:]:
+        for b in ports[i + 1 :]:
             shared = folded_by_port[a] & folded_by_port[b]
             if shared:
-                problems.append(f":{a} and :{b} share physical cores {sorted(shared)} after SMT folding")
+                problems.append(
+                    f":{a} and :{b} share physical cores {sorted(shared)} after SMT folding"
+                )
     fenced = {"GPU host lane": GPU_HOST_LANE[0]}
     fenced.update({f"aux {name}": svc.cpuset for name, svc in aux_services.items() if svc.cpuset})
     for label, spec in fenced.items():
@@ -623,7 +633,9 @@ def _load_embedding_placement(
         for port in ports:
             shared = folded_by_port[port] & fence
             if shared:
-                problems.append(f":{port} SMT-folds onto the {label} ({spec}) at cores {sorted(shared)}")
+                problems.append(
+                    f":{port} SMT-folds onto the {label} ({spec}) at cores {sorted(shared)}"
+                )
     if problems:
         raise ValueError(
             "launch_manifest: embedding.placement is incoherent:\n  " + "\n  ".join(problems)
@@ -719,8 +731,7 @@ def _derived_context_tokens() -> dict[str, int]:
     manifest keeps only rows master has no row for — today just `worker_fast`.
     """
     out: dict[str, int] = {
-        str(role): int(value)
-        for role, value in (_LAUNCH_SHAPE.get("context_tokens") or {}).items()
+        str(role): int(value) for role, value in (_LAUNCH_SHAPE.get("context_tokens") or {}).items()
     }
     for role in _launcher_role_universe():
         declared, _source = master_declared(role, "n_ctx")
@@ -980,9 +991,7 @@ def resolve_slots(
         if shape_class is not None:
             table, source = slots_by_shape_for(role)
             if shape_class in table:
-                return SlotsDecision(
-                    table[shape_class], f"master:{source}.{shape_class}"
-                )
+                return SlotsDecision(table[shape_class], f"master:{source}.{shape_class}")
 
     declared, source = master_declared(role, "slots")
     parsed = _positive_int(declared)
@@ -1055,7 +1064,6 @@ ORCHESTRATOR_PROFILES: dict[str, dict[str, str]] = {
 # =============================================================================
 
 DOCKER_SERVICES = [dict(service) for service in _MANIFEST["docker_services"]]
-
 
 
 # =============================================================================
@@ -1585,11 +1593,11 @@ _KV_TYPE_F16_RATIO: dict[str, float] = {
     "f32": 2.0,
     "f16": 1.0,
     "bf16": 1.0,
-    "q8_0": _block_ratio(_GGML_HALF + _GGML_QK),                        # 34 B -> 0.53125
-    "q5_1": _block_ratio(2 * _GGML_HALF + _GGML_U32 + _GGML_QK // 2),   # 24 B -> 0.375
-    "q5_0": _block_ratio(_GGML_HALF + _GGML_U32 + _GGML_QK // 2),       # 22 B -> 0.34375
-    "q4_1": _block_ratio(2 * _GGML_HALF + _GGML_QK // 2),               # 20 B -> 0.3125
-    "q4_0": _block_ratio(_GGML_HALF + _GGML_QK // 2),                   # 18 B -> 0.28125
+    "q8_0": _block_ratio(_GGML_HALF + _GGML_QK),  # 34 B -> 0.53125
+    "q5_1": _block_ratio(2 * _GGML_HALF + _GGML_U32 + _GGML_QK // 2),  # 24 B -> 0.375
+    "q5_0": _block_ratio(_GGML_HALF + _GGML_U32 + _GGML_QK // 2),  # 22 B -> 0.34375
+    "q4_1": _block_ratio(2 * _GGML_HALF + _GGML_QK // 2),  # 20 B -> 0.3125
+    "q4_0": _block_ratio(_GGML_HALF + _GGML_QK // 2),  # 18 B -> 0.28125
 }
 
 _GIB_PER_KIB_TOKEN = 1.0 / (1024.0 * 1024.0)
@@ -1607,8 +1615,13 @@ def kv_layers(block_count: int, full_attention_interval: int | None) -> int:
     return int(block_count) // int(full_attention_interval)
 
 
-def kv_kib_per_token_f16(block_count: int, head_count_kv: int, key_length: int,
-                         value_length: int, full_attention_interval: int | None = None) -> float:
+def kv_kib_per_token_f16(
+    block_count: int,
+    head_count_kv: int,
+    key_length: int,
+    value_length: int,
+    full_attention_interval: int | None = None,
+) -> float:
     """The value a role's `serving_shape.kv_kib_per_token_f16` must declare.
 
     Every input is a GGUF header fact. Compute the declaration with this rather than
@@ -1632,7 +1645,7 @@ def kv_gib_for(role: str, n_ctx: int, kv_quant: tuple[str, str] | None) -> float
             f"than estimating."
         )
     half = float(per_token_f16) / 2.0  # the K side and the V side, each
-    k_type, v_type = (kv_quant or ("f16", "f16"))
+    k_type, v_type = kv_quant or ("f16", "f16")
     ratios = []
     for side, kv_type in (("k", k_type), ("v", v_type)):
         ratio = _KV_TYPE_F16_RATIO.get(str(kv_type).lower())
@@ -1759,10 +1772,22 @@ def serving_shape_capacity_report() -> dict:
             "The capacity check needs the KV-FREE resident figure; `vram_gib` is a "
             "KV-inclusive total at some past context and using it would double-count."
         )
-    fit = vram_fit(
-        [row["role"] for row in gpu_rows],
-        priors={},
-        server_mode=synthetic_server_mode,
+    # Capacity is per physical card. Dynamic GPU-1 hosts are exclusive tenants,
+    # so their maximum footprint is binding, rather than their impossible sum.
+    from scripts.server.stack_numa import gpu1_slot_roles
+
+    exclusive_roles = set(gpu1_slot_roles())
+    per_device: dict[str, Any] = {}
+    for device in sorted({row["device"] or "ROCm0" for row in gpu_rows}):
+        roles = [row["role"] for row in gpu_rows if (row["device"] or "ROCm0") == device]
+        if set(roles) <= exclusive_roles:
+            roles = [max(roles, key=lambda role: synthetic_server_mode[role]["vram_gib"])]
+        per_device[device] = vram_fit(roles, priors={}, server_mode=synthetic_server_mode)
+    # Preserve the legacy summary's fit contract using the most constrained card.
+    fit = (
+        max(per_device.values(), key=lambda item: item.required_gib - item.budget_gib)
+        if per_device
+        else vram_fit([], priors={}, server_mode={})
     )
 
     host_rows = [row for row in rows if not row["on_gpu"]]
@@ -1791,6 +1816,7 @@ def serving_shape_capacity_report() -> dict:
         "instances": rows,
         "gpu": {
             "fit": fit,
+            "per_device": per_device,
             "required_gib": fit.required_gib,
             "budget_gib": fit.budget_gib,
             "capacity_gib": fit.capacity_gib,
@@ -1831,13 +1857,13 @@ def validate_serving_shape_capacity() -> None:
     problems: list[str] = []
 
     fit = report["gpu"]["fit"]
-    if not fit.ok:
+    for device, fit in report["gpu"]["per_device"].items():
+        if fit.ok:
+            continue
         overage = round(fit.required_gib - fit.budget_gib, 4)
-        detail = ", ".join(
-            f"{role} {gib:.2f}" for role, gib in sorted(fit.per_role.items())
-        )
+        detail = ", ".join(f"{role} {gib:.2f}" for role, gib in sorted(fit.per_role.items()))
         problems.append(
-            f"device ROCm0 (GPU) OVERSUBSCRIBED by {overage:.2f} GiB: declared lineup needs "
+            f"device {device} (GPU) OVERSUBSCRIBED by {overage:.2f} GiB: declared lineup needs "
             f"{fit.required_gib:.2f} GiB but the budget is {fit.budget_gib:.2f} GiB "
             f"({fit.capacity_gib:.2f} GiB capacity from {fit.capacity_source} minus "
             f"{fit.headroom_gib:.2f} GiB headroom). Per role (weights+KV+runtime growth): {detail}. "
