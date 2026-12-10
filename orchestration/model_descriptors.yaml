@@ -1,15 +1,15 @@
 descriptor_version: 3
-compiled_at: '2026-12-10T15:47:16Z'
+compiled_at: '2026-12-10T16:00:46Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: 591c8fd3
+    repo_commit: c0c59d1a
     sha256: c7934181312fb30758b6453a5139f541a3d32f33d3ddf7b01c7697cfff0d957b
   research:
-    path: /mnt/raid0/llm/tmp/wt-s3-rollout-2mi210-eir/orchestration/model_registry.yaml
-    repo_commit: 7911c16a3
+    path: /mnt/raid0/llm/tmp/wt-s3-v12-eir-ro/orchestration/model_registry.yaml
+    repo_commit: 49be12198
     sha256: ab28c9535c4f87fa1e8292d52b899d0fdb76c2676d7833eedad04179882961b4
 model_id_policy:
   canonical_shape: family-params-active-quant
