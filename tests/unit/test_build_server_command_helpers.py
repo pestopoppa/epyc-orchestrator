@@ -1036,7 +1036,9 @@ def test_append_kv_quant_args_emits_declared_pair_for_flash_next_architect() -> 
 
     cmd: list[str] = []
     oss._append_kv_quant_args(cmd, "architect_general")
-    assert cmd == ["-ctk", str(declared["k"]), "-ctv", str(declared["v"])]
+    assert cmd == ["-ctk", "q8_0", "-ctv", "q8_0"]
+    oss._append_runtime_kv_args(cmd, {"kv_unified": False})
+    assert cmd[-1] == "--no-kv-unified"
 
 
 def test_append_kv_quant_args_emits_q8_for_the_27b_architect() -> None:
@@ -1806,3 +1808,13 @@ def test_serial_roles_no_longer_shrinks_the_launched_slot_count() -> None:
 
     assert before == after
     assert before == str(DECLARED_SLOTS["architect_critic"])
+
+
+def test_architect_v12_launch_command(tmp_path: Path, monkeypatch) -> None:
+    _point_prior_templates_at_tmp_path(tmp_path, monkeypatch)
+    role = oss.RegistryLoader().get_role("architect_general")
+    cmd = oss._build_role_command(role, 8074, 0, prepare_runtime_dirs=False)
+    assert _flag_value(cmd, "-t") == "80"
+    assert _flag_value(cmd, "-ctk") == "q8_0"
+    assert _flag_value(cmd, "-ctv") == "q8_0"
+    assert "--no-kv-unified" in cmd

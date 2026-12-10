@@ -71,7 +71,7 @@ def test_cpu_architect_target_only():
     assert "DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf" in row["model_path"]
     assert row["chat_template_file"].endswith("deepseek-v41-flash-epyc-v1.jinja")
     assert row["device"] == "none"
-    assert numa.NUMA_INSTANCE_SHAPES["architect_general"] == ("NUMA_FULL",)
+    assert numa.NUMA_INSTANCE_SHAPES["architect_general"] == ("CPU_80T_GPU_DISJOINT",)
     cfg = numa.NUMA_CONFIG["architect_general"]
     assert cfg["numactl_policy"] == "interleave=all"
     assert cfg["mlock"] is False and cfg["numa_pre_evict_gib"] == 40
@@ -89,7 +89,12 @@ def test_cpu_architect_target_only():
         "LLAMA_DSV41_CAND_COMPACT",
     ):
         assert env[key] == "1"
-    assert env["OMP_NUM_THREADS"] == "96"
+    assert env["OMP_NUM_THREADS"] == "80"
+    assert env["OMP_PROC_BIND"] == "close"
+    assert env["OMP_PLACES"] == "cores"
+    assert env["GGML_IQK"] == env["GGML_IQK_MXFP4"] == env["GGML_IQK_MXFP4_NY1_ROWS"] == "1"
+    assert row["serving_shape"]["kv_quant"] == {"k": "q8_0", "v": "q8_0"}
+    assert row["serving_shape"]["kv_unified"] is False
     topology = yaml.safe_load((ROOT / "orchestration/stack_topology.yaml").read_text())
     assert topology["drafter_selection"]["architect_general"] == "none"
     numa._assert_instance_invariants()

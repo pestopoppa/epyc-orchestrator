@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-10T18:23:09Z'
+compiled_at: '2026-12-10T18:45:35Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: b8f810c3
-    sha256: 5ae9a610cb7ad2f225e3ac934bf208cc5c0762aeb5899940fd63f56ef1272974
+    repo_commit: f1532ca2
+    sha256: 7bc73fa543a07a4d449ee3d254261fd321cf1a7f7de47538a8e489ebce8681ec
   research:
-    path: /mnt/raid0/llm/tmp/wt-s3-v12-followup-eir/orchestration/model_registry.yaml
-    repo_commit: 852e6c8a2
-    sha256: 1ab6e6114e83cd794e0afd070deab37f68392886e55c6061c1695adcba711c1b
+    path: /mnt/raid0/llm/tmp/wt-s3-v12-ds41-eir/orchestration/model_registry.yaml
+    repo_commit: eebc3f1a6
+    sha256: 2324e5a8ebb37b078dce67b1ff7f670819db89f9bc90b18911ab57c061459ec4
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
@@ -64,8 +64,8 @@ models:
       mode: toggle_off
       source: chat_template_kwargs.enable_thinking
     kv:
-      k: null
-      v: null
+      k: q8_0
+      v: q8_0
   serving:
     binary: llama.cpp
     binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin

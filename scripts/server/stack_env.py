@@ -125,6 +125,11 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
     # MI210 27B on :8083 (now architect_critic) has no block, as it had none while it
     # was architect_general. BINDING follows the PROCESS.
     "architect_general": {
+        "GGML_IQK": "1",
+        "GGML_IQK_MXFP4": "1",
+        "GGML_IQK_MXFP4_NY1_ROWS": "1",
+        "OMP_PROC_BIND": "close",
+        "OMP_PLACES": "cores",
         "GGML_IQK_MXFP4_ZMM": "1",
         "GGML_IQK_MXFP4_FUSE_UPGATE": "1",
         "GGML_FA_MQA512": "1",
@@ -135,7 +140,7 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
         "LLAMA_DSV41_CAND_COMPACT": "1",
         "LLAMA_DSV41_SPARSE": "1",
         "HIP_VISIBLE_DEVICES": "-1",
-        "OMP_NUM_THREADS": "96",
+        "OMP_NUM_THREADS": "80",
     },
     # Hybrid SSM dense (Nemotron-9B-v2-class) — c3 = CPU1 stack + mbind off.
     # Activate when a hybrid_ssm_dense model is rostered.

@@ -242,7 +242,10 @@ CPU_24T_Q3 = ("72-95", 24)
 CPU_48T_HALF_A = ("0-47", 48)
 CPU_48T_HALF_B = ("48-95", 48)
 
+CPU_80T_GPU_DISJOINT = ("0-39,48-63,72-95", 80)
+
 E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
+    "CPU_80T_GPU_DISJOINT": CPU_80T_GPU_DISJOINT,
     "GPU_Q1_LANE": GPU_Q1_LANE,
     "GPU_Q2_LANE": GPU_Q2_LANE,
     "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
@@ -255,6 +258,7 @@ E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
     "CPU_48T_HALF_B": CPU_48T_HALF_B,
 }
 E22_SHAPE_CLASSES: dict[str, str] = {
+    "CPU_80T_GPU_DISJOINT": "full",
     "GPU_Q1_LANE": "gpu_host_lane",
     "GPU_Q2_LANE": "gpu_host_lane",
     "GPU_LOCAL_Q1": "gpu_host_lane",

@@ -42,7 +42,7 @@ numa_mode: both
 realized_shape:
   frontdoor: single GPU_Q1_LANE instance on :8070; worker aliases share this process
   dynamic_gpu1: GPU_Q2_LANE; architect_critic or worker_vision, exclusive tenants
-  architect_general: NUMA_FULL 96T, interleave=all, EPYC 9655 DDR5-5600 538.3 GB/s
+  architect_general: CPU_80T_GPU_DISJOINT 80T, interleave=all, EPYC 9655 DDR5-5600 538.3 GB/s
   note: v12 operator-authorized 2026-12-10; no frontdoor CPU half instances
 
 # =============================================================================
@@ -94,7 +94,7 @@ numa_config:
     gpu_device: -1
   architect_general:
     instances:
-      - {cpu_shape: NUMA_FULL, port: 8074}   # 1×96t physical cores, all 4 NUMA nodes
+      - {cpu_shape: CPU_80T_GPU_DISJOINT, port: 8074}   # 80 physical cores, all 4 NUMA nodes
     mlock: false  # 501 GB mlock fails with ENOMEM in the container
     numa_pre_evict_gib: 40   # INF-70/C7 CPU role: force even interleave (see header)
     numactl_policy: interleave=all   # wraps launch with `numactl --interleave=all --`

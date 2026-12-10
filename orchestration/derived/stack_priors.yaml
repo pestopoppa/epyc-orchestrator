@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-10T18:23:11Z'
+compiled_at: '2026-12-10T18:45:36Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 5ae9a610cb7ad2f225e3ac934bf208cc5c0762aeb5899940fd63f56ef1272974
-    repo_commit: b8f810c3
+    sha256: 7bc73fa543a07a4d449ee3d254261fd321cf1a7f7de47538a8e489ebce8681ec
+    repo_commit: f1532ca2
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: 51ba99303b0553bdca064885f9c8a4684f96d0a46cd60799b3bef3e34c7a2d26
-    repo_commit: b8f810c3
+    sha256: b6c78f2dcbab30243b3818ee361821062ce3891e120f6d910b5759767a577a30
+    repo_commit: f1532ca2
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: 92f9d6072a20962ac6a844736dddaef9b14958aa7efa4469a957d0ed952f4445
-    repo_commit: b8f810c3
+    repo_commit: f1532ca2
   stack_numa:
     path: scripts/server/stack_numa.py
-    sha256: 21fafa070e4ec64d7e013733e8ad6a2a0968c3b891e3f243974e3e12a8786de9
-    repo_commit: b8f810c3
+    sha256: b4b846b3bc1551149268493e0289fff6e6d245b2704f5a40748d76f6ea867a21
+    repo_commit: f1532ca2
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 4494bce3ef05e982bd13017995773ae0e37c45e914327c3ec6cb08cec92f701d
-    repo_commit: b8f810c3
+    repo_commit: f1532ca2
   stack_topology:
     path: orchestration/stack_topology.yaml
-    sha256: 0e70518ed8a4f7e458d01da1d84b443c617fc76fa3834995eef71f420ad40a1b
-    repo_commit: b8f810c3
+    sha256: 12741b79f47b43fdf033208752a782f3539efd6691fbc20a7833cd56fec3a0e9
+    repo_commit: f1532ca2
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
     sha256: 12d74ca69dace5038062542d3bb8fc92da787a4d511000422aeecf5db5cacb1e
-    repo_commit: b8f810c3
+    repo_commit: f1532ca2
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: b8f810c3
+    repo_commit: f1532ca2
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: b8f810c3
+    repo_commit: f1532ca2
 roles:
   architect_critic:
     role: architect_critic
@@ -370,10 +370,10 @@ roles:
             slots_by_port:
               8074: 1
             ubatch: 2048
-            kv_type_k: f16
-            kv_type_v: f16
+            kv_type_k: q8_0
+            kv_type_v: q8_0
             kv_hadamard: false
-            kv_unified: null
+            kv_unified: false
             draft_kv_type_k: null
             draft_kv_type_v: null
             no_mmap: true
@@ -431,8 +431,8 @@ roles:
         mode: toggle_off
         source: chat_template_kwargs.enable_thinking
       kv:
-        k: null
-        v: null
+        k: q8_0
+        v: q8_0
     model:
       family: deepseek-v4.1-flash-1017-mxfp4
       arch: deepseek41
@@ -747,8 +747,8 @@ roles:
         mode: toggle_off
         source: chat_template_kwargs.enable_thinking
       kv:
-        k: null
-        v: null
+        k: q8_0
+        v: q8_0
     model:
       family: deepseek-v4.1-flash-1017-mxfp4
       arch: deepseek41

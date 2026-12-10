@@ -2,9 +2,9 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-v12-followup-eir/orchestration/model_registry.yaml
+# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-v12-ds41-eir/orchestration/model_registry.yaml
 # canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-v12-followup-orch/orchestration/stack_topology.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-v12-ds41-orch/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -13,8 +13,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-10T18:20:53+00:00
-# Cache key:   9f026b7d4fb20c2d...
+# Compiled at: 2026-12-10T18:42:56+00:00
+# Cache key:   fda309512fbaab16...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_1, embedder_2, embedder_3, embedder_4, embedder_5, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -7728,13 +7728,18 @@ server_mode:
     slots: 1
     cache_ram: 32768
     ctx_checkpoints: 32
+    kv_unified: false
+    kv_quant:
+      k: q8_0
+      v: q8_0
     serving_shape:
+      kv_unified: false
       n_ctx: 262144
       slots_by_shape:
         full: 1
       kv_quant:
-        k: f16
-        v: f16
+        k: q8_0
+        v: q8_0
       kv_kib_per_token_f16: 85.0
       kv_geometry_source: 'GGUF header: 40 layers * 1 KV head * ((512+64) K + 512 V) * 2 / 1024; conservative uncompressed upper bound'
     chat_template_kwargs:
@@ -7748,7 +7753,7 @@ server_mode:
       template_diff_reviewed: pending operator review; offline staging only
       upstream_ref: /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash/encoding/encoding.py
       upstream_template_kind: native_python_encoder; upstream has no Jinja template
-    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 96 physical cores.'
+    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 80 physical cores.'
     previous_wiring: architect_general_8083
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
@@ -7758,14 +7763,14 @@ server_mode:
     acceleration:
       type: baseline
     recipe:
-      recipe_id: deepseek-v41-flash-cpu-v12-96t
+      recipe_id: deepseek-v41-flash-cpu-v12-80t
       surface: cpu-decode
-      threads: 96
-      cpu_shape: NUMA_FULL
+      threads: 80
+      cpu_shape: CPU_80T_GPU_DISJOINT
       env:
         LLAMA_DSV41_SPARSE: '1'
         HIP_VISIBLE_DEVICES: '-1'
-        OMP_NUM_THREADS: '96'
+        OMP_NUM_THREADS: '80'
       kernel_target: production-consolidated-v12 fdfabc802 / b11498
     numa_instances: 1
     numa_ports:
@@ -8064,8 +8069,12 @@ roles:
       '
   architect_general:
     tier: A
-    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 96 physical cores.'
+    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 80 physical cores.'
     agent_file_compression_operating_point: aggressive
+    kv_quant:
+      k: q8_0
+      v: q8_0
+    kv_unified: false
     backend:
       type: local
     model:

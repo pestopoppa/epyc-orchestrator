@@ -39,6 +39,13 @@
     },
     {
       "a": "CPU_24T_Q0",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q0",
       "b": "GPU_HOST_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -54,6 +61,13 @@
     {
       "a": "CPU_24T_Q0",
       "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
+      "b": "GPU_Q2_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
       "verdict": "disjoint"
@@ -144,6 +158,13 @@
     },
     {
       "a": "CPU_24T_Q1",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
       "b": "GPU_HOST_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -162,6 +183,13 @@
       "may_co_run": false,
       "shared_physical_cores": 8,
       "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q1",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
     },
     {
       "a": "CPU_24T_Q1",
@@ -242,6 +270,13 @@
     },
     {
       "a": "CPU_24T_Q2",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
       "b": "GPU_HOST_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -260,6 +295,13 @@
       "may_co_run": true,
       "shared_physical_cores": 0,
       "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q2",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
     },
     {
       "a": "CPU_24T_Q2",
@@ -333,6 +375,13 @@
     },
     {
       "a": "CPU_24T_Q3",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
       "b": "GPU_HOST_LANE",
       "may_co_run": false,
       "shared_physical_cores": 8,
@@ -348,6 +397,13 @@
     {
       "a": "CPU_24T_Q3",
       "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q3",
+      "b": "GPU_Q2_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
       "verdict": "disjoint"
@@ -417,6 +473,13 @@
     },
     {
       "a": "CPU_48T_HALF_A",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 40,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
       "b": "GPU_HOST_LANE",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -435,6 +498,13 @@
       "may_co_run": false,
       "shared_physical_cores": 8,
       "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_A",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
     },
     {
       "a": "CPU_48T_HALF_A",
@@ -494,6 +564,13 @@
     },
     {
       "a": "CPU_48T_HALF_B",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 40,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
       "b": "GPU_HOST_LANE",
       "may_co_run": false,
       "shared_physical_cores": 8,
@@ -515,6 +592,13 @@
     },
     {
       "a": "CPU_48T_HALF_B",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_48T_HALF_B",
       "b": "HYBRID_NODE0_16T",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -564,6 +648,90 @@
     },
     {
       "a": "CPU_48T_HALF_B",
+      "b": "NUMA_Q1B",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 80,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_HALF_A",
+      "may_co_run": false,
+      "shared_physical_cores": 40,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 40,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_Q0A",
+      "may_co_run": false,
+      "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_Q0B",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
+      "b": "NUMA_Q1A",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_80T_GPU_DISJOINT",
       "b": "NUMA_Q1B",
       "may_co_run": false,
       "shared_physical_cores": 24,
@@ -585,6 +753,13 @@
     },
     {
       "a": "GPU_HOST_LANE",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_HOST_LANE",
       "b": "HYBRID_NODE0_16T",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -648,6 +823,13 @@
     },
     {
       "a": "GPU_LOCAL_Q1",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_LOCAL_Q1",
       "b": "HYBRID_NODE0_16T",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -704,6 +886,13 @@
     },
     {
       "a": "GPU_Q1_LANE",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q1_LANE",
       "b": "HYBRID_NODE0_16T",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -753,6 +942,62 @@
     },
     {
       "a": "GPU_Q1_LANE",
+      "b": "NUMA_Q1B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "GPU_Q2_LANE",
+      "b": "NUMA_Q1A",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "GPU_Q2_LANE",
       "b": "NUMA_Q1B",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -957,21 +1202,19 @@
   ],
   "role_instance_cpusets": {
     "architect_critic": [
-      "184-191"
+      "64-71,160-167"
     ],
     "architect_general": [
-      "0-95"
+      "0-39,48-63,72-95"
     ],
     "eval_batch_frontdoor": [
       "0-47,96-143"
     ],
     "frontdoor": [
-      "0-95",
-      "0-47,96-143",
-      "48-95,144-191"
+      "40-47,136-143"
     ],
     "worker_vision": [
-      "0-47,96-143"
+      "64-71,160-167"
     ]
   },
   "rule": "disjoint cpusets (raw and SMT-folded) may co-run; any intersection is exclusive",
@@ -1001,6 +1244,10 @@
       "class": "half",
       "cpuset": "48-95"
     },
+    "CPU_80T_GPU_DISJOINT": {
+      "class": "full",
+      "cpuset": "0-39,48-63,72-95"
+    },
     "GPU_HOST_LANE": {
       "class": "gpu_host_lane",
       "cpuset": "184-191"
@@ -1012,6 +1259,10 @@
     "GPU_Q1_LANE": {
       "class": "gpu_host_lane",
       "cpuset": "40-47,136-143"
+    },
+    "GPU_Q2_LANE": {
+      "class": "gpu_host_lane",
+      "cpuset": "64-71,160-167"
     },
     "HYBRID_NODE0_16T": {
       "class": "gpu_host_lane",
@@ -1046,5 +1297,5 @@
       "cpuset": "72-95,168-191"
     }
   },
-  "topology_hash": "e98d3fcf772f009a9c0ced415187e83b936f9b48ed71e848a1c956718adc06aa"
+  "topology_hash": "15a4277e51c24f83b81e7b814b4ae3d3b36b57154db9aa2fdc4316c8831da811"
 }

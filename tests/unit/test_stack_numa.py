@@ -237,3 +237,14 @@ def test_e22_shape_for_slot_matches_partition_slots() -> None:
 def test_e22_shape_for_slot_unknown() -> None:
     with pytest.raises(ValueError, match="unknown E22 slot"):
         e22_shape_for_slot("orch-light")
+
+
+def test_architect_gpu_disjoint_physical_shape() -> None:
+    from scripts.server.placement_feasibility import parse_cpus
+
+    cpus, port, threads = NUMA_CONFIG["architect_general"]["instances"][0]
+    assert (cpus, port, threads) == ("0-39,48-63,72-95", 8074, 80)
+    physical = parse_cpus(cpus)
+    assert len(physical) == 80
+    assert physical.isdisjoint(set(range(40, 48)) | set(range(64, 72)))
+    assert _SHAPE_CLASSES["CPU_80T_GPU_DISJOINT"] == "full"
