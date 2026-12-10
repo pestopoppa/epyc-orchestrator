@@ -1193,20 +1193,37 @@ def run_contained(
             os.close(sync_w)
             sync_w = -1
 
+        deadline = time.monotonic() + timeout
+        pending_input = stdin_data
+        while True:
+            try:
+                stdout, stderr = proc.communicate(
+                    input=pending_input, timeout=max(0, min(0.02, deadline - time.monotonic()))
+                )
+                break
+            except subprocess.TimeoutExpired:
+                pending_input = None
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    timed_out = proc.returncode is None
+                    break
+
+        if cg is not None:
+            reaped_count += cg.kill_all()
         try:
-            stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout)
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            if cg is not None:
-                reaped_count = cg.kill_all()
-            else:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-            stdout, stderr = proc.communicate(timeout=10)
-            returncode = proc.returncode
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.stdout is not None and not proc.stdout.closed:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.1)
+            except subprocess.TimeoutExpired as exc:
+                # Detached descendants can retain pipes outside the process group.
+                stdout = (exc.output or b"").decode(proc.stdout.encoding, proc.stdout.errors)
+                stderr = (exc.stderr or b"").decode(proc.stderr.encoding, proc.stderr.errors)
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait()
+        returncode = proc.returncode
     finally:
         if sync_r >= 0:
             try:
