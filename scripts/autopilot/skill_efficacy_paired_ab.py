@@ -65,9 +65,10 @@ import argparse
 import hashlib
 import json
 import math
+import random
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -244,6 +245,98 @@ _GUARD_PARTITIONS = ("historical", "cluster_adjacent")
 _PROVENANCE_SCOPE = ("device", "workload", "model", "software")
 
 
+@dataclass(frozen=True)
+class NullFutilityPlan:
+    """Freeze before replay: lower-tail A/A net-gain boundaries, rejection only."""
+
+    total_items: int
+    boundaries: tuple[tuple[int, int], ...]
+    seed: int
+    simulations: int
+    lower_tail: float
+
+
+def calibrate_null_futility(
+    total_items: int,
+    checkpoints: tuple[int, ...],
+    *,
+    seed: int = 14,
+    simulations: int = 2000,
+    lower_tail: float = 0.1,
+) -> NullFutilityPlan:
+    """Simulate independent Bernoulli(.5) A/A pairs before seeing outcomes.
+
+    Stop at a checkpoint if cumulative net gain is at/below its simulated
+    lower-tail quantile. This spends no admission alpha: it can only veto,
+    never admit early. Final exact McNemar and confirmation remain mandatory.
+    No ASSAY admission probability or SSR racing bound is used.
+    """
+    if (
+        type(total_items) is not int
+        or total_items < 2
+        or type(simulations) is not int
+        or simulations < 100
+        or type(seed) is not int
+        or not _is_number(lower_tail, 0, 0.5)
+        or not checkpoints
+        or tuple(sorted(set(checkpoints))) != checkpoints
+        or any(type(n) is not int or not 0 < n < total_items for n in checkpoints)
+    ):
+        raise ValueError("invalid predeclared futility calibration")
+    rng = random.Random(seed)
+    samples: dict[int, list[int]] = {n: [] for n in checkpoints}
+    for _ in range(simulations):
+        net = 0
+        for n in range(1, max(checkpoints) + 1):
+            net += rng.getrandbits(1) - rng.getrandbits(1)
+            if n in samples:
+                samples[n].append(net)
+    boundaries = tuple(
+        (n, sorted(samples[n])[int(lower_tail * (simulations - 1))]) for n in checkpoints
+    )
+    return NullFutilityPlan(total_items, boundaries, seed, simulations, lower_tail)
+
+
+def futility_from_prefix(rows: list[dict[str, Any]], plan: NullFutilityPlan) -> dict[str, Any]:
+    """Inspect an ordered replay prefix; callers may stop collecting at stopped_at."""
+    if len(rows) > plan.total_items:
+        raise ValueError("replay exceeds predeclared item budget")
+    boundaries = dict(plan.boundaries)
+    net = 0
+    for n, row in enumerate(rows, 1):
+        if any(type(row.get(k)) is not bool for k in ("original", "candidate")):
+            raise ValueError("futility requires boolean paired outcomes")
+        net += int(row["candidate"]) - int(row["original"])
+        if n in boundaries and net <= boundaries[n]:
+            return {
+                "stop": True,
+                "stopped_at": n,
+                "net_gain": net,
+                "boundary": boundaries[n],
+                "decision_authority": "reject_only",
+            }
+    return {
+        "stop": False,
+        "complete": len(rows) == plan.total_items,
+        "decision_authority": "reject_only",
+    }
+
+
+def _paired_row_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    vectors = [
+        {r["item_id"]: QuestionOutcome(r["item_id"], "replay", r[arm], i) for r in rows}
+        for i, arm in enumerate(("original", "candidate"))
+    ]
+    result = mcnemar_from_vectors(*vectors)
+    return {
+        "n": len(rows),
+        "delta": result.delta_b_minus_a if rows else None,
+        "p_value_two_sided": result.p_value_two_sided,
+        "original_score": sum(r["original"] for r in rows) / len(rows) if rows else None,
+        "candidate_score": sum(r["candidate"] for r in rows) / len(rows) if rows else None,
+    }
+
+
 def _is_number(value: Any, low: float = 0.0, high: float = math.inf) -> bool:
     """True for a finite non-bool int/float inside [low, high]."""
     return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
@@ -283,7 +376,15 @@ def _score_partitions(
         delta = (
             sum(row["candidate"] for row in rows) - sum(row["original"] for row in rows)
         ) / len(rows)
-        diagnostics[name] = {"delta": delta, "n": len(rows)}
+        if any("fired" in row and type(row["fired"]) is not bool for row in rows):
+            failures.append(_failure(name, "integration_failure", "invalid fired bit"))
+            continue
+        diagnostics[name] = {
+            **_paired_row_report(rows),
+            "delta": delta,
+            "fired": _paired_row_report([r for r in rows if r.get("fired") is True]),
+            "activation": [{"item_id": r["item_id"], "fired": r.get("fired")} for r in rows],
+        }
         item_ids[name] = set(ids)
     return diagnostics, item_ids, failures
 
@@ -325,6 +426,11 @@ def evaluate_partitioned_regression_gate(
     noise_floor_multiplier: float = 1.0,
     timing: dict[str, float] | None = None,
     max_slowdown: float = 0.0,
+    admission_mode: str = "live",
+    alpha: float = 0.05,
+    target_key: str = "default",
+    ratchet_state: dict[str, Any] | None = None,
+    futility_plan: NullFutilityPlan | None = None,
 ) -> dict[str, Any]:
     """Gate paired replay rows (item_id, original, candidate), with fixed tolerances.
 
@@ -334,17 +440,34 @@ def evaluate_partitioned_regression_gate(
     The target delta must always be strictly positive, and at least
     ``min_target_delta``. ``confirmation`` is an independent back-to-back re-run
     (partitions over the same item IDs, or a zero-argument hook returning them);
-    when supplied it must pass the same checks, and ``require_confirmation``
-    rejects its absence. With ``aa_noise_floor`` the regression tolerance is
+    when supplied it must pass the same checks. Live admission (the default)
+    requires confirmation, a measured noise floor, explicit fired bits, target
+    gain strictly above that floor AND exact McNemar p < alpha in both runs.
+    ``admission_mode="offline"`` explicitly retains legacy descriptive replay.
+    With ``aa_noise_floor`` the regression tolerance is
     ``max(tau, noise_floor_multiplier * aa_noise_floor)``: note that this widens
     the tolerance, which ``warnings`` reports. ``timing`` optionally rejects a
     measured slowdown (``reference_s``, ``candidate_s``) beyond ``max_slowdown``.
+
+    Persist returned ``ratchet_state`` and supply it on EVERY sequential call.
+    Keys scope a target/model/profile; each partition also pins its item IDs.
+    High-water scores never decrease, even after a tolerated regression. Only
+    admitted results advance state; rejected trials leave it
+    unchanged. Alpha is per candidate; repeated hypothesis tests require an
+    externally predeclared alpha budget (the score ratchet is not alpha control).
     """
-    if (
-        not _is_number(tau, 0, 1)
-        or not tau_grid
-        or any(not _is_number(t, 0, 1) for t in tau_grid)
-    ):
+    if admission_mode not in ("live", "offline"):
+        raise ValueError("admission_mode must be live or offline")
+    if not _is_number(alpha, 0, 1) or alpha == 0:
+        raise ValueError("alpha must be in (0, 1]")
+    if not isinstance(target_key, str) or not target_key.strip():
+        raise ValueError("target_key must be nonempty")
+    if ratchet_state is not None and not isinstance(ratchet_state, dict):
+        raise ValueError("ratchet_state must be a mapping")
+    if futility_plan is not None and not isinstance(futility_plan, NullFutilityPlan):
+        raise ValueError("futility_plan must be calibrated before replay")
+    live = admission_mode == "live"
+    if not _is_number(tau, 0, 1) or not tau_grid or any(not _is_number(t, 0, 1) for t in tau_grid):
         raise ValueError("tau and nonempty tau_grid must contain values in [0, 1]")
     if not _is_number(min_target_delta, 0, 1):
         raise ValueError("min_target_delta must be in [0, 1]")
@@ -354,6 +477,7 @@ def evaluate_partitioned_regression_gate(
         raise ValueError("noise_floor_multiplier and max_slowdown must be finite and >= 0")
     if type(require_confirmation) is not bool:
         raise ValueError("require_confirmation must be a boolean")
+    require_confirmation = require_confirmation or live
 
     warnings: list[str] = []
     noise_tau = 0.0
@@ -364,12 +488,66 @@ def evaluate_partitioned_regression_gate(
     effective_tau = max(tau, noise_tau)
 
     diagnostics, item_ids, failures = _score_partitions(partitions)
-    failures += _delta_failures(
-        diagnostics, tau=effective_tau, min_target_delta=min_target_delta
-    )
-    if aa_noise_floor is not None and "target" in diagnostics:
-        if 0 < diagnostics["target"]["delta"] <= aa_noise_floor:
-            warnings.append("target_gain_within_aa_noise_floor")
+    failures += _delta_failures(diagnostics, tau=effective_tau, min_target_delta=min_target_delta)
+    state = dict(ratchet_state or {})
+    previous = state.get(target_key, {})
+    if not isinstance(previous, dict) or (previous and set(previous) != set(_GATE_PARTITIONS)):
+        raise ValueError("ratchet target must contain all partitions")
+    anchors: dict[str, Any] = {}
+    for name, entry in diagnostics.items():
+        digest = hashlib.sha256(json.dumps(sorted(item_ids[name])).encode()).hexdigest()
+        prior = previous.get(name)
+        if prior is not None and (
+            not isinstance(prior, dict)
+            or not _is_number(prior.get("best_ever"), 0, 1)
+            or prior.get("item_digest") != digest
+        ):
+            failures.append(_failure(name, "integration_failure", "invalid or mismatched ratchet"))
+            continue
+        anchors[name] = {
+            "item_digest": digest,
+            "best_ever": max(entry["original_score"], prior["best_ever"] if prior else 0),
+        }
+
+    def evidence_failures(run: dict[str, Any]) -> list[dict[str, Any]]:
+        issues = []
+        if live and aa_noise_floor is None:
+            issues.append(_failure("target", "missing_noise_floor", "live A/A floor required"))
+        target = run.get("target")
+        if target and aa_noise_floor is not None and target["delta"] <= aa_noise_floor:
+            issues.append(
+                _failure("target", "within_aa_noise_floor", "target gain must exceed A/A floor")
+            )
+        if live and target and target["p_value_two_sided"] >= alpha:
+            issues.append(
+                _failure("target", "insignificant_target_gain", "exact paired McNemar failed")
+            )
+        for name, entry in run.items():
+            if live and any(a["fired"] is None for a in entry["activation"]):
+                issues.append(_failure(name, "integration_failure", "live fired bits required"))
+            if (live or ratchet_state is not None) and name in anchors:
+                if entry["candidate_score"] < anchors[name]["best_ever"] - tau - 1e-12:
+                    issues.append(
+                        _failure(name, "ratchet_regression", "score below best_ever - tau")
+                    )
+        return issues
+
+    failures += evidence_failures(diagnostics)
+    futility = None
+    if futility_plan is not None:
+        try:
+            futility = futility_from_prefix(partitions["target"], futility_plan)
+            futility["plan"] = asdict(futility_plan)
+            if futility["stop"] or not futility["complete"]:
+                failures.append(
+                    _failure(
+                        "target",
+                        "futility" if futility["stop"] else "incomplete_replay",
+                        "predeclared futility stop or unfinished budget",
+                    )
+                )
+        except (KeyError, TypeError, ValueError):
+            failures.append(_failure("target", "integration_failure", "invalid futility replay"))
 
     if timing is not None:
         reference = timing.get("reference_s") if isinstance(timing, dict) else None
@@ -399,6 +577,10 @@ def evaluate_partitioned_regression_gate(
             if not confirm_failures and (
                 rerun is partitions
                 or any(rerun[n] is partitions[n] for n in _GATE_PARTITIONS)
+                or bool(
+                    {id(row) for name in _GATE_PARTITIONS for row in partitions[name]}
+                    & {id(row) for name in _GATE_PARTITIONS for row in rerun[name]}
+                )
                 or rerun_ids != item_ids
             ):
                 confirm_failures.append(
@@ -411,6 +593,7 @@ def evaluate_partitioned_regression_gate(
             confirm_failures += _delta_failures(
                 confirm_diagnostics, tau=effective_tau, min_target_delta=min_target_delta
             )
+            confirm_failures += evidence_failures(confirm_diagnostics)
         status = "failed" if confirm_failures else "confirmed"
         failures += [{**f, "stage": "confirmation"} for f in confirm_failures]
 
@@ -438,9 +621,25 @@ def evaluate_partitioned_regression_gate(
 
     sweep = [{"tau": t, "admitted": admitted_at(t)} for t in tau_grid]
     admitted = not failures
+    if admitted and (live or ratchet_state is not None):
+        state[target_key] = {
+            name: {
+                **anchor,
+                "best_ever": max(
+                    anchor["best_ever"],
+                    diagnostics[name]["candidate_score"],
+                    confirm_diagnostics.get(name, diagnostics[name])["candidate_score"],
+                ),
+            }
+            for name, anchor in anchors.items()
+        }
     classes = list(dict.fromkeys(f["class"] for f in failures))
     return {
         "admitted": admitted,
+        "admission_mode": admission_mode,
+        "alpha": alpha,
+        "ratchet_state": state,
+        "futility": futility,
         "action": "admit_candidate" if admitted else "retain_original",
         "tau": tau,
         "effective_tau": effective_tau,
@@ -1610,6 +1809,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.preflight_json:
             data = json.loads(Path(args.preflight_json).read_text())
             if "partitions" in data:
+                if args.run and data.get("admission_mode", "live") != "live":
+                    raise ValueError("execution requires live admission preflight")
                 optional = (
                     "min_target_delta",
                     "confirmation",
@@ -1618,6 +1819,10 @@ def main(argv: list[str] | None = None) -> int:
                     "noise_floor_multiplier",
                     "timing",
                     "max_slowdown",
+                    "admission_mode",
+                    "alpha",
+                    "target_key",
+                    "ratchet_state",
                 )
                 preflight["regression_gate"] = evaluate_partitioned_regression_gate(
                     data["partitions"],

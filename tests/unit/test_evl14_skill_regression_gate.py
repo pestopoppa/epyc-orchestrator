@@ -26,7 +26,9 @@ def partitions():
 
 
 def gate(partitions):
-    return evaluate_partitioned_regression_gate(partitions, tau=0.1, tau_grid=[0, 0.1, 0.25])
+    return evaluate_partitioned_regression_gate(
+        partitions, tau=0.1, tau_grid=[0, 0.1, 0.25], admission_mode="offline"
+    )
 
 
 def test_clean_admission_and_sensitivity(partitions):
@@ -100,6 +102,7 @@ def test_cli_blocks_preflight(tmp_path, partitions, capsys):
 
 def run(partitions, **kwargs):
     kwargs.setdefault("tau", 0.1)
+    kwargs.setdefault("admission_mode", "offline")
     return evaluate_partitioned_regression_gate(partitions, tau_grid=[0, 0.1, 1], **kwargs)
 
 
@@ -185,10 +188,10 @@ def test_aa_noise_floor(partitions):
     partitions["historical"][0]["candidate"] = False
     assert not run(partitions)["admitted"]
     result = run(partitions, aa_noise_floor=0.25)
-    assert result["admitted"]
+    assert not result["admitted"]
+    assert "within_aa_noise_floor" in result["rejection_classes"]
     assert result["effective_tau"] == 0.25
     assert "tau_below_aa_noise_floor" in result["warnings"]
-    assert "target_gain_within_aa_noise_floor" in result["warnings"]
     assert run(partitions, aa_noise_floor=0.15, noise_floor_multiplier=2)["effective_tau"] == 0.3
 
 
