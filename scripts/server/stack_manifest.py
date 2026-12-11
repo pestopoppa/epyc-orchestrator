@@ -519,7 +519,7 @@ _MODELS = _MANIFEST["models"]
 _EMBEDDING = _MANIFEST["embedding"]
 
 # Embedding model: BGE-large-en-v1.5 (purpose-built for embeddings, 1024 dims)
-# 6 parallel instances provide redundancy and reduce latency via fan-out
+# Single primary on cool node 3 since 2026-12-11 (was a 6-instance fan-out)
 EMBEDDING_MODEL_PATH = _MODELS["embedding_model_path"]
 EMBEDDER_PORTS = list(_EMBEDDING["pool_ports"])
 # Each pool port gets its OWN recipe dict (never a shared one — a caller that
@@ -587,9 +587,10 @@ def _load_embedding_placement(
         if port not in recipes:
             problems.append(f":{port} has a placement but no embedding recipe")
             continue
-        if not isinstance(entry, dict) or set(entry) != {"cpuset"}:
+        if not isinstance(entry, dict) or set(entry) - {"shared_lane"} != {"cpuset"}:
             problems.append(
-                f":{port} placement must be exactly {{cpuset: <cpu list>}}, got {entry!r}"
+                f":{port} placement must be exactly {{cpuset: <cpu list>}} "
+                f"(optionally shared_lane: true), got {entry!r}"
             )
             continue
         cpuset = str(entry["cpuset"]).strip()
@@ -609,7 +610,9 @@ def _load_embedding_placement(
             )
             continue
         threads = int(recipes[port].get("threads", 0))
-        if threads != len(cpus):
+        # shared_lane: a lane co-tenanted with the API, so -t only has to fit.
+        shared = entry.get("shared_lane") is True
+        if (not 0 < threads <= len(cpus)) if shared else threads != len(cpus):
             problems.append(
                 f":{port} recipe -t {threads} but cpuset {cpuset!r} holds {len(cpus)} logical cpus"
             )

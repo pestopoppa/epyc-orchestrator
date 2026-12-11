@@ -43,7 +43,10 @@ def test_declared_cpusets_are_disjoint_after_smt_folding() -> None:
 def test_each_placement_is_one_node_and_matches_recipe_threads() -> None:
     for port, placement in sm.EMBEDDING_PLACEMENT.items():
         assert _nodes_touched(placement.cpuset) == [placement.numa_node]
-        assert len(_parse_cpus(placement.cpuset)) == sm.EMBEDDING_SERVER_RECIPES[port]["threads"]
+        size = len(_parse_cpus(placement.cpuset))
+        threads = sm.EMBEDDING_SERVER_RECIPES[port]["threads"]
+        # :8090 shares node 3's 72-79 lane with the API (shared_lane).
+        assert threads <= size if port == 8090 else threads == size
 
 
 def test_placement_stays_off_speech_cores_and_gpu_host_lane() -> None:
@@ -129,7 +132,9 @@ def test_embedding_spawn_prefix_is_membind_plus_exact_taskset() -> None:
     placement = sm.EmbedderPlacement(cpuset="144-147", numa_node=2)
     with patch.object(oss, "enforce_placement", return_value=None):
         prefix = oss._embedding_spawn_prefix(8092, placement, bench_force=False)
-    assert prefix == ["numactl", "--membind=2", "--", "taskset", "-c", "144-147"]
+    assert prefix == [
+        "numactl", "--cpunodebind=2", "--membind=2", "--", "taskset", "-c", "144-147",
+    ]
 
 
 def test_embedding_spawn_prefix_refuses_a_re_pin() -> None:
@@ -152,13 +157,15 @@ def test_start_server_launches_a_pool_embedder_on_its_declared_cpuset(
         patch.object(oss.subprocess, "Popen", return_value=fake_proc) as popen,
     ):
         info = oss.start_server(
-            port=8093,
-            roles=["embedder_3"],
+            port=8090,
+            roles=["embedder"],
             registry=SimpleNamespace(),
             embedding_mode=True,
         )
     assert info is not None
     argv = popen.call_args.args[0]
-    assert argv[:6] == ["numactl", "--membind=2", "--", "taskset", "-c", "148-151"]
-    assert argv[6].endswith("llama-server")
+    assert argv[:7] == [
+        "numactl", "--cpunodebind=3", "--membind=3", "--", "taskset", "-c", "72-79",
+    ]
+    assert argv[7].endswith("llama-server")
     generic.assert_not_called()

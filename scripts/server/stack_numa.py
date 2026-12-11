@@ -244,8 +244,38 @@ CPU_48T_HALF_B = ("48-95", 48)
 
 CPU_80T_GPU_DISJOINT = ("0-39,48-63,72-95", 80)
 
+# ── THERMAL-SAFE SHAPES (2026-12-11, EIR@16e5ba57b) ─────────────────────────
+# Node 0/1 (DIMMA-F) airflow limit: no sustained DDR5 traffic there. Nodes 2+3
+# only, leaving 64-71 (GPU_Q2_LANE) and 72-79 (API_LANE) free. 32T is UNMEASURED.
+CPU_32T_COOL_DISJOINT = ("48-63,80-95", 32)
+# uvicorn :8000 and the bge-large embedder :8090 share this node-3 lane.
+API_LANE_CPUSET = "72-79"
+API_LANE_NODE = 3
+# interleave policies that also bind the CPU nodes (--cpunodebind).
+CPUNODEBIND_FOR_POLICY = {"interleave=2,3": "2,3"}
+
+
+def api_lane_prefix() -> list[str]:
+    """Spawn prefix for the orchestrator API: strictly cool node 3, 72-79."""
+    return [
+        "numactl",
+        f"--cpunodebind={API_LANE_NODE}",
+        f"--membind={API_LANE_NODE}",
+        "--",
+        "taskset",
+        "-c",
+        API_LANE_CPUSET,
+    ]
+
+
+def numactl_args_for_policy(policy: str) -> list[str]:
+    """numactl flags for a declared policy string such as "interleave=2,3"."""
+    nodes = CPUNODEBIND_FOR_POLICY.get(policy)
+    return ([f"--cpunodebind={nodes}"] if nodes else []) + [f"--{policy}"]
+
 E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
     "CPU_80T_GPU_DISJOINT": CPU_80T_GPU_DISJOINT,
+    "CPU_32T_COOL_DISJOINT": CPU_32T_COOL_DISJOINT,
     "GPU_Q1_LANE": GPU_Q1_LANE,
     "GPU_Q2_LANE": GPU_Q2_LANE,
     "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
@@ -259,6 +289,7 @@ E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
 }
 E22_SHAPE_CLASSES: dict[str, str] = {
     "CPU_80T_GPU_DISJOINT": "full",
+    "CPU_32T_COOL_DISJOINT": "half",
     "GPU_Q1_LANE": "gpu_host_lane",
     "GPU_Q2_LANE": "gpu_host_lane",
     "GPU_LOCAL_Q1": "gpu_host_lane",
@@ -652,7 +683,7 @@ def _numa_prefix(role: str, instance_idx: int = 0) -> list[str]:
         if policy is None:
             policy = cfg.get("numactl_policy")
         if policy:
-            prefix.extend(["numactl", f"--{policy}", "--"])
+            prefix.extend(["numactl", *numactl_args_for_policy(policy), "--"])
         prefix.extend(["taskset", "-c", cpu_list])
         return prefix
     # Fallback: no pinning (embedders, fast workers, dev mode)

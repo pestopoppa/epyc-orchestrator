@@ -140,8 +140,10 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
         "LLAMA_DSV41_CAND_COMPACT": "1",
         "LLAMA_DSV41_SPARSE": "1",
         "HIP_VISIBLE_DEVICES": "-1",
-        "OMP_NUM_THREADS": "80",
+        "OMP_NUM_THREADS": "32",
     },
+    # 2026-12-11 thermal-safe: the CPU bge-large embedder never touches a GPU.
+    "embedder": {"HIP_VISIBLE_DEVICES": "-1"},
     # Hybrid SSM dense (Nemotron-9B-v2-class) — c3 = CPU1 stack + mbind off.
     # Activate when a hybrid_ssm_dense model is rostered.
     # 2026-06-26 v6 cutover: removed GGML_CCD_POOLS / GGML_CCD_WORK_DIST /

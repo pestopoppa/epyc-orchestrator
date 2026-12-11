@@ -375,7 +375,7 @@ def test_build_embedding_command_enables_embeddings_and_cls_pool() -> None:
     assert "--pooling" in cmd
     assert cmd[cmd.index("--pooling") + 1] == "cls"
     assert cmd[cmd.index("-np") + 1] == "4"
-    assert cmd[cmd.index("-t") + 1] == "4"
+    assert cmd[cmd.index("-t") + 1] == "2"
 
 
 def test_build_embedding_command_uses_warm_candidate_recipes() -> None:
@@ -1544,7 +1544,7 @@ def test_every_instance_interleaves_over_only_the_nodes_it_spans() -> None:
                 f"{role}[{idx}] :{port} interleaves over {interleaved} but its cpuset "
                 f"{cpus!r} spans NPS4 nodes {spanned}"
             )
-            assert prefix[:3] == ["numactl", policies[0], "--"]
+            assert prefix[0] == "numactl" and prefix[prefix.index("--") - 1] == policies[0]
             if spanned != all_nodes:
                 # A sub-full instance must never interleave over all four nodes —
                 # that is the original defect.
@@ -1565,8 +1565,8 @@ def test_role_level_numa_policy_still_applies_to_all_instances() -> None:
     # membind=3 instance (:8083) is architect_critic.
     assert oss._numa_prefix("architect_general", 0)[:3] == [
         "numactl",
-        "--interleave=all",
-        "--",
+        "--cpunodebind=2,3",
+        "--interleave=2,3",
     ]
     # The GPU host-lane 27B keeps a role-level (not per-instance) policy — NPS4
     # node 3. Asserted so the "role-level policy applies" contract still has a
@@ -1585,7 +1585,7 @@ def test_start_server_embedding_candidate_reports_recipe_model_path(tmp_path, mo
     monkeypatch.setattr(oss, "wait_for_health", lambda *a, **kw: True)
     monkeypatch.setattr(oss, "build_launch_env", lambda *a, **kw: {})
     # UFH-12 Phase 0: :8096 now has a declared placement, so the spawn is
-    # `numactl --membind=2 -- taskset -c 152-167 llama-server ...`. The bench
+    # `numactl --cpunodebind=2 --membind=2 -- taskset -c 152-167 llama-server ...`. The bench
     # guard is stubbed so the test never reads a live bench claim from /proc.
     with (
         patch.object(oss, "_numa_prefix", return_value=[]),
@@ -1602,8 +1602,10 @@ def test_start_server_embedding_candidate_reports_recipe_model_path(tmp_path, mo
     assert info is not None
     assert info.model_path.endswith("granite-embedding-97m-multilingual-r2-Q8_0.gguf")
     argv = popen.call_args.args[0]
-    assert argv[:6] == ["numactl", "--membind=2", "--", "taskset", "-c", "152-167"]
-    assert argv[6].endswith("llama-server")
+    assert argv[:7] == [
+        "numactl", "--cpunodebind=2", "--membind=2", "--", "taskset", "-c", "152-167",
+    ]
+    assert argv[7].endswith("llama-server")
     _assert_detached_popen(popen)
 
 
@@ -1814,7 +1816,7 @@ def test_architect_v12_launch_command(tmp_path: Path, monkeypatch) -> None:
     _point_prior_templates_at_tmp_path(tmp_path, monkeypatch)
     role = oss.RegistryLoader().get_role("architect_general")
     cmd = oss._build_role_command(role, 8074, 0, prepare_runtime_dirs=False)
-    assert _flag_value(cmd, "-t") == "80"
+    assert _flag_value(cmd, "-t") == "32"
     assert _flag_value(cmd, "-ctk") == "q8_0"
     assert _flag_value(cmd, "-ctv") == "q8_0"
     assert "--no-kv-unified" in cmd

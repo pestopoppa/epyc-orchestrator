@@ -2,9 +2,9 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-v12-ds41-eir/orchestration/model_registry.yaml
+# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-eir-ref/orchestration/model_registry.yaml
 # canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-v12-ds41-orch/orchestration/stack_topology.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-thermal-orch/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -13,9 +13,9 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-10T18:42:56+00:00
-# Cache key:   fda309512fbaab16...
-# Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_1, embedder_2, embedder_3, embedder_4, embedder_5, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
+# Compiled at: 2026-12-11T15:52:34+00:00
+# Cache key:   2829f692fb1a1865...
+# Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
 runtime_defaults:
@@ -173,15 +173,14 @@ runtime_defaults:
     embedding:
       model_path: /mnt/raid0/llm/models/bge-large-en-v1.5-f16.gguf
       dim: 1024
-      threads: 8
+      threads: 2
       fallback_enabled: true
       server_urls:
       - http://127.0.0.1:8090
-      - http://127.0.0.1:8091
-      - http://127.0.0.1:8092
-      - http://127.0.0.1:8093
-      - http://127.0.0.1:8094
-      - http://127.0.0.1:8095
+      env:
+        HIP_VISIBLE_DEVICES: '-1'
+      numactl: --cpunodebind=3 --membind=3
+      cpus: 72-79
       server_url: http://127.0.0.1:8090
       use_server: true
       pooling: cls
@@ -7736,7 +7735,7 @@ server_mode:
       kv_unified: false
       n_ctx: 262144
       slots_by_shape:
-        full: 1
+        half: 1
       kv_quant:
         k: q8_0
         v: q8_0
@@ -7753,7 +7752,7 @@ server_mode:
       template_diff_reviewed: pending operator review; offline staging only
       upstream_ref: /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash/encoding/encoding.py
       upstream_template_kind: native_python_encoder; upstream has no Jinja template
-    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 80 physical cores.'
+    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
     previous_wiring: architect_general_8083
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
@@ -7763,14 +7762,15 @@ server_mode:
     acceleration:
       type: baseline
     recipe:
-      recipe_id: deepseek-v41-flash-cpu-v12-80t
+      recipe_id: deepseek-v41-flash-cpu-v12-cool32t
       surface: cpu-decode
-      threads: 80
-      cpu_shape: CPU_80T_GPU_DISJOINT
+      threads: 32
+      cpu_shape: CPU_32T_COOL_DISJOINT
+      numactl: --cpunodebind=2,3 --interleave=2,3
       env:
         LLAMA_DSV41_SPARSE: '1'
         HIP_VISIBLE_DEVICES: '-1'
-        OMP_NUM_THREADS: '80'
+        OMP_NUM_THREADS: '32'
       kernel_target: production-consolidated-v12 fdfabc802 / b11498
     numa_instances: 1
     numa_ports:
@@ -7786,6 +7786,35 @@ server_mode:
       binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin
       ld_library_path:
       - /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin
+    thermal_safe_profiles:
+      rocm1_dynamic_moe_cache:
+        status: staged_not_wired
+        exclusive_with: architect_critic
+        binary: /mnt/raid0/llm/worktrees-cow/worktrees/s1-v13-multigpu-moecache-20261211/build-hip/bin/llama-server
+        model: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
+        env:
+          HIP_VISIBLE_DEVICES: '1'
+          GGML_CUDA_NO_PINNED: '1'
+          GGML_IQK: '1'
+          GGML_IQK_MXFP4: '1'
+          GGML_IQK_MXFP4_FUSE_UPGATE: '1'
+          OMP_PLACES: cores
+          OMP_PROC_BIND: close
+        numactl: --cpunodebind=2,3 --interleave=2,3
+        cpus: 48-71
+        args: --device ROCm0 -ngl 99 --fit off -ncmoe 40 --no-mmap -t 24 -tb 24 -fa on -ctk q8_0 -ctv q8_0 --kv-unified -np 1 -c 8192 -b 1024 -ub 512 --no-cache-idle-slots --cache-ram 0 --reasoning off
+          --moe-cache-mib 46080 --moe-cache-cpu-share 0.95
+        moe_cache_mib_ceiling: 47104
+        measured:
+          tg_tps: 16.13
+          at_moe_cache_mib: 47104
+          placement: --cpunodebind=2 --interleave=2,3, cpus 48-71
+          hbm_c: 42
+          node01_gib: 0.034
+          receipt: data/v13-mi210-20261211/ds41f_rocm1_46g_ceiling_20261211.json
+          commits:
+          - 420ddb30e
+          - c06078ecb
   ingest_long_context:
     url: http://localhost:8083
     port: 8083
@@ -8069,7 +8098,7 @@ roles:
       '
   architect_general:
     tier: A
-    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 80 physical cores.'
+    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
     agent_file_compression_operating_point: aggressive
     kv_quant:
       k: q8_0

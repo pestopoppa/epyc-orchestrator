@@ -9,6 +9,7 @@ import pytest
 
 from scripts.server import stack_numa
 from scripts.server.stack_numa import (
+    numactl_args_for_policy,
     E22_ERA_ID,
     MLOCK_ROLES,
     NUMA_CONFIG,
@@ -82,7 +83,7 @@ def test_numa_prefix_wraps_with_numactl_when_policy_present() -> None:
         policy = cfg["numactl_policy"]
         assert _numa_prefix(role, instance_idx=0) == [
             "numactl",
-            f"--{policy}",
+            *numactl_args_for_policy(policy),
             "--",
             "taskset",
             "-c",
@@ -239,12 +240,12 @@ def test_e22_shape_for_slot_unknown() -> None:
         e22_shape_for_slot("orch-light")
 
 
-def test_architect_gpu_disjoint_physical_shape() -> None:
+def test_architect_cool_disjoint_physical_shape() -> None:
     from scripts.server.placement_feasibility import parse_cpus
 
     cpus, port, threads = NUMA_CONFIG["architect_general"]["instances"][0]
-    assert (cpus, port, threads) == ("0-39,48-63,72-95", 8074, 80)
+    assert (cpus, port, threads) == ("48-63,80-95", 8074, 32)
     physical = parse_cpus(cpus)
-    assert len(physical) == 80
-    assert physical.isdisjoint(set(range(40, 48)) | set(range(64, 72)))
-    assert _SHAPE_CLASSES["CPU_80T_GPU_DISJOINT"] == "full"
+    assert len(physical) == 32
+    assert physical.isdisjoint(set(range(48)) | set(range(64, 80)))
+    assert _SHAPE_CLASSES["CPU_32T_COOL_DISJOINT"] == "half"

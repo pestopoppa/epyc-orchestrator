@@ -24,9 +24,9 @@
 #     swapped over unchanged processes — architect_general = Flash-Next CPU :8074,
 #     architect_critic = 27B MI210 :8083.
 #
-# Embedding roles (embedder, embedder_1..5):
-#   6×BGE single-port embedding servers, no NUMA pinning, optional at launch
-#   REPL-EMB-2.9: the v11 stack change (EG2 adoption package) re-points these six entries at
+# Embedding role (embedder):
+#   1×BGE embedding server on :8090, cool node 3 (2026-12-11), optional at launch
+#   REPL-EMB-2.9: the v11 stack change (EG2 adoption package) re-points this entry at
 #   embeddinggemma-2-BF16 and sets ram_gb from gate G-M's measurement (estimate 0.8-0.95 GiB, NOT
 #   adopted here); until then they stay BGE and nothing below is changed.
 #
@@ -183,59 +183,4 @@ roles:
     full:
       port: 8090
       numa: NONE
-      threads: 4
-
-  embedder_1:
-    model: bge-large-en-v1.5-f16
-    quant: f16
-    tier: HOT
-    mode: embedding
-    ram_gb: 0.67
-    full:
-      port: 8091
-      numa: NONE
-      threads: 4
-
-  embedder_2:
-    model: bge-large-en-v1.5-f16
-    quant: f16
-    tier: HOT
-    mode: embedding
-    ram_gb: 0.67
-    full:
-      port: 8092
-      numa: NONE
-      threads: 4
-
-  embedder_3:
-    model: bge-large-en-v1.5-f16
-    quant: f16
-    tier: HOT
-    mode: embedding
-    ram_gb: 0.67
-    full:
-      port: 8093
-      numa: NONE
-      threads: 4
-
-  embedder_4:
-    model: bge-large-en-v1.5-f16
-    quant: f16
-    tier: HOT
-    mode: embedding
-    ram_gb: 0.67
-    full:
-      port: 8094
-      numa: NONE
-      threads: 4
-
-  embedder_5:
-    model: bge-large-en-v1.5-f16
-    quant: f16
-    tier: HOT
-    mode: embedding
-    ram_gb: 0.67
-    full:
-      port: 8095
-      numa: NONE
-      threads: 4
+      threads: 2

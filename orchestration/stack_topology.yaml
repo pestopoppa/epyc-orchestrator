@@ -42,7 +42,7 @@ numa_mode: both
 realized_shape:
   frontdoor: single GPU_Q1_LANE instance on :8070; worker aliases share this process
   dynamic_gpu1: GPU_Q2_LANE; architect_critic or worker_vision, exclusive tenants
-  architect_general: CPU_80T_GPU_DISJOINT 80T, interleave=all, EPYC 9655 DDR5-5600 538.3 GB/s
+  architect_general: CPU_32T_COOL_DISJOINT 32T, cpunodebind=2,3 interleave=2,3 (thermal-safe; unmeasured)
   note: v12 operator-authorized 2026-12-10; no frontdoor CPU half instances
 
 # =============================================================================
@@ -94,15 +94,15 @@ numa_config:
     gpu_device: -1
   architect_general:
     instances:
-      - {cpu_shape: CPU_80T_GPU_DISJOINT, port: 8074}   # 80 physical cores, all 4 NUMA nodes
+      - {cpu_shape: CPU_32T_COOL_DISJOINT, port: 8074}   # 32 physical cores, NUMA nodes 2+3 only (DIMMA-F)
     mlock: false  # 501 GB mlock fails with ENOMEM in the container
     numa_pre_evict_gib: 40   # INF-70/C7 CPU role: force even interleave (see header)
-    numactl_policy: interleave=all   # wraps launch with `numactl --interleave=all --`
+    numactl_policy: interleave=2,3   # emits `numactl --cpunodebind=2,3 --interleave=2,3 --`
     # spec_overrides {draft_max: 4, p_split: 0} retired (DRAFT-SEL-2): folded into
     # roles.qwen38_flash_next_ud_iq4xs_local.drafters.mtp.draft_max (4) and selected via
     # drafter_selection.architect_general: mtp above.
-    # ⚠ This single full instance spans ALL FOUR CPU regions, so while it runs it
-    # serializes the whole CPU NUMA topology (see the region-lock note above).
+    # 2026-12-11 thermal-safe: this instance now holds nodes 2+3 only (it used to
+    # span all four CPU regions and serialize the whole CPU topology).
     # That is a ROUTING-FREQUENCY cost, not a residency cost — which is why the
     # operator's D2 ruling narrowed the `reasoning` escalation chain to
     # `explicit_request` only rather than letting timeouts summon it. Do not

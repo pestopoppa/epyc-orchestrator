@@ -17,10 +17,13 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from collections.abc import Iterable, Mapping
 from typing import Any
+
+import yaml
 
 # Helper modules (extracted earlier in the refactor)
 from scripts.server import stack_checkpoint as _stack_checkpoint
@@ -71,6 +74,7 @@ from src.registry.stack_priors import (
     stack_prior_serving_ports,
 )
 from src.registry_loader import RegistryLoader
+from src.registry.model_descriptors import DEFAULT_RESEARCH_REGISTRY
 
 
 STACK_CHANGE_LAUNCH_GATE_COMMAND = (
@@ -2675,7 +2679,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
 
         # Special case: reload all embedders at once
         if component == "embedders":
-            print("  Reloading all 6 BGE embedder instances...")
+            print(f"  Reloading all {len(EMBEDDER_PORTS)} BGE embedder instance(s)...")
             if env_override:
                 print(
                     f"  [EXPERIMENT {experiment_id}] env override {env_override} "
@@ -3279,3 +3283,98 @@ def cmd_swap_gpu1(role: str, slot_roles: tuple[str, ...]) -> int:
     if rc == 0 and "architect_critic" in target["roles"]:
         clear_operator_stop_marker()
     return rc
+
+
+# ── Thermal-safe alternate profiles (2026-12-11) — DRY-RUN command builders ──
+# The master registry's `thermal_safe_profiles` blocks are staged_not_wired: the
+# launcher never consumes them. These helpers only COMPOSE argv/env for an
+# operator bringing a profile up by hand. Nothing here spawns a process.
+ROCM1_DEFAULT_MOE_CACHE_MIB = 46080
+
+
+@dataclass(frozen=True)
+class ProfileCommand:
+    """A composed, not-launched profile: full argv plus its declared env."""
+
+    name: str
+    argv: tuple[str, ...]
+    env: dict[str, str]
+
+
+def _thermal_profiles(research_registry: Path, *keys: str) -> Mapping[str, Any]:
+    node: Any = yaml.safe_load(Path(research_registry).read_text())
+    for key in (*keys, "thermal_safe_profiles"):
+        if not isinstance(node, Mapping) or key not in node:
+            raise ValueError(f"{research_registry}: missing {'.'.join(keys)}.thermal_safe_profiles")
+        node = node[key]
+    return node
+
+
+def _profile_prefix(numactl: str, cpus: str) -> list[str]:
+    return ["numactl", *numactl.split(), "--", "taskset", "-c", str(cpus)]
+
+
+def build_rocm1_dynamic_moe_cache_command(
+    *,
+    moe_cache_mib: int = ROCM1_DEFAULT_MOE_CACHE_MIB,
+    port: int = 8074,
+    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+) -> ProfileCommand:
+    """Single-GPU ROCm1 DS41F 468B. Exclusive with architect_critic (same card).
+
+    HIP_VISIBLE_DEVICES=1 renumbers the card, so the argv says --device ROCm0.
+    """
+    profile = _thermal_profiles(research_registry, "server_mode", "architect_general")[
+        "rocm1_dynamic_moe_cache"
+    ]
+    ceiling = int(profile["moe_cache_mib_ceiling"])
+    if not 0 < moe_cache_mib <= ceiling:
+        raise ValueError(f"moe_cache_mib must be in (0, {ceiling}], got {moe_cache_mib}")
+    args = str(profile["args"]).split()
+    args[args.index("--moe-cache-mib") + 1] = str(moe_cache_mib)
+    argv = [
+        *_profile_prefix(profile["numactl"], profile["cpus"]),
+        str(profile["binary"]),
+        "-m",
+        str(profile["model"]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *args,
+    ]
+    return ProfileCommand("rocm1_dynamic_moe_cache", tuple(argv), dict(profile["env"]))
+
+
+def build_dual_mi210_command(
+    split_mode: str,
+    *,
+    mtp: bool = True,
+    port: int = 8083,
+    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+) -> ProfileCommand:
+    """2x MI210 Q38FN 125B, split_mode "layer" or "tensor". Takes both GPUs.
+
+    Context size and -np are not declared by the profile, so none are emitted.
+    """
+    if split_mode not in ("layer", "tensor"):
+        raise ValueError(f"split_mode must be 'layer' or 'tensor', got {split_mode!r}")
+    profiles = _thermal_profiles(research_registry, "roles", "qwen38_flash_next_ud_iq4xs_local")
+    name = f"dual_mi210_sm_{split_mode}"
+    common, profile = profiles["common"], profiles[name]
+    draft = ["-md", str(common["draft"]), *str(common["draft_args"]).split()] if mtp else []
+    argv = [
+        *_profile_prefix(common["numactl"], common["cpus"]),
+        str(profile["binary"]),
+        "-m",
+        str(common["model"]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *str(common["common_args"]).split(),
+        *str(profile["args"]).split(),
+        *draft,
+        *str(common["other_args"]).split(),
+    ]
+    return ProfileCommand(name, tuple(argv), {**common["env"], **profile.get("env", {})})

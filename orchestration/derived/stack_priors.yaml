@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-10T18:45:36Z'
+compiled_at: '2026-12-11T15:55:20Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 7bc73fa543a07a4d449ee3d254261fd321cf1a7f7de47538a8e489ebce8681ec
-    repo_commit: f1532ca2
+    sha256: 2ce9f58ef325ec49c6857809422f176c47f830802023cf8810d82f3187cfc0bf
+    repo_commit: cbbcf5ec
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: b6c78f2dcbab30243b3818ee361821062ce3891e120f6d910b5759767a577a30
-    repo_commit: f1532ca2
+    sha256: 79d0633e9672e679b0b6f782c07bc87e5d0234e2036b74cf5e3101f37448c428
+    repo_commit: cbbcf5ec
   stack_manifest:
     path: scripts/server/stack_manifest.py
-    sha256: 92f9d6072a20962ac6a844736dddaef9b14958aa7efa4469a957d0ed952f4445
-    repo_commit: f1532ca2
+    sha256: 872412707cc10f9b70088c08357598f59ca8084cefcf40d639e8a034f881a844
+    repo_commit: cbbcf5ec
   stack_numa:
     path: scripts/server/stack_numa.py
-    sha256: b4b846b3bc1551149268493e0289fff6e6d245b2704f5a40748d76f6ea867a21
-    repo_commit: f1532ca2
+    sha256: c450c92c8a7cf7fea3410c722bf28da56037dbcd6d40c3a8c441d98ef6fde4a0
+    repo_commit: cbbcf5ec
   launch_manifest:
     path: orchestration/launch_manifest.yaml
-    sha256: 4494bce3ef05e982bd13017995773ae0e37c45e914327c3ec6cb08cec92f701d
-    repo_commit: f1532ca2
+    sha256: a4c548c3d97cef2fe0d8e0383e42c2e5c04592b4b1e214a8dea981e9a156e1ec
+    repo_commit: cbbcf5ec
   stack_topology:
     path: orchestration/stack_topology.yaml
-    sha256: 12741b79f47b43fdf033208752a782f3539efd6691fbc20a7833cd56fec3a0e9
-    repo_commit: f1532ca2
+    sha256: b85ebcb0b91d7bb6a15dadd327b8058d5f11c0ec8caf5a547f2638375465871d
+    repo_commit: cbbcf5ec
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
-    sha256: 12d74ca69dace5038062542d3bb8fc92da787a4d511000422aeecf5db5cacb1e
-    repo_commit: f1532ca2
+    sha256: e52dfdb7963410ed56cf2c764108c429edcbccab00750c21fc094352c2eb5827
+    repo_commit: cbbcf5ec
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: f1532ca2
+    repo_commit: cbbcf5ec
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: f1532ca2
+    repo_commit: cbbcf5ec
 roles:
   architect_critic:
     role: architect_critic
@@ -348,7 +348,7 @@ roles:
           primary_role: architect_general
           mode: default
           alias: false
-          cpu_shape_class: full
+          cpu_shape_class: half
           slots: 1
         primary_roles:
         - architect_general

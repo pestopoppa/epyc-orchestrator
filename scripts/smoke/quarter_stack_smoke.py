@@ -66,7 +66,7 @@ def expected_chat_ports() -> tuple[int, ...]:
 
 
 EXPECTED_CHAT_PORTS = expected_chat_ports()
-EXPECTED_EMBEDDER_PORTS = (8090, 8091, 8092, 8093, 8094, 8095)
+EXPECTED_EMBEDDER_PORTS = (8090,)
 EMBEDDING_DIMENSION = 1024
 TIMEOUT_SECONDS = 30.0
 

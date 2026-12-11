@@ -94,13 +94,8 @@ port_map:
   architect_critic: 8083
   # architect_coding REMOVED 2026-05-06 — REAP-246B 70% coder < frontdoor 97%; role eliminated. 139 GB freed.
   ingest_long_context: 8083  # Alias -> architect_critic Qwen3.8-27B GPU server (host was architect_general until 2026-09-27; Next-80B retired 2026-09-22)
-  # Embedding servers (6 parallel instances for redundancy)
+  # Embedding servers (single thermal-safe primary since 2026-12-11)
   embedder: 8090           # Primary embedding server
-  embedder_1: 8091
-  embedder_2: 8092
-  embedder_3: 8093
-  embedder_4: 8094
-  embedder_5: 8095
   embedder_granite_97m_r2: 8096
   embedder_multilingual_e5_base: 8097
   embedder_bge_m3: 8098
@@ -275,11 +270,6 @@ role_launch_meta:
   # they ARE pinned, by the per-port `embedding.placement` cpusets below, not
   # by stack_topology.yaml (UFH-12 Phase 0, 2026-09-26).
   embedder:   {tier: hot, mode: embedding, no_numa: true, port: 8090}
-  embedder_1: {tier: hot, mode: embedding, no_numa: true, port: 8091}
-  embedder_2: {tier: hot, mode: embedding, no_numa: true, port: 8092}
-  embedder_3: {tier: hot, mode: embedding, no_numa: true, port: 8093}
-  embedder_4: {tier: hot, mode: embedding, no_numa: true, port: 8094}
-  embedder_5: {tier: hot, mode: embedding, no_numa: true, port: 8095}
   # Dense-retriever Phase B candidates. Warm/default-off so production
   # BGE-large episodic memory behavior stays unchanged until explicitly launched.
   embedder_granite_97m_r2:
@@ -365,7 +355,7 @@ models:
 # pool port gets the same recipe (with models.embedding_model_path injected as
 # model_path), then the per-port recipes below are merged on top.
 embedding:
-  pool_ports: [8090, 8091, 8092, 8093, 8094, 8095]
+  pool_ports: [8090]
   pool_recipe:
     model_name: BGE-large-en-v1.5 (embeddings)
     # 2026-09-26 UFH-12 Phase 0 (REPL-EMB-0.1): 512 -> 2048. With -np 4 the
@@ -377,7 +367,7 @@ embedding:
     # checks it); only 257-512-token inputs change, from a server error to an
     # embedding.
     context_tokens: 2048
-    threads: 4
+    threads: 2
     slots: 4
     pooling: cls
     flash_attn: true
@@ -430,12 +420,9 @@ embedding:
   #   full :8070 / Flash-Next :8074 (architect_general since the 2026-09-27 swap)
   #   span all four nodes, so every instance is adjacent.
   placement:
-    8090: {cpuset: "136-139"}   # node 1, siblings of 40-43
-    8091: {cpuset: "140-143"}   # node 1, siblings of 44-47
-    8092: {cpuset: "144-147"}   # node 2, siblings of 48-51
-    8093: {cpuset: "148-151"}   # node 2, siblings of 52-55
-    8094: {cpuset: "176-179"}   # node 3, siblings of 80-83
-    8095: {cpuset: "180-183"}   # node 3, siblings of 84-87
+    # 2026-12-11 THERMAL-SAFE: one primary on cool node 3, sharing 72-79 with
+    # uvicorn :8000 (hence shared_lane: -t may be below the cpuset size).
+    8090: {cpuset: "72-79", shared_lane: true}
     # Warm Phase-B candidate (UFH-12 D1 leading model). NOT a model switch:
     # 8096 stays warm/default-off; this only stops it landing on 0-191 when the
     # Phase-2 offline eval launches it. 16 logical cpus = its recipe's -t 16.

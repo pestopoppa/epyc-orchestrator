@@ -299,8 +299,9 @@ def pre_evict_nodes(
     *,
     timeout_s: int = EVICT_TIMEOUT_S,
     passes: int = DEFAULT_PASSES,
+    nodes: list[int] | None = None,
 ) -> tuple[bool, str]:
-    """Force >= `target_gib` free on every NUMA node. Returns (ok, message).
+    """Force >= `target_gib` free on every NUMA node (or only on `nodes`). Returns (ok, message).
 
     Never raises and never blocks a launch: a failure here degrades placement,
     it does not prevent serving. The caller logs the message either way.
@@ -310,12 +311,14 @@ def pre_evict_nodes(
     numactl = shutil.which("numactl")
     if numactl is None:
         return False, "numactl binary not found on PATH"
-    nodes = _node_ids()
+    restricted = nodes is not None
+    nodes = list(nodes) if nodes is not None else _node_ids()
     if len(nodes) < 2:
         return True, "single-node host; nothing to evict"
 
     t0 = time.monotonic()
-    if research_helper_is_forcing():
+    # The research helper has no node filter; a restricted run uses the inline form.
+    if not restricted and research_helper_is_forcing():
         cmd = ["python3", RESEARCH_EVICT, "--target-gib", str(target_gib), "--passes", str(passes)]
         source = "epyc-inference-research/scripts/utils/numa_evict.py (forcing form)"
         try:

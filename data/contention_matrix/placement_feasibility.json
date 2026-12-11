@@ -25,6 +25,13 @@
     },
     {
       "a": "CPU_24T_Q0",
+      "b": "CPU_32T_COOL_DISJOINT",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q0",
       "b": "CPU_48T_HALF_A",
       "may_co_run": false,
       "shared_physical_cores": 24,
@@ -144,6 +151,13 @@
     },
     {
       "a": "CPU_24T_Q1",
+      "b": "CPU_32T_COOL_DISJOINT",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_24T_Q1",
       "b": "CPU_48T_HALF_A",
       "may_co_run": false,
       "shared_physical_cores": 24,
@@ -256,6 +270,13 @@
     },
     {
       "a": "CPU_24T_Q2",
+      "b": "CPU_32T_COOL_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q2",
       "b": "CPU_48T_HALF_A",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -361,6 +382,13 @@
     },
     {
       "a": "CPU_24T_Q3",
+      "b": "CPU_32T_COOL_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_24T_Q3",
       "b": "CPU_48T_HALF_A",
       "may_co_run": true,
       "shared_physical_cores": 0,
@@ -462,6 +490,111 @@
       "b": "NUMA_Q1B",
       "may_co_run": false,
       "shared_physical_cores": 24,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "CPU_48T_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "CPU_48T_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 32,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "CPU_80T_GPU_DISJOINT",
+      "may_co_run": false,
+      "shared_physical_cores": 32,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "GPU_HOST_LANE",
+      "may_co_run": false,
+      "shared_physical_cores": 8,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "GPU_LOCAL_Q1",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "GPU_Q1_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "GPU_Q2_LANE",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "HYBRID_NODE0_16T",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_FULL",
+      "may_co_run": false,
+      "shared_physical_cores": 32,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_HALF_A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_HALF_B",
+      "may_co_run": false,
+      "shared_physical_cores": 32,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_Q0A",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_Q0B",
+      "may_co_run": true,
+      "shared_physical_cores": 0,
+      "verdict": "disjoint"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_Q1A",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
+      "verdict": "intersecting"
+    },
+    {
+      "a": "CPU_32T_COOL_DISJOINT",
+      "b": "NUMA_Q1B",
+      "may_co_run": false,
+      "shared_physical_cores": 16,
       "verdict": "intersecting"
     },
     {
@@ -1205,7 +1338,7 @@
       "64-71,160-167"
     ],
     "architect_general": [
-      "0-39,48-63,72-95"
+      "48-63,80-95"
     ],
     "eval_batch_frontdoor": [
       "0-47,96-143"
@@ -1235,6 +1368,10 @@
     "CPU_24T_Q3": {
       "class": "quarter",
       "cpuset": "72-95"
+    },
+    "CPU_32T_COOL_DISJOINT": {
+      "class": "half",
+      "cpuset": "48-63,80-95"
     },
     "CPU_48T_HALF_A": {
       "class": "half",
@@ -1297,5 +1434,5 @@
       "cpuset": "72-95,168-191"
     }
   },
-  "topology_hash": "15a4277e51c24f83b81e7b814b4ae3d3b36b57154db9aa2fdc4316c8831da811"
+  "topology_hash": "29e8ebd0b5a077a4463f1b0ce747fdc55723e5b327b80d6616f8db529e437ea3"
 }

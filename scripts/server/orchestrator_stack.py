@@ -175,6 +175,9 @@ from scripts.server.stack_numa import (
     localize_gpu_devices,
     _CPU_SHAPES,
     _numa_prefix,
+    API_LANE_CPUSET,
+    CPUNODEBIND_FOR_POLICY,
+    api_lane_prefix,
 )
 from scripts.server.bench_core_claim import (
     BenchPlacementRefusal,
@@ -2708,7 +2711,10 @@ def start_server(
     _pre_evict_gib = pre_evict_gib_for_role(NUMA_CONFIG.get(primary_role))
     if _pre_evict_gib > 0:
         print(f"    [numa-pre-evict] forcing {_pre_evict_gib} GiB free per node...")
-        _ok, _msg = pre_evict_nodes(_pre_evict_gib)
+        # A cool-node role must not force reclaim traffic onto nodes 0/1.
+        _cool = CPUNODEBIND_FOR_POLICY.get(NUMA_CONFIG[primary_role].get("numactl_policy"))
+        _only = {"nodes": [int(n) for n in _cool.split(",")]} if _cool else {}
+        _ok, _msg = pre_evict_nodes(_pre_evict_gib, **_only)
         print(f"    [numa-pre-evict] {'[OK]' if _ok else '[WARN]'} {_msg}")
 
     # Start process — taskset CPU-pinned per NUMA config + canonical OMP env + per-role GGML
@@ -2833,13 +2839,18 @@ def start_orchestrator(
             "refusing to start the orchestrator API from pytest; mock the lifecycle "
             "boundary with a fake Popen"
         )
-    # SS-BENCH-GATE-b: the API is the incident's sidecar shape — no explicit
-    # placement, so default affinity covers every core. Under a live bench,
-    # pin it to a non-overlapping subset of host cores instead of spawning
-    # onto the bench's claim (refuse only when no such subset exists).
-    spawn_prefix = _bench_guarded_numa_prefix(
-        None, 0, bench_force=bench_force, label="orchestrator API (uvicorn)"
+    # 2026-12-11 thermal-safe: the API is pinned strictly to cool node 3 (72-79).
+    # SS-BENCH-GATE-b: a live bench claim may refuse it, never re-pin it.
+    pinned = enforce_placement(
+        API_LANE_CPUSET, force=bench_force, label="orchestrator API (uvicorn)"
     )
+    if pinned is not None and pinned != API_LANE_CPUSET:
+        print(
+            f"    [FAIL] orchestrator API: bench guard wanted to re-pin cpuset "
+            f"{API_LANE_CPUSET} to {pinned}; refusing"
+        )
+        return None
+    spawn_prefix = api_lane_prefix()
     log_file = LOG_DIR / "orchestrator.log"
 
     print("  Starting orchestrator API on port 8000")
@@ -2852,6 +2863,7 @@ def start_orchestrator(
 
     # Set environment — enable production feature flags
     env = os.environ.copy()
+    env["HIP_VISIBLE_DEVICES"] = "-1"
     env["HF_HOME"] = str(_PATHS["cache_dir"] / "huggingface")
     env["TMPDIR"] = str(_PATHS["tmp_dir"])
     # Resolve the intended mode (arg > runtime-facts manifest > shell env),
@@ -3359,7 +3371,7 @@ def _aux_spawn_prefix(service: Any, *, bench_force: bool) -> list[str] | None:
 def _embedding_spawn_prefix(port: int, placement: Any, *, bench_force: bool) -> list[str] | None:
     """Spawn prefix for an embedder with a declared placement; None = refuse.
 
-    `numactl --membind=<node> -- taskset -c <cpuset>`: the node is the single
+    `numactl --cpunodebind=<node> --membind=<node> -- taskset -c <cpuset>`: the node is the single
     NPS4 node stack_manifest derived from the cpuset. The bench guard may
     REFUSE the declared cpuset (overlap with a live bench's claim;
     `--allow-during-bench` bypasses) but may never RE-PIN it: a re-pinned
@@ -3376,6 +3388,7 @@ def _embedding_spawn_prefix(port: int, placement: Any, *, bench_force: bool) -> 
         return None
     return [
         "numactl",
+        f"--cpunodebind={placement.numa_node}",
         f"--membind={placement.numa_node}",
         "--",
         "taskset",

@@ -21,6 +21,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from scripts.server.stack_numa import (
+    CPUNODEBIND_FOR_POLICY,
+    NUMA_CONFIG,
+    numactl_args_for_policy,
+)
+
 _FLAG_NAMES = ("-m", "-md", "--mmproj")
 
 # Bash bridge environment override mirroring --skip-page-cache-prewarm.
@@ -116,7 +122,18 @@ def collect_targets(
     return by_inode
 
 
-def prewarm_file(path: Path) -> tuple[bool, float, str]:
+def _numa_args_for_roles(roles: set[str]) -> tuple[str, ...]:
+    """Cool-node roles warm with their own binding; everything else interleave=all."""
+    for role in sorted(roles):
+        policy = NUMA_CONFIG.get(role, {}).get("numactl_policy")
+        if policy in CPUNODEBIND_FOR_POLICY:
+            return tuple(numactl_args_for_policy(policy))
+    return ("--interleave=all",)
+
+
+def prewarm_file(
+    path: Path, numa_args: tuple[str, ...] = ("--interleave=all",)
+) -> tuple[bool, float, str]:
     """Read `path` once under `numactl --interleave=all` so the page cache
     populates with an interleaved policy. Returns (ok, elapsed_s, message).
 
@@ -133,7 +150,7 @@ def prewarm_file(path: Path) -> tuple[bool, float, str]:
     t0 = time.monotonic()
     try:
         subprocess.run(
-            [numactl, "--interleave=all", cat, str(path)],
+            [numactl, *numa_args, cat, str(path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             check=True,
@@ -205,7 +222,9 @@ def prewarm_all(
         entry = targets[key]
         size_gib = entry["size_bytes"] / (1024**3)
         ports_label = ",".join(str(p) for p in sorted(entry["ports"]))
-        ok, elapsed, msg = prewarm_file(entry["path"])
+        numa_args = _numa_args_for_roles(entry["roles"])
+        extra = {} if numa_args == ("--interleave=all",) else {"numa_args": numa_args}
+        ok, elapsed, msg = prewarm_file(entry["path"], **extra)
         status = f"OK in {elapsed:.1f}s" if ok else f"FAIL ({msg})"
         print(f"  [{size_gib:5.1f} GiB] {entry['path'].name} → ports [{ports_label}]: {status}")
         if not ok:
