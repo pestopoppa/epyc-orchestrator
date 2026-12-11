@@ -142,7 +142,7 @@ def test_valid_calls_are_unchanged_by_the_flag(call, expected, validated):
 
 
 def test_missing_and_extra_arguments_keep_python_errors(validated):
-    r = _env().execute("peek(1, 2, 3, 4)")
+    r = _env().execute("peek(1, 2, 3, 4, 5)")  # peek takes (n, file_path, offset, length)
     assert r.error and r.error.startswith("TypeError")
     r = _env().execute("read_file()")
     assert r.error and r.error.startswith("TypeError")
