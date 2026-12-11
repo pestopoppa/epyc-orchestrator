@@ -313,6 +313,20 @@ class REPLEnvironment(
 
             self.tool_registry = registry_with_query_memory(self.tool_registry, self)
 
+        # A2 hooks are request-local and installed only when a guard is enabled.
+        # Keep the default methods (and raw return objects) entirely unchanged.
+        from src.features import features as _tool_features
+
+        _a2 = _tool_features()
+        if _a2.tool_output_envelope or _a2.tool_output_attest_canary or _a2.tool_preexec_gate:
+            from src.security.runtime_hooks import RuntimeHooks
+
+            self._runtime_hooks = RuntimeHooks.for_tool_dispatch(_a2)
+            self._dispatch_tool = self._runtime_hooks.wrap_dispatch(self._dispatch_tool)
+            self._registry_invoke_observed = self._runtime_hooks.wrap_dispatch(
+                self._registry_invoke_observed
+            )
+
         # Build restricted globals
         self._globals = self._build_globals()
         # Snapshot built-in/injected globals so get_state() can highlight
@@ -564,6 +578,23 @@ class REPLEnvironment(
         if self.script_registry is not None:
             globals_dict["SCRIPT"] = self._invoke_script
             globals_dict["find_scripts"] = self._find_scripts
+
+        hooks = getattr(self, "_runtime_hooks", None)
+        if hooks is not None:
+            # Direct builtins bypass TOOL/CALL, including shell execution. Preserve
+            # their positional signatures when checking arguments before dispatch.
+            guarded_names = self._READ_ONLY_REPL_TOOLS | {
+                "read_file", "run_shell", "run_python_code", "run_procedure",
+                "registry_update", "benchmark_run", "gate_run", "log_append",
+                "file_write_safe", "SCRIPT",
+                "web_search", "web_fetch", "batch_web_search", "search_and_verify",
+                "peek_grep", "batch_llm_query", "workspace_scan", "ocr_document",
+                "analyze_figure", "extract_figure", "archive_open", "archive_extract",
+                "archive_file", "archive_search",
+            }
+            for name in guarded_names:
+                if name in globals_dict:
+                    globals_dict[name] = hooks.wrap_dispatch(globals_dict[name], tool_name=name)
 
         # CT-12.3c: REPL data functions return RAW text (the agent's code may write
         # it back to files / tool args). Neutralisation happens only at model-bound

@@ -609,7 +609,20 @@ class ToolRegistry:
         from src.features import features as _get_features
         from src.flag_env import flag_env
 
-        use_structured = _get_features().structured_tool_output
+        flags = _get_features()
+        use_structured = flags.structured_tool_output
+        hooks = None
+        owns_hooks = False
+        if flags.tool_output_envelope or flags.tool_output_attest_canary or flags.tool_preexec_gate:
+            from src.security.runtime_hooks import RuntimeHooks, active_tool_hooks
+
+            hooks = active_tool_hooks()
+            owns_hooks = hooks is None
+            if hooks is None:
+                hooks = RuntimeHooks.for_tool_dispatch(flags)
+            decision = hooks.gate(tool_name, kwargs)
+            if not decision.allowed:
+                raise PermissionError(decision.reason)
         # CM-3: envelope for read-only tools only (ORCHESTRATOR_STRUCTURED_READ_ONLY=1, default off), so a read-only
         # tool never returns a bare string on success while write tools keep today's shape.
         if not use_structured and SideEffect.READ_ONLY in tool.side_effects and flag_env().get(
@@ -735,6 +748,12 @@ class ToolRegistry:
                 from src.repl_environment.redaction import redact_if_enabled
 
                 result = redact_if_enabled(result)
+
+            if hooks is not None:
+                result = hooks.process_tool_result(
+                    result, surface="mcp" if tool.mcp_server else "tool", source=tool_name,
+                    wrap=owns_hooks,
+                )
 
             elapsed = (time.perf_counter() - start) * 1000
 

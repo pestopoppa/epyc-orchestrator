@@ -14,13 +14,19 @@ are always called with ``enabled=False`` so their per-box feature flags cannot
 leak in).  Flag ON: each primitive is forced ON and the P11 chain composes as
 ``raw tool output -> canary scan -> turn taint -> preexec_gate`` with the
 envelope wrap applied to the text handed back to the model.
+
+Live dispatch uses ``for_tool_dispatch`` to snapshot only the three independent
+A2 flags. It never consults the legacy master switch or enables P12/P7/P6.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import Any, Iterable, MutableMapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from functools import wraps
+from inspect import signature
+from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
 
 from src.security.peer_note_sandwich import (
     FilteredBlock,
@@ -39,6 +45,12 @@ from src.security.tool_output_envelope import (
 
 ENV_FLAG = "ORCHESTRATOR_RUNTIME_HOOKS"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_ACTIVE_TOOL_HOOKS: ContextVar[RuntimeHooks | None] = ContextVar("tool_runtime_hooks", default=None)
+
+
+def active_tool_hooks() -> RuntimeHooks | None:
+    """Request-local hooks while a REPL dispatch is running; never registry-global."""
+    return _ACTIVE_TOOL_HOOKS.get()
 
 
 def runtime_hooks_enabled(enabled: bool | None = None) -> bool:
@@ -65,23 +77,116 @@ class RuntimeHooks:
         *,
         enabled: bool | None = None,
         approved_post_targets: Iterable[str] = (),
+        tool_output_envelope: bool | None = None,
+        tool_output_attest_canary: bool | None = None,
+        tool_preexec_gate: bool | None = None,
     ) -> None:
         self.enabled = runtime_hooks_enabled(enabled)
+        self.tool_output_envelope = (
+            self.enabled if tool_output_envelope is None else tool_output_envelope
+        )
+        self.tool_output_attest_canary = (
+            self.enabled if tool_output_attest_canary is None else tool_output_attest_canary
+        )
+        self.tool_preexec_gate = self.enabled if tool_preexec_gate is None else tool_preexec_gate
         self.approved_post_targets = tuple(approved_post_targets)
         self.tainted = False
         self.canary_reasons: tuple[str, ...] = ()
 
+    @classmethod
+    def for_tool_dispatch(cls, flags: Any) -> RuntimeHooks:
+        """Use only the three A2 flags, independent of the legacy master switch."""
+        return cls(
+            enabled=False,
+            tool_output_envelope=flags.tool_output_envelope,
+            tool_output_attest_canary=flags.tool_output_attest_canary,
+            tool_preexec_gate=flags.tool_preexec_gate,
+        )
+
+    def process_tool_result(
+        self, result: Any, *, surface: str, source: str, wrap: bool = True
+    ) -> Any:
+        """Envelope text only; retain native objects and scan their string leaves.
+
+        Structured consumers must keep dictionaries/lists/ToolOutput objects rather
+        than receive their repr inside a string envelope.
+        """
+        if isinstance(result, str):
+            return self.ingest_tool_output(result, surface=surface, source=source, wrap=wrap).text
+        from src.registry.tool_registry import ToolOutput
+
+        if isinstance(result, ToolOutput) and isinstance(result.output, str):
+            text = self.ingest_tool_output(
+                result.output, surface=surface, source=source, wrap=wrap
+            ).text
+            return replace(result, output=text) if text is not result.output else result
+        if self.tool_output_attest_canary:
+            seen: set[int] = set()
+
+            def scan(value: Any) -> None:
+                if isinstance(value, str):
+                    self.ingest_tool_output(value, surface=surface, source=source, wrap=False)
+                elif id(value) not in seen:
+                    seen.add(id(value))
+                    if isinstance(value, ToolOutput):
+                        scan(value.output)
+                    elif isinstance(value, Mapping):
+                        for item in value.values():
+                            scan(item)
+                    elif isinstance(value, (list, tuple)):
+                        for item in value:
+                            scan(item)
+
+            scan(result)
+        return result
+
+    def wrap_dispatch(
+        self, dispatch: Callable[..., Any], *, tool_name: str | None = None
+    ) -> Callable[..., Any]:
+        """Install only when A2 is enabled, leaving default dispatch untouched."""
+        parameters = signature(dispatch) if tool_name is not None else None
+
+        @wraps(dispatch)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            name = tool_name if tool_name is not None else args[0]
+            arguments = parameters.bind(*args, **kwargs).arguments if parameters else kwargs
+            decision = self.gate(name, arguments)
+            if not decision.allowed:
+                raise PermissionError(decision.reason)
+            # Nested registry calls gate too, but the outer boundary owns output
+            # processing so strings get exactly one envelope.
+            nested = active_tool_hooks() is self
+            token = _ACTIVE_TOOL_HOOKS.set(self)
+            try:
+                result = dispatch(*args, **kwargs)
+                return (
+                    result
+                    if nested
+                    else self.process_tool_result(
+                        result, surface="cli" if name == "run_shell" else "tool", source=name
+                    )
+                )
+            finally:
+                _ACTIVE_TOOL_HOOKS.reset(token)
+
+        return guarded
+
     # ------------------------------------------------------------------ P11
-    def ingest_tool_output(self, output: str, *, surface: str, source: str) -> ToolOutputResult:
+    def ingest_tool_output(
+        self, output: str, *, surface: str, source: str, wrap: bool = True
+    ) -> ToolOutputResult:
         """Scan raw output (pre-wrap), propagate taint, then envelope-wrap."""
-        on = self.enabled
         verdict = scan_attestation_canary(
-            output, approved_post_targets=self.approved_post_targets, enabled=on
+            output,
+            approved_post_targets=self.approved_post_targets,
+            enabled=self.tool_output_attest_canary,
         )
         if verdict.tripped:
             self.tainted = True
             self.canary_reasons = tuple(dict.fromkeys(self.canary_reasons + verdict.reasons))
-        text = wrap_tool_output(output, surface=surface, source=source, enabled=on)
+        text = wrap_tool_output(
+            output, surface=surface, source=source, enabled=self.tool_output_envelope and wrap
+        )
         return ToolOutputResult(text=text, verdict=verdict, tainted=self.tainted)
 
     def gate(self, tool_name: str, args: Any = None) -> GateDecision:
@@ -90,7 +195,7 @@ class RuntimeHooks:
             args,
             approved_post_targets=self.approved_post_targets,
             tainted=self.tainted,
-            enabled=self.enabled,
+            enabled=self.tool_preexec_gate,
         )
 
     def reset_turn(self) -> None:
