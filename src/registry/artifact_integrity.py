@@ -8,7 +8,7 @@ Pure helpers, no llama-server import and no network. Two independent checks run 
 SEC-ART-2 -- GGUF bytes
     The registry pins ``roles.<role>.model.sha256`` (and ``shard_sha256`` for the non-first shards of a
     split GGUF). ``register_gguf`` hashes a file in full once and records a stat fingerprint
-    (size, mtime_ns, inode) plus that digest in a LEDGER (host-local, never committed). At launch the
+    (size, mtime_ns, ctime_ns, inode) plus that digest in a LEDGER (host-local, never committed). At launch the
     fingerprint is compared; only a changed file is re-hashed, and a file whose digest differs from its
     pin is REFUSED. A never-registered file is a WARNING (REFUSAL when strict).
 
@@ -180,7 +180,7 @@ def shard_paths(path: str | Path) -> list[str]:
 
 def stat_fingerprint(path: str | Path) -> dict[str, int]:
     st = os.stat(path)
-    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "ino": st.st_ino}
 
 
 def ledger_path() -> Path:
@@ -292,7 +292,8 @@ def verify_gguf_for_launch(
                 raise ArtifactIntegrityError(f"{msg} (strict)")
             warnings.append(msg)
             continue
-        same_stat = all(entry.get(k) == fp[k] for k in ("size", "mtime_ns", "ino"))
+        # Every field must match: a legacy entry without ctime_ns misses and is re-hashed once.
+        same_stat = all(entry.get(k) == v for k, v in fp.items())
         if same_stat and entry.get("sha256") == expected:
             continue
         digest = hasher(real)

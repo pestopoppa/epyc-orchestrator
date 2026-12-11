@@ -1,7 +1,9 @@
 """SEC-ART-2 (GGUF fingerprint pins) and SEC-ART-4 (served-template pins): fixtures only, no server, no weights."""
 from __future__ import annotations
 
+import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -178,6 +180,41 @@ def test_touched_and_modified_copy_is_refused(tmp_path):
     with pytest.raises(ai.GgufPinError) as ei:
         ai.verify_gguf_for_launch(g, pin, strict=False, ledger=led)
     assert pin.sha256 in str(ei.value) and str(g) in str(ei.value)
+
+
+def test_in_place_patch_with_restored_mtime_is_caught_by_ctime(tmp_path):
+    g = make_gguf(tmp_path / "m.gguf")
+    led = tmp_path / "ledger.json"
+    pin = ai.GgufPin(role="r", path=str(g), sha256=sha(g))
+    ai.register_gguf(g, pin_sha256=pin.sha256, ledger=led)
+    st = g.stat()
+    time.sleep(0.05)                                                     # step past coarse fs timestamp granularity
+    with open(g, "r+b") as fh:
+        fh.seek(-4, os.SEEK_END)
+        patch = bytes(b ^ 0xFF for b in fh.read(2))
+        fh.seek(-4, os.SEEK_END)
+        fh.write(patch)
+    os.utime(g, ns=(st.st_atime_ns, st.st_mtime_ns))
+    after = g.stat()
+    assert (after.st_size, after.st_mtime_ns, after.st_ino) == (st.st_size, st.st_mtime_ns, st.st_ino)
+    assert after.st_ctime_ns != st.st_ctime_ns
+    with pytest.raises(ai.GgufPinError):
+        ai.verify_gguf_for_launch(g, pin, strict=False, ledger=led)
+
+
+def test_legacy_entry_without_ctime_is_rehashed_once(tmp_path):
+    g = make_gguf(tmp_path / "m.gguf")
+    led = tmp_path / "ledger.json"
+    pin = ai.GgufPin(role="r", path=str(g), sha256=sha(g))
+    ai.register_gguf(g, pin_sha256=pin.sha256, ledger=led)
+    data = json.loads(led.read_text())
+    for entry in data["entries"].values():
+        del entry["ctime_ns"]
+    led.write_text(json.dumps(data))
+    calls = []
+    ai.verify_gguf_for_launch(g, pin, strict=True, ledger=led, hasher=lambda p: (calls.append(p), ai.sha256_file(p))[1])
+    assert len(calls) == 1
+    ai.verify_gguf_for_launch(g, pin, strict=True, ledger=led, hasher=_exploding_hasher)
 
 
 def test_replaced_file_with_same_bytes_new_inode_is_rehashed(tmp_path):
