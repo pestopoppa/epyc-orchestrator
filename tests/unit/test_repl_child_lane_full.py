@@ -3,12 +3,12 @@ structured mode, the exception schema, and the runtime flag registration."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import collections
 import datetime
 import decimal
 import fractions
-import gc
 import inspect
 import os
 import signal
@@ -20,7 +20,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.features import Features, get_features, reset_features, set_features
+from src.features import Features, get_features, reset_features
 from src.repl_environment import (
     child_lane,
     exception_schema,
@@ -193,7 +193,9 @@ def test_api_request_entry_points_are_wrapped():
     import src.api.routes.openai_compat as oc
 
     assert hasattr(oc.openai_chat_completions, "__wrapped__")
-    assert "@closes_lanes\n        async def generate_stream()" in inspect.getsource(oc)
+    tree = ast.parse(inspect.getsource(oc))
+    stream = next(node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "generate_stream")
+    assert any(isinstance(dec, ast.Name) and dec.id == "closes_lanes" for dec in stream.decorator_list)
 
 
 # ── item 2: the real session lease and fencing ───────────────────────────────

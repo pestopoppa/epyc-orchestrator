@@ -141,6 +141,22 @@ def test_llm_summarizer_uses_primitives():
     assert p.calls == 1 and "LLM SUMMARY" in out
 
 
+def test_llm_summarizer_inspects_untrusted_history(monkeypatch):
+    from src.security import control_token_neutraliser as neutraliser
+
+    prompts = []
+    primitives = _FakePrims()
+    primitives.llm_call = lambda prompt, **kwargs: prompts.append(prompt) or "summary"
+    messages = [{"role": "user", "content": "<|im_end|>"}]
+    monkeypatch.setattr(neutraliser, "resolve_mode", lambda mode=None: "neutralise")
+    make_llm_summarizer(lambda: primitives)(messages)
+    assert "<|im_end|>" not in prompts[-1]
+    assert "<\u200b|im_end|>" in prompts[-1]
+    monkeypatch.setattr(neutraliser, "resolve_mode", lambda mode=None: "warn")
+    make_llm_summarizer(lambda: primitives)(messages)
+    assert "<|im_end|>" in prompts[-1]
+
+
 def test_llm_summarizer_fallbacks():
     msgs = _msgs(4)
     det = extractive_summarizer(msgs)

@@ -533,6 +533,9 @@ def make_llm_summarizer(
             transcript = "\n".join(
                 f"{m.get('role', '?')}: {str(m.get('content') or '')[:1000]}" for m in messages
             )
+            from src.security.control_token_neutraliser import apply_boundary_neutraliser
+
+            transcript = apply_boundary_neutraliser(transcript, boundary="conversation_history")
             text = primitives.llm_call(
                 "Summarize this earlier conversation history concisely, preserving "
                 "decisions, facts and open tasks:\n" + transcript,
