@@ -25,7 +25,6 @@ no-op unless the flag is on AND a provider is set. Nothing here touches ``src/re
 from __future__ import annotations
 
 import math
-import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -122,13 +121,20 @@ class EmbeddingToolSelector:
         self.embedder = embedder
         self.tools = list(tools)
         self.names = [t["name"] for t in self.tools]
-        self._timeout = timeout_s
-        res = embedder.embed(
-            [document_text(embedder.model_id, tool_doc(t)) for t in self.tools],
-            timeout_s=timeout_s, admission_wait_s=timeout_s,
-        )
-        self._vecs = _unit(res.vectors) if res.vectors is not None else None
-        self._doc_reason = res.reason
+        # The picker returns in 500 ms; do not leave its worker embedding for
+        # 120 seconds after an outage. Pool calls cancel their HTTP work on timeout.
+        self._timeout = min(timeout_s, 0.5)
+        self._vecs = None
+        self._doc_reason = None
+        try:
+            res = embedder.embed(
+                [document_text(embedder.model_id, tool_doc(t)) for t in self.tools],
+                timeout_s=self._timeout, admission_wait_s=0.0,
+            )
+            self._vecs = _unit(res.vectors) if res.vectors is not None else None
+            self._doc_reason = res.reason
+        except Exception as exc:  # noqa: BLE001 - optional retrieval must fail open
+            self._doc_reason = type(exc).__name__
 
     def select(self, query: str, k: int = DEFAULT_K) -> SelectionResult:
         from src.repl_environment.context_search import query_text
@@ -138,8 +144,14 @@ class EmbeddingToolSelector:
             sc = lexical_scores(query, self.tools)
             return SelectionResult(VARIANT_EMBED, k, _topk(sc, self.names, k), sc,
                                    (time.perf_counter() - t0) * 1e3, fallback=f"lexical:{self._doc_reason}")
-        res = self.embedder.embed([query_text(self.embedder.model_id, query)],
-                                  timeout_s=self._timeout, admission_wait_s=self._timeout)
+        try:
+            res = self.embedder.embed([query_text(self.embedder.model_id, query)],
+                                      timeout_s=self._timeout, admission_wait_s=0.0)
+        except Exception as exc:  # noqa: BLE001 - refused connections and timeouts are lexical
+            sc = lexical_scores(query, self.tools)
+            return SelectionResult(VARIANT_EMBED, k, _topk(sc, self.names, k), sc,
+                                   (time.perf_counter() - t0) * 1e3,
+                                   fallback=f"lexical:{type(exc).__name__}")
         if res.vectors is None:
             sc = lexical_scores(query, self.tools)
             return SelectionResult(VARIANT_EMBED, k, _topk(sc, self.names, k), sc,

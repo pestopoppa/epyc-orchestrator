@@ -40,13 +40,11 @@ BUCKET_B = (
     "history_append_only",
     "prompt_stable_prefix",
     "reasoning_runaway_retry",
-    "repl_embedding_pool",
     "repl_thinking_budget",
     "repl_turn_memory",
     "review_before_commit_consult",
     "spill_extractive_summary",
     "tool_output_bound",
-    "tool_selector",
     "v1_chat_routing_parity",
 )
 HELD_A1: set[str] = set()

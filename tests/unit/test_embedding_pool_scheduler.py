@@ -120,8 +120,9 @@ def test_live_topology_is_derived_from_the_repo_declarations():
     for e in cpu:
         assert e.numa_node == EMBEDDING_PLACEMENT[e.port].numa_node
         assert e.slots > 0
-        # every embedder shares a node with at least the full-machine frontdoor
-        assert topo.neighbours(e.port), e.port
+        # v12 frontdoor occupies only its declared nodes, not the whole host.
+        expected = tuple(g for g in topo.guarded if e.numa_node in g.numa_nodes)
+        assert topo.neighbours(e.port) == expected, e.port
     assert {g.role for g in topo.guarded} == {"frontdoor"}
 
 

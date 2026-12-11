@@ -67,6 +67,8 @@ def test_no_other_default_off_flags_are_enabled():
             "v1_escalation",
             "thinking_roles_chat_lane",
             "exec_write_flags",
+            "repl_embedding_pool",
+            "tool_selector",
         }
     )
     enabled = {name for name, value in PRODUCTION_FEATURE_WAVE_OVERRIDES.items() if value}

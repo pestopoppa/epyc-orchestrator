@@ -98,6 +98,9 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     "tool_output_envelope": True,
     "tool_preexec_gate": True,
     "tool_process_cpu_pin": True,
+    # SELECTOR-HARDEN 2026-12-11: C3 66/66, B2 89.4%; C2 shadow stays off.
+    "repl_embedding_pool": True,
+    "tool_selector": True,
 }
 
 
@@ -112,4 +115,12 @@ def production_feature_env() -> dict[str, str]:
     for name, enabled in PRODUCTION_FEATURE_WAVE_OVERRIDES.items():
         spec = _REGISTRY_BY_NAME[name]
         block[f"{FEATURE_ENV_PREFIX}{spec.env_var}"] = "1" if enabled else "0"
+    # Keep FEATURE_* aliases boolean; mode readers also need the canonical
+    # spelling and value (TOOL_SELECTOR=embed, never TOOL_SELECTOR=1).
+    for spec in _FEATURE_REGISTRY:
+        if spec.env_parse is not None and spec.env_on:
+            enabled = PRODUCTION_FEATURE_WAVE_OVERRIDES.get(spec.name, spec.default_prod)
+            block[spec.env_name or f"ORCHESTRATOR_{spec.env_var}"] = (
+                spec.env_on if enabled else spec.env_off
+            )
     return block

@@ -38,7 +38,9 @@ version: 1
 # 2x MI210 v12 rollout) follow src/feature_waves.py through baseline:
 # 23/23 Bucket A1 + 9/10 Bucket A2 enabled (only autopilot_speed_physical_bound
 # held pending v12 speed_ceiling_table refresh).
-# Bucket B/C posture and existing explicit pins are unchanged.
+# SELECTOR-HARDEN 2026-12-11: repl_embedding_pool + tool_selector promoted
+# through baseline (C3 66/66, B2 89.4%, A_pick 77.3% vs A 48.5%).
+# Other Bucket B/C flags and existing explicit pins are unchanged.
 flags:
   accurate_token_counting: baseline
   agent_file_injection: baseline

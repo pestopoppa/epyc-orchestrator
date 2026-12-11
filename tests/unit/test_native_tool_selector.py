@@ -110,7 +110,7 @@ def test_chat_path_wiring(monkeypatch):
     monkeypatch.setenv(ts.ENV_FLAG, "embed")
     monkeypatch.setenv(ts.ENV_K, "2")
     ts.set_native_selector_provider(lambda q, d, k: ["syn_sku_price"])
-    req = SimpleNamespace(tools=TOOLS, tool_choice="auto", max_tokens=8)
+    req = SimpleNamespace(tools=TOOLS, tool_choice="auto", max_tokens=8, parallel_tool_calls=None)
     oc._run_client_tool_completion(Prim(), req, MSG, role="worker", sampling_kwargs={})
     assert names(seen["tools"]) == ["list_tools", "search_tools", "describe_tool", "syn_sku_price", "read_file"]
     monkeypatch.delenv(ts.ENV_FLAG)
