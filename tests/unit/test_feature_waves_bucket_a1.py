@@ -49,7 +49,7 @@ BUCKET_B = (
     "tool_selector",
     "v1_chat_routing_parity",
 )
-HELD_A1 = {"repl_tool_arg_validation"}
+HELD_A1: set[str] = set()
 BUCKET_C_SAMPLE = (
     "binding_routing",
     "compaction_shadow",

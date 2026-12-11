@@ -127,7 +127,7 @@ class _FlagEnv(Mapping):
         if specs is None:
             return default if raw is None else raw
         if raw is None:  # the ORCHESTRATOR_FEATURE_<X> spelling is a plain bool for the same flag
-            fkey = _FEATURE_PREFIX + key[len("ORCHESTRATOR_"):]
+            fkey = _FEATURE_PREFIX + specs[0].env_var
             fraw = os.environ.get(fkey)
             if fraw is not None and len(specs) == 1:
                 on = fraw.strip().lower() in {"1", "true", "yes", "on"}

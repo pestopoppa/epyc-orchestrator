@@ -34,9 +34,10 @@
 
 version: 1
 
-# Bucket A1 (2026-12-08 triage, operator-authorized 2026-12-10 post-reboot
-# 2x MI210 v12 rollout) follows src/feature_waves.py through baseline.
-# Includes its explicit repl_tool_arg_validation hold for the failing arity test.
+# Bucket A1 + A2 (2026-12-08 triage, operator-authorized 2026-12-10/11
+# 2x MI210 v12 rollout) follow src/feature_waves.py through baseline:
+# 23/23 Bucket A1 + 9/10 Bucket A2 enabled (only autopilot_speed_physical_bound
+# held pending v12 speed_ceiling_table refresh).
 # Bucket B/C posture and existing explicit pins are unchanged.
 flags:
   accurate_token_counting: baseline

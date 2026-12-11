@@ -76,15 +76,28 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     "repl_plan_narration_nudge": True,
     "repl_syntax_loop_breaker": True,
     "repl_think_fence_continue": True,
-    # HOLD: test_repl_tool_arg_validation::test_missing_and_extra_arguments_keep_python_errors
-    # fails with validation enabled: peek(1, 2, 3, 4) succeeds instead of raising TypeError.
-    "repl_tool_arg_validation": False,
+    "repl_tool_arg_validation": True,
     "stream_degeneration_guard": True,
     "test_result_skip_aware": True,
     "thinking_budget_headroom": True,
     "tool_call_arg_leak_guard": True,
     "tool_call_parse_error_retry": True,
     "web_fetch_guard": True,
+    # Bucket A2: wired deterministic guards (2026-12-11 overnight v12 rollout;
+    # RuntimeHooks wired in 1c41b309, host guards + peek arity test verified in f6f386f9).
+    "autopilot_explicit_parent_id": True,
+    # HOLD: test_ap72_speed_ceiling_table::test_table_matches_stack_priors_measured_values_and_slots
+    # fails (stale 47.79 t/s ceiling vs 113.78 t/s v12 stack_priors for qwen3.8-27b-q8_0);
+    # refresh ceiling table before enabling so valid v12 speeds are not false-rejected.
+    "autopilot_speed_physical_bound": False,
+    "control_token_neutraliser": True,
+    "deploy_ancestry_guard": True,
+    "repl_child_lane": True,
+    "server_log_crash_class": True,
+    "tool_output_attest_canary": True,
+    "tool_output_envelope": True,
+    "tool_preexec_gate": True,
+    "tool_process_cpu_pin": True,
 }
 
 
