@@ -179,8 +179,8 @@ runtime_defaults:
       - http://127.0.0.1:8090
       env:
         HIP_VISIBLE_DEVICES: '-1'
-      numactl: --cpunodebind=3 --membind=3
-      cpus: 72-79
+      numactl: --cpunodebind=0 --membind=0
+      cpus: 16-23
       server_url: http://127.0.0.1:8090
       use_server: true
       pooling: cls

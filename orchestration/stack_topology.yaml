@@ -42,7 +42,7 @@ numa_mode: both
 realized_shape:
   frontdoor: single GPU_Q1_LANE instance on :8070; worker aliases share this process
   dynamic_gpu1: GPU_Q2_LANE; architect_critic or worker_vision, exclusive tenants
-  architect_general: CPU_32T_COOL_DISJOINT 32T, cpunodebind=2,3 interleave=2,3 (thermal-safe; unmeasured)
+  architect_general: CPU_48T_COOL_NODES23 48T (48-95), cpunodebind=2,3 interleave=2,3 (v13 cutover; sole tenant of Nodes 2+3)
   note: v12 operator-authorized 2026-12-10; no frontdoor CPU half instances
 
 # =============================================================================
@@ -94,7 +94,7 @@ numa_config:
     gpu_device: -1
   architect_general:
     instances:
-      - {cpu_shape: CPU_32T_COOL_DISJOINT, port: 8074}   # 32 physical cores, NUMA nodes 2+3 only (DIMMA-F)
+      - {cpu_shape: CPU_48T_COOL_NODES23, port: 8074}   # 48 physical cores, NUMA nodes 2+3 only, zero overlap (v13)
     mlock: false  # 501 GB mlock fails with ENOMEM in the container
     numa_pre_evict_gib: 40   # INF-70/C7 CPU role: force even interleave (see header)
     numactl_policy: interleave=2,3   # emits `numactl --cpunodebind=2,3 --interleave=2,3 --`

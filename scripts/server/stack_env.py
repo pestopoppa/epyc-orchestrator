@@ -140,7 +140,7 @@ _ROLE_ENV_BLOCKS: dict[str, dict[str, str]] = {
         "LLAMA_DSV41_CAND_COMPACT": "1",
         "LLAMA_DSV41_SPARSE": "1",
         "HIP_VISIBLE_DEVICES": "-1",
-        "OMP_NUM_THREADS": "32",
+        "OMP_NUM_THREADS": "48",
     },
     # 2026-12-11 thermal-safe: the CPU bge-large embedder never touches a GPU.
     "embedder": {"HIP_VISIBLE_DEVICES": "-1"},

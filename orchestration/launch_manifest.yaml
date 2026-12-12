@@ -425,9 +425,10 @@ embedding:
   #   full :8070 / Flash-Next :8074 (architect_general since the 2026-09-27 swap)
   #   span all four nodes, so every instance is adjacent.
   placement:
-    # 2026-12-11 THERMAL-SAFE: one primary on cool node 3, sharing 72-79 with
-    # uvicorn :8000 (hence shared_lane: -t may be below the cpuset size).
-    8090: {cpuset: "72-79", shared_lane: true}
+    # 2026-12-12 v13 CUTOVER: Nodes 2+3 belong wholly to DS41F :8074. The single
+    # primary sits on Node 0 16-23 (clear of GPU-0 driver cores 0-15), sharing it
+    # with uvicorn :8000 (hence shared_lane: -t may be below the cpuset size).
+    8090: {cpuset: "16-23", shared_lane: true}
     # Warm Phase-B candidate (UFH-12 D1 leading model). NOT a model switch:
     # 8096 stays warm/default-off; this only stops it landing on 0-191 when the
     # Phase-2 offline eval launches it. 16 logical cpus = its recipe's -t 16.
@@ -909,7 +910,7 @@ aux_services:
            "--inference-path", "/v1/audio/transcriptions",
            "-t", "24",
            "-ng"]
-    cpuset: "0-23"
+    cpuset: "24-47"   # v13: Node 1 (was 0-23, overlapped GPU-0 driver cores 0-15)
     env:
       HIP_VISIBLE_DEVICES: "-1"
       OMP_WAIT_POLICY: "passive"

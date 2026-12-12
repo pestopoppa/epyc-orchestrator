@@ -60,15 +60,38 @@ def test_cpu_40t_cool_disjoint_nodes23(registry: Path) -> None:
     assert cmd == sc.build_cpu_48t_half_b_nodes23_command(research_registry=registry)
     a = list(cmd.argv)
     assert cmd.port == 8074 and a[a.index("--port") + 1] == "8074"
-    assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-71,80-95"]
-    assert cmd.env == {"HIP_VISIBLE_DEVICES": "-1", "LLAMA_DSV41_SPARSE": "1", "OMP_NUM_THREADS": "40"}
+    assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
+    assert cmd.env == {"HIP_VISIBLE_DEVICES": "-1", "LLAMA_DSV41_SPARSE": "1", "OMP_NUM_THREADS": "48"}
     assert a[a.index("-m") + 1].endswith("DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf")
-    assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("40", "40")
+    assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("48", "48")
     assert cmd.requires_v13_promoted_binary is False
     cores = {c for p in a[6].split(",") for c in range(int(p.split("-")[0]), int(p.split("-")[-1]) + 1)}
-    assert len(cores) == 40
-    assert not cores & set(range(0, 48))  # nothing on Node 0/1
-    assert not cores & set(range(72, 80))  # disjoint from Node 3 :8000/:8090
+    assert len(cores) == 48
+    assert not cores & set(range(0, 48))  # nothing on Node 0/1 (incl. :8000/:8090/:9000/:9002)
+    assert cores == set(range(48, 96))  # full clean 48T cool Nodes 2+3
+
+
+def test_cpu_48t_cool_nodes23_v13(registry: Path) -> None:
+    cmd = sc.build_cpu_48t_cool_nodes23_command(registry)
+    a = list(cmd.argv)
+    assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
+    assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("48", "48")
+    assert cmd.env["OMP_NUM_THREADS"] == "48" and cmd.env["HIP_VISIBLE_DEVICES"] == "-1"
+    assert a[a.index("--port") + 1] == "8074"
+    cores = set(range(48, 96))
+    for spec in sc_numa().V13_LIGHT_SERVICE_CPUSETS.values():
+        light = {c for p in spec.split(",") for c in range(int(p.split("-")[0]), int(p.split("-")[-1]) + 1)}
+        assert not light & cores and not {c % 96 for c in light} & cores
+    with pytest.raises(ValueError):
+        sc.build_cpu_48t_cool_nodes23_command(registry, v13_binary=_V12_BIN)
+    ok = sc.build_cpu_48t_cool_nodes23_command(registry, v13_binary=_V13_BIN)
+    assert ok.argv[7] == _V13_BIN
+
+
+def sc_numa():
+    from scripts.server import stack_numa
+
+    return stack_numa
 
 
 _Q4KM = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
@@ -105,4 +128,4 @@ def test_qwen4_q4km_v12_fallback(registry: Path) -> None:
 
 def test_v12_primaries_untouched(registry: Path) -> None:
     reg = yaml.safe_load(registry.read_text())
-    assert "v12" in reg["server_mode"]["architect_general"]["runtime_requirements"]["binary_dir"]
+    assert "v13" in reg["server_mode"]["architect_general"]["runtime_requirements"]["binary_dir"]

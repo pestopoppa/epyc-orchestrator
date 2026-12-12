@@ -250,15 +250,32 @@ CPU_80T_GPU_DISJOINT = ("0-39,48-63,72-95", 80)
 CPU_32T_COOL_DISJOINT = ("48-63,80-95", 32)
 # Nodes 2+3 only (0 cores on Node 0/1 0-47); strictly disjoint from Node 3 72-79 (:8000/:8090).
 CPU_40T_COOL_DISJOINT = ("48-71,80-95", 40)
-# uvicorn :8000 and the bge-large embedder :8090 share this node-3 lane.
-API_LANE_CPUSET = "72-79"
-API_LANE_NODE = 3
+# ── V13 CUTOVER PLACEMENT (2026-12-12, operator decision) ───────────────────
+# DS41F :8074 owns ALL of cool Nodes 2+3 (48T, zero overlap with anything else).
+# Light/passive bursty services live on Node 0/1 (0-47), clear of the GPU-0
+# driver cores 0-15: API + bge-large embedder share Node 0 16-23, whisper (-t 24,
+# OMP passive) takes Node 1 24-47, tts (OMP passive) shares Node 1 24-39.
+CPU_48T_COOL_NODES23 = ("48-95", 48)
+V13_API_LANE = ("16-23", 8)  # :8000 + :8090 (2T) shared lane, Node 0
+V13_WHISPER_LANE = ("24-47", 24)  # :9000 passive, Node 1
+V13_TTS_LANE = ("24-39", 16)  # :9002 passive, Node 1
+V13_LIGHT_SERVICE_CPUSETS = {
+    8000: V13_API_LANE[0],
+    8090: V13_API_LANE[0],
+    9000: V13_WHISPER_LANE[0],
+    9002: V13_TTS_LANE[0],
+}
+V13_DS41F_CPUSET = CPU_48T_COOL_NODES23[0]
+V13_GPU0_DRIVER_CORES = "0-15"
+# uvicorn :8000 and the bge-large embedder :8090 share this Node-0 lane.
+API_LANE_CPUSET = V13_API_LANE[0]
+API_LANE_NODE = 0
 # interleave policies that also bind the CPU nodes (--cpunodebind).
 CPUNODEBIND_FOR_POLICY = {"interleave=2,3": "2,3"}
 
 
 def api_lane_prefix() -> list[str]:
-    """Spawn prefix for the orchestrator API: strictly cool node 3, 72-79."""
+    """Spawn prefix for the orchestrator API: v13 light lane, Node 0 16-23."""
     return [
         "numactl",
         f"--cpunodebind={API_LANE_NODE}",
@@ -279,6 +296,7 @@ E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
     "CPU_80T_GPU_DISJOINT": CPU_80T_GPU_DISJOINT,
     "CPU_32T_COOL_DISJOINT": CPU_32T_COOL_DISJOINT,
     "CPU_40T_COOL_DISJOINT": CPU_40T_COOL_DISJOINT,
+    "CPU_48T_COOL_NODES23": CPU_48T_COOL_NODES23,
     "GPU_Q1_LANE": GPU_Q1_LANE,
     "GPU_Q2_LANE": GPU_Q2_LANE,
     "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
@@ -294,6 +312,7 @@ E22_SHAPE_CLASSES: dict[str, str] = {
     "CPU_80T_GPU_DISJOINT": "full",
     "CPU_32T_COOL_DISJOINT": "half",
     "CPU_40T_COOL_DISJOINT": "half",
+    "CPU_48T_COOL_NODES23": "half",
     "GPU_Q1_LANE": "gpu_host_lane",
     "GPU_Q2_LANE": "gpu_host_lane",
     "GPU_LOCAL_Q1": "gpu_host_lane",

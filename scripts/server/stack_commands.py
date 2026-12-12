@@ -3511,6 +3511,34 @@ def build_cpu_40t_cool_disjoint_nodes23_command(
     )
 
 
+def build_cpu_48t_cool_nodes23_command(
+    registry_path: Path | None = None,
+    port: int = 8074,
+    *,
+    v13_binary: str | Path | None = None,
+) -> PostV13ProfileCommand:
+    """v13 DS41F 468B MXFP4: ALL of cool Nodes 2+3 (48T, 48-95), zero overlap.
+
+    cpus/threads come from stack_numa.CPU_48T_COOL_NODES23, not the registry's 40T
+    profile (model/env still come from it). Light services live on Node 0/1.
+    """
+    from scripts.server import stack_numa
+
+    cpus, threads_n = stack_numa.CPU_48T_COOL_NODES23
+    base = build_cpu_40t_cool_disjoint_nodes23_command(registry_path, port)
+    argv = list(base.argv)
+    argv[argv.index("-c") + 1] = cpus
+    threads = str(threads_n)
+    argv[argv.index("-t") + 1] = threads
+    argv[argv.index("-tb") + 1] = threads
+    if v13_binary is not None:
+        if not _is_v13_binary(Path(v13_binary).resolve()) and not _is_v13_binary(v13_binary):
+            raise ValueError(f"not a v13 binary path: {v13_binary}")
+        argv[argv.index("-c") + 2] = str(v13_binary)
+    env = {**base.env, "OMP_NUM_THREADS": threads}
+    return PostV13ProfileCommand("cpu_48t_cool_nodes23", tuple(argv), env, port=port)
+
+
 def build_cpu_48t_half_b_nodes23_command(
     *,
     port: int = 8074,

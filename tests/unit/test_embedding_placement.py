@@ -45,7 +45,7 @@ def test_each_placement_is_one_node_and_matches_recipe_threads() -> None:
         assert _nodes_touched(placement.cpuset) == [placement.numa_node]
         size = len(_parse_cpus(placement.cpuset))
         threads = sm.EMBEDDING_SERVER_RECIPES[port]["threads"]
-        # :8090 shares node 3's 72-79 lane with the API (shared_lane).
+        # :8090 shares node 0's 16-23 lane with the API (shared_lane).
         assert threads <= size if port == 8090 else threads == size
 
 
@@ -165,7 +165,7 @@ def test_start_server_launches_a_pool_embedder_on_its_declared_cpuset(
     assert info is not None
     argv = popen.call_args.args[0]
     assert argv[:7] == [
-        "numactl", "--cpunodebind=3", "--membind=3", "--", "taskset", "-c", "72-79",
+        "numactl", "--cpunodebind=0", "--membind=0", "--", "taskset", "-c", "16-23",
     ]
     assert argv[7].endswith("llama-server")
     generic.assert_not_called()

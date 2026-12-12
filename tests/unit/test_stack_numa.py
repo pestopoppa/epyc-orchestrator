@@ -176,6 +176,7 @@ _E22 = {
     "CPU_24T_Q2": ("48-71", 24, "quarter"),
     "CPU_24T_Q3": ("72-95", 24, "quarter"),
     "CPU_40T_COOL_DISJOINT": ("48-71,80-95", 40, "half"),
+    "CPU_48T_COOL_NODES23": ("48-95", 48, "half"),
     "CPU_48T_HALF_A": ("0-47", 48, "half"),
     "CPU_48T_HALF_B": ("48-95", 48, "half"),
 }
@@ -245,10 +246,10 @@ def test_architect_cool_disjoint_physical_shape() -> None:
     from scripts.server.placement_feasibility import parse_cpus
 
     cpus, port, threads = NUMA_CONFIG["architect_general"]["instances"][0]
-    assert (cpus, port, threads) == ("48-63,80-95", 8074, 32)
+    assert (cpus, port, threads) == ("48-95", 8074, 48)
     physical = parse_cpus(cpus)
-    assert len(physical) == 32
-    assert physical.isdisjoint(set(range(48)) | set(range(64, 80)))
+    assert len(physical) == 48
+    assert physical.isdisjoint(set(range(48)))
     assert _SHAPE_CLASSES["CPU_32T_COOL_DISJOINT"] == "half"
 
 
@@ -263,4 +264,4 @@ def test_cpu_40t_cool_disjoint_zero_overlap() -> None:
     cores = _cores(stack_numa.CPU_40T_COOL_DISJOINT[0])
     assert len(cores) == stack_numa.CPU_40T_COOL_DISJOINT[1] == 40
     assert not cores & _cores("0-47")
-    assert not cores & _cores("72-79")
+    assert not cores & _cores("16-23")
