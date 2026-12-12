@@ -151,6 +151,15 @@ class AttemptRegistry:
             entry.output_committed = True
             return True
 
+    def finish_unselected(self, attempt_id: str, owner_id: str) -> bool:
+        """Atomically finish ordinary cleanup or leave a selected task to drain."""
+        with self._lock:
+            entry = self._owned(attempt_id, owner_id)
+            if entry.selected_by is not None:
+                return False
+            entry.finished = True
+            return True
+
     def finish(self, attempt_id: str, owner_id: str) -> None:
         """Record owner-side terminal state; this does not free server capacity."""
         with self._lock:
@@ -283,11 +292,12 @@ class PreemptionCoordinator:
     """
 
     def __init__(self, registry: AttemptRegistry, *, cancel_fn, slot_save_fn=None,
-                 save_timeout: float = 1.0, save_target=None):
+                 save_timeout: float = 1.0, save_target=None, reservation_released=None):
         import asyncio
 
         if save_timeout <= 0:
             raise ValueError("save_timeout must be positive")
+        self.reservation_released = reservation_released
         self._registry = registry
         self._cancel_fn = cancel_fn
         self._slot_save_fn = slot_save_fn
@@ -335,10 +345,217 @@ class PreemptionCoordinator:
             self._completed.add(victim.attempt_id)
             return victim
 
-    async def pop_requeue(self) -> Victim | None:
+    async def pop_requeue(self, request_id: str | None = None) -> Victim | None:
         """Remove the oldest queued victim; its request_id remains unchanged."""
         async with self._lock:
             if not self._queued:
                 return None
-            request_id = next(iter(self._queued))
-            return self._queued.pop(request_id)
+            if request_id is None:
+                request_id = next(iter(self._queued))
+            return self._queued.pop(request_id, None)
+
+
+@dataclass(frozen=True)
+class NativeAttemptCallbacks:
+    """Transport-owned capabilities for one actual native task.
+
+    cancel_and_drain returns a task-bound native receipt. verify_drain must
+    independently verify receipt custody and native state. Socket closure and
+    worker completion are never evidence. Unsupported transports stay ineligible.
+    """
+
+    server_task_id: str
+    cancel_and_drain: Callable
+    verify_drain: Callable[[NativeDrainWitness], bool]
+    slot_id: int | None = None
+    save_filename: str | None = None
+    save: Callable | None = None
+    cancellable: bool = True
+    replayable: bool = True
+
+
+class AttemptPreempted(RuntimeError):
+    """Internal control flow; no output from this attempt may escape."""
+
+
+class CallerPreemptionRuntime:
+    """Lazy, pool-scoped bridge from synchronous callers to async cancellation."""
+
+    def __init__(self, pool):
+        import asyncio
+        import itertools
+        import threading
+
+        self.pool = pool
+        self.sequence = itertools.count()
+        self._owners = {}
+        self._lock = Lock()
+        self.registry = AttemptRegistry(verify_drain=self._verify)
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run():
+            asyncio.set_event_loop(self.loop)
+            self.loop.call_soon(ready.set)
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=run, daemon=True, name="kv-preemption")
+        self.thread.start()
+        ready.wait()
+        self.coordinator = PreemptionCoordinator(
+            self.registry, cancel_fn=self._cancel, slot_save_fn=self._save,
+            save_target=self._save_target, reservation_released=self._released,
+        )
+
+    def close(self):
+        """Stop an idle runtime (primarily for offline tests)."""
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=5)
+        self.loop.close()
+
+    def _owner(self, attempt_id):
+        with self._lock:
+            return self._owners[attempt_id]
+
+    def _verify(self, witness):
+        return self._owner(witness.attempt_id).callbacks.verify_drain(witness)
+
+    async def _cancel(self, command):
+        return await self._owner(command.victim.attempt_id).callbacks.cancel_and_drain(command)
+
+    def _save_target(self, victim):
+        owner = self._owner(victim.attempt_id)
+        return owner.attempt.attempt_id, owner.callbacks.save_filename
+
+    async def _save(self, attempt_id, filename):
+        owner = self._owner(attempt_id)
+        callbacks = owner.callbacks
+        if callbacks.slot_id is None:
+            return
+        if callbacks.save is not None:
+            await callbacks.save(callbacks.slot_id, filename)
+        else:
+            import httpx
+
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{owner.server_url}/slots/{callbacks.slot_id}?action=save",
+                    json={"filename": filename}, timeout=1.0,
+                )
+                response.raise_for_status()
+
+    def _released(self, victim):
+        self._owner(victim.attempt_id).released.set()
+
+    def register(self, owner):
+        with self._lock:
+            self._owners[owner.attempt.attempt_id] = owner
+        registered = False
+        try:
+            self.registry.register(owner.attempt)
+            registered = True
+            self.pool.bind_preemption_attempt(owner.attempt, owner.ticket)
+        except BaseException:
+            if registered:
+                self.registry.finish(owner.attempt.attempt_id, owner.attempt.owner_id)
+            with self._lock:
+                self._owners.pop(owner.attempt.attempt_id, None)
+            raise
+
+    def forget(self, owner):
+        with self._lock:
+            self._owners.pop(owner.attempt.attempt_id, None)
+
+
+class CallerAttempt:
+    """Logical call identity and arrival order retained across native attempts."""
+
+    def __init__(self):
+        import threading
+
+        self.request_id = secrets.token_hex(16)
+        self.priority = 0
+        self.queue_sequence = None
+        self.preemptions = 0
+        self.runtime = None
+        self.attempt = None
+        self.callbacks = None
+        self.ticket = None
+        self.released = threading.Event()
+
+    def bind(self, runtime, ticket, request, priority, server_url):
+        self.runtime = runtime
+        self.server_url = server_url
+        self.ticket = ticket
+        self.priority = priority
+        self.attempt = None
+        self.callbacks = None
+        self.released.clear()
+        self.output_committed = False
+
+        def register(callbacks):
+            if self.ticket != ticket:
+                raise ValueError("stale native attempt registration")
+            self.register(callbacks)
+            request.preemption_cancellable = callbacks.cancellable
+            request.preemption_replayable = callbacks.replayable
+
+        request.register_preemption_attempt = register
+        request.preemption_cancellable = False
+        request.preemption_replayable = False
+        request.preemptions = self.preemptions
+        request.queue_sequence = self.queue_sequence
+
+    def register(self, callbacks: NativeAttemptCallbacks):
+        """Transport calls this after native task ownership, before output."""
+        if self.attempt is not None or self.output_committed:
+            raise ValueError("native attempt already registered or output committed")
+        if not isinstance(callbacks, NativeAttemptCallbacks):
+            raise TypeError("native task capabilities required")
+        self.callbacks = callbacks
+        self.attempt = Attempt(
+            secrets.token_hex(16), self.request_id, self.request_id,
+            self.server_url, self.priority, self.queue_sequence,
+            preemptions=self.preemptions, cancellable=callbacks.cancellable,
+            replayable=callbacks.replayable,
+            output_uncommitted_verified=True, server_task_id=callbacks.server_task_id,
+        )
+        try:
+            self.runtime.register(self)
+        except BaseException:
+            self.attempt = None
+            self.callbacks = None
+            raise
+
+    def commit(self):
+        self.output_committed = True
+        if self.attempt is not None and not self.runtime.registry.commit_output(
+            self.attempt.attempt_id, self.attempt.owner_id
+        ):
+            raise AttemptPreempted("attempt cancelled before output commit")
+
+    def finish(self, lease):
+        """Keep capacity reserved until verified native drain and release."""
+        if self.attempt is None:
+            return False
+        import asyncio
+
+        registry = self.runtime.registry
+        selected = not registry.finish_unselected(self.attempt.attempt_id, self.attempt.owner_id)
+        if selected:
+            if not self.released.wait(timeout=6):
+                # Transfer reservation custody to the coordinator. Ordinary
+                # cleanup must never free unverified native capacity.
+                lease._pool_ticket = None
+                lease._admitted = False
+                raise RuntimeError("preemption drain unverified; reservation retained")
+            victim = asyncio.run_coroutine_threadsafe(
+                self.runtime.coordinator.pop_requeue(self.request_id), self.runtime.loop
+            ).result(timeout=2)
+            if victim is None or victim.attempt_id != self.attempt.attempt_id:
+                raise RuntimeError("preemption retry already consumed")
+            self.preemptions += 1
+        self.runtime.forget(self)
+        self.attempt = None
+        self.ticket = None
+        return selected

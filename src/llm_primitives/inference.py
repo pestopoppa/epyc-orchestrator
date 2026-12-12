@@ -27,6 +27,39 @@ from .phase_sampler import PhaseSamplerConfig, PhaseSamplerState, apply_phase_sa
 log = logging.getLogger(__name__)
 
 
+_kv_caller = contextvars.ContextVar("kv_preemption_caller", default=None)
+
+
+def _with_kv_preemption(fn):
+    """Keep the disabled call path free of runtime/transport allocations."""
+    from functools import wraps
+
+    @wraps(fn)
+    def call(*args, **kwargs):
+        from src.features import features
+
+        if not features().kv_pool_preemption:
+            return fn(*args, **kwargs)
+        from src.scheduling.kv_preemption import AttemptPreempted, CallerAttempt
+
+        caller = CallerAttempt()
+        token = _kv_caller.set(caller)
+        try:
+            while True:
+                previous_preemptions = caller.preemptions
+                try:
+                    return fn(*args, **kwargs)
+                except AttemptPreempted:
+                    if caller.preemptions == previous_preemptions:
+                        raise
+                    # finish() consumes exactly this request's verified retry.
+                    continue
+        finally:
+            _kv_caller.reset(token)
+
+    return call
+
+
 def _tap_record_tool_calls(tap: Any, result: Any, request: Any, *, streamed: bool) -> None:
     """Write the final response / structured ``tool_calls`` to the tap (HS-19d.P0).
 
@@ -1400,6 +1433,7 @@ class InferenceMixin:
 
         raise RuntimeError(f"No backend configured for role '{role}'")
 
+    @_with_kv_preemption
     def _call_caching_backend(
         self,
         backend: Any,
@@ -1499,6 +1533,9 @@ class InferenceMixin:
             if (request.parent_request_id or request.task_id)
             else uuid.uuid4().hex
         )
+        kv_caller = _kv_caller.get()
+        if kv_caller is not None:
+            request.inference_request_id = kv_caller.request_id
         # Clamp max_tokens to the role's real per-request context before
         # dispatch, so a prompt that fits but whose budget does not comes back
         # as an explicit context_limit, not a silent finish_reason=length.
@@ -1741,6 +1778,8 @@ class InferenceMixin:
                         nonlocal first_output_emitted
                         if first_output_emitted:
                             return
+                        if kv_caller is not None:
+                            kv_caller.commit()
                         first_output_emitted = True
                         lease.prefill_done()
                         emit_lifecycle_transition(
@@ -2072,7 +2111,16 @@ class InferenceMixin:
         finally:
             if lifecycle_token is not None:
                 reset_lifecycle_context(lifecycle_token)
-            lease.__exit__(None, None, None)
+            retry_preempted = False
+            try:
+                if kv_caller is not None:
+                    retry_preempted = kv_caller.finish(lease)
+            finally:
+                lease.__exit__(None, None, None)
+            if retry_preempted:
+                from src.scheduling.kv_preemption import AttemptPreempted
+
+                raise AttemptPreempted("retry verified preempted attempt")
 
     def _acquire_admissions(
         self,
@@ -2117,6 +2165,21 @@ class InferenceMixin:
                 )
 
                 pool_admission = get_shared_pool_admission()
+                kv_caller = _kv_caller.get()
+                preemption_kwargs = {}
+                if kv_caller is not None:
+                    runtime = pool_admission.caller_preemption_runtime()
+                    if kv_caller.queue_sequence is None:
+                        kv_caller.queue_sequence = next(runtime.sequence)
+                    priority = (
+                        request_priority if type(request_priority) is int
+                        else (0 if request_priority == "background" else 1)
+                    )
+                    preemption_kwargs = {
+                        "request_id": kv_caller.request_id,
+                        "priority": priority,
+                        "queue_sequence": kv_caller.queue_sequence,
+                    }
                 pool_prompt_tokens = estimate_tokens_conservative(prompt)
                 pool_new_tokens = (
                     n_tokens if n_tokens and n_tokens > 0 else DEFAULT_GENERATION_BUDGET_TOKENS
@@ -2137,6 +2200,7 @@ class InferenceMixin:
                         ),
                         prefix_ladder=serving_calls.prefix_ladder(request),
                         **_prefix_index_kwargs(request),
+                        **preemption_kwargs,
                     )
                 except KVPoolQueueFull as queue_full:
                     raise ContextOverflowError(
@@ -2170,6 +2234,8 @@ class InferenceMixin:
                         source="admission",
                     )
                 lease.attach_pool_ticket(pool_admission, backend_url, pool_ticket)
+                if kv_caller is not None:
+                    kv_caller.bind(runtime, pool_ticket, request, priority, backend_url)
 
     def _real_batch(
         self,

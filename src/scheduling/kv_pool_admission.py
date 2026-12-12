@@ -268,6 +268,7 @@ class SharedKVPoolAdmission:
         preemption_coordinator: Any = None,
         preemption_loop: Any = None,
     ) -> None:
+        self._caller_preemption_runtime = None
         self._preemption_coordinator = preemption_coordinator
         self._preemption_loop = preemption_loop
         self._preemption_tickets: dict[str, tuple[str, int]] = {}
@@ -327,6 +328,20 @@ class SharedKVPoolAdmission:
         else:
             self._fork_caps_fn = _default_fork_caps
 
+    def caller_preemption_runtime(self):
+        """Create the caller bridge only on the enabled path."""
+        with self._cond:
+            if self._caller_preemption_runtime is None:
+                from src.scheduling.kv_preemption import CallerPreemptionRuntime
+
+                if self._preemption_coordinator is not None:
+                    raise RuntimeError("pool already has an external preemption owner")
+                runtime = CallerPreemptionRuntime(self)
+                self._caller_preemption_runtime = runtime
+                self._preemption_coordinator = runtime.coordinator
+                self._preemption_loop = runtime.loop
+            return self._caller_preemption_runtime
+
     def bind_preemption_attempt(self, attempt: Any, ticket: int) -> None:
         """Bind an owner-registered attempt to its live local reservation.
 
@@ -381,6 +396,9 @@ class SharedKVPoolAdmission:
             return False
         # Native drain is independently verified and same-request_id retry queued.
         self.release(*reservation, success=False)
+        notify = getattr(coordinator, "reservation_released", None)
+        if notify is not None:
+            notify(victim)
         return True
 
     # -- long-prefill rule -----------------------------------------------------
