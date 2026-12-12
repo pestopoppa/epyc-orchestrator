@@ -3378,3 +3378,91 @@ def build_dual_mi210_command(
         *str(common["other_args"]).split(),
     ]
     return ProfileCommand(name, tuple(argv), {**common["env"], **profile.get("env", {})})
+
+
+# ── Post-v13 staged profiles (2026-12-12) — DRY-RUN only, v12 primaries untouched ──
+@dataclass(frozen=True)
+class PostV13ProfileCommand(ProfileCommand):
+    """ProfileCommand plus gating metadata. Never launched by this module."""
+
+    requires_v13_promoted_binary: bool = False
+    port: int | None = None
+
+
+def _is_v13_binary(path: str | Path | None) -> bool:
+    return bool(path) and "v13" in str(path)
+
+
+def build_exl3_3p05bpw_dflash2_rocm1_command(
+    *,
+    v13_binary: str | Path | None,
+    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+) -> PostV13ProfileCommand:
+    """GPU 1 (ROCm1, :8083) Qwen3.8-Flash-Next EXL3 3.05bpw + DFlash2 draft.
+
+    Refuses (ValueError) unless an explicit v13-promoted llama-server path is given.
+    HIP_VISIBLE_DEVICES=1 renumbers the card, so the argv says --device ROCm0.
+    """
+    if not v13_binary:
+        raise ValueError("exl3_3p05bpw_dflash2_rocm1 requires an explicit v13 promoted binary")
+    if not _is_v13_binary(v13_binary):
+        raise ValueError(f"not a v13 binary path: {v13_binary}")
+    profile = _thermal_profiles(research_registry, "roles", "qwen38_flash_next_ud_iq4xs_local")[
+        "exl3_3p05bpw_dflash2_rocm1"
+    ]
+    if profile.get("requires_v13_promoted_binary") is not True:
+        raise ValueError("registry profile lacks requires_v13_promoted_binary: true")
+    port = int(profile["port"])
+    argv = [
+        str(v13_binary),
+        "-m",
+        str(profile["model"]),
+        "-md",
+        str(profile["draft"]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--device",
+        "ROCm0",
+        *str(profile["args"]).split(),
+    ]
+    return PostV13ProfileCommand(
+        "exl3_3p05bpw_dflash2_rocm1",
+        tuple(argv),
+        dict(profile["env"]),
+        requires_v13_promoted_binary=True,
+        port=port,
+    )
+
+
+def build_cpu_48t_half_b_nodes23_command(
+    *,
+    port: int = 8074,
+    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+) -> PostV13ProfileCommand:
+    """DS41F 468B MXFP4 on cool Nodes 2+3 (CPU_48T_HALF_B, 48 threads, 48-95)."""
+    reg = yaml.safe_load(Path(research_registry).read_text())
+    entry = reg["server_mode"]["architect_general"]
+    profile = _thermal_profiles(research_registry, "server_mode", "architect_general")[
+        "cpu_48t_half_b_nodes23"
+    ]
+    binary = Path(entry["runtime_requirements"]["binary_dir"]) / "llama-server"
+    threads = str(int(profile["threads"]))
+    argv = [
+        *_profile_prefix(profile["numactl"], profile["cpus"]),
+        str(binary),
+        "-m",
+        str(profile["model"]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "-t",
+        threads,
+        "-tb",
+        threads,
+    ]
+    return PostV13ProfileCommand(
+        "cpu_48t_half_b_nodes23", tuple(argv), dict(profile["env"]), port=port
+    )
