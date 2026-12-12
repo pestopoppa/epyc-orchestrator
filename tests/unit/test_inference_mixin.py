@@ -57,6 +57,12 @@ def test_certified_native_batch_width_honors_local_instance_slots_and_admission(
 ):
     monkeypatch.setenv("ORCHESTRATOR_NATIVE_BATCH_SHARED_ROLES", "frontdoor")
     from scripts.server import stack_manifest
+    from scripts.server.stack_numa import NUMA_CONFIG
+
+    # This fixture exercises a two-instance pool, independent of the current fleet.
+    monkeypatch.setitem(
+        NUMA_CONFIG, "frontdoor", {"instances": [("primary", 8070), ("secondary", 8180)]}
+    )
 
     def ambient_shape(role: str):
         if role == "frontdoor":

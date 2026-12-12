@@ -1017,6 +1017,7 @@ class LLMPrimitives(
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         raise_parked_errors: bool = False,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Call a sub-LM with optional context slice.
 
@@ -1044,6 +1045,8 @@ class LLMPrimitives(
                 included) instead of the default pre-sampling raw logits —
                 see typed_decisions/native.py for why grammar-constrained
                 callers need this (TD-1d.2).
+            disable_repetition_guard: Bypass the streaming repetition guard only
+                when explicitly True. Defaults to False.
             raise_parked_errors: If True, propagate typed parked-role refusals
                 after logging them instead of converting them to an in-band error.
 
@@ -1076,6 +1079,8 @@ class LLMPrimitives(
                 sampling_kwargs["top_k"] = top_k
             if n_probs is not None:
                 sampling_kwargs["n_probs"] = n_probs
+            if disable_repetition_guard is True:
+                sampling_kwargs["disable_repetition_guard"] = True
             if post_sampling_probs:
                 sampling_kwargs["post_sampling_probs"] = True
             return self._llm_call_impl(
@@ -1230,6 +1235,7 @@ class LLMPrimitives(
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         raise_parked_errors: bool = False,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Internal implementation of llm_call (after recursion check)."""
         start_time = time.perf_counter()
@@ -1308,6 +1314,8 @@ class LLMPrimitives(
                     sampling_kwargs["top_k"] = top_k
                 if n_probs is not None:
                     sampling_kwargs["n_probs"] = n_probs
+                if disable_repetition_guard is True:
+                    sampling_kwargs["disable_repetition_guard"] = True
                 if post_sampling_probs:
                     sampling_kwargs["post_sampling_probs"] = True
                 result = self._real_call(

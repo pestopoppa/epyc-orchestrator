@@ -98,7 +98,7 @@ def test_grace_resets_when_repetition_stops():
     assert LD.first_period_fire(toks, LD.IN_GRAMMAR) is None
 
 
-def test_td1_shaped_legit_reply_is_cut_by_current_guard_not_by_in_grammar():
+def test_td1_shaped_legit_reply_is_not_cut_by_streaming_guards():
     from src.llm_primitives.inference import _detect_streaming_repetition
 
     # 24 confident answers, each one of two shapes in a fixed non-periodic order (TD-1's case:
@@ -107,7 +107,7 @@ def test_td1_shaped_legit_reply_is_cut_by_current_guard_not_by_in_grammar():
     objs = [{"noul": False, "probabilities": {"A": 1.0 - o, "B": float(o)}, "confidence": 1.0}
             for o in order]
     text = json.dumps({"answers": objs}, indent=2)
-    assert _detect_streaming_repetition(text)            # TD-1d.2: the free-form guard cuts it
+    assert not _detect_streaming_repetition(text)  # HIL-LB1a: schema repetition is legitimate
     toks = LD.regex_tokenize(text)
     for prof in (LD.IN_GRAMMAR, LD.NO_TOOLS):
         assert LD.first_period_fire(toks, prof) is None

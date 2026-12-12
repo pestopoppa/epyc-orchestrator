@@ -113,7 +113,148 @@ def _request_is_grammar_constrained(request: Any) -> bool:
 _MD_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
+# Ordinary batches may contain identical records; 64 consecutive duplicate array
+# elements are treated as runaway generation, independently of pretty-printing.
+_JSON_DUPLICATE_LIMIT = 64
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+
+def _json_prefix_repetition(text: str, min_block: int, min_repeats: int) -> bool | None:
+    """Structured-prefix verdict, or None for non-JSON / invalid JSON.
+
+    EOF is allowed at any valid prefix, including within a token. Repeated
+    schema lines are harmless; consecutive identical array elements have a
+    higher threshold. String contents retain the ordinary free-text guard.
+    Trailing non-JSON text and invalid syntax receive no exemption.
+    """
+    text = text.lstrip()
+    if not text.startswith(("[", "{")):
+        return None
+    decoder = json.JSONDecoder()
+    pos = 0
+    fired = False
+
+    def space() -> None:
+        nonlocal pos
+        while pos < len(text) and text[pos] in " \t\r\n":
+            pos += 1
+
+    def take(char: str) -> None:
+        nonlocal pos
+        space()
+        if pos == len(text):
+            raise EOFError
+        if text[pos] != char:
+            raise ValueError
+        pos += 1
+
+    def string() -> str:
+        nonlocal pos, fired
+        start = pos
+        take('"')
+        while pos < len(text):
+            char = text[pos]
+            pos += 1
+            if char == '"':
+                decoded = decoder.decode(text[start:pos])
+                fired |= _detect_text_repetition(decoded, min_block, min_repeats)
+                return decoded
+            if ord(char) < 32:
+                raise ValueError
+            if char == "\\":
+                if pos == len(text):
+                    raise EOFError
+                escape = text[pos]
+                pos += 1
+                if escape == "u":
+                    digits = text[pos : pos + 4]
+                    if any(c not in "0123456789abcdefABCDEF" for c in digits):
+                        raise ValueError
+                    if len(digits) < 4:
+                        raise EOFError
+                    pos += 4
+                elif escape not in '"\\/bfnrt':
+                    raise ValueError
+        decoded = decoder.decode(text[start:pos] + '"')
+        fired |= _detect_text_repetition(decoded, min_block, min_repeats)
+        raise EOFError
+
+    def value() -> Any:
+        nonlocal pos, fired
+        space()
+        if pos == len(text):
+            raise EOFError
+        char = text[pos]
+        if char == '"':
+            return string()
+        if char in "[{":
+            is_array = char == "["
+            end = "]" if is_array else "}"
+            pos += 1
+            result = [] if is_array else {}
+            previous = None
+            run = 0
+            space()
+            if pos < len(text) and text[pos] == end:
+                pos += 1
+                return result
+            while True:
+                if is_array:
+                    item = value()
+                    key = json.dumps(item, sort_keys=True, ensure_ascii=True)
+                    run = run + 1 if key == previous else 1
+                    previous = key
+                    fired |= run >= _JSON_DUPLICATE_LIMIT
+                    result.append(item)
+                else:
+                    space()
+                    key = string()
+                    take(":")
+                    result[key] = value()
+                space()
+                if pos == len(text):
+                    raise EOFError
+                if text[pos] == end:
+                    pos += 1
+                    return result
+                take(",")
+        for literal, parsed in (("true", True), ("false", False), ("null", None)):
+            if literal.startswith(text[pos:]):
+                raise EOFError
+            if text.startswith(literal, pos):
+                pos += len(literal)
+                return parsed
+        match = _JSON_NUMBER_RE.match(text, pos)
+        if match:
+            pos = match.end()
+            if text[pos:] in (".", "e", "E", "e+", "e-", "E+", "E-"):
+                raise EOFError
+            return decoder.decode(match.group())
+        if text[pos:] == "-":
+            raise EOFError
+        raise ValueError
+
+    try:
+        value()
+        space()
+        if pos != len(text):
+            return None
+    except EOFError:
+        pass
+    except (ValueError, RecursionError):
+        return None
+    return fired
+
+
 def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: int = 3) -> bool:
+    """Guard JSON prefixes structurally, and free text with the original thresholds."""
+    structured = _json_prefix_repetition(text, min_block, min_repeats)
+    if structured is not None:
+        return structured
+    return _detect_text_repetition(text, min_block, min_repeats)
+
+
+def _detect_text_repetition(text: str, min_block: int = 60, min_repeats: int = 3) -> bool:
     """Detect paragraph-level repetition in streaming text.
 
     Scans the most recent output for any line-aligned block of >= *min_block*
@@ -126,6 +267,17 @@ def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: in
         return False
     # Work on a reasonable tail to limit cost.
     tail = text[-4000:] if len(text) > 4000 else text
+    # Single-line token / prose / code loops have no three-line window. Keep
+    # the same minimum evidence span, checking only a bounded periodic suffix.
+    for period in range(1, min(256, len(tail) // min_repeats) + 1):
+        repeats = max(min_repeats, math.ceil(min_block * min_repeats / period))
+        span = period * repeats
+        if span <= len(tail):
+            block = tail[-period:]
+            if any(_MD_TABLE_SEPARATOR_RE.match(line) for line in block.splitlines()):
+                continue
+            if block.strip() and tail[-span:] == block * repeats:
+                return True
     # Split into lines and check line-aligned blocks.
     lines = tail.split("\n")
     if len(lines) < 6:
@@ -687,6 +839,7 @@ class InferenceMixin:
         n_probs: int | None = None,
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Make a real inference call via CachingBackend or legacy ModelServer.
 
@@ -702,6 +855,8 @@ class InferenceMixin:
             top_p: Optional explicit nucleus sampling override.
             top_k: Optional explicit top-k sampling override.
             n_probs: Optional llama.cpp top-k token probability capture.
+            disable_repetition_guard: Skip only the repetition guard when
+                explicitly True; cancellation and early stopping remain active.
             post_sampling_probs: When True, the n_probs top-k is captured
                 AFTER the full sampler chain (grammar mask included).
 
@@ -810,6 +965,11 @@ class InferenceMixin:
                     n_probs=n_probs,
                     post_sampling_probs=post_sampling_probs,
                     on_chunk=on_chunk,
+                    **(
+                        {"disable_repetition_guard": True}
+                        if disable_repetition_guard is True
+                        else {}
+                    ),
                 )
         return self._real_call_impl(
             prompt,
@@ -825,6 +985,7 @@ class InferenceMixin:
             n_probs=n_probs,
             post_sampling_probs=post_sampling_probs,
             on_chunk=on_chunk,
+            **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
         )
 
     def _real_call_impl(
@@ -842,6 +1003,7 @@ class InferenceMixin:
         n_probs: int | None = None,
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Internal real call implementation (no concurrency gating)."""
         on_chunk = self._resolve_chunk_sink(on_chunk)
@@ -853,6 +1015,7 @@ class InferenceMixin:
         if (
             cache is not None
             and _get_features().content_cache
+            and disable_repetition_guard is not True
             and stop_sequences is None
             and n_probs is None
             and _request_chat_payload(self) is None
@@ -920,6 +1083,7 @@ class InferenceMixin:
                         {
                             "role": role,
                             "transport": "content_cache",
+                            "guard_fired": False,
                             "tokens": completion_count,
                             "output_tokens_reported": completion_count,
                             "prompt_tokens": prompt_count,
@@ -958,6 +1122,7 @@ class InferenceMixin:
                 n_probs=n_probs,
                 post_sampling_probs=post_sampling_probs,
                 on_chunk=_forward_chunk if on_chunk is not None else None,
+                **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
             )
 
         # RTG-W27-PREFIX-LEN-ROUTER: pre-call prompt-length fit check and
@@ -1208,6 +1373,7 @@ class InferenceMixin:
         n_probs: int | None = None,
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Execute a single inference call against one role's backend."""
         on_chunk = self._resolve_chunk_sink(on_chunk)
@@ -1229,6 +1395,7 @@ class InferenceMixin:
                 n_probs=n_probs,
                 post_sampling_probs=post_sampling_probs,
                 on_chunk=on_chunk,
+                **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
             )
 
         raise RuntimeError(f"No backend configured for role '{role}'")
@@ -1249,6 +1416,7 @@ class InferenceMixin:
         n_probs: int | None = None,
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
+        disable_repetition_guard: bool = False,
     ) -> str:
         """Call a CachingBackend with RadixAttention prefix caching.
 
@@ -1479,6 +1647,7 @@ class InferenceMixin:
             from src.inference_lock import inference_lock
 
             can_stream = False
+            guard_fired = False
             _cb_port = _extract_port(backend_url)
             # Phase 3 of per-region-lock migration (2026-05-22): while the
             # feature flag is on, ConcurrencyAwareBackend takes precise locks
@@ -1580,6 +1749,15 @@ class InferenceMixin:
                         )
 
                     def _new_observer(tap: Any = None) -> ChunkObserver:
+                        def repetition_guard(text: str) -> bool:
+                            nonlocal guard_fired
+                            if not _detect_streaming_repetition(text):
+                                return False
+                            guard_fired = True
+                            if tap is not None:
+                                tap.set_metadata(guard_fired=True)
+                            return True
+
                         # One observer config for every streaming branch (A2-M2):
                         # early stop + repetition guard apply with or without the tap.
                         return ChunkObserver(
@@ -1590,8 +1768,9 @@ class InferenceMixin:
                             early_stop=getattr(self, "_early_stop_check", None),
                             rep_guard=(
                                 None
-                                if _request_is_grammar_constrained(request)
-                                else _detect_streaming_repetition
+                                if disable_repetition_guard is True
+                                or _request_is_grammar_constrained(request)
+                                else repetition_guard
                             ),
                         )
 
@@ -1640,6 +1819,7 @@ class InferenceMixin:
                             role_config=role_config,
                         )
                         tap_metadata.update(direct_region_metadata)
+                        tap_metadata["guard_fired"] = False
                         trace_keys = _request_trace_keys(self)
                         if trace_keys:
                             tap_metadata["request_keys"] = trace_keys
@@ -1659,6 +1839,7 @@ class InferenceMixin:
                                 else:
                                     result = backend.infer(role_config, request)
                                 _emit_first_output(result.output)
+                            tap.set_metadata(guard_fired=guard_fired)
                             _tap_record_tool_calls(tap, result, request, streamed=can_stream)
                             _emit_first_output(result.output)
                             tap.write_timings(
@@ -1695,6 +1876,7 @@ class InferenceMixin:
                         "transport": transport,
                         "elapsed_ms": req_elapsed_ms,
                         "completion_reason": "exception",
+                        "guard_fired": guard_fired,
                         "error": str(exc),
                     }
                 )
@@ -1723,6 +1905,7 @@ class InferenceMixin:
                 "first_token_ms": getattr(result, "first_token_ms", 0.0),
                 "stream_chunks": getattr(result, "stream_chunks", 0),
                 "completion_reason": getattr(result, "completion_reason", "") or "unknown",
+                "guard_fired": guard_fired,
                 "tokens": result.tokens_generated,
                 "output_tokens_reported": getattr(result, "output_tokens_reported", None),
                 "output_tokens_source": getattr(result, "output_tokens_source", None),
