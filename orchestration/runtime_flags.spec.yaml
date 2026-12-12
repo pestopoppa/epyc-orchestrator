@@ -103,6 +103,7 @@ flags:
   deploy_ancestry_guard: baseline
   depth_model_overrides: baseline
   derived_prefill_timeout: baseline
+  dispatch_prefix_grouping: baseline
   dynamic_queue_backpressure: baseline
   empty_output_vacuity_guard: baseline
   epd3_canonical_embedding_text: baseline

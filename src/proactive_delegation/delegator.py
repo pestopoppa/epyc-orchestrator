@@ -414,6 +414,10 @@ class ProactiveDelegator:
             )
             if fanout_budget is not None:
                 max_concurrent = min(int(max_concurrent), fanout_budget.max_agents)
+            if _get_features().dispatch_prefix_grouping:
+                from src.proactive_delegation.prefix_grouping import PrefixGroupedStepExecutor
+
+                StepExecutor = PrefixGroupedStepExecutor
             executor = StepExecutor(
                 primitives=self.primitives,
                 review_service=self.review_service,

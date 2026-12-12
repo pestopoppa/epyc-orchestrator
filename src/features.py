@@ -317,6 +317,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("review_before_commit_consult", False, False, "REVIEW_BEFORE_COMMIT_CONSULT", "P2 internal interaction: architect_general review_before_commit consult at the edit-transaction seam"),
     FeatureSpec("review_before_commit_targeted_gate", False, False, "REVIEW_BEFORE_COMMIT_TARGETED_GATE", "J17: restrict review_before_commit consults to high-risk edit shapes"),
     FeatureSpec("per_query_material_at_tail", False, False, "PER_QUERY_MATERIAL_AT_TAIL", "UFH14-B4d: append per-query CoT nudges after the prompt to preserve its stable cache prefix"),
+    FeatureSpec("dispatch_prefix_grouping", False, False, "DISPATCH_PREFIX_GROUPING", "Group sibling fan-out calls by exact prompt prefix within a backend pool (default off)"),
     # RTE-Prefix (repl-turn-efficiency): render the fixed sections (task,
     # instruction) BEFORE the per-turn-mutating sections (state, context,
     # reference_code) in RootLMPrompt.to_string(), so successive REPL turns
@@ -1177,6 +1178,7 @@ class Features:
     # share a longer llama-server KV-cache prefix. Default OFF — prompt
     # behavioral change, pending A/B validation.
     prefix_stable_order: bool = False
+    dispatch_prefix_grouping: bool = False  # Role-local fan-out placement, opt-in.
     # RTE-PFX-3: root-LM Turn N counter at the prompt tail (default off).
     repl_turn_counter_tail: bool = False
     # CT-21: architect-only untrusted-boundary sentence (default off; trial).
