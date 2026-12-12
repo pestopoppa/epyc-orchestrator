@@ -257,9 +257,11 @@ def test_aux_services_do_not_inherit_the_llama_omp_recipe() -> None:
     """
     env = _composed_env("whisper", ADVERSARIAL_AMBIENT)
     base = dict(os.environ)
-    for key in ("OMP_PROC_BIND", "OMP_PLACES", "OMP_WAIT_POLICY", "KMP_BLOCKTIME", "GGML_IQK"):
+    for key in ("OMP_PROC_BIND", "OMP_PLACES", "GGML_IQK"):
         if key not in base:
             assert key not in env, f"aux service inherited llama-server tuning: {key}"
+    # SCG-SPEECH-OMP-PASSIVE: these two are declared explicitly (passive), not inherited.
+    assert env["OMP_WAIT_POLICY"] == "passive" and env["KMP_BLOCKTIME"] == "0"
 
 
 # ── 2026-09-24 GPU-residency change set: whisper on CPU, pinned to a declared cpuset ──

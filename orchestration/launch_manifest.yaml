@@ -907,6 +907,8 @@ aux_services:
     cpuset: "0-23"
     env:
       HIP_VISIBLE_DEVICES: "-1"
+      OMP_WAIT_POLICY: "passive"
+      KMP_BLOCKTIME: "0"
     cwd: "{llm_root}/whisper.cpp"
     verify_ggml_linkage: true
     health_path: /health
@@ -950,6 +952,8 @@ aux_services:
       HIP_VISIBLE_DEVICES: "-1"
       SHIM_NPROCS: "32"
       LD_PRELOAD: "/mnt/raid0/llm/cache/shims/nprocs_shim.so"
+      OMP_WAIT_POLICY: "passive"
+      KMP_BLOCKTIME: "0"
     cwd: "{llm_root}/qwentts.cpp"
     verify_ggml_linkage: true
     health_path: /health
