@@ -3387,6 +3387,7 @@ class PostV13ProfileCommand(ProfileCommand):
 
     requires_v13_promoted_binary: bool = False
     port: int | None = None
+    worker_aliases_shared: tuple[str, ...] = ()
 
 
 def _is_v13_binary(path: str | Path | None) -> bool:
@@ -3436,16 +3437,58 @@ def build_exl3_3p05bpw_dflash2_rocm1_command(
     )
 
 
-def build_cpu_48t_half_b_nodes23_command(
+def build_post_v13_gpu0_qwen4_q4km_command(
+    v13_binary: str | Path | None = None,
     *,
-    port: int = 8074,
-    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+    v12_fallback: bool = False,
+    registry_path: Path | None = None,
+    port: int = 8070,
 ) -> PostV13ProfileCommand:
-    """DS41F 468B MXFP4 on cool Nodes 2+3 (CPU_48T_HALF_B, 48 threads, 48-95)."""
-    reg = yaml.safe_load(Path(research_registry).read_text())
-    entry = reg["server_mode"]["architect_general"]
-    profile = _thermal_profiles(research_registry, "server_mode", "architect_general")[
-        "cpu_48t_half_b_nodes23"
+    """GPU 0 (ROCm0, :8070) Qwen4-35B-A3B Q4_K_M (frontdoor / worker aliases).
+
+    Default requires a v13 binary and emits --kv-unified. v12_fallback=True allows
+    a v12 binary and strictly substitutes --no-kv-unified (never --kv-unified).
+    """
+    if not v13_binary:
+        raise ValueError("post_v13_gpu0_qwen4 requires an explicit binary path")
+    if not v12_fallback and not _is_v13_binary(v13_binary):
+        raise ValueError(f"not a v13 binary path (use v12_fallback=True for v12): {v13_binary}")
+    profile = _thermal_profiles(
+        registry_path or DEFAULT_RESEARCH_REGISTRY, "server_mode", "frontdoor"
+    )["post_v13_gpu0_qwen4"]
+    if profile.get("requires_v13_promoted_binary") is not True:
+        raise ValueError("registry profile lacks requires_v13_promoted_binary: true")
+    args = [a for a in str(profile["args"]).split() if a not in ("--kv-unified", "--no-kv-unified")]
+    args.append(str(profile["v12_fallback_kv_flag"]) if v12_fallback else "--kv-unified")
+    argv = [
+        str(v13_binary),
+        "-m",
+        str(profile["model"]),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *args,
+    ]
+    return PostV13ProfileCommand(
+        "post_v13_gpu0_qwen4",
+        tuple(argv),
+        dict(profile["env"]),
+        requires_v13_promoted_binary=True,
+        port=port,
+        worker_aliases_shared=tuple(profile["worker_aliases_shared"]),
+    )
+
+
+def build_cpu_40t_cool_disjoint_nodes23_command(
+    registry_path: Path | None = None,
+    port: int = 8074,
+) -> PostV13ProfileCommand:
+    """DS41F 468B MXFP4 on cool Nodes 2+3 (CPU_40T_COOL_DISJOINT, 40T, 48-71,80-95)."""
+    reg_path = registry_path or DEFAULT_RESEARCH_REGISTRY
+    entry = yaml.safe_load(Path(reg_path).read_text())["server_mode"]["architect_general"]
+    profile = _thermal_profiles(reg_path, "server_mode", "architect_general")[
+        "cpu_40t_cool_disjoint_nodes23"
     ]
     binary = Path(entry["runtime_requirements"]["binary_dir"]) / "llama-server"
     threads = str(int(profile["threads"]))
@@ -3464,5 +3507,14 @@ def build_cpu_48t_half_b_nodes23_command(
         threads,
     ]
     return PostV13ProfileCommand(
-        "cpu_48t_half_b_nodes23", tuple(argv), dict(profile["env"]), port=port
+        "cpu_40t_cool_disjoint_nodes23", tuple(argv), dict(profile["env"]), port=port
     )
+
+
+def build_cpu_48t_half_b_nodes23_command(
+    *,
+    port: int = 8074,
+    research_registry: Path = DEFAULT_RESEARCH_REGISTRY,
+) -> PostV13ProfileCommand:
+    """Deprecated alias: delegates to the 40T cool-disjoint profile (ce1e11286)."""
+    return build_cpu_40t_cool_disjoint_nodes23_command(research_registry, port)

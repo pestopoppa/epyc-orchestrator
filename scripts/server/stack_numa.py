@@ -248,6 +248,8 @@ CPU_80T_GPU_DISJOINT = ("0-39,48-63,72-95", 80)
 # Node 0/1 (DIMMA-F) airflow limit: no sustained DDR5 traffic there. Nodes 2+3
 # only, leaving 64-71 (GPU_Q2_LANE) and 72-79 (API_LANE) free. 32T is UNMEASURED.
 CPU_32T_COOL_DISJOINT = ("48-63,80-95", 32)
+# Nodes 2+3 only (0 cores on Node 0/1 0-47); strictly disjoint from Node 3 72-79 (:8000/:8090).
+CPU_40T_COOL_DISJOINT = ("48-71,80-95", 40)
 # uvicorn :8000 and the bge-large embedder :8090 share this node-3 lane.
 API_LANE_CPUSET = "72-79"
 API_LANE_NODE = 3
@@ -276,6 +278,7 @@ def numactl_args_for_policy(policy: str) -> list[str]:
 E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
     "CPU_80T_GPU_DISJOINT": CPU_80T_GPU_DISJOINT,
     "CPU_32T_COOL_DISJOINT": CPU_32T_COOL_DISJOINT,
+    "CPU_40T_COOL_DISJOINT": CPU_40T_COOL_DISJOINT,
     "GPU_Q1_LANE": GPU_Q1_LANE,
     "GPU_Q2_LANE": GPU_Q2_LANE,
     "GPU_LOCAL_Q1": GPU_LOCAL_Q1,
@@ -290,6 +293,7 @@ E22_CPU_SHAPES: dict[str, tuple[str, int]] = {
 E22_SHAPE_CLASSES: dict[str, str] = {
     "CPU_80T_GPU_DISJOINT": "full",
     "CPU_32T_COOL_DISJOINT": "half",
+    "CPU_40T_COOL_DISJOINT": "half",
     "GPU_Q1_LANE": "gpu_host_lane",
     "GPU_Q2_LANE": "gpu_host_lane",
     "GPU_LOCAL_Q1": "gpu_host_lane",

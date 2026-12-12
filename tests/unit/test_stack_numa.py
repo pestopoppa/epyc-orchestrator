@@ -175,6 +175,7 @@ _E22 = {
     "CPU_24T_Q1": ("24-47", 24, "quarter"),
     "CPU_24T_Q2": ("48-71", 24, "quarter"),
     "CPU_24T_Q3": ("72-95", 24, "quarter"),
+    "CPU_40T_COOL_DISJOINT": ("48-71,80-95", 40, "half"),
     "CPU_48T_HALF_A": ("0-47", 48, "half"),
     "CPU_48T_HALF_B": ("48-95", 48, "half"),
 }
@@ -249,3 +250,17 @@ def test_architect_cool_disjoint_physical_shape() -> None:
     assert len(physical) == 32
     assert physical.isdisjoint(set(range(48)) | set(range(64, 80)))
     assert _SHAPE_CLASSES["CPU_32T_COOL_DISJOINT"] == "half"
+
+
+def test_cpu_40t_cool_disjoint_zero_overlap() -> None:
+    def _cores(spec: str) -> set[int]:
+        out: set[int] = set()
+        for part in spec.split(","):
+            lo, _, hi = part.partition("-")
+            out |= set(range(int(lo), int(hi or lo) + 1))
+        return out
+
+    cores = _cores(stack_numa.CPU_40T_COOL_DISJOINT[0])
+    assert len(cores) == stack_numa.CPU_40T_COOL_DISJOINT[1] == 40
+    assert not cores & _cores("0-47")
+    assert not cores & _cores("72-79")

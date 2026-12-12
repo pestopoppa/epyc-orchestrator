@@ -23,7 +23,7 @@ def registry(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         pytest.skip("epyc-inference-research origin/main registry unavailable")
-    if "exl3_3p05bpw_dflash2_rocm1" not in text:
+    if "post_v13_gpu0_qwen4" not in text or "cpu_40t_cool_disjoint_nodes23" not in text:
         pytest.skip("origin/main registry predates bfa80991c")
     path = tmp_path_factory.mktemp("reg") / "model_registry.yaml"
     path.write_text(text)
@@ -55,16 +55,52 @@ def test_exl3_profile_refuses_without_v13_binary(registry: Path, binary: str | N
         sc.build_exl3_3p05bpw_dflash2_rocm1_command(v13_binary=binary, research_registry=registry)
 
 
-def test_cpu_48t_half_b_nodes23(registry: Path) -> None:
-    cmd = sc.build_cpu_48t_half_b_nodes23_command(research_registry=registry)
+def test_cpu_40t_cool_disjoint_nodes23(registry: Path) -> None:
+    cmd = sc.build_cpu_40t_cool_disjoint_nodes23_command(registry)
+    assert cmd == sc.build_cpu_48t_half_b_nodes23_command(research_registry=registry)
     a = list(cmd.argv)
-    assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
-    assert cmd.env == {"HIP_VISIBLE_DEVICES": "-1", "LLAMA_DSV41_SPARSE": "1", "OMP_NUM_THREADS": "48"}
+    assert cmd.port == 8074 and a[a.index("--port") + 1] == "8074"
+    assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-71,80-95"]
+    assert cmd.env == {"HIP_VISIBLE_DEVICES": "-1", "LLAMA_DSV41_SPARSE": "1", "OMP_NUM_THREADS": "40"}
     assert a[a.index("-m") + 1].endswith("DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf")
-    assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("48", "48")
+    assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("40", "40")
     assert cmd.requires_v13_promoted_binary is False
-    lo, hi = (int(x) for x in a[6].split("-"))
-    assert (lo, hi) == (48, 95) and hi - lo + 1 == 48  # nothing on Node 0/1 (0-47)
+    cores = {c for p in a[6].split(",") for c in range(int(p.split("-")[0]), int(p.split("-")[-1]) + 1)}
+    assert len(cores) == 40
+    assert not cores & set(range(0, 48))  # nothing on Node 0/1
+    assert not cores & set(range(72, 80))  # disjoint from Node 3 :8000/:8090
+
+
+_Q4KM = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+_V12_BIN = "/mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin/llama-server"
+
+
+def test_qwen4_q4km_v13(registry: Path) -> None:
+    cmd = sc.build_post_v13_gpu0_qwen4_q4km_command(_V13_BIN, registry_path=registry)
+    a = list(cmd.argv)
+    assert a[0] == _V13_BIN and a[a.index("-m") + 1].endswith(_Q4KM)
+    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q4_0")
+    assert a[a.index("--port") + 1] == "8070" and cmd.port == 8070
+    assert "--kv-unified" in a and "--no-kv-unified" not in a
+    assert cmd.env == {"HIP_VISIBLE_DEVICES": "0", "LLAMA_PLE_PINNED": "1"}
+    assert cmd.requires_v13_promoted_binary is True
+    assert {"worker", "worker_math", "toolrunner"} <= set(cmd.worker_aliases_shared)
+
+
+@pytest.mark.parametrize("binary", [None, "", _V12_BIN])
+def test_qwen4_q4km_rejects_non_v13(registry: Path, binary: str | None) -> None:
+    with pytest.raises(ValueError):
+        sc.build_post_v13_gpu0_qwen4_q4km_command(binary, registry_path=registry)
+
+
+def test_qwen4_q4km_v12_fallback(registry: Path) -> None:
+    cmd = sc.build_post_v13_gpu0_qwen4_q4km_command(_V12_BIN, v12_fallback=True, registry_path=registry)
+    a = list(cmd.argv)
+    assert "--no-kv-unified" in a and "--kv-unified" not in a
+    assert a[a.index("-m") + 1].endswith(_Q4KM)
+    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q4_0")
+    assert cmd.env == {"HIP_VISIBLE_DEVICES": "0", "LLAMA_PLE_PINNED": "1"}
+    assert a[a.index("--port") + 1] == "8070"
 
 
 def test_v12_primaries_untouched(registry: Path) -> None:
