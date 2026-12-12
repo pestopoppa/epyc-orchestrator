@@ -132,6 +132,7 @@ flags:
   injection_scanning: baseline
   input_formalizer: baseline
   interleaved_edit_rider: baseline
+  kv_pool_preemption: baseline
   kpf_exact_agents_bypass: baseline
   l3_textrow:
     expected: on

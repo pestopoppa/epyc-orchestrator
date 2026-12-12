@@ -123,6 +123,7 @@ class FeatureSpec:
 
 
 _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
+    FeatureSpec("kv_pool_preemption", False, False, "KV_POOL_PREEMPTION", "Owner-verified preemption on KV pool shortage"),
     # Phase 4: MemRL
     FeatureSpec("memrl", False, True, "MEMRL", "Memory-based Reinforcement Learning"),
     # Tool and Script Registries
@@ -1265,6 +1266,7 @@ class Features:
     shepherd_edit_confinement: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: Shepherd confinement, egress taint, commit verification & retained-proposal 3-way merge staging (default off)
     cro_suffix_replay: bool = False  # HARNESS-SHEPHERD-PERM-AND-CRO-1: CRO fix/guard counterfactual suffix replay & Tree-GRPO fork-point credit assignment (default off)
     special_token_defang: bool = False  # ORCH-SPECIAL-TOKEN-DEFANG-1: dynamic llama-server /props + /tokenize control-token defanger for untrusted tool outputs (default off)
+    kv_pool_preemption: bool = False
     prefix_len_router: bool = False  # RTG-W27-PREFIX-LEN-ROUTER: pre-call fit check + ordered fallback + SMG prefix-hash cache-affinity routing (default off)
     rtg_ask_telemetry: bool = False  # RTG-ASK-TELEMETRY: log ask-point entropy, model-initiated escalate() hand-offs, and consult events into progress log (default off)
     toc_supersede_repl_log: bool = False  # TOC-SUPERSEDE-REPL-LOG: record per-turn REPL tool calls and tool-output text (sha256 + length) in trajectory sink (default off)

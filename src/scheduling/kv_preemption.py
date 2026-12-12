@@ -1,4 +1,4 @@
-"""Owner-bound, in-process KV preemption primitives; no runtime wiring.
+"""Owner-bound, in-process KV preemption primitives for admission owners.
 
 The registry selects victims and verifies drain evidence; the coordinator uses
 injected owner callbacks and a local retry queue. Neither releases reservations.
@@ -157,7 +157,7 @@ class AttemptRegistry:
             self._owned(attempt_id, owner_id).finished = True
 
     def select(self, *, waiter_id: str, server_url: str, priority: int,
-               queue_sequence: int) -> Victim | None:
+               queue_sequence: int, eligible_attempt_ids: frozenset[str] | None = None) -> Victim | None:
         """Select a lower-priority or same-priority younger eligible attempt.
 
         Lowest priority wins; within a priority, the youngest attempt wins.
@@ -180,6 +180,8 @@ class AttemptRegistry:
                 return self._decisions[waiter_id]
             candidates = [entry for entry in self._entries.values()
                           if not entry.finished and not entry.output_committed
+                          and (eligible_attempt_ids is None
+                               or entry.attempt.attempt_id in eligible_attempt_ids)
                           and entry.selected_by is None
                           and entry.attempt.server_url == server_url
                           and entry.attempt.request_id != waiter_id
@@ -281,7 +283,7 @@ class PreemptionCoordinator:
     """
 
     def __init__(self, registry: AttemptRegistry, *, cancel_fn, slot_save_fn=None,
-                 save_timeout: float = 1.0):
+                 save_timeout: float = 1.0, save_target=None):
         import asyncio
 
         if save_timeout <= 0:
@@ -289,13 +291,15 @@ class PreemptionCoordinator:
         self._registry = registry
         self._cancel_fn = cancel_fn
         self._slot_save_fn = slot_save_fn
+        self._save_target = save_target
         self._save_timeout = save_timeout
         self._lock = asyncio.Lock()
         self._queued: dict[str, Victim] = {}
         self._completed: set[str] = set()
 
     async def preempt(self, *, waiter_id: str, server_url: str, priority: int,
-                      queue_sequence: int, slot_id=None, filename=None) -> Victim | None:
+                      queue_sequence: int, slot_id=None, filename=None,
+                      eligible_attempt_ids: frozenset[str] | None = None) -> Victim | None:
         """Select and cancel a victim, then queue it only after verified drain.
 
         Retries of the same selection are serialized; failed cancellation or
@@ -306,10 +310,16 @@ class PreemptionCoordinator:
 
         async with self._lock:
             victim = self._registry.select(waiter_id=waiter_id, server_url=server_url,
-                                           priority=priority, queue_sequence=queue_sequence)
+                                           priority=priority, queue_sequence=queue_sequence,
+                                           eligible_attempt_ids=eligible_attempt_ids)
             if victim is None or victim.attempt_id in self._completed:
                 return victim
             command = self._registry.begin_cancel(victim, victim.owner_id)
+            if self._save_target is not None:
+                try:
+                    slot_id, filename = self._save_target(victim)
+                except Exception:
+                    slot_id, filename = None, None
             if self._slot_save_fn is not None and slot_id is not None and filename is not None:
                 try:
                     await asyncio.wait_for(self._slot_save_fn(slot_id, filename),

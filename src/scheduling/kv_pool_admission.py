@@ -265,7 +265,12 @@ class SharedKVPoolAdmission:
         history: Any = None,
         fork_caps: Callable[[str], Any] | None = None,
         cross_process_reserve: bool | None = None,
+        preemption_coordinator: Any = None,
+        preemption_loop: Any = None,
     ) -> None:
+        self._preemption_coordinator = preemption_coordinator
+        self._preemption_loop = preemption_loop
+        self._preemption_tickets: dict[str, tuple[str, int]] = {}
         self._cond = threading.Condition()
         # Host-wide reservations (see KV_POOL_CROSS_PROCESS_RESERVE_ENV). None =
         # decided per call from the env. ``_foreign_inflight`` is the other
@@ -321,6 +326,62 @@ class SharedKVPoolAdmission:
             self._fork_caps_fn = lambda _url: None
         else:
             self._fork_caps_fn = _default_fork_caps
+
+    def bind_preemption_attempt(self, attempt: Any, ticket: int) -> None:
+        """Bind an owner-registered attempt to its live local reservation.
+
+        Owners supply the coordinator and its running asyncio loop, register
+        capabilities/task identity, guard output with registry.commit_output,
+        and consume pop_requeue retaining priority, arrival order and incremented
+        preemption count. Foreign workers are never cancelled.
+        """
+        with self._cond:
+            if ticket not in self._inflight.get(attempt.server_url, {}):
+                raise ValueError("attempt has no live local reservation")
+            if attempt.attempt_id in self._preemption_tickets:
+                raise ValueError("attempt already bound")
+            self._preemption_tickets[attempt.attempt_id] = (attempt.server_url, ticket)
+
+    def _preempt_shortage(self, url: str, request_id: str, priority: int,
+                          queue_sequence: int) -> bool:
+        """Run on the owner's event loop without holding any admission lock."""
+        from src.features import features
+
+        if not features().kv_pool_preemption:
+            return False
+        coordinator, loop = self._preemption_coordinator, self._preemption_loop
+        if coordinator is None or loop is None or not loop.is_running():
+            return False
+        import asyncio
+
+        # acquire is synchronous. Calling it on the owner loop would deadlock.
+        try:
+            if asyncio.get_running_loop() is loop:
+                return False
+        except RuntimeError:
+            pass
+        with self._cond:
+            eligible = frozenset(self._preemption_tickets)
+        future = asyncio.run_coroutine_threadsafe(
+                coordinator.preempt(waiter_id=request_id, server_url=url,
+                                    priority=priority, queue_sequence=queue_sequence,
+                                    eligible_attempt_ids=eligible), loop
+        )
+        try:
+            victim = future.result(timeout=5.0)
+        except Exception:
+            future.cancel()
+            logger.warning("KV preemption failed; retaining admission wait", exc_info=True)
+            return False
+        if victim is None:
+            return False
+        with self._cond:
+            reservation = self._preemption_tickets.pop(victim.attempt_id, None)
+        if reservation is None:
+            return False
+        # Native drain is independently verified and same-request_id retry queued.
+        self.release(*reservation, success=False)
+        return True
 
     # -- long-prefill rule -----------------------------------------------------
     @staticmethod
@@ -766,6 +827,9 @@ class SharedKVPoolAdmission:
         prefix_key: str | None = None,
         role: str | None = None,
         format_fixer: bool = False,
+        request_id: str | None = None,
+        priority: int = 0,
+        queue_sequence: int | None = None,
     ) -> int | None:
         """Queue for ``tokens`` (+ ratio-weighted ``max_new_tokens``) of ``url``'s
         pool; return a ticket, or None when the wait ends (deadline, timeout,
@@ -861,10 +925,24 @@ class SharedKVPoolAdmission:
         waited_on_lease = False
         lease_wait_observed_s = 0.0
         admitted = False
+        preemption_tried = False
         try:
             while True:
                 # Read the server outside the lock (an HTTP GET, cached ~1.5 s).
                 observed = self._observed(url, prompt_text)
+                if not preemption_tried and request_id is not None:
+                    from src.features import features
+
+                    if features().kv_pool_preemption:
+                        with self._cond:
+                            shortage = (queue[0] == ticket and not self._fits(
+                                url, want, pool_tokens, observed))
+                        if shortage:
+                            preemption_tried = True
+                            if self._preempt_shortage(
+                                url, request_id, priority,
+                                ticket if queue_sequence is None else queue_sequence):
+                                observed = self._observed(url, prompt_text)
                 prefill_tokens, credit = self._credit(
                     url, tokens, prompt_text, prefix_ladder, observed,
                     role=role, format_fixer=format_fixer,
@@ -1420,6 +1498,9 @@ class SharedKVPoolAdmission:
         reattributed = 0
         with self._cond:
             self._admission_info.pop(ticket, None)
+            for attempt_id, reservation in list(self._preemption_tickets.items()):
+                if reservation == (url, ticket):
+                    self._preemption_tickets.pop(attempt_id, None)
             reserved = self._inflight.get(url)
             if reserved is not None:
                 reserved.pop(ticket, None)
