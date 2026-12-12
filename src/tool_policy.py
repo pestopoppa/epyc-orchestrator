@@ -23,7 +23,10 @@ Usage:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
 from typing import Sequence
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,10 @@ def tool_context_for(task_type: str | None) -> dict[str, bool]:
     return {"no_web": True} if str(task_type) in NO_WEB_TASK_TYPES else {}
 
 
+class PolicyWideningError(ValueError):
+    """A child requested authority beyond its parent's effective policy."""
+
+
 @dataclass(frozen=True)
 class PolicyLayer:
     """A single layer in the cascading policy chain.
@@ -84,6 +91,29 @@ class PolicyLayer:
     name: str
     allow: frozenset[str] = field(default_factory=frozenset)
     deny: frozenset[str] = field(default_factory=frozenset)
+    deny_actions: frozenset[str] = field(default_factory=frozenset)
+    deny_paths: frozenset[str] = field(default_factory=frozenset)
+    budget_caps: Mapping[str, int] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        for attr in ("allow", "deny", "deny_actions", "deny_paths"):
+            object.__setattr__(self, attr, frozenset(getattr(self, attr)))
+        caps = dict(self.budget_caps)
+        if any(type(value) is not int or value < 0 for value in caps.values()):
+            raise ValueError("budget caps must be nonnegative integers")
+        object.__setattr__(self, "budget_caps", MappingProxyType(caps))
+
+    def allows_action(self, action: str) -> bool:
+        """Action denials are exact identifiers and always win."""
+        return action not in self.deny_actions
+
+    def allows_path(self, path: str | Path) -> bool:
+        """Deny a canonical path and every descendant, including symlink aliases."""
+        target = Path(path).expanduser().resolve()
+        return not any(
+            target.is_relative_to(Path(denied).expanduser().resolve())
+            for denied in self.deny_paths
+        )
 
     def expand_groups(
         self, all_tools: frozenset[str],
@@ -147,13 +177,47 @@ def resolve_policy_chain(
         expanded_allow, expanded_deny = layer.expand_groups(all_tools)
 
         # Apply allow (intersect — can only narrow)
-        if expanded_allow:
+        if layer.allow:
             current = current & expanded_allow
 
         # Apply deny (always removes)
         current = current - expanded_deny
 
     return current
+
+
+def narrow_for_child(
+    parent: PolicyLayer, child: PolicyLayer, all_tools: frozenset[str]
+) -> PolicyLayer:
+    """Derive a standalone child policy, rejecting explicit widening requests.
+
+    Empty child allow inherits; nonempty allow must be a subset of the parent's
+    effective tools (even if also denied by the child). Denials for tools,
+    actions and path subtrees accumulate. Missing caps inherit; larger caps
+    raise with the offending budget name. Zero tools remains deny-all rather
+    than the legacy empty-allow/inherit meaning. Pass the derived policy as the
+    parent for further delegation; action/path/cap checks use its stored rules.
+    """
+    parent_tools = resolve_policy_chain([parent], all_tools)
+    requested, _ = child.expand_groups(all_tools)
+    if child.allow and requested - parent_tools:
+        raise PolicyWideningError(
+            f"Child {child.name!r} widens allowed tools: {sorted(requested - parent_tools)}"
+        )
+    caps = dict(parent.budget_caps)
+    for name, value in child.budget_caps.items():
+        if name in caps and value > caps[name]:
+            raise PolicyWideningError(f"Child {child.name!r} widens budget {name!r}")
+        caps[name] = value
+    allowed = resolve_policy_chain([parent, child], all_tools)
+    return PolicyLayer(
+        name=child.name,
+        allow=allowed,
+        deny=parent.deny | child.deny | (frozenset({"group:all"}) if not allowed else frozenset()),
+        deny_actions=parent.deny_actions | child.deny_actions,
+        deny_paths=parent.deny_paths | child.deny_paths,
+        budget_caps=caps,
+    )
 
 
 def permissions_to_policy(

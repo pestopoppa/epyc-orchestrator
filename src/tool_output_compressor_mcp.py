@@ -294,9 +294,11 @@ def _redact(text: str) -> str:
 
 
 def _truncate(text: str, max_chars: int, label: str) -> str:
-    if len(text) <= max_chars:
-        return text
-    return f"{text[:max_chars]}\n[... truncated {label} at {max_chars} chars]"
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.append(str(PROJECT_ROOT))
+    from src.tool_output.compress import bound_tool_output
+
+    return bound_tool_output(text, max_chars).text
 
 
 def _text_content(result: ToolResult) -> str | None:
@@ -372,8 +374,14 @@ class CompressorMiddleware(Middleware):
         # TOC-RD-1: redact before compressing (a compressor cut can drop a PEM END line or
         # shorten a token below its pattern) and again on the text actually returned.
         redacted_raw = _redact(raw_text)
-        compressed = _compress_output(redacted_raw, command)
-        if compressed is None:
+        # A raw-cap spill already carries the full-output pointer and final lines.
+        # Semantic compression could discard either, so retain that bounded view.
+        already_spilled = raw_text.startswith("[full output: ")
+        compressed = None if already_spilled else _compress_output(redacted_raw, command)
+        if already_spilled:
+            post_text = _truncate(redacted_raw, MAX_RETURN_CHARS, "after compression")
+            strategy = "tail_spill"
+        elif compressed is None:
             post_text = _truncate(redacted_raw, MAX_RETURN_CHARS, "after compression")
             strategy = "compressor_unavailable"
         else:
@@ -435,7 +443,9 @@ def run_bash_compressed(command: str, timeout_s: int = 60, working_dir: str = ""
     if result.returncode:
         output = f"[exit code {result.returncode}]\n{output}"
 
-    output = _truncate(output, MAX_RAW_OUTPUT_CHARS, "before compression")
+    # Bound once to the stricter cap so middleware can keep the original spill
+    # pointer without creating a second spill of an already truncated view.
+    output = _truncate(output, min(MAX_RAW_OUTPUT_CHARS, MAX_RETURN_CHARS), "before compression")
     # Redact after the raw cap (redaction skips >1 MB inputs) so direct, non-MCP calls
     # that bypass CompressorMiddleware never return credentials either.
     return _redact(output)

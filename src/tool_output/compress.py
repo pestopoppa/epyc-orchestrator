@@ -16,11 +16,14 @@ Usage as CLI:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import tempfile
 from collections import Counter
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 # Minimum output length to trigger compression. Short outputs are returned as-is.
@@ -33,6 +36,66 @@ _FENCED_BLOCK_TAIL_LINES = 8
 
 _anti_thrash_history: deque[tuple[str, bool]] = deque(maxlen=_ANTI_THRASH_HISTORY_MAX_EVENTS)
 _FENCE_RE = re.compile(r"^(```|~~~)([A-Za-z0-9_+.#-]*)\s*$")
+
+
+@dataclass(frozen=True)
+class BoundedOutput:
+    """A bounded view and byte counts for the original UTF-8 output."""
+
+    text: str
+    spill_path: Path | None
+    original_bytes: int
+    retained_bytes: int
+
+    @property
+    def omitted_bytes(self) -> int:
+        return self.original_bytes - self.retained_bytes
+
+
+def bound_tool_output(
+    text: str, max_chars: int, *, spill_dir: str | Path | None = None
+) -> BoundedOutput:
+    """Keep the tail within a total character budget, including the spill pointer.
+
+    Oversized output is saved verbatim as UTF-8 (surrogatepass), mode 0600,
+    flushed and fsynced before returning. Files persist until the caller removes
+    them. Small output creates no file. An impossibly small budget or a failed
+    spill raises instead of silently losing output. Byte counts exclude metadata.
+    """
+    if max_chars < 0:
+        raise ValueError("max_chars must be nonnegative")
+    raw = text.encode("utf-8", errors="surrogatepass")
+    if len(text) <= max_chars:
+        return BoundedOutput(text, None, len(raw), len(raw))
+
+    with tempfile.NamedTemporaryFile(
+        prefix="tool-output-", suffix=".txt", dir=spill_dir, delete=False
+    ) as spill:
+        path = Path(spill.name).resolve()
+        try:
+            os.fchmod(spill.fileno(), 0o600)
+            # Fixed-width byte counts keep metadata length independent of the tail.
+            prefix = f"[full output: {path}; original_bytes={len(raw)}; "
+            counts = "retained_bytes={retained:020d}; omitted_bytes={omitted:020d}]\n"
+            room = max_chars - len(prefix) - len(counts.format(retained=0, omitted=0))
+            if room < 1:
+                raise ValueError("max_chars cannot fit the spill pointer and a tail character")
+            tail = text[-room:]
+            retained = len(tail.encode("utf-8", errors="surrogatepass"))
+            marker = prefix + counts.format(retained=retained, omitted=len(raw) - retained)
+            spill.write(raw)
+            spill.flush()
+            os.fsync(spill.fileno())
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            return BoundedOutput(marker + tail, path, len(raw), retained)
+        except BaseException:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
 
 
 @dataclass(frozen=True)
@@ -415,8 +478,7 @@ def _compress_git_diff(text: str, command: str) -> str:
 
     max_chars = 4000
     if len(result) > max_chars:
-        result = result[:max_chars]
-        result += f"\n[... truncated — {files_seen} files, +{total_additions}/-{total_deletions} lines total]"
+        result = bound_tool_output(text, max_chars).text
     else:
         result = f"[git diff: {files_seen} files, +{total_additions}/-{total_deletions}]\n{result}"
 

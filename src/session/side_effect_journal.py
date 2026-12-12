@@ -31,11 +31,12 @@ import logging
 import sqlite3
 import threading
 import uuid
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from src.session.lease import check_fence
 
@@ -127,21 +128,6 @@ class SideEffectConflictError(SideEffectJournalError):
 
 class InvalidTransitionError(SideEffectJournalError):
     """Raised on an invalid state transition in the side-effect journal."""
-
-
-class _ClosingSQLiteConnection(sqlite3.Connection):
-    """SQLite connection that deterministically closes on context-manager exit."""
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: Any,
-    ) -> bool | None:
-        try:
-            return super().__exit__(exc_type, exc_value, traceback)
-        finally:
-            self.close()
 
 
 def _utc_now_iso() -> str:
@@ -334,22 +320,31 @@ class SideEffectJournal:
 
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SideEffectJournalError(f"Journal unavailable; refusing execution: {exc}") from exc
         self._lock = threading.RLock()
         self._probes: dict[str, ProbeFn] = {}
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
-            self.db_path,
-            timeout=30.0,
-            isolation_level=None,
-            factory=_ClosingSQLiteConnection,
-        )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA synchronous=FULL")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Refuse on storage errors, including connect, BEGIN, INSERT and COMMIT.
+
+        A failure after dispatch leaves the action in flight for reconciliation;
+        it must never be reported as a successful or safely retryable execution.
+        """
+        try:
+            with closing(sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA synchronous=FULL")
+                yield conn
+        except (OSError, sqlite3.Error) as exc:
+            raise SideEffectJournalError(
+                f"Journal storage failure at {self.db_path}; refusing execution: {exc}"
+            ) from exc
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -569,7 +564,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return entry
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def mark_dispatched(
@@ -621,7 +618,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return entry
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def confirm(
@@ -690,7 +689,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return CallbackResult(entry=entry, deduplicated=False, conflict=False)
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def fail(
@@ -759,7 +760,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return CallbackResult(entry=entry, deduplicated=False, conflict=False)
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def mark_uncertain(
@@ -807,7 +810,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return entry
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def _append_reconciled(
@@ -859,7 +864,9 @@ class SideEffectJournal:
                 conn.execute("COMMIT")
                 return entry
             except Exception:
-                conn.execute("ROLLBACK")
+                # Disk-full may already have rolled back; preserve the primary error.
+                with suppress(OSError, sqlite3.Error):
+                    conn.execute("ROLLBACK")
                 raise
 
     def resolve_uncertain(
@@ -1072,6 +1079,8 @@ class SideEffectJournal:
 
                 try:
                     probe_res = probe_fn(uncertain_entry)
+                except SideEffectJournalError:
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "Side-effect probe failed for action_id=%s tool=%s: %s",
