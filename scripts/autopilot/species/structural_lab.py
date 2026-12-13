@@ -50,6 +50,7 @@ CHECKPOINT_FILES = {
     "episodic.db": MEMORY_DIR / "episodic.db",
     "embeddings.faiss": MEMORY_DIR / "embeddings.faiss",
     "id_map.npy": MEMORY_DIR / "id_map.npy",
+    "embedding_model.json": MEMORY_DIR / "embedding_model.json",
     "skills.db": SKILLS_DIR / "skills.db",
     "skill_embeddings.faiss": SKILLS_DIR / "skill_embeddings.faiss",
     "routing_classifier_weights.npz": SKILLS_DIR / "routing_classifier_weights.npz",
@@ -180,6 +181,40 @@ class StructuralLab:
         if not checkpoint_path.exists():
             return {"status": "error", "error": f"Checkpoint not found: {checkpoint_path}"}
 
+        episodic_files = ("episodic.db", "embeddings.faiss", "id_map.npy")
+        live_marker = CHECKPOINT_FILES.get("embedding_model.json")
+        cp_marker = checkpoint_path / "embedding_model.json"
+        if live_marker and live_marker.exists() and (
+            cp_marker.exists() or any((checkpoint_path / name).exists() for name in episodic_files)
+        ):
+            def read_dim(path: Path) -> int:
+                data = json.loads(path.read_text())
+                dim = data.get("dim", data.get("embedding_dim"))
+                if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                    raise ValueError(f"Invalid embedding dimension in {path}")
+                return dim
+
+            try:
+                live_dim = read_dim(live_marker)
+                if cp_marker.exists():
+                    cp_dim = read_dim(cp_marker)
+                else:
+                    cp_dim = None
+                    cp_faiss = checkpoint_path / "embeddings.faiss"
+                    if cp_faiss.exists():
+                        try:
+                            import faiss
+
+                            cp_dim = faiss.read_index(str(cp_faiss)).d
+                        except Exception:
+                            log.warning("Could not read checkpoint FAISS dimension", exc_info=True)
+                    if cp_dim is None:
+                        cp_dim = 1024  # Legacy checkpoints used BGE at 1024 dimensions.
+                if live_dim != cp_dim:
+                    return {"status": "error", "error": f"Embedding dimension mismatch: live {live_dim}, checkpoint {cp_dim}"}
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                return {"status": "error", "error": f"Cannot verify embedding dimension: {exc}"}
+
         restored = []
         for name, dst in CHECKPOINT_FILES.items():
             src = checkpoint_path / name
@@ -213,13 +248,24 @@ class StructuralLab:
             restored.append(f"{AP22_MEMORY.name}:cleared")
 
         strategy_src = checkpoint_path / STRATEGY_STORE_CHECKPOINT
-        if STRATEGY_STORE_DIR.exists():
+        if STRATEGY_STORE_DIR.is_symlink():
+            target = STRATEGY_STORE_DIR.resolve()
+            target.mkdir(parents=True, exist_ok=True)
+            for entry in target.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            if strategy_src.exists():
+                shutil.copytree(strategy_src, target, dirs_exist_ok=True)
+        elif STRATEGY_STORE_DIR.exists():
             if STRATEGY_STORE_DIR.is_dir():
                 shutil.rmtree(STRATEGY_STORE_DIR)
             else:
                 STRATEGY_STORE_DIR.unlink()
-        if strategy_src.exists():
+        if strategy_src.exists() and not STRATEGY_STORE_DIR.is_symlink():
             shutil.copytree(strategy_src, STRATEGY_STORE_DIR)
+        if strategy_src.exists():
             restored.append(f"{STRATEGY_STORE_CHECKPOINT}/")
         else:
             restored.append(f"{STRATEGY_STORE_CHECKPOINT}/:cleared")
