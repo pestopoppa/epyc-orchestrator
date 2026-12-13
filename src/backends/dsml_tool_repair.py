@@ -1,0 +1,109 @@
+"""Recover tool_calls mangled by llama-server's DSML parser (fullwidth bar ｜)."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from typing import Any
+
+_MARK = ("DSML", "UNK_BYTE_0xefbd9c")
+# Any DSML tag-ish noise: "[UNK_BYTE_0xefbd9c｜DSML｜]", "｜DSML｜", "DSML"
+_NOISE = r"(?:\[UNK_BYTE_0xefbd9c｜DSML｜\]|｜DSML｜|\|DSML\|)"
+_SEP = rf"(?:{_NOISE}|DSML)*"
+_CLOSE_CALLS = re.compile(rf"</{_SEP}\s*calls\s*>")
+_CLOSE_INVOKE = re.compile(rf"</{_SEP}\s*invoke\s*>")
+_INVOKE = re.compile(rf"<{_SEP}\s*invoke\s+name=\\*\"([^\"\\]+)\\*\"\s*>")
+_PARAM = re.compile(
+    rf"<{_SEP}\s*parameter\s+name=\\*\"([^\"\\]+)\\*\"(?:\s+string=\\*\"(true|false)\\*\")?\s*>"
+    rf"(.*?)</{_SEP}\s*parameter\s*>",
+    re.S,
+)
+_FIRST = re.compile(r'^\s*\{\s*"([^"]+)"\s*:\s*(.*?)\s*</', re.S)
+
+
+def _bad(args: Any) -> bool:
+    if not isinstance(args, str):
+        return False
+    try:
+        return not isinstance(json.loads(args), dict)
+    except ValueError:
+        return True
+
+
+def _has_mark(args: str) -> bool:
+    return any(m in args for m in _MARK)
+
+
+def _val(v: str, is_str: str | None) -> Any:
+    v = v.strip("\n") if is_str != "true" else v
+    if is_str != "true":
+        try:
+            return json.loads(v)
+        except ValueError:
+            pass
+    return v
+
+
+def _params(block: str) -> dict[str, Any]:
+    return {m.group(1): _val(m.group(3), m.group(2)) for m in _PARAM.finditer(block)}
+
+
+def _repair_one(tc: dict[str, Any]) -> list[dict[str, Any]]:
+    fn = tc.get("function") or {}
+    name, raw = fn.get("name"), fn.get("arguments") or ""
+    m = _CLOSE_CALLS.search(raw)
+    if m:
+        raw = raw[: m.start()]
+    # first invoke: everything before first </invoke>
+    ci = _CLOSE_INVOKE.search(raw)
+    first, rest = (raw[: ci.start()], raw[ci.end():]) if ci else (raw, "")
+    args: dict[str, Any] = {}
+    fm = _FIRST.match(first)
+    if fm:
+        k, v = fm.group(1), fm.group(2)
+        if v.startswith('"'):
+            v = v[1:]
+            args[k] = v
+        else:
+            args[k] = _val(v, None)
+    args.update(_params(first))
+    out = [{"id": tc.get("id") or uuid.uuid4().hex, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)}}]
+    # parallel invokes
+    invs = list(_INVOKE.finditer(rest))
+    for i, im in enumerate(invs):
+        end = invs[i + 1].start() if i + 1 < len(invs) else len(rest)
+        blk = rest[im.end():end]
+        ce = _CLOSE_INVOKE.search(blk)
+        if ce:
+            blk = blk[: ce.start()]
+        out.append({"id": uuid.uuid4().hex, "type": "function",
+                    "function": {"name": im.group(1), "arguments": json.dumps(_params(blk))}})
+    return out
+
+
+def repair_dsml_tool_calls(tool_calls: list[dict]) -> list[dict]:
+    """Repair malformed DSML tool_calls; returns input unchanged if all are clean."""
+    if not any(
+        isinstance(tc, dict)
+        and isinstance(tc.get("function"), dict)
+        and _bad(tc["function"].get("arguments"))
+        and _has_mark(tc["function"]["arguments"])
+        for tc in tool_calls
+    ):
+        return tool_calls
+    result: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if isinstance(fn, dict) and _bad(fn.get("arguments")) and _has_mark(fn["arguments"]):
+            cands = _repair_one(tc)
+        else:
+            cands = [tc]
+        for c in cands:
+            key = (c["function"]["name"], c["function"]["arguments"])
+            if key not in seen:
+                seen.add(key)
+                result.append(c)
+    return result

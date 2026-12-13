@@ -1011,6 +1011,9 @@ class LlamaServerBackend(ModelBackend):
                 raw_tool_calls = msg.get("tool_calls") if chat_payload is not None else None
                 if isinstance(raw_tool_calls, list):
                     tool_calls = [tc for tc in raw_tool_calls if isinstance(tc, dict)]
+                    from src.backends.dsml_tool_repair import repair_dsml_tool_calls
+
+                    tool_calls = repair_dsml_tool_calls(tool_calls)
                 reported_finish_reason = choices[0].get("finish_reason")
                 completion_reason = str(reported_finish_reason or "stop")
                 # OpenAI-shape logprobs.content rows carry a top-level

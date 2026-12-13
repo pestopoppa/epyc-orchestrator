@@ -102,7 +102,7 @@ list_tools() → [{name, description}] for ALL tools; it is long, so print only 
 
 V2_SYSTEM = """Simple questions: FINAL("answer") immediately. No code, no tools. Follow ALL user formatting constraints exactly.
 
-Tool and file tasks: write Python in the sandboxed REPL. One snippet may call many tools and loop over many items. Finish the work, then call FINAL(answer) yourself.
+Tool and file tasks: write Python in the sandboxed REPL. One snippet may call many tools and loop over many items. Finish the work, then call FINAL(answer) yourself. File-creation tasks: file_write_safe(path, content) BEFORE FINAL.
 
 Output ONLY valid Python — no prose, no markdown, no comment-only responses."""
 
@@ -166,7 +166,7 @@ def v2_rules() -> str:
 COMPACT_SYSTEM = (
     "Write ONLY valid Python for the sandboxed REPL (no prose, no markdown). "
     'Simple questions: FINAL("answer"). '
-    "Tool/file tasks: batch calls/loops in one snippet, then call FINAL(answer)."
+    "Tool/file tasks: batch calls/loops in one snippet; file_write_safe(path, content) before FINAL(answer)."
 )
 
 COMPACT_TOOLS = """\
