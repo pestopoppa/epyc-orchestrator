@@ -104,6 +104,8 @@ AUTHORITY_ENV: dict[str, str] = {
     "AUTOPILOT_PLANNER_SPEND_BREAKER": "0",
     "AUTOPILOT_PLANNER_HINTS": "1",
     "AUTOPILOT_TOOL_SENTINELS": "1",
+    "EPYC_EMBEDDING_TRUNCATE_DIM": "256",
+    "ORCHESTRATOR_EPD3_CANONICAL_EMBEDDING_TEXT": "1",
     "AUTOPILOT_STEPPING_STONES": "1",
     # Temporary operator policy: Claude weekly tokens are exhausted. The
     # content-hashed roster supplies exactly two Codex planner roles and no

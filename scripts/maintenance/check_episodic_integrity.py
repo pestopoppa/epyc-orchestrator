@@ -227,7 +227,31 @@ def main() -> int:
         # point: it is the publish path, including the `task_description` fallback and
         # the 2000-char cap, so this check cannot silently drift from it again.
         sys.path.insert(0, str(_REPO_ROOT))
-        from orchestration.repl_memory.memory_record import record_from_legacy_context
+        from orchestration.repl_memory.memory_record import (
+            canonical_embedding_text,
+            record_from_legacy_context,
+        )
+
+        # Honour the store embedding marker (M-17 / REPL-EMB-2.2): EG2@256 stores
+        # publish via canonical_embedding_text() (EPD-3), prepend doc_prompt, and
+        # L2-normalise after slicing to marker.dim (256). Legacy unmarked BGE stores
+        # keep the legacy embedding_text() + full-dim path unchanged.
+        marker_path = Path(args.sessions_dir) / "embedding_model.json"
+        marker_doc_prompt = ""
+        marker_dim: int | None = None
+        use_eg2_canonical = False
+        if marker_path.is_file():
+            try:
+                marker_obj = json.loads(marker_path.read_text())
+                if isinstance(marker_obj, dict):
+                    marker_doc_prompt = str(marker_obj.get("doc_prompt") or "")
+                    raw_dim = marker_obj.get("dim")
+                    if isinstance(raw_dim, int) and raw_dim > 0:
+                        marker_dim = raw_dim
+                    use_eg2_canonical = bool(marker_doc_prompt or marker_dim)
+            except Exception:
+                pass
+        target_dim = marker_dim or int(index.d)
 
         sims = []
         try:
@@ -242,12 +266,19 @@ def main() -> int:
                     mem_record = record_from_legacy_context(ctx_obj)
                     if not mem_record.objective.strip():
                         continue
-                    text = mem_record.embedding_text()
+                    if use_eg2_canonical:
+                        text = marker_doc_prompt + canonical_embedding_text(
+                            mem_record.objective, mem_record.task_type
+                        )
+                    else:
+                        text = mem_record.embedding_text()
                     r = client.post(args.embedder_url, json={"content": text}).json()
                     if isinstance(r, list):
                         r = r[0]
                     e = r["embedding"]
                     e = np.asarray(e[0] if isinstance(e[0], list) else e, dtype=np.float32)
+                    if target_dim and e.shape[0] > target_dim:
+                        e = e[:target_dim]
                     n = np.linalg.norm(e)
                     if n:
                         e = e / n
