@@ -89,10 +89,10 @@ def test_authority_env_enforces_sealed_two_codex_zero_claude_roster() -> None:
     assert env["AUTOPILOT_PLANNER_CRITIC_FALLBACK"] == "none"
     assert env["AUTOPILOT_PLANNER_MODE"] == "draft_critique"
     assert env["AUTOPILOT_PLANNER_CRITIQUE_POLICY"] == "always"
-    assert env["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-sol"
-    assert env["AUTOPILOT_CODEX_EFFORT"] == "medium"
-    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-terra"
-    assert env["AUTOPILOT_CODEX_CRITIC_EFFORT"] == "low"
+    assert env["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-terra"
+    assert env["AUTOPILOT_CODEX_EFFORT"] == "low"
+    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-sol"
+    assert env["AUTOPILOT_CODEX_CRITIC_EFFORT"] == "medium"
     assert env["AUTOPILOT_PLANNER_ROSTER_POLICY_ACTIVE"] == "1"
     assert len(env["AUTOPILOT_PLANNER_ROSTER_SHA256"]) == 64
     assert env["AUTOPILOT_PLANNER_SPEND_BREAKER_PRIMARY"] == "local_frontdoor"
@@ -209,8 +209,8 @@ def test_dry_run_prints_authority_payload(monkeypatch, tmp_path, capsys) -> None
     assert payload["env"]["AUTOPILOT_PLANNER_CRITIC"] == "codex_critic"
     assert payload["env"]["AUTOPILOT_PLANNER_MODE"] == "draft_critique"
     assert payload["env"]["AUTOPILOT_PLANNER_CRITIQUE_POLICY"] == "always"
-    assert payload["env"]["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-sol"
-    assert payload["env"]["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-terra"
+    assert payload["env"]["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-terra"
+    assert payload["env"]["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-sol"
     assert len(payload["env"]["AUTOPILOT_PLANNER_ROSTER_SHA256"]) == 64
     assert payload["env"]["AUTOPILOT_PLANNER_ROSTER_PATH"].endswith(
         "codex2_v13p1_20261213.json"

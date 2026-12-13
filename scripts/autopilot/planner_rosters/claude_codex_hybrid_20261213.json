@@ -9,8 +9,8 @@
       "role": "draft"
     },
     {
-      "effort": "low",
-      "model": "gpt-6.1-terra",
+      "effort": "medium",
+      "model": "gpt-6.1-sol",
       "provider": "codex_critic",
       "role": "critic"
     }
@@ -24,5 +24,5 @@
   "expires_when": "manual_unset_or_reset",
   "policy_id": "autopilot-claude-codex-hybrid-20261213",
   "schema": "epyc.autopilot.planner_roster.v1",
-  "self_sha256": "163d64e8dbea005adbe43cdf93a90131d48c3d0810495af6a67a3ae7bc9bb433"
+  "self_sha256": "0697bb794496180e3ef8456ef8d5d14fb0acc2b9ea1a03e515da3a26e5c38f13"
 }

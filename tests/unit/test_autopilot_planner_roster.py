@@ -12,7 +12,7 @@ from scripts.autopilot import planner_roster as roster
 def test_default_roster_is_exactly_two_codex_and_zero_claude() -> None:
     payload, digest, path = roster.load_roster(roster.DEFAULT_ROSTER)
     assert [cell["provider"] for cell in payload["cells"]] == ["codex", "codex_critic"]
-    assert [cell["model"] for cell in payload["cells"]] == ["gpt-6.1-sol", "gpt-6.1-terra"]
+    assert [cell["model"] for cell in payload["cells"]] == ["gpt-6.1-terra", "gpt-6.1-sol"]
     assert payload["constraints"]["claude_planner_count"] == 0
     assert payload["activation_reason"] == "weekly_claude_budget_exhausted"
     assert payload["expires_when"] == "manual_unset_or_reset"
@@ -46,7 +46,7 @@ def test_one_or_three_planners_are_rejected(count: int) -> None:
 
 def test_content_tamper_is_rejected_by_internal_self_hash(tmp_path) -> None:
     payload = json.loads(roster.DEFAULT_ROSTER.read_text(encoding="utf-8"))
-    payload["cells"][1]["effort"] = "medium"
+    payload["cells"][1]["effort"] = "high"
     path = tmp_path / "tampered.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(roster.PlannerRosterError, match="internal self-hash"):
@@ -63,8 +63,8 @@ def test_active_environment_is_bound_to_roster_sha_and_exact_roles(tmp_path) -> 
     assert env["AUTOPILOT_PLANNER_CRITIC_FALLBACK"] == "none"
     assert env["AUTOPILOT_PLANNER_MODE"] == "draft_critique"
     assert env["AUTOPILOT_PLANNER_CRITIQUE_POLICY"] == "always"
-    assert env["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-sol"
-    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-terra"
+    assert env["AUTOPILOT_CODEX_MODEL"] == "gpt-6.1-terra"
+    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-sol"
 
     drifted = copy.deepcopy(env)
     drifted["AUTOPILOT_PLANNER_CRITIC"] = "claude"
@@ -97,7 +97,7 @@ def test_hybrid_roster_binds_and_allows_only_declared_providers() -> None:
     roster.validate_active_environment(env)
     assert env["AUTOPILOT_CLAUDE_MODEL"] == "sonnet"
     assert env["AUTOPILOT_CLAUDE_EFFORT"] == "low"
-    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-terra"
+    assert env["AUTOPILOT_CODEX_CRITIC_MODEL"] == "gpt-6.1-sol"
     assert roster.provider_allowed("claude", env)
     assert not roster.provider_allowed("codex", env)
 
