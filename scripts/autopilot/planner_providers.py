@@ -149,9 +149,7 @@ def _emit_codex_review_decision(result: "PlannerProviderResult") -> None:
     CODEX_REVIEW_DECISION_STATS.record_failure(reason)
 
 
-def _route_review_decision_to_ledger(
-    obj: dict[str, Any], result: "PlannerProviderResult"
-) -> None:
+def _route_review_decision_to_ledger(obj: dict[str, Any], result: "PlannerProviderResult") -> None:
     """Best-effort seam to a passive review-ledger sink (AP-6).
 
     Import-guarded: the review ledger (src/trace/review_ledger.py, H4) exposes a
@@ -293,14 +291,15 @@ class CodexPlannerProvider:
                 self._binary,
                 "exec",
                 "--json",
+                "--ephemeral",
                 "-s",
                 "read-only",
                 "-",
             ]
             if self._model:
                 cmd[3:3] = ["-m", self._model]
-            if self._effort:
-                cmd[3:3] = ["--config", f'model_reasoning_effort="{self._effort}"']
+            effort = self._effort or ("medium" if role in {"structural", "code_edit"} else "low")
+            cmd[3:3] = ["--config", f'model_reasoning_effort="{effort}"']
             if tap is not None:
                 _tap_write(
                     tap,
@@ -739,9 +738,7 @@ class LocalBriefedPlannerProvider:
             or "ingest_long_context"
         )
         self._draft_role = (
-            draft_role
-            or os.environ.get("AUTOPILOT_LOCAL_BRIEF_PLANNER_DRAFT_ROLE")
-            or "frontdoor"
+            draft_role or os.environ.get("AUTOPILOT_LOCAL_BRIEF_PLANNER_DRAFT_ROLE") or "frontdoor"
         )
         self._brief_max_tokens = (
             int(brief_max_tokens)
@@ -974,10 +971,7 @@ def _local_planner_prompt(prompt: str, *, planner_role: str | None = None) -> st
     if planner_role == "critique":
         if not _env_bool("AUTOPILOT_LOCAL_PLANNER_CRITIQUE_CONTRACT", True):
             return prompt
-        return (
-            f"{_LOCAL_CRITIQUE_OUTPUT_CONTRACT}\n{prompt}\n\n"
-            f"{_LOCAL_CRITIQUE_OUTPUT_CONTRACT}"
-        )
+        return f"{_LOCAL_CRITIQUE_OUTPUT_CONTRACT}\n{prompt}\n\n{_LOCAL_CRITIQUE_OUTPUT_CONTRACT}"
     return prompt
 
 

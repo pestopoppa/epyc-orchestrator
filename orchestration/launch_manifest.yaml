@@ -110,7 +110,9 @@ port_map:
   whisper: 9000            # whisper.cpp STT (transcription service, not llama-server)
   tts: 9002                # qwentts.cpp TTS (registered 2026-08-02, W4)
   ocr_pdf_lighton: 9003    # LightOnOCR-2-1B-bbox F16 llama-server (PDF OCR route, STACKCHG-OCR-LIGHTON-20261117)
-  embedder_gpu: 8099       # BGE-large on the MI210 beside the 27B (STACKCHG-EMBEDPLACE-20261118); 8099 free, 8096-8098 are warm candidates
+  routing_decider_domain: 8197    # Option C CPU decision sidecar: elephant-1 Q8_0 (passive burst-only, 0 MiB VRAM)
+  routing_decider_priority: 8198  # Option C CPU decision sidecar: KnowLine-4B-Gen5.5 Q8_0 (passive burst-only, 0 MiB VRAM)
+  embedder_gpu: 8099       # EG2 (EmbeddingGemma-2 BF16 @256) on the MI210 beside the 27B; was BGE-large beside the 27B (STACKCHG-EMBEDPLACE-20261118); 8099 free, 8096-8098 are warm candidates
 
 # Stack-managed auxiliaries whose startup failure is non-fatal but must remain
 # visible in the read-only status surface even when no state row was created.
@@ -118,6 +120,8 @@ port_map:
 optional_auxiliary_roles:
   - whisper
   - tts
+  - routing_decider_domain
+  - routing_decider_priority
 
 # HOT roles (always started) - NUMA-optimized
 # 2026-05-06: architect_coding removed, ingest_long_context promoted (see registry).
@@ -320,7 +324,7 @@ role_launch_meta:
 models:
   # Embedding model: BGE-large-en-v1.5 (purpose-built for embeddings, 1024 dims)
   # 6 parallel instances provide redundancy and reduce latency via fan-out
-  embedding_model_path: "{models_dir}/bge-large-en-v1.5-f16.gguf"
+  embedding_model_path: "{models_dir}/embeddinggemma-2-BF16.gguf"
 
   # Worker pool models (FIXED paths to existing files)
   # NOTE: worker_coder uses the fast 1.5B worker backend on port 8102.
@@ -362,7 +366,7 @@ models:
 embedding:
   pool_ports: [8090]
   pool_recipe:
-    model_name: BGE-large-en-v1.5 (embeddings)
+    model_name: EmbeddingGemma-2 BF16 (embeddings, 256-d MRL)
     # 2026-09-26 UFH-12 Phase 0 (REPL-EMB-0.1): 512 -> 2048. With -np 4 the
     # per-slot context was 512/4 = 256 tokens, half of BGE-large's 512-token
     # training window, and every launch logged the n_ctx_seq WARN
@@ -371,11 +375,12 @@ embedding:
     # already fit is expected to embed identically (proof P6 in the package
     # checks it); only 257-512-token inputs change, from a server error to an
     # embedding.
-    context_tokens: 2048
+    # EG2 adoption (REPL-EMB-2.9 + EPD-3): 8192 ctx, mean pooling, no FA, -b/-ub 2048.
+    context_tokens: 8192
     threads: 2
     slots: 4
-    pooling: cls
-    flash_attn: true
+    pooling: mean
+    flash_attn: false
     # 2026-09-26 UFH-12 Phase 0: private weights so the per-instance membind
     # below is REAL. Under shared mmap the GGUF's pages sit wherever the first
     # instance (or the page cache) put them and a membind is accepted and
@@ -387,9 +392,9 @@ embedding:
     # embedder_affinity_check verifies them. The v11 stack change sets, for
     # embeddinggemma-2-BF16.gguf: context_tokens 8192, pooling mean, flash_attn false,
     # batch_tokens 2048, ubatch_tokens 2048, embd_normalize 2 (-c 8192 -b 2048 -ub 2048).
-    # batch_tokens: 2048
-    # ubatch_tokens: 2048
-    # embd_normalize: 2
+    batch_tokens: 2048
+    ubatch_tokens: 2048
+    embd_normalize: 2
   # ── 2026-09-26 UFH-12 Phase 0 — DECLARED PLACEMENT (REPL-EMB-0.1) ─────────
   # Until this block existed the pool had NO placement: `no_numa: true` plus an
   # empty spawn prefix, and the canonical OMP env (OMP_PROC_BIND=spread,
@@ -1040,6 +1045,71 @@ aux_services:
     model_label: LightOnOCR-2-1B-bbox F16 + mmproj F16 (CPU -t 24, v10 store)
     log: ocr_pdf_lighton.log
 
+  - name: routing_decider_domain
+    port: 8197
+    # Option C CPU Decision Sidecar: passive burst-only, 0 MiB VRAM, ~13.2 GiB RAM for both
+    # sidecars. No cpuset (same rationale as ocr_pdf_lighton / PACKAGE NO-2: every 24-core
+    # quarter SMT-folds onto an embedder, speech or GPU-host-lane fence; no Node 2+3 overlap
+    # with :8074). Default-affinity path; idle between decisions.
+    optional: true
+    description: elephant-1 decision Q8_0 (CPU -t 16, Option C domain decider)
+    backend: cpu
+    argv: ["llama-server",
+           "--alias", "elephant-1",
+           "-m", "{models_dir}/waseigo/elephant-1-decision-GGUF/elephant-1-decision.Q8_0.gguf",
+           "--host", "127.0.0.1",
+           "--port", "8197",
+           "-ngl", "0",
+           "--device", "none",
+           "-t", "16",
+           "-np", "1",
+           "-c", "4096",
+           "--no-mmap",
+           "--ctx-checkpoints", "0",
+           "--no-webui"]
+    env:
+      HIP_VISIBLE_DEVICES: "-1"
+      GGML_NOHUGEPAGE: "0"
+      LLAMA_QWEN35_EULER_LOOP: "14:18:2:block:0.0:overwrite"
+    cwd: "{project_root}"
+    verify_ggml_linkage: true
+    health_path: /health
+    health_timeout: 120
+    model_label: elephant-1 decision Q8_0 (CPU -t 16, Option C domain decider)
+    log: routing_decider_domain.log
+
+  - name: routing_decider_priority
+    port: 8198
+    # Option C CPU Decision Sidecar: passive burst-only, 0 MiB VRAM, ~13.2 GiB RAM for both
+    # sidecars. No cpuset (same rationale as ocr_pdf_lighton / PACKAGE NO-2: every 24-core
+    # quarter SMT-folds onto an embedder, speech or GPU-host-lane fence; no Node 2+3 overlap
+    # with :8074). Default-affinity path; idle between decisions.
+    optional: true
+    description: KnowLine-4B-Gen5.5 Q8_0 (CPU -t 16, Option C priority decider)
+    backend: cpu
+    argv: ["llama-server",
+           "--alias", "knowline-4b-gen5.5",
+           "-m", "{models_dir}/mradermacher/KnowLine-4B-Gen5.5-GGUF/KnowLine-4B-Gen5.5.Q8_0.gguf",
+           "--host", "127.0.0.1",
+           "--port", "8198",
+           "-ngl", "0",
+           "--device", "none",
+           "-t", "16",
+           "-np", "1",
+           "-c", "4096",
+           "--no-mmap",
+           "--no-webui"]
+    env:
+      HIP_VISIBLE_DEVICES: "-1"
+      GGML_NOHUGEPAGE: "0"
+      LLAMA_QWEN35_EULER_LOOP: "12:16:2:block:0.0:overwrite"
+    cwd: "{project_root}"
+    verify_ggml_linkage: true
+    health_path: /health
+    health_timeout: 120
+    model_label: KnowLine-4B-Gen5.5 Q8_0 (CPU -t 16, Option C priority decider)
+    log: routing_decider_priority.log
+
   - name: embedder_gpu
     port: 8099
     # STACKCHG-EMBEDPLACE-20261118 (option A): the picker/pool embedder on the MI210 beside the
@@ -1053,14 +1123,15 @@ aux_services:
     # cpuset 184-191 = the declared GPU host lane (the probe pinned it there); -t 2 inside it.
     # optional: a down GPU embedder must not fail `start`; the pool fails open to the six CPU servers.
     optional: true
-    description: BGE-large-en-v1.5 f16 embedding server on the MI210 (picker / pool member, v10 GPU store)
+    description: EmbeddingGemma-2 BF16 embedding server on the MI210 (picker / pool member, v10 GPU store)
     backend: gpu
     argv: ["llama-server",
-           "-m", "{models_dir}/bge-large-en-v1.5-f16.gguf",
-           "--embeddings", "--pooling", "cls",
+           "-m", "{models_dir}/embeddinggemma-2-BF16.gguf",
+           "--embeddings", "--pooling", "mean",
+           "--embd-normalize", "2",
            "-np", "4",
-           "-c", "2048", "-b", "2048", "-ub", "2048",
-           "--flash-attn", "on",
+           "-c", "8192", "-b", "2048", "-ub", "2048",
+           "--flash-attn", "off",
            "-ngl", "99", "--device", "ROCm0",
            "-t", "2", "-tb", "2",
            "--host", "127.0.0.1",
@@ -1075,7 +1146,7 @@ aux_services:
     verify_ggml_linkage: true
     health_path: /health
     health_timeout: 120
-    model_label: bge-large-en-v1.5 f16 (MI210 ROCm0 -ngl 99, v10 GPU store)
+    model_label: EmbeddingGemma-2 BF16 (MI210 ROCm0 -ngl 99, v10 GPU store)
     log: embedder_gpu.log
 
   - name: handoff_dashboard

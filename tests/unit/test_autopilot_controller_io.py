@@ -138,13 +138,18 @@ def test_extract_rationale_missing_block_returns_defaults() -> None:
 
 
 def test_extract_rationale_preserves_explicit_vidya_claim_ids() -> None:
-    text = ('```json:autopilot_rationale\n'
-            '{"falsifier":"x","rubric_scores":{},"vidya_claim_ids":["claim-a"]}\n'
-            '```')
+    text = (
+        "```json:autopilot_rationale\n"
+        '{"falsifier":"x","rubric_scores":{},"vidya_claim_ids":["claim-a"]}\n'
+        "```"
+    )
     assert controller_io.extract_rationale(text)["vidya_claim_ids"] == ["claim-a"]
     result = controller_io.extract_rationale_with_repair(
-        text, complete=lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("clean rationale must not be repaired")))
+        text,
+        complete=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("clean rationale must not be repaired")
+        ),
+    )
     assert result.value["vidya_claim_ids"] == ["claim-a"]
 
 
@@ -508,6 +513,10 @@ def test_invoke_controller_pins_planner_model_args(monkeypatch) -> None:
     controller_io.invoke_controller("prompt", timeout=1)
 
     assert captured["cmd"][:3] == ["claude", "-p", "prompt"]
+    assert captured["cmd"][captured["cmd"].index("--effort") + 1] == "low"
+    assert captured["cmd"][captured["cmd"].index("--max-turns") + 1] == "12"
+    assert captured["cmd"][captured["cmd"].index("--setting-sources") + 1] == "user"
+    assert "--no-session-persistence" in captured["cmd"]
     assert "--permission-mode" in captured["cmd"]
     assert captured["cmd"][captured["cmd"].index("--permission-mode") + 1] == "default"
     assert "--safe-mode" in captured["cmd"]
@@ -654,7 +663,9 @@ def test_resolve_role_server_base_url_strips_full_prefix_and_takes_first_instanc
     )
     fake_config = SimpleNamespace(server_urls=fake_server_urls)
     with patch.object(controller_io, "_get_orchestrator_config", lambda: fake_config):
-        assert controller_io._resolve_role_server_base_url("frontdoor") == "http://localhost:8070/v1"
+        assert (
+            controller_io._resolve_role_server_base_url("frontdoor") == "http://localhost:8070/v1"
+        )
 
 
 def test_resolve_role_server_base_url_falls_back_to_default_role():
@@ -721,7 +732,9 @@ def test_extract_action_with_repair_clean_parse_never_calls_completer():
     text = """```json:autopilot_actions
 {"type": "seed_batch", "n_questions": 10}
 ```"""
-    result = controller_io.extract_action_with_repair(text, complete=_never_called_complete, site="t.a1")
+    result = controller_io.extract_action_with_repair(
+        text, complete=_never_called_complete, site="t.a1"
+    )
     assert result.status == "parsed"
     assert result.value == {"type": "seed_batch", "n_questions": 10}
     assert result.repair_calls == 0
@@ -753,7 +766,7 @@ def test_extract_action_with_repair_never_invents_a_tier_the_draft_never_states(
     must reject this instead of dispatching an invented value."""
     text = (
         "The architect's quality has plateaued over the last several trials; "
-        'it is time for another evaluation round. ```json:autopilot_actions\n'
+        "it is time for another evaluation round. ```json:autopilot_actions\n"
         '{"type": "deep_eval", "reason": "architect quality plateaued'
     )  # truncated mid-string, exactly like the live draft; no tier anywhere
 
@@ -775,7 +788,9 @@ def test_extract_action_with_repair_accepts_a_stated_tier():
     def fake_complete(messages, schema):
         return _json.dumps({"type": "deep_eval", "tier": 1})
 
-    result = controller_io.extract_action_with_repair(text, complete=fake_complete, site="t.withtier")
+    result = controller_io.extract_action_with_repair(
+        text, complete=fake_complete, site="t.withtier"
+    )
     assert result.status == "repaired"
     assert result.value == {"type": "deep_eval", "tier": 1}
 
@@ -805,7 +820,7 @@ def test_extract_action_with_repair_transport_failure_is_typed_failed():
 
 
 def test_extract_rationale_with_repair_absent_marker_never_calls_completer():
-    text = "```json:autopilot_actions\n{\"type\": \"seed_batch\"}\n```"
+    text = '```json:autopilot_actions\n{"type": "seed_batch"}\n```'
     result = controller_io.extract_rationale_with_repair(
         text, complete=_never_called_complete, site="t.r1"
     )

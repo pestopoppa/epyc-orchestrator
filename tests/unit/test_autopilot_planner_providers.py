@@ -327,8 +327,9 @@ def test_local_briefed_provider_briefs_then_drafts(monkeypatch, tmp_path) -> Non
     assert brief_provider.calls[0]["role"] == "brief"
     assert brief_provider.calls[0]["timeout"] == 17
     assert brief_provider.calls[0]["cwd"] == tmp_path
-    assert "CRITICAL OUTPUT CONTRACT FOR THIS LOCAL AUTOPILOT BRIEF" in (
-        brief_provider.calls[0]["prompt"]
+    assert (
+        "CRITICAL OUTPUT CONTRACT FOR THIS LOCAL AUTOPILOT BRIEF"
+        in (brief_provider.calls[0]["prompt"])
     )
     assert "FULL CONTROLLER PROMPT" in brief_provider.calls[0]["prompt"]
     assert draft_provider.calls[0]["role"] == "draft"
@@ -662,9 +663,10 @@ def test_local_frontdoor_alias_ignores_ingest_env(monkeypatch) -> None:
     assert payload["x_orchestrator_role"] == "frontdoor"
     assert payload["model"] == "frontdoor"
     assert "\nprompt\n" in payload["messages"][0]["content"]
-    assert "CRITICAL OUTPUT CONTRACT FOR THIS LOCAL AUTOPILOT CRITIQUE" in payload[
-        "messages"
-    ][0]["content"]
+    assert (
+        "CRITICAL OUTPUT CONTRACT FOR THIS LOCAL AUTOPILOT CRITIQUE"
+        in payload["messages"][0]["content"]
+    )
 
 
 def test_local_chat_alias_posts_draft_chat_payload_with_force_role(monkeypatch) -> None:
@@ -761,9 +763,7 @@ def test_local_chat_alias_disabling_force_role_omits_payload_field(monkeypatch) 
 
     monkeypatch.setenv("AUTOPILOT_LOCAL_CHAT_PLANNER_FORCE_ROLE", "off")
     monkeypatch.setattr(planner_providers, "_open_planner_tap", lambda: None)
-    monkeypatch.setattr(
-        planner_providers, "_archive_local_chat_call", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(planner_providers, "_archive_local_chat_call", lambda *args, **kwargs: None)
     monkeypatch.setattr(planner_providers.httpx, "Client", FakeClient)
     monkeypatch.setattr(
         planner_providers.uuid, "uuid4", lambda: type("U", (), {"hex": "0123456789abcdef"})()
@@ -815,9 +815,7 @@ def test_local_chat_alias_posts_critique_payload_without_force_role(monkeypatch)
 
     monkeypatch.setenv("AUTOPILOT_LOCAL_CHAT_PLANNER_FORCE_ROLE", "ingest_long_context")
     monkeypatch.setattr(planner_providers, "_open_planner_tap", lambda: None)
-    monkeypatch.setattr(
-        planner_providers, "_archive_local_chat_call", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(planner_providers, "_archive_local_chat_call", lambda *args, **kwargs: None)
     monkeypatch.setattr(planner_providers.httpx, "Client", FakeClient)
     monkeypatch.setattr(
         planner_providers.uuid, "uuid4", lambda: type("U", (), {"hex": "0123456789abcdef"})()
@@ -937,6 +935,7 @@ def test_codex_provider_uses_current_read_only_cli(monkeypatch, tmp_path) -> Non
         'model_reasoning_effort="high"',
         "-m",
         "test-model",
+        "--ephemeral",
         "-s",
         "read-only",
         "-",
@@ -962,17 +961,15 @@ def test_active_roster_constructs_distinct_codex_model_cells(monkeypatch) -> Non
         monkeypatch.setenv(key, value)
     primary = planner_providers.get_planner_provider("codex")
     critic = planner_providers.get_planner_provider("codex_critic")
-    assert primary._model == "gpt-5.6-sol"
-    assert critic._model == "gpt-5.6-terra"
-    assert primary._effort == critic._effort == "high"
+    assert primary._model == "gpt-6.1-sol"
+    assert critic._model == "gpt-6.1-terra"
+    assert (primary._effort, critic._effort) == ("medium", "low")
 
 
 def test_active_roster_refuses_a_third_codex_alias(monkeypatch) -> None:
     from scripts.autopilot import planner_roster
 
-    for key, value in planner_roster.apply_roster(
-        {}, planner_roster.DEFAULT_ROSTER
-    ).items():
+    for key, value in planner_roster.apply_roster({}, planner_roster.DEFAULT_ROSTER).items():
         monkeypatch.setenv(key, value)
     with pytest.raises(RuntimeError, match="forbidden by the active sealed roster"):
         planner_providers.get_planner_provider("codex_reviewer")
@@ -1017,6 +1014,9 @@ def test_codex_provider_uses_configured_default_model_when_unspecified(
         "codex",
         "exec",
         "--json",
+        "--config",
+        'model_reasoning_effort="low"',
+        "--ephemeral",
         "-s",
         "read-only",
         "-",
@@ -1064,6 +1064,9 @@ def test_codex_critic_alias_uses_codex_with_distinct_provider_name(monkeypatch, 
         "codex",
         "exec",
         "--json",
+        "--config",
+        'model_reasoning_effort="low"',
+        "--ephemeral",
         "-s",
         "read-only",
         "-",

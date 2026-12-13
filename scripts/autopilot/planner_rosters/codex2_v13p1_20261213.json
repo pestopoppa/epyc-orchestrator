@@ -1,0 +1,27 @@
+{
+  "activation_reason": "weekly_claude_budget_exhausted",
+  "cells": [
+    {
+      "effort": "medium",
+      "model": "gpt-6.1-sol",
+      "provider": "codex",
+      "role": "draft"
+    },
+    {
+      "effort": "low",
+      "model": "gpt-6.1-terra",
+      "provider": "codex_critic",
+      "role": "critic"
+    }
+  ],
+  "constraints": {
+    "claude_planner_count": 0,
+    "codex_planner_count": 2,
+    "fail_closed": true,
+    "planner_count": 2
+  },
+  "expires_when": "manual_unset_or_reset",
+  "policy_id": "autopilot-codex2-v13p1-20261213",
+  "schema": "epyc.autopilot.planner_roster.v1",
+  "self_sha256": "2d6e3eeba270e0fea391835b2cc5eec1fb9bccb46b5a4eaf6e6f503e417c8f81"
+}

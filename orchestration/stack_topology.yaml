@@ -43,6 +43,8 @@ realized_shape:
   frontdoor: single GPU_Q1_LANE instance on :8070; worker aliases share this process
   dynamic_gpu1: GPU_Q2_LANE; architect_critic or worker_vision, exclusive tenants
   architect_general: CPU_48T_COOL_NODES23 48T (48-95), cpunodebind=2,3 interleave=2,3 (v13 cutover; sole tenant of Nodes 2+3)
+  routing_decider_domain: Option C passive burst-only CPU sidecar :8197 elephant-1 Q8_0 (-t 16, 0 MiB VRAM, no cpuset)
+  routing_decider_priority: Option C passive burst-only CPU sidecar :8198 KnowLine-4B-Gen5.5 Q8_0 (-t 16, 0 MiB VRAM, no cpuset; both sidecars ~13.2 GiB RAM)
   note: v12 operator-authorized 2026-12-10; no frontdoor CPU half instances
 
 # =============================================================================

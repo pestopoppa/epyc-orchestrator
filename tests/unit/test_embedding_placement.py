@@ -117,7 +117,7 @@ def test_validator_refuses_a_speech_core_sibling() -> None:
 
 def test_pool_command_carries_the_new_context_and_no_mmap() -> None:
     cmd = oss._build_embedding_command(port=8090)
-    assert cmd[cmd.index("-c") + 1] == "2048"
+    assert cmd[cmd.index("-c") + 1] == "8192"
     assert cmd[cmd.index("-np") + 1] == "4"
     assert "--no-mmap" in cmd
 

@@ -3032,6 +3032,16 @@ def start_orchestrator(
     )
     env.setdefault("ORCHESTRATOR_L3_TEXTROW", "1")
     env.setdefault("ORCHESTRATOR_PDF_LIGHTON_CONCURRENCY", "4")  # = ocr_pdf_lighton -np
+    # Option C CPU decision sidecars (passive burst-only aux_services); URLs derived from the
+    # declared aux ports.
+    env.setdefault(
+        "ORCHESTRATOR_TYPED_DECISIONS_DOMAIN_URL",
+        f"http://127.0.0.1:{AUX_SERVICES['routing_decider_domain'].port}",
+    )
+    env.setdefault(
+        "ORCHESTRATOR_TYPED_DECISIONS_PRIORITY_URL",
+        f"http://127.0.0.1:{AUX_SERVICES['routing_decider_priority'].port}",
+    )
 
     # Write the fleet-startup marker BEFORE Popen. uvicorn forks workers
     # AFTER its own startup (each worker imports the app independently),

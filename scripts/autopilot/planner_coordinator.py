@@ -234,15 +234,17 @@ def _menu_add(
     if menu is None or not isinstance(action, dict):
         return
     try:
-        menu.append({
-            "stage": stage,
-            "provider": str(provider or ""),
-            "action_type": str(action.get("type", "")),
-            "action_digest": _proposal_action_digest(action),
-            "action": json.loads(json.dumps(action, default=str)),
-            "usable": not unusable_reason,
-            "unusable_reason": _clip(unusable_reason),
-        })
+        menu.append(
+            {
+                "stage": stage,
+                "provider": str(provider or ""),
+                "action_type": str(action.get("type", "")),
+                "action_digest": _proposal_action_digest(action),
+                "action": json.loads(json.dumps(action, default=str)),
+                "usable": not unusable_reason,
+                "unusable_reason": _clip(unusable_reason),
+            }
+        )
     except Exception:  # noqa: BLE001 - observability must never fail a planning cycle
         log.debug("proposal menu entry skipped", exc_info=True)
 
@@ -262,7 +264,9 @@ def build_proposal_menu(
     if menu is None:
         return None
     try:
-        final_digest = _proposal_action_digest(final_action) if isinstance(final_action, dict) else None
+        final_digest = (
+            _proposal_action_digest(final_action) if isinstance(final_action, dict) else None
+        )
         stage = next((p["stage"] for p in menu if p["action_digest"] == final_digest), None)
         return {
             "schema_version": PROPOSAL_MENU_SCHEMA_VERSION,
@@ -435,7 +439,8 @@ def _attempt_draft(
     provider = ctx.provider_factory(provider_name)
     resume_id = session_id if provider.supports_resume else None
     result = provider.invoke(
-        ctx.prompt,
+        "Do NOT read CLAUDE.md, OPERATING_CONSTRAINTS.md, SESSION_LIFECYCLE.md, or BUS_PROTOCOL.md; return strict JSON only.\n"
+        + ctx.prompt,
         role="draft",
         session_id=resume_id,
         timeout=ctx.timeout,
@@ -690,9 +695,13 @@ def plan_with_providers(
             rationale_repair_calls=rationale_repair_calls,
         )
         decision.proposal_menu = build_proposal_menu(proposal_menu, final_action=None)
-        _archive_decision(decision, planner_state, trial_id=trial_id,
-                          vidya_kvq_context=vidya_kvq_context,
-                          belief_context=belief_context)
+        _archive_decision(
+            decision,
+            planner_state,
+            trial_id=trial_id,
+            vidya_kvq_context=vidya_kvq_context,
+            belief_context=belief_context,
+        )
         return decision
 
     if _should_critique(settings, action, stagnation_signal):
@@ -868,14 +877,25 @@ def plan_with_providers(
         # Only an unsubstituted draft carries its own premises (same rule as `_archive_decision`).
         declared_ids = decision.rationale.get("vidya_claim_ids", [])
         counterfactual = _run_shadow_draft(
-            prompt, belief_context=belief_context,
+            prompt,
+            belief_context=belief_context,
             declared=[c for c in declared_ids if isinstance(c, str)]
-            if isinstance(declared_ids, list) else [],
-            action=decision.action, draft_provider_name=draft_provider_name,
-            provider_factory=provider_factory, timeout=timeout, cwd=cwd)
-    _archive_decision(decision, planner_state, trial_id=trial_id,
-                      vidya_kvq_context=vidya_kvq_context,
-                      belief_context=belief_context, counterfactual=counterfactual)
+            if isinstance(declared_ids, list)
+            else [],
+            action=decision.action,
+            draft_provider_name=draft_provider_name,
+            provider_factory=provider_factory,
+            timeout=timeout,
+            cwd=cwd,
+        )
+    _archive_decision(
+        decision,
+        planner_state,
+        trial_id=trial_id,
+        vidya_kvq_context=vidya_kvq_context,
+        belief_context=belief_context,
+        counterfactual=counterfactual,
+    )
     return decision
 
 
@@ -901,16 +921,22 @@ def _run_shadow_draft(
         if not qualifying:
             return None
         base: dict[str, Any] = {
-            "schema": COUNTERFACTUAL_SCHEMA, "dispatched": False, "provider": draft_provider_name,
+            "schema": COUNTERFACTUAL_SCHEMA,
+            "dispatched": False,
+            "provider": draft_provider_name,
             "qualifying_claim_ids": qualifying,
             "action_knob_families": action_knob_families(action),
-            "chosen_action": action, "counterfactual_action": None,
+            "chosen_action": action,
+            "counterfactual_action": None,
             "reliance_confirmed": None,
         }
         blanked = blank_belief_prompt(prompt, belief_context)
         if blanked is None:
-            return {**base, "status": "unavailable",
-                    "reason": "belief block not found verbatim in the prompt"}
+            return {
+                **base,
+                "status": "unavailable",
+                "reason": "belief block not found verbatim in the prompt",
+            }
         started = time.time()
         bound = max(1, int(min(float(timeout), SHADOW_TIMEOUT_S)))
         provider = provider_factory(draft_provider_name)
@@ -918,21 +944,32 @@ def _run_shadow_draft(
         # prompt hash so a reader can also correlate by hash (providers log sha256(prompt)[:16]).
         base["shadow_prompt_sha256_16"] = hashlib.sha256(blanked.encode()).hexdigest()[:16]
         with planner_archive_tags(shadow=True, purpose=SHADOW_PURPOSE):
-            result = provider.invoke(blanked, role="draft", session_id=None, timeout=bound,
-                                     cwd=cwd)
+            result = provider.invoke(blanked, role="draft", session_id=None, timeout=bound, cwd=cwd)
         base["seconds"] = round(time.time() - started, 3)
         if not result.ok:
-            return {**base, "status": "failed", "reason": _clip(getattr(result, "error", "")
-                                                               or "provider not ok")}
+            return {
+                **base,
+                "status": "failed",
+                "reason": _clip(getattr(result, "error", "") or "provider not ok"),
+            }
         shadow = extract_action(result.text)
         if not isinstance(shadow, dict):
             return {**base, "status": "unparsed", "reason": "no action in shadow draft"}
         differs = shadow_differs(action, shadow)
-        return {**base, "status": "ok", "counterfactual_action": shadow,
-                "reliance_confirmed": differs}
+        return {
+            **base,
+            "status": "ok",
+            "counterfactual_action": shadow,
+            "reliance_confirmed": differs,
+        }
     except Exception as exc:  # noqa: BLE001 -- the shadow must never fail the real turn
-        return {"schema": COUNTERFACTUAL_SCHEMA, "dispatched": False, "status": "error",
-                "reason": f"{type(exc).__name__}: {exc}"[:300], "reliance_confirmed": None}
+        return {
+            "schema": COUNTERFACTUAL_SCHEMA,
+            "dispatched": False,
+            "status": "error",
+            "reason": f"{type(exc).__name__}: {exc}"[:300],
+            "reliance_confirmed": None,
+        }
 
 
 SEED_REVIEW_PROVIDER = "preseeded"
@@ -984,8 +1021,12 @@ def review_preseeded_seed(
     provider_trace: list[dict[str, Any]] = []
     critique: PlannerCritique | None = None
     block_reason = _final_action_block_reason(
-        action, draft_action=action, critique=None, binding=False,
-        allowed_action_types=None, action_feedback_state=action_feedback_state,
+        action,
+        draft_action=action,
+        critique=None,
+        binding=False,
+        allowed_action_types=None,
+        action_feedback_state=action_feedback_state,
     )
     fallback_reason = ""
     if block_reason:
@@ -998,37 +1039,56 @@ def review_preseeded_seed(
                 critic_name = critic_fallback_name
                 critic_fallback_name = ""
             else:
-                critique = PlannerCritique(decision="unavailable", provider=critic_name,
-                                           parse_error="critic circuit open")
+                critique = PlannerCritique(
+                    decision="unavailable", provider=critic_name, parse_error="critic circuit open"
+                )
         if critique is None:
             repair_complete = action_repair_completer()
             critique_prompt = build_critique_prompt(review_context, draft_text, action, rationale)
             result = provider_factory(critic_name).invoke(
-                critique_prompt, role="critique", session_id=None, timeout=timeout, cwd=cwd,
+                critique_prompt,
+                role="critique",
+                session_id=None,
+                timeout=timeout,
+                cwd=cwd,
             )
             if result.ok:
                 critique = extract_critique_with_repair(result.text, complete=repair_complete)
                 critique.provider = result.provider
-                provider_trace.append(_critique_provider_event(
-                    stage="seed_review_primary", result=result, critique=critique))
+                provider_trace.append(
+                    _critique_provider_event(
+                        stage="seed_review_primary", result=result, critique=critique
+                    )
+                )
                 if critique.parse_error:
                     _mark_failure(planner_state, result.provider, settings)
                 else:
                     _mark_success(planner_state, result.provider)
             else:
                 _mark_failure(planner_state, result.provider, settings)
-                provider_trace.append(_critique_provider_event(
-                    stage="seed_review_primary", result=result, critique=None))
-                critique = PlannerCritique(decision="unavailable", raw_text=result.text,
-                                           provider=result.provider,
-                                           parse_error=result.error or "critique failed")
+                provider_trace.append(
+                    _critique_provider_event(
+                        stage="seed_review_primary", result=result, critique=None
+                    )
+                )
+                critique = PlannerCritique(
+                    decision="unavailable",
+                    raw_text=result.text,
+                    provider=result.provider,
+                    parse_error=result.error or "critique failed",
+                )
             if critique.parse_error:
                 fallback = _try_fallback_critic(
-                    provider_factory=provider_factory, fallback_name=critic_fallback_name,
+                    provider_factory=provider_factory,
+                    fallback_name=critic_fallback_name,
                     failed_provider=critique.provider or critic_name,
-                    critique_prompt=critique_prompt, timeout=timeout, cwd=cwd,
-                    planner_state=planner_state, settings=settings,
-                    provider_trace=provider_trace, complete=repair_complete,
+                    critique_prompt=critique_prompt,
+                    timeout=timeout,
+                    cwd=cwd,
+                    planner_state=planner_state,
+                    settings=settings,
+                    provider_trace=provider_trace,
+                    complete=repair_complete,
                 )
                 if fallback is not None:
                     critique = fallback
@@ -1160,6 +1220,7 @@ def build_critique_prompt(
     else:
         selectable_actions_text = ", ".join(sorted({str(item) for item in allowed_action_types}))
     return f"""\
+Do NOT read CLAUDE.md, OPERATING_CONSTRAINTS.md, SESSION_LIFECYCLE.md, or BUS_PROTOCOL.md; return strict JSON only.
 You are the secondary AutoPilot planner reviewer.
 
 Review the draft below. Do not invent an independent competing plan. Your job
@@ -2010,11 +2071,12 @@ def _archive_decision(
     exposed = context.get("claim_ids") if context.get("status") == "available" else []
     exposed = [cid for cid in exposed if isinstance(cid, str)] if isinstance(exposed, list) else []
     declared = decision.rationale.get("vidya_claim_ids", [])
-    declared = [cid for cid in declared if isinstance(cid, str)] if isinstance(declared, list) else []
+    declared = (
+        [cid for cid in declared if isinstance(cid, str)] if isinstance(declared, list) else []
+    )
     # A substituted action cannot inherit its draft's evidence declaration.
     if decision.action is None or (
-        decision.draft_action != decision.action
-        and not (critique and critique.revised_rationale)
+        decision.draft_action != decision.action and not (critique and critique.revised_rationale)
     ):
         declared = []
     relied_on = sorted(set(declared) & set(exposed))
@@ -2036,8 +2098,11 @@ def _archive_decision(
                 "reliance_status": "planner_declared" if relied_on else "not_declared",
             },
             "vidya_loop_beliefs": build_planner_receipt(
-                belief_context, declared, seed_review=seed_review,
-                action=decision.action, counterfactual=counterfactual,
+                belief_context,
+                declared,
+                seed_review=seed_review,
+                action=decision.action,
+                counterfactual=counterfactual,
             ),
             "mode": decision.mode,
             "draft_provider": decision.draft_provider,

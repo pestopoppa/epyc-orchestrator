@@ -216,10 +216,10 @@ def test_oversize_flag_off_is_the_legacy_failure_backoff():
 # ── policy files ─────────────────────────────────────────────────────────────────────────
 
 
-def test_live_policy_is_unchanged_off():
+def test_live_policy_is_eg2_on():
     p = load_policy()
     c = p.client
-    assert (c.embedding_dim, c.truncate_dim, c.oversize_retry_clipped) == (1024, None, False)
+    assert (c.embedding_dim, c.truncate_dim, c.oversize_retry_clipped) == (256, 256, True)
     assert POLICY_PATH.name == "embedding_pool_policy.yaml"
 
 
@@ -232,12 +232,12 @@ def test_eg2_overlay_parses_and_agrees_with_the_live_file_on_every_other_key():
     eg2 = p.as_dict()
     assert live["neighbour_cap"] == eg2["neighbour_cap"]
     differing = {k for k in live["client"] if live["client"][k] != eg2["client"][k]}
-    assert differing == {"embedding_dim", "truncate_dim", "oversize_retry_clipped"}
+    assert differing == set()  # EG2 adopted: live file == overlay
 
 
 def test_policy_rejects_a_truncation_that_disagrees_with_the_expected_dimension():
     doc = yaml.safe_load(POLICY_PATH.read_text())
-    doc["client"]["truncate_dim"] = 256  # embedding_dim stays 1024
+    doc["client"]["truncate_dim"] = 128  # embedding_dim stays 256
     with pytest.raises(ValueError, match="truncate_dim"):
         parse_policy(doc)
     doc["client"]["truncate_dim"] = -1
@@ -458,9 +458,10 @@ def test_embedding_command_flag_off_has_no_new_argv_and_keys_are_emitted_when_se
 
     port = EMBEDDER_PORTS[0]
     live = stack._build_embedding_command(port)
-    for flag in ("-b", "-ub", "--embd-normalize"):
-        assert flag not in live
-    assert not {"batch_tokens", "ubatch_tokens", "embd_normalize"} & set(
+    # EG2 adopted (REPL-EMB-2.9): the live recipe now carries the optional keys.
+    assert live[live.index("-b") + 1] == "2048" and live[live.index("-ub") + 1] == "2048"
+    assert live[live.index("--embd-normalize") + 1] == "2"
+    assert {"batch_tokens", "ubatch_tokens", "embd_normalize"} <= set(
         EMBEDDING_SERVER_RECIPES[port]
     )
     original = EMBEDDING_SERVER_RECIPES[port]

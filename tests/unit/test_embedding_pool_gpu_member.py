@@ -117,7 +117,7 @@ def test_policy_rejects_bad_prefer_device():
 def test_live_manifest_declares_the_gpu_member():
     t = live_topology()
     m = t.embedder(8099)
-    assert m.device == "gpu" and m.slots == 4 and t.model_id == "bge-large-en-v1.5-f16.gguf"
+    assert m.device == "gpu" and m.slots == 4 and t.model_id == "embeddinggemma-2-BF16.gguf"
     assert {e.port for e in t.embedders if e.device == "cpu"} == {8090, 8091, 8092, 8093, 8094, 8095}
 
 
@@ -139,7 +139,7 @@ def _embed_with_gpu_member_absent(prefer: str):
     policy = dataclasses.replace(base, client=dataclasses.replace(base.client, prefer_device=prefer))
     topology = live_topology()
     cpu_ports = {e.port for e in topology.embedders if e.device == "cpu"}
-    servers = FakeEmbeddingServers(cpu_ports, dim=1024)  # bge-large is 1024-d; the policy pins it
+    servers = FakeEmbeddingServers(cpu_ports, dim=256)  # EG2 @256; the policy pins it
     attempts: list[int] = []
 
     async def handler(request):

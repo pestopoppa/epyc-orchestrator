@@ -103,8 +103,13 @@ _CODE_MUTATIONS = {"targeted_fix", "new_file"}
 # AP-LH-DISTILL: optional harness-layer annotation on proposal actions. Mirrors harness_layers.LAYER_VOCABULARY
 # (a unit test asserts equality); it is in action_identity.EPHEMERAL_ACTION_KEYS so it never changes config identity.
 _HARNESS_LAYERS = {
-    "action_realization", "environment_contract", "trajectory_regulation", "procedural_skill",
-    "prompt", "routing", "flag",
+    "action_realization",
+    "environment_contract",
+    "trajectory_regulation",
+    "procedural_skill",
+    "prompt",
+    "routing",
+    "flag",
 }
 _SLOT_SCORERS = {"expected_attention", "knorm"}
 DEEP_EVAL_TIERS = (0, 1, 2, 3)
@@ -287,7 +292,8 @@ import contextlib
 import contextvars
 
 _ARCHIVE_TAGS: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
-    "planner_archive_tags", default={})
+    "planner_archive_tags", default={}
+)
 
 
 @contextlib.contextmanager
@@ -558,6 +564,13 @@ def invoke_controller(
         "--output-format",
         "stream-json",
         "--verbose",  # required by claude CLI for stream-json output
+        "--effort",
+        os.environ.get("AUTOPILOT_CLAUDE_EFFORT", "low"),
+        "--max-turns",
+        os.environ.get("AUTOPILOT_CLAUDE_MAX_TURNS", "12"),
+        "--setting-sources",
+        "user",
+        "--no-session-persistence",
         # This is a JSON controller call, not Claude Code's interactive Plan
         # Mode. Keep the available tool surface explicitly read-only.
         "--permission-mode",
@@ -577,13 +590,17 @@ def invoke_controller(
         "AUTOPILOT_CLAUDE_FALLBACK_MODEL",
         DEFAULT_CLAUDE_FALLBACK_MODEL,
     ).strip()
-    if fallback_model:
+    if fallback_model and os.environ.get(
+        "AUTOPILOT_PLANNER_ROSTER_POLICY_ACTIVE", ""
+    ).lower() not in {"1", "true", "yes", "on"}:
         cmd.extend(["--fallback-model", fallback_model])
     if session_id:
         cmd.extend(["--resume", session_id])
 
     run = _ClaudeRun(prompt=prompt, cmd=cmd, session_id=session_id)
-    header = f"\n{'=' * 72}\n[{datetime.now().isoformat(timespec='seconds')}] PLANNER session start\n"
+    header = (
+        f"\n{'=' * 72}\n[{datetime.now().isoformat(timespec='seconds')}] PLANNER session start\n"
+    )
     if session_id:
         header += f"resume_session: {session_id}\n"
     header += f"prompt_chars: {len(prompt)}\n{'-' * 72}\n"
@@ -1137,7 +1154,9 @@ def extract_action_with_repair(
         # has a `type` const) but somehow doesn't satisfy `_unwrap_action`'s
         # own narrower contract -- treat as a failure rather than dispatch
         # something no other extract_action() caller would accept.
-        return RepairResult(None, "failed", "repaired value missing usable type", site, result.repair_calls)
+        return RepairResult(
+            None, "failed", "repaired value missing usable type", site, result.repair_calls
+        )
     return RepairResult(unwrapped, result.status, result.reason, site, result.repair_calls)
 
 

@@ -13,9 +13,7 @@ SCHEMA = "epyc.autopilot.planner_roster.v1"
 POLICY_ENV = "AUTOPILOT_PLANNER_ROSTER_POLICY_ACTIVE"
 PATH_ENV = "AUTOPILOT_PLANNER_ROSTER_PATH"
 SHA_ENV = "AUTOPILOT_PLANNER_ROSTER_SHA256"
-DEFAULT_ROSTER = (
-    Path(__file__).resolve().parent / "planner_rosters" / "codex2_no_claude_20260813.json"
-)
+DEFAULT_ROSTER = Path(__file__).resolve().parent / "planner_rosters" / "codex2_v13p1_20261213.json"
 ROSTER_ENV_KEYS = frozenset(
     {
         POLICY_ENV,
@@ -26,6 +24,8 @@ ROSTER_ENV_KEYS = frozenset(
         "AUTOPILOT_PLANNER_CRITIC_FALLBACK",
         "AUTOPILOT_PLANNER_MODE",
         "AUTOPILOT_PLANNER_CRITIQUE_POLICY",
+        "AUTOPILOT_CLAUDE_MODEL",
+        "AUTOPILOT_CLAUDE_EFFORT",
         "AUTOPILOT_CODEX_MODEL",
         "AUTOPILOT_CODEX_EFFORT",
         "AUTOPILOT_CODEX_CRITIC_MODEL",
@@ -65,7 +65,7 @@ def load_roster(path: str | Path) -> tuple[dict[str, Any], str, Path]:
 def validate_roster(payload: object) -> None:
     if not isinstance(payload, Mapping):
         raise PlannerRosterError("planner roster must be an object")
-    if set(payload) != {
+    if set(payload) - {"allow_claude"} != {
         "schema",
         "policy_id",
         "activation_reason",
@@ -89,6 +89,8 @@ def validate_roster(payload: object) -> None:
         raise PlannerRosterError("planner roster expiry must require manual unset/reset")
     if payload.get("activation_reason") != "weekly_claude_budget_exhausted":
         raise PlannerRosterError("planner roster activation reason differs")
+    if "allow_claude" in payload and not isinstance(payload["allow_claude"], bool):
+        raise PlannerRosterError("allow_claude must be a boolean")
     cells = payload.get("cells")
     if not isinstance(cells, list) or len(cells) != 2:
         raise PlannerRosterError("weekly-exhaustion roster requires exactly two planners")
@@ -98,52 +100,59 @@ def validate_roster(payload: object) -> None:
             raise PlannerRosterError("planner cell fields differ")
         roles.append(cell.get("role"))
         provider = cell.get("provider")
-        if provider not in {"codex", "codex_critic"} or "claude" in str(provider).lower():
-            raise PlannerRosterError(
-                "weekly-exhaustion roster permits Codex planners only; Claude is forbidden"
-            )
-        if not all(
-            isinstance(cell.get(key), str) and cell[key].strip() for key in ("model", "effort")
-        ):
-            raise PlannerRosterError("planner model and effort identities are required")
+        if provider == "claude" and payload.get("allow_claude") is not True:
+            raise PlannerRosterError("Claude is forbidden without explicit opt-in")
+        models = {
+            "codex": {"gpt-5.6-sol", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6.1-terra"},
+            "codex_critic": {"gpt-5.6-sol", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6.1-terra"},
+            "claude": {"sonnet", "opus", "haiku"},
+        }
+        if provider not in models or cell.get("model") not in models[provider]:
+            raise PlannerRosterError("unknown planner provider or model")
+        if cell.get("effort") not in {"low", "medium", "high", "xhigh"}:
+            raise PlannerRosterError("invalid planner effort")
     if roles != ["draft", "critic"]:
         raise PlannerRosterError("planner roster must contain ordered draft and critic roles")
-    constraints = payload.get("constraints")
-    if constraints != {
+    providers = [cell["provider"] for cell in cells]
+    if len(set(providers)) != 2:
+        raise PlannerRosterError("planner provider aliases must be distinct")
+    codex_count = sum(provider in {"codex", "codex_critic"} for provider in providers)
+    if payload.get("constraints") != {
         "planner_count": 2,
-        "codex_planner_count": 2,
-        "claude_planner_count": 0,
+        "codex_planner_count": codex_count,
+        "claude_planner_count": 2 - codex_count,
         "fail_closed": True,
     }:
-        raise PlannerRosterError("planner roster constraints differ from 2 Codex / 0 Claude")
+        raise PlannerRosterError("planner roster constraints differ from cells")
     if cells[0]["model"] == cells[1]["model"]:
-        raise PlannerRosterError("the two Codex planners must use distinct reviewed models")
-    if [cell["model"] for cell in cells] != ["gpt-5.6-sol", "gpt-5.6-terra"]:
-        raise PlannerRosterError("planner models must be the reviewed Sol/Terra pair")
-    if any(cell["effort"] != "high" for cell in cells):
-        raise PlannerRosterError("both Codex planners must use high effort")
+        raise PlannerRosterError("planners must use distinct reviewed models")
+
+
+def _roster_environment(payload: Mapping[str, Any]) -> dict[str, str]:
+    cells = payload["cells"]
+    result = {
+        "AUTOPILOT_PLANNER_PRIMARY": cells[0]["provider"],
+        "AUTOPILOT_PLANNER_CRITIC": cells[1]["provider"],
+        "AUTOPILOT_PLANNER_CRITIC_FALLBACK": "none",
+        "AUTOPILOT_PLANNER_MODE": "draft_critique",
+        "AUTOPILOT_PLANNER_CRITIQUE_POLICY": "always",
+    }
+    for cell in cells:
+        prefix = {
+            "codex": "AUTOPILOT_CODEX",
+            "codex_critic": "AUTOPILOT_CODEX_CRITIC",
+            "claude": "AUTOPILOT_CLAUDE",
+        }[cell["provider"]]
+        result[f"{prefix}_MODEL"] = cell["model"]
+        result[f"{prefix}_EFFORT"] = cell["effort"]
+    return result
 
 
 def apply_roster(environment: Mapping[str, str], path: str | Path) -> dict[str, str]:
     payload, digest, roster_path = load_roster(path)
-    cells = payload["cells"]
     env = dict(environment)
-    env.update(
-        {
-            POLICY_ENV: "1",
-            PATH_ENV: str(roster_path),
-            SHA_ENV: digest,
-            "AUTOPILOT_PLANNER_PRIMARY": cells[0]["provider"],
-            "AUTOPILOT_PLANNER_CRITIC": cells[1]["provider"],
-            "AUTOPILOT_PLANNER_CRITIC_FALLBACK": "none",
-            "AUTOPILOT_PLANNER_MODE": "draft_critique",
-            "AUTOPILOT_PLANNER_CRITIQUE_POLICY": "always",
-            "AUTOPILOT_CODEX_MODEL": cells[0]["model"],
-            "AUTOPILOT_CODEX_EFFORT": cells[0]["effort"],
-            "AUTOPILOT_CODEX_CRITIC_MODEL": cells[1]["model"],
-            "AUTOPILOT_CODEX_CRITIC_EFFORT": cells[1]["effort"],
-        }
-    )
+    env.update(_roster_environment(payload))
+    env.update({POLICY_ENV: "1", PATH_ENV: str(roster_path), SHA_ENV: digest})
     return env
 
 
@@ -153,18 +162,7 @@ def validate_active_environment(environment: Mapping[str, str]) -> None:
     payload, digest, path = load_roster(environment.get(PATH_ENV, ""))
     if environment.get(SHA_ENV) != digest:
         raise PlannerRosterError("planner roster SHA-256 differs from the launch seal")
-    cells = payload["cells"]
-    expected = {
-        "AUTOPILOT_PLANNER_PRIMARY": cells[0]["provider"],
-        "AUTOPILOT_PLANNER_CRITIC": cells[1]["provider"],
-        "AUTOPILOT_PLANNER_CRITIC_FALLBACK": "none",
-        "AUTOPILOT_PLANNER_MODE": "draft_critique",
-        "AUTOPILOT_PLANNER_CRITIQUE_POLICY": "always",
-        "AUTOPILOT_CODEX_MODEL": cells[0]["model"],
-        "AUTOPILOT_CODEX_EFFORT": cells[0]["effort"],
-        "AUTOPILOT_CODEX_CRITIC_MODEL": cells[1]["model"],
-        "AUTOPILOT_CODEX_CRITIC_EFFORT": cells[1]["effort"],
-    }
+    expected = _roster_environment(payload)
     mismatches = {
         key: (value, environment.get(key))
         for key, value in expected.items()
@@ -183,7 +181,8 @@ def provider_allowed(provider: str, environment: Mapping[str, str]) -> bool:
     # closes environment/file drift between startup attestation and a later
     # planner turn.
     validate_active_environment(environment)
-    return provider.strip().lower() in {"codex", "codex_critic"}
+    payload, _, _ = load_roster(environment[PATH_ENV])
+    return provider.strip().lower() in {cell["provider"] for cell in payload["cells"]}
 
 
 def provider_identity(
