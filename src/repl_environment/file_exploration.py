@@ -517,7 +517,7 @@ class _FileExplorationMixin:
             logger.debug("outline_file failed", exc_info=True)
             return f"[ERROR: {type(e).__name__}: {e}]"
 
-    def _list_dir(self, path: str) -> str:
+    def _list_dir(self, path: str) -> str | list[str]:
         """List contents of a directory.
 
         Args:
@@ -531,9 +531,20 @@ class _FileExplorationMixin:
         import os
 
         # Validate path
+        from src.prompt_builders.codemode_stubs import stubs_enabled
+
+        _stubs = stubs_enabled()
+
+        def _fail(msg: str):
+            if _stubs:
+                from src.repl_environment.codemode_tools import ToolCallError
+
+                raise ToolCallError(msg)
+            return f"[ERROR: {msg}]"
+
         is_valid, error = self._validate_file_path(path)
         if not is_valid:
-            return f"[ERROR: {error}]"
+            return _fail(str(error))
 
         try:
             entries = []
@@ -591,6 +602,9 @@ class _FileExplorationMixin:
             self._exploration_log.add_event("list_dir", {"path": path}, result)
             self._track_research("list_dir", f"path={path}", str(result))
 
+            if _stubs:
+                return [e["name"] for e in entries[:100]]
+
             # Use TOON encoding for token efficiency if enabled
             if self.config.use_toon_encoding:
                 from src.services.toon_encoder import encode_list_dir
@@ -601,11 +615,11 @@ class _FileExplorationMixin:
             return self._maybe_wrap_tool_output(output)
 
         except FileNotFoundError:
-            return f"[ERROR: Directory not found: {path}]"
+            return _fail(f"Directory not found: {path}")
         except NotADirectoryError:
-            return f"[ERROR: Not a directory: {path}]"
+            return _fail(f"Not a directory: {path}")
         except PermissionError:
-            return f"[ERROR: Permission denied: {path}]"
+            return _fail(f"Permission denied: {path}")
         except Exception as e:
             logger.debug("list_dir failed", exc_info=True)
             return f"[ERROR: {type(e).__name__}: {e}]"

@@ -286,6 +286,11 @@ class ToolOutput:
         }
 
 
+_DEFAULT_READONLY_CODE_ROLES = frozenset(
+    {"coder_escalation", "architect_general", "architect_coding", "architect_critic"}
+)
+
+
 class ToolRegistry:
     """Registry of tools available to orchestrator models.
 
@@ -447,6 +452,22 @@ class ToolRegistry:
         roles = data.get("roles", {})
         for role_name, role_config in roles.items():
             perms = role_config.get("tool_permissions", {})
+            if not perms and role_name in _DEFAULT_READONLY_CODE_ROLES:
+                self.set_role_permissions(
+                    role_name,
+                    ToolPermissions(
+                        web_access=False,
+                        allowed_categories=[
+                            ToolCategory.FILE,
+                            ToolCategory.DATA,
+                            ToolCategory.CODE,
+                            ToolCategory.MATH,
+                        ],
+                        # read_file is category SYSTEM (not FILE) in tool_registry.yaml
+                        allowed_tools=["read_file"],
+                        forbidden_tools=["write_file"],
+                    ),
+                )
             if perms:
                 permissions = ToolPermissions(
                     web_access=perms.get("web_access", False),

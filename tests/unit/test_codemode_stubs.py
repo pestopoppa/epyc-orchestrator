@@ -175,3 +175,33 @@ def test_read_file_failure_raises_under_stubs(tmp_path, monkeypatch, payload):
 def test_read_file_unchanged_without_stubs(tmp_path, monkeypatch):
     env, f = _read_file_env(tmp_path, {"success": True, "content": "x"}, monkeypatch, stubs=False)
     assert not isinstance(env._read_session_file(str(f)), str)
+
+
+def test_list_dir_returns_list_of_names_when_stubs_on_and_string_when_off(monkeypatch, tmp_path):
+    from src.repl_environment.codemode_tools import ToolCallError
+    from src.repl_environment.environment import REPLEnvironment
+
+    (tmp_path / "b.txt").write_text("x")
+    (tmp_path / "a.txt").write_text("y")
+    repl = REPLEnvironment(context="t")
+    off = repl._list_dir(str(tmp_path))
+    assert isinstance(off, str) and "<<<TOOL_OUTPUT>>>" in off
+    monkeypatch.setenv(ENV_STUBS, "1")
+    on = repl._list_dir(str(tmp_path))
+    assert on == ["a.txt", "b.txt"]
+    with pytest.raises(ToolCallError):
+        repl._list_dir(str(tmp_path / "missing"))
+
+
+def test_coder_escalation_gets_read_not_write_from_registry():
+    from src.registry.tool_registry import ToolRegistry
+
+    from src.registry.tool_registry import load_from_yaml
+
+    root = Path(__file__).resolve().parents[2]
+    reg = ToolRegistry()
+    load_from_yaml(reg, root / "orchestration" / "tool_registry.yaml")
+    reg.load_permissions_from_registry(Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml")
+    assert reg.can_use_tool("coder_escalation", "read_file")
+    assert reg.can_use_tool("coder_escalation", "deterministic_compute")
+    assert not reg.can_use_tool("coder_escalation", "write_file")
