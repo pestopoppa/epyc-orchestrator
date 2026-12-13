@@ -25,10 +25,10 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     # Wave-2 paths have been dormant for months; keep them declared-off until
     # each has its own observation window.
     "plan_review": False,
-    "architect_delegation": False,
-    # parallel_execution intentionally NOT promoted: features.py validation requires
-    # architect_delegation (declared-off here) and would reject the combination.
-    "parallel_execution": False,
+    # Operator-approved 2026-12-13 (v13.1): promoted together; parallel_execution
+    # validation requires architect_delegation, which requires memrl.
+    "architect_delegation": True,
+    "parallel_execution": True,
     "unified_streaming": False,
     # Weights have been absent since the 2026-05-25 memory reset.
     "routing_classifier": False,

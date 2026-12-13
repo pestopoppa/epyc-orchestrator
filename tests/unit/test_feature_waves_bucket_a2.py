@@ -83,6 +83,9 @@ def test_no_other_default_off_flags_are_enabled():
             # Wave A operator promotions
             "decision_model_prefix_cache",
             "decision_model_pre_routing",
+            # 2026-12-13 operator promotion (v13.1)
+            "architect_delegation",
+            "parallel_execution",
         }
     )
     enabled = {name for name, value in PRODUCTION_FEATURE_WAVE_OVERRIDES.items() if value}
@@ -121,3 +124,15 @@ def test_runtime_flags_drift_is_hermetic(tmp_path, capsys):
     assert compute_drift(spec, live) == []
     assert drift_main(["--strict", "--live", str(live)]) == 0
     assert "No drift:" in capsys.readouterr().out
+
+
+def test_architect_delegation_and_parallel_execution_promoted_cleanly(monkeypatch):
+    """Both flags are production-on together and validate with 0 errors."""
+    assert PRODUCTION_FEATURE_WAVE_OVERRIDES["architect_delegation"] is True
+    assert PRODUCTION_FEATURE_WAVE_OVERRIDES["parallel_execution"] is True
+    monkeypatch.setenv("ORCHESTRATOR_RUNTIME_FLAGS_PATH", "/nonexistent/runtime_flags.json")
+    for k, v in production_feature_env().items():
+        monkeypatch.setenv(k, v)
+    f = get_features(production=True)
+    assert f.memrl and f.architect_delegation and f.parallel_execution
+    assert f.validate() == []
