@@ -346,6 +346,9 @@ def _route_request(
         with routing_stage_timing.timed("memrl_init"):
             ensure_memrl_initialized(state)
 
+    decision_model_telemetry: dict = {}
+    gate_kwargs = ({"decision_model_telemetry": decision_model_telemetry}
+                   if features().decision_model_pre_routing else {})
     # Determine routing using HybridRouter if available, otherwise rules
     with routing_stage_timing.timed("route"):
         routing_decision, routing_strategy, skill_context, skill_ids = select_initial_route(
@@ -355,6 +358,7 @@ def _route_request(
             use_mock,
             heuristic_priors,
             _classify_and_route,
+            **gate_kwargs,
         )
     xmas_meta = None
     try:
@@ -493,6 +497,7 @@ def _route_request(
         _estimated_cost,
         _assigned_role,
         xmas_meta,
+        **gate_kwargs,
     )
 
     # Compute role-specific timeout

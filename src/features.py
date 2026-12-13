@@ -417,6 +417,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     #   - KnowLine-4B-Gen5.5 (Q8_0, 4.3 GiB, causal --header, LLAMA_QWEN35_EULER_LOOP=12:16:2:block:0.0:overwrite)
     #     -> priority / triage / ood / fast_gate
     # Default OFF in test and prod; off = 100% existing typed_decisions behavior preserved.
+    FeatureSpec("decision_model_prefix_cache", False, False, "DECISION_MODEL_PREFIX_CACHE", "Wave A: prefix-stable Option C catalogues with pinned cached slots"),
+    FeatureSpec("decision_model_pre_routing", False, False, "DECISION_MODEL_PRE_ROUTING", "Wave A: bounded KnowLine pre-routing complexity and abstention gate"),
     FeatureSpec("typed_decisions_cpu_sidecar", False, False, "TYPED_DECISIONS_CPU_SIDECAR", "TD-19 Option C: route typed-decision question families to the unified CPU Q8_0 #40a latent-loop sidecar pair (elephant-1 14:18:2:block:0.0:overwrite for domain/coherence/tool_selection/routing/prepared_action/tool_args/codemode_tools/credibility_judge; KnowLine-4B-Gen5.5 12:16:2:block:0.0:overwrite causal --header for priority/triage/ood/fast_gate; 0 MiB VRAM, 13.2 GiB host RAM; default off)"),
     # UFH-12 REPL-EMB-1.1/1.4: placement-aware pooled embedding client with the
     # neighbour in-flight cap (src/embedding_pool/). Default OFF in BOTH test and
@@ -1158,6 +1160,8 @@ class Features:
     # (elephant-1 for domain/coherence/tool_selection/routing/prepared_action/tool_args/
     # codemode_tools/credibility_judge; KnowLine-4B-Gen5.5 causal --header for
     # priority/triage/ood/fast_gate). Default OFF in both test and prod.
+    decision_model_prefix_cache: bool = False
+    decision_model_pre_routing: bool = False
     typed_decisions_cpu_sidecar: bool = False
 
     # UFH-12 REPL-EMB-1.1/1.4: pooled embedding client (src/embedding_pool/).

@@ -280,6 +280,8 @@ flags:
   tts_it_respell: baseline
   two_level_condensation: baseline
   typed_decisions: baseline
+  decision_model_prefix_cache: baseline
+  decision_model_pre_routing: baseline
   typed_decisions_cpu_sidecar: baseline
   typed_decisions_shadow: baseline
   typed_decisions_tool_args: baseline

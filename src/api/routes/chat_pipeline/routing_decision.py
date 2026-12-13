@@ -325,6 +325,7 @@ def select_initial_route(
     use_mock: bool,
     heuristic_priors: dict[str, float],
     classify_and_route=_classify_and_route,
+    decision_model_telemetry: dict | None = None,
 ) -> tuple[list, str, str, list[str]]:
     """Select initial route before risk veto and telemetry enrichment."""
     skill_context = ""
@@ -361,6 +362,19 @@ def select_initial_route(
             return [target], "long_context_guard", skill_context, skill_ids
         if effective_chars > 0:
             log.debug("Long-context routing guard: stays on normal routing: %s", detail)
+    if features().decision_model_pre_routing:
+        from src.typed_decisions.predispatch_classifier import run_pre_routing_gate
+
+        gate_meta = run_pre_routing_gate(request.prompt, request.context or "")
+        if decision_model_telemetry is not None:
+            decision_model_telemetry.update(gate_meta)
+        if gate_meta["decision_model_used"]:
+            return (
+                [gate_meta["decision_model_gate"]["role"]],
+                "decision_model_pre_routing",
+                skill_context,
+                skill_ids,
+            )
     # Below this point the request has NO image data and NO forced/explicit
     # role (those returned above). The learned/hybrid router and the rules
     # classifier can still emit a vision-only role for a text prompt, which a
@@ -586,6 +600,7 @@ def routing_meta(
     estimated_cost: float,
     assigned_role: str,
     xmas_meta: dict | None = None,
+    decision_model_telemetry: dict | None = None,
 ) -> dict:
     """Build progress-log routing metadata."""
     meta = {
@@ -603,6 +618,8 @@ def routing_meta(
         "assigned_role": assigned_role,
         "estimated_cost": round(estimated_cost, 6),
     }
+    if decision_model_telemetry is not None:
+        meta.update(decision_model_telemetry)
     if xmas_meta:
         meta["xmas"] = xmas_meta
     if state.llm_primitives and hasattr(state.llm_primitives, "get_stats"):
@@ -747,6 +764,7 @@ def log_routing_start(
     estimated_cost: float,
     assigned_role: str,
     xmas_meta: dict | None = None,
+    decision_model_telemetry: dict | None = None,
 ) -> None:
     """Log routing start to MemRL progress logger when available."""
     if not state.progress_logger:
@@ -773,6 +791,7 @@ def log_routing_start(
             estimated_cost,
             assigned_role,
             xmas_meta,
+            decision_model_telemetry=decision_model_telemetry,
         ),
     )
 

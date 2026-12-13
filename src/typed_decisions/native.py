@@ -524,7 +524,11 @@ def build_header_block(
     question stem before ``STATE:`` so the model reads the state knowing what
     will be asked while keeping the shared prefix cacheable and compact (~1.03x).
     """
-    if isinstance(header_min_questions, bool) or not isinstance(header_min_questions, int) or header_min_questions < 1:
+    if (
+        isinstance(header_min_questions, bool)
+        or not isinstance(header_min_questions, int)
+        or header_min_questions < 1
+    ):
         raise ValueError(f"header_min_questions must be an int >= 1, got {header_min_questions!r}")
     if len(questions) < header_min_questions:
         return ""
@@ -961,9 +965,17 @@ def _score_native_batch(
     # The token-bound questions (not bare ``Question`` objects) are rendered so
     # a re-keyed set shows its ``key = label`` legend; unkeyed sets render
     # byte-identically either way.
+    from src.features import features
+    from src.typed_decisions.sidecar_profiles import get_profile_by_role
+
+    profile = get_profile_by_role(role)
+    prefix_cached = bool(profile and features().decision_model_prefix_cache)
+    if prefix_cached and not isinstance(primitives, PrefixCachedSidecar):
+        primitives = PrefixCachedSidecar(profile.resolved_url(), timeout_s=2.0, observer=primitives)
     prompt = build_native_prompt(
         state,
         native_questions,
+        prefix_stable=prefix_cached or isinstance(primitives, PrefixCachedSidecar),
         header=header,
         header_min_questions=header_min_questions,
         canonicalize_json_state=canonicalize_json_state,
@@ -1646,6 +1658,7 @@ def build_native_prompt(
     state: str | Mapping[str, Any] | Sequence[Any],
     questions: Sequence[Question | _NativeQuestion],
     *,
+    prefix_stable: bool = False,
     header: bool = False,
     header_min_questions: int = 1,
     canonicalize_json_state: bool = False,
@@ -1688,8 +1701,11 @@ def build_native_prompt(
         if hdr:
             lines.append(hdr.rstrip("\n"))
             lines.append("")
-    lines.append(f"STATE:\n{neutralise_control_tokens(state_text)}")  # CT-12.3c: state is untrusted
-    lines.append("")
+    safe_state = neutralise_control_tokens(state_text[:1500] if prefix_stable else state_text)
+    state_block = f"STATE:\n{safe_state[:1500] if prefix_stable else safe_state}"
+    if not prefix_stable:
+        lines.append(state_block)
+        lines.append("")
     lines.append("QUESTION SEQUENCE:")
     for index, item in enumerate(questions, start=1):
         question = _as_question(item)
@@ -1711,6 +1727,8 @@ def build_native_prompt(
             lines.append(f"   Answer (one of: {', '.join(labels)}):")
         else:
             lines.append(f"   Answer with the key (one of: {', '.join(keys)}):")
+    if prefix_stable:
+        lines.extend(["", state_block])
     return "\n".join(lines) + "\n"
 
 
@@ -2766,3 +2784,48 @@ def score_choice_advisory_venn(
         token_logprob=None,
         native_key=None,
     )
+
+
+class PrefixCachedSidecar:
+    """Request-local native HTTP seam with an absolute deadline and sticky KV slot.
+
+    This bypasses the general primitives lane because that lane does not expose
+    cache_prompt/id_slot. No client or inference metadata is shared across calls.
+    """
+
+    def __init__(self, url: str, *, timeout_s: float, observer: Any = None) -> None:
+        self.url = url.rstrip("/")
+        self.deadline = time.monotonic() + timeout_s
+        self.observer = observer
+        self._last_inference_meta: dict[str, Any] = {}
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("decision sidecar deadline")
+        with httpx.Client(timeout=remaining, trust_env=False) as client:
+            response = client.post(self.url + path, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+    def tokenize(self, text: str) -> Sequence[int]:
+        return self._post("/tokenize", {"content": text, "add_special": False})["tokens"]
+
+    def llm_call(self, prompt: str, **kwargs: Any) -> str:
+        kwargs.pop("role", None)
+        n_tokens = kwargs.pop("n_tokens")
+        result = self._post(
+            "/completion",
+            {
+                **kwargs,
+                "prompt": prompt,
+                "n_predict": n_tokens,
+                "cache_prompt": True,
+                "id_slot": 0,
+            },
+        )
+        self._last_inference_meta = result
+        if self.observer is not None:
+            self.observer._last_inference_meta = result
+            self.observer._last_native_layout = self._last_native_layout
+        return result["content"]

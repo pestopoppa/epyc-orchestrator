@@ -711,3 +711,121 @@ def record_predispatch_telemetry(
             logger.debug("Failed logging HS-TD-1 progress telemetry", exc_info=True)
 
     return payload
+
+
+# Wave A uses its own fail-open contract; HS-TD-1 above remains fail-closed.
+_ROUTING_GATE_LOCK = threading.Lock()
+_ROUTING_GATE_QUESTIONS = (
+    Question(
+        id="complexity",
+        kind=QuestionKind.CHOICE,
+        text="What reasoning tier does this request require?",
+        options=("easy", "medium", "hard"),
+        option_descriptions=(
+            "Routine request suitable for frontdoor.",
+            "Coding or multi-step reasoning requiring coder escalation.",
+            "Difficult or ambiguous reasoning requiring architect consultation.",
+        ),
+    ),
+    Question(
+        id="abstention",
+        kind=QuestionKind.CHOICE,
+        text="Is there enough information to confidently select a reasoning tier?",
+        options=("known", "unknown"),
+    ),
+)
+
+
+def run_pre_routing_gate(
+    prompt: str, context: str = "", *, timeout_s: float = 0.6
+) -> dict[str, Any]:
+    """Bound the entire gate (tokenization, inference, optional elephant tie-break).
+
+    One in-flight gate prevents timed-out background work from accumulating or
+    racing the pinned sidecar slot. Every transport/parse/deadline error opens
+    back to the incumbent route. The caller owns feature gating.
+    """
+    import queue
+
+    started = time.monotonic()
+    timeout_s = float(timeout_s)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        timeout_s = 0.6
+    timeout_s = min(timeout_s, 0.6)
+    result_queue: queue.Queue = queue.Queue(maxsize=1)
+    base: dict[str, Any] = {
+        "decision_model_used": False,
+        "decision_model_role": "routing_decider_priority",
+        "decision_model_elapsed_ms": 0.0,
+        "decision_model_fallback_reason": None,
+        "decision_model_gate": None,
+        "decision_model_decisions": 0,
+        "total_orchestration_decisions": 1,
+    }
+    if not _ROUTING_GATE_LOCK.acquire(blocking=False):
+        return {**base, "decision_model_fallback_reason": "busy"}
+
+    def classify() -> None:
+        try:
+            from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
+            from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE
+
+            state = json.dumps({"request": prompt[:1200], "context": context[:200]})[:1500]
+            decisions = []
+            calls = 0
+            for profile in (KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE):
+                remaining = timeout_s - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError("decision gate deadline")
+                client = PrefixCachedSidecar(profile.resolved_url(), timeout_s=remaining)
+                result = run_typed_decisions_native(
+                    client,
+                    state=state,
+                    questions=_ROUTING_GATE_QUESTIONS,
+                    role=profile.role,
+                    tokenize_fn=client.tokenize,
+                )
+                if result.failures:
+                    raise ValueError("native decision failure")
+                values = {d.question_id: d.value for d in result.decisions}
+                if set(values) != {"complexity", "abstention"}:
+                    raise ValueError("incomplete decision catalogue")
+                tier, abstention = values["complexity"], values["abstention"]
+                if tier not in ("easy", "medium", "hard") or abstention not in ("known", "unknown"):
+                    raise ValueError("invalid decision label")
+                calls += 1
+                decisions.append({"role": profile.role, **values})
+                if tier != "hard" and abstention == "known":
+                    break
+            target = {
+                "easy": "frontdoor",
+                "medium": "coder_escalation",
+                "hard": "architect_general",
+            }[tier]
+            if abstention == "unknown":
+                target = "architect_general"
+            result_queue.put(
+                {
+                    **base,
+                    "decision_model_used": True,
+                    "decision_model_decisions": calls,
+                    "total_orchestration_decisions": calls,
+                    "decision_model_gate": {"role": target, "catalogues": decisions},
+                }
+            )
+        except Exception as exc:
+            result_queue.put({**base, "decision_model_fallback_reason": type(exc).__name__})
+        finally:
+            _ROUTING_GATE_LOCK.release()
+
+    try:
+        threading.Thread(target=classify, daemon=True).start()
+    except Exception:
+        _ROUTING_GATE_LOCK.release()
+        return {**base, "decision_model_fallback_reason": "thread_start"}
+    try:
+        result = result_queue.get(timeout=max(0.0, timeout_s - (time.monotonic() - started)))
+    except queue.Empty:
+        result = {**base, "decision_model_fallback_reason": "timeout"}
+    result["decision_model_elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
+    return result

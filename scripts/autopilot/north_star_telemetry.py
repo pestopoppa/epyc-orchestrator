@@ -6,7 +6,13 @@ from dataclasses import asdict, dataclass
 from typing import Any, Mapping
 
 DECISION_MODEL_STRATEGIES = frozenset(
-    {"learned", "embed", "tier2_first_consultation_cascade", "deterministic"}
+    {
+        "learned",
+        "embed",
+        "tier2_first_consultation_cascade",
+        "deterministic",
+        "decision_model_pre_routing",
+    }
 )
 
 
@@ -103,6 +109,22 @@ def compute_north_star_metrics(payload: Mapping[str, Any]) -> NorthStarMetrics:
             if known:
                 total = len(known)
                 dm = sum(1 for x in known if x in DECISION_MODEL_STRATEGIES)
+    # Live routing events carry counts in routing_meta; benchmark rows may wrap
+    # the same metadata in details. Explicit aggregate counts retain precedence.
+    if payload.get("total_orchestration_decisions") is None:
+        live = []
+        for row in [payload, *rows]:
+            details = row.get("details", row)
+            if isinstance(details, Mapping):
+                meta = details.get("routing_meta", details)
+                if (
+                    isinstance(meta, Mapping)
+                    and meta.get("total_orchestration_decisions") is not None
+                ):
+                    live.append(meta)
+        if live:
+            total = sum(int(_num(m.get("total_orchestration_decisions"))) for m in live)
+            dm = sum(int(_num(m.get("decision_model_decisions"))) for m in live)
     net = payload.get("net_rescues_8074")
     if net is not None:
         rescue_num = _num(net)
