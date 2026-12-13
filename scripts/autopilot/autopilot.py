@@ -12609,6 +12609,25 @@ def _run_loop_inner(
             )
         except Exception as exc:  # noqa: BLE001 -- provenance must not fail a trial
             log.warning("belief scope not recorded (%s)", type(exc).__name__)
+        try:  # North-Star telemetry from live eval_details (never fails a trial)
+            from scripts.autopilot.experiment_journal import attach_north_star_telemetry
+            from scripts.autopilot.north_star_telemetry import (
+                NorthStarMetrics,
+                format_north_star_summary,
+            )
+
+            attach_north_star_telemetry(journal_entry, journal_entry.eval_details)
+            log.info(
+                format_north_star_summary(
+                    NorthStarMetrics(
+                        quality_rescue_per_8074_s=journal_entry.quality_rescue_per_8074_s,
+                        tokens_per_solved_task=journal_entry.tokens_per_solved_task,
+                        decision_model_coverage_pct=journal_entry.decision_model_coverage_pct,
+                    )
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("north-star telemetry not attached (%s)", type(exc).__name__)
         journal.record(journal_entry)
         baseline_update = _reconcile_promotion_with_journal(
             gate,

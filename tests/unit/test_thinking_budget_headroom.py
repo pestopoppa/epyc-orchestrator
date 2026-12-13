@@ -156,3 +156,22 @@ def test_off_is_behaviour_identical(role_config, stream):
     assert result.failure_reason == ""  # no stamp (reply is fast, so not empty_generation either)
     assert result.completion_reason == "length"
     assert result.success is True and result.degraded is False
+
+
+def test_clamp_covers_reasoning_budget_tokens_and_specialist_defaults(monkeypatch):
+    from types import SimpleNamespace
+    from src.backends import repl_thinking_budget as m
+
+    monkeypatch.setattr(m, "headroom_enabled", lambda: True)
+    monkeypatch.setattr(m, "answer_floor_tokens", lambda: 256)
+    payload = {"max_tokens": 2048, "reasoning_budget_tokens": 16384}
+    m.clamp_payload_thinking_budget(payload)
+    assert payload["reasoning_budget_tokens"] == 2048 - 256
+
+    payload = {"max_tokens": 2048, "reasoning_budget_tokens": 16384}
+    m.apply_role_thinking_defaults(payload, "coder_escalation", SimpleNamespace())
+    assert payload["reasoning_budget_tokens"] <= 2048 - 512
+
+    payload = {"max_tokens": 1024, "reasoning_budget_tokens": 900}
+    m.apply_role_thinking_defaults(payload, "architect_critic", SimpleNamespace())
+    assert payload["reasoning_budget_tokens"] >= m.DS41F_MIN_THINKING_BUDGET

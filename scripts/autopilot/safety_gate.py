@@ -2170,6 +2170,27 @@ def routing_diversity_leg(routing_distribution: Any, *, observer: Any = None) ->
     return GateLeg()
 
 
+def throughput_speed_for_floor(result: Any) -> float:
+    """Speed the throughput floor is judged on.
+
+    Serial evals (concurrency <= 1) or a missing/non-positive ``aggregate_speed`` keep the
+    per-request ``result.speed`` unchanged. Under fan-out (concurrency > 1) ``speed`` is a
+    per-slot figure divided across slots, so the batch ``aggregate_speed`` is used when larger.
+    """
+    speed = result.speed
+    details = getattr(result, "eval_details", None)
+    src = details if isinstance(details, dict) else {}
+    try:
+        conc = int(src.get("eval_concurrency", getattr(result, "eval_concurrency", 1)) or 1)
+        agg = float(src.get("aggregate_speed", getattr(result, "aggregate_speed", 0.0)) or 0.0)
+    except (TypeError, ValueError):
+        return speed
+    if conc > 1 and math.isfinite(agg) and agg > 0 and agg > speed:
+        log.info("throughput floor: aggregate_speed=%.1f t/s (concurrency=%d)", agg, conc)
+        return agg
+    return speed
+
+
 def throughput_below_floor(speed: float, frontdoor_speed: float, reliability_blocked: bool) -> bool:
     """Whether the throughput leg must look at the host (speed under 80% of the reference)."""
     speed_unmeasured = reliability_blocked and speed <= 0.0
@@ -2480,10 +2501,10 @@ def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
             categories,
         )
     _add(routing_diversity_leg(result.routing_distribution), violations, warnings, categories)
-    below = throughput_below_floor(result.speed, evidence.frontdoor_speed, reliability_blocked)
+    below = throughput_below_floor(throughput_speed_for_floor(result), evidence.frontdoor_speed, reliability_blocked)
     _add(
         throughput_leg(
-            result.speed,
+            throughput_speed_for_floor(result),
             evidence.frontdoor_speed,
             reliability_blocked=reliability_blocked,
             host_throttled=below and evidence.host_throttled,
@@ -3324,7 +3345,7 @@ class SafetyGate:
         host_throttled = False
         host_triggers: list[str] = []
         speed_rebaseline_hold = False
-        if throughput_below_floor(result.speed, self.baseline.frontdoor_speed, reliability_blocked):
+        if throughput_below_floor(throughput_speed_for_floor(result), self.baseline.frontdoor_speed, reliability_blocked):
             try:
                 from scripts.autopilot.host_health import HostHealthState
 
@@ -3341,7 +3362,7 @@ class SafetyGate:
             speed_rebaseline_hold = self.speed_rebaseline_required
         _add(
             throughput_leg(
-                result.speed,
+                throughput_speed_for_floor(result),
                 self.baseline.frontdoor_speed,
                 reliability_blocked=reliability_blocked,
                 host_throttled=host_throttled,

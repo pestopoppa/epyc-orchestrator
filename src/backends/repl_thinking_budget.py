@@ -188,6 +188,7 @@ def request_fields(request: Any, template_kwargs: dict | None) -> dict[str, Any]
 
 # -- AEI-THINK-HEADROOM (flag ``thinking_budget_headroom``, default off) -----------------
 DEFAULT_ANSWER_FLOOR_TOKENS = 256
+_BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget", "thinking_budget_tokens")
 ANSWER_FLOOR_ENV = "ORCHESTRATOR_THINKING_ANSWER_FLOOR_TOKENS"
 
 
@@ -212,23 +213,27 @@ def clamp_payload_thinking_budget(payload: dict[str, Any]) -> None:
     """
     if not headroom_enabled():
         return
-    budget = payload.get("thinking_budget_tokens")
     cap = payload.get("max_tokens")
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
-        return
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         return
-    room = cap - answer_floor_tokens()
-    if room <= 0:
-        import logging
+    floor = answer_floor_tokens()
+    room = cap - floor
+    # llama-server v13.1 reads reasoning_budget_tokens; clamp every budget key, not just the
+    # legacy thinking_budget_tokens (root cause of coder_escalation thinking_exhausted).
+    for key in _BUDGET_KEYS:
+        budget = payload.get(key)
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
+            continue
+        if room <= 0:
+            import logging
 
-        logging.getLogger(__name__).warning(
-            "thinking_budget_headroom: max_tokens=%d leaves no room above the %d-token answer floor; "
-            "thinking budget %d left unclamped", cap, answer_floor_tokens(), budget,
-        )
-        return
-    if budget > room:
-        payload["thinking_budget_tokens"] = room
+            logging.getLogger(__name__).warning(
+                "thinking_budget_headroom: max_tokens=%d leaves no room above the %d-token answer "
+                "floor; %s=%d left unclamped", cap, floor, key, budget,
+            )
+            continue
+        if budget > room:
+            payload[key] = room
 
 
 @contextmanager
@@ -284,7 +289,6 @@ MIN_REASONING_BUDGET = 64
 # measured 12/12 at 1.47x. Tight calls (max_tokens <= 256) keep the budget-0 / thinking-off path.
 DS41F_MIN_THINKING_BUDGET = 160
 DS41F_GUARD_MIN_MAX_TOKENS = 512
-_BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget", "thinking_budget_tokens")
 
 
 def _caller_enable_thinking(request: Any) -> bool | None:
@@ -343,7 +347,17 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
         if ds41f_guard and existing < DS41F_MIN_THINKING_BUDGET and caller is None:
             payload.pop("reasoning_budget", None)
             payload["reasoning_budget_tokens"] = DS41F_MIN_THINKING_BUDGET
-        return  # caller-supplied budgets are governed solely by thinking_budget_headroom
+        if headroom_enabled() and caller is None:
+            # Specialist roles keep guaranteed answer headroom even for inherited/role budgets
+            # (>= cap - max(floor, cap//4)); never below the DS41F floor for architects.
+            bounded = bounded_reasoning_budget(existing, cap, max(answer_floor_tokens(), cap // 4))
+            if ds41f_guard:
+                bounded = max(bounded, DS41F_MIN_THINKING_BUDGET)
+            if bounded < existing:
+                for k in _BUDGET_KEYS:
+                    if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool):
+                        payload[k] = bounded
+        return
     headroom = max(answer_floor_tokens(), cap // 4)
     budget = bounded_reasoning_budget(
         SPECIALIST_ROLE_BUDGET if existing is None else existing, cap, headroom

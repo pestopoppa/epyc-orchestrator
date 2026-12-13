@@ -80,3 +80,23 @@ def test_journal_roundtrip_and_legacy():
         "quality_rescue_per_8074_s", "tokens_per_solved_task", "decision_model_coverage_pct")}
     e3 = JournalEntry.from_row(legacy)
     assert e3.quality_rescue_per_8074_s is None and e3.tokens_per_solved_task is None
+
+
+def test_live_eval_details_shape_populates_north_star():
+    details = {
+        "per_role_elapsed_s": {"architect_general": 400.0, "frontdoor": 50.0},
+        "per_role_tokens": {"architect_general": 9000},
+        "quality": 2.1,
+        "routing_distribution": {"frontdoor": 0.7, "architect": 0.3},
+        "n_questions_completed": 4,
+        "question_results": [
+            {"correct": True, "tokens_generated": 100, "route": "architect_general"},
+            {"correct": True, "tokens_generated": 200, "route": "frontdoor"},
+            {"correct": False, "tokens_generated": 300, "route": "frontdoor"},
+            {"correct": True, "tokens_generated": 400, "route": "architect_general"},
+        ],
+    }
+    e = attach_north_star_telemetry(_entry(), details)
+    assert e.tokens_per_solved_task == 1000 / 3
+    assert e.quality_rescue_per_8074_s == 2 / 400.0
+    assert e.decision_model_coverage_pct is None  # untracked, not 0

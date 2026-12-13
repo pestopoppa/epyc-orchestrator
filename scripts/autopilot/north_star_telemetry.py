@@ -36,7 +36,7 @@ def _num(v: Any, default: float = 0.0) -> float:
 def _wall_8074(payload: Mapping[str, Any]) -> float:
     if payload.get("ds41f_8074_wall_s") is not None:
         return _num(payload["ds41f_8074_wall_s"])
-    for key in ("per_role_cost", "role_timings"):
+    for key in ("per_role_cost", "role_timings", "per_role_elapsed_s"):
         roles = payload.get(key)
         if isinstance(roles, Mapping):
             ent = roles.get("architect_general")
@@ -62,11 +62,33 @@ def _strategy_counts(payload: Mapping[str, Any]) -> tuple[int, int]:
     return dm, total
 
 
+def _question_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    qr = payload.get("question_results")
+    return [r for r in qr if isinstance(r, Mapping)] if isinstance(qr, list) else []
+
+
+def _row_strategy(row: Mapping[str, Any]) -> str | None:
+    det = row.get("details")
+    if isinstance(det, Mapping):
+        for k in ("routing_strategy", "routing_decider", "decision_strategy"):
+            if det.get(k):
+                return str(det[k])
+    return None
+
+
 def compute_north_star_metrics(payload: Mapping[str, Any]) -> NorthStarMetrics:
     payload = payload or {}
+    rows = _question_rows(payload)
     wall = _wall_8074(payload)
-    solved = int(_num(payload.get("solved_tasks")))
+    if payload.get("solved_tasks") is not None:
+        solved = int(_num(payload.get("solved_tasks")))
+    elif rows:
+        solved = sum(1 for r in rows if r.get("correct") is True)
+    else:
+        solved = 0
     tokens = payload.get("total_tokens")
+    if tokens is None and rows:
+        tokens = sum(_num(r.get("tokens_generated")) for r in rows)
     if tokens is None:
         tokens = _num(payload.get("prompt_tokens")) + _num(payload.get("completion_tokens"))
     tokens = int(_num(tokens))
@@ -75,8 +97,22 @@ def compute_north_star_metrics(payload: Mapping[str, Any]) -> NorthStarMetrics:
         dm = int(_num(payload.get("decision_model_decisions")))
     else:
         dm, total = _strategy_counts(payload)
+        if total == 0 and rows:
+            strategies = [_row_strategy(r) for r in rows]
+            known = [x for x in strategies if x]
+            if known:
+                total = len(known)
+                dm = sum(1 for x in known if x in DECISION_MODEL_STRATEGIES)
     net = payload.get("net_rescues_8074")
-    rescue_num = _num(net) if net is not None else float(solved)
+    if net is not None:
+        rescue_num = _num(net)
+    elif rows and wall > 0:
+        rescued = sum(
+            1 for r in rows if r.get("correct") is True and r.get("route") == "architect_general"
+        )
+        rescue_num = float(rescued) if rescued else float(solved)
+    else:
+        rescue_num = float(solved)
     return NorthStarMetrics(
         quality_rescue_per_8074_s=rescue_num / wall if wall > 0 else None,
         solved_per_8074_s=solved / wall if wall > 0 else None,

@@ -66,6 +66,7 @@ import yaml
 
 import eval_tower_trace_feedback
 from safety_gate import EvalResult
+
 try:
     from eval_tower_concurrency import (  # noqa: F401 - re-export
         ConcurrencyDecision,
@@ -282,9 +283,7 @@ def _record_instrument_identity(
         lock_fd = None
         try:
             _INSTRUMENT_LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-            lock_fd = os.open(
-                str(_INSTRUMENT_LEDGER_PATH) + ".lock", os.O_RDWR | os.O_CREAT, 0o644
-            )
+            lock_fd = os.open(str(_INSTRUMENT_LEDGER_PATH) + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except OSError as exc:
             log.warning("Eval instrument ledger flock unavailable (%s); proceeding unlocked", exc)
@@ -326,9 +325,7 @@ def _record_instrument_identity_locked(
     scoring_schedule_changed = bool(entry) and (
         entry.get("scoring_schedule_id") != scoring_schedule_id
     )
-    if entry and (
-        content_changed or mix_changed or execution_changed or scoring_schedule_changed
-    ):
+    if entry and (content_changed or mix_changed or execution_changed or scoring_schedule_changed):
         drift = {
             "changed_content": content_changed,
             "changed_tier_mix": mix_changed,
@@ -1228,6 +1225,62 @@ def _env_int(name: str, default: int) -> int:
     return _core_env_int(name, default)
 
 
+def _filter_unavailable_vision_questions(
+    questions: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove unavailable vision inputs before sampling or accounting."""
+
+    def is_vision(q: Mapping[str, Any]) -> bool:
+        return str(q.get("suite") or "").lower() == "vl" or bool(q.get("image_path"))
+
+    if not any(is_vision(q) for q in questions):
+        return list(questions)
+    from src.config import get_config
+
+    url = str(get_config().server_urls.as_dict().get("worker_vision") or "http://127.0.0.1:8086")
+    url = url.split(",", 1)[0].removeprefix("full:").rstrip("/")
+    live = os.environ.get("AUTOPILOT_EVAL_INCLUDE_COLD_VL") == "1"
+    if not live:
+        try:
+            live = httpx.get(f"{url}/health", timeout=1.0).status_code == 200
+        except httpx.RequestError:
+            live = False
+    kept = []
+    cold_count = 0
+    for q in questions:
+        image = str(q.get("image_path") or "").strip()
+        if image and not Path(image).is_file():
+            log.warning("Excluding vision question with missing image_path: %s", image)
+        elif is_vision(q) and not live:
+            cold_count += 1
+        else:
+            kept.append(q)
+    if cold_count:
+        port = urlsplit(url).port or (443 if urlsplit(url).scheme == "https" else 80)
+        log.info(
+            "excluding %d vl questions because worker_vision (:%s) is cold/unserved",
+            cold_count,
+            port,
+        )
+    return kept
+
+
+def _filter_unavailable_vision_pool(pool: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    rows = []
+    originals = {}
+    for suite, items in pool.items():
+        for q in items:
+            row = {**q, "suite": q.get("suite") or suite}
+            rows.append(row)
+            originals[id(row)] = (suite, q)
+    filtered = _filter_unavailable_vision_questions(rows)
+    result: dict[str, list[dict]] = {suite: [] for suite in pool}
+    for row in filtered:
+        suite, original = originals[id(row)]
+        result[suite].append(original)
+    return result
+
+
 def _stable_question_qid(suite: str, prompt_text: str) -> str:
     """Delegate to the single canonical ``src.autopilot_core.question_identity`` helper (QID-2).
 
@@ -1809,7 +1862,10 @@ def _alfworld_question_results(run: Any) -> list[QuestionResult]:
         if status == "infra_error":
             disposition, error = DISPOSITION_INFRA_FAILED, f"alfworld_infra: {detail}"[:200]
         elif status == "candidate_error":
-            disposition, error = DISPOSITION_TASK_FAILED, f"alfworld_candidate_error: {detail}"[:200]
+            disposition, error = (
+                DISPOSITION_TASK_FAILED,
+                f"alfworld_candidate_error: {detail}"[:200],
+            )
         else:
             disposition, error = DISPOSITION_SCORED, None
         results.append(
@@ -1823,7 +1879,9 @@ def _alfworld_question_results(run: Any) -> list[QuestionResult]:
                 correct=success,
                 error=error,
                 disposition=disposition,
-                infra_reason=detail.split(":", 1)[0] if disposition == DISPOSITION_INFRA_FAILED else "",
+                infra_reason=detail.split(":", 1)[0]
+                if disposition == DISPOSITION_INFRA_FAILED
+                else "",
                 tokens_generated=int(row.get("tokens_completion") or 0),
                 elapsed_s=float(row.get("elapsed_s") or 0.0),
                 route_used=str(run.cfg.force_role or run.cfg.model),
@@ -3910,7 +3968,9 @@ def _arm_outcome_vector_with_duplicates(
     return vector, duplicates
 
 
-def _arm_outcome_vector(outcomes: "Mapping[str, Any] | Sequence[Any]") -> dict[str, QuestionOutcome]:
+def _arm_outcome_vector(
+    outcomes: "Mapping[str, Any] | Sequence[Any]",
+) -> dict[str, QuestionOutcome]:
     """Coerce a ``{qid: correct}`` mapping (or row sequence) into paired_stats QuestionOutcome form.
 
     Accepts bare booleans or objects exposing ``.correct``/``["correct"]`` so an
@@ -4461,7 +4521,9 @@ class EvalTower:
         )
         session_fn = session if callable(session) else getattr(session, "verify", None)
         if not callable(session_fn):
-            raise TypeError("surrogate_verifier must be callable or expose a callable .verify(task)")
+            raise TypeError(
+                "surrogate_verifier must be callable or expose a callable .verify(task)"
+            )
 
         tasks = sv.build_eval_tower_surrogate_tasks(questions, results)
         if not tasks:
@@ -4785,9 +4847,7 @@ class EvalTower:
                 missing_ids.append(qid)
                 continue
             if len(matches) > 1:
-                ambiguous_ids[qid] = sorted(
-                    {str(m.get("suite") or "<no-suite>") for m in matches}
-                )
+                ambiguous_ids[qid] = sorted({str(m.get("suite") or "<no-suite>") for m in matches})
                 continue
             questions.append(matches[0])
 
@@ -4797,8 +4857,7 @@ class EvalTower:
             )
         if ambiguous_ids:
             details = ", ".join(
-                f"{qid!r} in suites {suites}"
-                for qid, suites in sorted(ambiguous_ids.items())[:5]
+                f"{qid!r} in suites {suites}" for qid, suites in sorted(ambiguous_ids.items())[:5]
             )
             raise ValueError(
                 f"{path}: {len(ambiguous_ids)} ambiguous/duplicate core question id(s) "
@@ -4813,9 +4872,7 @@ class EvalTower:
             resolved_qid = _question_result_qid(q)
             seen_core_qids[resolved_qid] = seen_core_qids.get(resolved_qid, 0) + 1
             if seen_core_qids[resolved_qid] == 2:
-                duplicate_core_qids.append(
-                    str(q.get("id") or q.get("qid") or resolved_qid)
-                )
+                duplicate_core_qids.append(str(q.get("id") or q.get("qid") or resolved_qid))
         if duplicate_core_qids:
             raise ValueError(
                 f"{path}: designed core contains {len(duplicate_core_qids)} duplicate "
@@ -5381,9 +5438,11 @@ class EvalTower:
             scoring_config["_completion_tokens"] = outcome.tokens
         if "thinking_off" not in scoring_config and "enable_thinking" not in scoring_config:
             ctk = resp.get("chat_template_kwargs") if isinstance(resp, dict) else None
-            if (isinstance(ctk, dict) and ctk.get("enable_thinking") is False) or bool(
-                resp.get("thinking_off") if isinstance(resp, dict) else False
-            ) or bool(q.get("thinking_off")):
+            if (
+                (isinstance(ctk, dict) and ctk.get("enable_thinking") is False)
+                or bool(resp.get("thinking_off") if isinstance(resp, dict) else False)
+                or bool(q.get("thinking_off"))
+            ):
                 scoring_config["thinking_off"] = True
 
         correct = False
@@ -7242,6 +7301,10 @@ class EvalTower:
                 },
             )
 
+        sentinels = _filter_unavailable_vision_questions(sentinels)
+        if not sentinels:
+            return _unmeasured_result(0, "t0_no_available_questions")
+
         # T0 is a fast pass/fail GATE only — its telemetry is NOT journaled into
         # the trial record (hybrid/progressive eval journals T1/T2). Tool-use
         # sentinels therefore live in T1 AND T2 (the journaled evals), not here,
@@ -7392,6 +7455,7 @@ class EvalTower:
                     },
                     register_identity=not bool(observation),
                 )
+            pool = _filter_unavailable_vision_pool(pool)
             # Declared tier mix + epoch rotation (operator, 2026-08-04). The core_id
             # changes with the sampler because this IS a different instrument: same seed,
             # same n, but a different question set and therefore a different achievable
@@ -7424,7 +7488,9 @@ class EvalTower:
             )
             core_selection = "tier_stratified"
             core_id = f"tier_stratified_{EVAL_TIER_MIX_POLICY}_seed_{seed}_n{n}_rot{rotation}"
-            if bsv2_excluded:  # a partitioned draw is a different instrument, so it gets its own core_id
+            if (
+                bsv2_excluded
+            ):  # a partitioned draw is a different instrument, so it gets its own core_id
                 core_id += "_bsv2part"
 
         audit_questions: list[dict] = []
@@ -7500,6 +7566,9 @@ class EvalTower:
                 raise ValueError("T1 diagnostic requires a request-scoped prompt root")
             questions = [{**q, "_prompt_root": prompt_root} for q in questions]
 
+        questions = _filter_unavailable_vision_questions(questions)
+        if not questions:
+            return _unmeasured_result(1, "t1_no_available_questions")
         with httpx.Client(timeout=self.timeout) as client:
             results = self._eval_batch(questions, client, log_every=10, label="T1")
 
@@ -7523,7 +7592,9 @@ class EvalTower:
             exclusion_reasons["tool_sentinel"] = "tool_secret_minting_not_decision_grade"
         if alfworld_run is not None:
             excluded_partitions.add("alfworld")
-            exclusion_reasons["alfworld"] = "alfworld_slice_small_n_outside_scalar_quality_and_speed"
+            exclusion_reasons["alfworld"] = (
+                "alfworld_slice_small_n_outside_scalar_quality_and_speed"
+            )
         result = self._aggregate_decision_partitions(
             results,
             tier=1,
@@ -7620,7 +7691,9 @@ class EvalTower:
                     "data_sha256": alfworld_run.data_sha,
                     "max_steps": alfworld_run.cfg.max_steps,
                     "episode_wall_s": alfworld_run.cfg.episode_wall_s,
-                    "slice_dataset_content_sha256": dataset_content_sha256(alfworld_run.questions()),
+                    "slice_dataset_content_sha256": dataset_content_sha256(
+                        alfworld_run.questions()
+                    ),
                 }
             }
         if alfworld_note:
@@ -7756,6 +7829,7 @@ class EvalTower:
                 },
             )
 
+        pool = _filter_unavailable_vision_pool(pool)
         resolved_trial_id = self._resolve_trial_id(trial_id)
         requested_n = int(n)
         draw_seed = int(seed)
@@ -7874,6 +7948,9 @@ class EvalTower:
             tool_sentinel_questions, "tool_sentinel"
         )
 
+        questions = _filter_unavailable_vision_questions(questions)
+        if not questions:
+            return _unmeasured_result(2, "t2_no_available_questions")
         with httpx.Client(timeout=self.timeout) as client:
             results = self._eval_batch(questions, client, log_every=50, label="T2")
 
@@ -7971,6 +8048,7 @@ class EvalTower:
             # ETR-2: the pool never loaded, so `quality=0` is a placeholder, not a score.
             return _unmeasured_result(3, "t3_no_question_pool")
 
+        pool = _filter_unavailable_vision_pool(pool)
         requested_n = int(n)
         draw_seed = int(seed)
         questions = _sample_scoreable_eval_questions_for_pool_tier(
@@ -8655,7 +8733,9 @@ class EvalTower:
         """
         import whole_trajectory_capture
 
-        if not (whole_trajectory_capture.flag_on() or os.environ.get(_SERVING_PHASE_LOG_ENV, "").strip()):
+        if not (
+            whole_trajectory_capture.flag_on() or os.environ.get(_SERVING_PHASE_LOG_ENV, "").strip()
+        ):
             return
         trial = self._resolve_trial_id()
         if trial is None:
@@ -8722,7 +8802,9 @@ class EvalTower:
         try:
             return wtc.build_capture(
                 wtc.events_path_for(Path(self.TAP_PATH)),
-                Path(self.REPL_TAP_PATH) if self.REPL_TAP_PATH else Path(self.TAP_PATH).with_name("repl_tap.log"),
+                Path(self.REPL_TAP_PATH)
+                if self.REPL_TAP_PATH
+                else Path(self.TAP_PATH).with_name("repl_tap.log"),
                 entry["ids"],
                 entry["start"],
             )
