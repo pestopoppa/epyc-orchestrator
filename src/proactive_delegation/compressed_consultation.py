@@ -79,6 +79,10 @@ _IDENTIFIER = re.compile(
     r"\b(?:GLIBC_\d+(?:\.\d+)+|[A-Za-z0-9_]+(?:-[A-Za-z0-9_.]+)+)\b"
     r"|(?<=@)[0-9a-fA-F]{7,40}\b"
     r"|(?i:(?<=commit\s)|(?<=sha\s))[0-9a-fA-F]{7,40}\b"
+    r"|\b_[a-z][a-z0-9_]{3,}\b"
+    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+){1,}\b"
+    r"|\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){1,}\b"
+    r"|\b[A-Z][a-z]+[A-Z][A-Za-z0-9]+\b"
 )
 _FAULT = re.compile(
     r"\b(?:error|fail(?:ed|ure)?|eperm|http\s+\d{3}|glibc_\S+|traceback|"
