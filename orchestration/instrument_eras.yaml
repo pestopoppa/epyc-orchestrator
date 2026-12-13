@@ -687,6 +687,32 @@ eras:
       Do NOT reopen DF-interleave/APBDIS/FCLK investigation. Monitor host DIMMA~F vs 85C alarm.
       Quality era cuts are FROZEN until AutoPilot completes a live post-v11 cycle.
 
+  - id: E23-autopilot-relaunch-v13p1-speed
+    from: "2026-12-13T19:37:25Z"
+    scope: autopilot_speed
+    kernel_name: production-consolidated-v13.1
+    binary_version: 11518
+    kernel_commit: "b50185a545b9a21511a828424ae4be5f69121d56"
+    lineup_sha256: 44692e6a5e5faf1ee87c934cc41484f8df6c89b5f08818cc767e4e5d50118685
+    policy_version: "task_rate_4d_v7_physical_cohort_exclusion"
+    execution_instrument_id: "resource_lanes_v10_history_scoped_quiescence"
+    scoring_schedule_id: "model_judge_tail_v4_gpu_lifecycle_quiescence"
+    note: >
+      AutoPilot relaunch boundary (operator 2026-11-09: "by the time we relaunch autopilot, we
+      will need a brand new era setup"). AutoPilot restarts on kernel production-consolidated-v13.1
+      (llama-server version 11518, source b50185a545b9) and on the serving lineup whose
+      compiled sha256 is 44692e6a5e5faf1e... (full value in lineup_sha256). The instrument fields
+      above are carried from E16-autopilot-history-scoped-quiescence-v10-speed unless they differ from it: a relaunch does not change the eval instrument.
+      RECONCILIATION: pre-boundary autopilot_speed rows and the Pareto frontier built
+      from them are demote-to-prior for decisions about the relaunched stack. Do not rescale
+      across this boundary; rebuild the frontier from post-boundary numeric trials only.
+      Era-label by timestamp against this id, never by eval_details.speed_metric_mode.
+      NOT recorded by this row: autopilot_state.json (pareto_epoch_ts, active_instrument_eras,
+      frontier_rerun_required) is advanced by the autopilot-side era-advance path at start;
+      the cpu_bench kernel row belongs to the kernel promotion; quality scores transfer across
+      the kernel boundary only once parity is proven (MEASUREMENT_POLICY), and an eval_quality
+      row is added only if the eval instrument itself changes.
+
 known_dead_instrument_items:
   # Discovered 2026-06-12 (fable5-findings-01-impl-plan §2.0). Until repaired, ALL T1 quality
   # numbers have effective n ~= 35 of 43 and ceiling ~= 2.44/3.0.
