@@ -2100,9 +2100,11 @@ class InferenceMixin:
             _reported_prompt = getattr(result, "prompt_tokens", None)
             scope = self._request_scope()
             with scope.lock:
-                scope.total_tokens_generated += (
-                    _server_count(getattr(result, "output_tokens_reported", None)) or 0
-                )
+                _reported_out = _server_count(getattr(result, "output_tokens_reported", None))
+                if _reported_out is None and getattr(result, "partial", False) is True:
+                    # Caller-interrupted stream: lower-bound streamed-delta count.
+                    _reported_out = _server_count(getattr(result, "tokens_generated", None))
+                scope.total_tokens_generated += _reported_out or 0
                 scope.total_prompt_eval_ms += result.prompt_eval_ms
                 scope.total_generation_ms += result.generation_ms
                 scope.total_http_overhead_ms += result.http_overhead_ms

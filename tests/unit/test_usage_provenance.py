@@ -109,8 +109,44 @@ def test_interrupted_stream_never_estimates_from_chunks(role):
     finally:
         backend.close()
     assert result.output_tokens_reported is None
-    assert result.tokens_generated == 0
+    assert result.output_tokens_source is None
+    # Early-stop: real streamed delta (1 chunk) is a lower bound, never a char estimate.
+    assert result.tokens_generated == 1
     assert result.partial is True
+
+
+def test_early_stop_after_n_chunks_not_flagged_answer_without_generation(role):
+    from src.autopilot_core.measurement_guards import infra_failure_reason as classify_failure
+
+    n = 3
+    body = "".join(
+        f'data: {json.dumps({"choices": [{"delta": {"content": c}}]})}\n\n' for c in ["FI", "NAL(", "x)"]
+    )
+    backend = chat_backend(lambda request: httpx.Response(200, text=body))
+    seen = []
+
+    def stop(t):
+        seen.append(t)
+        if len(seen) == n:
+            raise StopIteration
+
+    try:
+        result = backend._infer_stream_text_chat_completions(
+            role, InferenceRequest(role="worker", prompt="hi", n_tokens=8), stop, time.time(),
+        )
+    finally:
+        backend.close()
+    assert result.output_tokens_reported is None
+    assert result.tokens_generated >= n
+    resp = {"answer": result.output, "tokens_generated": result.tokens_generated}
+    assert classify_failure(resp, require_generation_evidence=True) is None
+
+
+def test_zero_chunk_stub_still_answer_without_generation():
+    from src.autopilot_core.measurement_guards import infra_failure_reason as classify_failure
+
+    resp = {"answer": "stub text", "tokens_generated": 0}
+    assert classify_failure(resp, require_generation_evidence=True) == "answer_without_generation"
 
 
 def test_real_calls_sum_server_counts_preserve_zero_and_ignore_legacy_counter(monkeypatch):

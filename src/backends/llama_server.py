@@ -1320,7 +1320,9 @@ class LlamaServerBackend(ModelBackend):
                         except StopIteration:
                             early_stopped = True
                     if early_stopped:
-                        tokens_generated = 0  # unknown; chunk boundaries are not tokens
+                        # Each SSE delta is >=1 real server-delivered token event; a
+                        # lower bound (NOT reported usage: output_tokens_reported stays None).
+                        tokens_generated = stream_chunks
                         _es_elapsed = (time.perf_counter() - http_start) * 1000
                         timings = {
                             "predicted_ms": _es_elapsed,
@@ -1927,6 +1929,11 @@ class LlamaServerBackend(ModelBackend):
                 prompt_tokens = None
                 output_tokens_reported = None
             tokens_generated = output_tokens_reported or 0
+            if interrupted and output_tokens_reported is None:
+                # Caller early-stop (FINAL(...)): no terminal usage frame, but every
+                # delta was real server decode. Lower-bound count so the answer is not
+                # mistaken for a zero-decode stub. Provenance field stays None.
+                tokens_generated = len(chunks) + len(reasoning_chunks)
             if length_stop_is_context_limit(completion_reason, tokens_generated, payload["max_tokens"]):
                 logger.warning(
                     "chat_completions stream truncated by context limit role=%s "
