@@ -5,7 +5,7 @@
 This repo is part of a multi-repo project:
 - **epyc-root** — governance, hooks, agents, handoffs ([pestopoppa/epyc-root](https://github.com/pestopoppa/epyc-root))
 - **epyc-inference-research** — benchmarks, research, full model registry ([pestopoppa/epyc-inference-research](https://github.com/pestopoppa/epyc-inference-research))
-- **epyc-llama** — custom llama.cpp fork ([pestopoppa/llama.cpp](https://github.com/pestopoppa/llama.cpp)). Its working tree (`/mnt/raid0/llm/llama.cpp`) is the **FROZEN production kernel** (`production-consolidated-v8`) and carries only upstream agent files — never build, edit, or commit there; all kernel work happens in `llama.cpp-experimental` (epyc-root CLAUDE.md § Experimental Kernel Workflow)
+- **epyc-llama** — custom llama.cpp fork ([pestopoppa/llama.cpp](https://github.com/pestopoppa/llama.cpp)). Its working tree (`/mnt/raid0/llm/llama.cpp`) is the **FROZEN production kernel** (live: `production-consolidated-v13@940a961bf`, b11517, promoted 2026-12-12; sealed & queued for cutover: `production-consolidated-v13.1@b50185a54`, b11518, `-DGGML_IQK_FLASH_ATTENTION=ON -DLLAMA_LLGUIDANCE=ON`; both pushed to pestopoppa/llama.cpp) and carries only upstream agent files — never build, edit, or commit there; all kernel work happens in `llama.cpp-experimental` (epyc-root CLAUDE.md § Experimental Kernel Workflow)
 
 Benchmarks, research docs, agent files, and handoffs live in their respective repos — not here.
 
