@@ -130,3 +130,27 @@ def test_specialist_thinking_disabled_untouched():
 def test_bounded_budget_tiny_cap_is_zero():
     assert bounded_reasoning_budget(16384, 100, 256) == 0
     assert bounded_reasoning_budget(16384, 1000, 256) == 744
+
+
+def test_zero_budget_disables_thinking_preserving_ctk():
+    payload = _payload(max_tokens=256, chat_template_kwargs={"foo": 1})
+    req = SimpleNamespace(chat_template_kwargs=None, extra={})
+    apply_role_thinking_defaults(payload, "architect_general", req)
+    assert payload["reasoning_budget_tokens"] == 0
+    assert payload["chat_template_kwargs"] == {"foo": 1, "enable_thinking": False}
+
+
+def test_zero_budget_explicit_caller_thinking_kept():
+    payload = _payload(max_tokens=256, chat_template_kwargs={"enable_thinking": True})
+    req = SimpleNamespace(chat_template_kwargs={"enable_thinking": True}, extra={})
+    apply_role_thinking_defaults(payload, "architect_general", req)
+    assert payload["reasoning_budget_tokens"] == 0
+    assert payload["chat_template_kwargs"]["enable_thinking"] is True
+
+
+def test_nonzero_budget_does_not_force_thinking_off():
+    payload = _payload(max_tokens=512)
+    req = SimpleNamespace(chat_template_kwargs=None, extra={})
+    apply_role_thinking_defaults(payload, "architect_general", req)
+    assert payload["reasoning_budget_tokens"] > 0
+    assert "enable_thinking" not in payload.get("chat_template_kwargs", {})

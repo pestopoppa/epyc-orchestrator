@@ -340,3 +340,8 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
     payload.pop("reasoning_budget", None)
     # llama-server v13.1 (server-common.cpp) reads reasoning_budget_tokens.
     payload["reasoning_budget_tokens"] = budget
+    if budget == 0 and caller is None and ("enable_thinking" not in ctk or headroom_enabled()):
+        # No thinking headroom: disable thinking outright so custom jinja
+        # templates (e.g. DS41F) don't burn max_tokens in reasoning_content.
+        ctk["enable_thinking"] = False
+        payload["chat_template_kwargs"] = ctk
