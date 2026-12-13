@@ -23,6 +23,7 @@ from src.env_parsing import env_float as _env_float
 from src.roles import Role
 from src.registry.stack_priors import (
     DEFAULT_OUTPUT as DEFAULT_STACK_PRIORS,
+    live_stack_gpu_islands,
     live_stack_lock_role_sets,
 )
 
@@ -37,6 +38,38 @@ def _lock_roles_from_stack_priors(
 ) -> tuple[frozenset[str], frozenset[str]] | None:
     """Derive exclusive/shared lock roles from the generated live stack priors."""
     return live_stack_lock_role_sets(stack_priors_path)
+
+
+def _gpu_island_for_role(
+    role: str, stack_priors_path: Path = DEFAULT_STACK_PRIORS
+) -> str | None:
+    """GPU device a role is pinned to (e.g. ``ROCm0``), or None for CPU roles.
+
+    Explicit HEAVY_ROLES/LIGHT_ROLES overrides (tests, operators) disable island
+    routing so legacy global-lock semantics stay intact.
+    """
+    if isinstance(globals().get("HEAVY_ROLES"), frozenset) or isinstance(
+        globals().get("LIGHT_ROLES"), frozenset
+    ):
+        return None
+    try:
+        islands = live_stack_gpu_islands(stack_priors_path)
+    except Exception:
+        return None
+    normalized = str(Role.from_string(role) or role)
+    return islands.get(normalized) or islands.get(role)
+
+
+def _gpu_island_lock_path(device: str) -> Path:
+    safe = "".join(c if c.isalnum() else "_" for c in device.lower())
+    configured = get_config().paths.tmp_dir / f"gpu_island_{safe}.lock"
+    try:
+        configured.parent.mkdir(parents=True, exist_ok=True)
+        return configured
+    except OSError:
+        import tempfile
+
+        return Path(tempfile.gettempdir()) / f"gpu_island_{safe}.lock"
 
 
 def _degraded_lock_roles_from_stack_manifest() -> tuple[frozenset[str], frozenset[str]] | None:
@@ -376,7 +409,8 @@ def inference_lock(
 ):
     """Acquire inference lock for the given role.
 
-    Heavy roles take an exclusive lock; light roles take a shared lock.
+    Heavy CPU roles take an exclusive lock; light roles and pure-GPU island
+    roles take a shared lock (GPU islands on a per-device file).
 
     Args:
         port: llama-server port for this role. When provided, enables
@@ -387,10 +421,17 @@ def inference_lock(
             ``ORCHESTRATOR_MAX_LOCK_HOLD_S`` env var (default 180). Set to
             0 to disable the watchdog.
     """
-    lock_file = _lock_path(role)
-
-    if shared is None:
-        shared = not _is_heavy_role(role)
+    # Pure-GPU islands (-np N slots on one ROCm device) do not contend for CPU
+    # memory bandwidth: take a shared lock on a per-device file that no CPU
+    # role ever locks exclusively, so GPU0 / GPU1 / CPU islands never serialize.
+    gpu_device = _gpu_island_for_role(role) if shared is None else None
+    if gpu_device is not None:
+        lock_file = _gpu_island_lock_path(gpu_device)
+        shared = True
+    else:
+        lock_file = _lock_path(role)
+        if shared is None:
+            shared = not _is_heavy_role(role)
 
     lock_type = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     mode = "shared" if shared else "exclusive"

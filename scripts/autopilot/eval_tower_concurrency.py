@@ -320,13 +320,34 @@ def _live_safe_concurrency(
         _note_degraded(f"live_fleet_import_failed role={role}: {exc!r}")
         return 1
 
-    instances = ((NUMA_CONFIG or {}).get(role) or {}).get("instances") or []
+    numa_role = role
+    instances = ((NUMA_CONFIG or {}).get(numa_role) or {}).get("instances") or []
+    if not instances:
+        # Alias roles (e.g. coder_escalation -> architect_critic :8083,
+        # worker_explore -> frontdoor :8070) share a NUMA_CONFIG host port.
+        try:
+            from src.registry.stack_priors_reader import (
+                live_stack_role_records,
+                stack_prior_serving,
+            )
+
+            alias_rec = live_stack_role_records().get(role)
+            server_role = (
+                str(stack_prior_serving(alias_rec).get("server_role") or "").strip()
+                if alias_rec
+                else ""
+            )
+            if server_role and server_role in (NUMA_CONFIG or {}):
+                numa_role = server_role
+                instances = ((NUMA_CONFIG or {}).get(numa_role) or {}).get("instances") or []
+        except Exception:
+            pass
     if not instances:
         _note_degraded(f"no_configured_instances role={role}")
         return 1
 
     live_regions: list[frozenset[str]] = []
-    live_ports = live_role_ports(NUMA_CONFIG, role)
+    live_ports = live_role_ports(NUMA_CONFIG, numa_role)
     for entry in instances:
         if not entry or len(entry) < 2:
             continue
@@ -342,10 +363,12 @@ def _live_safe_concurrency(
         _note_degraded(f"no_live_instances role={role}")
         return 1
     if len(live_regions) == 1:
-        # Exactly one live instance: the cap is 1 by construction and no NUMA
-        # mode can raise it. Return before mode resolution so single-instance
-        # roles (architect_general, worker_vision, ...) never raise a spurious
-        # "unknown fleet mode" alarm.
+        # Single live instance: for CPU roles the cap is 1 by construction, but
+        # pure-GPU multi-slot lanes (-np N) serve up to N requests concurrently
+        # on that single process without NUMA contention.
+        gpu_slots = _gpu_lane_slots(role)
+        if gpu_slots > 1:
+            return max(1, min(topology_cap, gpu_slots))
         return 1
 
     raw_stack_numa_mode = runtime_mode()
@@ -392,6 +415,28 @@ def _live_safe_concurrency(
     return bounded
 
 
+def _gpu_lane_slots(role: str) -> int:
+    """Parallel slots (``-np N``) of a pure-GPU single-instance lane, else 1.
+
+    Instance-count topology caps a one-instance GPU lane at 1 even though the
+    server decodes ``slots`` requests concurrently on the same device.
+    """
+    try:
+        from src.registry.stack_priors_reader import (
+            live_stack_role_records,
+            stack_prior_gpu_device,
+            stack_prior_serving,
+        )
+
+        record = live_stack_role_records().get(role)
+        if not record or not stack_prior_gpu_device(record):
+            return 1
+        return max(1, int(stack_prior_serving(record).get("slots") or 1))
+    except Exception as exc:
+        _note_degraded(f"gpu_lane_slots_probe_failed role={role}: {exc!r}")
+        return 1
+
+
 def _eval_concurrency(
     roles: Sequence[str] | None = None,
     *,
@@ -418,7 +463,7 @@ def _eval_concurrency(
     caps: list[int] = []
     for role in role_candidates:
         try:
-            topology_cap = max(1, max_safe_concurrency(role))
+            topology_cap = max(1, max_safe_concurrency(role), _gpu_lane_slots(role))
             if not matrix_allows(role):
                 caps.append(1)
                 continue

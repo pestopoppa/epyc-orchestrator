@@ -484,6 +484,8 @@ def test_eval_concurrency_uses_topology_cap_when_matrix_allows(monkeypatch) -> N
     monkeypatch.delenv("AUTOPILOT_EVAL_CONCURRENCY", raising=False)
     monkeypatch.setenv("AUTOPILOT_EVAL_BOTTLENECK_ROLE", "frontdoor")
     monkeypatch.setattr(instance_topology, "max_safe_concurrency", lambda role: 3)
+    import eval_tower_concurrency as _etc
+    monkeypatch.setattr(_etc, "_gpu_lane_slots", lambda role: 1)
     monkeypatch.setattr(
         eval_tower,
         "_same_role_matrix_allows_eval_fanout",
@@ -2631,3 +2633,15 @@ def test_aggregate_emits_rubric_process_means() -> None:
     assert "METRIC rubric_reasoning_trajectory: 0.8000" in lines
     assert "METRIC rubric_tool_calls: 0.6000" in lines
     assert not math.isnan(out.rubric_content_stage)
+
+
+def test_gpu_np4_lane_not_capped_by_instance_count(monkeypatch):
+    """TD-1d.2b: single-instance -np 4 GPU lane gets width 4 when matrix allows."""
+    from scripts.autopilot import eval_tower_concurrency as etc
+
+    monkeypatch.delenv("AUTOPILOT_EVAL_CONCURRENCY", raising=False)
+    monkeypatch.setattr(etc, "_gpu_lane_slots", lambda role: 4 if role == "frontdoor" else 1)
+    monkeypatch.setattr("src.runtime.instance_topology.max_safe_concurrency", lambda role: 1)
+    assert etc._eval_concurrency(["frontdoor"], matrix_allows=lambda r: True, live_safe=lambda r, c: c) == 4
+    assert etc._eval_concurrency(["architect_general"], matrix_allows=lambda r: True, live_safe=lambda r, c: c) == 1
+    assert etc._eval_concurrency(["frontdoor"], matrix_allows=lambda r: False) == 1

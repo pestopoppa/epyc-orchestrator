@@ -361,6 +361,34 @@ def stack_prior_model_mem_gb(record: dict[str, Any]) -> float | None:
     return float(mem_gb)
 
 
+def stack_prior_gpu_device(record: dict[str, Any]) -> str | None:
+    """Return the ROCm/CUDA device (e.g. ``ROCm0``) a role is pinned to, else None.
+
+    Pure-GPU islands declare ``launch.runtime.flags.device``; CPU roles use
+    ``none`` or omit it.
+    """
+    launch = stack_prior_launch(record)
+    runtime = launch.get("runtime")
+    flags = runtime.get("flags") if isinstance(runtime, dict) else None
+    device = flags.get("device") if isinstance(flags, dict) else None
+    if not isinstance(device, str):
+        return None
+    device = device.strip()
+    if device.lower().startswith(("rocm", "cuda", "vulkan", "hip")) and device[-1:].isdigit():
+        return device
+    return None
+
+
+def live_stack_gpu_islands(path: Path = DEFAULT_OUTPUT) -> dict[str, str]:
+    """Map live stack role -> GPU device for roles served purely on a GPU."""
+    islands: dict[str, str] = {}
+    for role, record in live_stack_role_records(path).items():
+        device = stack_prior_gpu_device(record)
+        if device:
+            islands[role] = device
+    return islands
+
+
 def live_stack_lock_role_sets(
     path: Path = DEFAULT_OUTPUT,
 ) -> tuple[frozenset[str], frozenset[str]] | None:
