@@ -589,6 +589,10 @@ class JournalEntry:
     # every earlier row and never back-filled (a regime invented at read time would claim a
     # scope the trial never recorded).
     belief_scope: dict[str, Any] = field(default_factory=dict)
+    # Operator north-star telemetry (optional; None on legacy rows, never back-filled).
+    quality_rescue_per_8074_s: float | None = None
+    tokens_per_solved_task: float | None = None
+    decision_model_coverage_pct: float | None = None
 
     def __post_init__(self) -> None:
         if not self.run_manifest_sha256 and isinstance(self.run_manifest, dict):
@@ -2469,3 +2473,14 @@ class ExperimentJournal:
                     * stats[sp]["higher_tier_quality_rate"],
                 )
         return stats
+
+
+def attach_north_star_telemetry(entry: JournalEntry, telemetry_payload: Any) -> JournalEntry:
+    """Populate the three north-star metrics on ``entry`` in one call (in place)."""
+    from scripts.autopilot.north_star_telemetry import compute_north_star_metrics
+
+    m = compute_north_star_metrics(telemetry_payload or {})
+    entry.quality_rescue_per_8074_s = m.quality_rescue_per_8074_s
+    entry.tokens_per_solved_task = m.tokens_per_solved_task
+    entry.decision_model_coverage_pct = m.decision_model_coverage_pct
+    return entry

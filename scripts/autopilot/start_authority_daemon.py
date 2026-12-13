@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -145,6 +146,74 @@ LOCAL_PLANNER_DEFAULT_ENV: dict[str, str] = {
     "AUTOPILOT_LOCAL_PLANNER_MAX_TOKENS": "2048",
 }
 
+# W-21 opt-in flags. Never defaulted or guessed: inherited from the shell (or
+# --w21 KEY=VALUE) only when explicitly set; blank/unset means "not active".
+W21_ENV_KEYS: tuple[str, ...] = (
+    "AUTOPILOT_SELECTOR_MENU_CAPTURE",
+    "AUTOPILOT_SELECTOR_HOLDOUT_ID",
+    "AUTOPILOT_SELECTOR_HOLDOUT_DECLARED_AT",
+    "AUTOPILOT_SELECTOR_PLANNER_PROPOSAL_MENU",
+    "AUTOPILOT_MUTATION_REQUIRE_SCREEN",
+    "AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS",
+    "AUTOPILOT_PLANNER_NUMERIC_TELL",
+    "AUTOPILOT_SELECTION_MODE",
+)
+W21_SELECTION_MODES = ("lexicographic",)
+
+
+def w21_active(env: dict[str, str]) -> dict[str, str]:
+    """Return the W-21 flags that are set (non-blank) in ``env``."""
+    return {k: env[k].strip() for k in W21_ENV_KEYS if env.get(k, "").strip()}
+
+
+def validate_w21_env(env: dict[str, str]) -> dict[str, str]:
+    """Fail closed on inconsistent W-21 flags; returns the active subset."""
+    active = w21_active(env)
+    if "AUTOPILOT_SELECTOR_HOLDOUT_ID" in active and (
+        "AUTOPILOT_SELECTOR_HOLDOUT_DECLARED_AT" not in active
+    ):
+        raise ValueError(
+            "AUTOPILOT_SELECTOR_HOLDOUT_ID is set without "
+            "AUTOPILOT_SELECTOR_HOLDOUT_DECLARED_AT; refusing to guess a declaration time"
+        )
+    raw = active.get("AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS")
+    if raw is not None:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = float("nan")
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(
+                "AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS must be a finite number > 0, "
+                f"got {raw!r}"
+            )
+    mode = active.get("AUTOPILOT_SELECTION_MODE")
+    if mode is not None and mode not in W21_SELECTION_MODES:
+        raise ValueError(
+            f"AUTOPILOT_SELECTION_MODE must be one of {W21_SELECTION_MODES}, got {mode!r}"
+        )
+    return active
+
+
+def w21_report(env: dict[str, str]) -> dict[str, Any]:
+    active = w21_active(env)
+    return {
+        "active": active,
+        "unset": [k for k in W21_ENV_KEYS if k not in active],
+    }
+
+
+def apply_w21_overrides(env: dict[str, str], overrides: list[str] | None) -> dict[str, str]:
+    """Apply ``KEY=VALUE`` CLI overrides (W-21 keys only) then validate."""
+    env = dict(env)
+    for item in overrides or []:
+        key, sep, value = item.partition("=")
+        if not sep or key not in W21_ENV_KEYS:
+            raise ValueError(f"--w21 expects KEY=VALUE with KEY in {W21_ENV_KEYS}, got {item!r}")
+        env[key] = value
+    validate_w21_env(env)
+    return env
+
 
 def authority_env(
     base: dict[str, str] | None = None,
@@ -245,6 +314,7 @@ def _env_subset(env: dict[str, str]) -> dict[str, str]:
     keys = set(AUTHORITY_ENV)
     keys.update(LOCAL_PLANNER_DEFAULT_ENV)
     keys.add(REPO_READINESS_PICKUP_ENV)
+    keys.update(W21_ENV_KEYS)
     keys.update(ROSTER_ENV_KEYS)
     return {key: env[key] for key in sorted(keys) if key in env}
 
@@ -266,6 +336,7 @@ def _payload(
         "supervised": supervised,
         "log_path": str(log_path),
         "env": _env_subset(env),
+        "w21": w21_report(env),
     }
 
 
@@ -299,6 +370,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Sealed planner provider/model/effort roster for this full launch.",
     )
     parser.add_argument(
+        "--w21",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Opt-in W-21 env flag (repeatable); see W21_ENV_KEYS. Unset = inactive.",
+    )
+    parser.add_argument(
         "--preflight",
         action="store_true",
         help=(
@@ -329,7 +407,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(advice, indent=2, sort_keys=True))
         return 0 if advice.get("pid_age_verified_landed") else 1
 
-    env = authority_env(planner_roster=args.planner_roster)
+    try:
+        env = apply_w21_overrides(
+            authority_env(planner_roster=args.planner_roster), args.w21
+        )
+    except ValueError as exc:
+        print(f"W-21 env refused: {exc}", file=sys.stderr)
+        return 2
     extra_args = list(args.autopilot_args or [])
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]

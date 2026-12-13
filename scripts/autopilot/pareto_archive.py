@@ -437,6 +437,34 @@ class ParetoArchive:
                     return e
         return None
 
+    def select_best_lexicographic(self, candidates: list[Any]) -> Any | None:
+        """Select measured candidates only when enabled; never mutate the archive."""
+        import os
+
+        from scripts.autopilot.lexicographic_selection import (
+            ENV_MAX_ERROR_RATE,
+            ENV_QUALITY_EPS,
+            compare_lexicographic,
+            is_lexicographic_mode,
+        )
+
+        if not is_lexicographic_mode():
+            return None
+        quality_eps = float(os.environ.get(ENV_QUALITY_EPS, "0.005"))
+        max_error_rate = float(os.environ.get(ENV_MAX_ERROR_RATE, "0.02"))
+        best = None
+        for candidate in candidates:
+            if best is None:
+                if (candidate.safety_passed and candidate.breaker_trips == 0
+                        and candidate.error_rate <= max_error_rate
+                        and candidate.reliability >= 0.95):
+                    best = candidate
+            elif compare_lexicographic(
+                candidate, best, quality_eps=quality_eps, max_error_rate=max_error_rate
+            ).accepted:
+                best = candidate
+        return best
+
     def mark_production_best(self, trial_id: int) -> bool:
         """Mark the single global production-best. R8 guard: refuse unless `trial_id` is on the
         CANONICAL (T1) frontier — a T2 validation entry must never become the deployed config.
