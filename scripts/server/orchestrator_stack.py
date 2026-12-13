@@ -2914,6 +2914,11 @@ def start_orchestrator(
     # v13.1: trajectory_artifact / toc_supersede_repl_log / RI-25 capture need a sink dir.
     env.setdefault("ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR", "/mnt/raid0/llm/tmp/sprint_c_trajectories")
     env.setdefault("EPYC_EMBEDDING_TRUNCATE_DIM", "256")
+    # Wave B calibrated defaults (EG2 p25 on 300 v13.1 prompts; era decay).
+    env.setdefault("EPYC_EG2_MIN_SIMILARITY", "0.769")
+    env.setdefault("EPYC_MEMRL_ERA_DECAY_HALF_LIFE_DAYS", "14")
+    env.setdefault("EPYC_MEMRL_ERA_MODEL_MISMATCH_PENALTY", "0.6")
+    env.setdefault("EPYC_MEMRL_ERA_CURRENT_MODEL_ID", "v13.1")
     # Q-TD-write (operator-granted 2026-07-23): routing observations TD-update
     # the (objective, action) row in place instead of blind-appending (the
     # 99.7% append-only defect, dar_write_path_audit.py). Pair with the

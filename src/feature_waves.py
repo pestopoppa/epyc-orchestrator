@@ -17,11 +17,17 @@ from __future__ import annotations
 PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     # Fable5 routing-truth W1: conservative wave-1 production intent.
     "specialist_routing": True,
+    # Wave A (typed decisions), operator-promoted: prefix-cached decision catalogues
+    # and pre-routing KnowLine gate.
+    "decision_model_prefix_cache": True,
+    "decision_model_pre_routing": True,
     "model_fallback": True,
     # Wave-2 paths have been dormant for months; keep them declared-off until
     # each has its own observation window.
     "plan_review": False,
     "architect_delegation": False,
+    # parallel_execution intentionally NOT promoted: features.py validation requires
+    # architect_delegation (declared-off here) and would reject the combination.
     "parallel_execution": False,
     "unified_streaming": False,
     # Weights have been absent since the 2026-05-25 memory reset.

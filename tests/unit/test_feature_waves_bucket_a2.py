@@ -80,6 +80,9 @@ def test_no_other_default_off_flags_are_enabled():
             "structured_read_only",
             "toc_supersede_repl_log",
             "ri25_delegation_record_capture",
+            # Wave A operator promotions
+            "decision_model_prefix_cache",
+            "decision_model_pre_routing",
         }
     )
     enabled = {name for name, value in PRODUCTION_FEATURE_WAVE_OVERRIDES.items() if value}

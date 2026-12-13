@@ -143,12 +143,18 @@ def cmd_seed(a: argparse.Namespace) -> int:
         print("dry-run (pass --apply to write)")
         return 0
     from orchestration.repl_memory.embedder import TaskEmbedder
+    from orchestration.repl_memory.memory_record import canonical_embedding_text
     from orchestration.repl_memory.episodic_store import EpisodicStore
 
     store = EpisodicStore(db_path=Path(a.db), embedding_dim=a.dim)
     embedder = TaskEmbedder()
     for t in tasks:
-        emb = np.asarray(embedder.embed_text(t["objective"]), dtype=np.float32)
+        text = canonical_embedding_text(t["objective"], t.get("task_type"))
+        try:
+            raw = embedder.embed_text(text, side="document")
+        except TypeError:  # mock/legacy embedders without the side kwarg
+            raw = embedder.embed_text(text)
+        emb = np.asarray(raw, dtype=np.float32)
         store.store(
             embedding=emb,
             action=str((t.get("routing") or [t.get("producer_role") or "frontdoor"])[0]),
