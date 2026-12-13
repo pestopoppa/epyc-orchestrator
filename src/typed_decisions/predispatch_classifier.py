@@ -736,8 +736,22 @@ _ROUTING_GATE_QUESTIONS = (
 )
 
 
+def _default_pre_routing_gate_timeout_s() -> float:
+    raw = os.environ.get("EPYC_DECISION_GATE_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if math.isfinite(v) and v > 0:
+                return min(v, 10.0)
+        except ValueError:
+            pass
+    # Live CPU KnowLine-4B (:8198) 2-question catalogue takes ~1.35s (elephant tie-break +2.1s);
+    # 0.6s guaranteed 100% timeouts on CPU sidecars.
+    return 4.0
+
+
 def run_pre_routing_gate(
-    prompt: str, context: str = "", *, timeout_s: float = 0.6
+    prompt: str, context: str = "", *, timeout_s: float | None = None
 ) -> dict[str, Any]:
     """Bound the entire gate (tokenization, inference, optional elephant tie-break).
 
@@ -748,10 +762,10 @@ def run_pre_routing_gate(
     import queue
 
     started = time.monotonic()
-    timeout_s = float(timeout_s)
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
-        timeout_s = 0.6
-    timeout_s = min(timeout_s, 0.6)
+    resolved = _default_pre_routing_gate_timeout_s() if timeout_s is None else float(timeout_s)
+    if not math.isfinite(resolved) or resolved <= 0:
+        resolved = _default_pre_routing_gate_timeout_s()
+    timeout_s = min(resolved, 10.0)
     result_queue: queue.Queue = queue.Queue(maxsize=1)
     base: dict[str, Any] = {
         "decision_model_used": False,
