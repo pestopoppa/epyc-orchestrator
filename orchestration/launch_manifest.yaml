@@ -1064,6 +1064,7 @@ aux_services:
            "-t", "16",
            "-np", "1",
            "-c", "4096",
+           "-b", "4096", "-ub", "4096",
            "--no-mmap",
            "--ctx-checkpoints", "0",
            "--no-webui"]
@@ -1097,6 +1098,7 @@ aux_services:
            "-t", "16",
            "-np", "1",
            "-c", "4096",
+           "-b", "4096", "-ub", "4096",
            "--no-mmap",
            "--no-webui"]
     env:

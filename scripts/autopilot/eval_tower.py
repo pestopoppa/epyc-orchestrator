@@ -1718,6 +1718,19 @@ def _summarize_host_timing_covariates(
     return summary
 
 
+_KNOWN_ACTIVE_ROUTE_ROLES = frozenset({"coder_escalation"})
+
+
+def _routing_strategy_details(resp: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the routing strategy from a /chat response into row details."""
+    val = resp.get("routing_strategy") or resp.get("strategy")
+    if not val:
+        meta = resp.get("routing_meta")
+        if isinstance(meta, Mapping):
+            val = meta.get("routing_strategy") or meta.get("strategy")
+    return {"routing_strategy": str(val)} if val else {}
+
+
 def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
     question_id = str(r.question_id or "").strip()
     item: dict[str, Any] = {
@@ -5598,6 +5611,7 @@ class EvalTower:
             tokens_generated=outcome.tokens,
             elapsed_s=outcome.elapsed,
             route_used=str(resp.get("routed_to") or resp.get("model") or provenance_role),
+            details=_routing_strategy_details(resp),
             cost_tier=_response_cost_tier(resp),
             scoring_method=scoring_method,
             partial=bool(resp.get("partial", False)),
@@ -6716,9 +6730,16 @@ class EvalTower:
                 tier_name = "worker"
             elif route == "frontdoor":
                 tier_name = "frontdoor"
+            elif route in _KNOWN_ACTIVE_ROUTE_ROLES:
+                tier_name = route
             else:
                 tier_name = "unknown"
             route_counts[tier_name] = route_counts.get(tier_name, 0) + 1
+        routing_strategy_counts: dict[str, int] = {}
+        for r in results:
+            _rs = (getattr(r, "details", None) or {}).get("routing_strategy")
+            if _rs:
+                routing_strategy_counts[str(_rs)] = routing_strategy_counts.get(str(_rs), 0) + 1
         total_routed = sum(route_counts.values()) or 1
         routing_dist = {k: v / total_routed for k, v in route_counts.items()}
 
@@ -6949,6 +6970,7 @@ class EvalTower:
             details={
                 "correct": correct_count,
                 "total": total_count,
+                "routing_strategies": dict(sorted(routing_strategy_counts.items())),
                 # Native provenance for numeric optimizer axes: a zero count
                 # distinguishes the 0.5 cost fallback from reported tiers.
                 "cost_tier_observed_count": len(cost_tiers),
