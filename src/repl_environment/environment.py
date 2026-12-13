@@ -594,7 +594,12 @@ class REPLEnvironment(
             }
             for name in guarded_names:
                 if name in globals_dict:
-                    globals_dict[name] = hooks.wrap_dispatch(globals_dict[name], tool_name=name)
+                    from src.prompt_builders.codemode_stubs import stubs_enabled
+                    # C3 read_file returns raw text for json.loads; scanning stays on.
+                    raw_text = name == "read_file" and stubs_enabled()
+                    globals_dict[name] = hooks.wrap_dispatch(
+                        globals_dict[name], tool_name=name, wrap=not raw_text
+                    )
 
         # CT-12.3c: REPL data functions return RAW text (the agent's code may write
         # it back to files / tool args). Neutralisation happens only at model-bound
@@ -750,8 +755,8 @@ class REPLEnvironment(
         if stubs_enabled():
             from src.repl_environment.codemode_tools import ToolCallError, objectify
             raw = objectify(result)
-            if isinstance(raw, dict) and "success" in raw:
-                if raw.get("success") is False:
+            if isinstance(raw, dict) and ("success" in raw or "error" in raw or "content" in raw):
+                if raw.get("success") is False or ("error" in raw and "content" not in raw):
                     raise ToolCallError(str(raw.get("error") or "read_file failed"))
                 if isinstance(raw.get("content"), str):
                     return raw["content"]

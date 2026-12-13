@@ -141,7 +141,7 @@ class RuntimeHooks:
         return result
 
     def wrap_dispatch(
-        self, dispatch: Callable[..., Any], *, tool_name: str | None = None
+        self, dispatch: Callable[..., Any], *, tool_name: str | None = None, wrap: bool = True
     ) -> Callable[..., Any]:
         """Install only when A2 is enabled, leaving default dispatch untouched."""
         parameters = signature(dispatch) if tool_name is not None else None
@@ -163,7 +163,8 @@ class RuntimeHooks:
                     result
                     if nested
                     else self.process_tool_result(
-                        result, surface="cli" if name == "run_shell" else "tool", source=name
+                        result, surface="cli" if name == "run_shell" else "tool", source=name,
+                        wrap=wrap,
                     )
                 )
             finally:
