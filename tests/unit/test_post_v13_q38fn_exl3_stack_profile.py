@@ -102,9 +102,9 @@ def test_qwen4_q4km_v13(registry: Path) -> None:
     cmd = sc.build_post_v13_gpu0_qwen4_q4km_command(_V13_BIN, registry_path=registry)
     a = list(cmd.argv)
     assert a[0] == _V13_BIN and a[a.index("-m") + 1].endswith(_Q4KM)
-    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q4_0")
+    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q8_0")
     assert a[a.index("--port") + 1] == "8070" and cmd.port == 8070
-    assert "--kv-unified" in a and "--no-kv-unified" not in a
+    assert "--no-kv-unified" in a and "--kv-unified" not in a
     assert cmd.env == {"HIP_VISIBLE_DEVICES": "0", "LLAMA_PLE_PINNED": "1"}
     assert cmd.requires_v13_promoted_binary is True
     assert {"worker", "worker_math", "toolrunner"} <= set(cmd.worker_aliases_shared)
@@ -121,7 +121,7 @@ def test_qwen4_q4km_v12_fallback(registry: Path) -> None:
     a = list(cmd.argv)
     assert "--no-kv-unified" in a and "--kv-unified" not in a
     assert a[a.index("-m") + 1].endswith(_Q4KM)
-    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q4_0")
+    assert (a[a.index("-ctk") + 1], a[a.index("-ctv") + 1]) == ("q8_0", "q8_0")
     assert cmd.env == {"HIP_VISIBLE_DEVICES": "0", "LLAMA_PLE_PINNED": "1"}
     assert a[a.index("--port") + 1] == "8070"
 

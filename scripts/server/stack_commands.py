@@ -3452,8 +3452,11 @@ def build_post_v13_gpu0_qwen4_q4km_command(
 ) -> PostV13ProfileCommand:
     """GPU 0 (ROCm0, :8070) Qwen4-35B-A3B Q4_K_M (frontdoor / worker aliases).
 
-    Default requires a v13 binary and emits --kv-unified. v12_fallback=True allows
-    a v12 binary and strictly substitutes --no-kv-unified (never --kv-unified).
+    Both v13/v13.1 and v12_fallback emit --no-kv-unified -ctk q8_0 -ctv q8_0
+    (never --kv-unified / -ctv q4_0): S1 v13.1@b50185a54 showed --kv-unified with
+    q4_0 V triggers the set_input_qsa multi-seq copy + dense fallback (-25..-77%).
+    Non-fallback requires a v13 binary; v12_fallback=True allows a v12 binary.
+    KV types are pinned here so they don't depend on the registry revision.
     """
     if not v13_binary:
         raise ValueError("post_v13_gpu0_qwen4 requires an explicit binary path")
@@ -3464,8 +3467,19 @@ def build_post_v13_gpu0_qwen4_q4km_command(
     )["post_v13_gpu0_qwen4"]
     if profile.get("requires_v13_promoted_binary") is not True:
         raise ValueError("registry profile lacks requires_v13_promoted_binary: true")
-    args = [a for a in str(profile["args"]).split() if a not in ("--kv-unified", "--no-kv-unified")]
-    args.append(str(profile["v12_fallback_kv_flag"]) if v12_fallback else "--kv-unified")
+    raw = str(profile["args"]).split()
+    args: list[str] = []
+    skip = False
+    for i, a in enumerate(raw):
+        if skip:
+            skip = False
+        elif a in ("--kv-unified", "--no-kv-unified"):
+            continue
+        elif a in ("-ctk", "-ctv") and i + 1 < len(raw):
+            skip = True
+        else:
+            args.append(a)
+    args += ["--no-kv-unified", "-ctk", "q8_0", "-ctv", "q8_0"]
     argv = [
         str(v13_binary),
         "-m",
