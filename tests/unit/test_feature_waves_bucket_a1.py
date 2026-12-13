@@ -41,7 +41,6 @@ BUCKET_B = (
     "prompt_stable_prefix",
     "reasoning_runaway_retry",
     "repl_thinking_budget",
-    "repl_turn_memory",
     "review_before_commit_consult",
     "spill_extractive_summary",
     "tool_output_bound",

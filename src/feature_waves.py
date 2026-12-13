@@ -103,6 +103,21 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     "tool_selector": True,
     # S3-P2c: trajectory_artifact no-ops unless ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR is set.
     "trajectory_artifact": True,
+    # v13.1 operator-approved (live AutoPilot relaunch era E23): a :8000 reload must not stamp
+    # these back to 0. typed_decisions_cpu_sidecar is self-sufficient (every reader checks only
+    # it; the base typed_decisions flag is NOT required for Option C routing).
+    "typed_decisions_cpu_sidecar": True,
+    "epd3_canonical_embedding_text": True,
+    # C3 codemode arm: repl_turn_memory stamps ORCHESTRATOR_REPL_TURN_MEMORY=4 (env_on);
+    # codemode_prompt_v2 stamps ORCHESTRATOR_CODEMODE_PROMPT=v2 (mode env, not bool);
+    # codemode_prompt_compact is role-scoped to frontdoor at read time.
+    "repl_turn_memory": True,
+    "codemode_prompt_v2": True,
+    "codemode_prompt_compact": True,
+    "codemode_stubs": True,
+    "structured_read_only": True,
+    "toc_supersede_repl_log": True,
+    "ri25_delegation_record_capture": True,
 }
 
 

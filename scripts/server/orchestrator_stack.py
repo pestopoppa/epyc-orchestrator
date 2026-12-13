@@ -2911,6 +2911,8 @@ def start_orchestrator(
     # ORCHESTRATOR_PER_REGION_LOCKS=0 to fall back to the legacy global
     # heavy lock if a regression surfaces.
     env.setdefault("ORCHESTRATOR_PER_REGION_LOCKS", "1")
+    # v13.1: trajectory_artifact / toc_supersede_repl_log / RI-25 capture need a sink dir.
+    env.setdefault("ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR", "/mnt/raid0/llm/tmp/sprint_c_trajectories")
     # Q-TD-write (operator-granted 2026-07-23): routing observations TD-update
     # the (objective, action) row in place instead of blind-appending (the
     # 99.7% append-only defect, dar_write_path_audit.py). Pair with the

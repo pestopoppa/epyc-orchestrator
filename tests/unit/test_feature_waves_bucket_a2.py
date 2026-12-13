@@ -70,6 +70,16 @@ def test_no_other_default_off_flags_are_enabled():
             "repl_embedding_pool",
             "tool_selector",
             "trajectory_artifact",
+            # v13.1 operator-approved promotions
+            "typed_decisions_cpu_sidecar",
+            "epd3_canonical_embedding_text",
+            "repl_turn_memory",
+            "codemode_prompt_v2",
+            "codemode_prompt_compact",
+            "codemode_stubs",
+            "structured_read_only",
+            "toc_supersede_repl_log",
+            "ri25_delegation_record_capture",
         }
     )
     enabled = {name for name, value in PRODUCTION_FEATURE_WAVE_OVERRIDES.items() if value}
