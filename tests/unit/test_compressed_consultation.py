@@ -52,3 +52,33 @@ def test_escalation():
     assert should_escalate_to_tier3(brief, "Unsure how to resolve this")
     assert should_escalate_to_tier3(brief, "Solved", 0.4)
     assert not should_escalate_to_tier3(brief, "Solved by restarting", 0.9)
+
+
+def test_fallback_preserves_incident_anchors_amid_repeated_logs():
+    noise = "INFO b-4912 GET /health telemetry"
+    incident = (
+        "ERROR cs43-2-champ-qwentts GLIBC_2.42 missing --membind=2,3 "
+        "in ToolOutput and _read_session_file"
+    )
+    context = "\n".join([noise] * 20 + [incident] + [noise] * 20)
+    brief = parse_and_validate_brief("{}", context, "How do we fix this?")
+    rendered = brief.render_for_architect(1200)
+    for anchor in ("cs43-2-champ-qwentts", "GLIBC_2.42", "--membind=2,3", "ToolOutput", "_read_session_file"):
+        assert anchor in rendered
+    for section in ("Problem", "Question", "Identifiers", "Flags/paths", "Faults"):
+        assert f"{section}:" in rendered
+    assert len(brief.problem_statement) <= 240
+    assert len(rendered) <= 1200
+
+
+def test_prose_wrapped_json_and_section_budgets():
+    brief = parse_and_validate_brief(
+        'Here is the brief:\n```json\n{"problem_statement": "' + "x" * 5000 + '"}\n```',
+        "ERROR ToolOutput failed --membind=2,3 on cs43-2-champ-qwentts",
+        "Why?",
+    )
+    rendered = brief.render_for_architect(1200)
+    for section in ("Question:", "Identifiers:", "Flags/paths:", "Faults:"):
+        assert section in rendered
+    assert len(rendered.splitlines()[0].removeprefix("Problem: ")) <= 320
+    assert len(rendered) <= 1200
