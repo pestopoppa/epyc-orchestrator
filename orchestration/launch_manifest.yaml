@@ -425,6 +425,13 @@ embedding:
   #   full :8070 / Flash-Next :8074 (architect_general since the 2026-09-27 swap)
   #   span all four nodes, so every instance is adjacent.
   placement:
+    # 2026-12-13 DS41F :8074 (staged v13/v13.1, CPU_48T_COOL_NODES23, 48-95) carries the
+    # operator-approved Heretic Rank-1 LoRA (EIR@db71c70d1; operator override of
+    # eval-tower-program.md rule #4): ds41f-1017-heretic-s25-lora.gguf (2.03 MB, 76 F32
+    # tensors blk.2..39.attn_output_b). Default `--lora <path>`; optional
+    # `--lora-scaled <path>:0.8` (KLD 0.0113 / 97.89% top-1; scale 1.0 = 0.0136 / 97.38%).
+    # Opt out via build_cpu_48t_cool_nodes23_command(lora_path=None). v13.1
+    # (b50185a54/b11518) is double-green sealed.
     # 2026-12-12 v13 CUTOVER: Nodes 2+3 belong wholly to DS41F :8074. The single
     # primary sits on Node 0 16-23 (clear of GPU-0 driver cores 0-15), sharing it
     # with uvicorn :8000 (hence shared_lane: -t may be below the cpuset size).

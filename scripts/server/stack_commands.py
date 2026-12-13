@@ -3390,7 +3390,13 @@ class PostV13ProfileCommand(ProfileCommand):
     worker_aliases_shared: tuple[str, ...] = ()
 
 
+DS41F_HERETIC_LORA_PATH = (
+    "/mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/ds41f-1017-heretic-s25-lora.gguf"
+)
+
+
 def _is_v13_binary(path: str | Path | None) -> bool:
+    # Substring match covers v13 (940a961bf) and v13.1 (b50185a54) build paths.
     return bool(path) and "v13" in str(path)
 
 
@@ -3516,13 +3522,22 @@ def build_cpu_48t_cool_nodes23_command(
     port: int = 8074,
     *,
     v13_binary: str | Path | None = None,
+    lora_path: str | Path | None = DS41F_HERETIC_LORA_PATH,
+    lora_scale: float | None = None,
 ) -> PostV13ProfileCommand:
     """v13 DS41F 468B MXFP4: ALL of cool Nodes 2+3 (48T, 48-95), zero overlap.
 
     cpus/threads come from stack_numa.CPU_48T_COOL_NODES23, not the registry's 40T
     profile (model/env still come from it). Light services live on Node 0/1.
+    Heretic Rank-1 LoRA (EIR@db71c70d1) is applied by default; lora_path=None/""
+    opts out; lora_scale (finite, >0) emits --lora-scaled <path>:<scale>.
     """
+    import math
+
     from scripts.server import stack_numa
+
+    if lora_scale is not None and not (math.isfinite(lora_scale) and lora_scale > 0):
+        raise ValueError(f"lora_scale must be finite and > 0: {lora_scale}")
 
     cpus, threads_n = stack_numa.CPU_48T_COOL_NODES23
     base = build_cpu_40t_cool_disjoint_nodes23_command(registry_path, port)
@@ -3535,6 +3550,11 @@ def build_cpu_48t_cool_nodes23_command(
         if not _is_v13_binary(Path(v13_binary).resolve()) and not _is_v13_binary(v13_binary):
             raise ValueError(f"not a v13 binary path: {v13_binary}")
         argv[argv.index("-c") + 2] = str(v13_binary)
+    if lora_path:
+        if lora_scale is None:
+            argv += ["--lora", str(lora_path)]
+        else:
+            argv += ["--lora-scaled", f"{lora_path}:{lora_scale:g}"]
     env = {**base.env, "OMP_NUM_THREADS": threads}
     return PostV13ProfileCommand("cpu_48t_cool_nodes23", tuple(argv), env, port=port)
 

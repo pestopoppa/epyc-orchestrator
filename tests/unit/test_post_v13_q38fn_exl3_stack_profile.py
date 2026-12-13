@@ -129,3 +129,35 @@ def test_qwen4_q4km_v12_fallback(registry: Path) -> None:
 def test_v12_primaries_untouched(registry: Path) -> None:
     reg = yaml.safe_load(registry.read_text())
     assert "v13" in reg["server_mode"]["architect_general"]["runtime_requirements"]["binary_dir"]
+
+
+_V131_BIN = "/mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin/llama-server"
+
+
+def test_cpu_48t_lora_default(registry: Path) -> None:
+    a = list(sc.build_cpu_48t_cool_nodes23_command(registry).argv)
+    assert a[a.index("--lora") + 1] == sc.DS41F_HERETIC_LORA_PATH
+    assert "--lora-scaled" not in a
+
+
+def test_cpu_48t_lora_scaled(registry: Path) -> None:
+    a = list(sc.build_cpu_48t_cool_nodes23_command(registry, lora_scale=0.8).argv)
+    assert a[a.index("--lora-scaled") + 1] == f"{sc.DS41F_HERETIC_LORA_PATH}:0.8"
+    assert "--lora" not in a
+
+
+@pytest.mark.parametrize("path", [None, ""])
+def test_cpu_48t_lora_opt_out(registry: Path, path: str | None) -> None:
+    a = list(sc.build_cpu_48t_cool_nodes23_command(registry, lora_path=path).argv)
+    assert "--lora" not in a and "--lora-scaled" not in a
+
+
+@pytest.mark.parametrize("scale", [0, -1.0, float("nan"), float("inf")])
+def test_cpu_48t_lora_invalid_scale(registry: Path, scale: float) -> None:
+    with pytest.raises(ValueError):
+        sc.build_cpu_48t_cool_nodes23_command(registry, lora_scale=scale)
+
+
+def test_cpu_48t_accepts_v131_binary(registry: Path) -> None:
+    cmd = sc.build_cpu_48t_cool_nodes23_command(registry, v13_binary=_V131_BIN)
+    assert cmd.argv[7] == _V131_BIN
