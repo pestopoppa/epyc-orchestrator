@@ -57,7 +57,7 @@ This is a historical stack snapshot. For the current serving posture, see [epyc-
 
 All servers in this snapshot ran on a single AMD EPYC 9655 via the `production-consolidated-v5` llama.cpp branch (Hadamard auto-rotation, flash attention, KV q4_0 K / f16 V, NPS4 NUMA + CCD work distribution, AVX-512BW 8×8 Q8_0 kernel, OMP idle-spin fix).
 
-> **Current kernel (not part of the snapshot):** the live production kernel is `production-consolidated-v13@940a961bf` (b11517, promoted 2026-12-12). `production-consolidated-v13.1@b50185a54` (b11518) is sealed and queued for cutover.
+> **Current kernel (not part of the snapshot):** the live production kernel is `production-consolidated-v13.1@b50185a54` (b11518, promoted 2026-12-13, `-DGGML_IQK_FLASH_ATTENTION=ON -DLLAMA_LLGUIDANCE=ON`; rolling showcase branch: [`production-consolidated`](https://github.com/pestopoppa/llama.cpp/tree/production-consolidated)).
 
 ### LLM Servers in the May 2026 snapshot (20 ports)
 
