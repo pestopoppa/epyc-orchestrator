@@ -199,7 +199,9 @@ def parse_predispatch_response(
         if not isinstance(first, Mapping):
             raise ValueError("malformed choice entry")
         if first.get("finish_reason") != "stop":
-            raise ValueError(f"unfinished classification: finish_reason={first.get('finish_reason')!r}")
+            raise ValueError(
+                f"unfinished classification: finish_reason={first.get('finish_reason')!r}"
+            )
         message = first.get("message")
         if not isinstance(message, Mapping) or not isinstance(message.get("content"), str):
             raise ValueError("missing message.content in completion payload")
@@ -412,9 +414,7 @@ def _fail_closed_classification(
     prompt_sha256: str,
 ) -> PreDispatchClassification:
     proposed = HarnessPosture.RESTRICTIVE
-    agreement = (
-        proposed == harness_decision if harness_decision is not None else None
-    )
+    agreement = proposed == harness_decision if harness_decision is not None else None
     return PreDispatchClassification(
         risk=RiskTier.HIGH,
         intent=IntentCategory.EXTERNAL,
@@ -463,9 +463,7 @@ class PreDispatchClassifier:
         started = time.perf_counter()
         prompt_text = str(prompt or "")
         context_text = str(context or "")
-        prompt_sha256 = hashlib.sha256(
-            f"{prompt_text}\n{context_text}".encode("utf-8")
-        ).hexdigest()
+        prompt_sha256 = hashlib.sha256(f"{prompt_text}\n{context_text}".encode("utf-8")).hexdigest()
 
         try:
             if self._client is not None:
@@ -508,9 +506,7 @@ class PreDispatchClassifier:
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         proposed = proposed_posture(risk, intent)
-        agreement = (
-            proposed == harness_decision if harness_decision is not None else None
-        )
+        agreement = proposed == harness_decision if harness_decision is not None else None
         return PreDispatchClassification(
             risk=risk,
             intent=intent,
@@ -630,9 +626,7 @@ def classify_predispatch(
 ) -> PreDispatchClassification:
     """Classify one turn pre-dispatch and pair with observed harness posture."""
     client = (
-        classifier_client
-        if classifier_client is not None
-        else get_predispatch_classifier_client()
+        classifier_client if classifier_client is not None else get_predispatch_classifier_client()
     )
     harness_decision = observe_harness_posture(
         tool_mode=tool_mode,
@@ -717,21 +711,16 @@ def record_predispatch_telemetry(
 _ROUTING_GATE_LOCK = threading.Lock()
 _ROUTING_GATE_QUESTIONS = (
     Question(
-        id="complexity",
+        id="route_tier",
         kind=QuestionKind.CHOICE,
         text="What reasoning tier does this request require?",
-        options=("easy", "medium", "hard"),
+        options=("simple_worker", "hard_code_math", "architect_consult", "uncertain"),
         option_descriptions=(
             "Routine request suitable for frontdoor.",
             "Coding or multi-step reasoning requiring coder escalation.",
             "Difficult or ambiguous reasoning requiring architect consultation.",
+            "Insufficient confidence to select a reasoning tier.",
         ),
-    ),
-    Question(
-        id="abstention",
-        kind=QuestionKind.CHOICE,
-        text="Is there enough information to confidently select a reasoning tier?",
-        options=("known", "unknown"),
     ),
 )
 
@@ -745,8 +734,7 @@ def _default_pre_routing_gate_timeout_s() -> float:
                 return min(v, 10.0)
         except ValueError:
             pass
-    # Live CPU KnowLine-4B (:8198) 2-question catalogue takes ~1.35s (elephant tie-break +2.1s);
-    # 0.6s guaranteed 100% timeouts on CPU sidecars.
+    # Allow time for the optional elephant tie-break on CPU sidecars.
     return 4.0
 
 
@@ -802,20 +790,55 @@ def run_pre_routing_gate(
                 if result.failures:
                     raise ValueError("native decision failure")
                 values = {d.question_id: d.value for d in result.decisions}
-                if set(values) != {"complexity", "abstention"}:
+                if len(result.decisions) != 1 or set(values) != {"route_tier"}:
                     raise ValueError("incomplete decision catalogue")
-                tier, abstention = values["complexity"], values["abstention"]
-                if tier not in ("easy", "medium", "hard") or abstention not in ("known", "unknown"):
+                choice = values["route_tier"]
+                complexity = {
+                    "simple_worker": "easy",
+                    "hard_code_math": "medium",
+                    "architect_consult": "hard",
+                    "uncertain": "hard",
+                }
+                if choice not in complexity:
                     raise ValueError("invalid decision label")
+                decision = result.decisions[0]
+                probabilities = getattr(decision, "probabilities", None)
+                numeric_probs = [
+                    float(p)
+                    for p in (probabilities or {}).values()
+                    if isinstance(p, (int, float)) and not isinstance(p, bool) and math.isfinite(p)
+                ]
+                confidence = getattr(decision, "confidence", None)
+                if (
+                    isinstance(confidence, bool)
+                    or not isinstance(confidence, (int, float))
+                    or not math.isfinite(confidence)
+                ):
+                    confidence = None
+                max_prob = max(numeric_probs) if numeric_probs else confidence
+                abstention = (
+                    "unknown"
+                    if choice == "uncertain" or (max_prob is not None and max_prob < 0.50)
+                    else "known"
+                )
                 calls += 1
-                decisions.append({"role": profile.role, **values})
-                if tier != "hard" and abstention == "known":
+                catalogue = {
+                    "role": profile.role,
+                    "route_tier": choice,
+                    "complexity": complexity[choice],
+                    "abstention": abstention,
+                }
+                if confidence is not None:
+                    catalogue["confidence"] = confidence
+                decisions.append(catalogue)
+                if choice not in ("architect_consult", "uncertain") and abstention == "known":
                     break
             target = {
-                "easy": "frontdoor",
-                "medium": "coder_escalation",
-                "hard": "architect_general",
-            }[tier]
+                "simple_worker": "frontdoor",
+                "hard_code_math": "coder_escalation",
+                "architect_consult": "architect_general",
+                "uncertain": "architect_general",
+            }[choice]
             if abstention == "unknown":
                 target = "architect_general"
             result_queue.put(

@@ -22,12 +22,14 @@ def reset_features():
 
 
 def answer(tier="easy", abstention="known"):
+    choice = {"easy": "simple_worker", "medium": "hard_code_math", "hard": "architect_consult"}.get(
+        tier, tier
+    )
+    if abstention == "unknown":
+        choice = "uncertain"
     return SimpleNamespace(
         failures=(),
-        decisions=[
-            SimpleNamespace(question_id="complexity", value=tier),
-            SimpleNamespace(question_id="abstention", value=abstention),
-        ],
+        decisions=[SimpleNamespace(question_id="route_tier", value=choice)],
     )
 
 

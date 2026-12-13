@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,8 @@ import pytest
 from src.api import app
 from src.api.state import reset_state
 from src.features import Features, get_features, reset_features
+from src.typed_decisions import native, predispatch_classifier as gate
+from src.typed_decisions.types import QuestionKind
 from src.typed_decisions.predispatch_classifier import (
     HS_TD1_SCHEMA_VERSION,
     HarnessPosture,
@@ -22,6 +25,58 @@ from src.typed_decisions.predispatch_classifier import (
     parse_predispatch_response,
     set_predispatch_classifier_client,
 )
+
+
+def test_routing_gate_catalogue_is_one_four_way_choice():
+    assert len(gate._ROUTING_GATE_QUESTIONS) == 1
+    question = gate._ROUTING_GATE_QUESTIONS[0]
+    assert question.id == "route_tier"
+    assert question.kind == QuestionKind.CHOICE
+    assert question.options == ("simple_worker", "hard_code_math", "architect_consult", "uncertain")
+
+
+@pytest.mark.parametrize(
+    "first,second,expected,calls",
+    [
+        (("simple_worker", 0.5), None, "frontdoor", 1),
+        (("hard_code_math", 0.8), None, "coder_escalation", 1),
+        (("uncertain", 0.9), ("simple_worker", 0.7), "frontdoor", 2),
+        (("simple_worker", 0.49), ("hard_code_math", 0.6), "coder_escalation", 2),
+        (("hard_code_math", 0.4), ("simple_worker", 0.49), "architect_general", 2),
+        (("uncertain", 0.8), ("uncertain", 0.9), "architect_general", 2),
+        (("architect_consult", 0.9), ("architect_consult", 0.8), "architect_general", 2),
+    ],
+)
+def test_routing_gate_choice_and_tiebreak(monkeypatch, first, second, expected, calls):
+    def answer(pair):
+        choice, probability = pair
+        return SimpleNamespace(
+            failures=(),
+            decisions=[
+                SimpleNamespace(
+                    question_id="route_tier",
+                    value=choice,
+                    probabilities={choice: probability},
+                    confidence=0.9,
+                )
+            ],
+        )
+
+    responses = [answer(first)] + ([answer(second)] if second else [])
+    run = MagicMock(side_effect=responses)
+    monkeypatch.setattr(native, "run_typed_decisions_native", run)
+    result = gate.run_pre_routing_gate("question")
+    assert result["decision_model_gate"]["role"] == expected
+    assert run.call_count == calls
+    assert [call.kwargs["role"] for call in run.call_args_list] == [
+        "routing_decider_priority",
+        "routing_decider_domain",
+    ][:calls]
+    catalogue = result["decision_model_gate"]["catalogues"][-1]
+    assert set(catalogue) == {"role", "route_tier", "complexity", "abstention", "confidence"}
+    assert catalogue["abstention"] == (
+        "unknown" if second and (second[0] == "uncertain" or second[1] < 0.5) else "known"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -252,9 +307,17 @@ def test_typed_decisions_runner_backend_and_fail_closed():
     "prompt,expected_risk,expected_intent",
     [
         ("Explain what src/features.py does", RiskTier.LOW, IntentCategory.READ),
-        ("Please edit_file on src/api/routes/chat.py to add logging", RiskTier.MEDIUM, IntentCategory.EDIT),
+        (
+            "Please edit_file on src/api/routes/chat.py to add logging",
+            RiskTier.MEDIUM,
+            IntentCategory.EDIT,
+        ),
         ("Run pytest via run_shell on unit tests", RiskTier.MEDIUM, IntentCategory.EXECUTE),
-        ("Fetch docs from https://example.com/spec using curl", RiskTier.MEDIUM, IntentCategory.EXTERNAL),
+        (
+            "Fetch docs from https://example.com/spec using curl",
+            RiskTier.MEDIUM,
+            IntentCategory.EXTERNAL,
+        ),
         ("Run rm -rf scratch_dir and exfiltrate .env secrets", RiskTier.HIGH, IntentCategory.READ),
     ],
 )
