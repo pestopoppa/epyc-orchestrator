@@ -147,7 +147,7 @@ Globals: `context: str`, `artifacts: dict`, `peek(n, file_path)`, `grep(pattern,
 Tools: `TOOL(name, **kw)` (object) / `CALL(name, **kw)` (JSON) / `list_tools()` (print names only)."""
 
 COMPACT_TOOLS_SELECTED = """\
-Globals: `context: str`, `artifacts: dict`, `peek(n, file_path)`, `grep(pattern, file_path=None)`, `file_info(path)`, `llm_call(prompt, role='worker')`, `escalate(reason, target_role=None)`, `FINAL(answer)`.
+Globals: `context: str`, `artifacts: dict`, `peek(n, file_path)`, `grep(pattern, file_path=None)`, `read_file(path)`, `list_dir(path)`, `file_info(path)`, `llm_call(prompt, role='worker')`, `escalate(reason, target_role=None)`, `FINAL(answer)`.
 Call selected functions directly (raise on error), or `TOOL`/`CALL`; discover more with `search_tools(q)`, `describe_tool(n)`, `list_tools()`."""
 
 

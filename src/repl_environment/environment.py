@@ -746,6 +746,16 @@ class REPLEnvironment(
                     self._exploration_log.add_event("read_file", {"file_path": absolute}, raw.get("content", ""))
         except Exception:
             _log.debug("read_file exploration telemetry failed", exc_info=True)  # Experiment telemetry must never affect the permitted read.
+        from src.prompt_builders.codemode_stubs import stubs_enabled
+        if stubs_enabled():
+            from src.repl_environment.codemode_tools import ToolCallError, objectify
+            raw = objectify(result)
+            if isinstance(raw, dict) and "success" in raw:
+                if raw.get("success") is False:
+                    raise ToolCallError(str(raw.get("error") or "read_file failed"))
+                if isinstance(raw.get("content"), str):
+                    return raw["content"]
+            return raw
         return result
 
     def _validate_file_path(self, path: str) -> tuple[bool, str | None]:

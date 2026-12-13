@@ -74,3 +74,10 @@ def test_compact_paired_contrast(compact_tokens, decision):
     records[1]["success"] = False
     if decision == "stop_on_answer":
         assert not score_v2.evaluate(records)["cells"]["m|CM_COMPACT|all"]["stop_on_answer"]
+
+
+def test_selected_compact_tools_keep_file_helpers_and_cut():
+    from src.prompt_builders.codemode_prompt import compact_tools_text, COMPACT_TOOLS_SELECTED
+    sel = compact_tools_text(selector_active=True)
+    assert sel is COMPACT_TOOLS_SELECTED
+    assert "read_file(path)" in sel and "list_dir(path)" in sel

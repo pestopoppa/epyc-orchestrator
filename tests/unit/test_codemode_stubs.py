@@ -134,3 +134,44 @@ def test_harness_repl_stubs_return_objects_and_peek_raises(monkeypatch, world):
     bad = env.execute("peek(10)")
     assert bad.error and "needs a file_path" in bad.error and PEEK_NO_FILE_ERROR.split(":")[0] in bad.error
     assert env.execute('print(peek(3, file_path="data/a.json"))').output.strip() == '{"q'
+
+
+def _read_file_env(tmp_path, payload, monkeypatch, stubs=True):
+    from src.repl_environment import REPLConfig, REPLEnvironment
+    from src.tool_registry import SideEffect, Tool, ToolCategory, ToolPermissions, ToolRegistry
+
+    monkeypatch.setenv("ORCHESTRATOR_STRUCTURED_READ_ONLY", "1")
+    monkeypatch.setenv("ORCHESTRATOR_STRUCTURED_TOOL_OUTPUT", "1")
+    if stubs:
+        monkeypatch.setenv(ENV_STUBS, "1")
+    else:
+        monkeypatch.delenv(ENV_STUBS, raising=False)
+    sample = tmp_path / "values.json"
+    sample.write_text("{}")
+    reg = ToolRegistry()
+    reg.register_tool(Tool(
+        name="read_file", description="Read", category=ToolCategory.FILE,
+        parameters={"path": {"type": "string", "required": True}},
+        handler=lambda path: payload, side_effects=[SideEffect.READ_ONLY.value]))
+    reg.set_role_permissions("worker_general", ToolPermissions(allowed_categories=[ToolCategory.FILE]))
+    env = REPLEnvironment(context="", config=REPLConfig(spill_dir=str(tmp_path / "spill")), tool_registry=reg, task_id="t")
+    return env, sample
+
+
+def test_read_file_returns_str_under_stubs_with_envelopes(tmp_path, monkeypatch):
+    env, f = _read_file_env(tmp_path, {"success": True, "content": '{"items":[4,8]}'}, monkeypatch)
+    out = env._read_session_file(str(f))
+    assert isinstance(out, str)
+    assert json.loads(out)["items"] == [4, 8]
+
+
+@pytest.mark.parametrize("payload", [{"success": False, "error": "nope"}, {"error": "nope", "success": False}])
+def test_read_file_failure_raises_under_stubs(tmp_path, monkeypatch, payload):
+    env, f = _read_file_env(tmp_path, payload, monkeypatch)
+    with pytest.raises(cm.ToolCallError, match="nope"):
+        env._read_session_file(str(f))
+
+
+def test_read_file_unchanged_without_stubs(tmp_path, monkeypatch):
+    env, f = _read_file_env(tmp_path, {"success": True, "content": "x"}, monkeypatch, stubs=False)
+    assert not isinstance(env._read_session_file(str(f)), str)
