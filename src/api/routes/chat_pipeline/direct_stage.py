@@ -166,16 +166,52 @@ def _execute_direct_with_budget(
     if request.stop_sequences:
         stop_seqs = list(dict.fromkeys(stop_seqs + request.stop_sequences))
 
+    cascade_result = None
     try:
-        answer = primitives.llm_call(
-            direct_prompt,
-            role=str(initial_role),
-            n_tokens=default_tokens,
-            skip_suffix=True,
-            stop_sequences=stop_seqs,
-            json_schema=request.output_schema,
-            n_probs=request.n_probs,
+        from src.features import features
+        from src.proactive_delegation.consultation_cascade import (
+            run_tier2_first_consultation,
+            should_use_consultation_cascade,
         )
+
+        if should_use_consultation_cascade(
+            str(initial_role),
+            direct_prompt,
+            real_mode=request.real_mode,
+            escalation_compression=features().escalation_compression,
+        ):
+            import inspect
+
+            from src.backends.repl_thinking_budget import budget_scope
+
+            parameters = inspect.signature(primitives.llm_call).parameters
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            )
+
+            def cascade_call(prompt, *, role, max_tokens, enable_thinking, reasoning_budget_tokens):
+                kwargs = {"role": role, "n_tokens": max_tokens}
+                for key, value in (
+                    ("enable_thinking", enable_thinking),
+                    ("reasoning_budget_tokens", reasoning_budget_tokens),
+                ):
+                    if key in parameters or accepts_kwargs:
+                        kwargs[key] = value
+                with budget_scope(reasoning_budget_tokens):
+                    return primitives.llm_call(prompt, **kwargs)
+
+            cascade_result = run_tier2_first_consultation(cascade_call, direct_prompt)
+            answer = cascade_result.answer
+        else:
+            answer = primitives.llm_call(
+                direct_prompt,
+                role=str(initial_role),
+                n_tokens=default_tokens,
+                skip_suffix=True,
+                stop_sequences=stop_seqs,
+                json_schema=request.output_schema,
+                n_probs=request.n_probs,
+            )
         answer = answer.strip()
     except Exception as e:
         err_text = str(e).lower()
@@ -314,9 +350,11 @@ def _execute_direct_with_budget(
         mock_mode=False,
         real_mode=True,
         cache_stats=cache_stats,
-        routed_to=str(initial_role),
-        role_history=[str(initial_role)],
-        routing_strategy=routing.routing_strategy,
+        routed_to=cascade_result.resolved_by if cascade_result else str(initial_role),
+        role_history=cascade_result.role_history if cascade_result else [str(initial_role)],
+        routing_strategy=(
+            "tier2_first_consultation_cascade" if cascade_result else routing.routing_strategy
+        ),
         mode="direct",
         tokens_generated=primitives.total_tokens_generated,
         formalization_applied=routing.formalization_applied,

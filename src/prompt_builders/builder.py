@@ -210,7 +210,7 @@ class PromptBuilder:
         """
         self.config = config or PromptConfig()
 
-    def _resolve_tools(self) -> str:
+    def _resolve_tools(self, role: str | None = None) -> str:
         """Resolve tools prompt text from file, style, or default.
 
         Priority: tools_file > TOOL_DEFINITION_VARIANT env > style-based > DEFAULT.
@@ -227,7 +227,7 @@ class PromptBuilder:
 
         from src.prompt_builders import codemode_prompt as _cm
 
-        if self.config.codemode and _cm.prompt_compact_enabled():  # CM-COMPACT (default off)
+        if self.config.codemode and _cm.prompt_compact_enabled(role=role):  # CM-COMPACT (default off)
             from src.prompt_builders.tool_selector import selector_variant
 
             return _cm.compact_tools_text(selector_active=selector_variant() != "off")
@@ -258,7 +258,7 @@ class PromptBuilder:
             )
         return tools_text
 
-    def _resolve_rules(self) -> str:
+    def _resolve_rules(self, role: str | None = None) -> str:
         """Resolve rules prompt text from file or default.
 
         Priority: rules_file > DEFAULT_ROOT_LM_RULES.
@@ -270,7 +270,7 @@ class PromptBuilder:
                 _log.warning("Failed to read rules_file %s: %s", self.config.rules_file, exc)
         from src.prompt_builders import codemode_prompt as _cm
 
-        if self.config.codemode and _cm.prompt_compact_enabled():  # CM-COMPACT (default off)
+        if self.config.codemode and _cm.prompt_compact_enabled(role=role):  # CM-COMPACT (default off)
             return _cm.compact_rules()
         if self.config.codemode and _cm.prompt_v2_enabled():  # codemode fix 3 (default off; tool-task variant only)
             return _cm.v2_rules()
@@ -334,7 +334,7 @@ class PromptBuilder:
         _counter_tail = _stable_prefix or bool(getattr(_get_features(), "repl_turn_counter_tail", False))
         from src.prompt_builders import codemode_prompt as _cm
 
-        if self.config.codemode and _cm.prompt_compact_enabled():
+        if self.config.codemode and _cm.prompt_compact_enabled(role=role):
             _system_text = _cm.COMPACT_SYSTEM
         elif self.config.codemode and _cm.prompt_v2_enabled():
             _system_text = _cm.V2_SYSTEM  # codemode fix 3 (default off; tool-task variant only)
@@ -342,9 +342,9 @@ class PromptBuilder:
             _system_text = resolve_prompt("root_lm_system", _ROOT_LM_SYSTEM_FALLBACK)
         prompt = RootLMPrompt(
             system=with_agent_file(_system_text, role) if role else _system_text,
-            tools=self._resolve_tools() if _stable_prefix else _selected_tools_or(self._resolve_tools(), original_prompt),
+            tools=self._resolve_tools(role) if _stable_prefix else _selected_tools_or(self._resolve_tools(role), original_prompt),
             selected_tools=(_selected_block_only(original_prompt) if _stable_prefix else ""),
-            rules=self._resolve_rules(),
+            rules=self._resolve_rules(role),
             state=state if _counter_tail else f"Turn {turn + 1}\n{state}",
             task=original_prompt,
             instruction="Answer or write code. End with FINAL().\n\n",

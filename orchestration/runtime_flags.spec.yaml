@@ -151,7 +151,6 @@ flags:
   memrl_dswap_bias_audit: baseline
   mock_mode: baseline
   model_fallback: baseline
-  model_grading: baseline
   monty_repl: baseline
   observed_dependency_logging: baseline
   openai_compat: baseline
@@ -251,7 +250,6 @@ flags:
   structured_delimiters: baseline
   structured_read_only: baseline
   structured_tool_output: baseline
-  swarm_fanout: baseline
   task_token_budget: baseline
   test_result_skip_aware: baseline
   thinking_budget_headroom: baseline

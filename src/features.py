@@ -222,12 +222,11 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # Tool output compression
     FeatureSpec("tool_output_compression", False, False, "TOOL_OUTPUT_COMPRESSION", "Compress verbose output"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
-    FeatureSpec("trajectory_artifact", False, False, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
+    FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
     # Output spill
     FeatureSpec("output_spill_to_file", False, True, "OUTPUT_SPILL_TO_FILE", "Spill truncated output to file"),
     FeatureSpec("spill_extractive_summary", False, False, "SPILL_EXTRACTIVE_SUMMARY", "REPL-EMB-3.1: spill summary is verbatim head/tail + top-k task-relevant chunks (no worker call) instead of the 512-token worker summary"),
     # Pipeline monitoring
-    FeatureSpec("model_grading", False, False, "MODEL_GRADING", "Post-hoc model-graded evals"),
     # P-BENCH-3 A7: eval-batch serving-class switch. Metadata/shadow support may
     # land separately, but execution routing remains off until this flag is set.
     FeatureSpec("eval_batch_serving", False, False, "EVAL_BATCH_SERVING", "Route eval batches through an evidence-gated batch-serving class"),
@@ -376,7 +375,6 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("tool_call_parse_error_retry", False, False, "TOOL_CALL_PARSE_ERROR_RETRY", "llama_server chat-completions (batch incl. the /v1 client-tool path, and the stream path): when the SERVER fails to parse a tool call, re-prompt ONCE in the same session with a short correction. Triggers: error.type == tool_call_parse_error (autokernel strict Qwen parser, PFXC-TOOLPARSE: HTTP 500 body or SSE error event; keyed on the type, never the status, so other 5xx stay on the infra path) and native tool parser loss (current servers; a truncated opener is not retried). A second failure raises a format error (FORMAT is no-escalate: no tier escalation, no model fallback; /v1 clients get an error). Counted by role and outcome (retried_ok|failed); raw_excerpt goes to telemetry only. Off = no detection, identical behaviour"),
     FeatureSpec("tool_call_arg_leak_guard", False, False, "TOOL_CALL_ARG_LEAK_GUARD", "Client-side belt-and-braces beside tool_call_parse_error_retry (same retry seam, llama_server chat-completions incl. the /v1 client-tool path): reject parsed tool-call argument values (recursing into dicts/lists) containing tool-call markup (<parameter=, <function=, <tool_call>, </tool_call>, </parameter>, </function>) that the server's parser copied from malformed nested XML. Re-prompts ONCE (shared with the parse-error flag: one retry per call, not two); a second leak fails as a model format error (FORMAT is no-escalate: no tier escalation, no model fallback). Counted by role, trigger arg_leak and outcome. Off = no validation, identical behaviour"),
     # intake-614/615 DAR-6 scaffolding (default-off in BOTH test and prod; no production routing until DAR-6.5 A/B clears)
-    FeatureSpec("swarm_fanout", False, False, "SWARM_FANOUT", "DAR-6.1: fan high-injection-risk prompts to N>=2 concurrent serves + BT-aggregate (J14). Scaffolding only — default-off until the DAR-6.5 injection-suite A/B clears (handoffs/active/decision-aware-routing.md § DAR-6.5)."),
     # P21.A test-time compute: DeepConf offline confidence-filtered self-consistency (intake-603)
     FeatureSpec("deepconf", False, False, "DEEPCONF", "DeepConf offline confidence-filtered self-consistency"),
     # RD-5 Reviewer decision plane (shadow/enforce split; intake-849 P2). Both default-off
@@ -454,7 +452,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("repl_explicit_final_strict", False, False, "REPL_EXPLICIT_FINAL_STRICT", "codemode fix 1 strict: only an obvious answer VALUE is auto-wrapped as FINAL (ORCHESTRATOR_REPL_EXPLICIT_FINAL=strict); implies repl_explicit_final", env_parse=_env_in("1", "true", "on", "yes", "strict"), env_name="ORCHESTRATOR_REPL_EXPLICIT_FINAL"),
     FeatureSpec("repl_turn_memory", False, False, "REPL_TURN_MEMORY", "codemode fix 2: last N REPL turns of code + output/error in the root prompt (ORCHESTRATOR_REPL_TURN_MEMORY=N; runtime ON = N 4)", env_parse=_env_positive_int, env_on="4", env_off="0"),
     FeatureSpec("codemode_prompt_v2", False, False, "CODEMODE_PROMPT", "codemode fix 3: v2 code-mode root prompt for task_root-scoped tool requests (ORCHESTRATOR_CODEMODE_PROMPT=v2)", env_parse=_env_in("v2"), env_on="v2", env_off=""),
-    FeatureSpec("codemode_prompt_compact", False, False, "CODEMODE_PROMPT_COMPACT", "CM-COMPACT: compact code-mode root prompt variant (intake-2789, default off)", env_on="1", env_off="0"),
+    FeatureSpec("codemode_prompt_compact", False, False, "CODEMODE_PROMPT_COMPACT", "CM-COMPACT: compact code-mode root prompt variant (intake-2789); prod default ON only for role=frontdoor when ORCHESTRATOR_CODEMODE_PROMPT_COMPACT is unset (explicit 1/0 env or runtime override wins for all roles)", env_on="1", env_off="0"),
     FeatureSpec("codemode_stubs", False, False, "CODEMODE_STUBS", "codemode fix 4: typed Python stubs for picked tools, bound as direct REPL functions returning Python objects", env_on="1", env_off="0"),
     FeatureSpec("repl_tool_search", False, False, "REPL_TOOL_SEARCH", "CM-2: search_tools / describe_tool in the REPL", env_on="1", env_off="0"),
     FeatureSpec("structured_read_only", False, False, "STRUCTURED_READ_ONLY", "CM-3: ToolOutput envelope for read-only tools only (write tools keep today's shape); companion of codemode_stubs", env_on="1", env_off="0"),
@@ -474,7 +472,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("test_result_skip_aware", False, False, "TEST_RESULT_SKIP_AWARE", "HF-SKIPS: pytest runs parse passed/failed/skipped/xfailed + skip reasons from the FULL output; an all-skipped or zero-passed rc==0 run is inconclusive (cause 'skipped'), not passed (default off)", env_on="1", env_off="0"),
     FeatureSpec("deploy_ancestry_guard", False, False, "DEPLOY_ANCESTRY_GUARD", "HF-DEPLOY-ANCESTRY: `reload` refuses a code ref that is not a descendant of the last-deployed ref (git merge-base --is-ancestor; --allow-rollback overrides), and revert_code_mutation refuses when the file no longer matches the mutation's post-apply hash (default off)", env_on="1", env_off="0"),
     FeatureSpec("timeout_contention_class", False, False, "TIMEOUT_CONTENTION_CLASS", "HF-TIMEOUT-CLASS: label every eval timeout provenance row contention/model_slow/unknown from host covariates and report timeout rate per class; label only, no exclusion change (default off)", env_on="1", env_off="0"),
-    FeatureSpec("thinking_budget_headroom", False, False, "THINKING_BUDGET_HEADROOM", "AEI-THINK-HEADROOM: a chat-lane request's thinking_budget_tokens is clamped to max_tokens minus an answer floor (ORCHESTRATOR_THINKING_ANSWER_FLOOR_TOKENS, default 256) so a turn cannot spend its whole cap thinking; a reply with empty content, non-empty reasoning_content and finish_reason=length is stamped failure_reason=thinking_exhausted (distinct from empty_generation). Off = byte-identical request bodies and results"),
+    FeatureSpec("thinking_budget_headroom", False, True, "THINKING_BUDGET_HEADROOM", "AEI-THINK-HEADROOM: a chat-lane request's thinking_budget_tokens is clamped to max_tokens minus an answer floor (ORCHESTRATOR_THINKING_ANSWER_FLOOR_TOKENS, default 256) so a turn cannot spend its whole cap thinking; a reply with empty content, non-empty reasoning_content and finish_reason=length is stamped failure_reason=thinking_exhausted (distinct from empty_generation). Off = byte-identical request bodies and results"),
     FeatureSpec("tool_denial_names_allowed", False, False, "TOOL_DENIAL_NAMES_ALLOWED", "HF-DENIALS: every tool denial string (blocked shell commands, run_shell safety block, path-not-allowed, REPL sandbox hint) names the allowed set or says there is none (default off; off = legacy text)", env_on="1", env_off="0"),
     FeatureSpec("delegation_scope_fence", False, False, "DELEGATION_SCOPE_FENCE", "Delegation briefing: role instructions only on turn 0 (continuation reminder after) plus optional anti-ceremony scope-fence block (default off)"),
     FeatureSpec("delegation_untrusted_data_field", False, False, "DELEGATION_UNTRUSTED_DATA_FIELD", "AEI-LAUNDER-FIX-1: previous-turn REPL output/error and specialist reports travel in a delimited data block labelled as data, not interpolated into the child-role instruction (default off)", env_on="1", env_off="0"),
@@ -1032,7 +1030,6 @@ class Features:
     final_schema_validation: bool = False  # Validate FINAL() value against caller JSON Schema
 
     # Pipeline monitoring: model-graded subjective evals
-    model_grading: bool = False  # Post-hoc model-graded evals via the live worker-general path
 
     # P-BENCH-3 A7: opt-in eval-batch serving-class switch.
     eval_batch_serving: bool = False
@@ -1117,7 +1114,6 @@ class Features:
     review_before_commit_targeted_gate: bool = False  # J17 targeted high-risk edit-shape consult gate
 
     # intake-614/615 DAR-6 (default-off; scaffolding only — no production routing until DAR-6.5 A/B clears)
-    swarm_fanout: bool = False  # DAR-6.1: fan high-injection-risk prompts to N≥2 concurrent serves + BT-aggregate (J14)
     # P21.A test-time compute: DeepConf offline confidence-filtered self-consistency (intake-603).
     # When on, the caller filters low-confidence reasoning traces (bottom-10% group confidence
     # from per-token top-k logprobs) and takes a confidence-weighted majority vote. Default OFF;

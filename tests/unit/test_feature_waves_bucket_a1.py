@@ -48,11 +48,11 @@ BUCKET_B = (
     "v1_chat_routing_parity",
 )
 HELD_A1: set[str] = set()
+PROMOTED_DEFAULT_PROD = {"thinking_budget_headroom"}
 BUCKET_C_SAMPLE = (
     "binding_routing",
     "compaction_shadow",
     "deepconf",
-    "swarm_fanout",
     "tool_selector_shadow",
     "ure_uncertainty_escalation",
 )
@@ -62,7 +62,8 @@ BUCKET_C_SAMPLE = (
 def test_bucket_a1_production_env_honors_rollout_and_hold(name):
     spec = _REGISTRY_BY_NAME[name]
     enabled = name not in HELD_A1
-    assert spec.default_prod is False  # Rollout policy stays separate from defaults.
+    # Rollout policy stays separate from defaults, except flags promoted to default_prod (S3-P2c).
+    assert spec.default_prod is (name in PROMOTED_DEFAULT_PROD)
     assert PRODUCTION_FEATURE_WAVE_OVERRIDES[name] is enabled
     assert production_feature_env()[f"{FEATURE_ENV_PREFIX}{spec.env_var}"] == (
         "1" if enabled else "0"

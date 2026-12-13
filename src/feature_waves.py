@@ -101,6 +101,8 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     # SELECTOR-HARDEN 2026-12-11: C3 66/66, B2 89.4%; C2 shadow stays off.
     "repl_embedding_pool": True,
     "tool_selector": True,
+    # S3-P2c: trajectory_artifact no-ops unless ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR is set.
+    "trajectory_artifact": True,
 }
 
 

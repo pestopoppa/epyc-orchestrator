@@ -34,10 +34,11 @@ def _reset(monkeypatch):
     reset_features()
 
 
-def test_flag_defaults_off_in_both_modes():
+def test_flag_defaults_off_in_test_on_in_prod():
     assert Features().thinking_budget_headroom is False
     spec, = [s for s in _FEATURE_REGISTRY if s.name == "thinking_budget_headroom"]
-    assert spec.default_test is spec.default_prod is False
+    assert spec.default_test is False
+    assert spec.default_prod is True  # S3-P2c promotion
 
 
 def test_flag_is_wired_for_autopilot():

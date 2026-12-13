@@ -26,9 +26,36 @@ def prompt_v2_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return str(env.get(ENV_PROMPT, "")).strip().lower() == "v2"
 
 
-def prompt_compact_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    env = flag_env() if environ is None else environ
-    return str(env.get(ENV_COMPACT, "")).strip().lower() in ("1", "true", "on", "yes")
+def prompt_compact_enabled(environ: Mapping[str, str] | None = None, *, role: str | None = None) -> bool:
+    """CM-COMPACT gate. ``role=None`` keeps the legacy all-roles reading (flag_env view).
+
+    With a ``role``: an explicit env value (1/true/on/yes -> on, 0/false/off/no -> off) or a runtime
+    override wins for every role; when neither is set, only ``frontdoor`` follows the
+    ``codemode_prompt_compact`` feature flag (prod default ON), so e.g. ``coder_escalation`` stays on C3_baseline.
+    The raw process env is read (not the flag_env view) so the prod ``ORCHESTRATOR_FEATURE_*`` alias is not
+    mistaken for an explicit all-roles opt-in.
+    """
+    if role is None:
+        env = flag_env() if environ is None else environ
+        return str(env.get(ENV_COMPACT, "")).strip().lower() in ("1", "true", "on", "yes")
+    import os
+
+    raw = str((os.environ if environ is None else environ).get(ENV_COMPACT, "")).strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if environ is None:
+        from src.flag_env import runtime_overrides
+
+        override = runtime_overrides().get("codemode_prompt_compact")
+        if override is not None:
+            return bool(override)
+    if str(role).strip().lower() != "frontdoor":
+        return False
+    from src.features import features
+
+    return bool(getattr(features(), "codemode_prompt_compact", False))
 
 
 def _stubs_on(environ: Mapping[str, str] | None = None) -> bool:

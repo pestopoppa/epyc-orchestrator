@@ -279,6 +279,11 @@ FAST_NO_THINK_ROLES = frozenset({
 SPECIALIST_THINK_ROLES = frozenset({"coder_escalation", "architect_critic", "architect_general"})
 SPECIALIST_ROLE_BUDGET = 16384
 MIN_REASONING_BUDGET = 64
+# DS41F (architect_general, deepseek-v41-flash-epyc-v1.jinja): enable_thinking=False + budget 0 on a
+# long-context, non-short-answer call returns an immediate empty EOS; native thinking with >=160 tokens
+# measured 12/12 at 1.47x. Tight calls (max_tokens <= 256) keep the budget-0 / thinking-off path.
+DS41F_MIN_THINKING_BUDGET = 160
+DS41F_GUARD_MIN_MAX_TOKENS = 512
 _BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget", "thinking_budget_tokens")
 
 
@@ -331,16 +336,24 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
          if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool)),
         None,
     )
+    ds41f_guard = (
+        role.startswith("architect") and cap >= DS41F_GUARD_MIN_MAX_TOKENS and headroom_enabled()
+    )
     if existing is not None and existing >= 0:
+        if ds41f_guard and existing < DS41F_MIN_THINKING_BUDGET and caller is None:
+            payload.pop("reasoning_budget", None)
+            payload["reasoning_budget_tokens"] = DS41F_MIN_THINKING_BUDGET
         return  # caller-supplied budgets are governed solely by thinking_budget_headroom
     headroom = max(answer_floor_tokens(), cap // 4)
     budget = bounded_reasoning_budget(
         SPECIALIST_ROLE_BUDGET if existing is None else existing, cap, headroom
     )
+    if ds41f_guard:
+        budget = max(budget, DS41F_MIN_THINKING_BUDGET)
     payload.pop("reasoning_budget", None)
     # llama-server v13.1 (server-common.cpp) reads reasoning_budget_tokens.
     payload["reasoning_budget_tokens"] = budget
-    if budget == 0 and caller is None and ("enable_thinking" not in ctk or headroom_enabled()):
+    if budget == 0 and not ds41f_guard and caller is None and ("enable_thinking" not in ctk or headroom_enabled()):
         # No thinking headroom: disable thinking outright so custom jinja
         # templates (e.g. DS41F) don't burn max_tokens in reasoning_content.
         ctk["enable_thinking"] = False
