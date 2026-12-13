@@ -8,6 +8,7 @@ callers (tests + production code) keep working unchanged.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -19,6 +20,16 @@ def _retr_cfg():
     from src.config import get_config
 
     return get_config().memrl_retrieval
+
+
+def _env_float(name: str, default: Optional[float]) -> Optional[float]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -101,6 +112,24 @@ class RetrievalConfig:
         default_factory=lambda: _retr_cfg().risk_budget_guardrail_max_abstain_rate
     )
     prior_strength: float = field(default_factory=lambda: _retr_cfg().prior_strength)
+
+    # Wave B: read-time era decay (0 = disabled). Shrinks Q toward 0.5 by
+    # 0.5 ** (age_days / half_life); never mutates stored rows.
+    era_decay_half_life_days: float = field(
+        default_factory=lambda: _env_float("EPYC_MEMRL_ERA_DECAY_HALF_LIFE_DAYS", 0.0) or 0.0
+    )
+    # Extra multiplicative shrink (0-1) when row model_id != era_current_model_id.
+    era_model_mismatch_penalty: float = field(
+        default_factory=lambda: _env_float("EPYC_MEMRL_ERA_MODEL_MISMATCH_PENALTY", 0.0) or 0.0
+    )
+    era_current_model_id: str = field(
+        default_factory=lambda: os.environ.get("EPYC_MEMRL_ERA_CURRENT_MODEL_ID", "").strip()
+    )
+    # Wave B: per-embedding min_similarity for EG2@256 (None = use min_similarity).
+    eg2_min_similarity: Optional[float] = field(
+        default_factory=lambda: _env_float("EPYC_EG2_MIN_SIMILARITY", None)
+    )
+    eg2_dim: int = 256
 
     # Cache-aware expected cost model
     warm_probability_hit: float = field(default_factory=lambda: _retr_cfg().warm_probability_hit)

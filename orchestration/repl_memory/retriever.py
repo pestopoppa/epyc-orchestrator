@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import datetime, timezone
 from numbers import Real
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -104,6 +105,42 @@ class TwoPhaseRetriever:
         self._last_prefix_tokens: int = 0
         self._server_urls: Optional[Dict[str, str]] = None
         self._risk_budget_stats: Dict[str, int] = {"events": 0, "abstains": 0}
+
+    def _effective_min_similarity(self, embedding: Any) -> float:
+        """min_similarity, overridden by eg2_min_similarity for 256-d queries."""
+        eg2 = getattr(self.config, "eg2_min_similarity", None)
+        dim = getattr(self.config, "eg2_dim", 256)
+        try:
+            if eg2 is not None and int(np.asarray(embedding).shape[-1]) == int(dim):
+                return float(eg2)
+        except Exception:
+            pass
+        return self.config.min_similarity
+
+    def _era_adjusted_q(self, memory: MemoryEntry, q: float) -> float:
+        """Read-time era decay of Q toward 0.5 (no-op unless configured)."""
+        hl = getattr(self.config, "era_decay_half_life_days", 0.0)
+        pen = getattr(self.config, "era_model_mismatch_penalty", 0.0)
+        cur = getattr(self.config, "era_current_model_id", "")
+        factor = 1.0
+        if isinstance(hl, Real) and 0.0 < hl:
+            ts = getattr(memory, "updated_at", None) or getattr(memory, "created_at", None)
+            if isinstance(ts, datetime):
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                age = max((datetime.now(timezone.utc) - ts).total_seconds() / 86400.0, 0.0)
+                factor *= 0.5 ** (age / float(hl))
+        if (
+            isinstance(pen, Real)
+            and 0.0 < pen < 1.0
+            and isinstance(cur, str)
+            and cur
+            and memory.model_id != cur
+        ):
+            factor *= 1.0 - float(pen)
+        if factor >= 1.0:
+            return q
+        return 0.5 + (q - 0.5) * factor
 
     def _extract_role_from_memory(self, memory: MemoryEntry) -> str:
         """Best-effort role extraction from memory payload."""
@@ -380,6 +417,7 @@ class TwoPhaseRetriever:
         results = []
         pref_perf, pref_cost, pref_active = _routing_preference_weights(routing_preferences)
         cost_tau = float(getattr(self.config, "cost_tau", 1.0))
+        min_sim = self._effective_min_similarity(embedding)
 
         for memory in candidates:
             if memory.embedding is None:
@@ -389,13 +427,13 @@ class TwoPhaseRetriever:
                 similarity = float(np.dot(query_norm, mem_norm))
 
             # Skip if below similarity threshold
-            if similarity < self.config.min_similarity:
+            if similarity < min_sim:
                 continue
 
             # An optional experimental scorer may replace Q only in the ranking
             # term. Empirical memory Q remains the confidence/risk evidence.
             # Invalid, unsupported, or failed predictions retain the incumbent.
-            selection_q = memory.q_value
+            selection_q = self._era_adjusted_q(memory, memory.q_value)
             selection_source = "q"
             if candidate_value is not None:
                 try:
@@ -935,12 +973,13 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
                 similarity = float(np.dot(query_norm, mem_norm))
 
             # Skip if below similarity threshold
-            if similarity < self.config.min_similarity:
+            if similarity < self._effective_min_similarity(embedding):
                 continue
 
             # Phase 2: Combine similarity and Q-value
             combined = (
-                self.config.q_weight * memory.q_value + (1 - self.config.q_weight) * similarity
+                self.config.q_weight * self._era_adjusted_q(memory, memory.q_value)
+                + (1 - self.config.q_weight) * similarity
             )
 
             # Phase 3: Graph-enhanced scoring (with caching)

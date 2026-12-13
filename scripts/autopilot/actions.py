@@ -1098,12 +1098,34 @@ def _execute_batched_restart_numeric_trial(
     return representative, "numeric_swarm"
 
 
+# Wave D1: zero text-ROI / non-reversible surfaces, suppressed unconditionally.
+DEAD_NUMERIC_SURFACES = frozenset(
+    {"kv_compaction", "spec_decode_role_restart", "pdf_lighton", "lighton_concurrency"}
+)
+# Wave D1: high-leverage v13.1 surfaces the planner should prefer.
+HIGH_ROI_NUMERIC_SURFACES = (
+    "escalation",
+    "memrl_retrieval",
+    "think_harder",
+    "chat_pipeline",
+    "repl_executor",
+)
+
+
+def high_roi_numeric_surfaces(available: Any) -> list[str]:
+    """Priority-ordered high-ROI surfaces, minus dead ones, restricted to ``available``."""
+    avail = set(available) - DEAD_NUMERIC_SURFACES
+    ordered = [x for x in HIGH_ROI_NUMERIC_SURFACES if x in avail]
+    return ordered + sorted(avail - set(ordered))
+
+
 def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
     ctx.state.pop(PLANNER_NUMERIC_STATE_KEY, None)  # AP-67: never inherit an aborted trial's marker
     surface = action.get("surface", "memrl_retrieval")
     explicit_params = _normalize_numeric_trial_params(surface, action.get("params", {}) or {})
     suppressed_surfaces = _planner_convention_bindings(ctx, species="numeric_swarm")
     suppressed_surfaces.update(suppressed_numeric_surfaces())
+    suppressed_surfaces.update(DEAD_NUMERIC_SURFACES)
     if surface in suppressed_surfaces:
         return (
             SkipOutcome(
@@ -1118,10 +1140,7 @@ def _action_numeric_trial(action: dict[str, Any], ctx: _ActionContext):
     # on rejection.  KV compaction mutates request-local cache state, while the
     # AP-3 role-restart surface does not yet expose a production-grade inverse;
     # neither may enter the binding promotion path.
-    if _multitier_runtime_enabled(ctx.settings) and surface in {
-        "kv_compaction",
-        "spec_decode_role_restart",
-    }:
+    if surface in DEAD_NUMERIC_SURFACES:
         return (
             SkipOutcome(
                 "skipped",

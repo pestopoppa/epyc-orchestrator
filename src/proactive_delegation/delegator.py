@@ -78,6 +78,11 @@ logger = logging.getLogger(__name__)
 _MISSING = object()
 
 
+# Wave C: matches the certified v13.1 GPU ``-np 4`` slots; independent steps on
+# distinct orthogonal islands (:8070/:8083/:8074) run concurrently.
+DEFAULT_MAX_CONCURRENT_STEPS = 4
+
+
 class DelegationMode(Enum):
     """The two delegation modes, named explicitly (RD-10a).
 
@@ -379,7 +384,7 @@ class ProactiveDelegator:
 
         if self._review_knobs.fanout_effort_scaling_enabled:
             fanout_budget = self.resolve_fanout_budget(task_ir)
-            requested_parallel = plan.get("parallelism", {}).get("max_concurrent_steps", 2)
+            requested_parallel = plan.get("parallelism", {}).get("max_concurrent_steps", DEFAULT_MAX_CONCURRENT_STEPS)
             planned_agents = max(
                 1,
                 min(len(steps), int(requested_parallel))
@@ -410,7 +415,7 @@ class ProactiveDelegator:
             waves = compute_waves(steps)
             max_concurrent = plan.get("parallelism", {}).get(
                 "max_concurrent_steps",
-                2,
+                DEFAULT_MAX_CONCURRENT_STEPS,
             )
             if fanout_budget is not None:
                 max_concurrent = min(int(max_concurrent), fanout_budget.max_agents)

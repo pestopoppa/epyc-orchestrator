@@ -249,6 +249,25 @@ def _menu_add(
         log.debug("proposal menu entry skipped", exc_info=True)
 
 
+def _rank_proposals_high_roi(menu: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stable-rank numeric_trial proposals on high-ROI v13.1 surfaces first; never raises."""
+    try:
+        from actions import high_roi_numeric_surfaces
+
+        surfaces = {
+            str((p.get("action") or {}).get("surface"))
+            for p in menu
+            if isinstance(p.get("action"), dict) and p["action"].get("surface")
+        }
+        order = {s: i for i, s in enumerate(high_roi_numeric_surfaces(surfaces))}
+        return sorted(
+            menu,
+            key=lambda p: order.get(str((p.get("action") or {}).get("surface")), len(order)),
+        )
+    except Exception:  # noqa: BLE001
+        return list(menu)
+
+
 def build_proposal_menu(
     menu: list[dict[str, Any]] | None,
     *,
@@ -272,7 +291,7 @@ def build_proposal_menu(
             "schema_version": PROPOSAL_MENU_SCHEMA_VERSION,
             "menu_kind": "planner_proposals",
             "observe_only": True,
-            "proposals": list(menu),
+            "proposals": _rank_proposals_high_roi(menu),
             "final_action_digest": final_digest,
             "final_action_stage": stage,
             "critic_decision": critique.decision if critique is not None else None,
@@ -426,6 +445,53 @@ class _DraftAttempt:
     repair_calls: int
     unusable_reason: str
     deterministic_block_reason: str
+
+
+TOURNAMENT_LENSES = (
+    "Lens: focus on routing / escalation improvements.",
+    "Lens: focus on decision-model / MemRL improvements.",
+    "Lens: focus on token-economy / prompt improvements.",
+)
+
+
+def tournament_draft_count() -> int:
+    """AUTOPILOT_PLANNER_TOURNAMENT_N (default 1 = single draft, unchanged)."""
+    try:
+        return max(1, min(len(TOURNAMENT_LENSES), int(os.environ.get("AUTOPILOT_PLANNER_TOURNAMENT_N", "1"))))
+    except ValueError:
+        return 1
+
+
+def _tournament_attempt(
+    ctx: "_PlanningContext", *, provider_name: str, session_id: str | None, n: int
+) -> "_DraftAttempt":
+    """Run n concurrent lens-diversified drafts; critic picks the best valid one."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(i: int) -> "_DraftAttempt":
+        lctx = replace(ctx, prompt=f"{ctx.prompt}\n\n{TOURNAMENT_LENSES[i]}")
+        return _attempt_draft(lctx, provider_name=provider_name, stage=f"draft_tournament_{i}", session_id=None)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        attempts = list(ex.map(one, range(n)))
+    valid = [a for a in attempts if a.action and not a.unusable_reason]
+    if not valid:
+        return attempts[0]
+    if len(valid) == 1:
+        return valid[0]
+    listing = "\n".join(f"[{i}] {json.dumps(a.action, default=str)[:1500]}" for i, a in enumerate(valid))
+    try:
+        critic = ctx.provider_factory(_normalize_provider(ctx.settings.critic))
+        res = critic.invoke(
+            "Pick the single highest-leverage candidate. Reply with only its index.\n" + listing,
+            role="critic", session_id=None, timeout=ctx.timeout, cwd=ctx.cwd,
+        )
+        m = re.search(r"\d+", res.text or "")
+        if m and int(m.group()) < len(valid):
+            return valid[int(m.group())]
+    except Exception:
+        pass
+    return valid[0]
 
 
 def _attempt_draft(
@@ -602,12 +668,18 @@ def plan_with_providers(
         proposal_menu=proposal_menu,
     )
 
-    primary_attempt = _attempt_draft(
-        ctx,
-        provider_name=draft_provider_name,
-        stage="draft_primary",
-        session_id=session_id,
-    )
+    _n_tourney = tournament_draft_count()
+    if _n_tourney > 1:
+        primary_attempt = _tournament_attempt(
+            ctx, provider_name=draft_provider_name, session_id=session_id, n=_n_tourney
+        )
+    else:
+        primary_attempt = _attempt_draft(
+            ctx,
+            provider_name=draft_provider_name,
+            stage="draft_primary",
+            session_id=session_id,
+        )
     draft = primary_attempt.result
     if primary_attempt.provider.supports_resume:
         session_update = draft.session_id

@@ -89,6 +89,27 @@ def _recall_unavailable(reason: str) -> dict:
     }
 
 
+SINGLE_ROLE_PARALLEL_CAP = 4
+MULTI_ISLAND_PARALLEL_CAP = 9  # orthogonal 4+4+1 islands
+
+
+def _item_role(item_roles: list[str] | None, idx: int, default: str) -> str:
+    if item_roles and idx < len(item_roles) and item_roles[idx]:
+        return item_roles[idx]
+    return default
+
+
+def parallel_worker_cap(
+    work_items: list[str], target_role: str, item_roles: list[str] | None = None
+) -> int:
+    """Worker cap: 4 for a single role (unchanged); per-island 4 across distinct roles."""
+    n = len(work_items)
+    roles = {r for r in (item_roles or []) if r}
+    if len(roles) <= 1:
+        return min(SINGLE_ROLE_PARALLEL_CAP, n)
+    return min(MULTI_ISLAND_PARALLEL_CAP, SINGLE_ROLE_PARALLEL_CAP * len(roles), n)
+
+
 class _RoutingMixin:
     """Mixin providing routing and delegation tools (_recall, _escalate, _my_role, _route_advice, _delegate).
 
@@ -904,6 +925,7 @@ class _RoutingMixin:
         reason: str = "",
         persona: str = "",
         target_role_raw: str | None = None,
+        item_roles: list[str] | None = None,
     ) -> list[str]:
         """Execute parallel delegation to multiple workers.
 
@@ -959,7 +981,7 @@ class _RoutingMixin:
 
         results: list[str] = []
         # Limit concurrent workers to prevent resource exhaustion
-        max_workers = min(4, len(work_items))
+        max_workers = parallel_worker_cap(work_items, target_role, item_roles)
         parallel_group_id = (
             new_parallel_group_id() if delegation_record_capture_enabled() else None
         )
@@ -972,7 +994,7 @@ class _RoutingMixin:
                 executor.submit(
                     run_in_context(self._delegate_single_item),
                     item,
-                    target_role,
+                    _item_role(item_roles, idx, target_role),
                     persona,
                     reason,
                     parallel_group_id,

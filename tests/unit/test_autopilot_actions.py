@@ -1101,8 +1101,8 @@ def test_numeric_trial_normalizes_short_explicit_surface_param(monkeypatch) -> N
 
     action = {
         "type": "numeric_trial",
-        "surface": "kv_compaction",
-        "params": {"keep_ratio": 0.5},
+        "surface": "thinking_headroom",
+        "params": {"answer_floor_tokens": 256},
     }
     result, species = actions._action_numeric_trial(
         action,
@@ -1110,8 +1110,8 @@ def test_numeric_trial_normalizes_short_explicit_surface_param(monkeypatch) -> N
     )
 
     assert species == "numeric_swarm"
-    assert applied == [{"kv.keep_ratio": 0.5}]
-    assert action["params"] == {"kv.keep_ratio": 0.5}
+    assert applied == [{"thinking.answer_floor_tokens": 256}]
+    assert action["params"] == {"thinking.answer_floor_tokens": 256}
     assert result.details["numeric_trial_applied_params"] == action["params"]
 
 
