@@ -35,14 +35,29 @@ def _has_mark(args: str) -> bool:
     return any(m in args for m in _MARK)
 
 
+def _unescape_json_fragment(v: str) -> str:
+    if '\\"' not in v and "\\n" not in v and "\\t" not in v:
+        return v
+    try:
+        return json.loads(f'"{v}"')
+    except ValueError:
+        return v.replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t")
+
+
 def _val(v: str, is_str: str | None) -> Any:
-    v = v.strip("\n") if is_str != "true" else v
+    cand = v.strip("\n") if is_str != "true" else v
     if is_str != "true":
         try:
-            return json.loads(v)
+            return json.loads(cand)
         except ValueError:
             pass
-    return v
+    unesc = _unescape_json_fragment(cand)
+    if is_str != "true" and unesc != cand:
+        try:
+            return json.loads(unesc)
+        except ValueError:
+            pass
+    return unesc
 
 
 def _params(block: str) -> dict[str, Any]:
