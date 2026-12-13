@@ -23,7 +23,7 @@ consumed by ``knowledge_distiller`` (AP-29).
 
 from __future__ import annotations
 
-from src.embedding_dims import LEGACY_EMBEDDING_DIM
+from src.embedding_dims import resolve_store_embedding_dim
 import hashlib
 import json
 import logging
@@ -296,19 +296,6 @@ class StrategyStore:
     embedding generation (hash-based fallback if no model available).
     """
 
-    @staticmethod
-    def _resolve_embedding_dim(path: Path) -> int:
-        """embedding_model.json ``dim`` > EPYC_EMBEDDING_TRUNCATE_DIM > legacy 1024."""
-        try:
-            dim = json.loads((path / "embedding_model.json").read_text()).get("dim")
-            if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
-                return dim
-        except (OSError, ValueError, AttributeError):
-            pass
-        from src.embedding_dims import default_truncate_dim
-
-        return default_truncate_dim() or LEGACY_EMBEDDING_DIM
-
     def __init__(
         self,
         path: str | Path = DEFAULT_STRATEGY_PATH,
@@ -328,9 +315,7 @@ class StrategyStore:
                     f"{self.path / 'strategies.db'} is missing; refusing to recreate the "
                     "strategy store (pass create=True for first-time init)")
         self.path.mkdir(parents=True, exist_ok=True)
-        if embedding_dim is None:
-            embedding_dim = self._resolve_embedding_dim(self.path)
-        self.embedding_dim = embedding_dim
+        self.embedding_dim = resolve_store_embedding_dim(self.path, embedding_dim)
 
         # Initialize embedder (accepts mock/custom embedders for testing)
         self._embedder = embedder
@@ -347,7 +332,7 @@ class StrategyStore:
         from orchestration.repl_memory.faiss_store import FAISSEmbeddingStore
         self._faiss = FAISSEmbeddingStore(
             path=self.path,
-            dim=embedding_dim,
+            dim=self.embedding_dim,
             index_filename="strategy_embeddings.faiss",
             id_map_filename="strategy_id_map.npy",
         )

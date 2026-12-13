@@ -15,7 +15,7 @@ Enhanced with optional graph integration:
 
 from __future__ import annotations
 
-from src.embedding_dims import LEGACY_EMBEDDING_DIM
+from src.embedding_dims import resolve_store_embedding_dim
 import asyncio
 import fcntl
 import json
@@ -255,12 +255,15 @@ class EpisodicStore:
         self,
         db_path: Path = DEFAULT_DB_PATH,
         embeddings_path: Optional[Path] = None,
-        embedding_dim: int = LEGACY_EMBEDDING_DIM,  # BGE-large-en-v1.5 embedding dim
+        embedding_dim: int | None = None,  # None: marker > env > 1024
         use_faiss: bool = True,
         flush_interval: float = 10.0,  # Write-behind flush interval (seconds)
     ):
         self.db_path = Path(db_path)
-        self.embedding_dim = embedding_dim
+        self.embedding_dim = resolve_store_embedding_dim(
+            self.db_path if use_faiss else (self.db_path.parent if self.db_path.suffix == ".db" else self.db_path),
+            embedding_dim,
+        )
         self.use_faiss = use_faiss
 
         # Write-behind state

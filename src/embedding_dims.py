@@ -158,7 +158,21 @@ def marker_dim(store_dir: str | os.PathLike[str]) -> int | None:
     return int(dim) if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else None
 
 
+def resolve_store_embedding_dim(
+    path: "Path | str | None", explicit_dim: int | None = None
+) -> int:
+    """Store dim: explicit > ``<path>/embedding_model.json`` dim > truncate env > legacy 1024."""
+    if explicit_dim is not None:
+        return int(explicit_dim)
+    if path is not None:
+        pinned = marker_dim(path)
+        if pinned is not None:
+            return pinned
+    return default_truncate_dim() or LEGACY_EMBEDDING_DIM
+
+
 __all__ = [
+    "resolve_store_embedding_dim",
     "EG2_NATIVE_DIM",
     "EG2_SIDE_PREFIXES",
     "EG2_SERVED_DIM",

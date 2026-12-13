@@ -9,7 +9,7 @@ Storage location: /workspace/orchestration/repl_memory/sessions/
 
 from __future__ import annotations
 
-from src.embedding_dims import LEGACY_EMBEDDING_DIM, marker_dim
+from src.embedding_dims import marker_dim, resolve_store_embedding_dim
 import json
 import logging
 import math
@@ -300,7 +300,7 @@ class SQLiteSessionStore(BaseSessionStore):
         self,
         db_path: Path | str = DEFAULT_DB_PATH,
         embeddings_path: Path | str = DEFAULT_EMBEDDINGS_PATH,
-        embedding_dim: int = LEGACY_EMBEDDING_DIM,  # BGE-large embedding dim (matches TaskEmbedder)
+        embedding_dim: int | None = None,  # None: marker > env > 1024
         graph_snapshot_retention_runs: int = DEFAULT_GRAPH_SNAPSHOT_RETENTION_RUNS,
         graph_snapshot_retention_per_run: int = DEFAULT_GRAPH_SNAPSHOT_RETENTION_PER_RUN,
         conversation_retention_max_turns: int | None = None,
@@ -327,7 +327,7 @@ class SQLiteSessionStore(BaseSessionStore):
             raise ValueError("conversation_retention_max_age_days must be a finite non-negative number")
         self.db_path = Path(db_path)
         self.embeddings_path = Path(embeddings_path)
-        self.embedding_dim = embedding_dim
+        self.embedding_dim = resolve_store_embedding_dim(self.embeddings_path.parent, embedding_dim)
         self.graph_snapshot_retention_runs = graph_snapshot_retention_runs
         self.graph_snapshot_retention_per_run = graph_snapshot_retention_per_run
         self.conversation_retention_max_turns = conversation_retention_max_turns

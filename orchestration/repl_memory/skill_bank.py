@@ -15,7 +15,7 @@ See also: ALMA (Xiong et al., 2026) — meta-learned memory designs
 
 from __future__ import annotations
 
-from src.embedding_dims import LEGACY_EMBEDDING_DIM
+from src.embedding_dims import resolve_store_embedding_dim
 import json
 import logging
 import sqlite3
@@ -191,7 +191,7 @@ class SkillBank:
         self,
         db_path: Optional[Path] = None,
         faiss_path: Optional[Path] = None,
-        embedding_dim: int = LEGACY_EMBEDDING_DIM,
+        embedding_dim: int | None = None,
     ):
         if db_path is None:
             db_path = DEFAULT_SKILLBANK_PATH / "skills.db"
@@ -200,7 +200,7 @@ class SkillBank:
 
         self.db_path = Path(db_path)
         self.faiss_path = Path(faiss_path)
-        self.embedding_dim = embedding_dim
+        self.embedding_dim = resolve_store_embedding_dim(self.faiss_path, embedding_dim)
 
         # Ensure directories exist
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
