@@ -3397,7 +3397,15 @@ DS41F_HERETIC_LORA_PATH = (
 
 def _is_v13_binary(path: str | Path | None) -> bool:
     # Substring match covers v13 (940a961bf) and v13.1 (b50185a54) build paths.
-    return bool(path) and "v13" in str(path)
+    if not path:
+        return False
+    p = Path(path)
+    if str(path) and "v13" in str(path):
+        return True
+    try:
+        return p.exists() and "v13" in str(p.resolve())
+    except OSError:
+        return False
 
 
 def build_exl3_3p05bpw_dflash2_rocm1_command(
@@ -3525,7 +3533,10 @@ def build_cpu_40t_cool_disjoint_nodes23_command(
         threads,
         "-tb",
         threads,
+        *str(profile.get("args", "")).split(),
     ]
+    if profile.get("chat_template_file"):
+        argv += ["--chat-template-file", str(profile["chat_template_file"])]
     return PostV13ProfileCommand(
         "cpu_40t_cool_disjoint_nodes23", tuple(argv), dict(profile["env"]), port=port
     )
@@ -3561,7 +3572,7 @@ def build_cpu_48t_cool_nodes23_command(
     argv[argv.index("-t") + 1] = threads
     argv[argv.index("-tb") + 1] = threads
     if v13_binary is not None:
-        if not _is_v13_binary(Path(v13_binary).resolve()) and not _is_v13_binary(v13_binary):
+        if not _is_v13_binary(v13_binary):
             raise ValueError(f"not a v13 binary path: {v13_binary}")
         argv[argv.index("-c") + 2] = str(v13_binary)
     if lora_path:
