@@ -240,6 +240,9 @@ class BackendHealthTracker:
             "timeout": "timeout",
             "request_error": "connection_error",
             "connect_error": "connection_error",
+            "thinking_exhausted": "thinking_exhausted",
+            "reasoning_only": "thinking_exhausted",
+            "empty_generation": "empty_generation",
         }.get(typed)
         if mapped:
             return mapped

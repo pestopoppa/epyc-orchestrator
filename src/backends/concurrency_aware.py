@@ -1483,8 +1483,11 @@ class ConcurrencyAwareBackend:
             # Request-sized (or load-induced) KV exhaustion is not endpoint
             # ill-health; counting it would open the circuit on a healthy server.
             return
-        if getattr(result, "failure_reason", "") == "client_parse_error":
-            # A2-16: our own response-handling bug, not endpoint ill-health.
+        from src.backends.llama_server import NON_TRANSPORT_FAILURE_REASONS
+
+        if getattr(result, "failure_reason", "") in NON_TRANSPORT_FAILURE_REASONS:
+            # A2-16 client parse bugs and reasoning-only/thinking-exhausted generations
+            # (server healthy, answered over HTTP) are not endpoint ill-health.
             return
         success = bool(getattr(result, "success", True))
         partial = bool(getattr(result, "partial", False))

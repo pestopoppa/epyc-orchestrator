@@ -269,3 +269,74 @@ def is_thinking_exhausted(
         and bool((reasoning_content or "").strip())
         and finish_reason == "length"
     )
+
+
+# -- TOC-CMP-11: per-role enable_thinking / reasoning_budget_tokens defaults ---------------
+FAST_NO_THINK_ROLES = frozenset({
+    "frontdoor", "worker", "worker_summarize", "worker_general", "worker_explore",
+    "worker_math", "toolrunner",
+})
+SPECIALIST_THINK_ROLES = frozenset({"coder_escalation", "architect_critic", "architect_general"})
+SPECIALIST_ROLE_BUDGET = 16384
+MIN_REASONING_BUDGET = 64
+_BUDGET_KEYS = ("reasoning_budget_tokens", "reasoning_budget", "thinking_budget_tokens")
+
+
+def _caller_enable_thinking(request: Any) -> bool | None:
+    """enable_thinking set explicitly by the caller (not the registry), else None."""
+    sources = (
+        getattr(request, "chat_template_kwargs", None),
+        (getattr(request, "extra", None) or {}).get("chat_template_kwargs")
+        if isinstance(getattr(request, "extra", None), dict) else None,
+    )
+    for source in sources:
+        if isinstance(source, dict) and isinstance(source.get("enable_thinking"), bool):
+            return source["enable_thinking"]
+    return None
+
+
+def bounded_reasoning_budget(role_budget: int, max_tokens: int, headroom: int) -> int:
+    """min(role_budget, max_tokens - headroom), or 0 when that leaves < MIN_REASONING_BUDGET."""
+    room = max_tokens - headroom
+    if room < MIN_REASONING_BUDGET:
+        return 0
+    if role_budget < 0:  # -1 = unrestricted -> bound it by the cap
+        return room
+    return min(role_budget, room)
+
+
+def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: Any) -> None:
+    """Per-role thinking defaults on a /v1/chat/completions body, in place.
+
+    Fast/strict roles (and grammar/json_schema bodies) default to enable_thinking=False;
+    specialist roles that may think get a reasoning_budget_tokens leaving answer headroom
+    below max_tokens, so the stream ends with content rather than reasoning-only.
+    """
+    role = str(role or "")
+    caller = _caller_enable_thinking(request)
+    ctk = payload.get("chat_template_kwargs")
+    ctk = dict(ctk) if isinstance(ctk, dict) else {}
+    strict = any(payload.get(k) for k in ("grammar", "json_schema", "response_format"))
+    if caller is None and (role in FAST_NO_THINK_ROLES or strict):
+        ctk["enable_thinking"] = False
+        payload["chat_template_kwargs"] = ctk
+        return
+    if role not in SPECIALIST_THINK_ROLES or ctk.get("enable_thinking") is False:
+        return
+    cap = payload.get("max_tokens")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return
+    existing = next(
+        (payload[k] for k in _BUDGET_KEYS
+         if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool)),
+        None,
+    )
+    if existing is not None and existing >= 0:
+        return  # caller-supplied budgets are governed solely by thinking_budget_headroom
+    headroom = max(answer_floor_tokens(), cap // 4)
+    budget = bounded_reasoning_budget(
+        SPECIALIST_ROLE_BUDGET if existing is None else existing, cap, headroom
+    )
+    payload.pop("reasoning_budget", None)
+    # llama-server v13.1 (server-common.cpp) reads reasoning_budget_tokens.
+    payload["reasoning_budget_tokens"] = budget

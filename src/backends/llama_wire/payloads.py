@@ -136,10 +136,17 @@ def build_chat_payload(
     if ctk:
         payload["chat_template_kwargs"] = ctk
 
-    from src.backends.repl_thinking_budget import clamp_payload_thinking_budget, request_fields
+    from src.backends.repl_thinking_budget import (
+        apply_role_thinking_defaults,
+        clamp_payload_thinking_budget,
+        request_fields,
+    )
 
     payload.update(request_fields(request, ctk))
     clamp_payload_thinking_budget(payload)
+    apply_role_thinking_defaults(
+        payload, getattr(request, "role", None) or getattr(role_config, "name", ""), request
+    )
 
     from src.security.special_token_defang import defang_chat_payload
 

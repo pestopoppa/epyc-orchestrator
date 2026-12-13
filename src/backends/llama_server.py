@@ -95,6 +95,28 @@ def _empty_generation_failure_after_s() -> float:
         return 30.0
 
 
+# Model-output failures: the server answered over HTTP but the generation had no usable
+# content. These are not endpoint ill-health and must never feed the circuit breaker.
+NON_TRANSPORT_FAILURE_REASONS = frozenset(
+    {"client_parse_error", "thinking_exhausted", "reasoning_only"}
+)
+
+
+def _is_reasoning_only(
+    output: str | None,
+    reasoning: str | None,
+    tool_calls: Any,
+    finish_reason: str | None = None,
+) -> bool:
+    """Empty content with non-empty reasoning_content on non-length stops: thinking, not transport.
+
+    finish_reason == "length" is governed by is_thinking_exhausted() (behind thinking_budget_headroom).
+    """
+    if finish_reason == "length":
+        return False
+    return not tool_calls and not (output or "").strip() and bool((reasoning or "").strip())
+
+
 def _is_empty_long_generation(output: str, elapsed_s: float) -> bool:
     from src.features import features as _get_features
 
@@ -1068,7 +1090,10 @@ class LlamaServerBackend(ModelBackend):
             thinking_exhausted = is_thinking_exhausted(
                 output, reasoning_content, completion_reason, tool_calls
             )
-            if thinking_exhausted:
+            reasoning_only = not thinking_exhausted and _is_reasoning_only(
+                output, reasoning_content, tool_calls, completion_reason
+            )
+            if thinking_exhausted or reasoning_only:
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
                     "Thinking exhausted the cap for %s (tokens=%s): empty content, reasoning present",
@@ -1090,20 +1115,24 @@ class LlamaServerBackend(ModelBackend):
                 tokens_generated=tokens_generated,
                 generation_speed=speed,
                 elapsed_time=elapsed,
-                success=not (empty_generation or thinking_exhausted),
+                success=not (empty_generation or thinking_exhausted or reasoning_only),
                 error_message=(
                     f"Empty generation after {elapsed:.1f}s"
                     if empty_generation else (
                         "Thinking exhausted the token cap before any answer"
-                        if thinking_exhausted else None
+                        if (thinking_exhausted or reasoning_only) else None
                     )
                 ),
                 partial=False,
-                degraded=empty_generation or thinking_exhausted,
-                failure_stage="generation" if (empty_generation or thinking_exhausted) else "",
+                degraded=empty_generation or thinking_exhausted or reasoning_only,
+                failure_stage=(
+                    "generation" if (empty_generation or thinking_exhausted or reasoning_only)
+                    else ""
+                ),
                 failure_reason=(
                     "empty_generation" if empty_generation
-                    else ("thinking_exhausted" if thinking_exhausted else "")
+                    else ("thinking_exhausted" if thinking_exhausted
+                          else ("reasoning_only" if reasoning_only else ""))
                 ),
                 prompt_eval_ms=prompt_eval_ms,
                 generation_ms=generation_ms,
@@ -1916,7 +1945,10 @@ class LlamaServerBackend(ModelBackend):
             thinking_exhausted = is_thinking_exhausted(
                 output, "".join(reasoning_chunks), completion_reason, tool_call_parts
             )
-            if thinking_exhausted:
+            reasoning_only = not thinking_exhausted and _is_reasoning_only(
+                output, "".join(reasoning_chunks), tool_call_parts, completion_reason
+            )
+            if thinking_exhausted or reasoning_only:
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
                     "Thinking exhausted the cap for %s (stream): empty content, reasoning present",
@@ -1939,20 +1971,24 @@ class LlamaServerBackend(ModelBackend):
                 success=(
                     bool(output)
                     or (completion_reason != "read_timeout" and not empty_generation)
-                ) and not thinking_exhausted,
+                ) and not (thinking_exhausted or reasoning_only),
                 error_message=(
                     f"Empty generation after {elapsed:.1f}s"
                     if empty_generation else (
                         "Thinking exhausted the token cap before any answer"
-                        if thinking_exhausted else None
+                        if (thinking_exhausted or reasoning_only) else None
                     )
                 ),
                 partial=interrupted,
-                degraded=empty_generation or thinking_exhausted,
-                failure_stage="generation" if (empty_generation or thinking_exhausted) else "",
+                degraded=empty_generation or thinking_exhausted or reasoning_only,
+                failure_stage=(
+                    "generation" if (empty_generation or thinking_exhausted or reasoning_only)
+                    else ""
+                ),
                 failure_reason=(
                     "empty_generation" if empty_generation
-                    else ("thinking_exhausted" if thinking_exhausted else "")
+                    else ("thinking_exhausted" if thinking_exhausted
+                          else ("reasoning_only" if reasoning_only else ""))
                 ),
                 prompt_eval_ms=prompt_eval_ms,
                 generation_ms=generation_ms,

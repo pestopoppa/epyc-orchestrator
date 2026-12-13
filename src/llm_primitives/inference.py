@@ -2063,12 +2063,15 @@ class InferenceMixin:
             # degraded — not a full success for health tracking, but not a
             # hard failure that should trip the circuit breaker either.
             if backend_url and self.health_tracker and not fleet_managed:
+                from src.backends.llama_server import NON_TRANSPORT_FAILURE_REASONS
+
                 if result.success and not result.partial:
                     self.health_tracker.record_success(backend_url)
                 elif (
                     not result.success
                     and not result.partial
-                    and getattr(result, "failure_reason", "") != "client_parse_error"
+                    and getattr(result, "failure_reason", "")
+                    not in NON_TRANSPORT_FAILURE_REASONS
                 ):
                     self.health_tracker.record_failure(backend_url)
                 # partial results: skip health tracking (neither success nor failure)

@@ -57,6 +57,9 @@ class FailoverReason(str, Enum):
     # healthy and simply contended).
     ADMISSION_DENIED = "admission_denied"
     OOM = "oom"
+    # Server answered over HTTP but spent the cap in reasoning_content (healthy backend).
+    THINKING_EXHAUSTED = "thinking_exhausted"
+    EMPTY_GENERATION = "empty_generation"
 
 
 class Tier(str, Enum):
