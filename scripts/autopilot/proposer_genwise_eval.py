@@ -24,6 +24,14 @@ def row_era(row: dict[str, Any]) -> str | None:
             for k in ERA_KEYS:
                 if src.get(k) not in (None, ""):
                     return str(src[k])
+    fp = row.get("infra_fingerprint")
+    if isinstance(fp, dict) and fp.get("digest"):
+        return f"fp:{str(fp['digest'])[:12]}"
+    bp = row.get("baseline_pin")
+    if isinstance(bp, dict):
+        for k in ("autopilot_speed_era", "eval_quality_era"):
+            if bp.get(k) not in (None, ""):
+                return str(bp[k])
     return None
 
 
