@@ -6936,6 +6936,16 @@ def _type_only_blacklisted_actions(blacklist: list[dict[str, Any]]) -> dict[str,
     return blocked
 
 
+_MENU_CANONICAL_ACTIONS: dict[str, dict[str, Any]] = {
+    "consult_gate_probe": {
+        "type": "consult_gate_probe",
+        "task_suite": "targeted",
+        "turns": 10,
+        "tier": 3,
+    },
+}
+
+
 def _build_action_availability(
     *,
     journal: ExperimentJournal,
@@ -6996,6 +7006,13 @@ def _build_action_availability(
         )
 
     blocked.update(_type_only_blacklisted_actions(blacklist))
+    # Scoped auto-blacklists (e.g. consult_gate_probe tier=3) never match the
+    # type-only filter, so the menu kept pitching the exact blacklisted shape.
+    for _atype, _example in _MENU_CANONICAL_ACTIONS.items():
+        if _atype in known_actions and _atype not in blocked:
+            _hit = check_blacklist(dict(_example), blacklist)
+            if _hit:
+                blocked[_atype] = f"canonical menu shape is blacklisted: {_hit}"
 
     if memory_count < 500:
         blocked["train_routing_models"] = (

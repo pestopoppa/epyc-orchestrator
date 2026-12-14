@@ -232,7 +232,7 @@ _ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
         "enums": {"layer": _HARNESS_LAYERS},
     },
     "consult_gate_probe": {
-        "allowed": {"type", "task_suite", "turns", "tier"},
+        "allowed": {"type", "task_suite", "turns", "tier", "params"},
         "enums": {"task_suite": {"targeted", "bep"}},
     },
     "structural_prune": {
@@ -1326,11 +1326,13 @@ def _validate_str_list(action: dict[str, Any], key: str) -> str | None:
     return None
 
 
-_WRAPPER_NOTE_KEYS = frozenset({"reasoning", "rationale", "note", "justification"})
+_WRAPPER_NOTE_KEYS = frozenset(
+    {"reasoning", "rationale", "note", "justification", "type", "description", "reason", "source"}
+)
 _WRAPPER_NESTED = ("params", "overrides")
 
 
-def _unwrap_scalar(value: Any) -> Any:
+def _unwrap_scalar(value: Any, field: str | None = None) -> Any:
     """``{"value": 10, "reasoning": ...}`` -> ``10``; anything else unchanged."""
     if (
         isinstance(value, dict)
@@ -1339,6 +1341,18 @@ def _unwrap_scalar(value: Any) -> Any:
         and isinstance(value["value"], (int, float, str, bool))
     ):
         return value["value"]
+    if isinstance(value, dict):
+        scalar = (int, float, str, bool)
+        # {"min": 10, "max": 10} -> 10 (degenerate range)
+        if (
+            set(value) == {"min", "max"}
+            and isinstance(value["min"], scalar)
+            and value["min"] == value["max"]
+        ):
+            return value["min"]
+        # {"type": ..., "turns": 10} nested under "turns" -> 10
+        if field and isinstance(value.get(field), scalar):
+            return value[field]
     return value
 
 
@@ -1353,12 +1367,27 @@ def _unwrap_planner_scalar_params(action: dict[str, Any]) -> dict[str, Any]:
     for key in list(action):
         if key == "type":
             continue
-        action[key] = _unwrap_scalar(action[key])
+        action[key] = _unwrap_scalar(action[key], key)
     for nested in _WRAPPER_NESTED:
         sub = action.get(nested)
         if isinstance(sub, dict):
             for k in list(sub):
-                sub[k] = _unwrap_scalar(sub[k])
+                sub[k] = _unwrap_scalar(sub[k], k)
+    if action.get("type") == "consult_gate_probe":
+        # Planners sometimes nest probe fields under params; the validator and
+        # handler read top-level keys, so hoist them (top-level wins).
+        params = action.get("params")
+        if isinstance(params, dict):
+            for k in ("task_suite", "turns", "tier"):
+                if k in params and k not in action:
+                    action[k] = params[k]
+            action.pop("params", None)
+        for k in ("turns", "tier"):
+            v = action.get(k)
+            if isinstance(v, str) and v.strip().lstrip("+").isdigit():
+                action[k] = int(v.strip())
+            elif isinstance(v, float) and v.is_integer():
+                action[k] = int(v)
     return action
 
 

@@ -2369,6 +2369,7 @@ def _invoke_reload_runner(
 
     stack_script = ORCH_ROOT / "scripts" / "server" / "orchestrator_stack.py"
     env = os.environ.copy()
+    env["AUTOPILOT_AUTHORIZED_RELOAD"] = "1"
     for key in env_unset:
         env.pop(key, None)
     if env_overrides:
@@ -3086,6 +3087,7 @@ def _reload_role_via_stack(
         return {"status": "error", "error": f"Stack script not found: {stack_script}"}
 
     env = os.environ.copy()
+    env["AUTOPILOT_AUTHORIZED_RELOAD"] = "1"
     for key in env_unset:
         env.pop(key, None)
     if env_overrides:
@@ -3129,6 +3131,7 @@ def _reload_api_via_stack(
         return {"status": "error", "error": f"Stack script not found: {stack_script}"}
 
     env = os.environ.copy()
+    env["AUTOPILOT_AUTHORIZED_RELOAD"] = "1"
     for key in env_unset or []:
         env.pop(key, None)
     if env_overrides:

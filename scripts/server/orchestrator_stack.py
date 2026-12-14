@@ -3657,9 +3657,61 @@ def __getattr__(name: str):
 # and a second copy of the name list would drift.
 
 
-def guard_against_running_bench(command: str, force: bool) -> bool:
+AUTOPILOT_RELOAD_ENV = "AUTOPILOT_AUTHORIZED_RELOAD"
+
+
+def _proc_parent_and_cmd(pid: int) -> tuple[int, str]:
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read().replace(b"\0", b" ").decode(errors="replace")
+        return ppid, cmd
+    except (OSError, ValueError, IndexError):
+        return 0, ""
+
+
+def _autopilot_ancestors(pid: int) -> set[int]:
+    """PIDs in ``pid``'s ancestor chain that are AutoPilot controller processes."""
+    found: set[int] = set()
+    seen = 0
+    while pid > 1 and seen < 64:
+        ppid, cmd = _proc_parent_and_cmd(pid)
+        if "autopilot.py" in cmd:
+            found.add(pid)
+        pid, seen = ppid, seen + 1
+    return found
+
+
+def _drop_autopilot_owned_benches(running: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Exclude benches spawned by the SAME AutoPilot that issued this reload.
+
+    Only active when the AutoPilot config applicator set AUTOPILOT_AUTHORIZED_RELOAD=1.
+    Foreign/operator benches (no shared autopilot.py ancestor) still refuse.
+    """
+    mine = _autopilot_ancestors(os.getpid())
+    if not mine:
+        return running
+    return [(p, c) for p, c in running if not (_autopilot_ancestors(p) & mine)]
+
+
+def _is_offline_test_proc(cmd: str) -> bool:
+    low = cmd.lower()
+    if any(t in low for t in ("llama-bench", "server_np_sweep", "run_benchmark")):
+        return False
+    return "pytest" in low or ("test-" in low and "--cpu-only" in low)
+
+
+def guard_against_running_bench(
+    command: str, force: bool, components: list[str] | None = None
+) -> bool:
     """False when the caller should abort. Prints the reason."""
     running = detect_running_cpu_bench()
+    if running and os.environ.get(AUTOPILOT_RELOAD_ENV) == "1":
+        running = _drop_autopilot_owned_benches(running)
+        if command == "reload" and list(components or []) == ["orchestrator"]:
+            # API-only reload bounces uvicorn :8000; offline unit tests don't matter.
+            running = [(p, c) for p, c in running if not _is_offline_test_proc(c)]
     if not running:
         return True
     print(f"REFUSING to `{command}`: a CPU benchmark is running.")
@@ -4259,7 +4311,9 @@ def main() -> int:
 
     if args.command in ("start", "stop", "reload"):
         if not guard_against_running_bench(
-            args.command, getattr(args, "allow_during_bench", False)
+            args.command,
+            getattr(args, "allow_during_bench", False),
+            getattr(args, "components", None),
         ):
             return 2
 
