@@ -1488,7 +1488,7 @@ def test_unparseable_critique_fails_closed_not_open() -> None:
     assert decision.critique.parse_error  # recorded, not a clean approve
     assert decision.degraded is True
     # Critic marked failed (feeds the circuit breaker).
-    assert state.get("codex", {}).get("failures", 0) >= 1
+    assert state.get("codex#critic", {}).get("failures", 0) >= 1
     # Fail-closed for HIGH-risk: the unsafe uncritiqued draft is NOT admitted —
     # the dispatch gate pauses for operator review.
     assert planner_coordinator.uncritiqued_dispatch_block_reason(decision) == "critic_unavailable"
@@ -1582,7 +1582,7 @@ def test_failed_critique_invoke_fails_closed_not_open() -> None:
     assert decision.critique.decision == "unavailable"
     assert decision.critique.parse_error == "timeout after 300s"
     assert decision.degraded is True
-    assert state.get("codex", {}).get("failures", 0) >= 1
+    assert state.get("codex#critic", {}).get("failures", 0) >= 1
     # HIGH-risk + critic unavailable => gate pauses (fails closed).
     assert planner_coordinator.uncritiqued_dispatch_block_reason(decision) == "critic_unavailable"
 
@@ -1650,8 +1650,8 @@ def test_codex_critic_failure_falls_back_to_claude_for_local_draft() -> None:
     assert decision.critique is not None
     assert decision.critique.decision == "approve"
     assert decision.degraded is False
-    assert state.get("codex", {}).get("failures") == 1
-    assert state.get("claude", {}).get("failures") == 0
+    assert state.get("codex#critic", {}).get("failures") == 1
+    assert state.get("claude#critic", {}).get("failures") == 0
     assert [call["role"] for call in codex.calls] == ["critique"]
     assert [call["role"] for call in claude.calls] == ["critique"]
 
@@ -2242,7 +2242,7 @@ def test_failed_critique_keeps_draft_seed_batch_still_pauses() -> None:
     assert decision.critique is not None
     assert decision.critique.decision == "unavailable"
     assert decision.degraded is True
-    assert state.get("codex", {}).get("failures", 0) >= 1
+    assert state.get("codex#critic", {}).get("failures", 0) >= 1
     # seed_batch is loop-prone => the gate pauses for operator review.
     assert planner_coordinator.uncritiqued_dispatch_block_reason(decision) == "critic_unavailable"
 
@@ -2609,7 +2609,7 @@ def test_recovered_critic_verdict_repairs_without_fallback_or_circuit_trip(
     assert decision.critique.repair_calls == 1
     assert len(complete_calls) == 1  # exactly one repair turn
     assert len(codex.calls) == 1  # no fallback re-review from the critic
-    assert planner_state["codex"]["failures"] == 0  # success, not a circuit-breaker failure
+    assert planner_state["codex#critic"]["failures"] == 0  # success, not a circuit-breaker failure
     assert planner_coordinator._circuit_is_open(planner_state, "codex") is False
     assert decision.degraded is False
 
@@ -2672,7 +2672,7 @@ def test_unrepairable_critic_verdict_is_typed_failure_and_counted(
     assert decision.critique.parse_status == "failed"
     assert decision.critique.repair_calls == 1
     assert decision.degraded is True
-    assert state.get("codex", {}).get("failures", 0) >= 1  # circuit breaker DID accumulate
+    assert state.get("codex#critic", {}).get("failures", 0) >= 1  # circuit breaker DID accumulate
     assert STRUCTURED_OUTPUT_REPAIR_COUNTS.get(key, 0) == before + 1  # counted
     assert planner_coordinator.uncritiqued_dispatch_block_reason(decision) == "critic_unavailable"
 

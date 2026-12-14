@@ -1327,7 +1327,7 @@ def _validate_str_list(action: dict[str, Any], key: str) -> str | None:
 
 
 _WRAPPER_NOTE_KEYS = frozenset(
-    {"reasoning", "rationale", "note", "justification", "type", "description", "reason", "source"}
+    {"reasoning", "rationale", "note", "justification", "type", "description", "reason", "source", "confidence"}
 )
 _WRAPPER_NESTED = ("params", "overrides")
 

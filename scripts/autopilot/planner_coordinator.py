@@ -563,7 +563,7 @@ def _recover_with_fallback_critic(
     primary_critique: PlannerCritique,
 ) -> tuple[PlannerCritique, bool, dict[str, Any], str, str]:
     """Handle primary critic failure (parse error or invoke failure) with fallback critic."""
-    _mark_failure(ctx.planner_state, failed_provider, ctx.settings)
+    _mark_failure(ctx.planner_state, _critic_key(failed_provider), ctx.settings)
     fallback_critique = _try_fallback_critic(
         provider_factory=ctx.provider_factory,
         fallback_name=critic_fallback_name,
@@ -801,14 +801,14 @@ def plan_with_providers(
                 draft.provider,
             )
             if (
-                _circuit_is_open(planner_state, critique_provider_name)
+                _circuit_is_open(planner_state, _critic_key(critique_provider_name))
                 and not allow_primary_fallback_critique
                 and critic_fallback_name
-                and not _circuit_is_open(planner_state, critic_fallback_name)
+                and not _circuit_is_open(planner_state, _critic_key(critic_fallback_name))
             ):
                 critique_provider_name = critic_fallback_name
             elif (
-                _circuit_is_open(planner_state, critique_provider_name)
+                _circuit_is_open(planner_state, _critic_key(critique_provider_name))
                 and not allow_primary_fallback_critique
             ):
                 degraded = True
@@ -861,7 +861,7 @@ def plan_with_providers(
                             )
                         )
                     else:
-                        _mark_success(planner_state, critique_result.provider)
+                        _mark_success(planner_state, _critic_key(critique_result.provider))
                         action, rationale, canonical_text = _reconcile(
                             action,
                             rationale,
@@ -1106,8 +1106,8 @@ def review_preseeded_seed(
     else:
         critic_name = _normalize_provider(settings.critic)
         critic_fallback_name = _critic_fallback_provider_name(critic_name, SEED_REVIEW_PROVIDER)
-        if _circuit_is_open(planner_state, critic_name):
-            if critic_fallback_name and not _circuit_is_open(planner_state, critic_fallback_name):
+        if _circuit_is_open(planner_state, _critic_key(critic_name)):
+            if critic_fallback_name and not _circuit_is_open(planner_state, _critic_key(critic_fallback_name)):
                 critic_name = critic_fallback_name
                 critic_fallback_name = ""
             else:
@@ -1133,11 +1133,11 @@ def review_preseeded_seed(
                     )
                 )
                 if critique.parse_error:
-                    _mark_failure(planner_state, result.provider, settings)
+                    _mark_failure(planner_state, _critic_key(result.provider), settings)
                 else:
-                    _mark_success(planner_state, result.provider)
+                    _mark_success(planner_state, _critic_key(result.provider))
             else:
-                _mark_failure(planner_state, result.provider, settings)
+                _mark_failure(planner_state, _critic_key(result.provider), settings)
                 provider_trace.append(
                     _critique_provider_event(
                         stage="seed_review_primary", result=result, critique=None
@@ -1402,7 +1402,7 @@ def _try_fallback_critic(
 ) -> PlannerCritique | None:
     if not fallback_name or fallback_name == _normalize_provider(failed_provider):
         return None
-    if _circuit_is_open(planner_state, fallback_name):
+    if _circuit_is_open(planner_state, _critic_key(fallback_name)):
         return None
 
     fallback_provider = provider_factory(fallback_name)
@@ -1414,7 +1414,7 @@ def _try_fallback_critic(
         cwd=cwd,
     )
     if not fallback_result.ok:
-        _mark_failure(planner_state, fallback_result.provider, settings)
+        _mark_failure(planner_state, _critic_key(fallback_result.provider), settings)
         if provider_trace is not None:
             provider_trace.append(
                 _critique_provider_event(
@@ -1450,7 +1450,7 @@ def _try_fallback_critic(
             )
         )
     if fallback_critique.parse_error:
-        _mark_failure(planner_state, fallback_result.provider, settings)
+        _mark_failure(planner_state, _critic_key(fallback_result.provider), settings)
         fallback_critique.decision = "unavailable"
         fallback_critique.parse_error = (
             f"{failed_provider} critique failed; "
@@ -1459,7 +1459,7 @@ def _try_fallback_critic(
         )
         return fallback_critique
 
-    _mark_success(planner_state, fallback_result.provider)
+    _mark_success(planner_state, _critic_key(fallback_result.provider))
     return fallback_critique
 
 
@@ -2098,6 +2098,11 @@ def _extract_json_payload(
     if not isinstance(data, dict):
         return None, "payload is not an object"
     return data, ""
+
+
+def _critic_key(provider: str) -> str:
+    """Role-scoped circuit key so draft failures never trip the critic breaker."""
+    return f"{_normalize_provider(provider)}#critic"
 
 
 def _circuit_is_open(planner_state: dict[str, Any], provider: str) -> bool:
