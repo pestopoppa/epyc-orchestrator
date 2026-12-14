@@ -364,6 +364,17 @@ async def _execute_proactive(
         return None
 
     from src.proactive_delegation import classify_task_complexity, TaskComplexity
+    from src.proactive_delegation.complexity import has_architect_trigger
+
+    # Long-context guard: a large embedded document (prompt or context) without an
+    # explicit architect trigger in head/tail is single-pass reading/QA, not a
+    # decomposition task.
+    _ctx = request.context or ""
+    if len(request.prompt) + len(_ctx) > 4000:
+        _p = request.prompt
+        _edge = _p[:600] + "\n" + _p[-600:] + "\n" + _ctx[:600] + "\n" + _ctx[-600:]
+        if not has_architect_trigger(_edge):
+            return None
 
     complexity, _signals = classify_task_complexity(request.prompt)
     if complexity != TaskComplexity.COMPLEX:

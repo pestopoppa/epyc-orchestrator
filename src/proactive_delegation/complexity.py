@@ -58,6 +58,11 @@ ROLE_MAPPING = {
 }
 
 
+_LONG_PROMPT_CHARS = 2500
+_EMBEDDED_DOC_CHARS = 4000
+_WINDOW_CHARS = 600
+
+
 def has_architect_trigger(objective: str) -> bool:
     """Check if objective requests architect for task planning/decomposition."""
     objective_lower = objective.lower()
@@ -97,8 +102,18 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
     words = objective.split()
     signals = ComplexitySignals(word_count=len(words))
 
+    # Long prompts embed a document body: only the instruction head/tail may
+    # drive keyword heuristics (stray "system"/"files" in a passage must not
+    # trigger COMPLEX architect decomposition).
+    long_prompt = len(objective) > _LONG_PROMPT_CHARS
+    window_lower = (
+        (objective[:_WINDOW_CHARS] + "\n" + objective[-_WINDOW_CHARS:]).lower()
+        if long_prompt
+        else objective_lower
+    )
+
     # Check escalation triggers (can be combined)
-    signals.architect_requested = has_architect_trigger(objective)
+    signals.architect_requested = has_architect_trigger(window_lower if long_prompt else objective)
     signals.thinking_requested = has_thinking_trigger(objective)
 
     # Architect trigger forces COMPLEX (task decomposition)
@@ -111,6 +126,10 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         signals.question_type = "thinking_requested"
         # Don't return early - continue to assess complexity normally
         # The thinking_requested flag tells the router to use architect-grade reasoning.
+
+    if long_prompt and len(objective) > _EMBEDDED_DOC_CHARS:
+        signals.question_type = "long_context_reading"
+        return TaskComplexity.MODERATE, signals
 
     # Trivial indicators (answer directly)
     trivial_patterns = [
@@ -150,7 +169,7 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         "modify",
         "change",
     ]
-    signals.has_code_keywords = any(k in objective_lower for k in code_keywords)
+    signals.has_code_keywords = any(k in window_lower for k in code_keywords)
 
     # Multi-step keywords
     multi_step_keywords = [
@@ -167,7 +186,7 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         "all the",
         "each",
     ]
-    signals.has_multi_step_keywords = any(k in objective_lower for k in multi_step_keywords)
+    signals.has_multi_step_keywords = any(k in window_lower for k in multi_step_keywords)
 
     # Architecture keywords (likely needs architect)
     architecture_keywords = [
@@ -187,7 +206,7 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         "evaluate",
         "pros and cons",
     ]
-    signals.has_architecture_keywords = any(k in objective_lower for k in architecture_keywords)
+    signals.has_architecture_keywords = any(k in window_lower for k in architecture_keywords)
 
     # File count estimation
     file_patterns = [
@@ -199,7 +218,7 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         ("tests", 2),
     ]
     for pattern, count in file_patterns:
-        if pattern in objective_lower:
+        if pattern in window_lower:
             signals.estimated_files = max(signals.estimated_files, count)
 
     # Decision logic
