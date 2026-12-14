@@ -1,0 +1,214 @@
+import json
+import stat
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.memory import harvest_harness_skills as hh
+from scripts.memory.harvest_harness_skills import (
+    contains_ceremony,
+    privacy_safe,
+    refuse_opencode,
+    scrub_text,
+    skill_allowed,
+)
+
+
+def test_ceremony_and_skill_admission():
+    assert contains_ceremony("read " + "CLAUDE" + ".md")
+    skill = SimpleNamespace(
+        title="Use tests",
+        principle="Check behavior",
+        when_to_apply="During changes",
+        to_dict=lambda: {"title": "Use tests"},
+    )
+    assert skill_allowed(skill)
+    skill.principle = "run " + "serialized" + "_push"
+    assert not skill_allowed(skill)
+
+
+def test_scrubbing_and_post_check():
+    synthetic = "sk-" + "a" * 32
+    assert not privacy_safe(synthetic)
+    cleaned = scrub_text(synthetic)
+    assert cleaned is not None and synthetic not in cleaned and privacy_safe(cleaned)
+
+
+def test_refuses_database_and_symlink(tmp_path):
+    target = tmp_path / "opencode.db"
+    link = tmp_path / "alias"
+    link.symlink_to(target)
+    with pytest.raises(ValueError):
+        refuse_opencode(link)
+
+
+def _w(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return path
+
+
+def _claude_rows(n_tools=4, extra_user=""):
+    rows = [{"type": "user", "message": {"role": "user", "content": "fix the parser bug " + extra_user}}]
+    for i in range(n_tools):
+        rows.append({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": f"step {i}"},
+            {"type": "tool_use", "name": "Bash", "input": {"command": f"pytest t{i}"}}]}})
+        rows.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": "ok"}]}})
+    return rows
+
+
+def test_parse_claude_and_codex(tmp_path):
+    turns = hh.parse_vault_jsonl(_w(tmp_path / "a.jsonl", _claude_rows(2)))
+    assert [t["role"] for t in turns].count("tool_call") == 2
+    assert any(t["role"] == "tool_result" for t in turns)
+    codex = [
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "hello"}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "sh", "arguments": "{}"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "done"}},
+    ]
+    roles = [t["role"] for t in hh.parse_vault_jsonl(_w(tmp_path / "b.jsonl", codex))]
+    assert roles == ["user", "tool_call", "tool_result"]
+
+
+def test_parse_antigravity(tmp_path):
+    rows = [{"role": "user", "content": "do it"},
+            {"role": "assistant", "content": "ok", "tool_calls": [{"name": "run", "args": {"x": 1}}]},
+            {"role": "tool_result", "output": "fine"}]
+    turns = hh.parse_antigravity_transcript(_w(tmp_path / "transcript.jsonl", rows))
+    assert [t["role"] for t in turns] == ["user", "assistant", "tool_call", "tool_result"]
+
+
+def test_discover_sources_skips_legacy(tmp_path):
+    agy = tmp_path / "agy"
+    _w(agy / "brain/x/.system_generated/logs/transcript.jsonl", [{"role": "user", "content": "a"}])
+    v = tmp_path / "vault"
+    for rel in ("epyc/claude/s/a.jsonl", "twyne/codex/b.jsonl", "claude/legacy.jsonl",
+                "codex/legacy.jsonl", "epyc/claude/2025-08-02/old.jsonl"):
+        _w(v / rel, [{"type": "user"}])
+    found = hh.discover_sources(agy, v)
+    names = sorted(p.name for _, p in found)
+    assert names == ["a.jsonl", "b.jsonl", "transcript.jsonl"]
+    assert len(hh.discover_sources(agy, v, limit=1)) == 1
+
+
+def test_readers_refuse_opencode(tmp_path):
+    with pytest.raises(ValueError):
+        hh.parse_vault_jsonl(tmp_path / "opencode.db")
+    with pytest.raises(ValueError):
+        hh.parse_antigravity_transcript(tmp_path / "opencode.db")
+
+
+def test_harvest_keeps_clean_and_hashes_path(tmp_path):
+    path = _w(tmp_path / "a.jsonl", _claude_rows(4))
+    rec, status = hh.harvest_file(path, "claude")
+    assert status == "kept" and rec["tool_count"] == 4 and rec["ceremony_ratio"] == 0.0
+    assert str(path) not in json.dumps(rec) and len(rec["source_id"]) == 16
+
+
+def test_low_tool_drop(tmp_path):
+    _, status = hh.harvest_file(_w(tmp_path / "a.jsonl", _claude_rows(2)), "claude")
+    assert status == "dropped_low_tool"
+
+
+def test_ceremony_span_strip_and_ratio_drop(tmp_path):
+    cer = "\n".join("read CLAUDE" + ".md and BUS_" + "PROTOCOL now" for _ in range(2))
+    # small ceremony span is stripped, trajectory kept
+    rec, status = hh.harvest_file(_w(tmp_path / "a.jsonl", _claude_rows(4, "\n" + cer)), "claude")
+    assert status == "kept" and 0 < rec["ceremony_ratio"] < 0.65
+    assert not any(hh.contains_ceremony(t["text"]) for t in rec["sanitized_turns"])
+    # zero-ceremony-only drops it
+    _, status = hh.harvest_file(_w(tmp_path / "b.jsonl", _claude_rows(4, "\n" + cer)), "claude",
+                                zero_ceremony_only=True)
+    assert status == "dropped_ceremony"
+    # ceremony-dominated drops
+    big = "\n".join("serialized" + "_push guard " * 30 for _ in range(20))
+    _, status = hh.harvest_file(_w(tmp_path / "c.jsonl", _claude_rows(4, "\n" + big)), "claude")
+    assert status == "dropped_ceremony"
+
+
+def test_fail_closed_privacy_drop(tmp_path, monkeypatch):
+    monkeypatch.setattr(hh, "scrub_text", lambda t: None if "parser" in t else t)
+    _, status = hh.harvest_file(_w(tmp_path / "a.jsonl", _claude_rows(4)), "claude")
+    assert status == "dropped_privacy"
+
+
+def test_secret_never_in_output(tmp_path):
+    secret = "sk-" + "b" * 30
+    rec, status = hh.harvest_file(_w(tmp_path / "a.jsonl", _claude_rows(4, secret)), "claude")
+    assert status in ("kept", "dropped_privacy")
+    assert secret not in json.dumps(rec)
+
+
+def test_teacher_loopback_only():
+    assert hh.make_teacher("local", "http://127.0.0.1:8070")
+    assert hh.make_teacher("local", "http://localhost:8070")
+    for bad in ("http://example.com:8070", "http://10.0.0.5:8070", "https://api.openai.com"):
+        with pytest.raises(ValueError):
+            hh.make_teacher("local", bad)
+    for cloud in ("claude", "codex"):
+        with pytest.raises(ValueError):
+            hh.make_teacher(cloud)
+
+
+def test_cli_scan_aggregate_only(tmp_path, capsys):
+    v = tmp_path / "vault"
+    _w(v / "epyc/claude/a.jsonl", _claude_rows(4, "UNIQUE" + "MARKER"))
+    _w(v / "epyc/codex/b.jsonl", _claude_rows(1))
+    assert hh.main(["scan", "--vault-root", str(v)]) == 0
+    out = capsys.readouterr().out
+    stats = json.loads(out)
+    assert stats["files_scanned"] == 2 and stats["kept"] == 1 and stats["dropped_low_tool"] == 1
+    assert "MARKER" not in out and "parser" not in out
+
+
+def test_cli_rejects_cloud_and_remote(tmp_path, capsys):
+    t = _w(tmp_path / "t.jsonl", [{"source_id": "x"}])
+    for argv in (["--teacher", "claude"], ["--teacher", "local", "--local-url", "http://8.8.8.8:1"]):
+        assert hh.main(["distill", "--trajectories", str(t), "--db-dir", str(tmp_path / "db")] + argv) == 2
+    assert not (tmp_path / "db").exists()
+
+
+def test_end_to_end_mock(tmp_path, capsys):
+    v = tmp_path / "vault"
+    _w(v / "epyc/claude/a.jsonl", _claude_rows(4))
+    out_dir, db = tmp_path / "out", tmp_path / "db"
+    assert hh.main(["harvest", "--vault-root", str(v), "--out-dir", str(out_dir)]) == 0
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    assert (out_dir / "trajectories.jsonl").exists() and (out_dir / "stats.json").exists()
+    capsys.readouterr()
+    assert hh.main(["distill", "--trajectories", str(out_dir / "trajectories.jsonl"),
+                    "--db-dir", str(db), "--teacher", "mock"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["accepted"] >= 1 and res["db_rows"] >= 1
+    assert set(res) == {"distilled", "accepted", "rejected_ceremony_or_privacy", "db_rows"}
+    assert stat.S_IMODE(db.stat().st_mode) == 0o700
+    from orchestration.repl_memory.skill_bank import SkillBank, skill_embedding_text
+
+    bank = SkillBank(db_path=db / "skills.db", faiss_path=db, embedding_dim=256)
+    q = hh._HashEmbedder().embed_text(skill_embedding_text(
+        "Verify changes with targeted tests", "Whenever a code change is made during a multi-step task.", ["*"]))
+    hits = bank.search_by_embedding(q, k=3, min_similarity=0.1)
+    bank.close()
+    assert hits and hits[0][0].title == "Verify changes with targeted tests"
+
+
+def test_distill_gate_rejects_ceremony_skill(tmp_path):
+    bad = json.dumps([{"title": "Poll", "skill_type": "routing",
+                       "principle": "run serialized" + "_push first", "when_to_apply": "always",
+                       "task_types": ["*"]}])
+    from orchestration.repl_memory.distillation.teachers import MockTeacher
+
+    rec = {"source_id": "s1", "harness": "claude", "outcome": "success",
+           "sanitized_turns": [{"role": "user", "text": "hi"}]}
+    res = hh.distill_trajectories([rec], tmp_path / "db", teacher=MockTeacher(["```json\n" + bad + "\n```"], "mock-teacher"))
+    assert res["accepted"] == 0 and res["rejected_ceremony_or_privacy"] == 1
+
+
+def test_live_bank_refused(tmp_path):
+    from orchestration.repl_memory.skill_bank import DEFAULT_SKILLBANK_PATH
+
+    with pytest.raises(ValueError):
+        hh.distill_trajectories([], DEFAULT_SKILLBANK_PATH, "mock")
