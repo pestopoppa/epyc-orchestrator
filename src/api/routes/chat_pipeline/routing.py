@@ -331,6 +331,14 @@ def _route_request(
             "routing_preferences": request.routing_preferences,
         }
     )
+    # Wave N: carry eval anti-memorization metadata (canonicalize drops unknown keys).
+    _eval_qid = getattr(request, "eval_question_id", None)
+    if _eval_qid or getattr(request, "eval_anti_memorization", None):
+        if _eval_qid:
+            task_ir["_eval_question_id"] = str(_eval_qid)
+        task_ir["_eval_max_self_similarity"] = float(
+            os.environ.get("EPYC_EVAL_MAX_SELF_SIMILARITY", "0.995")
+        )
 
     use_mock = request.mock_mode and not request.real_mode
     has_image = bool(request.image_path or request.image_base64)

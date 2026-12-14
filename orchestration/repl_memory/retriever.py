@@ -12,6 +12,7 @@ Enhanced with failure anti-memory and hypothesis tracking from Graphiti-inspired
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from datetime import datetime, timezone
 from numbers import Real
@@ -73,6 +74,42 @@ from .retrieval_config import (  # noqa: E402,F401
 )
 from . import routing_fast_path as _routing_fast_path
 from . import routing_risk as _routing_risk
+
+
+
+def _eval_exclusion_params(task_ir: Dict[str, Any]) -> Optional[Tuple[str, float]]:
+    """Wave N: (exclude_question_id, max_self_similarity) for eval requests, else None."""
+    qid = str(task_ir.get("_eval_question_id") or "")
+    max_sim = task_ir.get("_eval_max_self_similarity")
+    if max_sim is None and os.environ.get("EPYC_EPISODIC_EXCLUDE_EXACT_MATCH") == "1":
+        max_sim = float(os.environ.get("EPYC_EVAL_MAX_SELF_SIMILARITY", "0.995"))
+    if not qid and max_sim is None:
+        return None
+    if max_sim is None:
+        max_sim = float(os.environ.get("EPYC_EVAL_MAX_SELF_SIMILARITY", "0.995"))
+    return qid, float(max_sim)
+
+
+def _drop_eval_self_matches(
+    candidates: List[MemoryEntry],
+    embedding: np.ndarray,
+    exclusion: Tuple[str, float],
+) -> List[MemoryEntry]:
+    """Drop same-question_id rows and near-identical (legacy, id-less) rows."""
+    qid, max_sim = exclusion
+    query_norm = embedding / (np.linalg.norm(embedding) + 1e-8)
+    kept = []
+    for memory in candidates:
+        if qid and (memory.context or {}).get("question_id") == qid:
+            continue
+        if memory.embedding is None:
+            sim = memory.similarity_score
+        else:
+            sim = float(np.dot(query_norm, memory.embedding / (np.linalg.norm(memory.embedding) + 1e-8)))
+        if sim >= max_sim:
+            continue
+        kept.append(memory)
+    return kept
 
 
 class TwoPhaseRetriever:
@@ -280,11 +317,16 @@ class TwoPhaseRetriever:
             List of RetrievalResult sorted by combined score
         """
         embedding = self.embedder.embed_task_ir(task_ir, side="query")
+        extra: Dict[str, Any] = {}
+        exclusion = _eval_exclusion_params(task_ir)
+        if exclusion is not None:
+            extra["eval_exclusion"] = exclusion
         return self._retrieve(
             embedding,
             action_type="routing",
             routing_preferences=task_ir.get("routing_preferences"),
             candidate_value=candidate_value,
+            **extra,
         )
 
     def retrieve_for_scaffold_eligibility(
@@ -385,6 +427,7 @@ class TwoPhaseRetriever:
         action_type: Optional[str] = None,
         routing_preferences: Optional[Dict[str, Any]] = None,
         candidate_value: Optional[Callable[[MemoryEntry], Optional[float]]] = None,
+        eval_exclusion: Optional[Tuple[str, float]] = None,
     ) -> List[RetrievalResult]:
         """
         Execute two-phase retrieval.
@@ -399,10 +442,15 @@ class TwoPhaseRetriever:
         # Phase 1: Semantic filtering
         candidates = self.store.retrieve_by_similarity(
             embedding,
-            k=self.config.semantic_k,
+            k=self.config.semantic_k + (8 if eval_exclusion is not None else 0),
             action_type=action_type,
             min_q_value=self.config.min_q_value,
         )
+
+        if eval_exclusion is not None and candidates:
+            candidates = _drop_eval_self_matches(candidates, embedding, eval_exclusion)[
+                : self.config.semantic_k
+            ]
 
         if not candidates:
             return []
@@ -930,6 +978,7 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
         action_type: Optional[str] = None,
         task_type: Optional[str] = None,
         routing_preferences: Optional[Dict[str, Any]] = None,
+        eval_exclusion: Optional[Tuple[str, float]] = None,
     ) -> List[RetrievalResult]:
         """
         Execute three-phase retrieval with graph enhancement.
@@ -945,10 +994,15 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
         # Phase 1 & 2: Standard retrieval
         candidates = self.store.retrieve_by_similarity(
             embedding,
-            k=self.config.semantic_k,
+            k=self.config.semantic_k + (8 if eval_exclusion is not None else 0),
             action_type=action_type,
             min_q_value=self.config.min_q_value,
         )
+
+        if eval_exclusion is not None and candidates:
+            candidates = _drop_eval_self_matches(candidates, embedding, eval_exclusion)[
+                : self.config.semantic_k
+            ]
 
         if not candidates:
             return []
@@ -1061,11 +1115,16 @@ class GraphEnhancedRetriever(TwoPhaseRetriever):
         """Retrieve with graph enhancement for routing."""
         embedding = self.embedder.embed_task_ir(task_ir, side="query")
         task_type = task_ir.get("task_type", "general")
+        extra: Dict[str, Any] = {}
+        exclusion = _eval_exclusion_params(task_ir)
+        if exclusion is not None:
+            extra["eval_exclusion"] = exclusion
         return self._retrieve(
             embedding,
             action_type="routing",
             task_type=task_type,
             routing_preferences=task_ir.get("routing_preferences"),
+            **extra,
         )
 
     def retrieve_for_escalation(

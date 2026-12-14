@@ -290,13 +290,55 @@ def neutralize_transport_seeded(store_dir: Path, transport_model_id: str = "v13.
         con.close()
 
 
+def load_exclude_question_ids(path: Any) -> set:
+    """Read qids: one per line, a JSON list, or JSONL of str / {id|question_id}."""
+    text = Path(path).read_text()
+    out: set = set()
+
+    def _add(item: Any) -> None:
+        if isinstance(item, dict):
+            item = item.get("question_id", item.get("id"))
+        if item is not None and str(item).strip():
+            out.add(str(item).strip())
+
+    stripped = text.strip()
+    if stripped.startswith("["):
+        try:
+            for item in json.loads(stripped):
+                _add(item)
+            return out
+        except ValueError:
+            pass
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line[0] in "{[\"":
+            try:
+                _add(json.loads(line))
+                continue
+            except ValueError:
+                pass
+        out.add(line)
+    return out
+
+
 def cmd_seed_graded(a: argparse.Namespace) -> int:
     jp = Path(a.journal)
     if not jp.exists():
         print(f"journal not found: {jp}", file=sys.stderr)
         return 2
     g = load_graded(jp, a.min_trial, load_prompt_pool(a.pool))
+    excluded_eval_ids = 0
+    exclude_file = getattr(a, "exclude_question_ids_file", None)
+    if exclude_file:
+        ex = load_exclude_question_ids(exclude_file)
+        kept = [r for r in g["rows"] if str(r["question_id"]) not in ex]
+        excluded_eval_ids = len({str(r["question_id"]) for r in g["rows"]} - {str(r["question_id"]) for r in kept})
+        g = {**g, "rows": kept}
     print(json.dumps(graded_summary(g), indent=2))
+    if exclude_file:
+        print(json.dumps({"excluded_eval_ids": excluded_eval_ids}))
     if not a.apply:
         print("dry-run (pass --apply to write)")
         return 0
@@ -357,7 +399,8 @@ def cmd_seed_graded(a: argparse.Namespace) -> int:
             con.commit()
         finally:
             con.close()
-    print(json.dumps({"inserted": n, "updated": len(updates)}))
+    print(json.dumps({"inserted": n, "updated": len(updates),
+                      "excluded_eval_ids": excluded_eval_ids}))
     print(f"seeded {n} graded rows")
     if a.neutralize_transport_seeded:
         print(f"neutralized {neutralize_transport_seeded(Path(a.store_dir))} transport-seeded rows to q=0.50")
@@ -479,6 +522,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--embed-url", default=None)
     g.add_argument("--pool", default=DEFAULT_POOL)
     g.add_argument("--apply", action="store_true")
+    g.add_argument("--exclude-question-ids-file", default=None,
+                   help="qids (lines / JSON list / JSONL id|question_id) to skip when seeding")
     g.add_argument("--neutralize-transport-seeded", action="store_true")
     v.add_argument("--group-by", choices=("question_id", "suite"), default="question_id")
     a = ap.parse_args(argv)

@@ -2162,6 +2162,21 @@ def decide_eval_concurrency(roles: Sequence[str] | None = None) -> ConcurrencyDe
     return _decide_eval_concurrency_impl(roles, ladder=_eval_concurrency)
 
 
+class _EvalHeaderClient:
+    """Thin httpx.Client proxy that adds fixed headers to every POST."""
+
+    def __init__(self, client: Any, headers: dict) -> None:
+        self._client = client
+        self._headers = headers
+
+    def post(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs["headers"] = {**self._headers, **(kwargs.get("headers") or {})}
+        return self._client.post(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 @dataclass(frozen=True)
 class _EvalResourceLane:
     key: str
@@ -5256,6 +5271,12 @@ class EvalTower:
             prompt_root = str(q.get("_prompt_root") or "").strip()
             if prompt_root:
                 call_kwargs["prompt_root"] = prompt_root
+            # Wave N: anti-memorization headers so episodic routing excludes
+            # self-matches for this eval question (header-only; no schema change).
+            _ah = {"X-Eval-Anti-Memorization": "1"}
+            if str(qid) not in ("", "unknown"):
+                _ah["X-Eval-Question-Id"] = str(qid)
+            call_kwargs["client"] = _EvalHeaderClient(call_kwargs["client"], _ah)
             resp = call_orchestrator_forced(
                 **call_kwargs,
                 **_bitwise_generation_spec_kwargs(),

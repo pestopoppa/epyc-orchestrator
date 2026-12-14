@@ -117,6 +117,13 @@ class ChatRequest(BaseModel):
         default=None, description="Optional source label; smoke/probe/health opt out of episodic scoring, not routing."
     )
 
+    eval_question_id: str | None = Field(
+        default=None, description="Eval question id; excluded from episodic routing neighbors (anti-memorization)."
+    )
+    eval_anti_memorization: bool | None = Field(
+        default=None, description="Exclude exact-prompt self-matches from episodic routing retrieval."
+    )
+
     @field_validator("x_request_source", mode="before")
     @classmethod
     def _normalize_request_source(cls, value) -> str | None:

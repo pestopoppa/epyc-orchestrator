@@ -201,10 +201,22 @@ def _note_unfenced_eval_request(request: ChatRequest) -> None:
 
 def _request_with_source_header(request: ChatRequest, http_request: Request | None) -> ChatRequest:
     """Accept an explicit source header when the request has no body label."""
-    if request.x_request_source is not None or http_request is None:
+    if http_request is None:
         return request
-    source = normalize_source(http_request.headers.get("x-request-source"))
-    return request.model_copy(update={"x_request_source": source}) if source else request
+    update: dict = {}
+    if request.x_request_source is None:
+        source = normalize_source(http_request.headers.get("x-request-source"))
+        if source:
+            update["x_request_source"] = source
+    # Wave N: eval anti-memorization headers (no schema break for other callers).
+    hdrs = http_request.headers
+    qid = (hdrs.get("x-eval-question-id") or "").strip()
+    if qid and not request.eval_question_id:
+        update["eval_question_id"] = qid[:128]
+    if (hdrs.get("x-eval-anti-memorization") or "").strip().lower() in {"1", "true", "yes"}:
+        if not request.eval_anti_memorization:
+            update["eval_anti_memorization"] = True
+    return request.model_copy(update=update) if update else request
 
 
 @router.post("/chat", response_model=ChatResponse)
