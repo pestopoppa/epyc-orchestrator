@@ -78,3 +78,123 @@ def test_join_tasks_progress_schema(tmp_path):
     assert [mod.initial_q(r) for r in rows] == [0.85, 0.25]
     assert rows[0]["routing"] == ["coder"] and rows[0]["producer_role"] == "coder"
     assert len(list(mod.iter_log(f))) == 3
+
+
+# ---- seed-graded / benchmark-venn ------------------------------------------
+import hashlib
+import json
+import sqlite3
+
+
+def _mod(name):
+    p = Path(__file__).resolve().parents[2] / "scripts/memory/seed_v13p1_episodic.py"
+    spec = importlib.util.spec_from_file_location(name, p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _journal(tmp_path, trials):
+    f = tmp_path / "j.jsonl"
+    f.write_text("\n".join(json.dumps(
+        {"trial_id": tid, "eval_details": {"question_results": qrs}}) for tid, qrs in trials) + "\n")
+    return f
+
+
+def _qr(qid, route, correct, lat=0, **kw):
+    return {"question_id": qid, "qid": qid, "suite": "general", "route": route,
+            "correct": correct, "latency_ms": lat, **kw}
+
+
+def test_graded_q_bimodal():
+    m = _mod("sg1")
+    assert m.graded_q(False, 10) == 0.15
+    assert abs(m.graded_q(True, 0) - 0.95) < 1e-9
+    assert abs(m.graded_q(True, 30000) - 0.90) < 1e-9
+    assert abs(m.graded_q(True, 10 ** 7) - 0.85) < 1e-9
+    assert m.graded_q(True, None) == 0.85
+
+
+def test_load_graded_dedup_skip_and_summary(tmp_path):
+    m = _mod("sg2")
+    j = _journal(tmp_path, [
+        (1515, [_qr("old", "frontdoor", True)]),  # below min-trial
+        (1516, [_qr("a", "frontdoor", True, 0), _qr("b", "coder", False),
+                _qr("c", "", True), _qr("d", "coder", True, infra_failed=True),
+                {"qid": "e", "route": "coder", "correct": True, "suite": "s"}]),
+        (1517, [_qr("a", "frontdoor", False)]),
+    ])
+    g = m.load_graded(j, 1516, {"a": "prompt A"})
+    rows = {(r["question_id"], r["route"]): r for r in g["rows"]}
+    assert set(rows) == {("a", "frontdoor"), ("b", "coder"), ("e", "coder")}
+    a = rows[("a", "frontdoor")]
+    assert a["n_obs"] == 2 and a["win_rate"] == 0.5 and abs(a["q"] - (0.95 + 0.15) / 2) < 1e-9
+    assert a["prompt"] == "prompt A" and a["resolved"]
+    assert rows[("b", "coder")]["prompt"] == "general: b" and not rows[("b", "coder")]["resolved"]
+    s = m.graded_summary(g)
+    assert s["unique_question_route_pairs"] == 3 and s["total_graded_rows"] == 4
+    assert s["skipped_rows"] == 2
+    assert s["q_le_0.3"] == 1 and s["q_ge_0.7"] == 1
+    assert abs(s["resolved_prompt_pct"] - 33.33) < 0.01
+    assert s["per_route"]["coder"]["n"] == 2
+
+
+def test_prompt_pool_lookup_by_id_and_qid(tmp_path):
+    m = _mod("sg3")
+    pool = tmp_path / "pool.jsonl"
+    h = hashlib.sha1("math\x00what is 2+2".encode()).hexdigest()[:16]
+    pool.write_text(json.dumps({"__pool_metadata__": True}) + "\n"
+                    + json.dumps({"id": "q1", "suite": "math", "prompt": "what is 2+2"}) + "\n"
+                    + "garbage\n" + json.dumps({"id": "q2", "suite": "x", "prompt": ""}) + "\n")
+    idx = m.load_prompt_pool(str(pool))
+    assert idx["q1"] == "what is 2+2" and idx[h] == "what is 2+2" and "q2" not in idx
+    assert m.load_prompt_pool(str(tmp_path / "missing.jsonl")) == {}
+
+
+def test_seed_graded_dry_run_and_main(tmp_path, capsys):
+    m = _mod("sg4")
+    j = _journal(tmp_path, [(1600, [_qr("a", "frontdoor", True), _qr("b", "coder", False)])])
+    rc = m.main(["seed-graded", "--journal", str(j), "--pool", str(tmp_path / "none"),
+                 "--store-dir", str(tmp_path / "s")])
+    out = capsys.readouterr().out
+    assert rc == 0 and "dry-run" in out and '"unique_question_route_pairs": 2' in out
+    assert not (tmp_path / "s").exists()
+    assert m.main(["seed-graded", "--journal", str(tmp_path / "nope")]) == 2
+
+
+def test_neutralize_transport_seeded_sqlite(tmp_path):
+    m = _mod("sg5")
+    db = tmp_path / "episodic.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE memories (id TEXT, q_value REAL, model_id TEXT)")
+    con.executemany("INSERT INTO memories VALUES (?,?,?)",
+                    [("1", 0.85, "v13.1"), ("2", 0.85, "v13.1"), ("3", 0.95, "v13.1-graded")])
+    con.commit()
+    con.close()
+    assert m.neutralize_transport_seeded(tmp_path) == 2
+    con = sqlite3.connect(str(db))
+    rows = dict(con.execute("SELECT id, q_value FROM memories").fetchall())
+    con.close()
+    assert rows == {"1": 0.5, "2": 0.5, "3": 0.95}
+
+
+def test_auroc():
+    m = _mod("sg6")
+    assert m._auroc(np.array([0.9, 0.8, 0.2, 0.1]), np.array([1, 1, 0, 0])) == 1.0
+    assert m._auroc(np.array([0.5, 0.5]), np.array([1, 0])) == 0.5
+
+
+def test_benchmark_venn_synthetic_256d():
+    m = _mod("sg7")
+    rng = np.random.default_rng(0)
+    n = 640
+    x = rng.normal(size=(n, 256)).astype(np.float32)
+    routes = ["frontdoor" if i % 2 else "coder" for i in range(n)]
+    w = rng.normal(size=256)
+    q = np.where((x @ w > 0) == (np.arange(n) % 2 == 1), 0.9, 0.15)
+    groups = np.array([f"q{i // 2}" for i in range(n)], dtype=object)
+    res = m.venn_benchmark(x, routes, q, groups, bootstrap_repeats=20)
+    assert set(res) == {"n_items", "grouped_cv_ece", "ece_upper_bound", "auroc",
+                        "awr_vs_knn", "gate_pass"}
+    assert res["n_items"] > 0 and 0.0 <= res["grouped_cv_ece"] <= 1.0
+    assert res["gate_pass"] == (res["n_items"] >= 500 and res["ece_upper_bound"] <= 0.05)
