@@ -593,6 +593,9 @@ class JournalEntry:
     quality_rescue_per_8074_s: float | None = None
     tokens_per_solved_task: float | None = None
     decision_model_coverage_pct: float | None = None
+    # AP-PREDECLARE-EFFECT-1: pre-trial declared effect (None on legacy rows, never back-filled).
+    expected_signal: str | None = None
+    expected_delta: float | None = None
 
     def __post_init__(self) -> None:
         if not self.run_manifest_sha256 and isinstance(self.run_manifest, dict):
@@ -649,6 +652,56 @@ class JournalEntry:
         if "run_manifest_sha256" in kwargs:
             kwargs["run_manifest_sha256"] = str(kwargs["run_manifest_sha256"] or "")
         return cls(**kwargs)
+
+
+PREDECLARE_SIGNALS = ("quality", "speed", "cost", "reliability")
+
+
+def validate_predeclared_effect(expected_signal: Any, expected_delta: Any) -> tuple[str, float]:
+    """Validate a new proposal's predeclared effect; raises ValueError when invalid."""
+    sig = expected_signal.strip().lower() if isinstance(expected_signal, str) else ""
+    if sig not in PREDECLARE_SIGNALS:
+        raise ValueError(f"expected_signal must be one of {PREDECLARE_SIGNALS}, got {expected_signal!r}")
+    if isinstance(expected_delta, bool) or not isinstance(expected_delta, (int, float)):
+        raise ValueError(f"expected_delta must be a finite number, got {expected_delta!r}")
+    delta = float(expected_delta)
+    if not math.isfinite(delta):
+        raise ValueError(f"expected_delta must be finite, got {expected_delta!r}")
+    return sig, delta
+
+
+def compute_predeclared_calibration_summary(entries: list["JournalEntry"]) -> dict[str, Any]:
+    """Realized-vs-expected calibration over journal rows (realized = signal minus parent's signal)."""
+    by_id = {e.trial_id: e for e in entries}
+    total = len(entries)
+    declared = 0
+    rows: list[tuple[str, float, float]] = []
+    for e in entries:
+        sig = getattr(e, "expected_signal", None)
+        exp = getattr(e, "expected_delta", None)
+        if not sig or exp is None:
+            continue
+        declared += 1
+        parent = by_id.get(e.effective_parent_id()) if e.effective_parent_id() is not None else None
+        cur, prev = getattr(e, sig, None), getattr(parent, sig, None) if parent else None
+        if not isinstance(cur, (int, float)) or not isinstance(prev, (int, float)):
+            continue
+        rows.append((sig, float(exp), float(cur) - float(prev)))
+
+    def _agg(items: list[tuple[str, float, float]]) -> dict[str, Any]:
+        n = len(items)
+        if not n:
+            return {"n_scored": 0, "sign_accuracy": None, "mae": None, "bias": None}
+        errs = [r - x for _, x, r in items]
+        hits = sum(1 for _, x, r in items if (x > 0) - (x < 0) == (r > 0) - (r < 0))
+        return {"n_scored": n, "sign_accuracy": hits / n,
+                "mae": sum(abs(v) for v in errs) / n, "bias": sum(errs) / n}
+
+    out = _agg(rows)
+    out.update({"n_entries": total, "n_declared": declared,
+                "coverage_pct": (100.0 * declared / total) if total else 0.0,
+                "per_signal": {sg: _agg([r for r in rows if r[0] == sg]) for sg in sorted({r[0] for r in rows})}})
+    return out
 
 
 def resolve_parent_id(entry: JournalEntry) -> int | None:

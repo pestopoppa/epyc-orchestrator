@@ -949,6 +949,125 @@ def _san_metric_name(name: Any) -> str:
     return re.sub(r"[:\s]+", "_", str(name))
 
 
+def resolution_band_decision(delta: float, resolution_band: float) -> str:
+    """Classify a signed gain; equality at the sampling resolution is inconclusive."""
+    if not math.isfinite(delta) or not math.isfinite(resolution_band) or resolution_band < 0:
+        raise ValueError("delta and nonnegative resolution_band must be finite")
+    if delta > resolution_band:
+        return "PASS"
+    if delta < -resolution_band:
+        return "FAIL"
+    return "INCONCLUSIVE_BAND"
+
+
+def compute_adaptation_test_gap(
+    adaptation_score: float,
+    sealed_test_score: float,
+    baseline_adaptation_score: float,
+    baseline_sealed_test_score: float,
+    *,
+    max_negative_transfer: float = -0.02,
+) -> dict[str, Any]:
+    """Audit split gains on a common score scale, without consulting the sealed split to tune."""
+    values = (
+        adaptation_score,
+        sealed_test_score,
+        baseline_adaptation_score,
+        baseline_sealed_test_score,
+        max_negative_transfer,
+    )
+    if not all(math.isfinite(value) for value in values) or max_negative_transfer > 0:
+        raise ValueError("scores must be finite and max_negative_transfer nonpositive")
+    adaptation_delta = adaptation_score - baseline_adaptation_score
+    sealed_delta = sealed_test_score - baseline_sealed_test_score
+    return {
+        "adaptation_delta": adaptation_delta,
+        "sealed_delta": sealed_delta,
+        "transfer_gap": adaptation_delta - sealed_delta,
+        "overfit_flagged": adaptation_delta > 0 and sealed_delta < max_negative_transfer,
+    }
+
+
+def audit_champion_transfer(champions: Any) -> list[dict[str, Any]]:
+    """Return transfer audits for accepted E23 configuration champions only.
+
+    Rows carry experiment='E23', accepted=True, and the four score fields used
+    by compute_adaptation_test_gap. Missing scores fail explicitly, never as zero.
+    """
+    score_keys = (
+        "adaptation_score",
+        "sealed_test_score",
+        "baseline_adaptation_score",
+        "baseline_sealed_test_score",
+    )
+    return [
+        {**champion, **compute_adaptation_test_gap(*(champion[key] for key in score_keys))}
+        for champion in champions
+        if champion.get("experiment") == "E23" and champion.get("accepted") is True
+    ]
+
+
+def _resolution_evidence(result: Any) -> dict[str, Any]:
+    """Read optional EV14 evidence; integrity failures always take precedence.
+
+    details['resolution_band'] carries delta and resolution_band in the same
+    score units. Absent band evidence leaves the legacy quality gates in charge.
+    """
+    details = getattr(result, "details", {}) or {}
+    if not isinstance(details, Mapping):
+        return {"invalidated": True, "resolution_band_decision": None}
+    evidence = details.get("resolution_band") or {}
+    if not isinstance(evidence, Mapping):
+        return {"invalidated": True, "resolution_band_decision": None}
+    reliability = result.reliability
+    threshold = evidence.get("invalidate_threshold", _reliability_floor())
+    missing = details.get("missing_fraction", 0.0)
+    maximum = evidence.get("max_missing_fraction", 0.2)
+    if not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in (reliability, threshold, missing, maximum)
+    ):
+        return {"invalidated": True, "resolution_band_decision": None}
+    invalid = (
+        details.get("infra_failed", False)
+        or details.get("corrupted_run", False)
+        or getattr(result, "infra_failed_count", 0) > 0
+        or getattr(result, "scoring_failed_count", 0) > 0
+        or not math.isfinite(reliability)
+        or not 0 <= reliability <= 1
+        or not math.isfinite(threshold)
+        or not 0 <= threshold <= 1
+        or reliability < threshold
+        or not math.isfinite(missing)
+        or not 0 <= missing <= 1
+        or not math.isfinite(maximum)
+        or not 0 <= maximum <= 1
+        or missing > maximum
+    )
+    decision = None
+    if evidence and not invalid:
+        try:
+            decision = resolution_band_decision(evidence["delta"], evidence["resolution_band"])
+        except (KeyError, TypeError, ValueError):
+            invalid = True
+    return {"invalidated": bool(invalid), "resolution_band_decision": decision}
+
+
+def _apply_resolution_evidence(verdict: SafetyVerdict, result: Any) -> SafetyVerdict:
+    evidence = _resolution_evidence(result)
+    verdict.invalidated = evidence["invalidated"]
+    verdict.resolution_band_decision = evidence["resolution_band_decision"]
+    if verdict.invalidated:
+        verdict.passed = False
+        verdict.categories.append("invalidated")
+        verdict.violations.append("INVALIDATE: repair evaluation infrastructure and rerun")
+    elif verdict.resolution_band_decision in {"FAIL", "INCONCLUSIVE_BAND"}:
+        verdict.passed = False
+        verdict.categories.append("resolution_band")
+        verdict.violations.append(f"EV14: {verdict.resolution_band_decision}")
+    return verdict
+
+
 @dataclass
 class SafetyVerdict:
     passed: bool
@@ -979,10 +1098,27 @@ class SafetyVerdict:
     # for the sequential leg without re-running the other legs.
     mad_leg: "GateLeg | None" = field(default=None, repr=False, compare=False)
 
+    resolution_band_decision: str | None = None
+    invalidated: bool = False
+
+    @property
+    def search_evo_verdict(self) -> str:
+        """Corrupted evidence is neither an accepted nor a rejected experiment."""
+        if self.invalidated or self.reliability_blocked or self.quality_unmeasured:
+            return "INVALIDATE"
+        if self.resolution_band_decision == "INCONCLUSIVE_BAND":
+            return "INCONCLUSIVE_BAND"
+        return "ACCEPT" if self.passed else "REJECT"
+
     @property
     def retry_not_revert(self) -> bool:
         """True when the failure is untrustworthy/absent evidence, not a measured regression."""
-        return self.reliability_blocked or self.quality_unmeasured
+        return (
+            self.invalidated
+            or self.resolution_band_decision == "INCONCLUSIVE_BAND"
+            or self.reliability_blocked
+            or self.quality_unmeasured
+        )
 
     def __bool__(self) -> bool:
         return self.passed
@@ -2528,14 +2664,17 @@ def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
         warnings,
         categories,
     )
-    return SafetyVerdict(
-        passed=len(violations) == 0,
-        violations=violations,
-        warnings=warnings,
-        categories=categories,
-        seq=None,
-        reliability_blocked=reliability_blocked,
-        quality_unmeasured=quality_unmeasured,
+    return _apply_resolution_evidence(
+        SafetyVerdict(
+            passed=len(violations) == 0,
+            violations=violations,
+            warnings=warnings,
+            categories=categories,
+            seq=None,
+            reliability_blocked=reliability_blocked,
+            quality_unmeasured=quality_unmeasured,
+        ),
+        result,
     )
 
 
@@ -3420,6 +3559,9 @@ class SafetyGate:
             rlvr=rlvr_payload,
             mad_leg=mad_leg,
         )
+
+        verdict = _apply_resolution_evidence(verdict, result)
+        passed = verdict.passed
 
         # Consecutive failures: counted once per EvalResult (a re-entry returns the cached
         # verdict above, or upgrades it without side effects).
