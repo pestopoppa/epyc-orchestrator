@@ -691,7 +691,8 @@ def plan_with_providers(
     draft_unusable = primary_attempt.unusable_reason
 
     if draft_unusable:
-        _mark_failure(planner_state, draft.provider, settings)
+        if _is_transport_draft_failure(draft, action):
+            _mark_failure(planner_state, draft.provider, settings)
         if (
             allow_fallback
             and draft_provider_name != fallback_name
@@ -720,7 +721,7 @@ def plan_with_providers(
                 action_parse_status = fallback_attempt.parse_status
                 action_repair_calls = fallback_attempt.repair_calls
                 deterministic_block_reason = ""
-            else:
+            elif _is_transport_draft_failure(fallback, fallback_attempt.action):
                 _mark_failure(planner_state, fallback.provider, settings)
         else:
             fallback_reason = fallback_reason or (
@@ -1836,6 +1837,17 @@ def _canonical_text_from_parts(
         f"{json.dumps(rationale, indent=2, sort_keys=True)}\n"
         "```\n"
     )
+
+
+def _is_transport_draft_failure(
+    result: PlannerProviderResult,
+    action: dict[str, Any] | None,
+) -> bool:
+    """True only for provider invoke errors / empty or unparseable output.
+
+    A valid-JSON draft rejected by a schema/deterministic guard is NOT a provider
+    fault and must not trip the transport circuit breaker."""
+    return (not result.ok) or action is None
 
 
 def _draft_is_usable(
