@@ -84,6 +84,7 @@ from src.autopilot_core.infra_fingerprint import (
     regime_digest,
 )
 from src.autopilot_core import ap55_promotion_gate
+from scripts.autopilot import era_prune
 from src.autopilot_core.rlvr_tiers import rlvr_reward_from_result
 from src.autopilot_core.rlvr_verifiers import (
     EvalTowerRLVRVerifier,
@@ -9725,6 +9726,7 @@ def _fallback_when_no_action(
     state: dict[str, Any],
     planner_decision: Any,
     trial_counter: int,
+    memory_count: int | None = None, blacklist: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, LoopHalt | None]:
     """Choose an action when selection produced none, or halt for the operator."""
     if getattr(planner_decision, "providers_unavailable", False):
@@ -9778,15 +9780,17 @@ def _fallback_when_no_action(
                 args=(consecutive_blocks, block_reason),
             )
         save_state(state, merge_control=True)
+        substitute = era_prune.deterministic_block_substitute(
+            memory_count, QUOTA_MEMORY_THRESHOLD,
+            lambda: _first_unblacklisted_numeric_trial_action(
+                blacklist or [], trial_counter=trial_counter)[0],
+            {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N})
         log.warning(
             "Planner action blocked deterministically (%d/%d consecutive): %s "
-            "— substituting seed_batch and continuing. The rejected draft still "
-            "feeds invalid-action feedback, so the planner learns from it.",
-            consecutive_blocks,
-            MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS,
-            block_reason,
-        )
-        return {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}, None
+            "— substituting %s and continuing (draft still feeds invalid-action feedback).",
+            consecutive_blocks, MAX_CONSECUTIVE_PLANNER_DETERMINISTIC_BLOCKS,
+            block_reason, substitute["type"])
+        return substitute, None
     log.warning("No action proposed, defaulting to seed_batch")
     return {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N}, None
 
@@ -10780,7 +10784,7 @@ def _run_loop_inner(
     # Defect #1/#3/#4: seed the eval_quality instrument-era fence on first startup after the
     # boundary opened (code-path migration, never a hand-edit of the human-owned registry).
     # Persist immediately so a crash before the first save cannot lose the fence.
-    if _migrate_eval_quality_era(state):
+    if _migrate_eval_quality_era(state) | era_prune.prune_stale_era_rejections(state):
         save_state(state, merge_control=True)
     # Fail-closed startup check (mirrors the speed axis): raise NOW if the quality fence is
     # half-declared (era present, exclude timestamp missing/invalid) rather than silently
@@ -11582,7 +11586,7 @@ def _run_loop_inner(
             )
 
         if not action:
-            action, fallback_halt = _fallback_when_no_action(state, planner_decision, trial_counter)
+            action, fallback_halt = _fallback_when_no_action(state, planner_decision, trial_counter, memory_count, blacklist)
             if fallback_halt is not None:
                 exit_trigger = _latch_operator_halt(state, phase, trial_counter, fallback_halt)
                 break
