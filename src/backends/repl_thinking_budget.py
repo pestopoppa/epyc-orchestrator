@@ -205,19 +205,61 @@ def answer_floor_tokens() -> int:
     return max(0, env_int(ANSWER_FLOOR_ENV, DEFAULT_ANSWER_FLOOR_TOKENS))
 
 
-def clamp_payload_thinking_budget(payload: dict[str, Any]) -> None:
-    """Clamp ``thinking_budget_tokens`` to ``max_tokens - floor`` in a chat body, in place.
+DEFAULT_CAP_ENV = "ORCHESTRATOR_THINKING_DEFAULT_CAP_TOKENS"
+ARCHITECT_CAP_ENV = "ORCHESTRATOR_ARCHITECT_THINKING_CAP_TOKENS"
+DEFAULT_CAP_ENABLED_ENV = "ORCHESTRATOR_THINKING_DEFAULT_CAP_ENABLED"
+DEFAULT_ROLE_THINKING_CAP = 1536
+DEFAULT_ARCHITECT_THINKING_CAP = 1024
 
-    No-op with the flag off or when the body carries no budget / no cap. When max_tokens <= floor
-    there is no room for any budget that preserves the floor; the body is left unchanged (warned).
-    """
-    if not headroom_enabled():
+
+def _default_thinking_cap(role_name: str | None) -> int:
+    """Default thinking cap for a body with no explicit budget (0 = do not inject)."""
+    from src.env_parsing import env_int
+
+    generic = env_int(DEFAULT_CAP_ENV, 0)
+    enabled = env_int(DEFAULT_CAP_ENABLED_ENV, 0) > 0
+    if not role_name and generic <= 0 and not enabled:
+        return 0  # legacy call shape: stay a no-op
+    if role_name in FAST_NO_THINK_ROLES:
+        return 0
+    if role_name and role_name.startswith("architect"):
+        return max(0, env_int(ARCHITECT_CAP_ENV, DEFAULT_ARCHITECT_THINKING_CAP))
+    return generic if generic > 0 else DEFAULT_ROLE_THINKING_CAP
+
+
+def _inject_default_budget(payload: dict[str, Any], role_name: str | None, room: int) -> None:
+    """llama-server v13.1 treats a missing reasoning_budget_tokens as -1 (unbounded thinking)."""
+    if room <= 0 or any(k in payload for k in _BUDGET_KEYS):
         return
+    ctk = payload.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and ctk.get("enable_thinking") is False:
+        return
+    if any(payload.get(k) for k in ("grammar", "json_schema", "response_format")):
+        return
+    cap = _default_thinking_cap(role_name)
+    if cap <= 0:
+        return
+    budget = min(room, cap)
+    if role_name and role_name.startswith("architect") and room >= DS41F_MIN_THINKING_BUDGET:
+        budget = max(budget, DS41F_MIN_THINKING_BUDGET)
+    payload["reasoning_budget_tokens"] = budget
+
+
+def clamp_payload_thinking_budget(payload: dict[str, Any], *, role_name: str | None = None) -> None:
+    """Clamp thinking budgets to ``max_tokens - floor`` in a chat body, in place.
+
+    Clamping needs the ``thinking_budget_headroom`` flag. With ``role_name`` (or the default-cap
+    env opt-in) a body lacking any budget key gets ``reasoning_budget_tokens=min(room, cap)``
+    so thinking is never unbounded. Without role_name/env this is a no-op for budget-less bodies.
+    """
     cap = payload.get("max_tokens")
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         return
     floor = answer_floor_tokens()
     room = cap - floor
+    _inject_default_budget(payload, role_name, room)
+    if not headroom_enabled():
+        return
     # llama-server v13.1 reads reasoning_budget_tokens; clamp every budget key, not just the
     # legacy thinking_budget_tokens (root cause of coder_escalation thinking_exhausted).
     for key in _BUDGET_KEYS:

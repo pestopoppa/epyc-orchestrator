@@ -143,7 +143,9 @@ def build_chat_payload(
     )
 
     payload.update(request_fields(request, ctk))
-    clamp_payload_thinking_budget(payload)
+    clamp_payload_thinking_budget(
+        payload, role_name=str(getattr(role_config, "name", "") or "") or None
+    )
     apply_role_thinking_defaults(
         payload, getattr(request, "role", None) or getattr(role_config, "name", ""), request
     )
