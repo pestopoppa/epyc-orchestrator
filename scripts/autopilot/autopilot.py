@@ -2159,15 +2159,46 @@ def _replace_exhausted_critic_seed_fallback(
     return replacement, next_rationale, None
 
 
+def _is_restart_class_numeric_surface(surface: str) -> bool:
+    """True if the dispatch gate rejects this surface without explicit affected_roles."""
+    try:
+        from src.registry.capability_registry import resolve_capability_for_action
+
+        cap = resolve_capability_for_action({"type": "numeric_trial", "surface": surface})
+    except Exception:
+        return surface.endswith("_restart")
+    if cap is None:
+        return surface.endswith("_restart")
+    protocol = cap.get("trial_protocol")
+    return str(cap.get("applicator") or "") in {"role_restart", "stack_restart"} or (
+        isinstance(protocol, dict) and protocol.get("class") == "batched_restart"
+    )
+
+
+def _dispatchable_numeric_surfaces() -> tuple[str, ...]:
+    """Configured surfaces minus operator-suppressed, dead, and restart-class ones."""
+    from scripts.autopilot.actions import DEAD_NUMERIC_SURFACES
+
+    suppressed = set(controller_io.suppressed_numeric_surfaces()) | set(DEAD_NUMERIC_SURFACES)
+    return tuple(
+        s
+        for s in _configured_numeric_surfaces()
+        if s not in suppressed and not _is_restart_class_numeric_surface(s)
+    )
+
+
 def _first_unblacklisted_numeric_trial_action(
     blacklist: list[dict[str, Any]],
     *,
     trial_counter: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
     last_blocked = ""
-    surfaces = _configured_numeric_surfaces()
+    surfaces = _dispatchable_numeric_surfaces()
     if not surfaces:
-        return None, ("all quota numeric_trial surfaces are suppressed by planner conventions")
+        return None, (
+            "all quota numeric_trial surfaces are suppressed by planner conventions "
+            "or restart-class (require explicit affected_roles)"
+        )
     for offset in range(len(surfaces)):
         surface = surfaces[(trial_counter + offset) % len(surfaces)]
         candidate = {"type": "numeric_trial", "surface": surface, "params": {}}

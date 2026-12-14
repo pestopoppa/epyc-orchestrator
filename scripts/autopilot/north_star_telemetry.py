@@ -55,6 +55,13 @@ def _wall_8074(payload: Mapping[str, Any]) -> float:
     return 0.0
 
 
+def _is_decision_model_strategy(name: str) -> bool:
+    name = str(name)
+    while name.startswith("cheap_first:"):
+        name = name.split(":", 1)[1]
+    return name in DECISION_MODEL_STRATEGIES
+
+
 def _strategy_counts(payload: Mapping[str, Any]) -> tuple[int, int]:
     rs = payload.get("routing_strategies")
     if not isinstance(rs, Mapping):
@@ -63,7 +70,7 @@ def _strategy_counts(payload: Mapping[str, Any]) -> tuple[int, int]:
     for name, n in rs.items():
         c = int(_num(n))
         total += c
-        if str(name) in DECISION_MODEL_STRATEGIES:
+        if _is_decision_model_strategy(str(name)):
             dm += c
     return dm, total
 
@@ -108,7 +115,7 @@ def compute_north_star_metrics(payload: Mapping[str, Any]) -> NorthStarMetrics:
             known = [x for x in strategies if x]
             if known:
                 total = len(known)
-                dm = sum(1 for x in known if x in DECISION_MODEL_STRATEGIES)
+                dm = sum(1 for x in known if _is_decision_model_strategy(x))
     # Live routing events carry counts in routing_meta; benchmark rows may wrap
     # the same metadata in details. Explicit aggregate counts retain precedence.
     if payload.get("total_orchestration_decisions") is None:

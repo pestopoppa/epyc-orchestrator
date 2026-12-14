@@ -100,3 +100,24 @@ def test_live_eval_details_shape_populates_north_star():
     assert e.tokens_per_solved_task == 1000 / 3
     assert e.quality_rescue_per_8074_s == 2 / 400.0
     assert e.decision_model_coverage_pct is None  # untracked, not 0
+
+
+def test_cheap_first_decision_model_counts_but_rules_does_not():
+    m = compute_north_star_metrics(
+        {
+            "routing_strategies": {
+                "cheap_first:decision_model_pre_routing": 3,
+                "cheap_first:rules": 1,
+            }
+        }
+    )
+    assert m.decision_model_coverage_pct == 75.0
+    rows = compute_north_star_metrics(
+        {
+            "question_results": [
+                {"details": {"routing_strategy": "cheap_first:decision_model_pre_routing"}},
+                {"details": {"routing_strategy": "cheap_first:rules"}},
+            ]
+        }
+    )
+    assert rows.decision_model_coverage_pct == 50.0
