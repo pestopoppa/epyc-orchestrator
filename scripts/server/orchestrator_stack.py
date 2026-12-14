@@ -2918,7 +2918,7 @@ def start_orchestrator(
     env.setdefault("EPYC_EG2_MIN_SIMILARITY", "0.769")
     env.setdefault("EPYC_MEMRL_ERA_DECAY_HALF_LIFE_DAYS", "14")
     env.setdefault("EPYC_MEMRL_ERA_MODEL_MISMATCH_PENALTY", "0.6")
-    env.setdefault("EPYC_MEMRL_ERA_CURRENT_MODEL_ID", "v13.1")
+    env.setdefault("EPYC_MEMRL_ERA_CURRENT_MODEL_ID", "v13.1-graded")
     # Q-TD-write (operator-granted 2026-07-23): routing observations TD-update
     # the (objective, action) row in place instead of blind-appending (the
     # 99.7% append-only defect, dar_write_path_audit.py). Pair with the
