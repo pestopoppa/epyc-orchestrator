@@ -198,3 +198,70 @@ def test_benchmark_venn_synthetic_256d():
                         "awr_vs_knn", "gate_pass"}
     assert res["n_items"] > 0 and 0.0 <= res["grouped_cv_ece"] <= 1.0
     assert res["gate_pass"] == (res["n_items"] >= 500 and res["ece_upper_bound"] <= 0.05)
+
+
+def _fake_embedder(monkeypatch, dim=16):
+    import orchestration.repl_memory.embedder as emb
+
+    class _E:
+        def __init__(self, *a, **k):
+            pass
+
+        def embed_text(self, text, side=None):
+            r = np.random.default_rng(abs(hash(text)) % (2**32))
+            return r.normal(size=dim).astype(np.float32)
+
+    monkeypatch.setattr(emb, "TaskEmbedder", _E)
+
+
+def _seed_args(m, j, store, **kw):
+    return ["seed-graded", "--journal", str(j), "--pool", str(store.parent / "none"),
+            "--store-dir", str(store), "--dim", "16", "--apply", *kw.get("extra", [])]
+
+
+def test_seed_graded_idempotent_upsert(tmp_path, monkeypatch, capsys):
+    m = _mod("sg8")
+    _fake_embedder(monkeypatch)
+    store = tmp_path / "s"
+    j = _journal(tmp_path, [(1600, [_qr("a", "frontdoor", True), _qr("b", "coder", False)])])
+    assert m.main(_seed_args(m, j, store)) == 0
+    assert '"inserted": 2' in capsys.readouterr().out
+    j2 = _journal(tmp_path, [(1601, [_qr("a", "frontdoor", False), _qr("b", "coder", False),
+                                     _qr("c", "coder", True)])])
+    assert m.main(_seed_args(m, j2, store)) == 0
+    assert '"inserted": 1, "updated": 2' in capsys.readouterr().out
+    con = sqlite3.connect(str(store / "episodic.db"))
+    rows = con.execute("SELECT action, q_value, update_count FROM memories").fetchall()
+    con.close()
+    assert len(rows) == 3
+    assert sorted(r[2] for r in rows) == [0, 1, 1]
+
+
+def test_benchmark_venn_dedups_by_question_route(tmp_path, monkeypatch, capsys):
+    m = _mod("sg9")
+    from types import SimpleNamespace as NS
+
+    class _S:
+        def __init__(self, *a, **k):
+            pass
+
+        def get_all_memories(self, include_embeddings=False):
+            e = np.ones(16, dtype=np.float32)
+            return [NS(id=f"i{i}", model_id="mm", embedding=e, action="coder", q_value=0.1 * i,
+                       context={"question_id": "q", "task_type": "t"}, updated_at=f"2026-01-0{i}",
+                       created_at="") for i in range(1, 4)]
+
+    import orchestration.repl_memory.episodic_store as es
+    monkeypatch.setattr(es, "EpisodicStore", _S)
+    seen = {}
+
+    def fake(x, routes, q, groups, **kw):
+        seen["q"] = list(q)
+        return {"n_items": len(q)}
+
+    monkeypatch.setattr(m, "venn_benchmark", fake)
+    a = m.argparse.Namespace(store_dir=str(tmp_path), dim=16, model_id="mm", journal=None,
+                             min_trial=0, group_by="question")
+    assert m.cmd_benchmark_venn(a) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["raw_rows"] == 3 and out["dedup_rows"] == 1 and seen["q"] == [0.30000000000000004]

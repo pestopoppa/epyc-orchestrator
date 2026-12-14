@@ -1326,12 +1326,49 @@ def _validate_str_list(action: dict[str, Any], key: str) -> str | None:
     return None
 
 
+_WRAPPER_NOTE_KEYS = frozenset({"reasoning", "rationale", "note", "justification"})
+_WRAPPER_NESTED = ("params", "overrides")
+
+
+def _unwrap_scalar(value: Any) -> Any:
+    """``{"value": 10, "reasoning": ...}`` -> ``10``; anything else unchanged."""
+    if (
+        isinstance(value, dict)
+        and "value" in value
+        and set(value) <= ({"value"} | _WRAPPER_NOTE_KEYS)
+        and isinstance(value["value"], (int, float, str, bool))
+    ):
+        return value["value"]
+    return value
+
+
+def _unwrap_planner_scalar_params(action: dict[str, Any]) -> dict[str, Any]:
+    """Unwrap planner scalar wrappers on top-level fields and params/overrides.
+
+    Mutates and returns ``action``. Structured dicts (no ``value`` key, extra
+    keys, or non-scalar value) are left untouched.
+    """
+    if not isinstance(action, dict):
+        return action
+    for key in list(action):
+        if key == "type":
+            continue
+        action[key] = _unwrap_scalar(action[key])
+    for nested in _WRAPPER_NESTED:
+        sub = action.get(nested)
+        if isinstance(sub, dict):
+            for k in list(sub):
+                sub[k] = _unwrap_scalar(sub[k])
+    return action
+
+
 def validate_single_variable(action: dict[str, Any]) -> str | None:
     """AP-9: Validate that an action proposes a single-variable change.
 
     Returns an error message if the action violates the single-variable
     constraint, or None if it passes.
     """
+    _unwrap_planner_scalar_params(action)
     action_type = action.get("type", "")
 
     schema_err = _validate_action_schema(action)

@@ -27,7 +27,11 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from config_applicator import apply_params
-from controller_io import suppressed_numeric_surfaces, validate_single_variable
+from controller_io import (  # noqa: F401
+    _unwrap_planner_scalar_params,
+    suppressed_numeric_surfaces,
+    validate_single_variable,
+)
 import harness_layers
 from multitier_state import MultitierState
 import rejected_mutation_ledger

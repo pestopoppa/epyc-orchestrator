@@ -310,8 +310,30 @@ def cmd_seed_graded(a: argparse.Namespace) -> int:
         embedder = TaskEmbedder(EmbeddingConfig(server_url=a.embed_url))
     else:
         embedder = TaskEmbedder()
+    import sqlite3
+    from datetime import datetime, timezone
+
+    db = Path(a.store_dir) / "episodic.db"
+    existing: Dict[Any, str] = {}
+    if db.exists():
+        con = sqlite3.connect(str(db))
+        try:
+            for mid, act, ctxj in con.execute(
+                    "SELECT id, action, context FROM memories WHERE model_id = ?", (a.model_id,)):
+                try:
+                    qid = (json.loads(ctxj) if ctxj else {}).get("question_id")
+                except (TypeError, ValueError):
+                    continue
+                existing[(qid, act)] = mid
+        finally:
+            con.close()
     n = 0
+    updates: List[Any] = []
     for r in g["rows"]:
+        hit = existing.get((r["question_id"], r["route"]))
+        if hit is not None:
+            updates.append((r["q"], datetime.now(timezone.utc).isoformat(), hit))
+            continue
         text = canonical_embedding_text(r["prompt"], r["suite"])
         try:
             raw = embedder.embed_text(text, side="document")
@@ -326,6 +348,16 @@ def cmd_seed_graded(a: argparse.Namespace) -> int:
                     initial_q=r["q"], model_id=a.model_id)
         n += 1
     store.flush()
+    if updates:
+        con = sqlite3.connect(str(db))
+        try:
+            con.executemany(
+                "UPDATE memories SET q_value = ?, updated_at = ?, "
+                "update_count = COALESCE(update_count, 0) + 1 WHERE id = ?", updates)
+            con.commit()
+        finally:
+            con.close()
+    print(json.dumps({"inserted": n, "updated": len(updates)}))
     print(f"seeded {n} graded rows")
     if a.neutralize_transport_seeded:
         print(f"neutralized {neutralize_transport_seeded(Path(a.store_dir))} transport-seeded rows to q=0.50")
@@ -388,6 +420,15 @@ def cmd_benchmark_venn(a: argparse.Namespace) -> int:
     if a.journal and Path(a.journal).exists():
         jq = {(r["question_id"], r["route"]) for r in
               load_graded(Path(a.journal), a.min_trial, {})["rows"]}
+    raw_rows = len(mems)
+    latest: Dict[Any, Any] = {}
+    for m in mems:
+        k = ((m.context or {}).get("question_id", m.id), m.action)
+        key = (str(getattr(m, "updated_at", "") or ""), str(getattr(m, "created_at", "") or ""),
+               str(m.id))
+        if k not in latest or key >= latest[k][0]:
+            latest[k] = (key, m)
+    mems = [v[1] for v in latest.values()]
     xs, routes, qs, gs = [], [], [], []
     for m in mems:
         ctx = m.context or {}
@@ -406,6 +447,8 @@ def cmd_benchmark_venn(a: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"benchmark failed: {e}", file=sys.stderr)
         return 1
+    res["raw_rows"] = raw_rows
+    res["dedup_rows"] = len(mems)
     print(json.dumps(res, indent=2))
     return 0
 
