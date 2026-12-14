@@ -1028,11 +1028,26 @@ def _resolution_evidence(result: Any) -> dict[str, Any]:
         for value in (reliability, threshold, missing, maximum)
     ):
         return {"invalidated": True, "resolution_band_decision": None}
+    infra_raw = details.get("infra_failed", False)
+    infra_bool = isinstance(infra_raw, bool) and infra_raw
+    infra_detail_count = (
+        int(infra_raw) if isinstance(infra_raw, int) and not isinstance(infra_raw, bool) else 0
+    )
+    infra_count = max(int(getattr(result, "infra_failed_count", 0) or 0), infra_detail_count)
+    scoring_count = int(getattr(result, "scoring_failed_count", 0) or 0)
+    failed_count = max(0, infra_count) + max(0, scoring_count)
+    n_total = (
+        int(getattr(result, "n_questions", 0) or 0)
+        or int(details.get("total", 0) or 0)
+        or int(details.get("n_questions_requested", 0) or 0)
+    )
+    count_invalid = (
+        (failed_count / n_total) > maximum if n_total > 0 else failed_count > 0
+    )
     invalid = (
-        details.get("infra_failed", False)
-        or details.get("corrupted_run", False)
-        or getattr(result, "infra_failed_count", 0) > 0
-        or getattr(result, "scoring_failed_count", 0) > 0
+        infra_bool
+        or bool(details.get("corrupted_run", False))
+        or count_invalid
         or not math.isfinite(reliability)
         or not 0 <= reliability <= 1
         or not math.isfinite(threshold)

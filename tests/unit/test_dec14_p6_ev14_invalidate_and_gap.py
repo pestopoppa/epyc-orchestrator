@@ -175,3 +175,33 @@ def test_pure_gate_also_invalidates_and_reports_band(tmp_path):
         verdict = verdict_from_evidence(r, gate_evidence_from(g, r))
         assert verdict.search_evo_verdict == expected
         assert verdict.retry_not_revert
+
+
+def test_minor_nonfatal_counts_on_50q_batch_do_not_invalidate(tmp_path):
+    """Live N=50 trials with 1-2 scoring/infra rows (rel=0.96-0.98) must NOT invalidate."""
+    g = gate(tmp_path)
+    r_scoring = EvalResult(
+        tier=1, quality=1.6, speed=99, cost=0.1, reliability=0.96,
+        n_questions=50, scoring_failed_count=2, details={"total": 50, "infra_failed": 0},
+    )
+    v1 = g.check(r_scoring)
+    assert v1.passed and not v1.invalidated and v1.search_evo_verdict == "ACCEPT"
+
+    r_infra_int = EvalResult(
+        tier=1, quality=1.6, speed=99, cost=0.1, reliability=0.98,
+        n_questions=50, infra_failed_count=1, details={"total": 50, "infra_failed": 1},
+    )
+    v2 = g.check(r_infra_int)
+    assert v2.passed and not v2.invalidated and v2.search_evo_verdict == "ACCEPT"
+
+
+def test_excessive_failed_fraction_on_50q_batch_invalidates(tmp_path):
+    """Failed count exceeding max_missing_fraction (11/50 = 22% > 20%) invalidates."""
+    g = gate(tmp_path)
+    r = EvalResult(
+        tier=1, quality=1.6, speed=99, cost=0.1, reliability=0.96,
+        n_questions=50, infra_failed_count=5, scoring_failed_count=6,
+        details={"total": 50},
+    )
+    v = g.check(r)
+    assert v.invalidated and not v.passed and v.search_evo_verdict == "INVALIDATE"
