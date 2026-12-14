@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -846,6 +847,63 @@ def extract_action(text: str) -> dict[str, Any] | None:
     return None
 
 
+_RATIONALE_FENCE_RE = re.compile(
+    r"```[ \t]*(?:json)?[ \t]*[:=\-_ ]?[ \t]*autopilot_rationale[ \t]*\r?\n?", re.IGNORECASE
+)
+_PROSE_FALSIFIER_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:[-*][ \t]+)?(?:\*\*|__)?(?:falsifier|falsification(?:[ _]criterion)?)(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*([^\n]{10,})",
+    re.IGNORECASE,
+)
+_FALSIFIER_KEYS = ("falsifier", "falsification", "falsifiable_by", "falsification_criterion")
+
+
+def _extract_prose_falsifier(text: str) -> str:
+    """Fallback when draft states Falsifier: in prose without an autopilot_rationale fence."""
+    m = _PROSE_FALSIFIER_RE.search(text)
+    if not m:
+        return ""
+    return m.group(1).strip().strip("*` ")
+
+
+def _rationale_payload(text: str) -> str | None:
+    """Return the raw payload after the rationale fence tag (tolerant of tag variants)."""
+    m = _RATIONALE_FENCE_RE.search(text)
+    if m is None:
+        return None
+    end = text.find("```", m.end())
+    return text[m.end() : end] if end != -1 else text[m.end() :]
+
+
+def _normalize_rationale(data: Any) -> dict[str, Any] | None:
+    """Unwrap `{"rationale": {...}}` and map falsifier aliases/non-str shapes."""
+    if not isinstance(data, dict):
+        return None
+    inner = data.get("rationale")
+    if isinstance(inner, dict) and not any(k in data for k in _FALSIFIER_KEYS):
+        data = {**inner, **{k: v for k, v in data.items() if k != "rationale"}}
+    falsifier: Any = ""
+    for key in _FALSIFIER_KEYS:
+        val = data.get(key)
+        if val not in (None, "", [], {}):
+            falsifier = val
+            break
+    if isinstance(falsifier, (list, tuple)):
+        falsifier = "; ".join(str(v) for v in falsifier)
+    elif isinstance(falsifier, dict):
+        falsifier = json.dumps(falsifier, sort_keys=True)
+    elif not isinstance(falsifier, str):
+        falsifier = str(falsifier)
+    rubric = data.get("rubric_scores", {})
+    out: dict[str, Any] = {
+        "falsifier": falsifier,
+        "rubric_scores": rubric if isinstance(rubric, dict) else {},
+    }
+    claim_ids = data.get("vidya_claim_ids")
+    if isinstance(claim_ids, list) and all(isinstance(cid, str) for cid in claim_ids):
+        out["vidya_claim_ids"] = claim_ids
+    return out
+
+
 def extract_rationale(text: str) -> dict[str, Any]:
     """Extract the optional rationale sidecar from the controller response.
 
@@ -864,33 +922,16 @@ def extract_rationale(text: str) -> dict[str, Any]:
     gate, so a missing block must not abort the trial.
     """
     empty: dict[str, Any] = {"falsifier": "", "rubric_scores": {}}
-    marker = "```json:autopilot_rationale"
-    if marker not in text:
-        return empty
-    start = text.index(marker) + len(marker)
+    payload = _rationale_payload(text)
+    if payload is None:
+        prose = _extract_prose_falsifier(text)
+        return {"falsifier": prose, "rubric_scores": {}} if prose else empty
     try:
-        end = text.index("```", start)
-    except ValueError:
-        log.warning("autopilot_rationale block has no closing fence")
-        return empty
-    try:
-        data = json.loads(text[start:end].strip())
+        data = json.loads(payload.strip())
     except json.JSONDecodeError as e:
         log.warning("Failed to parse autopilot_rationale JSON: %s", e)
         return empty
-    if not isinstance(data, dict):
-        return empty
-    falsifier = data.get("falsifier", "")
-    rubric = data.get("rubric_scores", {})
-    if not isinstance(falsifier, str):
-        falsifier = str(falsifier)
-    if not isinstance(rubric, dict):
-        rubric = {}
-    result = {"falsifier": falsifier, "rubric_scores": rubric}
-    claim_ids = data.get("vidya_claim_ids")
-    if isinstance(claim_ids, list) and all(isinstance(cid, str) for cid in claim_ids):
-        result["vidya_claim_ids"] = claim_ids
-    return result
+    return _normalize_rationale(data) or empty
 
 
 # --------------------------------------------------------------------------- TD-21.2/.3 repair
@@ -1195,13 +1236,11 @@ def extract_rationale_with_repair(
     should a future short falsifier ever occur.
     """
     empty: dict[str, Any] = {"falsifier": "", "rubric_scores": {}}
-    marker = "```json:autopilot_rationale"
-    if marker not in text:
-        return RepairResult(empty, "parsed", "", site, 0)
-
-    start = text.index(marker) + len(marker)
-    end = text.find("```", start)
-    payload = text[start:end] if end != -1 else text[start:]
+    payload = _rationale_payload(text)
+    if payload is None:
+        prose = _extract_prose_falsifier(text)
+        out = {"falsifier": prose, "rubric_scores": {}} if prose else empty
+        return RepairResult(out, "parsed", "", site, 0)
 
     result = parse_with_repair(
         payload,
@@ -1213,16 +1252,7 @@ def extract_rationale_with_repair(
     )
     if result.value is None:
         return RepairResult(dict(empty), result.status, result.reason, site, result.repair_calls)
-    falsifier = result.value.get("falsifier", "")
-    rubric = result.value.get("rubric_scores", {})
-    if not isinstance(falsifier, str):
-        falsifier = str(falsifier)
-    if not isinstance(rubric, dict):
-        rubric = {}
-    rationale = {"falsifier": falsifier, "rubric_scores": rubric}
-    claim_ids = result.value.get("vidya_claim_ids")
-    if isinstance(claim_ids, list) and all(isinstance(cid, str) for cid in claim_ids):
-        rationale["vidya_claim_ids"] = claim_ids
+    rationale = _normalize_rationale(result.value) or dict(empty)
     return RepairResult(rationale, result.status, result.reason, site, result.repair_calls)
 
 
