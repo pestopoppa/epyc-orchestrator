@@ -12,7 +12,7 @@ import hashlib
 import json
 import random
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
@@ -284,7 +284,8 @@ def load_existing(store_dir: Any, model_id: Optional[str], dim: int, exclude_ids
     return out
 
 
-def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: int = 0) -> Dict[str, Any]:
+def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: int = 0,
+                   min_route_samples: int = 0) -> Dict[str, Any]:
     from orchestration.repl_memory import venn_bilinear_head as vb
 
     x = [v for p in parts for v in p["x"]]
@@ -295,6 +296,14 @@ def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: i
         raise ValueError("no rows to fit")
     # Route label == what HybridRouter._parse_routing_action accepts ("role[:mode]").
     routes = [str(r).split(",")[0].strip() for r in routes]
+    dropped_rare_routes = {}
+    if min_route_samples > 0:
+        counts = Counter(routes)
+        dropped_rare_routes = {r: count for r, count in counts.items() if count < min_route_samples}
+        keep = [i for i, route in enumerate(routes) if route not in dropped_rare_routes]
+        x, routes, q, groups = ([values[i] for i in keep] for values in (x, routes, q, groups))
+        if len(set(routes)) < 2:
+            raise ValueError("fewer than 2 routes remain after filtering")
     dims = {int(np.asarray(v).reshape(-1).shape[0]) for v in x}
     if len(dims) != 1:
         raise ValueError(f"inconsistent embedding dims: {sorted(dims)}")
@@ -311,7 +320,7 @@ def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: i
                 "ece_upper_bound": ub, "awr_vs_knn": float(c.report["accuracy_delta_vs_knn"]),
                 "gate_pass": gate, "options": options, "n_groups": len(set(groups)),
                 "checkpoint": str(out_checkpoint), "input_dim": c.head.state_dim,
-                "option_dim": c.head.option_dim}
+                "option_dim": c.head.option_dim, "dropped_rare_routes": dropped_rare_routes}
     c.head.save(out_checkpoint, report=manifest)
     manifest["enable_hint"] = ("Checkpoint saved; BilinearHead.load(path) then score via "
                                "venn_bilinear_head.score_with_venn_flag (advisory only). "
@@ -325,7 +334,7 @@ def cmd_fit(a: argparse.Namespace) -> int:
     parts = [load_calibration(Path(a.calibration_dir))]
     if a.existing_store:
         parts.append(load_existing(a.existing_store, a.model_id, a.dim, ex))
-    m = fit_checkpoint(parts, a.out_checkpoint)
+    m = fit_checkpoint(parts, a.out_checkpoint, min_route_samples=a.min_route_samples)
     print(json.dumps(m, indent=2))
     return 0 if m["gate_pass"] else 1
 
@@ -363,6 +372,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--model-id", default=None, help="optional episodic model_id filter")
     p.add_argument("--dim", type=int, default=256)
     p.add_argument("--out-checkpoint", default=f"{DEFAULT_OUT}/venn_head.npz")
+    p.add_argument("--min-route-samples", type=int, default=0)
     p.add_argument("--no-exclude-reserved", dest="exclude_reserved", action="store_false")
     p.set_defaults(fn=cmd_fit, exclude_reserved=True)
     a = ap.parse_args(argv)

@@ -120,3 +120,19 @@ def test_checkpoint_router_compat(tmp_path):
         assert got in (["frontdoor"], ["coder_escalation"])
     finally:
         reset_features()
+
+
+def test_fit_drops_rare_normalized_routes(tmp_path):
+    rng = np.random.default_rng(42)
+    routes = ["a,first"] * 350 + ["b"] * 350 + ["rare,x", "rare,y"]
+    part = {"x": rng.normal(size=(len(routes), 8)), "routes": routes,
+            "q": [float(i % 2) for i in range(len(routes))],
+            "groups": [f"q{i}" for i in range(len(routes))]}
+    out = tmp_path / "h.npz"
+    manifest = c.fit_checkpoint([part], out, min_route_samples=3)
+    assert manifest["options"] == ["a", "b"]
+    assert manifest["dropped_rare_routes"] == {"rare": 2}
+    assert manifest["n_groups"] == 700
+    assert json.loads(Path(str(out) + ".manifest.json").read_text())["dropped_rare_routes"] == {"rare": 2}
+    with pytest.raises(ValueError, match="fewer than 2 routes"):
+        c.fit_checkpoint([part], out, min_route_samples=351)
