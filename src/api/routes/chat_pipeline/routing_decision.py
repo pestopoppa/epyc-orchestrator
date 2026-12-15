@@ -425,19 +425,25 @@ def bounded_direct_tool_request(request: ChatRequest) -> bool:
 
 
 def cheap_routing_scores(router, fallback: dict[str, float]) -> dict[str, float]:
-    """Use actual episodic Q when available; otherwise retain heuristic scores."""
+    """Overlay episodic Q scores onto heuristic priors so multi-route margins stay intact."""
+    merged = {
+        str(k): float(v)
+        for k, v in (fallback or {}).items()
+        if isinstance(v, (int, float)) and math.isfinite(v)
+    }
     try:
         meta = router.last_decision_meta
-        scores = {}
+        ep_scores: dict[str, float] = {}
         for action, score in zip(meta.get("action_topk", []), meta.get("q_topk", [])):
             if isinstance(score, (int, float)) and math.isfinite(score):
                 route = str(action).split(":", 1)[0]
-                scores[route] = max(scores.get(route, -math.inf), float(score))
-        if scores:
-            return scores
+                ep_scores[route] = max(ep_scores.get(route, -math.inf), float(score))
+        if ep_scores:
+            merged.update(ep_scores)
+            return merged
     except Exception:
         pass
-    return dict(fallback)
+    return merged
 
 
 def pandora_enabled() -> bool:
@@ -565,6 +571,24 @@ def select_initial_route(
         if effective_chars > 0:
             log.debug("Long-context routing guard: stays on normal routing: %s", detail)
     if bounded_direct_tool_request(request):
+        router = getattr(state, "hybrid_router", None)
+        if (
+            router is not None
+            and request.real_mode
+            and features().skillbank
+            and hasattr(router, "skill_retriever")
+            and hasattr(router, "embedder")
+        ):
+            try:
+                embedding = router.embedder.embed_task_ir(task_ir, side="query")
+                results = router.skill_retriever.retrieve_for_task(
+                    embedding, task_ir.get("task_type", "general")
+                )
+                if results:
+                    skill_context = router.skill_retriever.format_for_prompt(results)
+                    skill_ids = [r.skill.id for r in results] if skill_context else []
+            except Exception:
+                log.debug("SkillBank lookup skipped on bounded_direct_tool", exc_info=True)
         return ["frontdoor"], "bounded_direct_tool", skill_context, skill_ids
     cached_memrl_route = None
     if features().decision_model_pre_routing or pandora_enabled():

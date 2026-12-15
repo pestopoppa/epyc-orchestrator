@@ -210,3 +210,53 @@ def test_cheap_scores_preserve_q_units():
         }
     )
     assert rd.cheap_routing_scores(router, {}) == {"frontdoor": 2.4, "coder_escalation": -1.3}
+
+
+def test_bounded_direct_tool_preserves_skillbank_without_calling_route(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from src.api.models import ChatRequest
+    from src.api.routes.chat_pipeline import routing_decision as rd
+
+    req = ChatRequest(
+        prompt=(
+            "Return executable Python only. No comments, no prose. Use exactly these two lines:\n"
+            "secret = TOOL(\"get_eval_secret\", name=\"alpha\")\n"
+            "FINAL(secret)"
+        ),
+        force_mode="repl",
+        real_mode=True,
+    )
+    fake_skill = SimpleNamespace(skill=SimpleNamespace(id="sk_tool_1"))
+    fake_router = SimpleNamespace(
+        route=MagicMock(),
+        embedder=SimpleNamespace(embed_task_ir=lambda ir, side="query": [0.1, 0.2]),
+        skill_retriever=SimpleNamespace(
+            retrieve_for_task=lambda emb, tt: [fake_skill],
+            format_for_prompt=lambda res: "## Skills\n- use TOOL directly",
+        ),
+        last_decision_meta={},
+    )
+    state = SimpleNamespace(hybrid_router=fake_router)
+    monkeypatch.setattr(rd, "features", lambda: SimpleNamespace(skillbank=True, decision_model_pre_routing=False, pandora_voi_routing=False))
+    route, strategy, sk_ctx, sk_ids = rd.select_initial_route(
+        req, state, {"objective": req.prompt}, False, {"frontdoor": 0.5, "coder_escalation": 0.4}
+    )
+    assert route == ["frontdoor"]
+    assert strategy == "bounded_direct_tool"
+    assert sk_ctx == "## Skills\n- use TOOL directly"
+    assert sk_ids == ["sk_tool_1"]
+    fake_router.route.assert_not_called()
+
+
+def test_cheap_routing_scores_preserves_fallback_competitors():
+    from types import SimpleNamespace
+    from src.api.routes.chat_pipeline.routing_decision import cheap_routing_scores
+
+    router = SimpleNamespace(
+        last_decision_meta={"action_topk": ["frontdoor:repl"], "q_topk": [0.92]}
+    )
+    scores = cheap_routing_scores(router, {"frontdoor": 0.4, "architect_general": 0.35})
+    assert scores["frontdoor"] == 0.92
+    assert scores["architect_general"] == 0.35
+    assert len(scores) == 2
