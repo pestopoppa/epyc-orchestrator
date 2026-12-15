@@ -70,3 +70,53 @@ def test_fit_save_load(tmp_path):
     assert meta["report"]["gate_pass"] == m["gate_pass"]
     with pytest.raises(ValueError):
         c.fit_checkpoint([{"x": [], "routes": [], "q": [], "groups": []}], out)
+
+
+def test_exclude_suites(tmp_path):
+    pool = _pool(tmp_path)
+    cands = c.disjoint_candidates(pool, set(), "a, b")
+    assert set(cands) == {"c"}
+    drawn = c.sample_disjoint_pool(pool, set(), n=60, seed=1, exclude_suites="b")
+    assert {q["suite"] for q in drawn} == {"a", "c"}
+    assert c.main(["plan", "--pool", str(pool), "--eval-file", str(tmp_path / "none"),
+                   "--journal", str(tmp_path / "nj"), "--exclude-suites", "a,b", "--n", "5"]) == 0
+
+
+def test_checkpoint_router_compat(tmp_path):
+    from src.features import Features, reset_features, set_features
+    from orchestration.repl_memory.hybrid_router import HybridRouter
+
+    rng = np.random.default_rng(0)
+    d = 8
+    centers = rng.normal(size=(2, d)).astype(np.float32)
+    x, routes, q, g = [], [], [], []
+    for i in range(700):
+        k = i % 2
+        x.append(centers[k] + 0.1 * rng.normal(size=d).astype(np.float32))
+        routes.append("frontdoor:direct,x" if k == 0 else "coder_escalation")
+        q.append(1.0)
+        g.append(f"q{i}")
+    out = tmp_path / "h.npz"
+    m = c.fit_checkpoint([{"x": x, "routes": routes, "q": q, "groups": g}], out)
+    from orchestration.repl_memory.venn_bilinear_head import BilinearHead
+    head, _ = BilinearHead.load(out)
+    assert head.state_dim == d == m["input_dim"]
+    assert head.options == tuple(m["options"]) == ("coder_escalation", "frontdoor:direct")
+    assert head.option_vectors.shape == (2, head.option_dim)
+
+    class R:
+        embedder = None
+
+        def update_last_role(self, r):
+            pass
+
+    set_features(Features(venn_bilinear_head=True))
+    try:
+        head.calibrated = True
+        r = HybridRouter(retriever=R(), rule_based_router=object(), venn_bilinear_head=head,
+                         venn_confidence_threshold=0.0)
+        r._live_routing_roles = {"frontdoor", "coder_escalation"}
+        got = r._try_venn_bilinear_route({"venn_state_vector": centers[0]})
+        assert got in (["frontdoor"], ["coder_escalation"])
+    finally:
+        reset_features()

@@ -19,6 +19,7 @@ class RoutingModelBundle:
     routing_classifier: Any | None = None
     frontdoor_verifier: Any | None = None
     bilinear_predictor: Any | None = None
+    venn_bilinear_head: Any | None = None
 
     def hybrid_router_kwargs(self) -> dict[str, Any]:
         """Return kwargs accepted by HybridRouter for optional models."""
@@ -29,6 +30,8 @@ class RoutingModelBundle:
         }
         if self.bilinear_predictor is not None:
             kwargs["bilinear_predictor"] = self.bilinear_predictor
+        if self.venn_bilinear_head is not None:
+            kwargs["venn_bilinear_head"] = self.venn_bilinear_head
         return kwargs
 
 
@@ -57,7 +60,60 @@ def build_routing_model_bundle(
         routing_classifier=load_routing_classifier(feature_flags, logger, env),
         frontdoor_verifier=load_frontdoor_verifier(logger, env),
         bilinear_predictor=load_bilinear_predictor(feature_flags, logger, env),
+        venn_bilinear_head=load_venn_bilinear_head(feature_flags, logger, env),
     )
+
+
+DEFAULT_VENN_HEAD_RELPATH = "orchestration/repl_memory/sessions/venn_bilinear_head.npz"
+
+
+def load_venn_bilinear_head(
+    feature_flags: Any,
+    logger: logging.Logger,
+    environ: Mapping[str, str] | None = None,
+) -> Any | None:
+    """Load the advisory Venn BilinearHead checkpoint when its flag is on (fail-open)."""
+    if not getattr(feature_flags, "venn_bilinear_head", False):
+        return None
+
+    env = environ if environ is not None else os.environ
+    try:
+        raw = env.get("ORCHESTRATOR_VENN_BILINEAR_HEAD_PATH")
+        path = Path(raw) if raw else project_root() / DEFAULT_VENN_HEAD_RELPATH
+        if not path.exists():
+            logger.warning(
+                "venn_bilinear_head flag is ON but checkpoint not found at %s - advisory disabled",
+                path,
+            )
+            return None
+
+        from orchestration.repl_memory.venn_bilinear_head import BilinearHead
+
+        head, meta = BilinearHead.load(path)
+        report = meta.get("report") if isinstance(meta, Mapping) else None
+        if (
+            isinstance(report, Mapping)
+            and report.get("gate_pass") is False
+            and env.get("ORCHESTRATOR_VENN_ALLOW_UNGATED", "0") != "1"
+        ):
+            logger.warning(
+                "Venn BilinearHead %s failed its calibration gate (gate_pass=False) - "
+                "refusing to load (set ORCHESTRATOR_VENN_ALLOW_UNGATED=1 to override)",
+                path,
+            )
+            return None
+
+        logger.info(
+            "Venn BilinearHead loaded: sha256=%s input_dim=%d n_options=%d path=%s",
+            head.digest(),
+            head.state_dim,
+            len(head.options),
+            path,
+        )
+        return head
+    except Exception as exc:
+        logger.warning("Venn BilinearHead init failed: %s", exc, exc_info=True)
+        return None
 
 
 def load_graph_router(

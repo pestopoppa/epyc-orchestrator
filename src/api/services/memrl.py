@@ -655,6 +655,8 @@ def _ensure_memrl_initialized_locked(state: "AppState") -> bool:
                 state.skill_bank = SkillBank(
                     db_path=skill_db_path,
                     faiss_path=faiss_dir,
+                    # None => marker > env > legacy: 256 for EG2 stores, 1024 legacy.
+                    embedding_dim=None,
                 )
                 state.skill_retriever = SkillRetriever(skill_bank=state.skill_bank)
 

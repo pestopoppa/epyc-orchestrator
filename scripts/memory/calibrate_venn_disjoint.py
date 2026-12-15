@@ -92,17 +92,28 @@ def _scoreable(q: Dict[str, Any]) -> bool:
                 and q.get("scoring_method"))
 
 
-def disjoint_candidates(pool_path: Any, exclude_ids: Set[str]) -> Dict[str, List[Dict[str, Any]]]:
+def parse_suites(v: Any) -> Set[str]:
+    if not v:
+        return set()
+    items = v.split(",") if isinstance(v, str) else list(v)
+    return {str(i).strip() for i in items if str(i).strip()}
+
+
+def disjoint_candidates(pool_path: Any, exclude_ids: Set[str],
+                        exclude_suites: Any = None) -> Dict[str, List[Dict[str, Any]]]:
     by_suite: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    skip = parse_suites(exclude_suites)
     for o in _iter_jsonl(Path(pool_path)):
+        if o.get("suite") in skip:
+            continue
         if _scoreable(o) and not (identities(o) & exclude_ids):
             by_suite[o["suite"]].append(o)
     return by_suite
 
 
 def sample_disjoint_pool(pool_path: Any, exclude_ids: Set[str], n: int = 500,
-                         seed: int = 20261215) -> List[Dict[str, Any]]:
-    by_suite = disjoint_candidates(pool_path, exclude_ids)
+                         seed: int = 20261215, exclude_suites: Any = None) -> List[Dict[str, Any]]:
+    by_suite = disjoint_candidates(pool_path, exclude_ids, exclude_suites)
     rng = random.Random(seed)
     suites = sorted(by_suite)
     for s in suites:
@@ -149,8 +160,8 @@ def _reserved(a: argparse.Namespace) -> Set[str]:
 
 def cmd_plan(a: argparse.Namespace) -> int:
     ex = _reserved(a)
-    cands = disjoint_candidates(a.pool, ex)
-    drawn = sample_disjoint_pool(a.pool, ex, a.n, a.seed)
+    cands = disjoint_candidates(a.pool, ex, a.exclude_suites)
+    drawn = sample_disjoint_pool(a.pool, ex, a.n, a.seed, a.exclude_suites)
     br: Dict[str, int] = defaultdict(int)
     for q in drawn:
         br[q["suite"]] += 1
@@ -185,8 +196,8 @@ def _process(q: Dict[str, Any], chat_url: str, embed_url: str, dim: int) -> Opti
         except ValueError:
             cfg = None
     ok = bool(score_answer(resp.get("answer", ""), q["expected"], q["scoring_method"], cfg))
-    emb = TaskEmbedder(EmbeddingConfig(server_url=embed_url)).embed_text(
-        canonical_embedding_text(q["prompt"], q["suite"]), side="document")
+    emb = TaskEmbedder(EmbeddingConfig(server_url=embed_url, truncate_dim=dim)).embed_text(
+        canonical_embedding_text(q["prompt"], q["suite"]), side="query")
     return {"question_id": qid, "suite": q["suite"], "route": route, "correct": ok,
             "q": 1.0 if ok else 0.0, "embedding": np.asarray(emb, dtype=np.float32).reshape(-1)[:dim].tolist()}
 
@@ -195,7 +206,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
     ex = _reserved(a)
-    drawn = sample_disjoint_pool(a.pool, ex, a.n, a.seed)
+    drawn = sample_disjoint_pool(a.pool, ex, a.n, a.seed, a.exclude_suites)
     out = Path(a.out_dir)
     done = load_done(out)
     todo = [q for q in drawn if qid_of(q) not in done]
@@ -225,14 +236,23 @@ def load_calibration(out_dir: Path) -> Dict[str, Any]:
             "groups": [str(r["question_id"]) for r in rows]}
 
 
-def load_existing(store_dir: Any, model_id: str, dim: int, exclude_ids: Set[str]) -> Dict[str, Any]:
-    """Read-only pull of graded vectors; drops any reserved eval id."""
+def load_existing(store_dir: Any, model_id: Optional[str], dim: int, exclude_ids: Set[str]) -> Dict[str, Any]:
+    """Read-only pull of graded vectors; drops reserved eval ids.
+
+    model_id is optional (only filters when set and the entry carries one); vectors whose
+    length != dim are always dropped so the head state_dim matches the live embedder.
+    """
     from orchestration.repl_memory.episodic_store import EpisodicStore
 
     store = EpisodicStore(db_path=Path(store_dir), embedding_dim=dim)
     out: Dict[str, Any] = {"x": [], "routes": [], "q": [], "groups": []}
     for m in store.get_all_memories(include_embeddings=True):
-        if m.model_id != model_id or m.embedding is None:
+        if m.embedding is None:
+            continue
+        mid = getattr(m, "model_id", None)
+        if model_id and mid is not None and mid != model_id:
+            continue
+        if np.asarray(m.embedding).reshape(-1).shape[0] != dim:
             continue
         qid = str((m.context or {}).get("question_id", m.id))
         if qid in exclude_ids:
@@ -253,6 +273,11 @@ def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: i
     groups = [v for p in parts for v in p["groups"]]
     if not x:
         raise ValueError("no rows to fit")
+    # Route label == what HybridRouter._parse_routing_action accepts ("role[:mode]").
+    routes = [str(r).split(",")[0].strip() for r in routes]
+    dims = {int(np.asarray(v).reshape(-1).shape[0]) for v in x}
+    if len(dims) != 1:
+        raise ValueError(f"inconsistent embedding dims: {sorted(dims)}")
     options = sorted(set(routes))
     recs = vb.export_episodic_records(
         [{"state": x[i], "action": routes[i], "outcome": q[i], "group": groups[i]}
@@ -265,7 +290,8 @@ def fit_checkpoint(parts: Sequence[Dict[str, Any]], out_checkpoint: Any, seed: i
     manifest = {"n_items": n_items, "grouped_cv_ece": float(c.cv_gate.ece),
                 "ece_upper_bound": ub, "awr_vs_knn": float(c.report["accuracy_delta_vs_knn"]),
                 "gate_pass": gate, "options": options, "n_groups": len(set(groups)),
-                "checkpoint": str(out_checkpoint)}
+                "checkpoint": str(out_checkpoint), "input_dim": c.head.state_dim,
+                "option_dim": c.head.option_dim}
     c.head.save(out_checkpoint, report=manifest)
     manifest["enable_hint"] = ("Checkpoint saved; BilinearHead.load(path) then score via "
                                "venn_bilinear_head.score_with_venn_flag (advisory only). "
@@ -294,6 +320,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.add_argument("--journal", default=DEFAULT_JOURNAL)
         p.add_argument("--n", type=int, default=500)
         p.add_argument("--seed", type=int, default=20261215)
+        p.add_argument("--exclude-suites", default="",
+                       help="comma-separated suites to drop from the pool (e.g. 'vl')")
 
     p = sub.add_parser("plan")
     common(p)
@@ -310,7 +338,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     common(p)
     p.add_argument("--calibration-dir", default=DEFAULT_OUT)
     p.add_argument("--existing-store")
-    p.add_argument("--model-id", default="v13.1")
+    p.add_argument("--model-id", default=None, help="optional episodic model_id filter")
     p.add_argument("--dim", type=int, default=256)
     p.add_argument("--out-checkpoint", default=f"{DEFAULT_OUT}/venn_head.npz")
     p.add_argument("--no-exclude-reserved", dest="exclude_reserved", action="store_false")
