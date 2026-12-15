@@ -148,6 +148,19 @@ SENTINEL_PATH = Path(__file__).resolve().parent / "sentinel_questions.yaml"
 # read_file tool call. INERT unless AUTOPILOT_TOOL_SENTINELS=1 is set, so the
 # live trial set is unchanged until a deliberate cutover (see tool_sentinels.yaml).
 TOOL_SENTINEL_PATH = Path(__file__).resolve().parent / "tool_sentinels.yaml"
+
+
+def _read_eval_secrets_fresh() -> dict[str, str]:
+    """Read secrets from the canonical EVAL_SECRETS_PATH at call time (no cached module path)."""
+    path = Path(os.environ.get("EVAL_SECRETS_PATH", "/dev/shm/epyc_eval_secrets.json"))
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        log.error("tool_sentinels: cannot read secrets %s: %s", path, e)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).strip().lower(): str(v) for k, v in data.items() if v}
 ORCHESTRATOR_URL = "http://localhost:8000"
 EVAL_T1_SPEC_N = 100
 EVAL_T2_SPEC_N = 500
@@ -4714,25 +4727,27 @@ class EvalTower:
         if not loaded:
             log.warning("tool_sentinels: no valid rows after schema validation: %s", details)
             return []
-        try:
-            from src.tools.eval_secret import load_persisted_secrets
-
-            secrets = load_persisted_secrets()
-        except Exception as e:  # noqa: BLE001
-            log.warning("tool_sentinels: could not load runtime secrets: %s", e)
-            secrets = {}
+        secrets = _read_eval_secrets_fresh()
         if not secrets:
-            log.warning(
-                "tool_sentinels: no runtime eval secrets available; tool_use "
-                "questions will score INCORRECT until the orchestrator (with "
-                "AUTOPILOT_TOOL_SENTINELS=1) has minted them."
+            log.error(
+                "tool_sentinels: NO runtime eval secrets at %s; tool_use rows are "
+                "UNSCOREABLE and dropped (not scored against placeholder).",
+                os.environ.get("EVAL_SECRETS_PATH", "/dev/shm/epyc_eval_secrets.json"),
             )
+            return []
+        resolved = []
         for q in loaded:
             m = _re.search(r'name=\\?"([A-Za-z0-9_]+)\\?"', q.get("prompt", ""))
             val = secrets.get(m.group(1).lower()) if m else None
             if val:
                 q["expected"] = val  # real runtime ground truth (never on disk)
-            # else: leave the non-matching placeholder from the YAML in place.
+                resolved.append(q)
+            else:
+                log.error(
+                    "tool_sentinels: no secret for %r; dropping unscoreable row",
+                    m.group(1) if m else None,
+                )
+        loaded = resolved
         log.info("Loaded %d tool-use sentinels (AUTOPILOT_TOOL_SENTINELS=1)", len(loaded))
         return loaded
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from src.roles import Role
 from src.proactive_delegation.types import (
@@ -77,6 +78,28 @@ def has_thinking_trigger(objective: str) -> bool:
     """
     objective_lower = objective.lower()
     return any(trigger.lower() in objective_lower for trigger in THINKING_TRIGGERS)
+
+
+_ENUM_RE = re.compile(r"(?m)^\s*(?:\d+[.)]|[-*]|\(?[a-d][.)])\s+\S")
+_MCQ_RE = re.compile(r"(?m)^\s*\(?[A-D][.)]\s+\S")
+
+
+def _is_multi_deliverable(text_lower: str, has_code: bool) -> bool:
+    """True for multi-part engineering asks; False for MCQ / single-question prompts."""
+    if _MCQ_RE.search(text_lower.upper()) and "?" in text_lower:
+        return False
+    items = len(_ENUM_RE.findall(text_lower))
+    if items >= 2 and has_code:
+        return True
+    if re.search(r"\b(multi-file|multiple files|across (?:the |\d+ |several )?(?:\w+ )?(?:files|modules|services))\b", text_lower):
+        return True
+    # Single-sentence build/design request with >=2 distinct architecture concepts.
+    build = re.search(r"\b(implement|build|design|architect|create)\b", text_lower)
+    strong = ("architecture", "distributed", "scalable", "fault-tolerant", "consensus",
+              "microservice", "database schema", "api design", "transaction", "protocol")
+    return bool(build and sum(k in text_lower for k in strong) >= 2) or bool(
+        build and "system" in text_lower and "distributed" in text_lower
+    )
 
 
 def classify_task_complexity(objective: str) -> tuple[TaskComplexity, ComplexitySignals]:
@@ -221,8 +244,10 @@ def classify_task_complexity(objective: str) -> tuple[TaskComplexity, Complexity
         if pattern in window_lower:
             signals.estimated_files = max(signals.estimated_files, count)
 
-    # Decision logic
-    if signals.has_architecture_keywords or signals.estimated_files >= 3:
+    # Decision logic: COMPLEX only for genuine multi-deliverable engineering requests.
+    if (
+        signals.has_architecture_keywords or signals.estimated_files >= 3
+    ) and _is_multi_deliverable(window_lower, signals.has_code_keywords):
         signals.question_type = "design"
         return TaskComplexity.COMPLEX, signals
 
