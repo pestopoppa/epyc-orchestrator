@@ -157,6 +157,7 @@ _ROLE_PROMPT_FALLBACKS = {
 
 
 if TYPE_CHECKING:
+    from src.prompt_builders.corvus_file_registry import CorvusFileRegistry
     from src.context_manager import ContextManager
     from src.escalation import EscalationContext, EscalationDecision
 
@@ -290,6 +291,7 @@ class PromptBuilder:
         solution_file: str = "",
         role: str = "",
         turn_history: Sequence[Mapping[str, Any]] | None = None,
+        corvus_registry: CorvusFileRegistry | None = None,
     ) -> str | RootLMPrompt:
         """Build the prompt for the Root LM (frontdoor).
 
@@ -313,6 +315,17 @@ class PromptBuilder:
         # replace the separate Last Output / Last Error text, which they already contain.
         from src.prompt_builders.turn_memory import render_turn_memory, turn_memory_n
 
+        _corvus_active = False
+        if corvus_registry is not None:
+            from src.prompt_builders.corvus_file_registry import is_corvus_file_registry_enabled
+
+            _corvus_active = is_corvus_file_registry_enabled()
+        if _corvus_active:
+            turn_history = [
+                {**entry, "output": corvus_registry.compact_history(str(entry.get("output", "")))}
+                for entry in (turn_history or ())
+            ]
+            last_output = corvus_registry.compact_history(last_output)
         _mem_n = turn_memory_n()
         if _mem_n and getattr(_get_features(), "history_append_only", False):
             # Prefix-cache layout (b): TurnMemory owns the (append-only) retention; render every stored entry.
@@ -427,6 +440,10 @@ class PromptBuilder:
         if _history_block:
             prompt.history = _history_block
 
+        if _corvus_active:
+            # Session owner supplies observations; live files follow the stable task.
+            _stable_prefix = True
+            prompt.reference_code += _ct_neutralise(corvus_registry.render())
         if as_structured:
             return prompt
         # RTE-Prefix: when enabled, fixed sections render before per-turn ones
