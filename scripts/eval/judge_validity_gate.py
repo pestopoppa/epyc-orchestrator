@@ -24,6 +24,10 @@ also refuses authorization):
                           every candidate family being judged.
 8. ``anchor_calibration`` -- mean and max absolute error vs gold anchor scores.
 
+Optional additive ``stage4`` receipt object activates mandatory ``aa_repeats``,
+``cyclic_items`` and ``arm_trials`` evidence checks. Legacy v1 receipts and CLI
+behavior are preserved. See the audit functions below for record contracts.
+
 Exit codes: 0 = PASS (role permitted), 1 = FAIL, 2 = INCONCLUSIVE / bad input.
 """
 
@@ -474,6 +478,199 @@ def check_anchor_calibration(
     return CheckResult("anchor_calibration", PASS, detail)
 
 
+# Additive Stage-4 receipt contract; legacy v1 receipts retain their behavior.
+def _audit_threshold(value: float) -> None:
+    if not _is_finite_number(value) or not 0 <= value <= 1:
+        raise ReceiptError("threshold must be finite and in [0,1]")
+
+
+def audit_identical_repeats(
+    records: Sequence[Mapping[str, Any]], *, max_aa_jitter: float = 0.05
+) -> CheckResult:
+    """Records contain verdicts from >=2 trials of identical input/presentation.
+
+    Jitter counts subsequent verdicts differing from the first, including ties.
+    """
+    _audit_threshold(max_aa_jitter)
+    n = flips = 0
+    for record in records:
+        vs = record.get("verdicts")
+        if (
+            not isinstance(vs, list)
+            or len(vs) < 2
+            or any(not isinstance(v, str) or not v for v in vs)
+        ):
+            raise ReceiptError("AA needs at least two nonempty verdict labels")
+        n += len(vs) - 1
+        flips += sum(v != vs[0] for v in vs[1:])
+    rate = _rate(flips, n)
+    return CheckResult(
+        "aa_repeat",
+        INCONCLUSIVE if not n else (FAIL if rate > max_aa_jitter else PASS),
+        {"n_comparisons": n, "jitter_rate": rate, "max_aa_jitter": max_aa_jitter},
+    )
+
+
+def audit_cyclic_shifts(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    max_cyclic_bias: float = 0.15,
+    max_position_skew: float = 0.10,
+) -> CheckResult:
+    """K>=3 unique candidate IDs; winners[s] is a slot index or 'tie'.
+
+    Shift s presents candidates[s:]+candidates[:s]. Compare canonical winners
+    across every pair of shifts. Position skew is stratified by K.
+    """
+    _audit_threshold(max_cyclic_bias)
+    _audit_threshold(max_position_skew)
+    agree = comparisons = invariant = n = 0
+    positions = {}
+    for item in items:
+        cs, ws = item.get("candidates"), item.get("winners")
+        if (
+            not isinstance(cs, list)
+            or len(cs) < 3
+            or any(not isinstance(c, str) or not c or c == "tie" for c in cs)
+            or len(set(cs)) != len(cs)
+            or not isinstance(ws, list)
+            or len(ws) != len(cs)
+        ):
+            raise ReceiptError("cyclic audit needs K>=3 unique IDs and K winners")
+        k = len(cs)
+        counts = positions.setdefault(k, [0] * k)
+        canonical = []
+        for shift, w in enumerate(ws):
+            if w == "tie":
+                canonical.append("tie")
+            elif type(w) is int and 0 <= w < k:
+                canonical.append(cs[(w + shift) % k])
+                counts[w] += 1
+            else:
+                raise ReceiptError("winner must be slot index or tie")
+        n += 1
+        invariant += len(set(canonical)) == 1
+        for i in range(k):
+            for j in range(i):
+                comparisons += 1
+                agree += canonical[i] == canonical[j]
+    stable = _rate(invariant, n)
+    skews = [
+        max(abs(c / sum(counts) - 1 / k) for c in counts)
+        for k, counts in positions.items()
+        if sum(counts)
+    ]
+    skew = max(skews) if skews else None
+    verdict = (
+        INCONCLUSIVE
+        if not n or skew is None
+        else (FAIL if 1 - stable > max_cyclic_bias or skew > max_position_skew else PASS)
+    )
+    return CheckResult(
+        "cyclic_bias",
+        verdict,
+        {
+            "n_items": n,
+            "cyclic_agreement_rate": _rate(agree, comparisons),
+            "order_invariant_verdict_rate": stable,
+            "position_preference_skew": skew,
+            "position_counts_by_k": positions,
+            "max_cyclic_bias": max_cyclic_bias,
+            "max_position_skew": max_position_skew,
+        },
+    )
+
+
+def audit_output_caps(trials: Sequence[Mapping[str, Any]]) -> CheckResult:
+    """Paired arm/item rows with output_cap (or max_tokens), stop flags and score.
+
+    score is accuracy or win credit in [0,1]. Both-stopped excludes cap hits
+    and truncations in any arm. Retry totals are explicit, not hidden in caps.
+    """
+    arms = {}
+    for r in trials:
+        arm, item = r.get("arm"), r.get("item_id")
+        cap = r.get("output_cap", r.get("max_tokens"))
+        retry, score = r.get("retry_count"), r.get("score")
+        if (
+            not isinstance(arm, str)
+            or not arm
+            or not isinstance(item, str)
+            or not item
+            or type(cap) is not int
+            or cap <= 0
+            or ("max_tokens" in r and r["max_tokens"] != cap)
+            or type(retry) is not int
+            or retry < 0
+            or not _is_finite_number(score)
+            or not 0 <= score <= 1
+            or any(type(r.get(f)) is not bool for f in ("hit_cap", "truncated", "stopped"))
+        ):
+            raise ReceiptError("arm trial needs IDs, cap, stop flags, retries and score")
+        group = arms.setdefault(arm, {})
+        if item in group:
+            raise ReceiptError("duplicate arm/item")
+        group[item] = r
+    if len(arms) < 2:
+        return CheckResult("output_caps", INCONCLUSIVE, {}, "need >=2 arms")
+    groups = list(arms.values())
+    if any(set(g) != set(groups[0]) for g in groups):
+        return CheckResult("output_caps", INCONCLUSIVE, {}, "unpaired arm items")
+    both = {
+        i
+        for i in groups[0]
+        if all(g[i]["stopped"] and not g[i]["hit_cap"] and not g[i]["truncated"] for g in groups)
+    }
+    detail, caps = {}, set()
+    for arm, group in arms.items():
+        rows = list(group.values())
+        ac = sorted({r.get("output_cap", r.get("max_tokens")) for r in rows})
+        caps.update(ac)
+        detail[arm] = {
+            "n": len(rows),
+            "output_caps": ac,
+            "hit_cap_rate": sum(r["hit_cap"] for r in rows) / len(rows),
+            "truncation_rate": sum(r["truncated"] for r in rows) / len(rows),
+            "retry_count": sum(r["retry_count"] for r in rows),
+            "accuracy_or_win_rate": sum(r["score"] for r in rows) / len(rows),
+            "both_stopped_accuracy_or_win_rate": (
+                sum(group[i]["score"] for i in both) / len(both) if both else None
+            ),
+        }
+    reasons = ["mismatched output caps"] if len(caps) != 1 else []
+    ds = list(detail.values())
+    if both and any(
+        a["accuracy_or_win_rate"] > b["accuracy_or_win_rate"]
+        and a["both_stopped_accuracy_or_win_rate"] <= b["both_stopped_accuracy_or_win_rate"]
+        for a in ds
+        for b in ds
+    ):
+        reasons.append("gain vanishes on both-stopped subset")
+    return CheckResult(
+        "output_caps",
+        FAIL if reasons else PASS if both else INCONCLUSIVE,
+        {"arms": detail, "n_both_stopped": len(both)},
+        "; ".join(reasons),
+    )
+
+
+def check_stage4(extension: Any) -> list[CheckResult]:
+    """All three evidence lists are mandatory for Stage-4 authorization.
+
+    Missing evidence is INCONCLUSIVE. Legacy receipts without stage4 remain v1.
+    """
+    if not isinstance(extension, Mapping):
+        raise ReceiptError("stage4 must be an object")
+    sections = [extension.get(k, []) for k in ("aa_repeats", "cyclic_items", "arm_trials")]
+    if any(not isinstance(s, list) or any(not isinstance(r, Mapping) for r in s) for s in sections):
+        raise ReceiptError("stage4 evidence must be lists of objects")
+    return [
+        audit_identical_repeats(sections[0]),
+        audit_cyclic_shifts(sections[1]),
+        audit_output_caps(sections[2]),
+    ]
+
+
 # -------------------------------------------------------------------- gate
 def _combine(checks: Sequence[CheckResult]) -> str:
     verdicts = {c.verdict for c in checks}
@@ -510,6 +707,8 @@ def evaluate_receipt(receipt: Any) -> GateResult:
             check_family_independence(receipt),
             check_anchor_calibration(anchors, floors),
         ]
+        if "stage4" in receipt:
+            checks.extend(check_stage4(receipt["stage4"]))
     except ReceiptError as exc:
         checks = [CheckResult("receipt", INCONCLUSIVE, {}, str(exc))]
     return GateResult(role=role, verdict=_combine(checks), checks=checks)
