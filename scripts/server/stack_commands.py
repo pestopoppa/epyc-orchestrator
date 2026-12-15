@@ -3391,7 +3391,7 @@ class PostV13ProfileCommand(ProfileCommand):
 
 
 DS41F_HERETIC_LORA_PATH = (
-    "/mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/ds41f-1017-heretic-s25-lora.gguf"
+    "/mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf"
 )
 
 
@@ -3554,7 +3554,7 @@ def build_cpu_48t_cool_nodes23_command(
 
     cpus/threads come from stack_numa.CPU_48T_COOL_NODES23, not the registry's 40T
     profile (model/env still come from it). Light services live on Node 0/1.
-    Heretic Rank-1 LoRA (EIR@db71c70d1) is applied by default; lora_path=None/""
+    The 1214 Uncensored LoRA is applied by default; lora_path=None/""
     opts out; lora_scale (finite, >0) emits --lora-scaled <path>:<scale>.
     """
     import math

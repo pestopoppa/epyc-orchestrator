@@ -71,7 +71,7 @@ def test_cpu_40t_cool_disjoint_nodes23(registry: Path) -> None:
     assert cmd.port == 8074 and a[a.index("--port") + 1] == "8074"
     assert a[:7] == ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
     assert cmd.env == {"HIP_VISIBLE_DEVICES": "-1", "LLAMA_DSV41_SPARSE": "1", "OMP_NUM_THREADS": "48"}
-    assert a[a.index("-m") + 1].endswith("DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf")
+    assert a[a.index("-m") + 1] == yaml.safe_load(registry.read_text())["server_mode"]["architect_general"]["model_path"]
     assert (a[a.index("-t") + 1], a[a.index("-tb") + 1]) == ("48", "48")
     assert cmd.requires_v13_promoted_binary is False
     j = " ".join(a)
@@ -153,7 +153,10 @@ _V131_BIN = "/mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin/llam
 
 def test_cpu_48t_lora_default(registry: Path) -> None:
     a = list(sc.build_cpu_48t_cool_nodes23_command(registry).argv)
-    assert a[a.index("--lora") + 1] == sc.DS41F_HERETIC_LORA_PATH
+    assert a[a.index("--lora") + 1] == (
+        "/mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/"
+        "lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf"
+    )
     assert "--lora-scaled" not in a
 
 

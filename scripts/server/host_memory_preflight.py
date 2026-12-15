@@ -52,12 +52,12 @@ _DS41_TARGET_PATTERNS = (
     re.compile(r"(?:^|[^a-z0-9])ds41(?:[^a-z0-9]|$)", re.IGNORECASE),
     re.compile(r"(?:^|[^a-z0-9])ds[-_.]?4\.?1(?:[^a-z0-9]|$)", re.IGNORECASE),
     re.compile(r"(?:^|[^a-z0-9])deepseek[-_.]?v?4\.?1(?:[^a-z0-9]|$)", re.IGNORECASE),
-    re.compile(r"(?:^|[-_/])1017[-_.]mxfp4", re.IGNORECASE),
+    re.compile(r"(?:^|[-_/])(?:1017|1214)[-_.]?(?:ad[-_.])?mxfp4", re.IGNORECASE),
     re.compile(r"(?:^|[^a-z0-9])480b(?:[^a-z0-9]|$)", re.IGNORECASE),
 )
 _DS41_PARENT_PATTERNS = (
     re.compile(r"^deepseek[-_.]?v?4\.?1", re.IGNORECASE),
-    re.compile(r"^ds41[-_.]?1017", re.IGNORECASE),
+    re.compile(r"^ds41[-_.]?(?:1017|1214)", re.IGNORECASE),
 )
 
 _WRAPPER_EXECUTABLES = frozenset(

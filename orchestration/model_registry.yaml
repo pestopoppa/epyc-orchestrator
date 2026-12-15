@@ -7761,8 +7761,8 @@ server_mode:
     previous_wiring: architect_general_8083
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
-    model: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
-    memory_gb: 467.16
+    model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
+    memory_gb: 403.30
     tier: hot
     acceleration:
       type: baseline
@@ -7783,7 +7783,7 @@ server_mode:
     throughput: null
     throughput_measured_at_context: 8192
     benchmark_date: null
-    model_path: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
+    model_path: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
     device: none
     ngl: 0
     chat_template_file: /mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v1.jinja
@@ -7796,7 +7796,7 @@ server_mode:
         status: staged_not_wired
         exclusive_with: architect_critic
         binary: /mnt/raid0/llm/worktrees-cow/worktrees/s1-v13-multigpu-moecache-20261211/build-hip/bin/llama-server
-        model: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
+        model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
         env:
           HIP_VISIBLE_DEVICES: '1'
           GGML_CUDA_NO_PINNED: '1'
@@ -8112,26 +8112,27 @@ roles:
     backend:
       type: local
     model:
-      name: DeepSeek-V4.1-Flash-1017-MXFP4
-      path: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
-      quant: MXFP4
+      name: DeepSeek-V4.1-Flash-1214-AD-MXFP4
+      path: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
+      quant: AD-MXFP4
       architecture: deepseek41
       ctx_max: 1048576
-      split_count: 9
+      split_count: 10
       use_chat_api: true
-      size_gb: 467.16
-      hf_repo: antirez/deepseek-v4.1-flash-gguf
-      hf_revision: 9dcee51692e6540f697141fc98b097e3c96492a3
-      sha256: 636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8
+      size_gb: 403.30
+      hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
+      hf_revision: main
+      sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
       shard_sha256:
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00002-of-00009.gguf: b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00003-of-00009.gguf: 20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00004-of-00009.gguf: 67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00005-of-00009.gguf: ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00006-of-00009.gguf: 88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00007-of-00009.gguf: 38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00008-of-00009.gguf: a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00009-of-00009.gguf: b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00002-of-00010.gguf: 6426e005ff89b1785bfa1d40e0db4dda2e2d6a60a504a77d588dd7b91129d351
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00003-of-00010.gguf: 818094fe3abcbdf701611469635cc1be0afeb114e7e6bbe1055286d89d606e6c
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00004-of-00010.gguf: f86d1dbe82762e3fe9db9642587e41bdb50d81753b395c965c06e57e90a94764
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00005-of-00010.gguf: 389bd3bcb20f9fe69250cdcaf96d93131aad42eda587cba9fbd18ac9c06fea9f
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00006-of-00010.gguf: aa74f6811c09f5a1e61025f9fcea5eb69154bf9ab3cc8c6340628656bc6e5e13
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00007-of-00010.gguf: c49234173f4a1f24cacf44bb2c9211c3207584821ddfeaa86353e71b1aa9c191
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00008-of-00010.gguf: 1b3f7dc43a8b395e01f4f8d9556875d2cfd5a195ef73d97c972e606a472bb20f
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00009-of-00010.gguf: 42ed0cf63fa53226faab010ab42731221f49b9e8db1a10f0fc7534deee81a214
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00010-of-00010.gguf: b57cebc240b5963a931c2fd9537aedecebc677f287995ed54657b9d4aa09103c
       uploader_class: allowlisted_requantizer
     candidate_roles:
     - architect
@@ -8855,26 +8856,27 @@ roles:
     tier: C
     description: Operator-authorized v12 CPU architect, target only; Flash-Next remains the registered fallback.
     model:
-      name: DeepSeek-V4.1-Flash-1017-MXFP4
-      path: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
-      quant: MXFP4
+      name: DeepSeek-V4.1-Flash-1214-AD-MXFP4
+      path: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
+      quant: AD-MXFP4
       architecture: deepseek41
       ctx_max: 1048576
-      split_count: 9
+      split_count: 10
       use_chat_api: true
-      size_gb: 467.16
-      hf_repo: antirez/deepseek-v4.1-flash-gguf
-      hf_revision: 9dcee51692e6540f697141fc98b097e3c96492a3
-      sha256: 636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8
+      size_gb: 403.30
+      hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
+      hf_revision: main
+      sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
       shard_sha256:
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00002-of-00009.gguf: b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00003-of-00009.gguf: 20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00004-of-00009.gguf: 67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00005-of-00009.gguf: ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00006-of-00009.gguf: 88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00007-of-00009.gguf: 38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00008-of-00009.gguf: a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0
-        DeepSeek-V4.1-Flash-1017-MXFP4-experts-00009-of-00009.gguf: b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00002-of-00010.gguf: 6426e005ff89b1785bfa1d40e0db4dda2e2d6a60a504a77d588dd7b91129d351
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00003-of-00010.gguf: 818094fe3abcbdf701611469635cc1be0afeb114e7e6bbe1055286d89d606e6c
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00004-of-00010.gguf: f86d1dbe82762e3fe9db9642587e41bdb50d81753b395c965c06e57e90a94764
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00005-of-00010.gguf: 389bd3bcb20f9fe69250cdcaf96d93131aad42eda587cba9fbd18ac9c06fea9f
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00006-of-00010.gguf: aa74f6811c09f5a1e61025f9fcea5eb69154bf9ab3cc8c6340628656bc6e5e13
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00007-of-00010.gguf: c49234173f4a1f24cacf44bb2c9211c3207584821ddfeaa86353e71b1aa9c191
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00008-of-00010.gguf: 1b3f7dc43a8b395e01f4f8d9556875d2cfd5a195ef73d97c972e606a472bb20f
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00009-of-00010.gguf: 42ed0cf63fa53226faab010ab42731221f49b9e8db1a10f0fc7534deee81a214
+        DeepSeek-V4.1-Flash-1214-AD-MXFP4-00010-of-00010.gguf: b57cebc240b5963a931c2fd9537aedecebc677f287995ed54657b9d4aa09103c
       uploader_class: allowlisted_requantizer
     drafters: {}
     acceleration:

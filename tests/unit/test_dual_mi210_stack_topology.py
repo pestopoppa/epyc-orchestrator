@@ -68,7 +68,7 @@ def test_gpu1_alias_env(alias):
 def test_cpu_architect_target_only():
     doc = registry()
     row = doc["server_mode"]["architect_general"]
-    assert "DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf" in row["model_path"]
+    assert "DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf" in row["model_path"]
     assert row["chat_template_file"].endswith("deepseek-v41-flash-epyc-v1.jinja")
     assert row["device"] == "none"
     assert numa.NUMA_INSTANCE_SHAPES["architect_general"] == ("CPU_48T_COOL_NODES23",)
