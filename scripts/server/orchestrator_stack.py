@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Iterable, MutableMapping
 
 _ORIGINAL_SUBPROCESS_POPEN = subprocess.Popen
+_ORIGINAL_OS_KILL = os.kill
 
 # Script-mode entry (`python3 scripts/server/orchestrator_stack.py ...`): make the
 # repo root importable (first) so `scripts.server.*` / `src.*` resolve. Idempotent: a
@@ -943,6 +944,8 @@ def _set_oom_protection(pids: list[int], adj: int = -1000) -> int:
 
 def kill_process(pid: int, timeout: int = 5) -> bool:
     """Kill a process tree gracefully, then forcefully."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.kill is _ORIGINAL_OS_KILL:
+        raise RuntimeError("refusing to kill live processes from pytest; mock os.kill or kill_process")
     return _stack_processes.kill_process_tree(pid, timeout=timeout)
 
 
@@ -3664,6 +3667,41 @@ _STACK_PATH_EXPORTS = {
 }
 
 
+_ORIGINAL_KILL_PROCESS = kill_process
+_ORIGINAL_START_SERVER = start_server
+
+
+def _guard_pytest_lifecycle() -> None:
+    """Refuse lifecycle dispatch before any state reads or destructive actions."""
+    if (
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.kill is _ORIGINAL_OS_KILL
+        and subprocess.Popen is _ORIGINAL_SUBPROCESS_POPEN
+        and kill_process is _ORIGINAL_KILL_PROCESS
+        and start_server is _ORIGINAL_START_SERVER
+    ):
+        raise RuntimeError(
+            "refusing to stop/reload live processes from pytest; "
+            "mock os.kill, subprocess.Popen, or kill_process"
+        )
+
+
+def cmd_reload(args: argparse.Namespace) -> int:
+    """Guard reload before the delegated command can stop any component."""
+    _guard_pytest_lifecycle()
+    from scripts.server import stack_commands
+
+    return stack_commands.cmd_reload(args)
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    """Guard stop before the delegated command can mutate live processes."""
+    _guard_pytest_lifecycle()
+    from scripts.server import stack_commands
+
+    return stack_commands.cmd_stop(args)
+
+
 def __getattr__(name: str):
     if name in ("cmd_start", "cmd_stop", "cmd_reload", "cmd_status"):
         from scripts.server import stack_commands
@@ -4311,8 +4349,6 @@ def main() -> int:
     # Loading it only inside main() avoids the circular-import problem.
     from scripts.server.stack_commands import (
         cmd_start,
-        cmd_stop,
-        cmd_reload,
         cmd_status,
     )
 

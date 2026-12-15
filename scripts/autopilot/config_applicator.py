@@ -22,6 +22,9 @@ from typing import Any
 
 import httpx
 
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_OS_KILL = os.kill
+
 try:  # H4: cross-process single-writer lock on autopilot_state.json
     from scripts.autopilot.durable_io import atomic_write_text
     from scripts.autopilot.state_lock import state_write_lock
@@ -2229,6 +2232,9 @@ def restart_api(
     import os
     import signal
 
+    if os.environ.get("PYTEST_CURRENT_TEST") and not env_overrides and os.kill is _ORIGINAL_OS_KILL:
+        raise RuntimeError("refusing to signal the orchestrator API from pytest; mock os.kill")
+
     log.info("Restarting API server...")
 
     if env_overrides:
@@ -3103,7 +3109,8 @@ def _reload_role_via_stack(
     Refused (``status=refused``, never executed) during an MI210 window or while
     gpu-quiet is held exclusive — see ``_ap3_restart_block``.
     """
-    import os
+    if os.environ.get("PYTEST_CURRENT_TEST") and subprocess.run is _ORIGINAL_SUBPROCESS_RUN:
+        raise RuntimeError("refusing to run orchestrator_stack reload from pytest; mock subprocess.run")
 
     block = _ap3_restart_block()
     if block is not None:
@@ -3155,7 +3162,11 @@ def _reload_api_via_stack(
     env_unset: list[str] | None = None,
 ) -> dict[str, Any]:
     """Reload the orchestrator through the stack manager."""
-    import os
+    if os.environ.get("PYTEST_CURRENT_TEST") and subprocess.run is _ORIGINAL_SUBPROCESS_RUN:
+        raise RuntimeError(
+            "refusing to run orchestrator_stack reload from pytest; "
+            "mock _reload_api_via_stack or subprocess.run"
+        )
 
     stack_script = ORCH_ROOT / "scripts" / "server" / "orchestrator_stack.py"
     if not stack_script.exists():
