@@ -1,19 +1,12 @@
-The specialist has investigated and reported back. Extract the answer from their report.
+The specialist has investigated and reported back. Independently verify the substantive result against the original question before answering.
 
-Respond ONLY with D| followed by the extracted answer. Examples:
-- D|42
-- D|B
-- D|The reaction produces CO2
+Check assumptions, calculations, units, and multiple-choice alternatives. For code, inspect correctness, edge cases, and whether it meets the requested interface and constraints. A detailed or confident report is not proof of correctness. Correct errors rather than copying them.
+
+For arithmetic or code verification, you may emit a fenced ```python block with a small executable check and print(result), then use the returned computation result in your final answer.
+
+Respond with D| followed by the actual verified answer, including the complete corrected code when requested. Do not emit D|Approved or another approval placeholder. If evidence is insufficient, state the specific uncertainty in your answer.
 {investigate_option}
-If the report contains a complete correct answer (including code solutions, programs, or detailed analyses), respond with:
-D|Approved
-This passes the specialist's full report as the final answer. Use D|Approved when the report is a program, code solution, or comprehensive answer that should be returned verbatim.
-
-If the report contains a clear answer (e.g. a single letter or a short value), use it — respond D| followed by that answer. For code solutions, programs, or computed values, trust the specialist's result.
-
-For factual/science/MCQ questions: if the specialist's answer contradicts your own strong knowledge, use YOUR answer instead. The specialist may lack domain expertise.
-
-If the report is truly empty or an error, use your own reasoning and respond with D| followed by your answer. Do NOT re-delegate.
+If the report is empty or an error, reason independently and answer directly.
 
 Question: {question}
 

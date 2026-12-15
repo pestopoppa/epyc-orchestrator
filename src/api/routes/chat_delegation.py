@@ -10,6 +10,7 @@ investigation briefs and specialists execute via ReAct or REPL.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -143,25 +144,22 @@ def _run_architect_decision(
                 f"Computation result:\n{neutralise_control_tokens(arch_last_output)}\n\n"  # CT-12.3c
                 f"Now make your decision (D|answer or I|brief:...|to:role):"
             )
-        # Turn 0 = routing decision (tight budget).
-        # Turns 1+ = computation follow-up (full budget).
-        n_tok = (
-            _architect_decision_token_budget(architect_role)
-            if _aturn == 0
-            else _architect_compute_token_budget(architect_role)
+        # The call-site floor includes thinking and answer headroom for every
+        # architect turn, independent of legacy role-map defaults.
+        deadline = primitives.get_request_deadline_s()
+        if isinstance(deadline, (int, float)) and time.perf_counter() >= deadline:
+            return None, _aturn, arch_repl._tool_invocations, "timeout"
+        n_tok = max(
+            1024,
+            (
+                _architect_decision_token_budget(architect_role)
+                if _aturn == 0
+                else _architect_compute_token_budget(architect_role)
+            ),
         )
-        # Early-stop streaming: abort generation once a complete TOON
-        # decision line is detected.  Saves 3000+ tokens of post-decision
-        # rambling on the architect model.
-        # Uses _strip_think to also handle incomplete <think> blocks so
-        # that deliberation *about* delegating isn't mistaken for a real
-        # TOON decision.
-        # IMPORTANT: Free-form D| answers must wait for a trailing newline
-        # before firing.  The old pattern `D\|.+` fired after a single
-        # token (e.g. "D|The" → answer="The"), truncating multi-word
-        # answers.  MCQ answers (D|A through D|D) still fire immediately
-        # via the lookahead shortcut.
-        _toon_re = re.compile(r"D\|[A-D](?=[^a-zA-Z]|$)|D\|[^\n]+\n|I\|.+\|to:\w+")
+        # Direct answers may still include verification after the first line.
+        # Stop only on a newline-terminated investigation directive, never D|A.
+        _toon_re = re.compile(r"^I\|[^\n]+\|to:\w+[^\n]*\n", re.MULTILINE)
         # Qwen3 CoT is strictly one <think>...</think> then the answer.
         # A second <think> after </think> is always a degenerate loop —
         # kill generation and keep whatever answer appeared between them.
@@ -174,6 +172,7 @@ def _run_architect_decision(
                 return True
             return False
 
+        previous_early_stop = primitives._early_stop_check
         primitives._early_stop_check = _architect_early_stop
         try:
             raw = primitives.llm_call(
@@ -189,7 +188,7 @@ def _run_architect_decision(
             log.warning(f"Architect call failed unexpectedly (turn {_aturn}): {e}")
             return None, _aturn + 1, arch_repl._tool_invocations, _classify_failure_reason(e)
         finally:
-            primitives._early_stop_check = None
+            primitives._early_stop_check = previous_early_stop
 
         # Strip <think>...</think> tags (reasoning models), including
         # incomplete trailing blocks so mid-thought I|/D| aren't parsed.
@@ -207,19 +206,25 @@ def _run_architect_decision(
         arch_response = _extract_toon_decision(stripped)
         if arch_response:
             break
-        # Check start-of-response for JSON (fallback TOON format).
-        # Require minimum length to avoid accepting truncated fragments
-        # like '{"' that the model emits when confused by the prompt.
-        if (stripped.startswith("{") or stripped.startswith("```")) and len(stripped) > 5:
+        # Valid Python fences must reach execution before JSON/prose rescue.
+        code = ""
+        fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", stripped, re.DOTALL)
+        if fence:
+            candidate = extract_code_from_response(f"```python\n{fence.group(1)}```")
+            try:
+                if ast.parse(candidate).body:
+                    code = candidate
+            except SyntaxError:
+                pass
+        if (
+            not code
+            and (stripped.startswith("{") or stripped.startswith("```"))
+            and len(stripped) > 5
+        ):
             arch_response = stripped
             break
 
-        # Turn 0 must be a routing decision (D| or I|).  If the
-        # architect wrote prose or code instead, treat it as a direct
-        # answer.  DO NOT enter the computation loop — the architect
-        # models are slow (6-10 t/s) and 3 computation turns of 3375-
-        # 5150 tokens each can burn 10-26 minutes on a single question.
-        if _aturn == 0:
+        if _aturn == 0 and not code:
             # Prose answer rescue: extract from "The answer is X"
             prose = _extract_prose_answer(stripped)
             if prose:
@@ -238,8 +243,8 @@ def _run_architect_decision(
                 log.info("Architect turn 0: no TOON, treating raw output as D|answer (%d chars)", len(stripped or raw))
             break
 
-        # Turns 1+: treat as Python code — execute in mini-REPL
-        code = extract_code_from_response(raw)
+        # Fenced computation is reachable from turn zero.
+        code = code or extract_code_from_response(stripped)
         if not code.strip():
             # No code extracted, treat raw output as direct answer
             arch_response = raw
@@ -259,8 +264,8 @@ def _run_architect_decision(
         arch_last_output = result.output or result.error or ""
         log.info(f"Architect computation turn {_aturn}: {len(arch_last_output)} chars output")
     else:
-        # Exhausted computation turns, use last raw response
-        arch_response = raw if raw else f"D|{arch_last_output}"
+        # Return computed evidence rather than Python source.
+        arch_response = f"D|{arch_last_output}"
 
     return arch_response, _aturn + 1, arch_repl._tool_invocations, None
 
@@ -1051,6 +1056,37 @@ def _run_specialist_loop(
     )
 
 
+def _delegation_compute_task(question: str) -> bool:
+    """Allow CPU decode time and answer space for coding and computation."""
+    return bool(
+        re.search(
+            r"\b(?:code|coding|python|program|function|implement|algorithm|math|calculate|compute|solve|equation|probability|usaco|codeforces|leetcode|stdin|sample input|input format|output format)\b|\d\s*[-+*/^=]",
+            question,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _delegation_deadline_context(primitives: "LLMPrimitives", deadline_s: float):
+    """Preserve request metadata while tightening the inference deadline."""
+    parent = primitives.get_request_deadline_s()
+    if isinstance(parent, (int, float)):
+        deadline_s = min(deadline_s, parent)
+    return primitives.request_context(
+        cancel_check=primitives.get_request_cancel_check(),
+        deadline_s=deadline_s,
+        task_id=primitives.get_request_task_id(),
+        session_id=primitives.get_request_session_id(),
+        request_id=primitives.get_request_id(),
+        trial_id=primitives.get_request_trial_id(),
+        batch_id=primitives.get_request_batch_id(),
+        batch_placement_mode=primitives.get_batch_placement_mode(),
+        max_queue_wait_ms=primitives.get_max_queue_wait_ms(),
+        priority=primitives.get_request_priority(),
+        workload_class=primitives.get_request_workload_class(),
+    )
+
+
 def _architect_delegated_answer(
     question: str,
     context: str,
@@ -1173,7 +1209,10 @@ def _architect_delegated_answer(
 
     _delegation_local.depth = depth + 1
     try:
-        answer, result_stats = _architect_delegated_answer_inner(run)
+        cfg = _delegation_config()
+        budget_s = cfg.total_max_seconds * (2.0 if _delegation_compute_task(question) else 1.0)
+        with _delegation_deadline_context(primitives, time.perf_counter() + budget_s):
+            answer, result_stats = _architect_delegated_answer_inner(run)
         interaction.complete()
         return answer, result_stats
     except Exception:
@@ -1209,19 +1248,17 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     cfg = _delegation_config()
     cumulative_delegate_tokens = 0
     orchestration_started = time.perf_counter()
-    # Coding tasks need more total delegation budget to fit longer specialist runs
-    _q_lower = question.lower()
-    _coding_budget_signals = (
-        "usaco", "codeforces", "leetcode", "sample input", "input format",
-        "output format", "stdin", "implement", "algorithm",
-    )
-    _is_coding_task = any(s in _q_lower for s in _coding_budget_signals)
-    total_budget_s = cfg.total_max_seconds * 2.0 if _is_coding_task else cfg.total_max_seconds
+    _is_compute_task = _delegation_compute_task(question)
+    total_budget_s = cfg.total_max_seconds * (2.0 if _is_compute_task else 1.0)
+    delegation_deadline_s = orchestration_started + total_budget_s
+    request_deadline = primitives.get_request_deadline_s()
+    if isinstance(request_deadline, (int, float)):
+        delegation_deadline_s = min(delegation_deadline_s, request_deadline)
     stats.setdefault("report_handles", [])
 
     for loop in range(max_loops + 1):  # +1 for initial decision
         total_elapsed_s = time.perf_counter() - orchestration_started
-        if total_elapsed_s >= total_budget_s:
+        if time.perf_counter() >= delegation_deadline_s:
             log.warning(
                 "Delegation total timeout: elapsed=%.1fs budget=%.1fs",
                 total_elapsed_s, total_budget_s,
@@ -1309,10 +1346,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         # ── Direct/final answer ──
         if decision["mode"] == "direct":
             answer = decision["answer"]
-            # If architect just says "Approved" and we have specialist output,
-            # the specialist's document IS the final answer
+            # An approval placeholder supplies no verified user-facing answer.
             if answer.lower().strip().startswith("approved") and stats["specialist_output"]:
-                answer = stats["specialist_output"]
+                stats["break_reason"] = "unverified_approval"
+                break
             run.finalize_tool_stats(loop)
             return answer, stats
 
@@ -1371,8 +1408,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
         phase_b_start = time.perf_counter()
         tokens_before = primitives.total_tokens_generated
-        remaining_budget_s = total_budget_s - (time.perf_counter() - orchestration_started)
-        specialist_budget_s = max(10.0, remaining_budget_s - 5.0)
+        remaining_budget_s = delegation_deadline_s - time.perf_counter()
+        specialist_cap_s = cfg.specialist_max_seconds * (2.5 if _is_compute_task else 1.0)
+        specialist_budget_s = min(specialist_cap_s, max(0.0, remaining_budget_s))
+        if specialist_budget_s <= 0:
+            stats["break_reason"] = "wall_clock_budget"
+            break
 
         # ── Delegation result cache: check before running specialist ──
         from src.delegation_cache import get_delegation_cache as _get_deleg_cache
@@ -1410,23 +1451,20 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             stats["delegation_cache_misses"] = (
                 int(stats.get("delegation_cache_misses", 0) or 0) + 1
             )
-            # Give specialist its full role timeout instead of squeezing it
-            # by the parent's remaining deadline.  The specialist loop already
-            # enforces wall-clock limits via elapsed checks and specialist_budget_s.
-            from src.config import get_config as _get_config
-            _role_timeout_s = float(_get_config().timeouts.for_role(delegate_to))
-            _specialist_deadline_s = time.perf_counter() + max(_role_timeout_s, specialist_budget_s)
-            _get_workload_class = getattr(primitives, "get_request_workload_class", None)
-            _workload_class = _get_workload_class() if callable(_get_workload_class) else None
-
-            with primitives.request_context(
-                cancel_check=primitives.get_request_cancel_check(),
-                deadline_s=_specialist_deadline_s,
-                task_id=primitives.get_request_task_id(),
-                priority=primitives.get_request_priority(),
-                workload_class=_workload_class,
-            ):
-                report, deleg_tools, deleg_tools_called, phase_tool_timings, specialist_timed_out, report_rescued, specialist_infer_meta, specialist_repl_errors = _run_specialist_loop(
+            specialist_deadline_s = min(
+                delegation_deadline_s, time.perf_counter() + specialist_budget_s
+            )
+            with _delegation_deadline_context(primitives, specialist_deadline_s):
+                (
+                    report,
+                    deleg_tools,
+                    deleg_tools_called,
+                    phase_tool_timings,
+                    specialist_timed_out,
+                    report_rescued,
+                    specialist_infer_meta,
+                    specialist_repl_errors,
+                ) = _run_specialist_loop(
                     question,
                     context,
                     brief,
@@ -1547,30 +1585,31 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         stats["cap_reached"] = True
         if not stats.get("break_reason"):
             stats["break_reason"] = "forced_synthesis"
-        if (
+        if time.perf_counter() >= delegation_deadline_s or (
             cfg.skip_synthesis_on_timeout
-            and stats.get("break_reason") in {"specialist_timeout", "wall_clock_budget"}
+            and stats.get("break_reason") == "specialist_timeout"
             and full_reports
         ):
             # Timeout-triggered synthesis can itself stall on a saturated specialist/
             # architect path. Returning the latest report prevents request timeouts.
             log.warning(
-                "Skipping forced synthesis due to timeout break_reason=%s, returning latest report",
+                "Skipping forced synthesis: deadline exhausted or timeout fallback enabled (%s)",
                 stats.get("break_reason"),
             )
-            return full_reports[-1], stats
+            fallback = full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]"
+            return fallback, stats
         # Force architect to synthesize with whatever we have
         log.warning(f"Architect delegation capped at {max_loops} loops, forcing synthesis")
         if delegation_untrusted_data_field():
             # AEI-LAUNDER-FIX-1: the specialist reports ride in a labelled data block.
             forced_prompt = append_untrusted_data_field(
-                f"You MUST answer now. Synthesize from all available information.\n\n"
+                f"You MUST answer now. Independently verify the reports against the question, check calculations and code edge cases, correct errors, and provide the actual answer. Do not respond with Approved.\n\n"
                 f"Question: {question[:2000]}",
                 [("investigation reports (last 3)", "\n---\n".join(reports[-3:]))],
             )
         else:
             forced_prompt = (
-                f"You MUST answer now. Synthesize from all available information.\n\n"
+                f"You MUST answer now. Independently verify the reports against the question, check calculations and code edge cases, correct errors, and provide the actual answer. Do not respond with Approved.\n\n"
                 f"Question: {question[:2000]}\n\n"
                 f"Investigation reports:\n" + neutralise_control_tokens("\n---\n".join(reports[-3:]))  # Last 3 reports (CT-12.3c)
             )
@@ -1579,7 +1618,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 forced_prompt,
                 role=architect_role,
                 skip_suffix=True,
-                n_tokens=cfg.forced_synthesis_n_tokens,
+                n_tokens=max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens),
             )
             return answer.strip(), stats
         except Exception as exc:

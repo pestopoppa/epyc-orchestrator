@@ -97,8 +97,8 @@ class DelegationConfig:
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT", 224
             ),
             forced_synthesis_n_tokens=max(
-                64,
-                _env_int("ORCHESTRATOR_DELEGATION_FORCED_SYNTHESIS_N_TOKENS", 128),
+                512,
+                _env_int("ORCHESTRATOR_DELEGATION_FORCED_SYNTHESIS_N_TOKENS", 1024),
             ),
             specialist_max_turns_react=max(
                 1,
@@ -112,11 +112,14 @@ class DelegationConfig:
                 max(10, _env_int("ORCHESTRATOR_DELEGATION_SPECIALIST_MAX_SECONDS", 45))
             ),
             total_max_seconds=float(
-                max(20, _env_int("ORCHESTRATOR_DELEGATION_TOTAL_MAX_SECONDS", 110))
+                max(20, _env_int("ORCHESTRATOR_DELEGATION_TOTAL_MAX_SECONDS", 180))
             ),
             skip_synthesis_on_timeout=os.environ.get(
-                "ORCHESTRATOR_DELEGATION_SKIP_SYNTHESIS_ON_TIMEOUT", "1"
-            ).strip().lower() in {"1", "true", "yes", "on"},
+                "ORCHESTRATOR_DELEGATION_SKIP_SYNTHESIS_ON_TIMEOUT", "0"
+            )
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
             trace_enabled=os.environ.get("ORCHESTRATOR_DELEGATION_TRACE", "0").strip().lower()
             in {"1", "true", "yes", "on"},
             summarize_long_reports=os.environ.get(
