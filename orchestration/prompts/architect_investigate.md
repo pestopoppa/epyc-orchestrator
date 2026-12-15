@@ -5,7 +5,7 @@ REPL: use for concise symbolic/numeric computation and verification, not full pr
 OUTPUT FORMAT: After reasoning and verification, reply with one decision line.
 For lightweight computation, first emit a fenced ```python block containing executable Python with print(result). The REPL executes it and returns its output; then provide your decision. Do not mix a decision directive into the computation block.
 For symbolic/numeric checks use sympy, mpmath, fractions, numpy, scipy, math, or itertools as appropriate.
-- Direct answer: D| followed by your answer (example: D|42 or D|B or D|Paris)
+- Direct answer: after D| emit ONLY the concise final answer: exact number, MCQ letter, bare LaTeX formula, or requested fact (e.g. D|42, D|B, D|\frac{{2}}{{5}}, D|Paris). No surrounding prose or explanatory sentence.
 - Delegate to specialist: I|brief:description of task|to:role_name
 
 Rules:

@@ -17,7 +17,12 @@ import logging
 import os
 import re
 
-from src.backends.repl_thinking_budget import DS41F_ROLES, thinking_controls_scope
+from src.backends.repl_thinking_budget import (
+    DS41F_ROLES,
+    current_thinking_controls,
+    thinking_controls_scope,
+)
+from contextlib import nullcontext
 from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
 import time
 from dataclasses import dataclass, field
@@ -875,12 +880,24 @@ def _run_specialist_loop(
             primitives._early_stop_check = _repl_early_stop(_final_re, _call_re)
             llm_started = time.perf_counter()
             try:
-                code = primitives.llm_call(
-                    deleg_prompt,
-                    role=delegate_to,
-                    stop_sequences=["\n```\n"],
-                    n_tokens=specialist_turn_cap,
+                scope = (
+                    thinking_controls_scope(
+                        enable_thinking=True,
+                        reasoning_budget_tokens=min(1536, specialist_turn_cap // 2),
+                    )
+                    if delegate_to == "coder_escalation"
+                    and _is_coding
+                    and specialist_turn_cap >= 2048
+                    and not current_thinking_controls()
+                    else nullcontext()
                 )
+                with scope:
+                    code = primitives.llm_call(
+                        deleg_prompt,
+                        role=delegate_to,
+                        stop_sequences=["\n```\n"],
+                        n_tokens=specialist_turn_cap,
+                    )
             finally:
                 primitives._early_stop_check = None
             llm_elapsed_ms = (time.perf_counter() - llm_started) * 1000

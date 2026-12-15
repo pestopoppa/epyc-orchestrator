@@ -253,8 +253,11 @@ def build_architect_investigate_prompt(
 
     if separate_system:
         system = build_architect_investigate_prompt("", "")
+        system = (
+            system.replace("\nQuestion: \n", "\n", 1).rstrip().removesuffix("\nDecision:").rstrip()
+        )
         user = _ct_neutralise(
-            f"{context_section}\nQuestion: {_apply_ceiling(question, question_ceiling, 'question')}"
+            f"{context_section}\nQuestion: {_apply_ceiling(question, question_ceiling, 'question')}\n\nDecision:"
         )
         return system, user
 
