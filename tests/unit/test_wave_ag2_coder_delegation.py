@@ -44,7 +44,10 @@ def run_specialist(prim, brief="short"):
 @pytest.mark.parametrize(
     "brief,override,expected",
     [
-        ("x" * 200, None, {"enable_thinking": False}),
+        ("x" * 200, None, {"enable_thinking": True, "reasoning_budget_tokens": 768}),
+        ("x" * 200, "0", {"enable_thinking": False}),
+        ("short", " OFF ", {"enable_thinking": False}),
+        ("short", " True ", {"enable_thinking": True, "reasoning_budget_tokens": 1536}),
         ("short", None, {"enable_thinking": True, "reasoning_budget_tokens": 768}),
         ("x" * 200, "1", {"enable_thinking": True, "reasoning_budget_tokens": 1536}),
     ],
@@ -67,6 +70,17 @@ def test_explicit_thinking_controls_are_preserved(specialist):
     with thinking_controls_scope(enable_thinking=True, reasoning_budget_tokens=42):
         run_specialist(prim, "x" * 200)
     assert seen == [{"enable_thinking": True, "reasoning_budget_tokens": 42}]
+
+
+def test_coding_compact_prompt_is_code_only():
+    from src.api.routes.chat_delegation_reports import _build_compact_specialist_prompt
+
+    args = ("coder_escalation", "question", "brief", 0, "", "")
+    coding = _build_compact_specialist_prompt(*args, is_coding=True)
+    generic = _build_compact_specialist_prompt(*args)
+    assert "Output ONLY a single complete, runnable ```python solution block" in coding
+    assert "Do NOT write multi-paragraph prose derivations" in coding
+    assert "Output Python code only when computation is required" in generic
 
 
 def test_structured_input_solution_is_rescued(specialist):

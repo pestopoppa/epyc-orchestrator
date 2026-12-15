@@ -140,9 +140,21 @@ def test_synthesis_mini_repl_turn_cap(runtime, role, synthesis):
     result = delegation._run_architect_decision(
         "Verify", "Question", prim, role, None, synthesis=synthesis
     )
-    expected = 2 if synthesis and role in delegation.DS41F_ROLES else 4
+    expected = 1 if synthesis and role in delegation.DS41F_ROLES else 4
     assert result == ("D|42", expected, 0, None)
     assert prim.llm_call.call_count == repl.execute.call_count == expected
+
+
+@pytest.mark.parametrize("synthesis, floor", [(False, 1536), (True, 1024)])
+def test_non_thinking_architect_floor(runtime, monkeypatch, synthesis, floor):
+    prim, _ = runtime
+    monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", "128")
+    prim.llm_call.return_value = "D|42"
+    delegation._run_architect_decision(
+        "Verify", "Question", prim, "architect_general", None, synthesis=synthesis
+    )
+    assert prim.llm_call.call_args.kwargs["n_tokens"] == floor
 
 
 @pytest.mark.parametrize(

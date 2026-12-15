@@ -126,7 +126,7 @@ def _run_architect_decision(
     arch_last_output = ""
     raw = ""
 
-    max_turns = 2 if synthesis and architect_role in DS41F_ROLES else 4
+    max_turns = 1 if synthesis and architect_role in DS41F_ROLES else 4
     for _aturn in range(max_turns):
         if _aturn == 0:
             full_prompt = prompt_text
@@ -154,7 +154,7 @@ def _run_architect_decision(
                 if _architect_thinking_controls(architect_role, 3072, synthesis=synthesis).get(
                     "enable_thinking"
                 )
-                else 1536
+                else (1024 if synthesis else 1536)
             )
             if architect_role in DS41F_ROLES
             else 1024,
@@ -886,6 +886,7 @@ def _run_specialist_loop(
                     turn=_turn,
                     last_output=deleg_last_output,
                     last_error=deleg_last_error,
+                    is_coding=_is_coding,
                 )
             else:
                 repl_state = deleg_repl.get_state()
@@ -914,13 +915,16 @@ def _run_specialist_loop(
                     and specialist_turn_cap >= 2048
                     and not current_thinking_controls()
                 ):
-                    if os.environ.get("ORCHESTRATOR_CODER_DELEGATION_THINKING") == "1":
+                    env_val = (
+                        os.environ.get("ORCHESTRATOR_CODER_DELEGATION_THINKING", "").strip().lower()
+                    )
+                    if env_val in {"0", "false", "off"}:
+                        scope = thinking_controls_scope(enable_thinking=False)
+                    elif env_val in {"1", "true", "on"}:
                         scope = thinking_controls_scope(
                             enable_thinking=True,
                             reasoning_budget_tokens=min(1536, specialist_turn_cap // 2),
                         )
-                    elif len(brief.strip()) >= 200:
-                        scope = thinking_controls_scope(enable_thinking=False)
                     else:
                         scope = thinking_controls_scope(
                             enable_thinking=True,

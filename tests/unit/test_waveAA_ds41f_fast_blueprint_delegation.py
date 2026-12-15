@@ -51,14 +51,16 @@ def test_phase_controls_and_floors(
         "Compute", "Question", primitives, "architect_general", None, synthesis=synthesis
     )
     assert result == ("D|588", 1, 0, None)
+    expected_floor = 1024 if (synthesis and not thinking) else floor
+    expected_budget = min(budget, max(256, expected_floor // 2))
     assert seen == [
         (
             {
                 "enable_thinking": thinking,
                 "reasoning_effort": effort,
-                "reasoning_budget_tokens": budget,
+                "reasoning_budget_tokens": expected_budget,
             },
-            floor,
+            expected_floor,
         )
     ]
     assert current_thinking_controls() == {}

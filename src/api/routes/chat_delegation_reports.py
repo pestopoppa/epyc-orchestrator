@@ -35,7 +35,6 @@ def _trim_block(text: str, max_chars: int) -> str:
     return body[:max_chars].rstrip() + "..."
 
 
-
 def _store_report_handle(
     report: str,
     delegate_to: str,
@@ -51,7 +50,6 @@ def _store_report_handle(
         if cfg.trace_enabled:
             log.warning("Failed to persist delegation report handle: %s", exc)
         return None
-
 
 
 def _to_report_handle_text(handle: dict[str, str], summary: str) -> str:
@@ -72,13 +70,12 @@ _SEARCH_PREAMBLE = (
     "You have a Python REPL with these tools:\n"
     "  web_search(query)        — search the web, returns results\n"
     "  web_fetch(url)           — fetch a URL's content\n"
-    "  CALL(\"web_research\", query=\"...\") — deep web research with synthesis\n"
+    '  CALL("web_research", query="...") — deep web research with synthesis\n'
     "For factual questions, ALWAYS use web_search() before answering.\n"
     "For math/computation, write Python code — do NOT compute in your head.\n\n"
 )
 
 _DEFAULT_PREAMBLE = "You are {role}. Execute the delegated task.\n\n"
-
 
 
 _ROLE_CONTINUATION_REMINDER = "[Role instructions anchored in turn 0; stay within declared scope.]"
@@ -110,9 +107,13 @@ def _render_scope_fence(fence: dict | None) -> str:
         return str(v or "")
 
     lines = ["Anti-Ceremony & File-Boundary Contract:"]
-    lines.append("- Work ONLY on target_files: " + (_lst(fence.get("target_files")) or "(as briefed)"))
+    lines.append(
+        "- Work ONLY on target_files: " + (_lst(fence.get("target_files")) or "(as briefed)")
+    )
     forb = _lst(fence.get("forbidden_files"))
-    lines.append("- DO NOT read governance docs or touch forbidden_files" + (f": {forb}" if forb else ""))
+    lines.append(
+        "- DO NOT read governance docs or touch forbidden_files" + (f": {forb}" if forb else "")
+    )
     lines.append("- <=6 locate calls (grep/ls/read) before your first edit")
     if fence.get("acceptance_cmd"):
         lines.append(f"- Acceptance: {fence['acceptance_cmd']}")
@@ -130,6 +131,8 @@ def _build_compact_specialist_prompt(
     last_output: str,
     last_error: str,
     scope_fence: dict | None = None,
+    *,
+    is_coding: bool = False,
 ) -> str:
     """Compact specialist prompt for delegated mode to reduce prefill cost."""
     from src.features import features as _features
@@ -141,7 +144,10 @@ def _build_compact_specialist_prompt(
     try:
         from src.prompt_builders.resolver import resolve_prompt
         from src.prompt_builders.agent_file import with_agent_file
-        role_text = with_agent_file(resolve_prompt(delegate_role, "", subdir="roles"), delegate_role)
+
+        role_text = with_agent_file(
+            resolve_prompt(delegate_role, "", subdir="roles"), delegate_role
+        )
         if role_text:
             role_instructions = role_text.strip() + "\n\n"
     except Exception:
@@ -160,15 +166,23 @@ def _build_compact_specialist_prompt(
     else:
         preamble = _DEFAULT_PREAMBLE.format(role=delegate_role)
 
+    output_instruction = (
+        "Output ONLY a single complete, runnable ```python solution block (with brief inline "
+        "comments if needed). Do NOT write multi-paragraph prose derivations before or after the code.\n"
+        if delegate_role in _CODER_ROLES and is_coding
+        else (
+            "Output Python code only when computation is required. "
+            "If you already have a complete implementation/report, output it directly. "
+            "If executing in REPL, end with FINAL(answer) when possible.\n"
+        )
+    )
     prompt = (
         f"{preamble}"
         f"{role_instructions}"
         f"{fence_block}"
         f"User question:\n{question}\n\n"
         f"Architect guidance:\n{brief}\n\n"
-        "Output Python code only when computation is required. "
-        "If you already have a complete implementation/report, output it directly. "
-        "If executing in REPL, end with FINAL(answer) when possible.\n"
+        f"{output_instruction}"
     )
     from src.prompt_builders.untrusted_data import (
         append_untrusted_data_field,
@@ -194,7 +208,6 @@ def _build_compact_specialist_prompt(
                 prompt += f"- error: {_trim_block(last_error, 400)}\n"
     # CT-12.3c: question, architect brief and previous-turn REPL signals are untrusted.
     return neutralise_control_tokens(prompt)
-
 
 
 def _maybe_summarize_specialist_report(
@@ -253,7 +266,6 @@ def _maybe_summarize_specialist_report(
         if cfg.trace_enabled:
             log.warning("Delegation summarize failed, keeping original report: %s", exc)
     return report
-
 
 
 def _compress_report_for_loop(
