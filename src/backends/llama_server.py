@@ -418,6 +418,13 @@ class LlamaServerError(Exception):
     pass
 
 
+def _repair_stream_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Streaming parity with batch: same lossless DSML normalizer."""
+    from src.backends.dsml_tool_repair import repair_dsml_tool_calls
+
+    return repair_dsml_tool_calls([c for c in calls if isinstance(c, dict)])
+
+
 class LlamaServerBackend(ModelBackend):
     """Backend using persistent llama-server HTTP API.
 
@@ -2014,7 +2021,9 @@ class LlamaServerBackend(ModelBackend):
                 cached_prompt_tokens=cached_prompt_tokens,
                 reasoning_content="".join(reasoning_chunks) or None,
                 timings=dict(stream_timings) if stream_timings else None,
-                tool_calls=[tool_call_parts[index] for index in sorted(tool_call_parts)],
+                tool_calls=_repair_stream_tool_calls(
+                    [tool_call_parts[index] for index in sorted(tool_call_parts)]
+                ),
                 output_tokens_reported=output_tokens_reported,
                 output_tokens_source=(
                     output_source

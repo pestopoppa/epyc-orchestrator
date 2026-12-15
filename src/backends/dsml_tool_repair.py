@@ -36,7 +36,7 @@ def _has_mark(args: str) -> bool:
 
 
 def _unescape_json_fragment(v: str) -> str:
-    if '\\"' not in v and "\\n" not in v and "\\t" not in v:
+    if "\\" not in v:
         return v
     try:
         return json.loads(f'"{v}"')
@@ -78,13 +78,15 @@ def _repair_one(tc: dict[str, Any]) -> list[dict[str, Any]]:
     if fm:
         k, v = fm.group(1), fm.group(2)
         if v.startswith('"'):
-            v = v[1:]
-            args[k] = v
+            args[k] = _unescape_json_fragment(v[1:])
         else:
             args[k] = _val(v, None)
     args.update(_params(first))
-    out = [{"id": tc.get("id") or uuid.uuid4().hex, "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args)}}]
+    out: list[dict[str, Any]] = []
+    base_id = tc.get("id") or uuid.uuid4().hex
+    if args:  # fail closed: no positive parse evidence -> drop, never invent {}
+        out.append({"id": base_id, "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
     # parallel invokes
     invs = list(_INVOKE.finditer(rest))
     for i, im in enumerate(invs):
@@ -93,8 +95,12 @@ def _repair_one(tc: dict[str, Any]) -> list[dict[str, Any]]:
         ce = _CLOSE_INVOKE.search(blk)
         if ce:
             blk = blk[: ce.start()]
-        out.append({"id": uuid.uuid4().hex, "type": "function",
-                    "function": {"name": im.group(1), "arguments": json.dumps(_params(blk))}})
+        pa = _params(blk)
+        if not pa:
+            continue
+        out.append({"id": f"{base_id}_{i + 1}", "type": "function",
+                    "function": {"name": im.group(1),
+                                 "arguments": json.dumps(pa, ensure_ascii=False)}})
     return out
 
 
@@ -109,16 +115,11 @@ def repair_dsml_tool_calls(tool_calls: list[dict]) -> list[dict]:
     ):
         return tool_calls
     result: list[dict] = []
-    seen: set[tuple[str, str]] = set()
     for tc in tool_calls:
         fn = tc.get("function") if isinstance(tc, dict) else None
         if isinstance(fn, dict) and _bad(fn.get("arguments")) and _has_mark(fn["arguments"]):
             cands = _repair_one(tc)
         else:
             cands = [tc]
-        for c in cands:
-            key = (c["function"]["name"], c["function"]["arguments"])
-            if key not in seen:
-                seen.add(key)
-                result.append(c)
+        result.extend(cands)
     return result
