@@ -737,11 +737,11 @@ def _default_pre_routing_gate_timeout_s() -> float:
         try:
             v = float(raw)
             if math.isfinite(v) and v > 0:
-                return min(v, 10.0)
+                return min(v, 12.0)
         except ValueError:
             pass
     # Allow time for the optional elephant tie-break on CPU sidecars.
-    return 4.0
+    return 8.0
 
 
 def _compact_memrl_priors(priors: dict[str, Any] | None) -> dict[str, Any]:
@@ -783,8 +783,9 @@ def run_pre_routing_gate(
     """Bound the entire gate (tokenization, inference, optional elephant tie-break).
 
     One in-flight gate prevents timed-out background work from accumulating or
-    racing the pinned sidecar slot. Every transport/parse/deadline error opens
-    back to the incumbent route. The caller owns feature gating.
+    racing the pinned sidecar slot. Tie-break errors preserve the validated
+    KnowLine decision; first-sidecar errors open back to the incumbent route.
+    The caller owns feature gating.
     """
     import queue
 
@@ -793,7 +794,7 @@ def run_pre_routing_gate(
     resolved = _default_pre_routing_gate_timeout_s() if timeout_s is None else float(timeout_s)
     if not math.isfinite(resolved) or resolved <= 0:
         resolved = _default_pre_routing_gate_timeout_s()
-    timeout_s = min(resolved, 10.0)
+    timeout_s = min(resolved, 12.0)
     result_queue: queue.Queue = queue.Queue(maxsize=1)
     base: dict[str, Any] = {
         "decision_model_used": False,
@@ -810,7 +811,23 @@ def run_pre_routing_gate(
     if not _ROUTING_GATE_LOCK.acquire(blocking=False):
         return {**base, "decision_model_fallback_reason": "busy"}
 
+    snapshot_lock = threading.Lock()
+    knowline_result: dict[str, Any] | None = None
+
+    def fallback_result(reason: str) -> dict[str, Any]:
+        with snapshot_lock:
+            if knowline_result is not None:
+                return {
+                    **knowline_result,
+                    "decision_model_gate": {
+                        **knowline_result["decision_model_gate"],
+                        "tiebreak_fallback": "knowline_preserved",
+                    },
+                }
+        return {**base, "decision_model_fallback_reason": reason}
+
     def classify() -> None:
+        nonlocal knowline_result
         try:
             from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
             from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE
@@ -889,6 +906,23 @@ def run_pre_routing_gate(
                 if confidence is not None:
                     catalogue["confidence"] = confidence
                 decisions.append(catalogue)
+                if calls == 1:
+                    target = {
+                        "simple_worker": "frontdoor",
+                        "hard_code_math": "coder_escalation",
+                        "architect_consult": "architect_general",
+                        "uncertain": "architect_general",
+                    }[choice]
+                    if abstention == "unknown":
+                        target = "architect_general"
+                    with snapshot_lock:
+                        knowline_result = {
+                            **base,
+                            "decision_model_used": True,
+                            "decision_model_decisions": calls,
+                            "total_orchestration_decisions": calls,
+                            "decision_model_gate": {"role": target, "catalogues": list(decisions)},
+                        }
                 if choice not in ("architect_consult", "uncertain") and abstention == "known":
                     break
             target = {
@@ -909,7 +943,7 @@ def run_pre_routing_gate(
                 }
             )
         except Exception as exc:
-            result_queue.put({**base, "decision_model_fallback_reason": type(exc).__name__})
+            result_queue.put(fallback_result(type(exc).__name__))
         finally:
             _ROUTING_GATE_LOCK.release()
 
@@ -921,6 +955,6 @@ def run_pre_routing_gate(
     try:
         result = result_queue.get(timeout=max(0.0, timeout_s - (time.monotonic() - started)))
     except queue.Empty:
-        result = {**base, "decision_model_fallback_reason": "timeout"}
+        result = fallback_result("timeout")
     result["decision_model_elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
     return result

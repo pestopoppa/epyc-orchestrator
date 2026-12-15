@@ -230,12 +230,14 @@ Concurrency caveat:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
 import math
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -2877,11 +2879,26 @@ def score_choice_advisory_venn(
     )
 
 
+_SIDECAR_CLIENTS: dict[str, httpx.Client] = {}
+_SIDECAR_CLIENTS_LOCK = threading.Lock()
+_SIDECAR_TOKEN_CACHE: OrderedDict[tuple[str, str], tuple[int, ...]] = OrderedDict()
+_SIDECAR_TOKEN_CACHE_LOCK = threading.Lock()
+
+
+def _close_sidecar_clients() -> None:
+    for client in _SIDECAR_CLIENTS.values():
+        client.close()
+
+
+atexit.register(_close_sidecar_clients)
+
+
 class PrefixCachedSidecar:
     """Request-local native HTTP seam with an absolute deadline and sticky KV slot.
 
     This bypasses the general primitives lane because that lane does not expose
-    cache_prompt/id_slot. No client or inference metadata is shared across calls.
+    cache_prompt/id_slot. HTTP connections and a bounded short-string tokenizer
+    cache are shared by URL; inference metadata remains request-local.
     """
 
     def __init__(self, url: str, *, timeout_s: float, observer: Any = None) -> None:
@@ -2894,13 +2911,31 @@ class PrefixCachedSidecar:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("decision sidecar deadline")
-        with httpx.Client(timeout=remaining, trust_env=False) as client:
-            response = client.post(self.url + path, json=payload)
-            response.raise_for_status()
-            return response.json()
+        with _SIDECAR_CLIENTS_LOCK:
+            client = _SIDECAR_CLIENTS.get(self.url)
+            if client is None:
+                client = httpx.Client(trust_env=False)
+                _SIDECAR_CLIENTS[self.url] = client
+        response = client.post(self.url + path, json=payload, timeout=remaining)
+        response.raise_for_status()
+        return response.json()
 
     def tokenize(self, text: str) -> Sequence[int]:
-        return self._post("/tokenize", {"content": text, "add_special": False})["tokens"]
+        if len(text) > 256:
+            return self._post("/tokenize", {"content": text, "add_special": False})["tokens"]
+        key = (self.url, text)
+        with _SIDECAR_TOKEN_CACHE_LOCK:
+            if key in _SIDECAR_TOKEN_CACHE:
+                _SIDECAR_TOKEN_CACHE.move_to_end(key)
+                return list(_SIDECAR_TOKEN_CACHE[key])
+        # Do not hold the cache lock over network I/O to another sidecar.
+        tokens = self._post("/tokenize", {"content": text, "add_special": False})["tokens"]
+        with _SIDECAR_TOKEN_CACHE_LOCK:
+            _SIDECAR_TOKEN_CACHE[key] = tuple(tokens)
+            _SIDECAR_TOKEN_CACHE.move_to_end(key)
+            if len(_SIDECAR_TOKEN_CACHE) > 512:
+                _SIDECAR_TOKEN_CACHE.popitem(last=False)
+        return list(tokens)
 
     def llm_call(self, prompt: str, **kwargs: Any) -> str:
         kwargs.pop("role", None)

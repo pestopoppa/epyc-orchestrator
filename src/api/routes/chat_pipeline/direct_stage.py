@@ -40,13 +40,14 @@ from src.api.routes.chat_pipeline.stages import _quality_escalate
 
 log = logging.getLogger(__name__)
 
-# Detect multiple-choice questions to cap token generation and prevent
-# self-doubt loops where the model flip-flops between answers.
+# Give MCQs enough headroom for reasoning models (e.g. frontdoor on GPU at
+# 117 t/s); easy MCQs still stop early while hard GPQA/CoT MCQs are not
+# truncated mid-derivation before emitting the final letter.
 _MCQ_RE = re.compile(
     r"(?:^|\n)\s*[A-H]\s*[).\]]",
     re.MULTILINE,
 )
-_MCQ_MAX_TOKENS = 512
+_MCQ_MAX_TOKENS = 2048
 
 # Detect code-generation tasks to increase token budget and enforce code-only output.
 _CODE_TASK_RE = re.compile(
@@ -123,11 +124,12 @@ def _execute_direct_with_budget(
     # Cap token budget for MCQs to prevent self-doubt loops where the
     # model states the correct answer then second-guesses into a wrong one.
     is_mcq = bool(_MCQ_RE.search(request.prompt))
+    mcq_tokens = _MCQ_MAX_TOKENS
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
     is_ds41f = str(initial_role) in DS41F_ROLES
 
     if is_mcq:
-        default_tokens = _MCQ_MAX_TOKENS
+        default_tokens = mcq_tokens
     elif is_code_task:
         default_tokens = _CODE_MAX_TOKENS
     else:
@@ -299,7 +301,7 @@ def _execute_direct_with_budget(
         try:
             retry_tokens = _cap_direct_tokens(
                 request,
-                (2048 if is_mcq else 4096) if is_ds41f else (_MCQ_MAX_TOKENS if is_mcq else 4096),
+                (2048 if is_mcq else 4096) if is_ds41f else (mcq_tokens if is_mcq else 4096),
             )
             answer = direct_call(retry_tokens)
             answer = answer.strip()
