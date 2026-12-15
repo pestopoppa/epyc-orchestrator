@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from src.api.services.routing_models import build_routing_model_bundle, project_root
@@ -28,6 +29,18 @@ if TYPE_CHECKING:
     from src.api.state import AppState
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_skillbank_dir(episodic_store) -> Path:
+    """Find the directory containing the episodic database and skill index."""
+    sqlite_path = getattr(episodic_store, "sqlite_path", None)
+    if isinstance(sqlite_path, (str, os.PathLike)):
+        return Path(sqlite_path).parent
+    db_path = getattr(episodic_store, "db_path", None)
+    if isinstance(db_path, (str, os.PathLike)):
+        path = Path(db_path)
+        return path.parent if path.suffix == ".db" else path
+    return project_root() / "orchestration/repl_memory/sessions"
 
 # ── Live-serving measurement disposition ──────────────────────────────
 #
@@ -643,14 +656,9 @@ def _ensure_memrl_initialized_locked(state: "AppState") -> bool:
         # SkillBank: wrap HybridRouter with skill retrieval if enabled
         if getattr(feature_flags, "skillbank", False) and SkillBank is not None and SkillRetriever is not None:
             try:
-                from pathlib import Path
-
-                skill_db_path = Path(
-                    state.episodic_store.db_path
-                ).parent / "skills.db" if hasattr(state.episodic_store, "db_path") else Path(
-                        str(project_root() / "orchestration/repl_memory/sessions/skills.db")
-                )
-                faiss_dir = skill_db_path.parent
+                skill_dir = _resolve_skillbank_dir(state.episodic_store)
+                skill_db_path = skill_dir / "skills.db"
+                faiss_dir = skill_dir
 
                 state.skill_bank = SkillBank(
                     db_path=skill_db_path,

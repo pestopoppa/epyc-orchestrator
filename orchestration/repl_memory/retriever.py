@@ -1192,11 +1192,19 @@ class SkillAugmentedRouter:
         self.skill_retriever = skill_retriever
         self.embedder = embedder
 
-    def route(self, task_ir: Dict[str, Any]) -> Tuple[List[str], str]:
+    def route(
+        self, task_ir: Dict[str, Any], priors: Optional[Dict[str, float]] = None
+    ) -> Tuple[List[str], str]:
         """Delegate to HybridRouter (unchanged interface)."""
-        return self.hybrid_router.route(task_ir)
+        return (
+            self.hybrid_router.route(task_ir, priors=priors)
+            if priors is not None
+            else self.hybrid_router.route(task_ir)
+        )
 
-    def route_with_skills(self, task_ir: Dict[str, Any]) -> Tuple[List[str], str, str, List[str]]:
+    def route_with_skills(
+        self, task_ir: Dict[str, Any], priors: Optional[Dict[str, float]] = None
+    ) -> Tuple[List[str], str, str, List[str]]:
         """
         Route with skill context for prompt injection.
 
@@ -1208,7 +1216,7 @@ class SkillAugmentedRouter:
             skill_context is a formatted markdown string (may be empty);
             skill_ids are the IDs of the skills retrieved for it.
         """
-        routing_decision, strategy = self.hybrid_router.route(task_ir)
+        routing_decision, strategy = self.route(task_ir, priors=priors)
 
         # Retrieve skills for prompt augmentation
         skill_context = ""
@@ -1221,7 +1229,7 @@ class SkillAugmentedRouter:
                 skill_context = self.skill_retriever.format_for_prompt(results)
                 skill_ids = [r.skill.id for r in results] if skill_context else []
         except Exception as e:
-            logger.debug("Skill retrieval failed (non-fatal): %s", e)
+            logger.warning("Skill retrieval failed (non-fatal): %s", e)
 
         return routing_decision, strategy, skill_context, skill_ids
 
