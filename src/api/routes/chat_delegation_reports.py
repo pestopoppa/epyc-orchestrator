@@ -133,7 +133,8 @@ def _build_compact_specialist_prompt(
     scope_fence: dict | None = None,
     *,
     is_coding: bool = False,
-) -> str:
+    separate_system: bool = False,
+) -> str | tuple[str, str]:
     """Compact specialist prompt for delegated mode to reduce prefill cost."""
     from src.features import features as _features
 
@@ -184,6 +185,17 @@ def _build_compact_specialist_prompt(
         f"Architect guidance:\n{brief}\n\n"
         f"{output_instruction}"
     )
+    system = None
+    if separate_system and delegate_role in _CODER_ROLES and is_coding:
+        system = (
+            "You are an expert competitive programmer. Output ONLY a single complete, runnable "
+            "```python solution block (reading from sys.stdin and printing to stdout when applicable). "
+            "Do NOT write prose derivations, manual trace tables, or explanations before or after the code."
+        )
+        prompt = (
+            f"{fence_block}User question:\n{question}\n\nArchitect guidance:\n{brief}\n\n"
+            "Output the complete Python solution now:\n"
+        )
     from src.prompt_builders.untrusted_data import (
         append_untrusted_data_field,
         delegation_untrusted_data_field,
@@ -207,7 +219,8 @@ def _build_compact_specialist_prompt(
             if last_error:
                 prompt += f"- error: {_trim_block(last_error, 400)}\n"
     # CT-12.3c: question, architect brief and previous-turn REPL signals are untrusted.
-    return neutralise_control_tokens(prompt)
+    prompt = neutralise_control_tokens(prompt)
+    return (system, prompt) if system is not None else prompt
 
 
 def _maybe_summarize_specialist_report(

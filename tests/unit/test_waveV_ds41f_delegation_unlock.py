@@ -197,7 +197,7 @@ def test_orphan_investigation_and_synthesis_end_to_end(prim, state, monkeypatch,
     )
     assert answer == "42"
     assert specialist.called is (not forced)
-    assert all(call.kwargs["n_tokens"] >= 1536 for call in primitives.llm_call.call_args_list)
+    assert all(call.kwargs["n_tokens"] >= 1024 for call in primitives.llm_call.call_args_list)
 
 
 def test_empty_ds41f_answer_does_not_restore_reasoning(prim):

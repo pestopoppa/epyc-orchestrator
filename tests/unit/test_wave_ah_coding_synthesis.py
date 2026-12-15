@@ -22,6 +22,57 @@ if __name__ == "__main__":
 STRIPPED = f"```python\n{SOLUTION}"
 
 
+@pytest.mark.parametrize("intro", ["Here is the verified solution:", "", "A solution:"])
+def test_multiline_direct_code_preserved(intro):
+    answer = f"{intro}\n```python\n# Answer: B\n{SOLUTION}\n```".strip()
+    response = f"D|{answer}"
+    assert delegation._extract_toon_decision(response) == response
+    assert (
+        delegation._parse_architect_decision("Preamble\n" + response, strict=True)["answer"]
+        == answer
+    )
+
+
+def test_architect_returns_direct_code_without_execution(runtime):
+    prim, repl = runtime
+    response = f"D|Here is the verified solution:\n```python\n{SOLUTION}\n```"
+    prim.llm_call.return_value = response
+    result = delegation._run_architect_decision(
+        "Verify", "Question", prim, "architect_general", None
+    )
+    assert result[0] == response
+    repl.execute.assert_not_called()
+
+
+def test_coder_split_prompt_and_forwarding(runtime):
+    system, user = delegation._build_compact_specialist_prompt(
+        "coder_escalation",
+        "Write Python using stdin",
+        "Use a loop",
+        1,
+        "output",
+        "error",
+        is_coding=True,
+        separate_system=True,
+    )
+    assert "expert competitive programmer" in system
+    assert 'CALL("run_python_code"' not in system + user
+    assert all(value in user for value in ("Write Python", "Use a loop", "output", "error"))
+    prim, _ = runtime
+    prim.llm_call.return_value = STRIPPED
+    delegation._run_specialist_loop(
+        "Write a Python solution for USACO using stdin",
+        "",
+        "Use a loop",
+        "coder_escalation",
+        "repl",
+        prim,
+        None,
+    )
+    assert prim.llm_call.call_args.kwargs["system_prompt"] == system
+    assert 'CALL("run_python_code"' not in prim.llm_call.call_args.args[0]
+
+
 @pytest.mark.parametrize(
     "text,metadata,repair",
     [

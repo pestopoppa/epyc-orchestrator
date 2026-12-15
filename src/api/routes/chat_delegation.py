@@ -219,7 +219,9 @@ def _run_architect_decision(
         # With Python, accept only a strict decision line outside the code.
         # Never mistake a directive in a string/comment for the computed answer.
         fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", stripped, re.DOTALL)
-        if fence:
+        if fence and re.search(r"^D\|", stripped[: fence.start()], re.MULTILINE):
+            arch_response = _extract_toon_decision(stripped)
+        elif fence:
             trailing = re.sub(r"```.*?```", "", stripped[fence.end() :], flags=re.DOTALL)
             arch_response = next(
                 (
@@ -858,6 +860,10 @@ def _run_specialist_loop(
                 }
             )
 
+        params = inspect.signature(primitives.llm_call).parameters
+        specialist_supports_system = "system_prompt" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
         for _turn in range(max_delegate_turns):
             elapsed_s = time.perf_counter() - specialist_started
             if elapsed_s >= specialist_time_budget_s:
@@ -878,6 +884,7 @@ def _run_specialist_loop(
                         f"Brief={brief[:160]}]"
                     )
                 break
+            deleg_system_prompt = None
             if cfg.compact_specialist_prompt:
                 deleg_prompt = _build_compact_specialist_prompt(
                     delegate_to=delegate_to,
@@ -887,7 +894,14 @@ def _run_specialist_loop(
                     last_output=deleg_last_output,
                     last_error=deleg_last_error,
                     is_coding=_is_coding,
+                    separate_system=(
+                        delegate_to == "coder_escalation"
+                        and _is_coding
+                        and specialist_supports_system
+                    ),
                 )
+                if isinstance(deleg_prompt, tuple):
+                    deleg_system_prompt, deleg_prompt = deleg_prompt
             else:
                 repl_state = deleg_repl.get_state()
                 deleg_prompt = build_root_lm_prompt(
@@ -936,6 +950,7 @@ def _run_specialist_loop(
                         role=delegate_to,
                         stop_sequences=["\n```\n"],
                         n_tokens=specialist_turn_cap,
+                        **({"system_prompt": deleg_system_prompt} if deleg_system_prompt else {}),
                     )
             finally:
                 primitives._early_stop_check = None

@@ -104,6 +104,12 @@ def _extract_toon_decision(text: str) -> str | None:
     # through to prose rescue or raw-output handling.
     _TEMPLATE_ECHOES = _DIRECT_PLACEHOLDERS
 
+    own_line = re.search(r"^D\|(.*)$", text, re.MULTILINE)
+    if own_line:
+        rest = text[own_line.start() + 2 :].strip()
+        if "```" in rest:
+            return "D|" + rest
+
     # 1. MCQ: D|X where X is A-D, followed by non-alpha or end
     mcq = re.search(r"D\|([A-D])(?=[^a-zA-Z]|$)", text)
     if mcq:
@@ -116,7 +122,6 @@ def _extract_toon_decision(text: str) -> str | None:
         return hybrid.group(1).strip()
 
     # 2. Own line: D|... on its own line
-    own_line = re.search(r"^D\|(.+)$", text, re.MULTILINE)
     if own_line:
         val = own_line.group(1).strip()
         if val.lower() in _TEMPLATE_ECHOES:
@@ -202,7 +207,11 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                 "[architect-parse] recovered D|/I| from mid-response (stripped %d chars of preamble)",
                 toon_match.start(),
             )
-            text = toon_match.group(0).strip()
+            text = (
+                text[toon_match.start() :].strip()
+                if toon_match.group(1).startswith("D|") and "```" in text[toon_match.start() :]
+                else toon_match.group(0).strip()
+            )
 
     # ── TOON: D|<answer> ──
     if text.startswith("D|"):
@@ -212,7 +221,7 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
         # Guard: model emitted D| then started reasoning instead of answering.
         # If the "answer" is suspiciously long, try to rescue an MCQ letter
         # from the first line or from the reasoning body.
-        if len(raw_answer) > 50:
+        if len(raw_answer) > 50 and "```" not in raw_answer:
             # Try MCQ letter on the same line as D|
             first_line = raw_answer.split("\n", 1)[0].strip()
             mcq_match = re.match(r"^([A-D])(?:[^a-zA-Z]|$)", first_line)
