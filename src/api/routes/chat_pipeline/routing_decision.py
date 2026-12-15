@@ -318,6 +318,46 @@ def _long_context_target(effective_chars: int, max_tokens: int | None = None) ->
     return default_role
 
 
+def _gather_memrl_priors_and_skills(
+    state, task_ir: dict, heuristic_priors: dict[str, float]
+) -> tuple[dict[str, Any], tuple[list, str, str, list[str]] | None]:
+    """Reuse one local router lookup; failures never prevent the decision gate."""
+    cached_route = None
+    try:
+        router = state.hybrid_router
+        if features().skillbank and hasattr(router, "route_with_skills"):
+            cached_route = router.route_with_skills(task_ir)
+        else:
+            route, strategy = router.route(task_ir, priors=heuristic_priors)
+            cached_route = (route, strategy, "", [])
+        route, strategy, _, _ = cached_route
+        meta = router.last_decision_meta
+        priors: dict[str, Any] = {
+            "top_role": str(route[0]) if route else "",
+            "strategy": strategy,
+            "confidence": meta.get(
+                "q_robust_confidence",
+                meta.get("venn_confidence", meta.get("classifier_confidence", 0.0)),
+            ),
+        }
+        neighbors = []
+        for i, action in enumerate(meta.get("action_topk", [])[:5]):
+            neighbor = {"role": str(action).split(":", 1)[0]}
+            for key, source in (("q", "q_topk"), ("similarity", "similarity_topk")):
+                values = meta.get(source, [])
+                if i < len(values):
+                    neighbor[key] = values[i]
+            neighbors.append(neighbor)
+        if neighbors:
+            priors["neighbors"] = neighbors
+        # Venn currently exposes calibrated confidence, not per-role p_win.
+        # Do not relabel confidence or Q as an empirical win probability.
+        return priors, cached_route
+    except Exception:
+        log.debug("Pre-routing MemRL lookup failed open", exc_info=True)
+        return {}, cached_route
+
+
 def select_initial_route(
     request: ChatRequest,
     state,
@@ -362,10 +402,20 @@ def select_initial_route(
             return [target], "long_context_guard", skill_context, skill_ids
         if effective_chars > 0:
             log.debug("Long-context routing guard: stays on normal routing: %s", detail)
+    cached_memrl_route = None
     if features().decision_model_pre_routing:
         from src.typed_decisions.predispatch_classifier import run_pre_routing_gate
 
-        gate_meta = run_pre_routing_gate(request.prompt, request.context or "")
+        memrl_priors = {}
+        if state.hybrid_router and request.real_mode and episodic_lookups_enabled(request):
+            memrl_priors, cached_memrl_route = _gather_memrl_priors_and_skills(
+                state, task_ir, heuristic_priors
+            )
+            if cached_memrl_route is not None:
+                _, _, skill_context, skill_ids = cached_memrl_route
+        gate_meta = run_pre_routing_gate(
+            request.prompt, request.context or "", memrl_priors=memrl_priors
+        )
         if decision_model_telemetry is not None:
             decision_model_telemetry.update(gate_meta)
         if gate_meta["decision_model_used"]:
@@ -381,6 +431,12 @@ def select_initial_route(
     # VL server rejects with HTTP 400 — fence text traffic off those roles.
     # M-12k memory-off switch: episodic_lookups_enabled() False skips the learned/episodic router and
     # falls through to the rules classifier below (default True = byte-identical to before).
+    if cached_memrl_route is not None:
+        routing_decision, routing_strategy, skill_context, skill_ids = cached_memrl_route
+        routing_decision, routing_strategy = _fence_text_off_vision_roles(
+            routing_decision, routing_strategy
+        )
+        return routing_decision, routing_strategy, skill_context, skill_ids
     if state.hybrid_router and request.real_mode and episodic_lookups_enabled(request):
         if hasattr(state.hybrid_router, "route_with_skills") and features().skillbank:
             routing_decision, routing_strategy, skill_context, skill_ids = (

@@ -713,7 +713,13 @@ _ROUTING_GATE_QUESTIONS = (
     Question(
         id="route_tier",
         kind=QuestionKind.CHOICE,
-        text="What reasoning tier does this request require?",
+        text=(
+            "What reasoning tier does this request require? memrl_priors contains this "
+            "stack's empirical per-role Q/similarity or calibrated win-rate evidence. "
+            "When confident evidence favors coder_escalation or architect_general, "
+            "avoid simple_worker. Use request semantics when priors are absent or "
+            "low-confidence. Q and similarity are not win probabilities."
+        ),
         options=("simple_worker", "hard_code_math", "architect_consult", "uncertain"),
         option_descriptions=(
             "Routine request suitable for frontdoor.",
@@ -738,8 +744,41 @@ def _default_pre_routing_gate_timeout_s() -> float:
     return 4.0
 
 
+def _compact_memrl_priors(priors: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep only bounded evidence fields; omit non-finite numeric values."""
+    if not priors:
+        return {}
+    compact: dict[str, Any] = {}
+    for key in ("top_role", "strategy"):
+        if isinstance(priors.get(key), str):
+            compact[key] = priors[key][:64]
+    confidence = priors.get("confidence")
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        if math.isfinite(confidence):
+            compact["confidence"] = round(max(0.0, min(1.0, confidence)), 4)
+    neighbors = []
+    rows = priors.get("neighbors", [])
+    for row in rows[:5] if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get("role"), str):
+            continue
+        neighbor = {"role": row["role"][:64]}
+        for key in ("q", "similarity", "p_win"):
+            value = row.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if math.isfinite(value):
+                    neighbor[key] = round(max(-1.0, min(1.0, value)), 4)
+        neighbors.append(neighbor)
+    if neighbors:
+        compact["neighbors"] = neighbors
+    return compact
+
+
 def run_pre_routing_gate(
-    prompt: str, context: str = "", *, timeout_s: float | None = None
+    prompt: str,
+    context: str = "",
+    *,
+    timeout_s: float | None = None,
+    memrl_priors: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bound the entire gate (tokenization, inference, optional elephant tie-break).
 
@@ -750,6 +789,7 @@ def run_pre_routing_gate(
     import queue
 
     started = time.monotonic()
+    compact_priors = _compact_memrl_priors(memrl_priors)
     resolved = _default_pre_routing_gate_timeout_s() if timeout_s is None else float(timeout_s)
     if not math.isfinite(resolved) or resolved <= 0:
         resolved = _default_pre_routing_gate_timeout_s()
@@ -763,7 +803,10 @@ def run_pre_routing_gate(
         "decision_model_gate": None,
         "decision_model_decisions": 0,
         "total_orchestration_decisions": 1,
+        "memrl_priors_supplied": bool(compact_priors),
     }
+    if compact_priors.get("top_role"):
+        base["memrl_top_role"] = compact_priors["top_role"]
     if not _ROUTING_GATE_LOCK.acquire(blocking=False):
         return {**base, "decision_model_fallback_reason": "busy"}
 
@@ -773,6 +816,21 @@ def run_pre_routing_gate(
             from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE
 
             state = json.dumps({"request": prompt[:1200], "context": context[:200]})[:1500]
+            if compact_priors:
+                payload = {
+                    "request": prompt[:1000],
+                    "context": context[:200],
+                    "memrl_priors": compact_priors,
+                }
+                state = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                # Trim text before evidence; preserve valid JSON even with escapes.
+                while len(state) > 1500:
+                    if payload["context"] or payload["request"]:
+                        key = "context" if payload["context"] else "request"
+                        payload[key] = payload[key][: -max(1, (len(state) - 1500) // 2)]
+                    else:
+                        compact_priors["neighbors"].pop()
+                    state = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             decisions = []
             calls = 0
             for profile in (KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE):

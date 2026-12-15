@@ -176,7 +176,7 @@ def test_gate_applies_before_incumbent_classifier(monkeypatch):
 
 def test_gate_failure_preserves_incumbent(monkeypatch):
     set_features(Features(decision_model_pre_routing=True))
-    monkeypatch.setattr(gate, "run_pre_routing_gate", lambda *a: {"decision_model_used": False})
+    monkeypatch.setattr(gate, "run_pre_routing_gate", lambda *a, **k: {"decision_model_used": False})
     assert route(monkeypatch)[0][:2] == (["frontdoor"], "rules")
 
 
