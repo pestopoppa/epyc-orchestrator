@@ -11,6 +11,7 @@ investigation briefs and specialists execute via ReAct or REPL.
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import logging
 import os
@@ -113,6 +114,9 @@ def _run_architect_decision(
         role=architect_role,
         tool_context=tool_context,
     )
+    system_prompt = None
+    if isinstance(prompt_text, tuple):
+        system_prompt, prompt_text = prompt_text
     arch_response = None
     arch_last_output = ""
     raw = ""
@@ -180,6 +184,7 @@ def _run_architect_decision(
                     role=architect_role,
                     skip_suffix=True,
                     n_tokens=n_tok,
+                    **({"system_prompt": system_prompt} if system_prompt is not None else {}),
                 )
         except (InferenceError, ConnectionError, TimeoutError, OSError) as e:
             log.warning(f"Architect call failed (turn {_aturn}): {e}")
@@ -648,8 +653,55 @@ def _specialist_output_incomplete(text: str, metadata: dict) -> bool:
     return (
         metadata.get("finish_reason") == "length"
         or metadata.get("completion_reason") == "length"
+        or "[... truncated at " in text
         or len(re.findall(r"^\s*```", text, re.MULTILINE)) % 2 == 1
     )
+
+
+def _is_coding_task(question: str) -> bool:
+    return any(
+        signal in question.lower()
+        for signal in (
+            "usaco",
+            "codeforces",
+            "leetcode",
+            "sample input",
+            "input format",
+            "output format",
+            "stdin",
+            "write a python",
+            "implement",
+            "algorithm",
+            "write code",
+        )
+    )
+
+
+def _has_solution_code(text: str) -> bool:
+    """Recognize runnable code without accepting a fenced prose preamble."""
+    blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
+    for candidate in blocks or [text]:
+        try:
+            body = ast.parse(candidate.strip()).body
+        except SyntaxError:
+            # Preserve non-Python specialist solutions, e.g. C++.
+            if re.search(r"^\s*#include\s*[<\"]", candidate, re.MULTILINE):
+                return True
+            continue
+        for statement in body:
+            if not isinstance(statement, ast.Expr):
+                return True
+            value = statement.value
+            if isinstance(value, ast.Call):
+                if isinstance(value.func, ast.Name) and value.func.id == "FINAL":
+                    if value.args and isinstance(value.args[0], ast.Constant):
+                        if isinstance(value.args[0].value, str) and _has_solution_code(
+                            value.args[0].value
+                        ):
+                            return True
+                    continue
+                return True
+    return False
 
 
 def _run_specialist_loop(
@@ -701,21 +753,7 @@ def _run_specialist_loop(
         cfg=cfg,
     )
     # Coding tasks (USACO, competitive programming) need more specialist time
-    _q_lower = f"{question}\n{brief}".lower()
-    _coding_time_signals = (
-        "usaco",
-        "codeforces",
-        "leetcode",
-        "sample input",
-        "input format",
-        "output format",
-        "stdin",
-        "write a python",
-        "implement",
-        "algorithm",
-        "write code",
-    )
-    _is_coding = any(s in _q_lower for s in _coding_time_signals)
+    _is_coding = _is_coding_task(question)
     _specialist_cap = cfg.specialist_max_seconds * 2.5 if _is_coding else cfg.specialist_max_seconds
     specialist_time_budget_s = (
         min(_specialist_cap, float(time_budget_s)) if time_budget_s is not None else _specialist_cap
@@ -877,6 +915,17 @@ def _run_specialist_loop(
             if _specialist_output_incomplete(raw_deleg_output, infer_meta_last):
                 report = raw_deleg_output.strip()
                 break  # Synthesize partial evidence; never execute cut-off code.
+            if _is_coding and not _has_solution_code(raw_deleg_output):
+                deleg_last_error = (
+                    "Your previous response contained no executable code. Output ONLY the "
+                    "complete runnable solution inside a ```python code block (or FINAL(code)) "
+                    "with no preamble."
+                )
+                deleg_last_output = ""
+                report = "[ERROR: Specialist returned no executable code]"
+                report_rescued = False
+                repl_turn_errors.append({"turn": _turn, "error": "no_executable_code"})
+                continue
             code = extract_code_from_response(code)
             code = auto_wrap_final(code)
             if cfg.trace_enabled:
@@ -1347,7 +1396,15 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
         # ── Phase A: Architect call with computation REPL ──
         if loop == 0:
-            prompt_text = build_architect_investigate_prompt(question, toon_context)
+            params = inspect.signature(primitives.llm_call).parameters
+            supports_system = "system_prompt" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            prompt_text = build_architect_investigate_prompt(
+                question,
+                toon_context,
+                separate_system=architect_role in DS41F_ROLES and supports_system,
+            )
         else:
             report = reports[-1] if reports else ""
             prompt_text = build_architect_synthesis_prompt(
@@ -1667,8 +1724,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             break
         # If specialist already produced a substantial report (prose/code rescue),
         # return it directly to avoid an expensive architect synthesis hop.
-        if report_rescued and not _specialist_output_incomplete(
-            final_report, specialist_infer_meta
+        if (
+            report_rescued
+            and (not _is_coding_task(question) or _has_solution_code(final_report))
+            and not _specialist_output_incomplete(final_report, specialist_infer_meta)
         ):
             stats["break_reason"] = "specialist_report"
             run.finalize_tool_stats(loop + 1)

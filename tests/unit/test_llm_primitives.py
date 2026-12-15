@@ -361,9 +361,7 @@ class TestRequestContext:
         """
         primitives = LLMPrimitives(mock_mode=True)
         with primitives.request_context(deadline_s=None, task_id="extend"):
-            with patch.object(
-                primitives, "_remaining_deadline_s", return_value=300.0
-            ):
+            with patch.object(primitives, "_remaining_deadline_s", return_value=300.0):
                 clamped = primitives._clamp_timeout_to_request_budget(60)
                 diag = primitives.get_budget_diagnostics()
         assert clamped == 300  # full remaining budget, not the 60s base
@@ -429,7 +427,7 @@ class TestConfig:
         """Test default configuration values."""
         primitives = LLMPrimitives(mock_mode=True)
 
-        assert primitives.config.output_cap == 8192
+        assert primitives.config.output_cap == 32768
         assert primitives.config.batch_parallelism == 4
         assert primitives.config.call_timeout == 600
 

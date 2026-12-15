@@ -39,7 +39,11 @@ def _truncation_notice(cap: int) -> str:
     """
     from src.features import features as _get_features
 
-    hint = "; the rest was not kept: re-ask for a narrower part (one section, a shorter answer or a smaller n_tokens), or have the call write to a file and use peek/grep on it" if _get_features().truncation_narrowing_hint else ""
+    hint = (
+        "; the rest was not kept: re-ask for a narrower part (one section, a shorter answer or a smaller n_tokens), or have the call write to a file and use peek/grep on it"
+        if _get_features().truncation_narrowing_hint
+        else ""
+    )
     return f"\n[... truncated at {cap} chars{hint}]"
 
 
@@ -241,6 +245,13 @@ class LLMPrimitives(
         self.gpu_lease_manager = gpu_lease_manager
         self.teleport_policy = teleport_policy if teleport_policy is not None else TeleportPolicy()
         self.config = config if config is not None else LLMPrimitivesConfig()
+        # Preserve explicitly supplied caps; raise the legacy implicit default.
+        if (
+            config is None
+            and self.config.output_cap == 8192
+            and "ORCHESTRATOR_LLM_OUTPUT_CAP" not in os.environ
+        ):
+            self.config.output_cap = 32768
         self.mock_responses = mock_responses if mock_responses is not None else {}
         self.server_urls = server_urls
         # WP-12: "config" (default) marks server_urls as config-derived — the
@@ -318,9 +329,11 @@ class LLMPrimitives(
             "llm_primitives_request_priority",
             default=None,
         )
-        self._request_workload_class_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-            "llm_primitives_request_workload_class",
-            default=None,
+        self._request_workload_class_ctx: contextvars.ContextVar[str | None] = (
+            contextvars.ContextVar(
+                "llm_primitives_request_workload_class",
+                default=None,
+            )
         )
         self._batch_placement_mode_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
             "llm_primitives_batch_placement_mode",
@@ -370,11 +383,11 @@ class LLMPrimitives(
         # per-request scopes via begin_request().
         self._usage_ledger = UsageLedger()
         self._bound_request_usage: UsageLedger | None = None
-        self._usage_ledger_ctx: contextvars.ContextVar[UsageLedger | None] = (
-            contextvars.ContextVar("llm_primitives_usage_ledger", default=None)
+        self._usage_ledger_ctx: contextvars.ContextVar[UsageLedger | None] = contextvars.ContextVar(
+            "llm_primitives_usage_ledger", default=None
         )
-        self._usage_parent_ctx: contextvars.ContextVar[str | None] = (
-            contextvars.ContextVar("llm_primitives_usage_parent", default=None)
+        self._usage_parent_ctx: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+            "llm_primitives_usage_parent", default=None
         )
         self._depth_model_overrides_enabled = False
         self._depth_role_overrides: dict[int, str] = {}
@@ -621,9 +634,12 @@ class LLMPrimitives(
             raise RuntimeError("real generation usage cannot be estimated")
         ledger = self._get_usage_ledger()
         ledger.finish(
-            ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()), prompt_tokens=self._estimate_prompt_tokens(prompt),
+            ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()),
+            prompt_tokens=self._estimate_prompt_tokens(prompt),
             completion_tokens=self._estimate_completion_tokens(result),
-            provenance="estimated", source="mock:chars4", finish_reason="stop",
+            provenance="estimated",
+            source="mock:chars4",
+            finish_reason="stop",
         )
 
     def _begin_request_output_tokens(self, role: str = "unknown") -> tuple:
@@ -633,9 +649,13 @@ class LLMPrimitives(
         self._last_inference_meta_ctx.set(None)
         from src.backends.serving_calls import last_call
 
-        return (collector, collector.begin() if collector is not None else None,
-                ledger, ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()),
-                (last_call() or {}).get("record_id"))
+        return (
+            collector,
+            collector.begin() if collector is not None else None,
+            ledger,
+            ledger.begin(role, parent_call_id=self._usage_parent_ctx.get()),
+            (last_call() or {}).get("record_id"),
+        )
 
     def _record_request_output_tokens(
         self,
@@ -654,24 +674,37 @@ class LLMPrimitives(
             from src.backends.serving_calls import last_call
 
             backend_id = (last_call() or {}).get("record_id")
-            native_source = source if isinstance(source, str) and source in NATIVE_OUTPUT_SOURCES else None
+            native_source = (
+                source if isinstance(source, str) and source in NATIVE_OUTPUT_SOURCES else None
+            )
             completion = token_count(value) if native_source is not None else None
             reason = meta.get("completion_reason")
             ledger.finish(
-                call_id, prompt_tokens=meta.get("prompt_tokens") if native_source else None,
-                completion_tokens=completion, provenance="server_reported" if native_source else None,
+                call_id,
+                prompt_tokens=meta.get("prompt_tokens") if native_source else None,
+                completion_tokens=completion,
+                provenance="server_reported" if native_source else None,
                 cached_tokens=meta.get("cached_prompt_tokens") if native_source else None,
-                source=native_source, finish_reason=reason, error=meta.get("error"),
+                source=native_source,
+                finish_reason=reason,
+                error=meta.get("error"),
                 backend_record_id=backend_id if backend_id != previous_backend_id else None,
-                censored=bool(meta.get("usage_censored")) or completion is None or reason in {"read_timeout", "exception"},
+                censored=bool(meta.get("usage_censored"))
+                or completion is None
+                or reason in {"read_timeout", "exception"},
             )
             meta["usage_call_id"] = call_id
         if collector is not None:
             collector.record(value, source, token)
 
-    def _update_query_usage(self, before: set[str], log_entry: CallLogEntry, *, batch: bool = False) -> None:
-        calls = [c for c in self._get_usage_ledger().records()
-                 if c["call_id"] not in before and c["parent_call_id"] == log_entry.call_id]
+    def _update_query_usage(
+        self, before: set[str], log_entry: CallLogEntry, *, batch: bool = False
+    ) -> None:
+        calls = [
+            c
+            for c in self._get_usage_ledger().records()
+            if c["call_id"] not in before and c["parent_call_id"] == log_entry.call_id
+        ]
         log_entry.usage = calls
         query = self._current_query
         if query is None:
@@ -681,9 +714,17 @@ class LLMPrimitives(
         query.prompt_tokens += prompt
         query.completion_tokens += completion
         query.total_tokens += prompt + completion
-        provenance = set(query.usage_provenance) | {c["provenance"] for c in calls if c["provenance"]}
+        provenance = set(query.usage_provenance) | {
+            c["provenance"] for c in calls if c["provenance"]
+        }
         query.usage_provenance = sorted(provenance)
-        if not calls or any(c["pending"] or c["censored"] or c["prompt_tokens"] is None or c["completion_tokens"] is None for c in calls):
+        if not calls or any(
+            c["pending"]
+            or c["censored"]
+            or c["prompt_tokens"] is None
+            or c["completion_tokens"] is None
+            for c in calls
+        ):
             query.usage_status = "unknown"
         elif query.usage_status != "unknown" and "estimated" in provenance:
             query.usage_status = "estimated"
@@ -1021,11 +1062,13 @@ class LLMPrimitives(
         enable_thinking: bool | None = None,
         reasoning_effort: str | int | None = None,
         reasoning_budget_tokens: int | None = None,
+        system_prompt: str | None = None,
     ) -> str:
         """Call a sub-LM with optional context slice.
 
         Args:
             prompt: The instruction/prompt for the sub-LM.
+            system_prompt: Optional system message, sent via the structured chat transport.
             context_slice: Optional context to include (appended to prompt).
             role: Role determining which model to use (e.g., "worker", "coder").
             n_tokens: Max tokens to generate. If None, uses role default from registry.
@@ -1070,6 +1113,20 @@ class LLMPrimitives(
                 f"Sub-LM calls cannot be nested more than {self.config.max_recursion_depth} levels deep."
             )
 
+        chat_token = None
+        if system_prompt is not None:
+            chat_token = self._chat_payload_ctx.set(
+                {
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": prompt
+                            + (f"\n\nContext:\n{context_slice}" if context_slice else ""),
+                        },
+                    ]
+                }
+            )
         depth_token = self._recursion_depth_ctx.set(depth + 1)
         scope = self._request_scope()
         scope.max_recursion_depth_reached = max(scope.max_recursion_depth_reached, depth + 1)
@@ -1102,8 +1159,16 @@ class LLMPrimitives(
                 reasoning_budget_tokens=reasoning_budget_tokens,
             ):
                 output = self._llm_call_impl(
-                    prompt, context_slice, role, n_tokens, skip_suffix, stop_sequences,
-                    persona, json_schema, grammar, **sampling_kwargs,
+                    prompt,
+                    context_slice,
+                    role,
+                    n_tokens,
+                    skip_suffix,
+                    stop_sequences,
+                    persona,
+                    json_schema,
+                    grammar,
+                    **sampling_kwargs,
                     raise_parked_errors=raise_parked_errors,
                     on_chunk=on_chunk,
                 )
@@ -1116,12 +1181,15 @@ class LLMPrimitives(
 
                     logging.getLogger(__name__).debug(
                         "DS41F orphan </think>: split %d reasoning chars from %s output",
-                        len(reasoning), role,
+                        len(reasoning),
+                        role,
                     )
                     return answer
             return output
         finally:
             self._recursion_depth_ctx.reset(depth_token)
+            if chat_token is not None:
+                self._chat_payload_ctx.reset(chat_token)
 
     def get_request_chat_payload(self) -> dict[str, Any] | None:
         """HS-4 P0.1: structured payload bound by ``chat_completion_call``."""
@@ -1213,15 +1281,23 @@ class LLMPrimitives(
             role_for_call = self._resolve_depth_override_role(role)
             effective_on_chunk = on_chunk if on_chunk is not None else self.get_chunk_sink()
             content = self._real_call(
-                trace_prompt, role_for_call, n_tokens, None,
-                on_chunk=effective_on_chunk, **sampling_kwargs,
+                trace_prompt,
+                role_for_call,
+                n_tokens,
+                None,
+                on_chunk=effective_on_chunk,
+                **sampling_kwargs,
             )
         except Exception as exc:
             log_entry.error = str(exc)
             raise
         finally:
             self._chat_payload_ctx.reset(token)
-            log_entry.usage = [c for c in self._get_usage_ledger().records() if c["parent_call_id"] == log_entry.call_id]
+            log_entry.usage = [
+                c
+                for c in self._get_usage_ledger().records()
+                if c["parent_call_id"] == log_entry.call_id
+            ]
             self._usage_parent_ctx.reset(token_usage_parent)
             log_entry.elapsed_seconds = time.perf_counter() - start_time
             self.call_log.append(log_entry)
@@ -1350,17 +1426,20 @@ class LLMPrimitives(
                 if post_sampling_probs:
                     sampling_kwargs["post_sampling_probs"] = True
                 result = self._real_call(
-                    full_prompt, role_for_call, n_tokens, stop_sequences,
-                    json_schema=json_schema, grammar=grammar,
+                    full_prompt,
+                    role_for_call,
+                    n_tokens,
+                    stop_sequences,
+                    json_schema=json_schema,
+                    grammar=grammar,
                     on_chunk=_capped_chunk if effective_on_chunk is not None else None,
                     **sampling_kwargs,
                 )
 
             # Cap output
             if len(result) > self.config.output_cap:
-                result = (
-                    result[: self.config.output_cap]
-                    + _truncation_notice(self.config.output_cap)
+                result = result[: self.config.output_cap] + _truncation_notice(
+                    self.config.output_cap
                 )
 
             log_entry.result = result[:500]  # Truncate for log
@@ -1391,6 +1470,7 @@ class LLMPrimitives(
         """Check if RAG quality injection should be applied for this role."""
         try:
             from src.services.corpus_retrieval import CorpusRetriever
+
             retriever = CorpusRetriever.get_instance()
             # Check RAG config on retriever; if not set, try registry
             rag_enabled = retriever.config.rag_enabled
@@ -1414,6 +1494,7 @@ class LLMPrimitives(
     def _apply_rag_context(self, prompt: str, context_slice: str) -> str:
         """Inject corpus RAG context into worker prompt."""
         from src.services.corpus_retrieval import CorpusRetriever, extract_code_query
+
         retriever = CorpusRetriever.get_instance()
         query = extract_code_query(prompt)
         snippets = retriever.retrieve_for_rag(query)
@@ -1487,22 +1568,29 @@ class LLMPrimitives(
         try:
             if self.mock_mode:
                 results = self._mock_batch(
-                    prompts, role, json_schema=json_schema, grammar=grammar, n_tokens=n_tokens,
+                    prompts,
+                    role,
+                    json_schema=json_schema,
+                    grammar=grammar,
+                    n_tokens=n_tokens,
                 )
                 for prompt, result in zip(prompts, results):
                     self._record_estimated_usage(prompt, result, role)
             else:
                 results = self._real_batch(
-                    prompts, role, json_schema=json_schema, grammar=grammar, n_tokens=n_tokens,
+                    prompts,
+                    role,
+                    json_schema=json_schema,
+                    grammar=grammar,
+                    n_tokens=n_tokens,
                 )
 
             # Cap each output
             capped_results = []
             for result in results:
                 if len(result) > self.config.output_cap:
-                    result = (
-                        result[: self.config.output_cap]
-                        + _truncation_notice(self.config.output_cap)
+                    result = result[: self.config.output_cap] + _truncation_notice(
+                        self.config.output_cap
                     )
                 capped_results.append(result)
 
@@ -1512,7 +1600,9 @@ class LLMPrimitives(
 
             # Track tokens for current query cost
             if self.mock_mode:
-                self.total_tokens_generated += sum(self._estimate_completion_tokens(r) for r in results)
+                self.total_tokens_generated += sum(
+                    self._estimate_completion_tokens(r) for r in results
+                )
             self._update_query_usage(_usage_before, log_entry, batch=True)
 
             return capped_results
@@ -1588,7 +1678,11 @@ class LLMPrimitives(
             if self.mock_mode:
                 # Mock mode: simulate async calls
                 results = self._mock_batch(
-                    prompts, role, json_schema=json_schema, grammar=grammar, n_tokens=n_tokens,
+                    prompts,
+                    role,
+                    json_schema=json_schema,
+                    grammar=grammar,
+                    n_tokens=n_tokens,
                 )
                 for prompt, result in zip(prompts, results):
                     self._record_estimated_usage(prompt, result, role)
@@ -1606,9 +1700,7 @@ class LLMPrimitives(
                     tasks = [
                         loop.run_in_executor(
                             None,
-                            self._bind_current_context(
-                                self._real_call, prompt, role, **_extra
-                            ),
+                            self._bind_current_context(self._real_call, prompt, role, **_extra),
                         )
                         for prompt in prompts
                     ]
@@ -1620,9 +1712,8 @@ class LLMPrimitives(
             capped_results = []
             for result in results:
                 if len(result) > self.config.output_cap:
-                    result = (
-                        result[: self.config.output_cap]
-                        + _truncation_notice(self.config.output_cap)
+                    result = result[: self.config.output_cap] + _truncation_notice(
+                        self.config.output_cap
                     )
                 capped_results.append(result)
 
@@ -1632,7 +1723,9 @@ class LLMPrimitives(
 
             # Track tokens for current query cost
             if self.mock_mode:
-                self.total_tokens_generated += sum(self._estimate_completion_tokens(r) for r in results)
+                self.total_tokens_generated += sum(
+                    self._estimate_completion_tokens(r) for r in results
+                )
             self._update_query_usage(_usage_before, log_entry, batch=True)
 
             return capped_results

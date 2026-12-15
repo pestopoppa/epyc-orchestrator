@@ -42,7 +42,9 @@ _PLAN_LINE_RE = re.compile(
 )
 
 
-_INLINE_ANSWER_RE = re.compile(r"\b(?:final\s+|correct\s+)?answer\s+is\b|\bI\s+(?:choose|select|pick)\b", re.IGNORECASE)
+_INLINE_ANSWER_RE = re.compile(
+    r"\b(?:final\s+|correct\s+)?answer\s+is\b|\bI\s+(?:choose|select|pick)\b", re.IGNORECASE
+)
 
 
 def _looks_like_plan_narration(text: str) -> bool:
@@ -117,7 +119,8 @@ _PROSE_ANSWER_RE = re.compile(
     r"I\s+(?:choose|select|pick)[:\s]+|"
     r"[Mm]y\s+answer\s+is[:\s]+|"
     r"[Tt]he\s+correct\s+(?:option|choice)\s+is[:\s]+"
-    r")([A-Za-z0-9][A-Za-z0-9.)]*)",
+    r")(.+)",
+    re.DOTALL,
 )
 
 
@@ -133,13 +136,28 @@ def _extract_prose_answer(text: str) -> str | None:
     """Extract answer from prose LLM output that lacks FINAL()."""
     m = _PROSE_ANSWER_RE.search(text)
     if m:
-        answer = m.group(1).rstrip(".)").strip()
-        if answer:
-            return answer
-    bare = re.search(r"(?:^|\n)\s*([A-D])\s*(?:\n|$)", text)
-    if bare:
-        return bare.group(1)
-    return None
+        conclusion = m.group(1).strip()
+        if re.search(r"[=$]|[∑∫√]", conclusion):
+            return conclusion
+        token = conclusion.split()[0].rstrip(".)").strip()
+        if _valid_rescued_token(token):
+            return token
+    bare = re.search(r"(?:^|\n)\s*([A-H])\s*(?:\n|$)", text)
+    return bare.group(1) if bare else None
+
+
+_PROSE_STOPWORDS = frozenset(
+    "the a an is are was were it this that we they for of to in by as at on so "
+    "thus here let with from".split()
+)
+
+
+def _valid_rescued_token(token: str) -> bool:
+    if re.fullmatch(r"[A-H]", token):
+        return True
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?", token):
+        return True
+    return len(token) >= 2 and token[0].isalpha() and token.casefold() not in _PROSE_STOPWORDS
 
 
 def _rescue_from_last_output(text: str) -> str | None:

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from src.llm_primitives import LLMPrimitives
 
 from src.backends.repl_thinking_budget import thinking_controls_scope
+from src.graph.answer_resolution import _PROSE_STOPWORDS
 from src.registry.stack_priors import DEFAULT_OUTPUT as DEFAULT_STACK_PRIORS
 from src.security.control_tokens import neutralise_control_tokens
 from src.structured_output.repair import parse_with_repair, primitives_completer
@@ -81,6 +82,7 @@ def _valid_direct_answer(answer: object) -> bool:
         isinstance(answer, str)
         and bool(answer.strip())
         and answer.strip().lower() not in _DIRECT_PLACEHOLDERS
+        and (answer.strip() in tuple("ABCDEFGH") or answer.strip().lower() not in _PROSE_STOPWORDS)
     )
 
 

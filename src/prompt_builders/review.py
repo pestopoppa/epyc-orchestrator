@@ -170,13 +170,15 @@ def build_plan_review_prompt(
     steps_block = "\n".join(step_lines)
 
     # CT-12.3c: objective and plan-step text derive from the user's task.
-    rendered = _ct_neutralise(resolve_prompt(
-        "plan_review",
-        _PLAN_REVIEW_FALLBACK,
-        objective=objective[:200],
-        task_type=task_type,
-        steps_section=steps_block,
-    ))
+    rendered = _ct_neutralise(
+        resolve_prompt(
+            "plan_review",
+            _PLAN_REVIEW_FALLBACK,
+            objective=objective[:200],
+            task_type=task_type,
+            steps_section=steps_block,
+        )
+    )
     return inject_architect_boundary_sentence(rendered, anchor="\nTask: ")
 
 
@@ -202,7 +204,10 @@ def _apply_ceiling(text: str, ceiling: int | None, what: str) -> str:
     dropped = len(text) - ceiling
     _log.warning(
         "architect_investigate %s exceeds the safety ceiling (%d > %d chars); cutting %d chars",
-        what, len(text), ceiling, dropped,
+        what,
+        len(text),
+        ceiling,
+        dropped,
     )
     return f"{text[:ceiling]}\n[... {dropped} characters of the {what} omitted by the safety ceiling ...]"
 
@@ -213,7 +218,8 @@ def build_architect_investigate_prompt(
     *,
     question_ceiling: int | None = ARCHITECT_QUESTION_CEILING_CHARS,
     evidence_ceiling: int | None = ARCHITECT_EVIDENCE_CEILING_CHARS,
-) -> str:
+    separate_system: bool = False,
+) -> str | tuple[str, str]:
     """Build prompt asking architect to decide: answer directly or delegate investigation.
 
     The architect emits TOON-encoded decisions:
@@ -235,9 +241,7 @@ def build_architect_investigate_prompt(
     context_section = ""
     if context:
         evidence = _apply_ceiling(context, evidence_ceiling, "evidence bundle")
-        context_section = (
-            f"\nEvidence bundle (for discovery; not a solution plan):\n{evidence}\n"
-        )
+        context_section = f"\nEvidence bundle (for discovery; not a solution plan):\n{evidence}\n"
         if _architect_boundary_on():  # CT-21: sentence directly above the untrusted block
             context_section = f"\n{ARCHITECT_EVIDENCE_BOUNDARY_SENTENCE}{context_section}"
 
@@ -247,14 +251,23 @@ def build_architect_investigate_prompt(
         else:
             context_section = f"\n{ARCHITECT_BOUNDARY_SENTENCE}"
 
+    if separate_system:
+        system = build_architect_investigate_prompt("", "")
+        user = _ct_neutralise(
+            f"{context_section}\nQuestion: {_apply_ceiling(question, question_ceiling, 'question')}"
+        )
+        return system, user
+
     # CT-12.3c: question and evidence bundle are untrusted.
-    return _ct_neutralise(resolve_prompt(
-        "architect_investigate",
-        _ARCHITECT_INVESTIGATE_FALLBACK,
-        context_section=context_section,
-        valid_roles_section=_architect_investigate_valid_roles_section(),
-        question=_apply_ceiling(question, question_ceiling, "question"),
-    ))
+    return _ct_neutralise(
+        resolve_prompt(
+            "architect_investigate",
+            _ARCHITECT_INVESTIGATE_FALLBACK,
+            context_section=context_section,
+            valid_roles_section=_architect_investigate_valid_roles_section(),
+            question=_apply_ceiling(question, question_ceiling, "question"),
+        )
+    )
 
 
 def _specialist_clearly_failed(report: str) -> bool:
@@ -305,13 +318,17 @@ def build_architect_synthesis_prompt(
     if delegation_untrusted_data_field():
         # AEI-LAUNDER-FIX-1: the report leaves the instruction; the template carries a pointer to
         # the labelled data block appended after it.
-        rendered = _ct_neutralise(resolve_prompt(
-            "architect_synthesis",
-            _ARCHITECT_SYNTHESIS_FALLBACK,
-            investigate_option=investigate_option,
-            question=_apply_ceiling(question, ARCHITECT_QUESTION_CEILING_CHARS, "question"),  # HS-4-PB-TRUNC
-            report="[the specialist report is in the data block 'specialist report' below]",
-        ))
+        rendered = _ct_neutralise(
+            resolve_prompt(
+                "architect_synthesis",
+                _ARCHITECT_SYNTHESIS_FALLBACK,
+                investigate_option=investigate_option,
+                question=_apply_ceiling(
+                    question, ARCHITECT_QUESTION_CEILING_CHARS, "question"
+                ),  # HS-4-PB-TRUNC
+                report="[the specialist report is in the data block 'specialist report' below]",
+            )
+        )
         return append_untrusted_data_field(
             inject_architect_boundary_sentence(rendered),
             [("specialist report", report[:6000])],
@@ -324,11 +341,15 @@ def build_architect_synthesis_prompt(
             report_section = f"{ARCHITECT_REPORT_BOUNDARY_SENTENCE}\n\n{report_section}"
 
         # CT-12.3c: the specialist report is delegated sub-task output (untrusted).
-        rendered = _ct_neutralise(resolve_prompt(
-            "architect_synthesis",
-            _ARCHITECT_SYNTHESIS_FALLBACK,
-            investigate_option=investigate_option,
-            question=_apply_ceiling(question, ARCHITECT_QUESTION_CEILING_CHARS, "question"),  # HS-4-PB-TRUNC
-            report=report_section,
-        ))
+        rendered = _ct_neutralise(
+            resolve_prompt(
+                "architect_synthesis",
+                _ARCHITECT_SYNTHESIS_FALLBACK,
+                investigate_option=investigate_option,
+                question=_apply_ceiling(
+                    question, ARCHITECT_QUESTION_CEILING_CHARS, "question"
+                ),  # HS-4-PB-TRUNC
+                report=report_section,
+            )
+        )
         return inject_architect_boundary_sentence(rendered)
