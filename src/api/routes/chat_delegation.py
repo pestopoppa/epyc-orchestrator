@@ -93,8 +93,6 @@ if TYPE_CHECKING:
 _VALID_DELEGATE_ROLES = _valid_delegate_roles()
 
 
-@closes_lanes
-
 def _delegation_synth_min_tokens() -> int:
     value = _env_int("ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS", 1024)
     return value if value >= 256 else 1024
@@ -109,7 +107,7 @@ def _coder_reasoning_override(cap: int) -> dict | None:
     return {"enable_thinking": True, "reasoning_budget_tokens": min(value, cap // 2)}
 
 
-
+@closes_lanes
 def _run_architect_decision(
     prompt_text: str,
     question: str,
