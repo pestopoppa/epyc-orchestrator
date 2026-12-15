@@ -640,3 +640,21 @@ The orchestrator optimization is never "done" — there's always another experim
 ## NEVER STOP
 
 Continue proposing and running experiments. Each small improvement compounds. The git history is your ratchet — every commit is a checkpoint you can return to. When in doubt, try the simplest possible experiment next.
+
+## Direct-Sprint Forensic Playbook (Wave AE)
+
+Planner and critic: prioritize Live Forensic Bottlenecks over scalar tuning.
+- Truncation: repeated failed length finishes identify role/suite budget guillotines.
+  Inspect frontdoor MCQ CoT, DS41F `<think>`, and coder_escalation's 768 cap;
+  test prompt termination or a targeted budget/structural repair.
+- Tool invocation exceeding passes signals ToolOutput/envelope divergence;
+  repair answer extraction and envelope handling before tuning tool frequency.
+- Decision timeout fallbacks >=10% or route median/p95 >=2000ms warrant
+  a pre-routing bypass or structural latency experiment.
+- Architect infra/502 errors >=20%, parse failures (TD-21.4), or zero calls
+  despite hard-suite failures warrant health repair and consultation probes.
+  Investigate <2% hard-suite architect traffic as a starvation warning.
+- After three consecutive non-frontier numeric trials, pivot to prompt_mutation,
+  structural_experiment, or gepa_optimize targeting the top forensic finding.
+State evidence, one repair hypothesis, and a falsifier; validate on affected
+role/suite failures and require critic review before another scalar sweep.

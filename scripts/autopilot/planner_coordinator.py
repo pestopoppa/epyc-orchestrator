@@ -91,6 +91,7 @@ DETERMINISTIC_GUARD_PREFIX = "planner deterministic guard:"
 # with genuinely observational, non-mutating, non-looping action types.
 OBSERVATIONAL_ACTIONS: frozenset[str] = frozenset()
 _CRITIQUE_CONTEXT_HEADINGS = (
+    "## Live Forensic Bottlenecks (Wave AE)",
     "### Evidence Power and Sequential Candidate Status",
     "### System Health",
     "### Action Availability",
@@ -612,6 +613,7 @@ def plan_with_providers(
     trial_id: int | None = None,
     vidya_kvq_context: dict[str, Any] | None = None,
     belief_context: ReadyBeliefs,
+    recent_trials: Any = None,
 ) -> PlannerDecision:
     """Draft a canonical planner action with optional secondary critique.
 
@@ -630,6 +632,17 @@ def plan_with_providers(
         prompt += "\n\n" + rejection_guard.format_multitier_rejections_for_planner(
             action_feedback_state, code_epoch=rejection_guard.current_code_epoch()
         )
+    try:
+        from sprint_forensics import format_forensic_digest
+
+        if recent_trials is None and trial_id is not None:
+            from experiment_journal import ExperimentJournal
+
+            recent_trials = [vars(entry) for entry in ExperimentJournal(create=False).recent(20)]
+        if digest := format_forensic_digest(recent_trials or []):
+            prompt += "\n\n" + digest
+    except Exception:
+        log.debug("forensic digest unavailable", exc_info=True)
     settings, spend_breaker_active = _apply_planner_spend_breaker(settings, planner_state)
     session_update = None
     allowed_actions = (
