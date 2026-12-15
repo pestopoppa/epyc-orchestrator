@@ -936,7 +936,9 @@ def _backend_infra_sentinel(raw_output: str) -> str | None:
 
 
 PLAN_NARRATION_NUDGE = (
-    "No code block found. Emit one ```python block now that performs the next step."
+    "No code block found. Do NOT emit ```bash or comment-only blocks. "
+    "Emit one executable ```python block using peek()/grep()/CALL(...) "
+    "to perform the next step, or FINAL(answer) to submit the answer."
 )
 
 SYNTAX_LOOP_HINT = (
@@ -2476,6 +2478,8 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
                 code = "\n".join(final_lines)
 
     # Capture exploration baseline for tool-call diffing in session log
+    _tool_baseline = int(getattr(deps.repl, "_tool_invocations", 0))
+    _exploration_calls_baseline = int(getattr(deps.repl, "_exploration_calls", 0))
     _exploration_baseline = 0
     try:
         if deps.repl is not None:
@@ -2631,16 +2635,19 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
     # and no FINAL().  Typical case: model generated a class/function definition
     # that runs silently.  Without feedback the model repeats indefinitely.
     if not result.is_final and not result.error and not result.output:
-        deferred_mode = bool(getattr(deps.repl, "_deferred_tool_results", False))
         tool_invocations = int(getattr(deps.repl, "_tool_invocations", 0))
         exploration_calls = int(getattr(deps.repl, "_exploration_calls", 0))
-        tool_calls_observed = max(tool_invocations, exploration_calls)
+        tool_calls_observed = max(
+            0, tool_invocations - _tool_baseline,
+            exploration_calls - _exploration_calls_baseline,
+        )
         log.info("Silent execution detected (turn %d), nudging model", state.turns)
-        if deferred_mode and tool_calls_observed > 0:
+        if tool_calls_observed > 0:
             nudge = (
-                f"Your code called {tool_calls_observed} tool(s) but produced no output and did not call FINAL(). "
-                "In deferred mode, tool results stay in variables unless you print them. "
-                "Use print() to record key findings, then call FINAL() with the answer."
+                f"Your code called {tool_calls_observed} tool/helper function(s) and "
+                "saved or discarded the returned data without printing it. "
+                "Call print(...) to inspect the returned data before calling FINAL(...) "
+                "with the answer."
             )
         else:
             nudge = (

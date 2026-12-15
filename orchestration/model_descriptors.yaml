@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-11T15:54:43Z'
+compiled_at: '2026-12-15T14:50:01Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: cbbcf5ec
-    sha256: 2ce9f58ef325ec49c6857809422f176c47f830802023cf8810d82f3187cfc0bf
+    repo_commit: d261d896
+    sha256: 755f73cfb845187afc592e6a2e33fad75d7ffff7d85e0340a01457bc76f8b214
   research:
-    path: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-    repo_commit: 16e5ba57b
-    sha256: d0d1c4904397fd4a2e92097c7dd216efe00823d520442263f25cab5bb26e4055
+    path: origin/main:orchestration/model_registry.yaml
+    repo_commit: 49c69b8d8
+    sha256: 6a25b76b6399d75eb545e4133bf8fcfc17ef0d87f0d43c782c449ed856c03bad
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
@@ -18,14 +18,14 @@ known_global_gaps:
 - Research registry and bench-artifact enrichment is provenance-recorded but not yet field-promoted.
 - Source registry comments remain the measurement witness; do not reformat them in place.
 models:
-- model_id: deepseek-v4.1-flash-1017-mxfp4
-  display_name: DeepSeek-V4.1-Flash-1017-MXFP4
-  family: deepseek-v4.1-flash-1017-mxfp4
+- model_id: deepseek-v4.1-flash-1214-ad-mxfp4
+  display_name: DeepSeek-V4.1-Flash-1214-AD-MXFP4
+  family: deepseek-v4.1-flash-1214-ad-mxfp4
   arch: deepseek41
   params_b: null
   active_b: null
-  quant: MXFP4
-  mem_gb: 467.16
+  quant: AD-MXFP4
+  mem_gb: 403.3
   ctx_max: 1048576
   ctx_model_max: null
   modalities:
@@ -59,16 +59,16 @@ models:
   acceleration:
     spec_type: baseline
     draft_compat: []
-    enable_thinking: false
+    enable_thinking: true
     thinking_control:
-      mode: toggle_off
+      mode: toggle_on
       source: chat_template_kwargs.enable_thinking
     kv:
       k: q8_0
       v: q8_0
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
     numa_policy: single_96t
     mlock: true
     ports:
@@ -227,7 +227,7 @@ models:
       v: null
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
     numa_policy: server_default
     mlock: false
     ports:
@@ -374,7 +374,7 @@ models:
     lookup: false
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
     numa_policy: single_96t
     mlock: false
     ports:
@@ -484,7 +484,7 @@ models:
     corpus_retrieval: false
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
     numa_policy: server_default
     mlock: true
     ports:

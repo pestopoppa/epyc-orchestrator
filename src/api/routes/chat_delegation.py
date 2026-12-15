@@ -880,17 +880,25 @@ def _run_specialist_loop(
             primitives._early_stop_check = _repl_early_stop(_final_re, _call_re)
             llm_started = time.perf_counter()
             try:
-                scope = (
-                    thinking_controls_scope(
-                        enable_thinking=True,
-                        reasoning_budget_tokens=min(1536, specialist_turn_cap // 2),
-                    )
-                    if delegate_to == "coder_escalation"
+                scope = nullcontext()
+                if (
+                    delegate_to == "coder_escalation"
                     and _is_coding
                     and specialist_turn_cap >= 2048
                     and not current_thinking_controls()
-                    else nullcontext()
-                )
+                ):
+                    if os.environ.get("ORCHESTRATOR_CODER_DELEGATION_THINKING") == "1":
+                        scope = thinking_controls_scope(
+                            enable_thinking=True,
+                            reasoning_budget_tokens=min(1536, specialist_turn_cap // 2),
+                        )
+                    elif len(brief.strip()) >= 200:
+                        scope = thinking_controls_scope(enable_thinking=False)
+                    else:
+                        scope = thinking_controls_scope(
+                            enable_thinking=True,
+                            reasoning_budget_tokens=min(768, specialist_turn_cap // 4),
+                        )
                 with scope:
                     code = primitives.llm_call(
                         deleg_prompt,
@@ -1008,14 +1016,21 @@ def _run_specialist_loop(
             # text but omitted FINAL(). For delegation we need a report, not
             # necessarily an executed terminal value. Accept it directly to
             # avoid repeated 30s generation loops that only attempt FINAL().
-            # Exception: don't rescue code containing input() — it's a
-            # competitive programming solution that needs to be rewritten
-            # using CALL("run_python_code", ...) before it can work.
             _has_blocked_input = "input()" in code and "CALL(" not in code
+            non_comment_lines = [
+                ln for ln in code.split("\n") if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if _has_blocked_input and _is_coding and len(non_comment_lines) >= 6:
+                try:
+                    ast.parse(code)
+                except SyntaxError:
+                    pass
+                else:
+                    if _has_solution_code(raw_deleg_output) and (
+                        "sys.stdin" in code or "def " in code or "if __name__" in code
+                    ):
+                        _has_blocked_input = False
             if "FINAL(" not in code and not _has_blocked_input:
-                non_comment_lines = [
-                    ln for ln in code.split("\n") if ln.strip() and not ln.strip().startswith("#")
-                ]
                 if len(non_comment_lines) >= 6 or len(code.strip()) >= 400:
                     report = raw_deleg_output.strip() or code.strip()
                     if report:
@@ -1757,6 +1772,14 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         stats["cap_reached"] = True
         if not stats.get("break_reason"):
             stats["break_reason"] = "forced_synthesis"
+        if (
+            stats.get("break_reason") in {"role_repetition", "max_loops", "specialist_timeout"}
+            and _is_coding_task(question)
+            and full_reports
+            and _has_solution_code(full_reports[-1])
+            and not _specialist_output_incomplete(full_reports[-1], specialist_infer_meta)
+        ):
+            return full_reports[-1], stats
         if time.perf_counter() >= delegation_deadline_s or (
             cfg.skip_synthesis_on_timeout
             and stats.get("break_reason") == "specialist_timeout"

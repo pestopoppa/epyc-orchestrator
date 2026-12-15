@@ -1065,10 +1065,21 @@ class REPLEnvironment(
 
     def _exec_cell(self, code: str, *, render_final_expr: bool) -> str:
         """Execute *code* in ``self._globals``; optionally render a trailing expression value."""
-        if not render_final_expr:
+        tree = ast.parse(code, mode="exec")
+        tail = tree.body[-1] if tree.body else None
+        render_helper = (
+            not render_final_expr
+            and isinstance(tail, ast.Expr)
+            and isinstance(tail.value, ast.Call)
+            and isinstance(tail.value.func, ast.Name)
+            and tail.value.func.id in {
+                "CALL", "TOOL", "peek", "grep", "list_dir", "find_files", "file_info",
+                "web_search", "web_fetch", "recall", "run_shell",
+            }
+        )
+        if not render_final_expr and not render_helper:
             exec(harden_exception_handlers(code), self._globals)
             return ""
-        tree = ast.parse(code, mode="exec")
         tree = ast.fix_missing_locations(_HandlerHardener().visit(tree))
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             prefix_body = tree.body[:-1]
@@ -1082,8 +1093,12 @@ class REPLEnvironment(
             if expr_val is not None:
                 from src.repl_environment.redaction import redact_if_enabled
 
-                expr_repr = redact_if_enabled(repr(expr_val))
-                bounded_expr, _ = bound_egress_channel("final_expr_repr", expr_repr)
+                expr_repr = (
+                    str(expr_val) if render_helper and isinstance(expr_val, str) else repr(expr_val)
+                )
+                expr_repr = redact_if_enabled(expr_repr)
+                channel = "stdout" if render_helper else "final_expr_repr"
+                bounded_expr, _ = bound_egress_channel(channel, expr_repr)
                 return bounded_expr
             return ""
         exec(compile(tree, "<string>", "exec"), self._globals)

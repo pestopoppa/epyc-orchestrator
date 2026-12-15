@@ -181,7 +181,8 @@ def test_plan_narration_flag_on_nudges_instead_of_final(monkeypatch):
     out, err, is_final, artifacts = run()
     assert (out, err, is_final) == ("", None, False)
     assert artifacts == {"_nudge": PLAN_NARRATION_NUDGE}
-    assert PLAN_NARRATION_NUDGE == "No code block found. Emit one ```python block now that performs the next step."
+    assert "executable ```python block" in PLAN_NARRATION_NUDGE
+    assert "Do NOT emit ```bash or comment-only blocks" in PLAN_NARRATION_NUDGE
 
 
 def test_plan_narration_flag_on_still_rescues_real_prose_answer(monkeypatch):

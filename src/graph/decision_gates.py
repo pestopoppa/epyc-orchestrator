@@ -652,7 +652,13 @@ def decide_after_turn(
             state.consecutive_failures += 1
             state.consecutive_nudges = 0
             if allow_nudge_escalation and escalate_to is not None:
+                # Repeated no-progress turns exhaust retries for roles that opt in.
+                state.consecutive_failures = max(
+                    state.consecutive_failures, getattr(ctx.deps.config, "max_retries", 2)
+                )
                 error_cat = classify_error(nudge)
+                if error_cat in ctx.deps.config.no_escalate_categories:
+                    error_cat = ErrorCategory.LOGIC
                 if should_escalate(ctx, error_cat, escalate_to):
                     state.escalation_count += 1
                     state.consecutive_failures = 0

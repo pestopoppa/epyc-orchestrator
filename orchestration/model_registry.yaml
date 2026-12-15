@@ -2,9 +2,8 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# noncanonical master input at /mnt/raid0/llm/tmp/wt-s3-eir-ref/orchestration/model_registry.yaml
-# canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-s3-thermal-orch/orchestration/stack_topology.yaml
+# master registry materialized from research origin/main:orchestration/model_registry.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/wt-wave-ag3-H0vjoI/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -13,8 +12,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-11T15:52:34+00:00
-# Cache key:   2829f692fb1a1865...
+# Compiled at: 2026-12-15T14:49:59+00:00
+# Cache key:   93547a32a19d0243...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -179,8 +178,8 @@ runtime_defaults:
       - http://127.0.0.1:8090
       env:
         HIP_VISIBLE_DEVICES: '-1'
-      numactl: --cpunodebind=0 --membind=0
-      cpus: 16-23
+      numactl: --cpunodebind=0,1 --membind=0,1
+      cpus: 0-47
       server_url: http://127.0.0.1:8090
       use_server: true
       pooling: cls
@@ -1170,6 +1169,12 @@ deprecated_models:
   reason: Operator-approved 2026-11-09 disk reclaim (NIB2-65 safe set). Catalogue-only candidate, no live role bound; roles.qwen3_4b_thinking_2507_local_q8 and roles.thinking_qwen3_4b_thinking_2507 deprecated
     in the same change.
   deleted: 2026-11-09
+- model: DeepSeek-V4.1-Flash-1017-MXFP4 (9 shards)
+  path_was: /mnt/raid0/llm/models/antirez/deepseek-v4.1-flash-gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts-00001-of-00009.gguf
+  size_gb: 467.16
+  reason: Superseded by DeepSeek-V4.1-Flash-1214-AD-MXFP4 (10 shards, 403.30 GB) + Uncensored LoRA (439 MiB) live on :8074 via dual-schema v13.1.1@a9333421a (14.43 t/s, 404.4 GiB RSS). Deleted on operator
+    directive 2026-12-15 together with unused unsloth 8.2 GiB copy (~476 GiB reclaimed).
+  deleted: 2026-12-15
 observations:
   slot_admission_alignment_2026_02_20:
     title: 'Slot/admission alignment: eliminated 50% KV cache waste across all backends'
@@ -1584,6 +1589,23 @@ runtime_quirks:
         bug, multi-step reasoning collapses without fix). If reasoning quality regresses on a future kernel, audit ring-linear.cpp for accidental ggml_group_norm reintroduction.
       discovered: 2026-04-30
 kernel_audits:
+- audit_date: 2026-12-13
+  branch: production-consolidated-v13.1
+  tip_sha: b50185a54
+  base_sha: 940a961bf
+  summary: 'ACTIVE PRODUCTION PIN (b11518), promoted 2026-12-13, -DGGML_IQK_FLASH_ATTENTION=ON -DLLAMA_LLGUIDANCE=ON. Operator cutover executed live: /mnt/raid0/llm/kernels/production/cpu -> builds/cpu-20261213-b50185a54-v13.1/bin;
+    production/gpu -> builds/gpu-20261213-b50185a54-v13.1/bin; /mnt/raid0/llm/llama.cpp -> production-consolidated-v13.1@b50185a54. Supersedes v13@940a961bf (b11517).
+
+    '
+- audit_date: 2026-12-12
+  branch: production-consolidated-v13
+  tip_sha: 940a961bf
+  base_sha: fdfabc802
+  summary: 'PRIOR PRODUCTION PIN (b11517; superseded by v13.1). Operator cutover executed live: /mnt/raid0/llm/kernels/production/{cpu,gpu} -> *-20261212-940a961bf-v13/bin. GPU-0 :8070 Qwen4-35B-A3B-Q4_K_M
+    --no-kv-unified -ctk q8_0 -ctv q8_0 LLAMA_PLE_PINNED=1 1M ctx (S1 v13.1@b50185a54: --kv-unified -ctv q4_0 hits set_input_qsa dense fallback); CPU :8074 DS41F 48T cool Nodes 2+3 (48-95); :8000/:8090/:9000/:9002
+    on Node 0/1 (0-47).
+
+    '
 - audit_date: 2026-04-30
   branch: production-consolidated-v5
   tip_sha: 23bcd6aaf
@@ -2639,7 +2661,7 @@ champion_kernel_profiles:
             recommended_topology: mi210_shared_hip0
             gpu_bus: '0000:43:00.0'
             shared_with_port: 8070
-            orchestrator_commit: 45ea2f08
+            orchestrator_commit: b3da44c4
             env:
               HIP_VISIBLE_DEVICES: '0'
               LLAMA_QWEN35_EULER_LOOP: 14:18:2:block:0.0:overwrite
@@ -2707,7 +2729,7 @@ champion_kernel_profiles:
             recommended_topology: mi210_shared_hip0
             gpu_bus: '0000:43:00.0'
             shared_with_port: 8070
-            orchestrator_commit: 45ea2f08
+            orchestrator_commit: b3da44c4
             env:
               HIP_VISIBLE_DEVICES: '0'
               LLAMA_QWEN35_EULER_LOOP: 12:16:2:block:0.0:overwrite
@@ -7554,11 +7576,43 @@ server_mode:
       recipe_id: frontdoor-qwen4-q8-mtp-v12-mi210-0
       surface: gpu-serving
       env: {}
-      kernel_target: production-consolidated-v12 fdfabc802 / b11498
+      kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     throughput: null
     previous_model: Qwen3.5-35B-A3B-UD-Q4_K_M.gguf
     device: ROCm0
     gpu_device: 0
+    thermal_safe_profiles:
+      post_v13_gpu0_qwen4:
+        status: promoted_v13_production
+        kernel_pin: production-consolidated-v13.1@b50185a54 / b11518
+        n_ctx: 1048576
+        note: Operator-approved post-v13 lineup keeps Qwen4-35B-A3B on ROCm0 :8070 (frontdoor / worker / try-cheap-first). S0+S1 controlled A/B at v13.1@b50185a54 - --kv-unified -ctv q4_0 triggers set_input_qsa
+          non-incremental multi-seq copy + dense fallback (-25%..-77% vs v12); --no-kv-unified -ctk q8_0 -ctv q8_0 eliminates the dense fallback, Q4_K_M np8=561.76 t/s (beats v12 554.98 with 2.7 GiB less
+          VRAM), np1 MTP=215.84 t/s, tighter symmetric q8_0/q8_0 KV KLD. Always --no-kv-unified; keep LLAMA_PLE_PINNED=1.
+        requires_v13_promoted_binary: true
+        model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+        worker_aliases_shared:
+        - worker
+        - worker_explore
+        - worker_general
+        - worker_math
+        - worker_summarize
+        - toolrunner
+        device: ROCm0
+        port: 8070
+        env:
+          HIP_VISIBLE_DEVICES: '0'
+          LLAMA_PLE_PINNED: '1'
+        kv_quant:
+          k: q8_0
+          v: q8_0
+        kv_unified: false
+        v12_fallback_kv_flag: --no-kv-unified
+        args: -ngl 99 -fa on -np 4 -c 1048576 --no-kv-unified -ctk q8_0 -ctv q8_0 --no-mmap --jinja --fit off
+        receipts:
+        - data/2026-12-12/Q4W40-GROUPED-MOE-MI210.json
+        - data/2026-12-12/QSA-1M-NIAH-CERT-MI210.json
+        draft: /mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf
     ngl: all
     chat_template:
       served_template_sha256: fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f
@@ -7568,9 +7622,9 @@ server_mode:
       upstream_ref: /mnt/raid0/llm/models/Qwen/Qwen4-35B-A3B-meta/tokenizer-compat/chat_template.jinja
       upstream_template_kind: local upstream compatibility snapshot
     runtime_requirements:
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       ld_library_path:
-      - /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       - /opt/rocm/lib
     device_draft: ROCm0
     draft_model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
@@ -7701,14 +7755,14 @@ server_mode:
       recipe_id: worker-vision-vl30b-v12-mi210-1
       surface: gpu-serving
       env: {}
-      kernel_target: production-consolidated-v12 fdfabc802 / b11498
+      kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     throughput: 95.16
     gpu_device: 1
     ngl: all
     runtime_requirements:
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       ld_library_path:
-      - /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       - /opt/rocm/lib
   architect_critic:
     no_mmap: true
@@ -7789,7 +7843,7 @@ server_mode:
         LLAMA_KV_HEAD_MAJOR: '1'
         GGML_HIP_I8PC: '1'
       measured_on_kernel: 32a68f07a / build 10944 (production-consolidated-v11)
-      kernel_target: production-consolidated-v12 fdfabc802 / b11498
+      kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     numa_instances: 1
     numa_ports:
     - 8083
@@ -7798,9 +7852,9 @@ server_mode:
     gpu_device: 1
     device_draft: ROCm1
     runtime_requirements:
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       ld_library_path:
-      - /mnt/raid0/llm/kernels/builds/gpu-20261210-fdfabc802-v12/bin
+      - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       - /opt/rocm/lib
     draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
   architect_general:
@@ -7824,10 +7878,6 @@ server_mode:
         v: q8_0
       kv_kib_per_token_f16: 85.0
       kv_geometry_source: 'GGUF header: 40 layers * 1 KV head * ((512+64) K + 512 V) * 2 / 1024; conservative uncompressed upper bound'
-    # Wave O.1 (2026-12-15): DS41F thinking ON by default. deepseek-v41-flash-epyc-v1.jinja
-    # accepts reasoning_effort low|high|max|int 1-100 and HTTP-400s on "medium" -- never emit it.
-    # Thinking is bounded by reasoning_budget_tokens (architect default cap 1024,
-    # repl_thinking_budget.DEFAULT_ARCHITECT_THINKING_CAP) below max_tokens (chat default 4096).
     chat_template_kwargs:
       preserve_thinking: true
       enable_thinking: true
@@ -7845,7 +7895,7 @@ server_mode:
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
     model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
-    memory_gb: 403.30
+    memory_gb: 403.3
     tier: hot
     acceleration:
       type: baseline
@@ -7859,7 +7909,7 @@ server_mode:
         LLAMA_DSV41_SPARSE: '1'
         HIP_VISIBLE_DEVICES: '-1'
         OMP_NUM_THREADS: '32'
-      kernel_target: production-consolidated-v12 fdfabc802 / b11498
+      kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     numa_instances: 1
     numa_ports:
     - 8074
@@ -7871,9 +7921,9 @@ server_mode:
     ngl: 0
     chat_template_file: /mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v1.jinja
     runtime_requirements:
-      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
       ld_library_path:
-      - /mnt/raid0/llm/kernels/builds/cpu-20261210-fdfabc802-v12/bin
+      - /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
     thermal_safe_profiles:
       rocm1_dynamic_moe_cache:
         status: staged_not_wired
@@ -7903,6 +7953,58 @@ server_mode:
           commits:
           - 420ddb30e
           - c06078ecb
+      cpu_40t_cool_disjoint_nodes23:
+        status: promoted_v13_production
+        kernel_pin: production-consolidated-v13.1@b50185a54 / b11518
+        note: v13 operator-approved production placement for :8074 (name kept for schema stability; shape is now 48T). DS41F 468B MXFP4 gets 100% clean cool Nodes 2+3 (48-95), ZERO core overlap with Node
+          0/1 services (see node01_light_services). v12 primary above (CPU_32T_COOL_DISJOINT, 32T) is the fallback; when ROCm1 GPU_Q2_LANE (64-71) is active use that instead.
+        model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
+        env:
+          HIP_VISIBLE_DEVICES: '-1'
+          LLAMA_DSV41_SPARSE: '1'
+          OMP_NUM_THREADS: '48'
+        numactl: --cpunodebind=2,3 --interleave=2,3
+        cpus: 48-95
+        cpu_shape: CPU_48T_COOL_NODES23
+        threads: 48
+        args: -fa on -ctk q8_0 -ctv q8_0 --no-kv-unified --no-mmap -np 2 -c 131072 -b 2048 -ub 2048 --jinja --cache-ram 32768 --ctx-checkpoints 32
+        chat_template_file: /mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v1.jinja
+        operator_stated_tps: 15
+        gpu1_concurrent_shape:
+          cpu_shape: CPU_32T_COOL_DISJOINT
+          cpus: 48-63,80-95
+          threads: 32
+          omp_num_threads: '32'
+          reason: excludes ROCm1 GPU_Q2_LANE 64-71
+        lora_adapter: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf
+        lora_flag: --lora /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf
+        lora_scaled_example: --lora-scaled /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf:0.8
+        lora_sha256: ad8274802a3d9c53035052f592e4b0101f30164a79540c6a43bc9bf69158a4f6
+        lora_kernel_note: production-consolidated-v13.1@b50185a54 (b11518) LIVE (operator cutover executed 2026-12-13)
+      node01_light_services:
+        status: promoted_v13_production
+        kernel_pin: production-consolidated-v13.1@b50185a54 / b11518
+        note: Operator-approved v13 placement. Light/passive bursty services live on Node 0/1 (cores 0-47, light bursty RAM only), disjoint from the architect_general server which takes ALL of cool Nodes
+          2+3 (48-95, 48T). Replaces the prior cool_node3_services (72-79) placement.
+        env:
+          HIP_VISIBLE_DEVICES: '-1'
+        cpus: 0-47
+        services:
+          orchestrator_api: :8000
+          bge_large_embedder: :8090 (2T)
+          whisper: :9000
+          tts: :9002
+        service_env:
+          whisper:
+            OMP_WAIT_POLICY: passive
+          tts:
+            OMP_WAIT_POLICY: passive
+        overlap_check: 0-47 is disjoint from 48-95 (CPU_48T_COOL_NODES23) and from the v12 fallback CPU_32T_COOL_DISJOINT (48-63,80-95); zero shared cores.
+      exl3_x0b_operator_ruling:
+        status: ruling_note
+        note: EXL3-X0b on Qwen3.8-27B. Operator ruling is to defer the quant switch until Qwen4-27B releases. No change to the architect_critic Q8 config.
+        receipts:
+        - data/2026-12-12/EXL3-27B-W5-Q8HEAD-AND-Q38FN-CTX-MI210.json
   ingest_long_context:
     url: http://localhost:8083
     port: 8083
@@ -8202,7 +8304,7 @@ roles:
       ctx_max: 1048576
       split_count: 10
       use_chat_api: true
-      size_gb: 403.30
+      size_gb: 403.3
       hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
       hf_revision: main
       sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
@@ -8946,7 +9048,7 @@ roles:
       ctx_max: 1048576
       split_count: 10
       use_chat_api: true
-      size_gb: 403.30
+      size_gb: 403.3
       hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
       hf_revision: main
       sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
