@@ -125,6 +125,7 @@ def test_computation_final_answer_and_error_feedback(primitives, repl):
 def test_partial_mcq_does_not_stop_verification(primitives, repl):
     def previous(text):
         return False
+
     primitives._early_stop_check = previous
 
     def generate(*args, **kwargs):
@@ -273,7 +274,7 @@ def test_decision_override_preserves_thinking_headroom(primitives, repl, monkeyp
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", setting)
     primitives.llm_call.return_value = "D|42"
     assert decide(primitives)[0] == "D|42"
-    assert primitives.llm_call.call_args.kwargs["n_tokens"] == max(3072, int(setting))
+    assert primitives.llm_call.call_args.kwargs["n_tokens"] == max(1536, int(setting))
 
 
 def test_deadline_rechecked_between_computation_turns(primitives, repl, clock):

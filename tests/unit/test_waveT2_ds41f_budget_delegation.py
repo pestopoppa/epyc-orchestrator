@@ -53,7 +53,7 @@ def test_effort_env_override(monkeypatch, setting, expected):
 def test_phase_budget_headroom(synthesis, effort, cap, max_tokens):
     controls = _architect_thinking_controls("architect_general", max_tokens, synthesis=synthesis)
     assert controls == {
-        "enable_thinking": True,
+        "enable_thinking": False,
         "reasoning_effort": effort,
         "reasoning_budget_tokens": min(cap, max(256, max_tokens // 2)),
     }
@@ -143,7 +143,7 @@ def test_delegation_selects_synthesis_controls(primitives, monkeypatch, forced):
     )
     assert "42" in answer
     assert [controls["reasoning_effort"] for controls in seen] == [20, 25]
-    assert all(controls["enable_thinking"] is True for controls in seen)
+    assert all(controls["enable_thinking"] is False for controls in seen)
     assert seen[0]["reasoning_budget_tokens"] <= 640
     assert seen[1]["reasoning_budget_tokens"] <= 768
     assert rtb.current_thinking_controls() == {}

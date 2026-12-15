@@ -139,7 +139,15 @@ def _run_architect_decision(
         if isinstance(deadline, (int, float)) and time.perf_counter() >= deadline:
             return None, _aturn, arch_repl._tool_invocations, "timeout"
         n_tok = max(
-            3072 if architect_role in DS41F_ROLES else 1024,
+            (
+                3072
+                if _architect_thinking_controls(architect_role, 3072, synthesis=synthesis).get(
+                    "enable_thinking"
+                )
+                else 1536
+            )
+            if architect_role in DS41F_ROLES
+            else 1024,
             (
                 _architect_decision_token_budget(architect_role)
                 if _aturn == 0
@@ -197,13 +205,26 @@ def _run_architect_decision(
                 arch_repl._tool_invocations,
                 _classify_failure_reason(RuntimeError(stripped)),
             )
-        # Extract TOON decision from anywhere in the response.
-        arch_response = _extract_toon_decision(stripped)
+        # With Python, accept only a strict decision line outside the code.
+        # Never mistake a directive in a string/comment for the computed answer.
+        fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", stripped, re.DOTALL)
+        if fence:
+            trailing = re.sub(r"```.*?```", "", stripped[fence.end() :], flags=re.DOTALL)
+            arch_response = next(
+                (
+                    line.strip()
+                    for line in trailing.splitlines()
+                    if re.match(r"^[DI]\|", line.strip())
+                    and _parse_architect_decision(line.strip(), strict=True) is not None
+                ),
+                None,
+            )
+        else:
+            arch_response = _extract_toon_decision(stripped)
         if arch_response:
             break
         # Valid Python fences must reach execution before JSON/prose rescue.
         code = ""
-        fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", stripped, re.DOTALL)
         if fence:
             candidate = extract_code_from_response(f"```python\n{fence.group(1)}```")
             try:
@@ -1696,7 +1717,14 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         try:
             n_tokens = max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens)
             if architect_role in DS41F_ROLES:
-                n_tokens = max(3072, n_tokens)
+                n_tokens = max(
+                    3072
+                    if _architect_thinking_controls(architect_role, 3072, synthesis=True).get(
+                        "enable_thinking"
+                    )
+                    else 1536,
+                    n_tokens,
+                )
             with thinking_controls_scope(
                 **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
             ):

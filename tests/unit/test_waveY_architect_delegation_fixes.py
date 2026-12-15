@@ -45,7 +45,7 @@ def test_decision_floor_and_coding_cap(monkeypatch):
     primitives = MagicMock()
     primitives.llm_call.return_value = "D|42"
     delegation._run_architect_decision("Compute", "6 * 7", primitives, "architect_general", None)
-    assert primitives.llm_call.call_args.kwargs["n_tokens"] == 3072
+    assert primitives.llm_call.call_args.kwargs["n_tokens"] == 1536
     assert (
         _delegation_specialist_turn_token_cap(
             "repl", "Write a Python function", "", "coder_escalation"

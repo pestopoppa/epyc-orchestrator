@@ -25,9 +25,10 @@ def _architect_thinking_controls(
     role: str, max_tokens: int, *, synthesis: bool = False
 ) -> dict[str, object]:
     """DS41F phase defaults, with request-local caller controls taking precedence."""
-    if role != "architect_general":
+    from src.backends.repl_thinking_budget import DS41F_ROLES, current_thinking_controls
+
+    if role not in DS41F_ROLES:
         return {}
-    from src.backends.repl_thinking_budget import current_thinking_controls
 
     effort_env = (
         "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_EFFORT"
@@ -44,7 +45,10 @@ def _architect_thinking_controls(
         DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else DS41F_INVESTIGATION_BUDGET_TOKENS
     )
     controls = {
-        "enable_thinking": True,
+        "enable_thinking": os.environ.get("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
         "reasoning_effort": max(1, min(100, _env_int(effort_env, effort_default))),
         "reasoning_budget_tokens": min(
             max(256, _env_int(budget_env, budget_default)), max(256, max_tokens // 2)

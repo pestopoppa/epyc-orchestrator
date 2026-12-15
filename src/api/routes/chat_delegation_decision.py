@@ -181,7 +181,13 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
     if not text:
         if strict or response.strip():
             return None
-        return {"mode": "direct", "answer": "", "brief": "", "delegate_to": "", "delegate_mode": "react"}
+        return {
+            "mode": "direct",
+            "answer": "",
+            "brief": "",
+            "delegate_to": "",
+            "delegate_mode": "react",
+        }
 
     # ── Strip leading prose/thinking before D|/I| ──
     # Models sometimes emit reasoning or <think> tags before the protocol prefix.
@@ -411,8 +417,8 @@ def resolve_architect_decision(
        byte-identical to the pre-TD-21.4 behaviour.
     2. On a miss: ONE constrained extraction turn via
        ``parse_with_repair`` against ``_decision_repair_schema()``, on the
-       SAME ``architect_role`` (no new server/role dependency; already on the
-       ``/completion`` lane per the audit). A schema-invalid role or mode
+       live ``frontdoor`` backend when registered, otherwise ``architect_role``.
+       A schema-invalid role or mode
        cannot come back from this turn: json-schema ``enum`` -- not a Python
        clamp -- is what makes an unrecognized value impossible to receive as
        "repaired".
@@ -438,7 +444,13 @@ def resolve_architect_decision(
         return strict
 
     schema = _decision_repair_schema()
-    complete = primitives_completer(primitives, architect_role, n_tokens=512)
+    backends = getattr(primitives, "_backends", None)
+    repair_role = (
+        "frontdoor"
+        if isinstance(backends, dict) and backends.get("frontdoor") is not None
+        else architect_role
+    )
+    complete = primitives_completer(primitives, repair_role, n_tokens=512)
     with thinking_controls_scope(enable_thinking=False):
         result = parse_with_repair(
             response,
