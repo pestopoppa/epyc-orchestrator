@@ -407,3 +407,18 @@ def test_cli_bad_json(tmp_path, capsys):
     p.write_text("{not json", encoding="utf-8")
     assert jvg.main([str(p)]) == 2
     assert jvg.main([str(tmp_path / "missing.json")]) == 2
+
+
+def test_per_criterion_confidence_deferral_gate():
+    from scripts.benchmark.ev16_rubric_judge_validity import evaluate_confidence_deferral
+
+    result = evaluate_confidence_deferral({
+        "bad": [(0.1, True), (0.9, False)],
+        "good": [(0.9, True), (0.1, False)],
+        "unknown": [(0.9, True)],
+    })
+    assert result["bad"]["auroc"] == 0
+    assert result["bad"]["decision"] == "BLOCK"
+    assert result["good"]["auroc"] == 1
+    assert result["good"]["decision"] == "PASS"
+    assert result["unknown"]["decision"] == "BLOCK"

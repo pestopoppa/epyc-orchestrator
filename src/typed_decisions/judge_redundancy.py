@@ -767,6 +767,7 @@ def _run_typed_case(primitives: Any, case: RubricCase, role: str) -> dict[str, A
         "values": [None] * len(case.criteria),
         "overall": None,
         "confidence": None,
+        "criterion_confidences": [None] * len(case.criteria),
         "failures": [],
         "error": None,
         "prompt_sha256": None,
@@ -797,6 +798,10 @@ def _run_typed_case(primitives: Any, case: RubricCase, role: str) -> dict[str, A
             float(decisions[question_id].confidence)
             for question_id in criterion_ids
             if question_id in decisions
+        ]
+        record["criterion_confidences"] = [
+            float(decisions[qid].confidence) if qid in decisions else None
+            for qid in criterion_ids
         ]
         record["confidence"] = sum(confidences) / len(confidences) if confidences else None
         record["failures"] = [
@@ -1143,6 +1148,91 @@ def _agreement(
     }
 
 
+def confidence_auroc(scores: Sequence[float], correct: Sequence[bool]) -> float | None:
+    """Exact pairwise ROC-AUC with half credit for ties."""
+    if len(scores) != len(correct):
+        raise ValueError("scores and correctness must have equal length")
+    positive = [s for s, c in zip(scores, correct, strict=True) if c]
+    negative = [s for s, c in zip(scores, correct, strict=True) if not c]
+    if not positive or not negative:
+        return None
+    return sum((p > n) + 0.5 * (p == n) for p in positive for n in negative) / (
+        len(positive) * len(negative)
+    )
+
+
+def quadratic_weighted_kappa(first: Sequence[float], second: Sequence[float]) -> float | None:
+    """QWK for matched ordinal ratings; undefined with zero expected disagreement."""
+    if len(first) != len(second):
+        raise ValueError("ratings must have equal length")
+    if not first:
+        return None
+    observed = sum((a - b) ** 2 for a, b in zip(first, second, strict=True)) / len(first)
+    expected = sum((a - b) ** 2 for a in first for b in second) / len(first) ** 2
+    return 1 - observed / expected if expected else None
+
+
+def cascade_diagnostics(
+    cases: Sequence[RubricCase],
+    typed_records: Mapping[str, Mapping[str, Any]],
+    llm_records: Mapping[str, Mapping[str, Any]],
+    *,
+    confidence_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Analyze matched, resolved pairs; the threshold is descriptive, not authorization."""
+    import math
+
+    pairs: list[tuple[str, float, bool, bool, bool]] = []
+    for case in cases:
+        typed = typed_records[case.case_id]
+        for criterion, label, first, second, score in zip(
+            case.criteria, case.expected, _values_for("typed", case, typed),
+            _values_for("llm", case, llm_records[case.case_id]),
+            typed.get("criterion_confidences", []),
+        ):
+            if (type(first) is bool and type(second) is bool and
+                isinstance(score, (int, float)) and not isinstance(score, bool) and
+                math.isfinite(score) and 0 <= score <= 1):
+                pairs.append((criterion, float(score), first, second, label))
+    kept = [p for p in pairs if p[1] >= confidence_threshold]
+    deferred = [p for p in pairs if p[1] < confidence_threshold]
+
+    def slice_stats(rows: list[tuple[str, float, bool, bool, bool]]) -> dict[str, Any]:
+        n = len(rows)
+        return {"count": n,
+                "first_accuracy": sum(p[2] == p[4] for p in rows) / n if n else None,
+                "fallback_accuracy": sum(p[3] == p[4] for p in rows) / n if n else None,
+                "agreement": sum(p[2] == p[3] for p in rows) / n if n else None}
+
+    errors = [p for p in kept if p[2] != p[4]]
+    repeat = sum(p[3] == p[2] for p in errors) / len(errors) if errors else None
+    baseline = sum(p[3] != p[4] for p in pairs) / len(pairs) if pairs else None
+    criteria = {}
+    for name in sorted({p[0] for p in pairs}):
+        rows = [p for p in pairs if p[0] == name]
+        auc = confidence_auroc([p[1] for p in rows], [p[2] == p[4] for p in rows])
+        criteria[name] = {"count": len(rows), "auroc": auc,
+                          "confidence_deferral_allowed": auc is not None and auc >= 0.65}
+    first = [int(p[2]) for p in pairs]
+    second = [int(p[3]) for p in pairs]
+    labels = [int(p[4]) for p in pairs]
+    return {
+        "confidence_threshold": confidence_threshold, "matched_pairs": len(pairs),
+        "kept": slice_stats(kept), "deferred": slice_stats(deferred),
+        "kept_fraction": len(kept) / len(pairs) if pairs else None,
+        "cascade_minus_fallback_accuracy": (
+            sum((p[2] == p[4]) - (p[3] == p[4]) for p in kept) / len(pairs)
+            if pairs else None),
+        "confident_error_count": len(errors), "confident_error_repeat_rate": repeat,
+        "fallback_baseline_error_rate": baseline,
+        "correlated_error_warning": repeat > baseline if repeat is not None else None,
+        "per_criterion": criteria,
+        "qwk": {"judge_judge": quadratic_weighted_kappa(first, second),
+                "first_label": quadratic_weighted_kappa(first, labels),
+                "fallback_label": quadratic_weighted_kappa(second, labels)},
+    }
+
+
 # ── Run ───────────────────────────────────────────────────────────────────
 
 
@@ -1249,6 +1339,7 @@ def run_judge_redundancy(
         "results": {
             "readers": {"typed": typed_summary, "llm": llm_summary},
             "agreement": agreement,
+            "cascade_diagnostics": cascade_diagnostics(cases, typed_records, llm_records),
             "blind_prior": prior,
             "cases": rows,
         },
@@ -1353,6 +1444,7 @@ def _case_rows(
                         else None
                     ),
                     "confidence": typed["confidence"],
+                    "criterion_confidences": typed.get("criterion_confidences"),
                     "wall_ms": typed["wall_ms"],
                     "tokens": typed["tokens"],
                     "error": typed["error"],

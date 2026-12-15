@@ -1314,6 +1314,28 @@ def run_validity_sweep(
     )
 
 
+def evaluate_confidence_deferral(
+    observations: Mapping[str, Sequence[tuple[float, bool]]],
+) -> dict[str, dict[str, Any]]:
+    """Authorize deferral separately per criterion; missing classes fail closed."""
+    import math
+
+    from src.typed_decisions.judge_redundancy import confidence_auroc
+
+    result = {}
+    for criterion, rows in observations.items():
+        valid = all(
+            isinstance(score, (int, float)) and not isinstance(score, bool)
+            and math.isfinite(score) and 0 <= score <= 1 and type(correct) is bool
+            for score, correct in rows
+        )
+        auc = confidence_auroc([r[0] for r in rows], [r[1] for r in rows]) if valid else None
+        allowed = auc is not None and auc >= 0.65
+        result[criterion] = {"auroc": auc, "count": len(rows),
+                             "allowed": allowed, "decision": "PASS" if allowed else "BLOCK"}
+    return result
+
+
 def _normalize_roles(judge_roles: Sequence[str] | str | None) -> tuple[str, ...]:
     if judge_roles is None:
         raw = os.environ.get("AUTOPILOT_RUBRIC_JUDGE_ROLES", "").strip()

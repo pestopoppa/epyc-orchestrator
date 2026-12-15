@@ -704,3 +704,32 @@ class TestConstrainedReaderB:
                 "case_id": case.case_id,
                 "schema_sha256": hashlib.sha256(encoded.encode()).hexdigest(),
             }
+
+
+def test_cascade_correlated_errors_k1_and_qwk():
+    from src.typed_decisions.judge_redundancy import RubricCase, cascade_diagnostics
+
+    labels = [False, True, False, True]
+    first = [True, False, False, True]
+    fallback = [True, False, True, True]
+    scores = [0.9, 0.9, 0.9, 0.1]
+    cases = [RubricCase(str(i), "f", "answer", ("criterion",), (label,), ("basis",))
+             for i, label in enumerate(labels)]
+    typed = {str(i): {"values": [first[i]], "criterion_confidences": [scores[i]]}
+             for i in range(4)}
+    llm = {str(i): {"verdicts": [fallback[i]]} for i in range(4)}
+    result = cascade_diagnostics(cases, typed, llm)
+    assert result["kept"]["count"] == 3
+    assert result["deferred"]["count"] == 1
+    assert result["cascade_minus_fallback_accuracy"] == pytest.approx(0.25)
+    assert result["confident_error_repeat_rate"] == 1
+    assert result["fallback_baseline_error_rate"] == 0.75
+    assert result["correlated_error_warning"] is True
+    assert result["qwk"]["judge_judge"] > result["qwk"]["first_label"]
+
+
+def test_confidence_auroc_ties_and_undefined():
+    from src.typed_decisions.judge_redundancy import confidence_auroc
+
+    assert confidence_auroc([0.5, 0.5], [True, False]) == 0.5
+    assert confidence_auroc([0.5], [True]) is None
