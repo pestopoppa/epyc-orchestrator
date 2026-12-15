@@ -662,3 +662,59 @@
   bind_status: context
   bind_identifiers:
   - dual_half_concurrency
+
+- slug: corvus-file-registry
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Corvus file registry
+  description: Evaluate synchronized live-file context and tune the file cap after stack changes.
+  insight: Evaluate synchronized live-file context and tune the file cap after stack changes.
+  evidence_trial_ids: []
+  source_handoff: wave-ai-1
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [corvus_file_registry, corvus.max_files]
+
+- slug: interwhen-verify-monitor
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Interwhen verify monitor
+  description: Evaluate deterministic verification and tune intervention limits against quality and cost.
+  insight: Evaluate deterministic verification and tune intervention limits against quality and cost.
+  evidence_trial_ids: []
+  source_handoff: wave-ai-1
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [interwhen_verify_monitor, verify_monitor.max_interventions]
+
+- slug: pandora-voi-routing
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Pandora voi routing
+  description: Evaluate routing inspection and re-tune the VoI cost gate against held-out quality.
+  insight: Evaluate routing inspection and re-tune the VoI cost gate against held-out quality.
+  evidence_trial_ids: []
+  source_handoff: wave-ai-1
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [pandora_voi_routing, pandora_voi.cost_g]
+
+- slug: delegation-budget-distill
+  tranche: green
+  species: numeric_swarm
+  entry_type: pattern
+  title: Delegation budget distill
+  description: Re-tune coder reasoning and architect synthesis budgets after stack changes; gate savings on quality.
+  insight: Re-tune coder reasoning and architect synthesis budgets after stack changes; gate savings on quality.
+  evidence_trial_ids: []
+  source_handoff: wave-ai-1
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [delegation.coder_reasoning_budget, delegation.architect_synthesis_min_tokens]

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -50,6 +51,7 @@ DEFAULT_MODEL_REGISTRY_PATH = ORCH_ROOT / "orchestration" / "model_registry.yaml
 
 # Parameters that can be hot-swapped via POST /config (feature flags)
 HOT_SWAP_FEATURES = {
+    "corvus_file_registry", "interwhen_verify_monitor", "pandora_voi_routing",
     # autopilot_bsv2_accept_gate / autopilot_bsv2_accept_rigor are deliberately ABSENT: pinned observe-only
     # (AP-BSV2-RIGOR-PIN, species/structural_lab.py PINNED_OBSERVE_ONLY_FLAGS); the operator sets them at a window boundary.
     "memrl", "tools", "scripts", "streaming", "openai_compat", "repl",
@@ -219,6 +221,13 @@ ENV_PARAMS["delegation"] = {
     "review_token_multiplier": "ORCHESTRATOR_DELEGATION_REVIEW_TOKEN_MULTIPLIER",
     "review_near_band_width": "ORCHESTRATOR_DELEGATION_REVIEW_NEAR_BAND_WIDTH",
 }
+
+# Wave AI-1 env-backed tuning surfaces.
+ENV_PARAMS.setdefault("pandora_voi", {})["cost_g"] = "ORCHESTRATOR_PANDORA_VOI_COST_G"
+ENV_PARAMS.setdefault("corvus", {})["max_files"] = "ORCHESTRATOR_CORVUS_MAX_FILES"
+ENV_PARAMS.setdefault("verify_monitor", {})["max_interventions"] = "ORCHESTRATOR_VERIFY_MONITOR_MAX_INTERVENTIONS"
+ENV_PARAMS.setdefault("delegation", {})["coder_reasoning_budget"] = "ORCHESTRATOR_DELEGATION_CODER_REASONING_BUDGET"
+ENV_PARAMS.setdefault("delegation", {})["architect_synthesis_min_tokens"] = "ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS"
 
 _REVIEW_PLANE_SECTION = "delegation"
 _AXA3_POLICY_SECTION = "placement_policy"
@@ -911,9 +920,31 @@ def normalize_knob_params(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+WAVE_AI_KNOB_SPECS = {
+    "pandora_voi.cost_g": ReviewPlaneKnob("cost_g", "float", 0.025, 0.005, 0.2, section="pandora_voi"),
+    "corvus.max_files": ReviewPlaneKnob("max_files", "int", 12, 4, 32, section="corvus"),
+    "verify_monitor.max_interventions": ReviewPlaneKnob("max_interventions", "int", 2, 1, 6, section="verify_monitor"),
+    "delegation.coder_reasoning_budget": ReviewPlaneKnob("coder_reasoning_budget", "int", 768, 0, 2048, section="delegation"),
+    "delegation.architect_synthesis_min_tokens": ReviewPlaneKnob("architect_synthesis_min_tokens", "int", 1024, 256, 2048, section="delegation"),
+}
+
+
 def validate_knob_params(params: dict[str, Any]) -> str | None:
     """Bounds-check knobs across all guarded families (bare or dotted)."""
     errors: list[str] = []
+    for key, spec in WAVE_AI_KNOB_SPECS.items():
+        if key not in params:
+            continue
+        value = params[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (spec.kind == "int" and int(value) != value)
+        ):
+            errors.append(f"{key}: invalid {spec.kind} value {value!r}")
+        elif err := spec.validate(value):
+            errors.append(f"{key}: {err}")
     for family in KNOB_FAMILIES:
         err = _validate_knob_family(family, params)
         if err:
@@ -3319,10 +3350,13 @@ def apply_params(
     results: dict[str, Any] = {"classified": classified, "status": "ok"}
     errors: list[str] = []
 
-    if review_plane_error or axa3_policy_error or ap3_role_restart_error:
+    knob_error = validate_knob_params(params)
+    if knob_error or review_plane_error or axa3_policy_error or ap3_role_restart_error:
         # Reject out-of-bounds knobs before touching the live surface: an invalid
         # control-plane value must never trigger an API reload.
         error_payload = []
+        if knob_error:
+            error_payload.append(knob_error)
         if review_plane_error:
             error_payload.append(f"review_plane: {review_plane_error}")
         if axa3_policy_error:

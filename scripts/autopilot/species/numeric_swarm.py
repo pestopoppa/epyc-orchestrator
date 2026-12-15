@@ -32,6 +32,11 @@ class ParamSpec:
 # ── Parameter surfaces ───────────────────────────────────────────
 
 SURFACES: dict[str, list[ParamSpec]] = {
+    "pandora_voi.cost_g": [ParamSpec("pandora_voi.cost_g", 0.005, 0.2, "float")],  # Default 0.025
+    "corvus.max_files": [ParamSpec("corvus.max_files", 4, 32, "int")],  # Default 12
+    "verify_monitor.max_interventions": [ParamSpec("verify_monitor.max_interventions", 1, 6, "int")],  # Default 2
+    "delegation.coder_reasoning_budget": [ParamSpec("delegation.coder_reasoning_budget", 0, 2048, "int")],  # Default 768
+    "delegation.architect_synthesis_min_tokens": [ParamSpec("delegation.architect_synthesis_min_tokens", 256, 2048, "int")],  # Default 1024
     "memrl_retrieval": [
         ParamSpec("memrl_retrieval.q_weight", 0.3, 0.95),
         ParamSpec("memrl_retrieval.min_similarity", 0.1, 0.6),
@@ -192,6 +197,10 @@ SURFACES: dict[str, list[ParamSpec]] = {
         ParamSpec("role_restart.architect_ngram_mod_n_match", 1, 1024, "int"),
     ],
 }
+
+# Public alias preserves existing surface consumers.
+PARAM_SPACES = SURFACES
+
 
 
 # New study namespace: old studies used unconstrained selection and may contain
