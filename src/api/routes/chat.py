@@ -1250,7 +1250,14 @@ async def _handle_chat(
 
         # 8a: Delegated mode (architect → specialist)
         # _execute_delegated checks delegation_allowed internally and returns None if not allowed
-        if execution_mode == "delegated":
+        # Natural mode selection returns direct/repl; preserve caller mode and task scope.
+        if execution_mode == "delegated" or (
+            str(initial_role) == "architect_general"
+            and forced_mode is None
+            and request.real_mode
+            and request.task_root is None
+            and request.edit_mode == task_root_mod.EDIT_MODE_NONE
+        ):
             result = await asyncio.to_thread(
                 _execute_delegated,
                 request,

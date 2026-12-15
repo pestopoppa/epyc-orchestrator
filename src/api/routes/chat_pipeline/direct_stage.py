@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from contextlib import nullcontext
 
 from src.api.models import ChatRequest, ChatResponse
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
@@ -28,6 +29,12 @@ from src.api.routes.chat_pipeline.telemetry import (
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
 from src.api.structured_logging import task_extra
 from src.llm_primitives import LLMPrimitives
+from src.backends.repl_thinking_budget import (
+    DS41F_ROLES,
+    ds41f_reasoning_effort,
+    split_orphan_think,
+    thinking_controls_scope,
+)
 
 from src.api.routes.chat_pipeline.stages import _quality_escalate
 
@@ -117,6 +124,7 @@ def _execute_direct_with_budget(
     # model states the correct answer then second-guesses into a wrong one.
     is_mcq = bool(_MCQ_RE.search(request.prompt))
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
+    is_ds41f = str(initial_role) in DS41F_ROLES
 
     if is_mcq:
         default_tokens = _MCQ_MAX_TOKENS
@@ -124,14 +132,16 @@ def _execute_direct_with_budget(
         default_tokens = _CODE_MAX_TOKENS
     else:
         default_tokens = 2048
+    if is_ds41f:
+        # DS41F spends this same completion budget on reasoning and the answer.
+        default_tokens = max(default_tokens, 2048 if is_mcq else 4096)
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
     if is_code_task and not is_mcq:
         direct_prompt = (
             "Respond with ONLY valid Python code. No explanations, no markdown formatting. "
-            "Start directly with imports or function definitions.\n\n"
-            + direct_prompt
+            "Start directly with imports or function definitions.\n\n" + direct_prompt
         )
 
     # F2: registry-selected agent file ahead of the task (flag default off -> no-op)
@@ -165,6 +175,28 @@ def _execute_direct_with_budget(
     stop_seqs = ["\n\n\n", QWEN_STOP, "</answer>"]
     if request.stop_sequences:
         stop_seqs = list(dict.fromkeys(stop_seqs + request.stop_sequences))
+    if is_ds41f:
+        stop_seqs = [stop for stop in stop_seqs if stop != "\n\n\n"]
+
+    def direct_call(n_tokens: int) -> str:
+        controls = (
+            thinking_controls_scope(
+                enable_thinking=True, reasoning_effort=ds41f_reasoning_effort(None)
+            )
+            if is_ds41f
+            else nullcontext()
+        )
+        with controls:
+            output = primitives.llm_call(
+                direct_prompt,
+                role=str(initial_role),
+                n_tokens=n_tokens,
+                skip_suffix=True,
+                stop_sequences=stop_seqs,
+                json_schema=request.output_schema,
+                n_probs=request.n_probs,
+            )
+        return split_orphan_think(output)[1] if is_ds41f else output
 
     cascade_result = None
     try:
@@ -182,10 +214,7 @@ def _execute_direct_with_budget(
         ):
             import inspect
 
-            from src.backends.repl_thinking_budget import (
-                budget_scope,
-                thinking_controls_scope,
-            )
+            from src.backends.repl_thinking_budget import budget_scope
 
             parameters = inspect.signature(primitives.llm_call).parameters
             accepts_kwargs = any(
@@ -211,30 +240,23 @@ def _execute_direct_with_budget(
                         kwargs[key] = value
                 # Wave O.1: the controls ride a flag-independent ContextVar to the wire, so a
                 # narrower llm_call signature (or repl_thinking_budget=0) no longer drops them.
-                with thinking_controls_scope(
-                    enable_thinking=enable_thinking,
-                    reasoning_effort=reasoning_effort,
-                    reasoning_budget_tokens=reasoning_budget_tokens,
-                ), budget_scope(reasoning_budget_tokens):
+                with (
+                    thinking_controls_scope(
+                        enable_thinking=enable_thinking,
+                        reasoning_effort=reasoning_effort,
+                        reasoning_budget_tokens=reasoning_budget_tokens,
+                    ),
+                    budget_scope(reasoning_budget_tokens),
+                ):
                     return primitives.llm_call(prompt, **kwargs)
 
             cascade_result = run_tier2_first_consultation(cascade_call, direct_prompt)
             answer = cascade_result.answer
             if cascade_result.resolved_by == "architect_general":
-                from src.backends.repl_thinking_budget import split_orphan_think
-
                 # Wave O.1: never surface DS41F's leaked "reasoning</think>" prefix.
                 answer = split_orphan_think(answer)[1]
         else:
-            answer = primitives.llm_call(
-                direct_prompt,
-                role=str(initial_role),
-                n_tokens=default_tokens,
-                skip_suffix=True,
-                stop_sequences=stop_seqs,
-                json_schema=request.output_schema,
-                n_probs=request.n_probs,
-            )
+            answer = direct_call(default_tokens)
         answer = answer.strip()
     except Exception as e:
         err_text = str(e).lower()
@@ -277,17 +299,9 @@ def _execute_direct_with_budget(
         try:
             retry_tokens = _cap_direct_tokens(
                 request,
-                _MCQ_MAX_TOKENS if is_mcq else 4096,
+                (2048 if is_mcq else 4096) if is_ds41f else (_MCQ_MAX_TOKENS if is_mcq else 4096),
             )
-            answer = primitives.llm_call(
-                direct_prompt,
-                role=str(initial_role),
-                n_tokens=retry_tokens,
-                skip_suffix=True,
-                stop_sequences=stop_seqs,
-                json_schema=request.output_schema,
-                n_probs=request.n_probs,
-            )
+            answer = direct_call(retry_tokens)
             answer = answer.strip()
         except Exception as e2:
             answer = f"[ERROR: Direct LLM call failed after retry: {e2}]"

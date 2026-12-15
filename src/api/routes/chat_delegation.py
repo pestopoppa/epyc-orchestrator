@@ -16,7 +16,7 @@ import logging
 import os
 import re
 
-from src.backends.repl_thinking_budget import thinking_controls_scope
+from src.backends.repl_thinking_budget import DS41F_ROLES, thinking_controls_scope
 from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
 import time
 from dataclasses import dataclass, field
@@ -154,7 +154,7 @@ def _run_architect_decision(
         if isinstance(deadline, (int, float)) and time.perf_counter() >= deadline:
             return None, _aturn, arch_repl._tool_invocations, "timeout"
         n_tok = max(
-            1024,
+            1536 if architect_role in DS41F_ROLES else 1024,
             (
                 _architect_decision_token_budget(architect_role)
                 if _aturn == 0
@@ -200,6 +200,9 @@ def _run_architect_decision(
         # Strip <think>...</think> tags (reasoning models), including
         # incomplete trailing blocks so mid-thought I|/D| aren't parsed.
         stripped = _strip_think(raw).strip()
+        if architect_role in DS41F_ROLES:
+            # Raw-output fallbacks below must never reintroduce DS41F reasoning.
+            raw = stripped
         # llm_call may return "[ERROR: ...]" strings instead of raising.
         # Treat these as Phase-A failures so break_reason is populated.
         if stripped.startswith("[ERROR:"):
@@ -1623,6 +1626,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
         try:
             n_tokens = max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens)
+            if architect_role in DS41F_ROLES:
+                n_tokens = max(1536, n_tokens)
             with thinking_controls_scope(
                 **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
             ):
@@ -1632,7 +1637,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     skip_suffix=True,
                     n_tokens=n_tokens,
                 )
-            return answer.strip(), stats
+            return _strip_think(answer).strip(), stats
         except Exception as exc:
             log.debug("Forced synthesis failed, returning last report: %s", exc)
             # Last resort: return the latest specialist report

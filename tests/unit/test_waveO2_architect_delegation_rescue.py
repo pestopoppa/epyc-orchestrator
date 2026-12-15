@@ -273,7 +273,7 @@ def test_decision_override_preserves_thinking_headroom(primitives, repl, monkeyp
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", setting)
     primitives.llm_call.return_value = "D|42"
     assert decide(primitives)[0] == "D|42"
-    assert primitives.llm_call.call_args.kwargs["n_tokens"] == max(1024, int(setting))
+    assert primitives.llm_call.call_args.kwargs["n_tokens"] == max(1536, int(setting))
 
 
 def test_deadline_rechecked_between_computation_turns(primitives, repl, clock):
