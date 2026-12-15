@@ -161,6 +161,8 @@ def _read_eval_secrets_fresh() -> dict[str, str]:
     if not isinstance(data, dict):
         return {}
     return {str(k).strip().lower(): str(v) for k, v in data.items() if v}
+
+
 ORCHESTRATOR_URL = "http://localhost:8000"
 EVAL_T1_SPEC_N = 100
 EVAL_T2_SPEC_N = 500
@@ -1741,7 +1743,40 @@ def _routing_strategy_details(resp: Mapping[str, Any]) -> dict[str, Any]:
         meta = resp.get("routing_meta")
         if isinstance(meta, Mapping):
             val = meta.get("routing_strategy") or meta.get("strategy")
-    return {"routing_strategy": str(val)} if val else {}
+    details = {"routing_strategy": str(val)} if val else {}
+    meta = resp.get("routing_meta")
+    meta = meta if isinstance(meta, Mapping) else {}
+    skills = resp.get("skills_retrieved")
+    if skills is None and isinstance(resp.get("skill_ids"), (list, tuple)):
+        skills = len(resp["skill_ids"])
+    for key, value in (
+        ("skills_retrieved", skills),
+        (
+            "verify_monitor_interventions",
+            resp.get("verify_monitor_interventions", meta.get("verify_monitor_interventions")),
+        ),
+        (
+            "corvus_tokens_saved_est",
+            resp.get("corvus_tokens_saved_est", meta.get("corvus_tokens_saved_est")),
+        ),
+    ):
+        if value is not None:
+            try:
+                details[key] = max(0, int(value))
+            except (TypeError, ValueError, OverflowError):
+                pass
+    decision = resp.get("pandora_voi_decision")
+    if decision is None:
+        decision = meta.get("pandora_voi_decision")
+    if isinstance(decision, bool):
+        details["pandora_voi_decision"] = decision
+    elif isinstance(decision, Mapping):
+        details["pandora_voi_decision"] = {
+            str(k)[:64]: v[:256] if isinstance(v, str) else v
+            for k, v in list(decision.items())[:16]
+            if isinstance(k, str) and isinstance(v, (str, bool, int, float, type(None)))
+        }
+    return details
 
 
 def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
@@ -1772,6 +1807,17 @@ def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
         item["route"] = r.route_used
     if getattr(r, "details", None):
         item["details"] = dict(r.details)
+        telemetry_keys = (
+            "skills_retrieved",
+            "pandora_voi_decision",
+            "verify_monitor_interventions",
+            "corvus_tokens_saved_est",
+        )
+        telemetry = _routing_strategy_details(r.details)
+        for key in telemetry_keys:
+            item["details"].pop(key, None)
+            if key in telemetry:
+                item["details"][key] = telemetry[key]
         # AP-ALFWORLD-SUITE: a row that declares its R4 status (bsv2_accept_rigor.STATUSES) carries it on the row so
         # the rigor gate's status split reads it; rows that declare none are unchanged (absent = completed).
         _rigor_status = r.details.get("rigor_status")
@@ -6506,8 +6552,12 @@ class EvalTower:
             log.info(
                 "Tool sentinels [observe-only]: passed=%d/%d pass_rate=%.4f "
                 "tool_invoked=%d/%d tool_use_rate=%.4f",
-                sentinel_passed, sentinel_n, tool_sentinel_summary["pass_rate"],
-                sentinel_invoked, sentinel_n, tool_sentinel_summary["tool_use_rate"],
+                sentinel_passed,
+                sentinel_n,
+                tool_sentinel_summary["pass_rate"],
+                sentinel_invoked,
+                sentinel_n,
+                tool_sentinel_summary["tool_use_rate"],
             )
         if not results:
             sidecar_status = _question_sidecar_status(results)
