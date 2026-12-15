@@ -183,7 +183,7 @@ def test_end_to_end_mock(tmp_path, capsys):
                     "--db-dir", str(db), "--teacher", "mock"]) == 0
     res = json.loads(capsys.readouterr().out)
     assert res["accepted"] >= 1 and res["db_rows"] >= 1
-    assert set(res) == {"distilled", "accepted", "rejected_ceremony_or_privacy", "db_rows"}
+    assert {"distilled", "accepted", "rejected_ceremony_or_privacy", "db_rows"} <= set(res)
     assert stat.S_IMODE(db.stat().st_mode) == 0o700
     from orchestration.repl_memory.skill_bank import SkillBank, skill_embedding_text
 
@@ -212,3 +212,65 @@ def test_live_bank_refused(tmp_path):
 
     with pytest.raises(ValueError):
         hh.distill_trajectories([], DEFAULT_SKILLBANK_PATH, "mock")
+
+
+def _recs(n):
+    return [{"source_id": f"s{i}", "harness": "claude", "outcome": "success",
+             "sanitized_turns": [{"role": "user", "text": "fix bug " + "x" * 5000}]} for i in range(n)]
+
+
+def test_batching_resume_and_compaction(tmp_path):
+    db = tmp_path / "db"
+    r1 = hh.distill_trajectories(_recs(7), db, "mock", batch_size=3, max_trajectories=4, concurrency=3)
+    assert r1["batches"] == 2 and r1["skipped_resumed"] == 0
+    assert stat.S_IMODE(db.stat().st_mode) == 0o700
+    assert len(json.loads((db / "distilled_sources.json").read_text())) == 4
+    r2 = hh.distill_trajectories(_recs(7), db, "mock", batch_size=3, concurrency=3)
+    assert r2["skipped_resumed"] == 4 and r2["batches"] == 1
+    assert len(json.loads((db / "distilled_sources.json").read_text())) == 7
+    assert len(json.dumps(hh._to_pipeline_trajectory(_recs(1)[0])["steps"])) <= 3200
+
+
+def test_concurrency_uses_threads(tmp_path):
+    import threading
+    from orchestration.repl_memory.distillation.teachers import MockTeacher
+
+    class T(MockTeacher):
+        seen = set()
+
+        async def distill(self, prompt, max_tokens=4096):
+            T.seen.add(threading.get_ident())
+            import asyncio
+            await asyncio.sleep(0.05)
+            return await super().distill(prompt, max_tokens)
+
+    t = T(["```json\n" + hh._MOCK_RESPONSE + "\n```"] * 20, "mock-teacher")
+    hh.distill_trajectories(_recs(6), tmp_path / "db", teacher=t, batch_size=6, concurrency=3)
+    assert len(T.seen) > 1
+
+
+def test_inspect_and_promote(tmp_path, capsys):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    hh.distill_trajectories(_recs(2), src, "mock")
+    assert hh.main(["inspect", "--db-dir", str(src)]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert set(info) == {"db_rows", "by_type", "sample_titles"} and info["db_rows"] >= 1
+    first = hh.promote(src, dst)
+    assert first["promoted"] >= 1 and first["backup_dir"] is None
+    second = hh.promote(src, dst)
+    assert second["backup_dir"] and (tmp_path / "dst" / "skills.db").exists()
+    assert not list(dst.glob("*.promote.tmp"))
+
+
+def test_promote_rejects_contaminated(tmp_path):
+    import sqlite3
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    hh.distill_trajectories(_recs(1), src, "mock")
+    con = sqlite3.connect(src / "skills.db")
+    con.execute("UPDATE skills SET principle = ?", ("run serialized" + "_push first",))
+    con.commit()
+    con.close()
+    with pytest.raises(ValueError):
+        hh.promote(src, dst)
+    assert not (dst / "skills.db").exists()

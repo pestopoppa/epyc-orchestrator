@@ -14,8 +14,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 
@@ -110,12 +116,14 @@ def require_loopback(url: str) -> str:
     return url
 
 
-def make_teacher(name: str, local_url: str = "http://127.0.0.1:8070", mock_responses=None):
+def make_teacher(
+    name: str, local_url: str = "http://127.0.0.1:8070", mock_responses=None, timeout: int = 45
+):
     """Build a local or mock teacher. Cloud teachers (claude/codex) are refused."""
     from orchestration.repl_memory.distillation.teachers import LocalLlamaTeacher, MockTeacher
 
     if name == "local":
-        return LocalLlamaTeacher(base_url=require_loopback(local_url), model_id="local-llama")
+        return LocalLlamaTeacher(base_url=require_loopback(local_url), model_id="local-llama", timeout=timeout)
     if name == "mock":
         return MockTeacher(responses=mock_responses, model_id="mock-teacher")
     raise ValueError(f"teacher {name!r} refused: only 'local' or 'mock' are permitted")
@@ -363,7 +371,11 @@ class _HashEmbedder:
         return vec / norm if norm else vec
 
 
-def _to_pipeline_trajectory(rec: dict) -> dict | None:
+_MAX_SUMMARY_CHARS = 3000
+_DONE_FILE = "distilled_sources.json"
+
+
+def _to_pipeline_trajectory(rec: dict, max_chars: int = _MAX_SUMMARY_CHARS) -> dict | None:
     turns = []
     for t in rec.get("sanitized_turns", []):
         clean = scrub_text(str(t.get("text", "")))
@@ -371,14 +383,55 @@ def _to_pipeline_trajectory(rec: dict) -> dict | None:
             return None
         turns.append(f"{t.get('role')}: {clean}")
     objective = next((x[6:] for x in turns if x.startswith("user: ")), "")[:500]
+    steps: list[str] = []
+    budget = max_chars - len(objective)
+    for line in turns[:40]:
+        if budget <= 0:
+            break
+        line = line[: min(300, budget)]
+        steps.append(line)
+        budget -= len(line)
     return {
         "task_id": rec["source_id"],
         "task_type": "harness_" + str(rec.get("harness", "unknown")),
         "objective": objective,
         "routing_decision": rec.get("harness", "unknown"),
         "outcome": rec.get("outcome", "success"),
-        "steps": turns[:40],
+        "steps": steps,
     }
+
+
+class _Locked:
+    """Serialize every method call on a wrapped non-thread-safe object."""
+
+    def __init__(self, obj: Any, lock: threading.Lock):
+        self._obj, self._lock = obj, lock
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._obj, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            with self._lock:
+                return attr(*a, **kw)
+
+        return call
+
+
+def _load_done(db_dir: Path) -> set[str]:
+    try:
+        data = json.loads((db_dir / _DONE_FILE).read_text())
+        return {str(x) for x in data} if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _save_done(db_dir: Path, done: set[str]) -> None:
+    tmp = db_dir / (_DONE_FILE + ".tmp")
+    tmp.write_text(json.dumps(sorted(done)))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, db_dir / _DONE_FILE)
 
 
 _MOCK_RESPONSE = json.dumps([{
@@ -397,49 +450,211 @@ def distill_trajectories(
     teacher_name: str = "mock",
     local_url: str = "http://127.0.0.1:8070",
     teacher: Any = None,
+    *,
+    batch_size: int = 5,
+    max_trajectories: int | None = None,
+    concurrency: int = 4,
+    per_call_timeout: float = 45.0,
 ) -> dict:
-    """Distill harvested trajectories into a staged SkillBank under ``db_dir``."""
+    """Incrementally distill trajectories into a staged SkillBank under ``db_dir``.
+
+    Each batch runs up to ``concurrency`` teacher calls in parallel (bank and
+    embedder access serialized), then flushes the bank and the resume ledger.
+    """
     from orchestration.repl_memory.distillation.pipeline import DistillationPipeline
     from orchestration.repl_memory.skill_bank import DEFAULT_SKILLBANK_PATH, SkillBank
 
-    if teacher is None:
-        teacher = make_teacher(
-            teacher_name, local_url, [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(trajectories) + 3)
-        )
     db_dir = Path(db_dir).expanduser()
     if db_dir.resolve() == Path(DEFAULT_SKILLBANK_PATH).resolve():
         raise ValueError("refusing to write into the live SkillBank directory")
+    if teacher_name == "local" and teacher is None:
+        require_loopback(local_url)
     _private_dir(db_dir)
-    items = [t for t in (_to_pipeline_trajectory(r) for r in trajectories) if t]
-    counts = {"rejected": 0}
+    batch_size, concurrency = max(1, batch_size), max(1, concurrency)
+    done = _load_done(db_dir)
+    pending = [r for r in trajectories if str(r.get("source_id")) not in done]
+    skipped = len(trajectories) - len(pending)
+    if max_trajectories is not None:
+        pending = pending[: max(0, max_trajectories)]
 
-    def gate(skill) -> bool:
-        ok = skill_allowed(skill)
-        counts["rejected"] += 0 if ok else 1
-        return ok
+    shared_teacher = teacher
+    local = threading.local()
+    made: list[Any] = []
 
-    embedder = _HashEmbedder() if getattr(teacher, "model_id", "") == "mock-teacher" else None
-    if embedder is None:
+    def get_teacher():
+        if shared_teacher is not None:
+            return shared_teacher
+        if not hasattr(local, "t"):
+            local.t = make_teacher(
+                teacher_name, local_url, [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
+                timeout=int(per_call_timeout),
+            )
+            made.append(local.t)
+        return local.t
+
+    probe = get_teacher()
+    is_mock = getattr(probe, "model_id", "") == "mock-teacher"
+    if is_mock:
+        embedder = _HashEmbedder()
+    else:
         from orchestration.repl_memory.embedder import EmbeddingConfig, TaskEmbedder
 
         embedder = TaskEmbedder(EmbeddingConfig(truncate_dim=_EMBED_DIM, use_fallback=False))
+    lock = threading.Lock()
+    counts = {"rejected": 0, "proposed": 0, "stored": 0, "batches": 0}
+
+    def gate(skill) -> bool:
+        ok = skill_allowed(skill)
+        if not ok:
+            with lock:
+                counts["rejected"] += 1
+        return ok
+
     bank = SkillBank(db_path=db_dir / "skills.db", faiss_path=db_dir, embedding_dim=_EMBED_DIM)
+    bank._conn.close()  # reopen shareable across worker threads (all access is locked)
+    bank._conn = sqlite3.connect(str(bank.db_path), check_same_thread=False)
+    bank._conn.row_factory = sqlite3.Row
+    locked_bank = _Locked(bank, lock)
+    locked_embedder = _Locked(embedder, lock)
+
+    def work(rec: dict) -> tuple[str, Any]:
+        traj = _to_pipeline_trajectory(rec)
+        if traj is None:
+            return str(rec.get("source_id")), None
+        pipe = DistillationPipeline(
+            get_teacher(), locked_bank, embedder=locked_embedder, admission_prefilter=gate
+        )
+        try:
+            return str(rec["source_id"]), asyncio.run(pipe.run([traj]))
+        except Exception:
+            return str(rec["source_id"]), None
+
     try:
-        pipe = DistillationPipeline(teacher, bank, embedder=embedder, admission_prefilter=gate)
-        report = asyncio.run(pipe.run(items))
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for i in range(0, len(pending), batch_size):
+                batch = pending[i : i + batch_size]
+                for sid, report in pool.map(work, batch):
+                    if report is None:
+                        continue
+                    counts["proposed"] += report.skills_proposed
+                    counts["stored"] += report.skills_stored
+                    if not report.errors:
+                        done.add(sid)
+                with lock:
+                    store = bank._embedding_store
+                    if store is not None:
+                        store.save()
+                    bank._conn.commit()
+                _save_done(db_dir, done)
+                counts["batches"] += 1
         rows = bank.count(include_deprecated=True)
     finally:
         bank.close()
-        close = getattr(teacher, "close", None)
-        if close:
-            asyncio.run(close())
+        for t in made + ([shared_teacher] if shared_teacher is not None else []):
+            close = getattr(t, "close", None)
+            if close:
+                try:
+                    asyncio.run(close())
+                except Exception:
+                    pass
     os.chmod(db_dir, 0o700)
     return {
-        "distilled": report.skills_proposed,
-        "accepted": report.skills_stored,
+        "distilled": counts["proposed"],
+        "accepted": counts["stored"],
         "rejected_ceremony_or_privacy": counts["rejected"],
         "db_rows": rows,
+        "skipped_resumed": skipped,
+        "batches": counts["batches"],
     }
+
+
+# ── Inspect / promote ────────────────────────────────────────────────────────
+
+_FILES = ("skills.db", "skill_embeddings.faiss", "skill_id_map.npy")
+
+
+def inspect_db(db_dir: str | Path) -> dict:
+    """Read-only anonymized summary: row count, type histogram, safe sample titles."""
+    path = Path(db_dir).expanduser() / "skills.db"
+    if not path.is_file():
+        raise ValueError("skills.db not found")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute("SELECT skill_type, title FROM skills").fetchall()
+    finally:
+        conn.close()
+    by_type: dict[str, int] = {}
+    for t, _ in rows:
+        by_type[str(t)] = by_type.get(str(t), 0) + 1
+    titles = []
+    for _, title in rows:
+        if isinstance(title, str) and not contains_ceremony(title) and privacy_safe(title):
+            titles.append(title[:80])
+        if len(titles) >= 5:
+            break
+    return {"db_rows": len(rows), "by_type": by_type, "sample_titles": titles}
+
+
+def _verify_staged(src: Path) -> int:
+    import numpy as np
+
+    from orchestration.repl_memory.skill_bank import Skill
+
+    for name in _FILES:
+        if not (src / name).is_file():
+            raise ValueError(f"staged {name} missing")
+    conn = sqlite3.connect(f"file:{src / 'skills.db'}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM skills").fetchall()
+        for row in rows:
+            data = dict(row)
+            try:
+                skill = Skill.from_dict({k: v for k, v in data.items() if k in Skill.__dataclass_fields__})
+            except Exception:
+                skill = SimpleNamespace(**data, to_dict=lambda d=data: d)
+            if not skill_allowed(skill):
+                raise ValueError("staged DB contains a row failing skill_allowed")
+    finally:
+        conn.close()
+    import faiss
+
+    index = faiss.read_index(str(src / "skill_embeddings.faiss"))
+    id_map = np.load(src / "skill_id_map.npy", allow_pickle=True)  # store writes object array
+    if index.d != _EMBED_DIM:
+        raise ValueError("staged FAISS dim != 256")
+    if index.ntotal != len(id_map):
+        raise ValueError("staged FAISS / id_map count mismatch")
+    if index.ntotal > len(rows):
+        raise ValueError("staged FAISS has more vectors than skills.db rows")
+    return len(rows)
+
+
+def promote(src_dir: str | Path, dst_dir: str | Path) -> dict:
+    """Verify a staged bank then atomically swap it into ``dst_dir`` (server idle)."""
+    src, dst = Path(src_dir).expanduser(), Path(dst_dir).expanduser()
+    n = _verify_staged(src)
+    dst.mkdir(parents=True, exist_ok=True)
+    backup = None
+    existing = [f for f in _FILES if (dst / f).is_file()]
+    if existing:
+        backup = dst / ("skillbank_backup_" + datetime.now().strftime("%Y%m%dT%H%M%S%f"))
+        _private_dir(backup)
+        for f in existing:
+            shutil.copy2(dst / f, backup / f)
+    tmps = []
+    try:
+        for f in _FILES:
+            tmp = dst / (f + ".promote.tmp")
+            shutil.copyfile(src / f, tmp)
+            tmps.append((tmp, dst / f))
+        for tmp, final in tmps:
+            os.replace(tmp, final)
+    finally:
+        for tmp, _ in tmps:
+            if tmp.exists():
+                tmp.unlink()
+    return {"promoted": n, "backup_dir": str(backup) if backup else None}
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -463,16 +678,36 @@ def main(argv: list[str] | None = None) -> int:
     dp.add_argument("--db-dir", required=True)
     dp.add_argument("--teacher", default="local")
     dp.add_argument("--local-url", default="http://127.0.0.1:8070")
+    dp.add_argument("--batch-size", type=int, default=5)
+    dp.add_argument("--max-trajectories", type=int, default=None)
+    dp.add_argument("--concurrency", type=int, default=4)
+    dp.add_argument("--per-call-timeout", type=float, default=45.0)
+    ip = sub.add_parser("inspect")
+    ip.add_argument("--db-dir", required=True)
+    pp = sub.add_parser("promote")
+    pp.add_argument("--src-dir", required=True)
+    pp.add_argument("--dst-dir", required=True)
     args = ap.parse_args(argv)
 
     try:
+        if args.cmd == "inspect":
+            print(json.dumps(inspect_db(args.db_dir)))
+            return 0
+        if args.cmd == "promote":
+            print(json.dumps(promote(args.src_dir, args.dst_dir)))
+            return 0
         if args.cmd == "distill":
+            if "sessions" in Path(args.db_dir).expanduser().resolve().parts:
+                raise ValueError("refusing to distill into a live sessions/ directory")
             if args.teacher == "local":
                 require_loopback(args.local_url)
             else:
                 make_teacher(args.teacher, args.local_url)  # raises for cloud names
             recs = list(_jsonl(Path(args.trajectories)))
-            print(json.dumps(distill_trajectories(recs, args.db_dir, args.teacher, args.local_url)))
+            print(json.dumps(distill_trajectories(
+                recs, args.db_dir, args.teacher, args.local_url,
+                batch_size=args.batch_size, max_trajectories=args.max_trajectories,
+                concurrency=args.concurrency, per_call_timeout=args.per_call_timeout)))
             return 0
         sources = discover_sources(args.agy_root, args.vault_root, args.limit)
         records, stats = harvest(
