@@ -485,3 +485,31 @@ def select_start_node(role: Role | str) -> BaseNode:
 
     node_cls = _ROLE_TO_NODE.get(role, FrontdoorNode)
     return node_cls()
+
+
+def _verify_repl_candidate(state: Any, response: str, code: str) -> str | None:
+    """Reject deterministic defects before execution with bounded repair feedback."""
+    from src.api.routes.chat_pipeline.verify_monitor import is_verify_monitor_enabled
+
+    if not is_verify_monitor_enabled():
+        return None
+    from src.api.routes.chat_pipeline.verify_monitor import VerifyMonitorRunner
+    from src.env_parsing import env_int
+
+    used = getattr(state, "verify_monitor_interventions", 0)
+    cap = max(0, env_int("ORCHESTRATOR_VERIFY_MONITOR_MAX_INTERVENTIONS", 2))
+    runner = VerifyMonitorRunner(max_interventions=1)
+    runner.feed(response)
+    if isinstance(code, str):
+        from src.prompt_builders import extract_code_from_response, auto_wrap_final
+
+        candidate = auto_wrap_final(extract_code_from_response(code))
+        runner.feed("\n```python\n" + candidate + "\n```")
+    failures = [result for result in runner.results if not result.passed]
+    if not failures:
+        return None
+    if used < cap:
+        setattr(state, "verify_monitor_interventions", used + 1)
+        return runner.feedback[0]
+    # Exhaustion never authorizes a known-invalid candidate.
+    return "VerifyMonitor intervention limit reached: " + failures[0].diagnostic

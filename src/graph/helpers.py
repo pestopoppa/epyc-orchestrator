@@ -1579,6 +1579,54 @@ async def _graph_routing_kwargs(ctx: Any, role: Any) -> dict[str, str]:
     return {"routing_context": text} if text else {}
 
 
+def _corvus_prompt_kwargs(state: Any, deps: Any) -> dict:
+    """Attach bounded task-local live files only when enabled."""
+    from src.prompt_builders.corvus_file_registry import is_corvus_file_registry_enabled
+
+    if not is_corvus_file_registry_enabled():
+        return {}
+    import ast
+    from src.env_parsing import env_int
+    from src.prompt_builders.corvus_file_registry import CorvusFileRegistry
+
+    try:
+        reg = getattr(state, "_corvus_registry", None)
+        if reg is None:
+            reg = CorvusFileRegistry(
+                [getattr(deps.repl, "work_dir", None) or os.getcwd()],
+                max_files=max(1, env_int("ORCHESTRATOR_CORVUS_MAX_FILES", 12)),
+            )
+            setattr(state, "_corvus_registry", reg)
+        try:
+            tree = ast.parse(getattr(state, "last_code", "") or "")
+        except (SyntaxError, ValueError, TypeError):
+            tree = ast.Module(body=[], type_ignores=[])
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"peek", "read_file", "open"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                try:
+                    reg.register(node.args[0].value)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+        snapshots = reg.refresh()
+        stats = {"corvus_registered_files": len(snapshots), "corvus_tokens_saved_est": 0}
+        # Registration does not prove a historical output was a file read.
+        for name, value in stats.items():
+            setattr(state, name, value)
+        metrics = getattr(state, "metrics", None)
+        if isinstance(metrics, dict):
+            metrics.update(stats)
+        return {"corvus_registry": reg}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
 async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bool, dict]:
     """Execute one LLM → REPL turn.
 
@@ -1793,6 +1841,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             solution_file=sol_file,
             role=str(role),
             # codemode fix 2: only passed with ORCHESTRATOR_REPL_TURN_MEMORY>0 (else the call is byte-identical)
+            **_corvus_prompt_kwargs(state, deps),
             **_turn_memory_kwargs(state),
             # RI-20: only passed with ORCHESTRATOR_GRAPH_ROUTING_INTELLIGENCE=1, turn 0
             **(await _graph_routing_kwargs(ctx, role)),
@@ -2370,6 +2419,13 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             except Exception as e:
                 _reasoning_retry_failed = True
                 log.warning("Reasoning length alarm retry failed: %s", e)
+
+    from src.graph.nodes import _verify_repl_candidate
+
+    _verify_feedback = _verify_repl_candidate(state, raw_llm_output, code)
+    if _verify_feedback:
+        state.last_code = code
+        return "", _verify_feedback, False, {}
 
     # BEP (J8): flag-gated batched-edit divergence. No-op (returns None → fall through)
     # when batch_edit_mode is off or the model emitted no ```patchset block.

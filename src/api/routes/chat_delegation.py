@@ -31,6 +31,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 import hashlib as _hashlib
 import threading
 
+
 from src.constants import (
     DELEGATION_BRIEF_KEY_LEN,
     DELEGATION_MAX_SAME_TARGET,
@@ -93,6 +94,22 @@ _VALID_DELEGATE_ROLES = _valid_delegate_roles()
 
 
 @closes_lanes
+
+def _delegation_synth_min_tokens() -> int:
+    value = _env_int("ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS", 1024)
+    return value if value >= 256 else 1024
+
+
+def _coder_reasoning_override(cap: int) -> dict | None:
+    value = _env_int("ORCHESTRATOR_DELEGATION_CODER_REASONING_BUDGET", -1)
+    if value < 0:
+        return None
+    if value == 0:
+        return {"enable_thinking": False}
+    return {"enable_thinking": True, "reasoning_budget_tokens": min(value, cap // 2)}
+
+
+
 def _run_architect_decision(
     prompt_text: str,
     question: str,
@@ -154,7 +171,7 @@ def _run_architect_decision(
                 if _architect_thinking_controls(architect_role, 3072, synthesis=synthesis).get(
                     "enable_thinking"
                 )
-                else (1024 if synthesis else 1536)
+                else (_delegation_synth_min_tokens() if synthesis else 1536)
             )
             if architect_role in DS41F_ROLES
             else 1024,
@@ -932,7 +949,10 @@ def _run_specialist_loop(
                     env_val = (
                         os.environ.get("ORCHESTRATOR_CODER_DELEGATION_THINKING", "").strip().lower()
                     )
-                    if env_val in {"0", "false", "off"}:
+                    override = _coder_reasoning_override(specialist_turn_cap)
+                    if override is not None:
+                        scope = thinking_controls_scope(**override)
+                    elif env_val in {"0", "false", "off"}:
                         scope = thinking_controls_scope(enable_thinking=False)
                     elif env_val in {"1", "true", "on"}:
                         scope = thinking_controls_scope(
@@ -1868,7 +1888,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 )  # Last 3 reports (CT-12.3c)
             )
         try:
-            n_tokens = max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens)
+            n_tokens = max(
+                _delegation_synth_min_tokens() if _is_compute_task else 512,
+                cfg.forced_synthesis_n_tokens,
+            )
             if architect_role in DS41F_ROLES:
                 n_tokens = max(
                     3072
