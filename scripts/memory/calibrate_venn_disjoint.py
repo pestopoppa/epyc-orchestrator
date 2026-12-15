@@ -71,14 +71,24 @@ def collect_reserved_eval_ids(pool_path: Any, eval_files: Sequence[Any] = (),
         if p.exists():
             for o in _iter_jsonl(p):
                 reserved |= identities(o)
-    if journal_path and Path(journal_path).exists():
-        for o in _iter_jsonl(Path(journal_path)):
-            ed = o.get("eval_details")
-            for qr in (ed.get("question_results") if isinstance(ed, dict) else None) or []:
-                if isinstance(qr, dict):
-                    for k in ("question_id", "qid", "stable_qid"):
-                        if qr.get(k):
-                            reserved.add(str(qr[k]).strip())
+    if journal_path:
+        jp = str(journal_path)
+        j_hits = sorted(glob.glob(jp)) if any(c in jp for c in "*?[") else [jp]
+        # Also include numbered rotation shards (e.g. autopilot_journal_1.jsonl) alongside autopilot_journal.jsonl
+        if len(j_hits) == 1 and jp.endswith(".jsonl"):
+            shard_glob = jp[:-6] + "_*.jsonl"
+            for sh in sorted(glob.glob(shard_glob)):
+                if sh not in j_hits:
+                    j_hits.append(sh)
+        for jh in j_hits:
+            if Path(jh).exists():
+                for o in _iter_jsonl(Path(jh)):
+                    ed = o.get("eval_details")
+                    for qr in (ed.get("question_results") if isinstance(ed, dict) else None) or []:
+                        if isinstance(qr, dict):
+                            for k in ("question_id", "qid", "stable_qid"):
+                                if qr.get(k):
+                                    reserved.add(str(qr[k]).strip())
     if pool_path and Path(pool_path).exists():
         for o in _iter_jsonl(Path(pool_path)):
             ids = identities(o)

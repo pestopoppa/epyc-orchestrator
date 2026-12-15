@@ -739,7 +739,7 @@ def _unwrap_action(data: Any) -> dict[str, Any] | None:
     if isinstance(data, list) and len(data) > 0:
         data = data[0]
     if isinstance(data, dict) and "type" in data:
-        return data
+        return _unwrap_planner_scalar_params(data)
     return None
 
 
@@ -810,7 +810,7 @@ def _unwrap_combined_action(data: Any) -> dict[str, Any] | None:
             if isinstance(val, list):
                 val = next((v for v in val if isinstance(v, dict)), None)
             if isinstance(val, dict) and "type" in val:
-                return val
+                return _unwrap_action(val)
     return None
 
 
@@ -1248,10 +1248,20 @@ def extract_action_with_repair(
     if fast is not None:
         return RepairResult(fast, "parsed", "", site, 0)
 
+    def complete_unwrapped(messages: Any, schema: Any) -> str:
+        content = complete(messages, schema)
+        try:
+            value = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            return content
+        if isinstance(value, dict):
+            return json.dumps(_unwrap_planner_scalar_params(value))
+        return content
+
     result = parse_with_repair(
         text,
         schema=autopilot_action_schema(),
-        complete=complete,
+        complete=complete_unwrapped,
         instruction=_ACTION_REPAIR_INSTRUCTION,
         site=site,
         kind="any",
@@ -1430,9 +1440,18 @@ def _validate_str_list(action: dict[str, Any], key: str) -> str | None:
 
 
 _WRAPPER_NOTE_KEYS = frozenset(
-    {"reasoning", "rationale", "note", "justification", "type", "description", "reason", "source", "confidence"}
+    {
+        "reasoning",
+        "rationale",
+        "note",
+        "justification",
+        "type",
+        "description",
+        "reason",
+        "source",
+        "confidence",
+    }
 )
-_WRAPPER_NESTED = ("params", "overrides")
 
 
 def _unwrap_scalar(value: Any, field: str | None = None) -> Any:
@@ -1441,9 +1460,8 @@ def _unwrap_scalar(value: Any, field: str | None = None) -> Any:
         isinstance(value, dict)
         and "value" in value
         and set(value) <= ({"value"} | _WRAPPER_NOTE_KEYS)
-        and isinstance(value["value"], (int, float, str, bool))
     ):
-        return value["value"]
+        return _unwrap_scalar(value["value"], field)
     if isinstance(value, dict):
         scalar = (int, float, str, bool)
         # {"min": 10, "max": 10} -> 10 (degenerate range)
@@ -1460,22 +1478,24 @@ def _unwrap_scalar(value: Any, field: str | None = None) -> Any:
 
 
 def _unwrap_planner_scalar_params(action: dict[str, Any]) -> dict[str, Any]:
-    """Unwrap planner scalar wrappers on top-level fields and params/overrides.
-
-    Mutates and returns ``action``. Structured dicts (no ``value`` key, extra
-    keys, or non-scalar value) are left untouched.
-    """
+    """Unwrap planner value wrappers recursively, mutating and returning the action."""
     if not isinstance(action, dict):
         return action
     for key in list(action):
         if key == "type":
             continue
         action[key] = _unwrap_scalar(action[key], key)
-    for nested in _WRAPPER_NESTED:
-        sub = action.get(nested)
-        if isinstance(sub, dict):
-            for k in list(sub):
-                sub[k] = _unwrap_scalar(sub[k], k)
+
+    def unwrap_nested(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: unwrap_nested(_unwrap_scalar(v, k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [unwrap_nested(v) for v in value]
+        return value
+
+    for key in action:
+        if key != "type":
+            action[key] = unwrap_nested(action[key])
     if action.get("type") == "consult_gate_probe":
         # Planners sometimes nest probe fields under params; the validator and
         # handler read top-level keys, so hoist them (top-level wins).

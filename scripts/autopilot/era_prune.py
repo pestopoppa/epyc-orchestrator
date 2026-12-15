@@ -1,4 +1,5 @@
 """Era-scoped pruning of stale critic rejections."""
+
 from __future__ import annotations
 
 import logging
@@ -72,3 +73,89 @@ def deterministic_block_substitute(
         if forced is not None:
             return forced
     return seed_fallback
+
+
+_STALE_PARSER_REASONS = (
+    "The parsed rationale is empty",
+    "Parsed rationale loses the falsifier",
+    "The parsed rationale loses the falsifier",
+    "The supplied feature-flag section is truncated",
+)
+
+
+def is_stale_parser_rejection(record: Any) -> bool:
+    """Identify rejection records caused by the retired planner parsing bugs."""
+    if not isinstance(record, dict):
+        return False
+    reason = str(record.get("reason", ""))
+    if any(marker in reason for marker in _STALE_PARSER_REASONS):
+        return True
+    action = record.get("action")
+    return (
+        isinstance(action, dict)
+        and action.get("type") == "consult_gate_probe"
+        and isinstance(action.get("turns"), dict)
+    )
+
+
+def has_structural_flag(record: Any, flag: str) -> bool:
+    """Match a named flag in a structural experiment rejection."""
+    if not isinstance(record, dict):
+        return False
+    action = record.get("action")
+    if not isinstance(action, dict) or action.get("type") != "structural_experiment":
+        return False
+    flags = action.get("flags")
+    return isinstance(flags, dict) and flag in flags
+
+
+def pruned_rejections(
+    state: dict[str, Any], *, stale_parser: bool = False, flags: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """Return a new state with only explicitly selected rejections removed."""
+    rejected = state.get("critic_rejected_signatures")
+    if not isinstance(rejected, dict):
+        return state.copy()
+    return {
+        **state,
+        "critic_rejected_signatures": {
+            key: record
+            for key, record in rejected.items()
+            if not (stale_parser and is_stale_parser_rejection(record))
+            and not any(has_structural_flag(record, flag) for flag in flags)
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Preview selected removals, or atomically write them with --apply."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    if __package__:
+        from scripts.autopilot.durable_io import atomic_write_json
+    else:
+        from durable_io import atomic_write_json
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("state", type=Path, help="Path to autopilot state JSON")
+    parser.add_argument("--apply", action="store_true", help="Write changes atomically")
+    parser.add_argument("--prune-stale-parser-rejections", action="store_true")
+    parser.add_argument("--prune-flag", action="append", default=[], metavar="FLAG")
+    args = parser.parse_args(argv)
+    state = json.loads(args.state.read_text())
+    updated = pruned_rejections(
+        state, stale_parser=args.prune_stale_parser_rejections, flags=tuple(args.prune_flag)
+    )
+    before = state.get("critic_rejected_signatures", {})
+    after = updated.get("critic_rejected_signatures", {})
+    removed = sorted(set(before) - set(after)) if isinstance(before, dict) else []
+    print(json.dumps({"mode": "apply" if args.apply else "dry-run", "removed": removed}))
+    if args.apply and removed:
+        atomic_write_json(args.state, updated)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
