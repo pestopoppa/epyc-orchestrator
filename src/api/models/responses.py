@@ -307,6 +307,15 @@ class ChatResponse(BaseModel):
         default=0,
         description="Number of skills retrieved from SkillBank (None = SkillBank not loaded)",
     )
+    pandora_voi_decision: dict[str, Any] | None = Field(
+        default=None, description="Pandora VoI routing gate decision when enabled"
+    )
+    verify_monitor_interventions: int | None = Field(
+        default=None, description="Count of deterministic VerifyMonitor interventions during execution"
+    )
+    corvus_tokens_saved_est: int | None = Field(
+        default=None, description="Estimated input tokens saved by CORVUS live-file registry"
+    )
     skill_ids: list[str] = Field(default_factory=list, description="IDs of skills used for this request")
     session_persistence: dict[str, Any] = Field(
         default_factory=dict,
@@ -420,3 +429,16 @@ class StatsResponse(BaseModel):
     average_turns_per_request: float
     mock_requests: int
     real_requests: int
+
+
+def wave_ai_telemetry(routing: Any, graph_state: Any = None) -> dict[str, Any]:
+    """Collect per-request lever telemetry only when its producer supplied it."""
+    telemetry = {}
+    metadata = getattr(routing, "routing_metadata", None)
+    if isinstance(metadata, dict) and metadata.get("pandora_voi_decision") is not None:
+        telemetry["pandora_voi_decision"] = metadata["pandora_voi_decision"]
+    for key in ("verify_monitor_interventions", "corvus_tokens_saved_est"):
+        value = getattr(graph_state, key, None)
+        if value is not None:
+            telemetry[key] = value
+    return telemetry

@@ -13,6 +13,7 @@ import time
 from contextlib import nullcontext
 
 from src.api.models import ChatRequest, ChatResponse
+from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
 from src.api.routes.chat_utils import (
     QWEN_STOP,
@@ -285,6 +286,7 @@ def _execute_direct_with_budget(
                 predicted_tps=primitives._last_predicted_tps,
                 http_overhead_ms=primitives.total_http_overhead_ms,
                 skills_retrieved=len(routing.skill_ids),
+                **wave_ai_telemetry(routing),
                 skill_ids=routing.skill_ids,
             )
         log.warning(
@@ -404,6 +406,7 @@ def _execute_direct_with_budget(
         completion_probabilities=llm_completion_probabilities(primitives),
         http_overhead_ms=primitives.total_http_overhead_ms,
         skills_retrieved=len(routing.skill_ids),
+        **wave_ai_telemetry(routing),
         skill_ids=routing.skill_ids,
         **finish_reason_fields(primitives),
     )

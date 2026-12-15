@@ -11,6 +11,7 @@ import time
 from collections import Counter
 
 from src.api.models import ChatRequest, ChatResponse
+from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
 from src.api.routes.chat_delegation import _architect_delegated_answer
 from src.api.routes.chat_pipeline.telemetry import (
@@ -247,6 +248,7 @@ def _execute_delegated(
                 predicted_tps=primitives._last_predicted_tps,
                 http_overhead_ms=primitives.total_http_overhead_ms,
                 skills_retrieved=len(routing.skill_ids),
+                **wave_ai_telemetry(routing),
                 skill_ids=routing.skill_ids,
             )
         log.warning(
@@ -390,6 +392,7 @@ def _execute_delegated(
         predicted_tps=primitives._last_predicted_tps,
         http_overhead_ms=primitives.total_http_overhead_ms,
         skills_retrieved=len(routing.skill_ids),
+        **wave_ai_telemetry(routing),
         skill_ids=routing.skill_ids,
         web_research_results=web_research_results,
         **finish_reason_fields(primitives),

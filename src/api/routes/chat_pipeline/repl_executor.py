@@ -23,6 +23,7 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from src.api.models import ChatRequest, ChatResponse
+from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
 from src.api.routes.chat_pipeline.telemetry import (
     llm_completion_meta,
@@ -679,6 +680,7 @@ async def _maybe_two_stage(
             predicted_tps=primitives._last_predicted_tps,
             http_overhead_ms=primitives.total_http_overhead_ms,
             skills_retrieved=len(routing.skill_ids) if routing.skill_ids else None,
+            **wave_ai_telemetry(routing),
             skill_ids=routing.skill_ids,
         )
     except Exception as e:
@@ -1275,6 +1277,7 @@ def _assemble_repl_response(
         parallel_tools_used=parallel_tools,
         cache_affinity_bonus=task_state.cache_affinity_bonus,
         skills_retrieved=len(routing.skill_ids) if routing.skill_ids else None,
+        **wave_ai_telemetry(routing, task_state),
         skill_ids=routing.skill_ids,
         session_persistence=session_persistence,
         compaction_triggered=task_state.compaction_count > 0,
