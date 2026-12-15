@@ -713,6 +713,46 @@ eras:
       the kernel boundary only once parity is proven (MEASUREMENT_POLICY), and an eval_quality
       row is added only if the eval instrument itself changes.
 
+  - id: OC1-coherence-gate-v1
+    from: "2026-12-15T05:12:58Z"
+    scope: output_coherence
+    note: >
+      Shared paired coherence gate (epyc-inference-research scripts/lib/coherence_gate @ e95a9d2e25c3eeedc7a6f997e608d9bd338cbc31;
+      schema epyc.coherence_gate.v1, degeneracy.v2, answer-graders.v1) replaces the INF-70 classifier
+      (inf70-degeneracy.v1 = tmp/inf70/agents/gdn-rowexact/classify.py == epyc-root
+      scripts/inf70/harness1/classify.py, lib_gpublock.classify, ~15 client copies) in every gate
+      that adopts it. One verdict per item (PASS | REGRESSION | BOTH_BAD | NEEDS_REVIEW) with the
+      deciding tier (0 paired byte-identity, 1 ground truth + degeneracy.v2 paired, 2 injected judge);
+      gate PASS | FAIL | INCOMPLETE, and INCOMPLETE is never PASS.
+      PRE-BOUNDARY DEFECTS: INF-70 chat-path labels were computed on synthetic ids
+      (tokens=list(range(n))), so uniq/top/run were vacuous and only words/ascii could fire.
+      v1's `uniq < 0.35` is length-insensitive: every >= 1000-token reasoning trace is SALAD. And
+      lib_gpublock read chat "stop" on 1-4-token answers as EARLY-EOS.
+      RECONCILIATION: PAIRED byte-identity evidence retro-certifies, because tier 0 is unchanged.
+      Absolute v1 labels (COHERENT/SALAD) are demote-to-prior as coherence evidence. They are
+      re-scored by tail replay from banked full text (`python -m coherence_gate`, with the run's
+      tokenizer or declared --text-only), never regenerated. Rows without stored full text
+      (Q38-T7 20261004T025247Z phase B/C) cannot be replayed and stay priors.
+      Post-boundary records are era-labelled by `schema` == epyc.coherence_gate.v1.
+
+  - id: CLS1
+    from: "2026-11-01T09:26:18Z"
+    scope: inf70_chat_coherence_label
+    note: >
+      INF-70 HARNESS-1 per-prompt `verdict` (scripts/inf70/harness1/client.py -> classify.py).
+      Boundary is root commit db31f6fb34935aa1b4da274cf29741c921024969. Before this boundary every chat-path client passed
+      tokens=list(range(npred)): uniq == 1, top == 1/n, run == 1, so the SALAD rules uniq/top/run
+      were vacuous and only words<0.25n / ascii<0.85 could fire; EARLY-EOS could not fire (chat
+      finish_reason is never "eos"). Pre-boundary labels (rows with no `classifier` field;
+      SC75 sidecars with extra.coherence_classifier absent or "inf70-classify.v1|synthetic-ids...")
+      are retire-view as output evidence: cite the arm's paired sha256 identity instead.
+      Recomputed 2026-10-04 over 403 rows files: 8,046 COHERENT / 1,608 SHORT / 0 SALAD, so no
+      decision rested on a uniq-only SALAD. Post-boundary rows carry classifier
+      "inf70-classify.v1.1" with real ids (token_source response|retokenized), v1 rules otherwise
+      unchanged and refused above n=256; superseded by the shared coherence_gate library
+      (degeneracy.v2) when the client is switched. Audit: /mnt/raid0/llm/tmp/q38t7-rescore/AUDIT.md;
+      rectification: /mnt/raid0/llm/tmp/classifier-rectify/RECTIFY.md.
+
 known_dead_instrument_items:
   # Discovered 2026-06-12 (fable5-findings-01-impl-plan §2.0). Until repaired, ALL T1 quality
   # numbers have effective n ~= 35 of 43 and ceiling ~= 2.44/3.0.
