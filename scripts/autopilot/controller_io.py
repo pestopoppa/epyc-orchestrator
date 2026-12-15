@@ -795,6 +795,65 @@ def _loads_leading_action(text: str) -> dict[str, Any] | None:
     return None
 
 
+_COMBINED_ACTION_KEYS = ("autopilot_actions", "autopilot_action", "action")
+_COMBINED_FENCE_RE = re.compile(r"```[ \t]*json[^\n`]*\r?\n?", re.IGNORECASE)
+
+
+def _unwrap_combined_action(data: Any) -> dict[str, Any] | None:
+    """Unwrap a plain action, or a ``{"autopilot_actions": [...]}`` wrapper."""
+    direct = _unwrap_action(data)
+    if direct is not None:
+        return direct
+    if isinstance(data, dict):
+        for key in _COMBINED_ACTION_KEYS:
+            val = data.get(key)
+            if isinstance(val, list):
+                val = next((v for v in val if isinstance(v, dict)), None)
+            if isinstance(val, dict) and "type" in val:
+                return val
+    return None
+
+
+def _combined_objects(text: str) -> list[dict[str, Any]]:
+    """Dicts from any fenced ```json block or raw JSON object carrying autopilot_* keys."""
+    found: list[dict[str, Any]] = []
+    for m in _COMBINED_FENCE_RE.finditer(text):
+        end = text.find("```", m.end())
+        try:
+            data = _loads_json_payload(text[m.end() : end if end != -1 else len(text)])
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            found.append(data)
+    if not found and "autopilot_" in text:
+        decoder = json.JSONDecoder()
+        pos = text.find("{")
+        while pos != -1:
+            try:
+                data, end = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                pos = text.find("{", pos + 1)
+                continue
+            if isinstance(data, dict):
+                found.append(data)
+            pos = text.find("{", end)
+    return [
+        d
+        for d in found
+        if any(k in d for k in ("autopilot_actions", "autopilot_action", "autopilot_rationale"))
+    ]
+
+
+def _combined_rationale(text: str) -> dict[str, Any] | None:
+    for obj in _combined_objects(text):
+        inner = obj.get("autopilot_rationale")
+        if isinstance(inner, dict):
+            return _normalize_rationale(inner)
+        if any(k in obj for k in _FALSIFIER_KEYS):
+            return _normalize_rationale(obj)
+    return None
+
+
 def extract_action(text: str) -> dict[str, Any] | None:
     """Extract structured action from controller response.
 
@@ -820,7 +879,7 @@ def extract_action(text: str) -> dict[str, Any] | None:
             return None
         try:
             data = _loads_json_payload(text[start:end])
-            return _unwrap_action(data)
+            return _unwrap_combined_action(data)
         except json.JSONDecodeError as e:
             log.error("Failed to parse action JSON: %s", e)
             return None
@@ -835,14 +894,20 @@ def extract_action(text: str) -> dict[str, Any] | None:
         if end is not None:
             try:
                 data = _loads_json_payload(text[start:end])
-                if isinstance(data, dict) and "type" in data:
-                    return data
+                combined = _unwrap_combined_action(data) if isinstance(data, dict) else None
+                if combined is not None:
+                    return combined
             except (json.JSONDecodeError, ValueError):
                 pass
 
     leading = _loads_leading_action(text)
     if leading is not None:
         return leading
+
+    for obj in _combined_objects(text):
+        combined = _unwrap_combined_action(obj)
+        if combined is not None:
+            return combined
 
     return None
 
@@ -924,6 +989,9 @@ def extract_rationale(text: str) -> dict[str, Any]:
     empty: dict[str, Any] = {"falsifier": "", "rubric_scores": {}}
     payload = _rationale_payload(text)
     if payload is None:
+        combined = _combined_rationale(text)
+        if combined is not None:
+            return combined
         prose = _extract_prose_falsifier(text)
         return {"falsifier": prose, "rubric_scores": {}} if prose else empty
     try:
@@ -931,6 +999,8 @@ def extract_rationale(text: str) -> dict[str, Any]:
     except json.JSONDecodeError as e:
         log.warning("Failed to parse autopilot_rationale JSON: %s", e)
         return empty
+    if isinstance(data, dict) and isinstance(data.get("autopilot_rationale"), dict):
+        data = data["autopilot_rationale"]
     return _normalize_rationale(data) or empty
 
 
@@ -1238,6 +1308,9 @@ def extract_rationale_with_repair(
     empty: dict[str, Any] = {"falsifier": "", "rubric_scores": {}}
     payload = _rationale_payload(text)
     if payload is None:
+        combined = _combined_rationale(text)
+        if combined is not None:
+            return RepairResult(combined, "parsed", "", site, 0)
         prose = _extract_prose_falsifier(text)
         out = {"falsifier": prose, "rubric_scores": {}} if prose else empty
         return RepairResult(out, "parsed", "", site, 0)
