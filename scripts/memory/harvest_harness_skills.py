@@ -123,7 +123,7 @@ def require_loopback(url: str) -> str:
 
 
 def make_teacher(
-    name: str, local_url: str = "http://127.0.0.1:8070", mock_responses=None, timeout: int = 45
+    name: str, local_url: str = "http://127.0.0.1:8070", mock_responses=None, timeout: float = 120.0
 ):
     """Build a local or mock teacher. Cloud teachers (claude/codex) are refused."""
     from orchestration.repl_memory.distillation.teachers import LocalLlamaTeacher, MockTeacher
@@ -541,7 +541,7 @@ def distill_trajectories(
     batch_size: int = 5,
     max_trajectories: int | None = None,
     concurrency: int = 4,
-    per_call_timeout: float = 45.0,
+    per_call_timeout: float = 120.0,
 ) -> dict:
     """Incrementally distill trajectories into a staged SkillBank under ``db_dir``.
 
@@ -571,7 +571,7 @@ def distill_trajectories(
             teacher_name,
             local_url,
             [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
-            timeout=int(per_call_timeout),
+            timeout=per_call_timeout,
         )
     )
     probe = shared_teacher
@@ -814,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     dp.add_argument("--batch-size", type=int, default=5)
     dp.add_argument("--max-trajectories", type=int, default=None)
     dp.add_argument("--concurrency", type=int, default=4)
-    dp.add_argument("--per-call-timeout", type=float, default=45.0)
+    dp.add_argument("--timeout", "--per-call-timeout", dest="per_call_timeout", type=float, default=120.0)
     ip = sub.add_parser("inspect")
     ip.add_argument("--db-dir", required=True)
     pp = sub.add_parser("promote")

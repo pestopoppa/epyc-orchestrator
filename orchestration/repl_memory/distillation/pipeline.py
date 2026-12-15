@@ -471,7 +471,7 @@ class DistillationPipeline:
                 response = await self.teacher.distill(prompt)
                 report.response_chars += len(response or "")
             except Exception as e:
-                error_msg = f"Teacher error on {skill_type} batch {i}: {e}"
+                error_msg = f"Teacher error on {skill_type} batch {i}: {type(e).__name__}: {e}"
                 logger.error(error_msg)
                 report.errors.append(error_msg)
                 continue

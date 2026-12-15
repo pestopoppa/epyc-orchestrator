@@ -138,7 +138,7 @@ class LocalLlamaTeacher:
         self,
         base_url: str = "http://localhost:8083",
         model_id: str = "qwen3-235b-a22b",
-        timeout: int = 300,
+        timeout: float = 300,
     ):
         self._base_url = base_url.rstrip("/")
         self._model_id = model_id
@@ -168,7 +168,7 @@ class LocalLlamaTeacher:
 
     async def distill(self, prompt: str, max_tokens: int = 4096) -> str:
         try:
-            import httpx  # noqa: F811 — needed for ImportError path
+            import httpx  # noqa: F401 — needed for ImportError path
         except ImportError as e:
             raise ImportError(
                 "httpx not installed. Run: pip install httpx"
@@ -182,11 +182,15 @@ class LocalLlamaTeacher:
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": max_tokens,
                 "temperature": 0.3,
+                "chat_template_kwargs": {"enable_thinking": False},
             },
         )
         response.raise_for_status()
         data = response.json()
-        return data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"]
+        content = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", content, flags=re.DOTALL | re.IGNORECASE)
+        content = re.sub(r"^\s*```(?:json)?\s*\n(.*?)\s*```\s*$", r"\1", content, flags=re.DOTALL | re.IGNORECASE)
+        return content.strip()
 
 
 class CodexTeacher:
