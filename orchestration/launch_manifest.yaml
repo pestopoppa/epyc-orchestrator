@@ -110,8 +110,8 @@ port_map:
   whisper: 9000            # whisper.cpp STT (transcription service, not llama-server)
   tts: 9002                # qwentts.cpp TTS (registered 2026-08-02, W4)
   ocr_pdf_lighton: 9003    # LightOnOCR-2-1B-bbox F16 llama-server (PDF OCR route, STACKCHG-OCR-LIGHTON-20261117)
-  routing_decider_domain: 8197    # Option C CPU decision sidecar: elephant-1 Q8_0 (passive burst-only, 0 MiB VRAM)
-  routing_decider_priority: 8198  # Option C CPU decision sidecar: KnowLine-4B-Gen5.5 Q8_0 (passive burst-only, 0 MiB VRAM)
+  routing_decider_domain: 8197    # Decision sidecar on MI210 HIP_VISIBLE_DEVICES=0 (0000:43:00.0 beside :8070, 10.27 GiB VRAM, 32.7ms warm)
+  routing_decider_priority: 8198  # Decision sidecar on MI210 HIP_VISIBLE_DEVICES=0 (0000:43:00.0 beside :8070, 5.06 GiB VRAM, 30.8ms warm)
   embedder_gpu: 8099       # EG2 (EmbeddingGemma-2 BF16 @256) on the MI210 beside the 27B; was BGE-large beside the 27B (STACKCHG-EMBEDPLACE-20261118); 8099 free, 8096-8098 are warm candidates
 
 # Stack-managed auxiliaries whose startup failure is non-fatal but must remain
@@ -1047,69 +1047,74 @@ aux_services:
 
   - name: routing_decider_domain
     port: 8197
-    # Option C CPU Decision Sidecar: passive burst-only, 0 MiB VRAM, ~13.2 GiB RAM for both
-    # sidecars. No cpuset (same rationale as ocr_pdf_lighton / PACKAGE NO-2: every 24-core
-    # quarter SMT-folds onto an embedder, speech or GPU-host-lane fence; no Node 2+3 overlap
-    # with :8074). Default-affinity path; idle between decisions.
+    # 2026-12-15 Operator-approved Option A GPU move: co-located with :8070 (Qwen4-35B-A3B,
+    # 37.46 GiB static --fit off) on MI210 HIP_VISIBLE_DEVICES=0 (PCI 0000:43:00.0).
+    # Total card VRAM with :8070 + :8197 (10.27 GiB) + :8198 (5.06 GiB) = 52.82 / 63.98 GiB
+    # (11.16 GiB spare). Measured 59.7 ms cold / 32.7 ms warm / 264.8 ms (737-tok), concurrent
+    # :8070 held 118.85 t/s. Never place on HIP_VISIBLE_DEVICES=1 (:8083 at 60.66/63.98 GiB).
     optional: true
-    description: elephant-1 decision Q8_0 (CPU -t 16, Option C domain decider)
-    backend: cpu
+    description: elephant-1 decision Q8_0 (MI210 HIP_VISIBLE_DEVICES=0, domain decider)
+    backend: gpu
     argv: ["llama-server",
            "--alias", "elephant-1",
            "-m", "{models_dir}/waseigo/elephant-1-decision-GGUF/elephant-1-decision.Q8_0.gguf",
            "--host", "127.0.0.1",
            "--port", "8197",
-           "-ngl", "0",
-           "--device", "none",
-           "-t", "16",
+           "--device", "ROCm0",
+           "-ngl", "99",
+           "-fa", "on",
+           "-t", "4",
            "-np", "1",
            "-c", "4096",
            "-b", "4096", "-ub", "4096",
            "--no-mmap",
-           "--ctx-checkpoints", "0",
+           "--ctx-checkpoints", "4",
+           "--checkpoint-min-step", "32",
+           "--fit", "off",
            "--no-webui"]
     env:
-      HIP_VISIBLE_DEVICES: "-1"
-      GGML_NOHUGEPAGE: "0"
+      HIP_VISIBLE_DEVICES: "0"
       LLAMA_QWEN35_EULER_LOOP: "14:18:2:block:0.0:overwrite"
     cwd: "{project_root}"
     verify_ggml_linkage: true
     health_path: /health
     health_timeout: 120
-    model_label: elephant-1 decision Q8_0 (CPU -t 16, Option C domain decider)
+    model_label: elephant-1 decision Q8_0 (MI210 ROCm0 -ngl 99, domain decider)
     log: routing_decider_domain.log
 
   - name: routing_decider_priority
     port: 8198
-    # Option C CPU Decision Sidecar: passive burst-only, 0 MiB VRAM, ~13.2 GiB RAM for both
-    # sidecars. No cpuset (same rationale as ocr_pdf_lighton / PACKAGE NO-2: every 24-core
-    # quarter SMT-folds onto an embedder, speech or GPU-host-lane fence; no Node 2+3 overlap
-    # with :8074). Default-affinity path; idle between decisions.
+    # 2026-12-15 Operator-approved Option A GPU move: co-located with :8070 + :8197 on MI210
+    # HIP_VISIBLE_DEVICES=0 (PCI 0000:43:00.0, 5.06 GiB VRAM). Measured 52.2 ms cold /
+    # 30.8 ms warm (cache_n=32), concurrent :8070 held 118.85 t/s.
     optional: true
-    description: KnowLine-4B-Gen5.5 Q8_0 (CPU -t 16, Option C priority decider)
-    backend: cpu
+    description: KnowLine-4B-Gen5.5 Q8_0 (MI210 HIP_VISIBLE_DEVICES=0, priority decider)
+    backend: gpu
     argv: ["llama-server",
            "--alias", "knowline-4b-gen5.5",
            "-m", "{models_dir}/mradermacher/KnowLine-4B-Gen5.5-GGUF/KnowLine-4B-Gen5.5.Q8_0.gguf",
            "--host", "127.0.0.1",
            "--port", "8198",
-           "-ngl", "0",
-           "--device", "none",
-           "-t", "16",
+           "--device", "ROCm0",
+           "-ngl", "99",
+           "-fa", "on",
+           "-t", "4",
            "-np", "1",
            "-c", "4096",
-           "-b", "4096", "-ub", "4096",
+           "-b", "2048", "-ub", "2048",
            "--no-mmap",
+           "--ctx-checkpoints", "8",
+           "--checkpoint-min-step", "32",
+           "--fit", "off",
            "--no-webui"]
     env:
-      HIP_VISIBLE_DEVICES: "-1"
-      GGML_NOHUGEPAGE: "0"
+      HIP_VISIBLE_DEVICES: "0"
       LLAMA_QWEN35_EULER_LOOP: "12:16:2:block:0.0:overwrite"
     cwd: "{project_root}"
     verify_ggml_linkage: true
     health_path: /health
     health_timeout: 120
-    model_label: KnowLine-4B-Gen5.5 Q8_0 (CPU -t 16, Option C priority decider)
+    model_label: KnowLine-4B-Gen5.5 Q8_0 (MI210 ROCm0 -ngl 99, priority decider)
     log: routing_decider_priority.log
 
   - name: embedder_gpu
