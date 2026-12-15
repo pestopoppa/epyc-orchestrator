@@ -286,7 +286,9 @@ def build_architect_synthesis_prompt(
     report: str,
     loop_num: int,
     max_loops: int,
-) -> str:
+    *,
+    separate_system: bool = False,
+) -> str | tuple[str, str]:
     """Build prompt for architect to synthesize from investigation report.
 
     The architect extracts/approves the specialist's answer.  Re-delegation
@@ -301,7 +303,7 @@ def build_architect_synthesis_prompt(
         max_loops: Maximum allowed loops.
 
     Returns:
-        Prompt string for architect synthesis.
+        Prompt string, or instructions and user data when separate_system is True.
     """
     # Only offer re-delegation if specialist clearly failed AND loops remain
     can_reinvestigate = loop_num < max_loops and _specialist_clearly_failed(report)
@@ -317,6 +319,37 @@ def build_architect_synthesis_prompt(
         append_untrusted_data_field,
         delegation_untrusted_data_field,
     )
+
+    if separate_system:
+        system = (
+            _ct_neutralise(
+                resolve_prompt(
+                    "architect_synthesis",
+                    _ARCHITECT_SYNTHESIS_FALLBACK,
+                    investigate_option=investigate_option,
+                    question="",
+                    report="",
+                )
+            )
+            .partition("\nQuestion:")[0]
+            .rstrip()
+        )
+        system = inject_architect_boundary_sentence(system)
+        user = _ct_neutralise(
+            f"Question: {_apply_ceiling(question, ARCHITECT_QUESTION_CEILING_CHARS, 'question')}"
+        )
+        if delegation_untrusted_data_field():
+            user = append_untrusted_data_field(
+                user,
+                [("specialist report", report[:6000])],
+                trailer="Decision:",
+            )
+        else:
+            report_section = report[:6000]
+            if report_section and _architect_boundary_on():
+                report_section = f"{ARCHITECT_REPORT_BOUNDARY_SENTENCE}\n\n{report_section}"
+            user = _ct_neutralise(f"{user}\n\nSpecialist Report:\n{report_section}\n\nDecision:")
+        return system, user
 
     if delegation_untrusted_data_field():
         # AEI-LAUNDER-FIX-1: the report leaves the instruction; the template carries a pointer to

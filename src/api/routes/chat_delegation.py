@@ -126,7 +126,8 @@ def _run_architect_decision(
     arch_last_output = ""
     raw = ""
 
-    for _aturn in range(4):  # Max 4 computation turns
+    max_turns = 2 if synthesis and architect_role in DS41F_ROLES else 4
+    for _aturn in range(max_turns):
         if _aturn == 0:
             full_prompt = prompt_text
         elif delegation_untrusted_data_field():
@@ -652,6 +653,32 @@ class _DelegationRun:
         self.stats["tools_called"] = self.all_tools_called
 
 
+def _repair_stop_stripped_fence(text: str, metadata: dict) -> str:
+    """Restore a stripped closing fence only when the code body is complete."""
+    if (
+        not text
+        or metadata.get("finish_reason") == "length"
+        or metadata.get("completion_reason") == "length"
+        or "[... truncated at " in text
+    ):
+        return text
+    fences = list(re.finditer(r"^\s*```[^\n]*", text, re.MULTILINE))
+    if len(fences) % 2 == 0:
+        return text
+    body = text[fences[-1].end() :].strip()
+    if not body:
+        return text
+    try:
+        complete = bool(ast.parse(body).body)
+    except SyntaxError:
+        complete = False
+    if complete or (
+        "#include" in body and body.count("{") > 0 and body.count("{") == body.count("}")
+    ):
+        return text.rstrip() + "\n```"
+    return text
+
+
 @closes_lanes
 def _specialist_output_incomplete(text: str, metadata: dict) -> bool:
     """Keep cut-off generations on the architect synthesis path."""
@@ -937,6 +964,8 @@ def _run_specialist_loop(
                     llm_elapsed_ms,
                     infer_meta_last,
                 )
+            raw_deleg_output = _repair_stop_stripped_fence(raw_deleg_output, infer_meta_last)
+            code = raw_deleg_output
             if _specialist_output_incomplete(raw_deleg_output, infer_meta_last):
                 report = raw_deleg_output.strip()
                 break  # Synthesize partial evidence; never execute cut-off code.
@@ -1413,6 +1442,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     if isinstance(request_deadline, (int, float)):
         delegation_deadline_s = min(delegation_deadline_s, request_deadline)
     stats.setdefault("report_handles", [])
+    params = inspect.signature(primitives.llm_call).parameters
+    supports_system = "system_prompt" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
     for loop in range(max_loops + 1):  # +1 for initial decision
         total_elapsed_s = time.perf_counter() - orchestration_started
@@ -1428,10 +1461,6 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
         # ── Phase A: Architect call with computation REPL ──
         if loop == 0:
-            params = inspect.signature(primitives.llm_call).parameters
-            supports_system = "system_prompt" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
             prompt_text = build_architect_investigate_prompt(
                 question,
                 toon_context,
@@ -1444,6 +1473,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 report,
                 loop,
                 max_loops,
+                **(
+                    {"separate_system": architect_role in DS41F_ROLES and supports_system}
+                    if "separate_system"
+                    in inspect.signature(build_architect_synthesis_prompt).parameters
+                    else {}
+                ),
             )
 
         decision_result = _run_architect_decision(
