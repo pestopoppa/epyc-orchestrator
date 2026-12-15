@@ -80,6 +80,8 @@ class ShortTermMemory:
         )
 
         entries = _journal_entries(journal)
+        from failure_forensics import analyze_recent_trials, format_forensics_radar
+        self._radar = format_forensics_radar(analyze_recent_trials(entries[-10:]))
         if not per_operator_context_budgets_enabled():
             text = render_generated_stm(
                 entries,
@@ -219,6 +221,9 @@ class ShortTermMemory:
             return _strip_prompt_header(self._operator_texts[operator_name])
 
         text: str
+        radar = getattr(self, "_radar", "")
+        if radar and self._generated_text is not None:
+            return _strip_prompt_header(self._generated_text) + "\n\n" + radar
         if self._generated_text is not None:
             text = self._generated_text
         elif self.path.exists():
