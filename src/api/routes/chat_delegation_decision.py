@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from src.llm_primitives import LLMPrimitives
 
+from src.backends.repl_thinking_budget import thinking_controls_scope
 from src.registry.stack_priors import DEFAULT_OUTPUT as DEFAULT_STACK_PRIORS
 from src.security.control_tokens import neutralise_control_tokens
 from src.structured_output.repair import parse_with_repair, primitives_completer
@@ -62,6 +63,26 @@ def _strip_think(text: str) -> str:
     return result
 
 
+_DIRECT_PLACEHOLDERS = {
+    "formula",
+    "answer",
+    "answer or i|",
+    "<answer>",
+    "<formula>",
+    "<brief>",
+    "...",
+    "the answer",
+    "your answer",
+}
+
+
+def _valid_direct_answer(answer: object) -> bool:
+    return (
+        isinstance(answer, str)
+        and bool(answer.strip())
+        and answer.strip().lower() not in _DIRECT_PLACEHOLDERS
+    )
+
 
 def _extract_toon_decision(text: str) -> str | None:
     """Extract D|answer or I|brief:...|to:... from anywhere in model output.
@@ -79,7 +100,7 @@ def _extract_toon_decision(text: str) -> str | None:
     # Template-echo blocklist: model echoed the placeholder instead of
     # substituting an actual answer.  Return None so the caller falls
     # through to prose rescue or raw-output handling.
-    _TEMPLATE_ECHOES = {"answer", "<answer>", "the answer", "your answer"}
+    _TEMPLATE_ECHOES = _DIRECT_PLACEHOLDERS
 
     # 1. MCQ: D|X where X is A-D, followed by non-alpha or end
     mcq = re.search(r"D\|([A-D])(?=[^a-zA-Z]|$)", text)
@@ -125,7 +146,6 @@ def _extract_toon_decision(text: str) -> str | None:
     return None
 
 
-
 def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | None:
     """Parse architect's TOON-encoded decision.
 
@@ -157,7 +177,11 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
         delegate_to, delegate_mode ("react"/"repl"); or ``None`` when
         ``strict=True`` and the response did not parse with confidence.
     """
-    text = response.strip()
+    text = _strip_think(response).strip()
+    if not text:
+        if strict or response.strip():
+            return None
+        return {"mode": "direct", "answer": "", "brief": "", "delegate_to": "", "delegate_mode": "react"}
 
     # ── Strip leading prose/thinking before D|/I| ──
     # Models sometimes emit reasoning or <think> tags before the protocol prefix.
@@ -175,6 +199,8 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
     # ── TOON: D|<answer> ──
     if text.startswith("D|"):
         raw_answer = text[2:].strip()
+        if not _valid_direct_answer(raw_answer):
+            return None
         # Guard: model emitted D| then started reasoning instead of answering.
         # If the "answer" is suspiciously long, try to rescue an MCQ letter
         # from the first line or from the reasoning body.
@@ -205,14 +231,12 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                     # Last resort: find the last D|X (MCQ) in the reasoning.
                     # Handles models that emit empty D| first, then reason,
                     # then conclude with D|B at the end.
-                    last_toon = list(re.finditer(
-                        r"D\|([A-D])(?=[^a-zA-Z]|$)", raw_answer
-                    ))
+                    last_toon = list(re.finditer(r"D\|([A-D])(?=[^a-zA-Z]|$)", raw_answer))
                     if last_toon:
                         rescue = last_toon[-1]
                 if rescue:
                     raw_answer = rescue.group(1).upper()
-                elif strict:
+                elif strict and not re.search(r"[=\\]|[∑∫√]", raw_answer):
                     # TD-21.4: no MCQ rescue found and the "answer" is long
                     # enough to plausibly be un-rescued reasoning/prose, not
                     # a genuine short answer -- let the caller repair it
@@ -237,6 +261,8 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                 fields[key.strip().lower()] = val.strip()
 
         brief = fields.get("brief", parts_str)
+        if not brief.strip():
+            return None
         delegate_to = _normalize_delegate_role(fields.get("to", "coder_escalation"))
         delegate_mode = fields.get("mode", "react")
 
@@ -272,7 +298,11 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
         obj = json.loads(json_text)
         if isinstance(obj, dict):
             mode = obj.get("mode", "direct")
+            if mode not in ("direct", "investigate"):
+                return None
             if mode == "investigate":
+                if not isinstance(obj.get("brief"), str) or not obj["brief"].strip():
+                    return None
                 delegate_to = _normalize_delegate_role(
                     obj.get("delegate_to", obj.get("to", "coder_escalation"))
                 )
@@ -293,9 +323,11 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                     "delegate_to": delegate_to,
                     "delegate_mode": delegate_mode,
                 }
+            if not _valid_direct_answer(obj.get("answer")):
+                return None
             return {
                 "mode": "direct",
-                "answer": obj.get("answer", json_text),
+                "answer": obj["answer"],
                 "brief": "",
                 "delegate_to": "",
                 "delegate_mode": "react",
@@ -307,7 +339,7 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
     # TD-21.4: this is the worst of the silent defaults -- unrecognized
     # prose wrapped as a direct answer with no failure mode at all. When
     # strict, tell the caller so it can repair instead.
-    if strict:
+    if strict or not _valid_direct_answer(text):
         return None
     return {
         "mode": "direct",
@@ -354,9 +386,9 @@ def _decision_repair_schema() -> dict:
             "answer": {"type": "string"},
             "brief": {"type": "string"},
             "delegate_to": {"type": "string", "enum": ["", *delegate_roles]},
-            "delegate_mode": {"type": "string", "enum": ["react", "repl"]},
+            "delegate_mode": {"type": "string", "enum": ["", "react", "repl"]},
         },
-        "required": ["mode", "answer", "brief", "delegate_to", "delegate_mode"],
+        "required": ["mode"],
         "additionalProperties": False,
     }
 
@@ -400,31 +432,37 @@ def resolve_architect_decision(
            (``decision_answer.startswith("[ERROR:")``) to end the loop and
            surface/escalate the failure -- no new plumbing needed downstream.
     """
+    response = _strip_think(response).strip()
     strict = _parse_architect_decision(response, strict=True)
     if strict is not None:
         return strict
 
     schema = _decision_repair_schema()
-    complete = primitives_completer(primitives, architect_role)
-    result = parse_with_repair(
-        response,
-        schema=schema,
-        complete=complete,
-        instruction=_DECISION_REPAIR_INSTRUCTION,
-        site=site,
-        # TD-21.34: `answer`/`brief` are content the architect must have
-        # already produced -- an invented one would serve fabricated prose
-        # (or a fabricated investigation brief) as if the model had said it.
-        # `mode`/`delegate_to`/`delegate_mode` are exempt: they are
-        # CLASSIFICATIONS this schema's `enum`s ask the model to map its own
-        # free-form decision onto, and the raw reply essentially never
-        # spells "investigate" or a role name like "coder_escalation"
-        # verbatim, so evidence-checking them would spuriously fail every
-        # legitimate repair.
-        require_evidence=True,
-        evidence_exempt={"mode", "delegate_to", "delegate_mode"},
-    )
-    if result.status in ("parsed", "repaired"):
+    complete = primitives_completer(primitives, architect_role, n_tokens=512)
+    with thinking_controls_scope(enable_thinking=False):
+        result = parse_with_repair(
+            response,
+            schema=schema,
+            complete=complete,
+            instruction=_DECISION_REPAIR_INSTRUCTION,
+            site=site,
+            # TD-21.34: `answer`/`brief` are content the architect must have
+            # already produced -- an invented one would serve fabricated prose
+            # (or a fabricated investigation brief) as if the model had said it.
+            # `mode`/`delegate_to`/`delegate_mode` are exempt: they are
+            # CLASSIFICATIONS this schema's `enum`s ask the model to map its own
+            # free-form decision onto, and the raw reply essentially never
+            # spells "investigate" or a role name like "coder_escalation"
+            # verbatim, so evidence-checking them would spuriously fail every
+            # legitimate repair.
+            require_evidence=True,
+            evidence_exempt={"mode", "delegate_to", "delegate_mode"},
+        )
+    if result.status in ("parsed", "repaired") and (
+        _valid_direct_answer(result.value.get("answer"))
+        if result.value.get("mode") == "direct"
+        else bool(result.value.get("brief", "").strip())
+    ):
         value = result.value
         mode = value["mode"]
         if mode == "investigate":
@@ -447,7 +485,11 @@ def resolve_architect_decision(
     # validate). `decline_question` is never passed above, so `"declined"`
     # cannot occur here.
     raw = response.strip()
-    if raw and len(raw) <= _PLAUSIBLE_DIRECT_ANSWER_MAX_CHARS:
+    if (
+        _valid_direct_answer(raw)
+        and not raw.startswith(("D|", "I|", "{"))
+        and len(raw) <= _PLAUSIBLE_DIRECT_ANSWER_MAX_CHARS
+    ):
         return {
             "mode": "direct",
             "answer": raw,
@@ -458,7 +500,8 @@ def resolve_architect_decision(
     log.warning(
         "[architect-parse] TD-21.4 repair failed (site=%s, reason=%r); "
         "surfacing as an error instead of serving unparsed prose",
-        site, result.reason,
+        site,
+        result.reason,
     )
     return {
         "mode": "direct",
@@ -520,7 +563,6 @@ def _architect_decision_budget_map(
     }
 
 
-
 def _architect_decision_token_budget(
     role: str,
     *,
@@ -535,7 +577,6 @@ def _architect_decision_token_budget(
     if cfg.architect_decision_n_tokens_override > 0:
         return max(64, cfg.architect_decision_n_tokens_override)
     return max(64, default)
-
 
 
 def _architect_compute_token_budget(
@@ -561,7 +602,6 @@ def __getattr__(name: str) -> object:
     if name == "_ARCHITECT_DECISION_BUDGET":
         return _architect_decision_budget_map()
     raise AttributeError(name)
-
 
 
 def _classify_failure_reason(exc: Exception) -> str:
@@ -656,9 +696,16 @@ def _apply_decision_guards(
                     _cleaned = re.sub(r"^[DI]\|", "", forced_stripped).strip()
                     letter_match = re.search(r"\b([A-D])\b", _cleaned)
                     if letter_match:
-                        decision = {"mode": "direct", "answer": letter_match.group(1),
-                                    "brief": "", "delegate_to": "", "delegate_mode": "react"}
-                        log.info("MCQ misroute recovered (letter extract): D|%s", decision["answer"])
+                        decision = {
+                            "mode": "direct",
+                            "answer": letter_match.group(1),
+                            "brief": "",
+                            "delegate_to": "",
+                            "delegate_mode": "react",
+                        }
+                        log.info(
+                            "MCQ misroute recovered (letter extract): D|%s", decision["answer"]
+                        )
                     else:
                         # TD-21.5: the fish missed -- one native-enum repair
                         # turn on the SAME closed set (A-D), same
@@ -682,11 +729,11 @@ def _apply_decision_guards(
                             decision = {
                                 "mode": "direct",
                                 "answer": letter_result.value["letter"],
-                                "brief": "", "delegate_to": "", "delegate_mode": "react",
+                                "brief": "",
+                                "delegate_to": "",
+                                "delegate_mode": "react",
                             }
-                            log.info(
-                                "MCQ misroute recovered (repair): D|%s", decision["answer"]
-                            )
+                            log.info("MCQ misroute recovered (repair): D|%s", decision["answer"])
                         else:
                             # On a miss, keep the previous decision as-is.
                             # It is already a schema-valid "investigate"
@@ -695,7 +742,8 @@ def _apply_decision_guards(
                             # unlike TD-21.4's bare-text fallback.
                             log.warning(
                                 "MCQ misroute letter repair failed (reason=%r); "
-                                "keeping prior decision", letter_result.reason,
+                                "keeping prior decision",
+                                letter_result.reason,
                             )
             except Exception as exc:
                 log.warning("MCQ misroute re-prompt failed: %s", exc)
@@ -711,9 +759,15 @@ def _apply_decision_guards(
         brief = decision["brief"]
         _code_delegate = decision["delegate_to"] == "coder_escalation"
         _code_signals_in_q = any(
-            sig in question for sig in (
-                "INPUT FORMAT", "OUTPUT FORMAT", "SAMPLE INPUT",
-                "USACO", "Codeforces", "Write a Python", "def ",
+            sig in question
+            for sig in (
+                "INPUT FORMAT",
+                "OUTPUT FORMAT",
+                "SAMPLE INPUT",
+                "USACO",
+                "Codeforces",
+                "Write a Python",
+                "def ",
                 "```python",
             )
         )
@@ -752,20 +806,25 @@ def _apply_decision_guards(
     # numeric value like "4" or "-1".
     if decision["mode"] == "direct" and loop == 0:
         _code_signals = (
-            "INPUT FORMAT", "OUTPUT FORMAT", "SAMPLE INPUT", "SAMPLE OUTPUT",
-            "reads from stdin", "writes to stdout", "USACO", "Codeforces",
+            "INPUT FORMAT",
+            "OUTPUT FORMAT",
+            "SAMPLE INPUT",
+            "SAMPLE OUTPUT",
+            "reads from stdin",
+            "writes to stdout",
+            "USACO",
+            "Codeforces",
             "Write a Python solution",
             "Write a Python function",
-            "def ", "```python",
+            "def ",
+            "```python",
             "Include proper type hints",
             "handle edge cases",
         )
         if any(sig in question for sig in _code_signals):
             short_answer = decision["answer"].strip()
             # Only intercept short answers (not full programs)
-            if len(short_answer) < 50 and not short_answer.startswith(
-                ("import", "def ", "class ")
-            ):
+            if len(short_answer) < 50 and not short_answer.startswith(("import", "def ", "class ")):
                 log.warning(
                     "Code direct-answer blocked: architect answered D|%s for coding "
                     "question, forcing delegation to coder_escalation",
@@ -774,7 +833,7 @@ def _apply_decision_guards(
                 # Don't leak the architect's numeric guess to the
                 # coder — it causes hardcoded FINAL(N) instead of
                 # a general solution.
-                hint = "" if re.fullmatch(r"-?\d+\.?\d*", short_answer.strip()) else f" {short_answer}"
+                hint = ""  # Never seed code with an unverified direct answer.
                 decision = {
                     "mode": "investigate",
                     "answer": "",

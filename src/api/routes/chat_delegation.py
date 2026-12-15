@@ -86,21 +86,6 @@ if TYPE_CHECKING:
 _VALID_DELEGATE_ROLES = _valid_delegate_roles()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 @closes_lanes
 def _run_architect_decision(
     prompt_text: str,
@@ -154,7 +139,7 @@ def _run_architect_decision(
         if isinstance(deadline, (int, float)) and time.perf_counter() >= deadline:
             return None, _aturn, arch_repl._tool_invocations, "timeout"
         n_tok = max(
-            1536 if architect_role in DS41F_ROLES else 1024,
+            3072 if architect_role in DS41F_ROLES else 1024,
             (
                 _architect_decision_token_budget(architect_role)
                 if _aturn == 0
@@ -250,7 +235,10 @@ def _run_architect_decision(
                     arch_response = stripped
                 else:
                     arch_response = f"D|{stripped}" if stripped else raw
-                log.info("Architect turn 0: no TOON, treating raw output as D|answer (%d chars)", len(stripped or raw))
+                log.info(
+                    "Architect turn 0: no TOON, treating raw output as D|answer (%d chars)",
+                    len(stripped or raw),
+                )
             break
 
         # Fenced computation is reachable from turn zero.
@@ -260,11 +248,10 @@ def _run_architect_decision(
             arch_response = raw
             break
         # Comment-only guard: architect is reasoning in comments, not computing
-        if all(
-            not ln.strip() or ln.strip().startswith("#")
-            for ln in code.split("\n")
-        ):
-            log.info("Architect computation turn %d: comment-only, treating as direct answer", _aturn)
+        if all(not ln.strip() or ln.strip().startswith("#") for ln in code.split("\n")):
+            log.info(
+                "Architect computation turn %d: comment-only, treating as direct answer", _aturn
+            )
             arch_response = raw
             break
         result = arch_repl.execute(code)
@@ -280,25 +267,25 @@ def _run_architect_decision(
     return arch_response, _aturn + 1, arch_repl._tool_invocations, None
 
 
-
-
-_REACTIVE_SEARCH_READ_TOOLS: frozenset[str] = frozenset({
-    "code_search",
-    "doc_search",
-    "grep",
-    "peek",
-    "peek_grep",
-    "read_file",
-    "open",
-    "list_dir",
-    "list_files",
-    "file_info",
-    "outline_file",
-    "search_files",
-    "find_files",
-    "workspace_scan",
-    "read_json",
-})
+_REACTIVE_SEARCH_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "code_search",
+        "doc_search",
+        "grep",
+        "peek",
+        "peek_grep",
+        "read_file",
+        "open",
+        "list_dir",
+        "list_files",
+        "file_info",
+        "outline_file",
+        "search_files",
+        "find_files",
+        "workspace_scan",
+        "read_json",
+    }
+)
 
 _DCP_SEED_STATUS_PRIORITY: dict[str, int] = {
     "disabled": 0,
@@ -343,7 +330,7 @@ def _count_reactive_search_read_calls(deleg_repl: Any, *, post_seed_exp_idx: int
         return 0
     invoked = list(getattr(deleg_repl, "_invoked_tools", None) or [])
     exp_all = list(getattr(getattr(deleg_repl, "_exploration_log", None), "events", None) or [])
-    exp_events = exp_all[max(0, post_seed_exp_idx):]
+    exp_events = exp_all[max(0, post_seed_exp_idx) :]
 
     invoked_sr = 0
     invoked_read_file = 0
@@ -387,7 +374,9 @@ def _accumulate_dcp_seed_stats(stats: dict[str, Any], seed_tele: dict[str, Any])
     )
     incoming_status = str(seed_tele.get("dcp_seed_status") or "disabled")
     cur_status = str(cur.get("dcp_seed_status") or "disabled")
-    if _DCP_SEED_STATUS_PRIORITY.get(incoming_status, -1) >= _DCP_SEED_STATUS_PRIORITY.get(cur_status, -1):
+    if _DCP_SEED_STATUS_PRIORITY.get(incoming_status, -1) >= _DCP_SEED_STATUS_PRIORITY.get(
+        cur_status, -1
+    ):
         cur["dcp_seed_status"] = incoming_status
     for ms_key in ("dcp_seed_duration_ms", "dcp_assembly_ms", "dcp_render_ms", "dcp_total_ms"):
         cur[ms_key] = round(
@@ -633,6 +622,15 @@ class _DelegationRun:
 
 
 @closes_lanes
+def _specialist_output_incomplete(text: str, metadata: dict) -> bool:
+    """Keep cut-off generations on the architect synthesis path."""
+    return (
+        metadata.get("finish_reason") == "length"
+        or metadata.get("completion_reason") == "length"
+        or len(re.findall(r"^\s*```", text, re.MULTILINE)) % 2 == 1
+    )
+
+
 def _run_specialist_loop(
     question: str,
     context: str,
@@ -684,16 +682,22 @@ def _run_specialist_loop(
     # Coding tasks (USACO, competitive programming) need more specialist time
     _q_lower = f"{question}\n{brief}".lower()
     _coding_time_signals = (
-        "usaco", "codeforces", "leetcode", "sample input", "input format",
-        "output format", "stdin", "write a python", "implement",
-        "algorithm", "write code",
+        "usaco",
+        "codeforces",
+        "leetcode",
+        "sample input",
+        "input format",
+        "output format",
+        "stdin",
+        "write a python",
+        "implement",
+        "algorithm",
+        "write code",
     )
     _is_coding = any(s in _q_lower for s in _coding_time_signals)
     _specialist_cap = cfg.specialist_max_seconds * 2.5 if _is_coding else cfg.specialist_max_seconds
     specialist_time_budget_s = (
-        min(_specialist_cap, float(time_budget_s))
-        if time_budget_s is not None
-        else _specialist_cap
+        min(_specialist_cap, float(time_budget_s)) if time_budget_s is not None else _specialist_cap
     )
     q_for_specialist = _trim_block(question, cfg.specialist_question_chars)
     brief_for_specialist = _trim_block(brief, cfg.specialist_brief_chars)
@@ -724,10 +728,7 @@ def _run_specialist_loop(
         # design guidance.  Previously only the brief was passed, so the
         # specialist never saw the actual problem (constraints, examples,
         # method signatures).
-        specialist_task = (
-            f"{q_for_specialist}\n\n"
-            f"## Architect guidance\n{brief_for_specialist}"
-        )
+        specialist_task = f"{q_for_specialist}\n\n## Architect guidance\n{brief_for_specialist}"
         # Retrieve corpus context once for the delegation (turn 0 only)
         corpus_ctx = (
             build_corpus_context(
@@ -739,6 +740,7 @@ def _run_specialist_loop(
             if cfg.specialist_corpus_context
             else ""
         )
+
         # DCP-4 (J7): advisory pre-assembled code bundle (flag-gated, default off).
         # No-op (returns corpus_ctx unchanged) when dcp_pre_assembly is off; otherwise seeds
         # the specialist with relevant code via the same ColGREP the REPL uses reactively.
@@ -770,7 +772,11 @@ def _run_specialist_loop(
             if elapsed_s >= specialist_time_budget_s:
                 log.warning(
                     "Specialist loop timeout: role=%s mode=%s turns=%d elapsed=%.1fs budget=%.1fs",
-                    delegate_to, delegate_mode, _turn, elapsed_s, specialist_time_budget_s,
+                    delegate_to,
+                    delegate_mode,
+                    _turn,
+                    elapsed_s,
+                    specialist_time_budget_s,
                 )
                 timed_out = True
                 report = (deleg_last_output or "").strip()
@@ -847,6 +853,9 @@ def _run_specialist_loop(
                     llm_elapsed_ms,
                     infer_meta_last,
                 )
+            if _specialist_output_incomplete(raw_deleg_output, infer_meta_last):
+                report = raw_deleg_output.strip()
+                break  # Synthesize partial evidence; never execute cut-off code.
             code = extract_code_from_response(code)
             code = auto_wrap_final(code)
             if cfg.trace_enabled:
@@ -870,7 +879,8 @@ def _run_specialist_loop(
                     report_rescued = True
                     log.info(
                         "Dedup guard: identical code on turn %d, returning existing output as report (%d chars)",
-                        _turn, len(report),
+                        _turn,
+                        len(report),
                     )
                 break
             _prev_code_hash = _code_hash
@@ -879,11 +889,22 @@ def _run_specialist_loop(
             # the investigation report — return it to the architect for
             # synthesis instead of discarding it or looping.
             if "FINAL(" not in code and not any(
-                ln.strip() and not ln.strip().startswith("#")
-                and any(ln.strip().startswith(kw) for kw in (
-                    "def ", "class ", "for ", "while ", "if ", "try:",
-                    "print(", "result =", "answer =",
-                ))
+                ln.strip()
+                and not ln.strip().startswith("#")
+                and any(
+                    ln.strip().startswith(kw)
+                    for kw in (
+                        "def ",
+                        "class ",
+                        "for ",
+                        "while ",
+                        "if ",
+                        "try:",
+                        "print(",
+                        "result =",
+                        "answer =",
+                    )
+                )
                 for ln in code.split("\n")
             ):
                 # No executable code found — treat raw prose as report
@@ -892,7 +913,8 @@ def _run_specialist_loop(
                     report_rescued = True
                     log.info(
                         "Delegation prose report (turn %d): %d chars returned to architect",
-                        _turn, len(report),
+                        _turn,
+                        len(report),
                     )
                     break
             # Code-report rescue: specialist returned substantial code/design
@@ -905,8 +927,7 @@ def _run_specialist_loop(
             _has_blocked_input = "input()" in code and "CALL(" not in code
             if "FINAL(" not in code and not _has_blocked_input:
                 non_comment_lines = [
-                    ln for ln in code.split("\n")
-                    if ln.strip() and not ln.strip().startswith("#")
+                    ln for ln in code.split("\n") if ln.strip() and not ln.strip().startswith("#")
                 ]
                 if len(non_comment_lines) >= 6 or len(code.strip()) >= 400:
                     report = raw_deleg_output.strip() or code.strip()
@@ -914,14 +935,12 @@ def _run_specialist_loop(
                         report_rescued = True
                         log.info(
                             "Delegation code report rescue (turn %d): %d chars returned to architect",
-                            _turn, len(report),
+                            _turn,
+                            len(report),
                         )
                         break
             # Comment-only guard
-            if all(
-                not ln.strip() or ln.strip().startswith("#")
-                for ln in code.split("\n")
-            ):
+            if all(not ln.strip() or ln.strip().startswith("#") for ln in code.split("\n")):
                 deleg_last_error = (
                     "Your output was all comments — no executable code ran. "
                     "Write Python code that computes the answer and call FINAL(answer)."
@@ -962,15 +981,19 @@ def _run_specialist_loop(
                     _err_type = "timeout"
                 else:
                     _err_type = "runtime_error"
-                repl_turn_errors.append({
-                    "turn": _turn,
-                    "error": _err_type,
-                    "detail": _err[:200],
-                })
+                repl_turn_errors.append(
+                    {
+                        "turn": _turn,
+                        "error": _err_type,
+                        "detail": _err[:200],
+                    }
+                )
         else:
             log.warning(
                 "Specialist loop turn cap reached: role=%s mode=%s turns=%d",
-                delegate_to, delegate_mode, max_delegate_turns,
+                delegate_to,
+                delegate_mode,
+                max_delegate_turns,
             )
             report = deleg_repl.get_state()
         # REQUEST-LOCAL invocation records captured at the _invoke_tool chokepoint
@@ -990,37 +1013,47 @@ def _run_specialist_loop(
                 elif isinstance(inv.result, dict):
                     _output_tokens = len(str(inv.result)) // 4
             phase_tool_timings.append(
-                {"tool_name": inv.tool_name, "elapsed_ms": inv.elapsed_ms, "success": inv.success,
-                 "output_tokens": _output_tokens}
+                {
+                    "tool_name": inv.tool_name,
+                    "elapsed_ms": inv.elapsed_ms,
+                    "success": inv.success,
+                    "output_tokens": _output_tokens,
+                }
             )
             # Capture web_research results for Search-R1 reward pipeline
-            if inv.tool_name == "web_research" and inv.success and isinstance(getattr(inv, "result", None), dict):
+            if (
+                inv.tool_name == "web_research"
+                and inv.success
+                and isinstance(getattr(inv, "result", None), dict)
+            ):
                 wr = inv.result
-                phase_tool_timings.append({
-                    "tool_name": "_web_research_result",
-                    "web_research_data": {
-                        "success": wr.get("success", True),
-                        "error": wr.get("error", ""),
-                        "no_results_reason": wr.get("no_results_reason", ""),
-                        "query": wr.get("query", ""),
-                        "search_backend": wr.get("search_backend", ""),
-                        "search_result_count": wr.get("search_result_count", 0),
-                        "pages_fetched": wr.get("pages_fetched", 0),
-                        "pages_synthesized": wr.get("pages_synthesized", 0),
-                        "pages_irrelevant": wr.get("pages_irrelevant", 0),
-                        "irrelevant_rate": wr.get("irrelevant_rate", 0.0),
-                        "total_elapsed_ms": wr.get("total_elapsed_ms", 0.0),
-                        "sources": [
-                            {
-                                "url": s.get("url", ""),
-                                "title": s.get("title", ""),
-                                **({"relevant": s["relevant"]} if "relevant" in s else {}),
-                            }
-                            for s in wr.get("sources", [])
-                            if isinstance(s, dict)
-                        ],
-                    },
-                })
+                phase_tool_timings.append(
+                    {
+                        "tool_name": "_web_research_result",
+                        "web_research_data": {
+                            "success": wr.get("success", True),
+                            "error": wr.get("error", ""),
+                            "no_results_reason": wr.get("no_results_reason", ""),
+                            "query": wr.get("query", ""),
+                            "search_backend": wr.get("search_backend", ""),
+                            "search_result_count": wr.get("search_result_count", 0),
+                            "pages_fetched": wr.get("pages_fetched", 0),
+                            "pages_synthesized": wr.get("pages_synthesized", 0),
+                            "pages_irrelevant": wr.get("pages_irrelevant", 0),
+                            "irrelevant_rate": wr.get("irrelevant_rate", 0.0),
+                            "total_elapsed_ms": wr.get("total_elapsed_ms", 0.0),
+                            "sources": [
+                                {
+                                    "url": s.get("url", ""),
+                                    "title": s.get("title", ""),
+                                    **({"relevant": s["relevant"]} if "relevant" in s else {}),
+                                }
+                                for s in wr.get("sources", [])
+                                if isinstance(s, dict)
+                            ],
+                        },
+                    }
+                )
     except (InferenceError, ConnectionError, TimeoutError, OSError) as e:
         report = f"[Delegation failed: {e}]"
         err_text = str(e).lower()
@@ -1029,22 +1062,32 @@ def _run_specialist_loop(
             for marker in ("timeout", "timed out", "deadline", "lock timeout", "cancel")
         )
         return SpecialistResult(
-            report, 0, tools_called, phase_tool_timings, timed_out,
-            report_rescued, infer_meta_last, repl_turn_errors,
+            report,
+            0,
+            tools_called,
+            phase_tool_timings,
+            timed_out,
+            report_rescued,
+            infer_meta_last,
+            repl_turn_errors,
         )
     except Exception as e:
         report = f"[Delegation failed (unexpected): {e}]"
         return SpecialistResult(
-            report, 0, tools_called, phase_tool_timings, timed_out,
-            report_rescued, infer_meta_last, repl_turn_errors,
+            report,
+            0,
+            tools_called,
+            phase_tool_timings,
+            timed_out,
+            report_rescued,
+            infer_meta_last,
+            repl_turn_errors,
         )
     finally:
         if _dcp_seed_telemetry:
-            _dcp_seed_telemetry["reactive_search_read_calls"] = (
-                _count_reactive_search_read_calls(
-                    deleg_repl,
-                    post_seed_exp_idx=_post_seed_exp_events,
-                )
+            _dcp_seed_telemetry["reactive_search_read_calls"] = _count_reactive_search_read_calls(
+                deleg_repl,
+                post_seed_exp_idx=_post_seed_exp_events,
             )
             _dcp_seed_telemetry["dcp_seed_discovery_calls"] = _seed_discovery_calls
             phase_tool_timings.append(
@@ -1190,7 +1233,9 @@ def _architect_delegated_answer(
         effective_max_loops = min(max_loops, 1)
         log.warning(
             "Re-entrant delegation detected (depth=%d), reducing max_loops %d -> %d",
-            depth, max_loops, effective_max_loops,
+            depth,
+            max_loops,
+            effective_max_loops,
         )
     else:
         effective_max_loops = max_loops
@@ -1238,6 +1283,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         build_architect_investigate_prompt,
         build_architect_synthesis_prompt,
     )
+
     question = run.question
     context = run.context
     primitives = run.primitives
@@ -1271,7 +1317,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         if time.perf_counter() >= delegation_deadline_s:
             log.warning(
                 "Delegation total timeout: elapsed=%.1fs budget=%.1fs",
-                total_elapsed_s, total_budget_s,
+                total_elapsed_s,
+                total_budget_s,
             )
             stats["break_reason"] = "wall_clock_budget"
             break
@@ -1290,7 +1337,11 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
 
         decision_result = _run_architect_decision(
-            prompt_text, question, primitives, architect_role, tool_registry,
+            prompt_text,
+            question,
+            primitives,
+            architect_role,
+            tool_registry,
             tool_context=tool_context,
             synthesis=loop > 0,
         )
@@ -1323,7 +1374,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         # on a miss instead of ever serving unparsed prose to the user or
         # silently clamping an unrecognized delegate_to/delegate_mode.
         decision = resolve_architect_decision(
-            arch_response, primitives=primitives, architect_role=architect_role,
+            arch_response,
+            primitives=primitives,
+            architect_role=architect_role,
         )
         decision_answer = str(decision.get("answer", "") or "").strip()
         if decision["mode"] == "direct" and decision_answer.startswith("[ERROR:"):
@@ -1350,7 +1403,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             }
         )
 
-        log.info(f"Architect loop {loop}: {decision['mode']} ({phase_a_ms:.0f}ms, {computation_turns} turns)")
+        log.info(
+            f"Architect loop {loop}: {decision['mode']} ({phase_a_ms:.0f}ms, {computation_turns} turns)"
+        )
 
         decision = _apply_decision_guards(decision, question, loop, primitives, architect_role)
 
@@ -1368,7 +1423,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         # Running the specialist on the final iteration wastes hundreds of
         # seconds and the result is thrown away by forced synthesis anyway.
         if loop >= max_loops:
-            log.info("Architect still wants to investigate on last loop (%d), forcing synthesis", loop)
+            log.info(
+                "Architect still wants to investigate on last loop (%d), forcing synthesis", loop
+            )
             stats["break_reason"] = "max_loops"
             break
 
@@ -1387,7 +1444,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         if brief_key in previous_brief_keys:
             log.warning(
                 "Semantic dedup: duplicate brief+target (loop %d, target=%s), forcing synthesis",
-                loop, delegate_to,
+                loop,
+                delegate_to,
             )
             stats["break_reason"] = "semantic_dedup"
             break
@@ -1397,7 +1455,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         if cumulative_delegate_tokens > DELEGATION_MAX_TOTAL_TOKENS:
             log.warning(
                 "Token budget exceeded: %d > %d tokens across delegation loops, forcing synthesis",
-                cumulative_delegate_tokens, DELEGATION_MAX_TOTAL_TOKENS,
+                cumulative_delegate_tokens,
+                DELEGATION_MAX_TOTAL_TOKENS,
             )
             stats["break_reason"] = "token_budget"
             break
@@ -1410,7 +1469,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             if all(r == delegate_to for r in recent):
                 log.warning(
                     "Role repetition guard: %s delegated %d consecutive times, forcing synthesis",
-                    delegate_to, DELEGATION_MAX_SAME_TARGET,
+                    delegate_to,
+                    DELEGATION_MAX_SAME_TARGET,
                 )
                 stats["break_reason"] = "role_repetition"
                 break
@@ -1428,13 +1488,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
         # ── Delegation result cache: check before running specialist ──
         from src.delegation_cache import get_delegation_cache as _get_deleg_cache
+
         _deleg_cache = _get_deleg_cache()
         _cache_key = _deleg_cache.make_key(brief, delegate_to)
         phase_tool_timings: list[dict] = []
         specialist_repl_errors: list[dict] = []
-        stats["delegation_cache_lookups"] = (
-            int(stats.get("delegation_cache_lookups", 0) or 0) + 1
-        )
+        stats["delegation_cache_lookups"] = int(stats.get("delegation_cache_lookups", 0) or 0) + 1
         # Legacy cache entries contain only the loop-compressed text. They
         # cannot safely stand in for the original user-facing report.
         _cached = _deleg_cache.get(_cache_key, require_full_report=True)
@@ -1451,17 +1510,15 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             specialist_infer_meta: dict = {}
             if report_handle:
                 stats["report_handles"].append(report_handle)
-            stats["delegation_cache_hits"] = (
-                int(stats.get("delegation_cache_hits", 0) or 0) + 1
-            )
+            stats["delegation_cache_hits"] = int(stats.get("delegation_cache_hits", 0) or 0) + 1
             log.info(
                 "Delegation cache hit (loop %d, target=%s, age=%.0fs)",
-                loop, delegate_to, _cached.age_seconds,
+                loop,
+                delegate_to,
+                _cached.age_seconds,
             )
         else:
-            stats["delegation_cache_misses"] = (
-                int(stats.get("delegation_cache_misses", 0) or 0) + 1
-            )
+            stats["delegation_cache_misses"] = int(stats.get("delegation_cache_misses", 0) or 0) + 1
             specialist_deadline_s = min(
                 delegation_deadline_s, time.perf_counter() + specialist_budget_s
             )
@@ -1492,7 +1549,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             # Rescued reports are returned in full, so skip the (discarded)
             # summarization call; the report handle is still persisted.
             report_for_loop, report_handle = _compress_report_for_loop(
-                report, question, primitives, delegate_to,
+                report,
+                question,
+                primitives,
+                delegate_to,
                 skip_summary=report_rescued,
             )
             final_report = full_report if report_rescued else report_for_loop
@@ -1504,7 +1564,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             if cache_report and not cache_report.startswith(("[ERROR", "[Delegation failed")):
                 delegate_tokens_for_cache = primitives.total_tokens_generated - tokens_before
                 _deleg_cache.put(
-                    _cache_key, cache_report, delegate_to,
+                    _cache_key,
+                    cache_report,
+                    delegate_to,
                     tokens_used=delegate_tokens_for_cache,
                     report_handle=report_handle,
                     full_report=full_report,
@@ -1561,14 +1623,14 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 tokens_generated=delegate_tokens,
                 metadata={
                     "inference_meta": {
-                    "transport": specialist_infer_meta.get("transport"),
-                    "completion_reason": specialist_infer_meta.get("completion_reason"),
-                    "prompt_ms": specialist_infer_meta.get("prompt_ms"),
-                    "gen_ms": specialist_infer_meta.get("gen_ms"),
-                    "first_token_ms": specialist_infer_meta.get("first_token_ms"),
-                    "chunks": specialist_infer_meta.get("stream_chunks"),
-                    "tokens": specialist_infer_meta.get("tokens"),
-                    "llm_elapsed_ms": specialist_infer_meta.get("llm_elapsed_ms"),
+                        "transport": specialist_infer_meta.get("transport"),
+                        "completion_reason": specialist_infer_meta.get("completion_reason"),
+                        "prompt_ms": specialist_infer_meta.get("prompt_ms"),
+                        "gen_ms": specialist_infer_meta.get("gen_ms"),
+                        "first_token_ms": specialist_infer_meta.get("first_token_ms"),
+                        "chunks": specialist_infer_meta.get("stream_chunks"),
+                        "tokens": specialist_infer_meta.get("tokens"),
+                        "llm_elapsed_ms": specialist_infer_meta.get("llm_elapsed_ms"),
                     },
                     "repl_turn_errors": specialist_repl_errors,
                 },
@@ -1584,7 +1646,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             break
         # If specialist already produced a substantial report (prose/code rescue),
         # return it directly to avoid an expensive architect synthesis hop.
-        if report_rescued:
+        if report_rescued and not _specialist_output_incomplete(
+            final_report, specialist_infer_meta
+        ):
             stats["break_reason"] = "specialist_report"
             run.finalize_tool_stats(loop + 1)
             return final_report, stats
@@ -1607,7 +1671,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 "Skipping forced synthesis: deadline exhausted or timeout fallback enabled (%s)",
                 stats.get("break_reason"),
             )
-            fallback = full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]"
+            fallback = (
+                full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]"
+            )
             return fallback, stats
         # Force architect to synthesize with whatever we have
         log.warning(f"Architect delegation capped at {max_loops} loops, forcing synthesis")
@@ -1622,12 +1688,15 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             forced_prompt = (
                 f"You MUST answer now. Independently verify the reports against the question, check calculations and code edge cases, correct errors, and provide the actual answer. Do not respond with Approved.\n\n"
                 f"Question: {question[:2000]}\n\n"
-                f"Investigation reports:\n" + neutralise_control_tokens("\n---\n".join(reports[-3:]))  # Last 3 reports (CT-12.3c)
+                f"Investigation reports:\n"
+                + neutralise_control_tokens(
+                    "\n---\n".join(reports[-3:])
+                )  # Last 3 reports (CT-12.3c)
             )
         try:
             n_tokens = max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens)
             if architect_role in DS41F_ROLES:
-                n_tokens = max(1536, n_tokens)
+                n_tokens = max(3072, n_tokens)
             with thinking_controls_scope(
                 **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
             ):

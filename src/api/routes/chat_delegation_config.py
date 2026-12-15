@@ -31,11 +31,13 @@ def _architect_thinking_controls(
 
     effort_env = (
         "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_EFFORT"
-        if synthesis else "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT"
+        if synthesis
+        else "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT"
     )
     budget_env = (
         "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS"
-        if synthesis else "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS"
+        if synthesis
+        else "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS"
     )
     effort_default = DS41F_SYNTHESIS_EFFORT if synthesis else DS41F_INVESTIGATION_EFFORT
     budget_default = (
@@ -92,7 +94,6 @@ def _get_delegation_depth() -> int:
     return getattr(_delegation_local, "depth", 0)
 
 
-
 @dataclass(frozen=True)
 class DelegationConfig:
     specialist_turn_n_tokens: int
@@ -122,12 +123,14 @@ class DelegationConfig:
     @classmethod
     def from_env(cls) -> "DelegationConfig":
         return cls(
-            specialist_turn_n_tokens=_env_int("ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS", 256),
+            specialist_turn_n_tokens=_env_int(
+                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS", 256
+            ),
             specialist_turn_n_tokens_summary=_env_int(
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_SUMMARY", 192
             ),
             specialist_turn_n_tokens_code=_env_int(
-                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_CODE", 768
+                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_CODE", 4096
             ),
             specialist_turn_n_tokens_default=_env_int(
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT", 224
@@ -160,7 +163,10 @@ class DelegationConfig:
             in {"1", "true", "yes", "on"},
             summarize_long_reports=os.environ.get(
                 "ORCHESTRATOR_DELEGATION_SUMMARIZE_LONG_REPORTS", "1"
-            ).strip().lower() in {"1", "true", "yes", "on"},
+            )
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
             summarize_report_chars=max(
                 800,
                 _env_int("ORCHESTRATOR_DELEGATION_SUMMARIZE_REPORT_CHARS", 2800),
@@ -183,13 +189,20 @@ class DelegationConfig:
             ),
             specialist_corpus_context=os.environ.get(
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_CORPUS_CONTEXT", "0"
-            ).strip().lower() in {"1", "true", "yes", "on"},
+            )
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
             compact_specialist_prompt=os.environ.get(
                 "ORCHESTRATOR_DELEGATION_COMPACT_SPECIALIST_PROMPT", "1"
-            ).strip().lower() in {"1", "true", "yes", "on"},
-            report_handles=os.environ.get(
-                "ORCHESTRATOR_DELEGATION_REPORT_HANDLES", "1"
-            ).strip().lower() in {"1", "true", "yes", "on"},
+            )
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
+            report_handles=os.environ.get("ORCHESTRATOR_DELEGATION_REPORT_HANDLES", "1")
+            .strip()
+            .lower()
+            in {"1", "true", "yes", "on"},
             report_handle_chars=max(
                 1200,
                 _env_int("ORCHESTRATOR_DELEGATION_REPORT_HANDLE_CHARS", 2600),
@@ -201,7 +214,6 @@ class DelegationConfig:
                 "ORCHESTRATOR_DELEGATION_ARCHITECT_COMPUTE_N_TOKENS", -1
             ),
         )
-
 
 
 def _delegation_config() -> DelegationConfig:
@@ -221,15 +233,33 @@ def _delegation_specialist_turn_token_cap(
     q = f"{question}\n{brief}".lower()
     summary_signals = ("summarize", "summary", "extract key", "bullet")
     coding_signals = (
-        "implement", "write code", "class ", "function", "refactor", "patch",
-        "multi-file", "api", "middleware", "algorithm",
-        "usaco", "codeforces", "leetcode", "sample input", "input format",
-        "output format", "stdin", "write a python",
+        "implement",
+        "write code",
+        "class ",
+        "function",
+        "refactor",
+        "patch",
+        "multi-file",
+        "api",
+        "middleware",
+        "algorithm",
+        "usaco",
+        "codeforces",
+        "leetcode",
+        "sample input",
+        "input format",
+        "output format",
+        "stdin",
+        "write a python",
     )
-    if delegate_to == "worker_summarize" or any(s in q for s in summary_signals):
-        base = min(base, cfg.specialist_turn_n_tokens_summary)
-    elif any(s in q for s in coding_signals):
+    if any(s in q for s in coding_signals):
         base = max(base, cfg.specialist_turn_n_tokens_code)
+    elif delegate_to == "worker_summarize" or any(s in q for s in summary_signals):
+        base = min(base, cfg.specialist_turn_n_tokens_summary)
+    elif delegate_to == "worker_math" or any(
+        s in q for s in ("compute", "calculate", "sympy", "symbolic", "derive", "equation", "math")
+    ):
+        base = max(base, 2048)
     else:
         base = min(base, cfg.specialist_turn_n_tokens_default)
     return max(96, base)

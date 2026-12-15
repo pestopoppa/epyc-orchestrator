@@ -541,7 +541,7 @@ class TestDelegationTokenCaps:
             force_response_on_cap=True,
         )
         assert answer
-        assert primitives.llm_call.call_args_list[-1].kwargs.get("n_tokens") == 128
+        assert primitives.llm_call.call_args_list[-1].kwargs.get("n_tokens") == 3072
 
     def test_timeout_break_skips_forced_synthesis_call(self):
         from src.api.routes.chat_delegation import _architect_delegated_answer

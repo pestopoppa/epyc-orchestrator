@@ -7,6 +7,7 @@ tracked LLM calls, and tool/script invocation.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -349,20 +350,24 @@ class _ContextMixin:
 
         from src.repl_environment.parallel_dispatch import locked_state
 
-        turn = int(getattr(self, "_provisional_turn", 0) or getattr(self, "_execution_count", 0) or 0)
+        turn = int(
+            getattr(self, "_provisional_turn", 0) or getattr(self, "_execution_count", 0) or 0
+        )
         with locked_state(self):
             seq = int(getattr(self, "_provisional_seq", 0)) + 1
             self._provisional_seq = seq
             buf = getattr(self, "_provisional_answers", None)
             if buf is None:
                 buf = self._provisional_answers = []
-            buf.append({
-                "turn": turn,
-                "seq": seq,
-                "raw": raw_text,
-                "raw_type": raw_type,
-                "is_json": is_json,
-            })
+            buf.append(
+                {
+                    "turn": turn,
+                    "seq": seq,
+                    "raw": raw_text,
+                    "raw_type": raw_type,
+                    "is_json": is_json,
+                }
+            )
             if len(buf) > MAX_PROVISIONAL_ANSWERS:
                 del buf[: len(buf) - MAX_PROVISIONAL_ANSWERS]
 
@@ -395,9 +400,11 @@ class _ContextMixin:
 
         # Build exploration summary for context
         strategy_summary = self._exploration_log.get_strategy_summary()
-        last_tools = [
-            e.function for e in self._exploration_log.events[-5:]
-        ] if self._exploration_log.events else []
+        last_tools = (
+            [e.function for e in self._exploration_log.events[-5:]]
+            if self._exploration_log.events
+            else []
+        )
 
         # Query episodic memory for similar stuck situations
         memory_guidance = ""
@@ -422,6 +429,7 @@ class _ContextMixin:
             last_tool = last_tools[-1]
             try:
                 from src.repl_environment.suggestions import generate_suggestions
+
                 suggestions = generate_suggestions(last_tool, max_suggestions=3)
                 if suggestions:
                     tool_suggestions = f"\n## Suggested next tools\n{suggestions}"
@@ -586,7 +594,9 @@ class _ContextMixin:
         from src.registry.tool_registry import ToolOutput
 
         if isinstance(result, ToolOutput):
-            return result.output if result.ok and result.status == "success" else result.to_machine()
+            return (
+                result.output if result.ok and result.status == "success" else result.to_machine()
+            )
         return result
 
     def _tool_repl(self, tool_name: str, **kwargs: Any) -> Any:
@@ -603,7 +613,17 @@ class _ContextMixin:
             output = strip_tool_output_envelope(answer["output"])
             if output != answer["output"]:
                 answer = {**answer, "output": output}
-        return strip_tool_output_envelope(str(answer))
+        text = str(answer)
+        if text.startswith('"') and text.endswith('"'):
+            try:
+                decoded = json.loads(text)
+            except ValueError:
+                pass
+            else:
+                stripped = strip_tool_output_envelope(decoded)
+                if stripped != decoded:
+                    return stripped
+        return strip_tool_output_envelope(text)
 
     def _invoke_tool(self, tool_name: str, **kwargs) -> Any:
         """Invoke a registered tool and capture request-local telemetry.
@@ -638,8 +658,11 @@ class _ContextMixin:
         try:
             # Idempotent write tools: a regenerated snippet must not repeat a write-type
             # CALL that already succeeded in this request (see write_dedupe.py).
-            _tool_obj = getattr(self.tool_registry, "_tools", {}).get(tool_name) \
-                if isinstance(getattr(self.tool_registry, "_tools", None), dict) else None
+            _tool_obj = (
+                getattr(self.tool_registry, "_tools", {}).get(tool_name)
+                if isinstance(getattr(self.tool_registry, "_tools", None), dict)
+                else None
+            )
             if _tool_obj is not None and self._tool_budget_bucket(_tool_obj) == "write":
                 _se_journal = getattr(self, "_side_effect_journal", None)
                 if _se_journal is not None:
@@ -680,7 +703,10 @@ class _ContextMixin:
                 from src.repl_environment.write_dedupe import guarded_call, _sha
 
                 _res = guarded_call(
-                    self, tool_name, ("call", tool_name, _sha(kwargs)), "same",
+                    self,
+                    tool_name,
+                    ("call", tool_name, _sha(kwargs)),
+                    "same",
                     lambda: self._dispatch_tool(tool_name, **kwargs),
                 )
                 _result = _res
@@ -706,6 +732,7 @@ class _ContextMixin:
                 _succ, _res = _ok, _result
                 try:
                     from src.registry.tool_registry import ToolOutput as _ToolOutput
+
                     _is_envelope = isinstance(_result, _ToolOutput)
                 except Exception:  # pragma: no cover - import guard
                     _is_envelope = (
@@ -731,7 +758,9 @@ class _ContextMixin:
             if _dep is not None:  # HIL-15, default off
                 try:
                     _dep.observe(
-                        tool_name, kwargs, getattr(_result, "output", _result),
+                        tool_name,
+                        kwargs,
+                        getattr(_result, "output", _result),
                         ok=bool(getattr(_result, "ok", _ok)),
                     )
                 except Exception:  # telemetry must never fail a tool call
@@ -748,12 +777,18 @@ class _ContextMixin:
                         _s_ok = bool(getattr(_result, "ok", _ok))
                         _s_res = getattr(_result, "output", _result)
                     record_supersede_tool_call(
-                        _supersede_log, tool_name, kwargs, _s_res, is_error=not _s_ok,
+                        _supersede_log,
+                        tool_name,
+                        kwargs,
+                        _s_res,
+                        is_error=not _s_ok,
                     )
                 except Exception:  # telemetry must never fail a tool call
                     pass
 
-    def _observe_step(self, steps: Any, tool_name: str, kwargs: dict, result: Any, t0: float) -> None:
+    def _observe_step(
+        self, steps: Any, tool_name: str, kwargs: dict, result: Any, t0: float
+    ) -> None:
         """HIL-13a: close one call's nesting scope and record it if outermost. Never raises."""
         from src.trace.step_events import exc_in_flight
 
@@ -763,7 +798,11 @@ class _ContextMixin:
                 tools = getattr(getattr(self, "tool_registry", None), "_tools", None)
                 tool = tools.get(tool_name) if isinstance(tools, dict) else None
                 steps.observe_call(
-                    tool_name, kwargs, result, exc=exc_in_flight(), t0=t0,
+                    tool_name,
+                    kwargs,
+                    result,
+                    exc=exc_in_flight(),
+                    t0=t0,
                     side_effects=list(getattr(tool, "side_effects", []) or []),
                 )
         except Exception:  # telemetry must never fail a tool call
@@ -802,7 +841,9 @@ class _ContextMixin:
             if dep is not None:
                 try:
                     dep.observe(
-                        tool_name, kwargs, getattr(result, "output", result),
+                        tool_name,
+                        kwargs,
+                        getattr(result, "output", result),
                         ok=bool(getattr(result, "ok", ok)),
                     )
                 except Exception:  # telemetry must never fail a tool call
@@ -890,9 +931,12 @@ class _ContextMixin:
                         shadow_joint_tools = {
                             n: sch
                             for n in offered
-                            if (sch := registry_parameters_to_full_schema(
-                                getattr(_tools.get(n), "parameters", None)
-                            )) is not None
+                            if (
+                                sch := registry_parameters_to_full_schema(
+                                    getattr(_tools.get(n), "parameters", None)
+                                )
+                            )
+                            is not None
                         } or None
                     except Exception:
                         shadow_joint_tools = None
@@ -980,8 +1024,7 @@ class _ContextMixin:
                         from src.registry.effect_wal import EffectClass
 
                         _call_id = str(
-                            (invoke_ctx or {}).get("effect_call_id")
-                            or f"call_{_uuid.uuid4().hex}"
+                            (invoke_ctx or {}).get("effect_call_id") or f"call_{_uuid.uuid4().hex}"
                         )
                         _sess = str((invoke_ctx or {}).get("session_id") or "default")
                         _active_wal.begin_call(
@@ -1138,7 +1181,9 @@ class _ContextMixin:
                     fallback_role=str(self.role),
                     enabled=True,
                 ).role
-                selector_url = str(urls.get(_pa_role) if _pa_role in urls else urls.get(str(self.role)))
+                selector_url = str(
+                    urls.get(_pa_role) if _pa_role in urls else urls.get(str(self.role))
+                )
             else:
                 selector_url = str(urls.get(str(self.role)))
         read_set = {
@@ -1313,7 +1358,8 @@ class _ContextMixin:
             return []
 
         tools = self.tool_registry.list_tools(
-            role=self.role, context=getattr(self, "tool_context", None),
+            role=self.role,
+            context=getattr(self, "tool_context", None),
         )
         from src.features import features as _features
 
@@ -1324,7 +1370,14 @@ class _ContextMixin:
             return rest if deferred else visible
         return tools
 
-    def _grep_history(self, pattern: str, context_lines: int = 0, offset: int = 0, count: bool = False, page_size: int = 10) -> str:
+    def _grep_history(
+        self,
+        pattern: str,
+        context_lines: int = 0,
+        offset: int = 0,
+        count: bool = False,
+        page_size: int = 10,
+    ) -> str:
         from src.repl_environment.history_search import search
 
         return search(self, pattern, context_lines, offset, count, page_size)
@@ -1385,7 +1438,7 @@ class _ContextMixin:
         # INF-78 OAB-1: unavailable in a task_root-scoped request (no-op otherwise).
         from src.repl_environment.task_root import scope_refusal as _scope_refusal
 
-        _scope_denial = _scope_refusal('SCRIPT')
+        _scope_denial = _scope_refusal("SCRIPT")
         if _scope_denial is not None:
             raise PermissionError(_scope_denial)
         if self.script_registry is None:

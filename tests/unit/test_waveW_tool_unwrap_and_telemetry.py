@@ -61,6 +61,7 @@ def test_legacy_tool_value_unchanged(monkeypatch):
     "completion",
     [
         'FINAL(TOOL("get_eval_secret", name="alpha"))',
+        'FINAL(CALL("get_eval_secret", name="alpha"))',
         'artifacts["secret"] = TOOL("get_eval_secret", name="alpha"); FINAL_VAR("secret")',
     ],
 )
