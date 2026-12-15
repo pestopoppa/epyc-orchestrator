@@ -24,6 +24,11 @@ from src.task_ir import canonicalize_task_ir
 
 from src.api.routes.chat_pipeline.routing_decision import (
     _TIER_COST_WEIGHTS as _TIER_COST_WEIGHTS,  # noqa: F401 - compatibility re-export
+    bounded_direct_tool_request,
+    cheap_routing_scores,
+    paired_fg,
+    pandora_enabled,
+    pandora_route,
     apply_failure_veto,
     apply_ingest_triviality_guard,
     assess_difficulty,
@@ -129,12 +134,8 @@ def _eval_batch_frontdoor_fits(request: ChatRequest) -> bool:
             resolve_slots,
         )
 
-        slots = resolve_slots(
-            "eval_batch_frontdoor", "eval_batch_frontdoor"
-        ).slots
-        per_slot_tokens = int(LAUNCH_CONTEXT_TOKENS["eval_batch_frontdoor"]) // max(
-            1, int(slots)
-        )
+        slots = resolve_slots("eval_batch_frontdoor", "eval_batch_frontdoor").slots
+        per_slot_tokens = int(LAUNCH_CONTEXT_TOKENS["eval_batch_frontdoor"]) // max(1, int(slots))
     except Exception:
         return False
     prompt_tokens = max(1, (len(str(request.prompt or "")) + 3) // 4)
@@ -230,6 +231,12 @@ def _apply_xmas_enforce_override(
     xmas_meta: dict | None,
 ) -> tuple[list, str]:
     """Apply a guarded X-MAS route override when metadata is enforce-ready."""
+    if (
+        bounded_direct_tool_request(request)
+        and not request.force_role
+        and request.role in (None, "", "frontdoor")
+    ):
+        return routing_decision, routing_strategy
     if not xmas_meta or xmas_meta.get("mode") != "enforce":
         return routing_decision, routing_strategy
     if request.force_role:
@@ -355,8 +362,11 @@ def _route_request(
             ensure_memrl_initialized(state)
 
     decision_model_telemetry: dict = {}
-    gate_kwargs = ({"decision_model_telemetry": decision_model_telemetry}
-                   if features().decision_model_pre_routing else {})
+    gate_kwargs = (
+        {"decision_model_telemetry": decision_model_telemetry}
+        if features().decision_model_pre_routing or pandora_enabled()
+        else {}
+    )
     # Determine routing using HybridRouter if available, otherwise rules
     with routing_stage_timing.timed("route"):
         routing_decision, routing_strategy, skill_context, skill_ids = select_initial_route(
@@ -509,7 +519,9 @@ def _route_request(
     )
 
     # Compute role-specific timeout
-    decode_estimate = resolve_decode_estimate(request, routing_decision, getattr(state, "registry", None))
+    decode_estimate = resolve_decode_estimate(
+        request, routing_decision, getattr(state, "registry", None)
+    )
     timeout_s = (
         resolve_timeout(request, routing_decision, decode_estimate=decode_estimate)
         if decode_estimate is not None
@@ -526,7 +538,7 @@ def _route_request(
     # NO_WEB_TASK_TYPES never matches.
     derive_task_type_from_route(task_ir, routing_decision)
 
-    return RoutingResult(
+    result = RoutingResult(
         task_id=task_id,
         task_ir=task_ir,
         use_mock=use_mock,
@@ -549,6 +561,9 @@ def _route_request(
         xmas_meta=xmas_meta,
         role_model_composition=_role_model_composition,
     )
+    result.routing_metadata = decision_model_telemetry
+    result.routing_metadata["f_scores"] = cheap_routing_scores(router, heuristic_priors)
+    return result
 
 
 async def _route_request_async(
@@ -580,9 +595,8 @@ async def _route_request_async(
 
     result, thread_timing, cache = await asyncio.to_thread(_run)
     routing_embedding_cache.set(cache)
-    if (
-        thread_timing is not None
-        and getattr(thread_timing, "task_id", None) == getattr(result, "task_id", None)
+    if thread_timing is not None and getattr(thread_timing, "task_id", None) == getattr(
+        result, "task_id", None
     ):
         routing_stage_timing._CURRENT.set(thread_timing)
     return result
@@ -689,6 +703,58 @@ def _init_primitives(request: ChatRequest, state) -> LLMPrimitives:
 # ── Stage 5: Plan review gate ───────────────────────────────────────────
 
 
+def _paired_route_shadow(primitives, routing, request, f_scores):
+    """Observe the existing sidecar once on its bounded background worker."""
+    from src.typed_decisions import shadow
+
+    started = time.perf_counter()
+    try:
+        roles = list(routing.routing_decision)
+        questions = shadow.route_questions(roles, candidates=list(f_scores))
+        role = "worker_general"
+        family = None
+        provenance = None
+        if features().typed_decisions_cpu_sidecar:
+            from src.typed_decisions.sidecar_profiles import resolve_sidecar_route
+
+            resolution = resolve_sidecar_route("routing", fallback_role=role, enabled=True)
+            role, family = resolution.role, resolution.family.value
+            provenance = resolution.to_provenance_dict()
+        state = shadow._route_state(request.prompt, request.context or "")
+        result = shadow._run(
+            primitives,
+            state=state,
+            questions=questions,
+            role=role,
+            mode="json",
+            question_family=family,
+        )
+        elapsed = (time.perf_counter() - started) * 1000
+        for decision in result.decisions:
+            if str(decision.question_id) == "role" and not result.failures:
+                paired_fg(routing.routing_metadata, f_scores, dict(decision.probabilities), elapsed)
+        path = shadow._resolve_log_path(None)
+        if path is not None:
+            shadow._append_jsonl(
+                path,
+                shadow._success_record(
+                    surface="chat_pipeline.routing",
+                    mode="json",
+                    role=role,
+                    order=[str(q.id) for q in questions],
+                    state_sha256=shadow._sha256(state),
+                    result=result,
+                    incumbent=dict(
+                        roles=roles, strategy=routing.routing_strategy, task_id=routing.task_id
+                    ),
+                    elapsed_ms=elapsed,
+                    sidecar_profile=provenance,
+                ),
+            )
+    except Exception:
+        log.debug("Paired routing shadow failed open", exc_info=True)
+
+
 def _plan_review_gate(
     request: ChatRequest,
     routing: RoutingResult,
@@ -718,7 +784,23 @@ def _plan_review_gate(
         }
         if features().typed_decisions_cpu_sidecar:
             shadow_kwargs["question_family"] = "routing"
-        submit_route_shadow(primitives, **shadow_kwargs)
+        metadata = getattr(routing, "routing_metadata", None)
+        f_scores = metadata.get("f_scores", {}) if metadata is not None else {}
+        if f_scores and os.environ.get("ORCHESTRATOR_TYPED_DECISIONS_SHADOW_LOG"):
+            from src.typed_decisions.shadow import submit_bounded_shadow_work
+
+            inspect_shadow = True
+            if pandora_enabled():
+                # Probe lazily without executing the shadow on the request thread.
+                marker = []
+                pandora_route(f_scores, lambda: marker.append(True) or f_scores, metadata)
+                inspect_shadow = bool(marker)
+            if inspect_shadow:
+                submit_bounded_shadow_work(
+                    _paired_route_shadow, primitives, routing, request, dict(f_scores)
+                )
+        else:
+            submit_route_shadow(primitives, **shadow_kwargs)
 
     plan_review_result = None
     # RI-3: Force plan review when factual risk is high, regardless of complexity heuristics.

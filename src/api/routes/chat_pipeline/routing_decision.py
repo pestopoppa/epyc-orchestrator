@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import logging
+import re
+import time
 import math
 import os
 from pathlib import Path
@@ -69,9 +73,7 @@ def _vision_only_roles() -> frozenset[str]:
         return _FALLBACK_VISION_ONLY_ROLES
 
 
-def _fence_text_off_vision_roles(
-    routing_decision: list, routing_strategy: str
-) -> tuple[list, str]:
+def _fence_text_off_vision_roles(routing_decision: list, routing_strategy: str) -> tuple[list, str]:
     """Strip vision-only roles from a TEXT request's candidate route.
 
     The learned/hybrid router and the rules classifier can both emit a
@@ -112,9 +114,7 @@ def normalize_ingress_role(role: object) -> object:
     return role
 
 
-def fence_nonserving_route(
-    routing_decision: list, routing_strategy: str
-) -> tuple[list, str]:
+def fence_nonserving_route(routing_decision: list, routing_strategy: str) -> tuple[list, str]:
     """Fail closed when an automatic route names a non-serving action.
 
     Episodic control-plane actions and model-serving routes coexist in the
@@ -204,7 +204,11 @@ DEFAULT_ROUTING_DECODE_RESERVE_TOKENS = 4096
 def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[bool, str]:
     """(route to the long-context role?, human-readable reason for the log)."""
     prompt_tokens = _ceil_div(effective_chars, CONSERVATIVE_CHARS_PER_TOKEN)
-    decode = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
+    decode = (
+        max_tokens
+        if isinstance(max_tokens, int) and max_tokens > 0
+        else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
+    )
     needed = prompt_tokens + decode
     frontdoor = str(Role.FRONTDOOR)
     from src.backends.prefix_len_router import (
@@ -217,9 +221,7 @@ def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[b
     try:
         resolver = get_context_limit_resolver()
         limit = (
-            resolver.max_limit_for_role(frontdoor)
-            if plr_on
-            else resolver.limit_for_role(frontdoor)
+            resolver.max_limit_for_role(frontdoor) if plr_on else resolver.limit_for_role(frontdoor)
         )
     except Exception:
         log.debug("Frontdoor context limit lookup failed", exc_info=True)
@@ -286,9 +288,12 @@ def _long_context_target(effective_chars: int, max_tokens: int | None = None) ->
                 if cand == default_role:
                     continue
                 cand_lim = resolver.max_limit_for_role(cand)
-                if cand_lim is not None and check_slot_fit(
-                    needed, decode, cand_lim.per_request_n_ctx, safety_margin=margin
-                ).fits:
+                if (
+                    cand_lim is not None
+                    and check_slot_fit(
+                        needed, decode, cand_lim.per_request_n_ctx, safety_margin=margin
+                    ).fits
+                ):
                     alternative = (cand, cand_lim)
                     break
         else:
@@ -305,15 +310,22 @@ def _long_context_target(effective_chars: int, max_tokens: int | None = None) ->
         log.warning(
             "Long-context request ~%d tokens exceeds %s per-request n_ctx %d (%s); "
             "routing to %s (n_ctx %d)",
-            needed, default_role, limit.per_request_n_ctx, limit.source,
-            alt_role, alt_limit.per_request_n_ctx,
+            needed,
+            default_role,
+            limit.per_request_n_ctx,
+            limit.source,
+            alt_role,
+            alt_limit.per_request_n_ctx,
         )
         return alt_role
     log.warning(
         "Long-context request ~%d tokens exceeds %s per-request n_ctx %d (%s) and no "
         "larger-context role is configured; the server will refuse it and the caller "
         "gets a typed ContextOverflowError",
-        needed, default_role, limit.per_request_n_ctx, limit.source,
+        needed,
+        default_role,
+        limit.per_request_n_ctx,
+        limit.source,
     )
     return default_role
 
@@ -356,6 +368,156 @@ def _gather_memrl_priors_and_skills(
     except Exception:
         log.debug("Pre-routing MemRL lookup failed open", exc_info=True)
         return {}, cached_route
+
+
+def bounded_direct_tool_request(request: ChatRequest) -> bool:
+    """Recognize supplied straight-line tool programs, never code-generation tasks.
+
+    Parse only the contiguous executable block; the surrounding instructions may
+    constrain output but must not ask for additional implementation work.
+    """
+    prompt = request.prompt or ""
+    if len(prompt) > 1600 or len(request.context or "") > 400:
+        return False
+    if re.search(
+        r"\b(refactor|algorithm|implement|recursive|complexity|multi.file|functions?|class|def|while|for)\b",
+        prompt,
+        re.I,
+    ):
+        return False
+    lines = prompt.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.search(r"\b(?:TOOL|CALL)\(", line)), None)
+    if start is None:
+        return False
+    for end in range(min(len(lines), start + 4), start, -1):
+        try:
+            body = ast.parse("\n".join(lines[start:end])).body
+        except SyntaxError:
+            continue
+        if not 1 <= len(body) <= 4:
+            continue
+        if any(not isinstance(node, (ast.Assign, ast.Expr)) for node in body):
+            continue
+        allowed = (
+            ast.Assign,
+            ast.Expr,
+            ast.Call,
+            ast.Name,
+            ast.Constant,
+            ast.keyword,
+            ast.Load,
+            ast.Store,
+            ast.List,
+            ast.Tuple,
+            ast.Dict,
+        )
+        if any(not isinstance(node, allowed) for stmt in body for node in ast.walk(stmt)):
+            continue
+        calls = [node for stmt in body for node in ast.walk(stmt) if isinstance(node, ast.Call)]
+        if calls and all(
+            isinstance(c.func, ast.Name) and c.func.id in {"TOOL", "CALL", "FINAL"} for c in calls
+        ):
+            if any(c.func.id in {"TOOL", "CALL"} for c in calls) and any(
+                c.func.id == "FINAL" for c in calls
+            ):
+                return True
+    return False
+
+
+def cheap_routing_scores(router, fallback: dict[str, float]) -> dict[str, float]:
+    """Use actual episodic Q when available; otherwise retain heuristic scores."""
+    try:
+        meta = router.last_decision_meta
+        scores = {}
+        for action, score in zip(meta.get("action_topk", []), meta.get("q_topk", [])):
+            if isinstance(score, (int, float)) and math.isfinite(score):
+                route = str(action).split(":", 1)[0]
+                scores[route] = max(scores.get(route, -math.inf), float(score))
+        if scores:
+            return scores
+    except Exception:
+        pass
+    return dict(fallback)
+
+
+def pandora_enabled() -> bool:
+    return (
+        bool(getattr(features(), "pandora_voi_routing", False))
+        or os.environ.get("ORCHESTRATOR_PANDORA_VOI_ROUTING") == "1"
+    )
+
+
+def paired_fg(meta: dict, f: dict, g: dict, latency_ms: float) -> None:
+    """Keep scores in their original units; logging must never affect routing."""
+    try:
+        route_f, route_g = max(f, key=f.get), max(g, key=g.get)
+        routes = f.keys() & g.keys()
+        if not routes:
+            return
+        f = {r: float(f[r]) for r in sorted(routes)}
+        g = {r: float(g[r]) for r in sorted(routes)}
+        if not all(math.isfinite(v) for scores in (f, g) for v in scores.values()):
+            return
+        row = dict(
+            f_scores=f,
+            g_scores=g,
+            route_f=route_f,
+            route_g=route_g,
+            sidecar_latency_ms=latency_ms,
+        )
+        meta["pandora_fg"] = row
+        from src.config import get_config
+
+        path = Path(
+            os.environ.get("ORCHESTRATOR_PANDORA_FG_LOG")
+            or (get_config().paths.log_dir / "pandora_fg_telemetry.jsonl")
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as sink:
+            sink.write(
+                json.dumps(
+                    {"id": str(time.time_ns()), "time": time.time(), **row},
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                + "\n"
+            )
+    except Exception:
+        log.debug("Pandora paired telemetry unavailable", exc_info=True)
+
+
+def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
+    """Lazy, once-per-vector inspection with conservative uncalibrated residuals."""
+    from src.routing.pandora_voi import Residual, expected_improvement, inspect_policy
+
+    cost = float(os.environ.get("ORCHESTRATOR_PANDORA_VOI_COST_G", "0.025"))
+    model = {r: Residual(0.0, 0.25, 0, 0.0) for r in f}
+    g = None
+
+    def open_route(route):
+        nonlocal g
+        if g is None:
+            g = inspect()
+        return g[route]
+
+    decision = inspect_policy(f, model, cost, open_route)
+    margin = (
+        max(
+            (
+                expected_improvement(f[r], model[r].sigma, max(f[s] for s in f if s != r))
+                - max(f[r] - max(f[s] for s in f if s != r), 0)
+                - cost
+                for r in f
+            ),
+            default=-cost,
+        )
+        if len(f) > 1
+        else -cost
+    )
+    meta["pandora_voi_decision"] = dict(
+        inspected=g is not None, cost_g=cost, chosen_route=decision.route, voi_margin=margin
+    )
+    return decision.route
 
 
 def select_initial_route(
@@ -402,8 +564,10 @@ def select_initial_route(
             return [target], "long_context_guard", skill_context, skill_ids
         if effective_chars > 0:
             log.debug("Long-context routing guard: stays on normal routing: %s", detail)
+    if bounded_direct_tool_request(request):
+        return ["frontdoor"], "bounded_direct_tool", skill_context, skill_ids
     cached_memrl_route = None
-    if features().decision_model_pre_routing:
+    if features().decision_model_pre_routing or pandora_enabled():
         from src.typed_decisions.predispatch_classifier import run_pre_routing_gate
 
         memrl_priors = {}
@@ -413,9 +577,57 @@ def select_initial_route(
             )
             if cached_memrl_route is not None:
                 _, _, skill_context, skill_ids = cached_memrl_route
-        gate_meta = run_pre_routing_gate(
-            request.prompt, request.context or "", memrl_priors=memrl_priors
-        )
+        f_scores = cheap_routing_scores(state.hybrid_router, heuristic_priors)
+        if pandora_enabled() and not f_scores:
+            role, _ = classify_and_route(request.prompt, request.context or "", has_image=False)
+            f_scores = {str(role): 0.55, "frontdoor": 0.45}
+        gate_meta = {}
+
+        def inspect_gate():
+            gate_meta.update(
+                run_pre_routing_gate(
+                    request.prompt, request.context or "", memrl_priors=memrl_priors
+                )
+            )
+            gate = gate_meta.get("decision_model_gate") or {}
+            role = gate.get("role")
+            confidence = next(
+                (
+                    c["confidence"]
+                    for c in reversed(gate.get("catalogues", []))
+                    if "confidence" in c
+                ),
+                None,
+            )
+            if role and confidence is not None:
+                # The gate exposes confidence only for its selected role. Log
+                # only that observed score; never invent residual observations
+                # for the unreported alternatives.
+                paired_fg(
+                    gate_meta,
+                    f_scores,
+                    {role: float(confidence)},
+                    gate_meta.get("decision_model_elapsed_ms", 0.0),
+                )
+                g = {
+                    r: float(confidence)
+                    if r == role
+                    else (1 - float(confidence)) / max(1, len(f_scores) - 1)
+                    for r in f_scores
+                }
+                return g
+            if role:
+                # Categorical decisions still reveal a route when probability
+                # scores were unavailable; this indicator is policy-only.
+                return {r: float(r == role) for r in f_scores}
+            return f_scores
+
+        if pandora_enabled() and f_scores:
+            chosen = pandora_route(f_scores, inspect_gate, gate_meta)
+            if decision_model_telemetry is not None:
+                decision_model_telemetry.update(gate_meta)
+            return [chosen], "pandora_voi", skill_context, skill_ids
+        inspect_gate()
         if decision_model_telemetry is not None:
             decision_model_telemetry.update(gate_meta)
         if gate_meta["decision_model_used"]:
@@ -538,9 +750,9 @@ def apply_failure_veto(
 # Long-context payloads (big context) and genuinely hard prompts are never
 # demoted — the guard only catches trivially-easy short prompts that the
 # learned router (MemRL) leaks onto the 80B accuracy/long-context specialist.
-_INGEST_GUARD_MAX_CONTEXT_CHARS = 2000   # above this we assume a real long-context task
-_INGEST_GUARD_EASY_MAX_PROMPT_CHARS = 4000      # difficulty band == "easy"
-_INGEST_GUARD_UNKNOWN_MAX_PROMPT_CHARS = 400    # difficulty signal off/unavailable: be strict
+_INGEST_GUARD_MAX_CONTEXT_CHARS = 2000  # above this we assume a real long-context task
+_INGEST_GUARD_EASY_MAX_PROMPT_CHARS = 4000  # difficulty band == "easy"
+_INGEST_GUARD_UNKNOWN_MAX_PROMPT_CHARS = 400  # difficulty signal off/unavailable: be strict
 
 
 def apply_ingest_triviality_guard(
@@ -663,8 +875,7 @@ def routing_meta(
         "decision_source": routing_strategy,
         "was_forced": bool(request.force_role),
         "heuristic_priors": {
-            k: round(v, 4)
-            for k, v in sorted(heuristic_priors.items(), key=lambda kv: -kv[1])[:4]
+            k: round(v, 4) for k, v in sorted(heuristic_priors.items(), key=lambda kv: -kv[1])[:4]
         },
         "factual_risk_score": round(factual_risk_score, 4),
         "factual_risk_band": factual_risk_band,
@@ -714,7 +925,7 @@ def routing_meta(
             # rewrite here is cheaper than patching each writer.
             ca = router_meta.get("chosen_action")
             if isinstance(ca, str) and ca.endswith(":react"):
-                router_meta["chosen_action"] = ca[:-len(":react")] + ":repl"
+                router_meta["chosen_action"] = ca[: -len(":react")] + ":repl"
             meta.update(router_meta)
         except Exception:
             pass
@@ -723,11 +934,13 @@ def routing_meta(
     # W7 requires the QScorer/replay path to see these fields directly.
     try:
         from src.features import features
+
         if features().ure_uncertainty_shadow_log:
             from src.uncertainty_shadow import (
                 compute_routing_uncertainty,
                 emit_uncertainty_shadow,
             )
+
             uncertainty = compute_routing_uncertainty(meta)
             meta["uncertainty_score"] = uncertainty["score"]
             meta["uncertainty_components"] = uncertainty["components"]
@@ -737,10 +950,12 @@ def routing_meta(
         pass
     try:
         from src.features import features
+
         if features().ure_uncertainty_escalation:
             from src.routing.uncertainty_escalation import (
                 emit_uncertainty_escalation_shadow,
             )
+
             ure_rec = emit_uncertainty_escalation_shadow(
                 meta,
                 request_id=getattr(request, "session_id", None),
@@ -752,6 +967,7 @@ def routing_meta(
 
     try:
         from src.features import features
+
         if features().uncertainty_escalation_signal:
             from src.routing.uncertainty_escalation import evaluate_uncertainty_escalation
 
@@ -792,7 +1008,12 @@ def routing_meta(
             # path-only metadata and dashboard guard as image_path requests.
             for file_path in getattr(request, "files", None) or ():
                 if Path(file_path).suffix.lower() in {
-                    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff"
+                    ".jpg",
+                    ".jpeg",
+                    ".png",
+                    ".webp",
+                    ".bmp",
+                    ".tiff",
                 }:
                     meta["image_path"] = file_path[:MAX_IMAGE_PATH_LEN]
                     meta["has_image"] = True
@@ -837,11 +1058,12 @@ def log_routing_start(
         return
     state.progress_logger.log_task_started(
         task_id=task_id,
-        task_ir=({**task_ir, "request_source": request.x_request_source}
-                 if request.x_request_source in {"smoke", "probe", "health"}
-                 or (request.x_request_source
-                     and episodic_source_label_on())
-                 else task_ir),
+        task_ir=(
+            {**task_ir, "request_source": request.x_request_source}
+            if request.x_request_source in {"smoke", "probe", "health"}
+            or (request.x_request_source and episodic_source_label_on())
+            else task_ir
+        ),
         routing_decision=routing_decision,
         routing_strategy=routing_strategy,
         routing_meta=routing_meta(
