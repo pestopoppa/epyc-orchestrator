@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import peaf
+import multitier_rejection_guard as rejection_guard
 
 from controller_io import (
     _append_planner_archive,
@@ -94,6 +95,7 @@ _CRITIQUE_CONTEXT_HEADINGS = (
     "### System Health",
     "### Action Availability",
     "### Blacklisted Configurations",
+    "### Multitier Rejections",
     "### Feature Flags",
     "### NON-SCALAR EXPLORATION NUDGE",
     "### Last Non-Executing Action",
@@ -624,6 +626,10 @@ def plan_with_providers(
     settings = settings or load_planner_settings_from_env()
     planner_state = planner_state if planner_state is not None else {}
     action_feedback_state = action_feedback_state if action_feedback_state is not None else {}
+    if action_feedback_state.get(rejection_guard.REJECTIONS_KEY):
+        prompt += "\n\n" + rejection_guard.format_multitier_rejections_for_planner(
+            action_feedback_state, code_epoch=rejection_guard.current_code_epoch()
+        )
     settings, spend_breaker_active = _apply_planner_spend_breaker(settings, planner_state)
     session_update = None
     allowed_actions = (
@@ -2019,6 +2025,8 @@ def _planner_action_hard_block_reason(
             return param_error
 
     state = action_feedback_state if isinstance(action_feedback_state, dict) else {}
+    if reason := rejection_guard.rejection_reason(state, action):
+        return reason
     signature = action_signature(action)
     rejected = state.get("critic_rejected_signatures")
     if isinstance(rejected, dict):
@@ -2043,6 +2051,7 @@ def _is_deterministic_action_block_reason(reason: str) -> bool:
     normalized = str(reason or "").strip().lower()
     return normalized.startswith(
         (
+            "multitier rejection",
             "numeric_trial planner output must include",
             "exact action signature was previously",
             "action type currently unavailable:",

@@ -76,6 +76,7 @@ from src.autopilot_core.journal_reconstruction import (
     reconstruct_archive_from_journal_rows,
 )
 from src.autopilot_core.journal_snapshot_replay import archive_payload_from_verified_snapshot
+import multitier_rejection_guard as rejection_guard
 from src.autopilot_core.infra_fingerprint import (
     NON_COMPARABLE as INFRA_NON_COMPARABLE,
     collect_infra_fingerprint,
@@ -3090,6 +3091,9 @@ def _multitier_candidate_is_eligible(
     pareto_status: str,
     served_content: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
+    blocked = rejection_guard.rejection_reason(state, action, candidate_fp=_config_fingerprint(action))
+    if blocked:
+        return False, blocked
     if not MULTITIER_PROMOTION_ENABLED:
         return False, "policy disabled"
     if isinstance(state.get(MULTITIER_PENDING_STATE_KEY), dict):
@@ -3162,6 +3166,7 @@ def _start_multitier_validation(
         "status": "pending",
         "candidate": _config_fingerprint(action),
         "candidate_action": candidate_action,
+        "code_epoch": rejection_guard.current_code_epoch(),
         "source_trial_id": int(trial_counter),
         "source_t1_quality": float(eval_result.quality),
         "next_tier": int(REQUIRED_VALIDATION_TIERS[0]),
@@ -3217,9 +3222,9 @@ def _maybe_force_multitier_due_action(
     if not isinstance(pending, dict) or pending.get("status") != "pending":
         return None, None, None
     candidate_action = pending.get("candidate_action")
-    blocker = _seq_promotion_replay_blocker(
-        candidate_action, pending.get("candidate_served_content")
-    )
+    blocker = rejection_guard.rejection_reason(
+        state, candidate_action, candidate_fp=pending.get("candidate")
+    ) or _seq_promotion_replay_blocker(candidate_action, pending.get("candidate_served_content"))
     if not blocker:
         blocker = _multitier_served_content_mismatch(pending)
     if blocker:
@@ -3312,6 +3317,10 @@ def _multitier_charged_attempts(attempts: list[Any]) -> int:
 def _reject_multitier_candidate(
     state: dict[str, Any], pending: dict[str, Any], *, reason: str, trial_counter: int
 ) -> None:
+    rejection_guard.record_multitier_rejection(
+        state, pending, trial_id=trial_counter, failed_tier=pending.get("next_tier"), reason=reason,
+        code_epoch=pending.get("code_epoch") or rejection_guard.current_code_epoch(),
+    )
     pending["status"] = "rejected"
     pending["blocked_reason"] = reason
     pending["terminal_trial_id"] = trial_counter
@@ -11398,20 +11407,7 @@ def _run_loop_inner(
             predicted_objectives = planner_decision.predicted_objectives
             rationale = planner_decision.rationale
 
-            # Degraded/uncritiqued safety gate (2026-06-07, tightened 2026-06-12):
-            # two cases (see uncritiqued_dispatch_block_reason).
-            #   (A) NO critique object — the PRIMARY failed and the draft fell back
-            #       to the critic provider: uncritiqued AND untrusted, so dispatch
-            #       only if observational, else PAUSE.
-            #   (B) verdict "unavailable" — the PRIMARY drafted fine but the binding
-            #       critic could not review it (timeout/empty/unparseable/circuit).
-            #       RISK CLASS ALONE IS NOT A SUFFICIENT GUARD (the @708 failure was
-            #       "low-risk" seed looping): HIGH → pause; seed_batch/passive →
-            #       pause unless explicitly observational+one-shot; MEDIUM experiment
-            #       → proceed ONLY IF novel and non-looping (not blacklisted, not a
-            #       recurring-invalid signature, carries a real falsifier). The gate
-            #       is pure, so supply the blacklist + invalid-signature context here.
-            # Mirrors the critic_reject_loop / meta / skip durable halts.
+            # Reject failed mutations even when critic review is unavailable.
             _gate_action = planner_decision.action
             _gate_is_bl = bool(
                 isinstance(_gate_action, dict) and check_blacklist(_gate_action, blacklist)
@@ -11422,6 +11418,7 @@ def _run_loop_inner(
                 and _p0_3_retryable_blacklist_match(_gate_action, blacklist) is not None
             ):
                 _gate_is_bl = False
+            _gate_is_bl = _gate_is_bl or bool(rejection_guard.rejection_reason(state, _gate_action))
             _gate_is_rep = bool(
                 isinstance(_gate_action, dict)
                 and _action_signature(_gate_action)
@@ -11454,13 +11451,7 @@ def _run_loop_inner(
                 )
                 break
 
-            # draft_critique authority: a BINDING reject/revise substituted the
-            # planner's draft (safe fallback / revised_action is what `action`
-            # now holds). Record the rejected draft so it cannot bypass the
-            # invalid-action feedback + blacklist — otherwise the planner could
-            # re-draft the same rejected action forever while the critic
-            # silently swaps in the fallback. The substituted `action` still
-            # flows through meta/quota/blacklist/dispatch below unchanged.
+            # Feed rejected drafts back into invalid-action detection.
             crit = planner_decision.critique
             draft_action = planner_decision.draft_action
             if (
@@ -11613,6 +11604,8 @@ def _run_loop_inner(
         # ── 3. Act ───────────────────────────────────────────────
         # B2: Check failure blacklist before dispatch
         pre_dispatch_skip: SkipOutcome | None = critic_fallback_skip or critic_repeat_skip
+        if rejected := rejection_guard.rejection_reason(state, action):
+            pre_dispatch_skip = _blacklisted_action_skip(action, rejected)
         if pre_dispatch_skip is not None:
             log.warning(
                 "Trial %d: %s",
