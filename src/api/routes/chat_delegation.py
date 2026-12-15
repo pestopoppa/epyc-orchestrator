@@ -16,6 +16,7 @@ import logging
 import os
 import re
 
+from src.backends.repl_thinking_budget import thinking_controls_scope
 from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from src.repl_environment.child_lane import closes_lanes
 # patches against e.g. chat_delegation._parse_architect_decision keep working.
 from .chat_delegation_config import (
     DelegationConfig,
+    _architect_thinking_controls,
     _delegation_config,
     _delegation_local,
     _delegation_specialist_turn_token_cap,
@@ -107,6 +109,8 @@ def _run_architect_decision(
     architect_role: str,
     tool_registry: "Any | None",
     tool_context: dict | None = None,
+    *,
+    synthesis: bool = False,
 ) -> tuple[str | None, int, int]:
     """Run architect's mini-REPL decision loop (Phase A).
 
@@ -175,12 +179,15 @@ def _run_architect_decision(
         previous_early_stop = primitives._early_stop_check
         primitives._early_stop_check = _architect_early_stop
         try:
-            raw = primitives.llm_call(
-                full_prompt,
-                role=architect_role,
-                skip_suffix=True,
-                n_tokens=n_tok,
-            )
+            with thinking_controls_scope(
+                **_architect_thinking_controls(architect_role, n_tok, synthesis=synthesis)
+            ):
+                raw = primitives.llm_call(
+                    full_prompt,
+                    role=architect_role,
+                    skip_suffix=True,
+                    n_tokens=n_tok,
+                )
         except (InferenceError, ConnectionError, TimeoutError, OSError) as e:
             log.warning(f"Architect call failed (turn {_aturn}): {e}")
             return None, _aturn + 1, arch_repl._tool_invocations, _classify_failure_reason(e)
@@ -1282,6 +1289,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         decision_result = _run_architect_decision(
             prompt_text, question, primitives, architect_role, tool_registry,
             tool_context=tool_context,
+            synthesis=loop > 0,
         )
         if len(decision_result) == 3:
             # Backward-compatible path for tests/patches that still mock the legacy tuple.
@@ -1614,12 +1622,16 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 f"Investigation reports:\n" + neutralise_control_tokens("\n---\n".join(reports[-3:]))  # Last 3 reports (CT-12.3c)
             )
         try:
-            answer = primitives.llm_call(
-                forced_prompt,
-                role=architect_role,
-                skip_suffix=True,
-                n_tokens=max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens),
-            )
+            n_tokens = max(1024 if _is_compute_task else 512, cfg.forced_synthesis_n_tokens)
+            with thinking_controls_scope(
+                **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
+            ):
+                answer = primitives.llm_call(
+                    forced_prompt,
+                    role=architect_role,
+                    skip_suffix=True,
+                    n_tokens=n_tokens,
+                )
             return answer.strip(), stats
         except Exception as exc:
             log.debug("Forced synthesis failed, returning last report: %s", exc)

@@ -67,7 +67,6 @@ import errno
 import ctypes
 import json
 import logging
-import math
 import os
 import secrets
 import select

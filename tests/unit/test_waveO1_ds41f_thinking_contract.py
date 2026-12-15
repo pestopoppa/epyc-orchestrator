@@ -57,7 +57,7 @@ def test_balanced_and_incomplete_think_unchanged(text, expected):
 def test_architect_general_registry_thinks_with_valid_effort():
     ctk = chat_template_kwargs_for_role("architect_general")
     assert ctk["enable_thinking"] is True
-    assert ctk["reasoning_effort"] == "low"
+    assert ctk["reasoning_effort"] == 20
     assert ctk.get("reasoning_effort") != "medium"
 
 
@@ -93,7 +93,7 @@ def test_default_architect_payload_thinks_bounded(build, stream):
     payload = build(stream=stream)
     ctk = payload["chat_template_kwargs"]
     assert ctk["enable_thinking"] is True
-    assert ctk["reasoning_effort"] == "low"
+    assert ctk["reasoning_effort"] == 20
     budget = payload["reasoning_budget_tokens"]
     assert 0 < budget <= 1024
     assert payload["max_tokens"] - budget >= 1024  # ample answer headroom
@@ -123,9 +123,9 @@ def test_controls_independent_of_repl_thinking_budget_flag(build, monkeypatch):
 def test_medium_never_emitted_to_ds41f(build, effort):
     with rtb.thinking_controls_scope(enable_thinking=True, reasoning_effort=effort):
         payload = build()
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == 20
     payload = build(ctk_fn=lambda *_: {"enable_thinking": True, "reasoning_effort": "medium"})
-    assert payload["chat_template_kwargs"]["reasoning_effort"] == "low"
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == 20
 
 
 @pytest.mark.parametrize("effort", ["low", "high", "max", 1, 50, 100])

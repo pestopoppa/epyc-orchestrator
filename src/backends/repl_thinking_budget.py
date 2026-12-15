@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from typing import Any, Iterator
 
 from src.backends.serving_params import thinking_budget_fields
+from src.env_parsing import env_int
 
 _BUDGET: ContextVar[int | None] = ContextVar("repl_thinking_budget", default=None)
 _GENERATION_CAP: ContextVar[int | None] = ContextVar("repl_generation_cap", default=None)
@@ -427,10 +428,11 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
 _THINKING_CONTROLS: ContextVar[dict[str, Any] | None] = ContextVar(
     "explicit_thinking_controls", default=None
 )
-# deepseek-v41-flash-epyc-v1.jinja: low=50, high=75, max=100 or an int 1..100; "medium"/"none" -> 400.
+# deepseek-v41-flash-epyc-v1.jinja: low=50, high=75, max=100 or an int 1..100;
+# other values are rejected by the template.
 DS41F_ROLES = frozenset({"architect_general"})
 DS41F_VALID_EFFORTS = frozenset({"low", "high", "max"})
-DS41F_DEFAULT_EFFORT = "low"
+DS41F_DEFAULT_EFFORT = 20
 
 
 @contextmanager
@@ -464,11 +466,13 @@ def current_thinking_controls() -> dict[str, Any]:
 
 
 def ds41f_reasoning_effort(value: Any) -> str | int:
-    """Coerce an effort to one the DS41F template accepts ("medium"/"none"/junk -> "low")."""
+    """Keep template-valid efforts; fall back to the compact, env-configured integer."""
     if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
         return value
     text = str(value or "").strip().lower()
-    return text if text in DS41F_VALID_EFFORTS else DS41F_DEFAULT_EFFORT
+    if text in DS41F_VALID_EFFORTS:
+        return text
+    return max(1, min(100, env_int("ORCHESTRATOR_DS41F_ARCHITECT_EFFORT", DS41F_DEFAULT_EFFORT)))
 
 
 def apply_thinking_controls(payload: dict[str, Any], role: str | None) -> None:

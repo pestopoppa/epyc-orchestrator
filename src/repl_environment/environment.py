@@ -403,14 +403,14 @@ class REPLEnvironment(
         "hashlib", "hmac", "secrets",
         "pprint", "reprlib",
         # Scientific computing (if installed)
-        "numpy", "scipy", "sympy",
+        "numpy", "scipy", "sympy", "mpmath",
         # uuid: pure id generation. pathlib is deliberately NOT listed:
         # Path.read_text/open would bypass the file sandbox.
         "uuid",
     })
     # Safe modules NOT eagerly pre-loaded (slow import); `import X` stays in the
     # code and resolves through _safe_import.
-    _LAZY_SAFE_MODULES: frozenset[str] = frozenset({"sympy"})
+    _LAZY_SAFE_MODULES: frozenset[str] = frozenset({"sympy", "mpmath"})
 
     @classmethod
     def preloaded_modules(cls) -> dict[str, Any]:

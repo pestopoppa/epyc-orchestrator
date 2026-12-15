@@ -15,6 +15,42 @@ from src.env_parsing import env_int as _env_int
 from src.roles import Role
 from src.registry.stack_priors import live_stack_role_records
 
+DS41F_INVESTIGATION_EFFORT = 20
+DS41F_SYNTHESIS_EFFORT = 25
+DS41F_INVESTIGATION_BUDGET_TOKENS = 640
+DS41F_SYNTHESIS_BUDGET_TOKENS = 768
+
+
+def _architect_thinking_controls(
+    role: str, max_tokens: int, *, synthesis: bool = False
+) -> dict[str, object]:
+    """DS41F phase defaults, with request-local caller controls taking precedence."""
+    if role != "architect_general":
+        return {}
+    from src.backends.repl_thinking_budget import current_thinking_controls
+
+    effort_env = (
+        "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_EFFORT"
+        if synthesis else "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT"
+    )
+    budget_env = (
+        "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS"
+        if synthesis else "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS"
+    )
+    effort_default = DS41F_SYNTHESIS_EFFORT if synthesis else DS41F_INVESTIGATION_EFFORT
+    budget_default = (
+        DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else DS41F_INVESTIGATION_BUDGET_TOKENS
+    )
+    controls = {
+        "enable_thinking": True,
+        "reasoning_effort": max(1, min(100, _env_int(effort_env, effort_default))),
+        "reasoning_budget_tokens": min(
+            max(256, _env_int(budget_env, budget_default)), max(256, max_tokens // 2)
+        ),
+    }
+    controls.update(current_thinking_controls())
+    return controls
+
 
 _VALID_DELEGATE_ROLE_FALLBACKS = frozenset(
     {

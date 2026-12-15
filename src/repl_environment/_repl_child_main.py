@@ -479,7 +479,6 @@ class _ChildCtx(_Ctx):
         raise Unsupported(_why(v))
 
     def opaque_decode(self, tag, enc):
-        g = self.c.g
         if tag == "obj":
             return make_object(enc, self)
         if tag == "defref":
@@ -565,7 +564,11 @@ class _Child:
             return _builtins.__import__(name, globals, locals, fromlist, level)
 
         safe_b["__import__"] = _safe_import
-        import functools, itertools, math, re, statistics
+        import functools
+        import itertools
+        import math
+        import re
+        import statistics
 
         g = {
             "__builtins__": safe_b,
@@ -577,10 +580,10 @@ class _Child:
             "decimal": _decimal, "copy": __import__("copy"),
         }
         # Mirror the parent: preload every stdlib safe module under its own name so a stripped
-        # plain `import X` never leaves X undefined. Non-stdlib (numpy/scipy/sympy) are unavailable
+        # plain `import X` never leaves X undefined. Third-party packages are unavailable
         # under `-I -S` and skipped; `import X` of them keeps raising through _safe_import.
         import importlib as _importlib
-        for _mn in sorted(sm - {"numpy", "scipy", "sympy"}):
+        for _mn in sorted(sm - {"numpy", "scipy", "sympy", "mpmath"}):
             if _mn not in g:
                 try:
                     g[_mn] = _importlib.import_module(_mn)
