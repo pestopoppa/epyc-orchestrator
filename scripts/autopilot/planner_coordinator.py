@@ -95,6 +95,7 @@ _CRITIQUE_CONTEXT_HEADINGS = (
     "### Action Availability",
     "### Blacklisted Configurations",
     "### Feature Flags",
+    "### NON-SCALAR EXPLORATION NUDGE",
     "### Last Non-Executing Action",
 )
 _CRITIQUE_SECTION_CHAR_LIMIT = 1600
@@ -1485,7 +1486,11 @@ def _extract_markdown_section(text: str, heading: str) -> str:
     next_heading = re.search(r"\n#{2,3}\s+", tail[len(heading) :])
     end = len(heading) + next_heading.start() if next_heading else len(tail)
     section = tail[:end].strip()
-    if len(section) <= _CRITIQUE_SECTION_CHAR_LIMIT:
+    # Preserve the complete compact dependency table; other prose stays budgeted.
+    is_flag_table = heading == "### Feature Flags" and re.search(
+        r"(?m)^\s*\w+=(?:ON|OFF|\?)\s+\[requires:", section
+    )
+    if is_flag_table or len(section) <= _CRITIQUE_SECTION_CHAR_LIMIT:
         return section
     return (
         section[:_CRITIQUE_SECTION_CHAR_LIMIT].rstrip() + "\n  ... [truncated for critic context]"
@@ -1808,6 +1813,10 @@ def _structural_noop_revision_error(
 
 def _feature_flag_state_from_prompt(prompt: str, flag: str) -> bool | None:
     escaped = re.escape(flag)
+    compact_match = re.search(rf"^\s*{escaped}=(ON|OFF|\?)\s+\[requires:", prompt, re.MULTILINE)
+    if compact_match:
+        state = compact_match.group(1)
+        return None if state == "?" else state == "ON"
     current_match = re.search(
         rf"\b{escaped}\b[^\n]{{0,120}}\(currently\s+(ON|OFF)\)",
         prompt,

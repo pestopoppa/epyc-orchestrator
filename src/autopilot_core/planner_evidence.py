@@ -13,7 +13,11 @@ from dataclasses import asdict, is_dataclass
 from statistics import median
 from typing import Any
 
-from src.autopilot_core.action_identity import config_fingerprint_from_row
+from src.autopilot_core.action_identity import (
+    CONTENT_IDENTIFIED_ACTION_TYPES,
+    config_fingerprint_from_row,
+    served_content_files,
+)
 from src.autopilot_core.journal_fields import parse_ts, trial_id_of
 from src.autopilot_core.measurement_guards import is_quality_admissible
 from src.autopilot_core.sequential_verdict import (
@@ -208,8 +212,8 @@ def _instrument_power_line(
         f"seq_candidates={len(seq_candidates)} median_questions={median_q} "
         f"quality_quantum~{quality_quantum:.3f}. "
         "Below-quantum deltas need paired/reproduced evidence before acting. "
-        "W8 confirmation needs repeated replayable numeric_trial/structural_experiment/consult_gate_probe "
-        "candidates with both E_quality and E_rate_noninf accumulating; seed_batch "
+        "W8 confirmation needs repeated replayable numeric_trial/structural_experiment/prompt_mutation/gepa_optimize "
+        "candidates (mutations require recorded served-file identity) with both E_quality and E_rate_noninf accumulating; seed_batch "
         "and structural_prune candidates are not replayable and cannot satisfy W8 replay."
     )
 
@@ -303,7 +307,7 @@ def _w8_replay_pressure_line(seq_rows: list[dict[str, Any]]) -> str:
             continue
         open_accumulating += 1
         blocker = _config_replay_blocker(
-            row.get("config_snapshot")
+            row.get("config_snapshot"), (row.get("eval_details") or {}).get("served_content")
         ) or _w8_replay_floor_blocker(row, seq)
         if blocker:
             blockers[blocker] += 1
@@ -318,7 +322,7 @@ def _w8_replay_pressure_line(seq_rows: list[dict[str, Any]]) -> str:
     if open_accumulating == 0:
         return (
             "W8 replay pressure: no accumulating candidate exists; generate a "
-            "keepable replayable numeric_trial, structural_experiment, or consult_gate_probe candidate "
+            "keepable replayable numeric_trial, structural_experiment, prompt_mutation, or gepa_optimize candidate "
             "before expecting W8 promotion evidence; structural_prune is not replayable."
         )
     if replayable == 0:
@@ -326,8 +330,8 @@ def _w8_replay_pressure_line(seq_rows: list[dict[str, Any]]) -> str:
         return (
             f"W8 replay pressure: 0/{open_accumulating} accumulating candidate(s) are "
             f"replayable (blocked={blocker_text}). Prefer a numeric_trial that will "
-            "journal non-empty applied params, a one-flag structural_experiment, or "
-            "a consult_gate_probe with concrete tier/task_suite/turns; "
+            "journal non-empty applied params, a one-flag structural_experiment, "
+            "prompt_mutation, or gepa_optimize with recorded served-file identity; "
             "seed_batch, deep_eval, and structural_prune cannot create replayable W8 "
             "evidence. Historical empty-params numeric rows are not replayable as "
             "logged, but a new Optuna-suggested numeric_trial is acceptable if the "
@@ -449,7 +453,10 @@ def _seq_note(
     if ap24_blocker:
         replayable = f"no({ap24_blocker})"
     else:
-        config_blocker = _config_replay_blocker(latest.get("config_snapshot"))
+        config_blocker = _config_replay_blocker(
+            latest.get("config_snapshot"),
+            (latest.get("eval_details") or {}).get("served_content"),
+        )
         replayable = f"no({config_blocker})" if config_blocker else "yes"
     return (
         f"seq={latest_seq.get('state') or view.state} k={view.quality_state.k} "
@@ -500,10 +507,12 @@ def _replayable_config(value: Any) -> bool:
     return not _config_replay_blocker(value)
 
 
-def _config_replay_blocker(value: Any) -> str:
+def _config_replay_blocker(value: Any, served_content: Any = None) -> str:
     if not isinstance(value, Mapping):
         return "missing_action"
     action_type = str(value.get("type") or "")
+    if action_type in CONTENT_IDENTIFIED_ACTION_TYPES:
+        return "" if served_content_files(served_content) else f"{action_type}_missing_served_content"
     if action_type == "numeric_trial":
         if isinstance(value.get("params"), Mapping) and bool(value.get("params")):
             return ""

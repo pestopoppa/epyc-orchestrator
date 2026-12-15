@@ -168,6 +168,7 @@ from planner_coordinator import (
     review_preseeded_seed,
     uncritiqued_dispatch_block_reason,
 )
+from nonscalar_unlock import build_nonscalar_nudge
 import loop_beliefs_bridge as _loop_beliefs
 from state_store import (
     OBSERVATIONAL_ACTION_BLACKLIST_DENYLIST,
@@ -1149,7 +1150,8 @@ def _build_higher_tier_planner_pressure(
             "- W8 candidate-generation override: do not emit seed_batch, "
             "deep_eval, or structural_prune for higher-tier coverage this turn. "
             "Preserve T2/T3 pressure through an available replayable candidate "
-            "action instead: numeric_trial with journaled applied params, or a "
+            "action instead: prompt_mutation or gepa_optimize with a served file, "
+            "numeric_trial with journaled applied params, or a "
             "one-flag structural_experiment with a same-tier T2/T3 falsifier."
         )
     else:
@@ -1417,7 +1419,8 @@ def _build_eval_coverage_pressure(
             "If repeat_factor is high or coverage is low, keep the coverage "
             "pressure visible but do not emit seed_batch or deep_eval while W8 "
             "candidate generation is strict. Prefer an available replayable "
-            "numeric_trial or one-flag structural_experiment whose falsifier "
+            "numeric_trial, one-flag structural_experiment, prompt_mutation, or gepa_optimize "
+            "(mutations require recorded served-file identity for replay) whose falsifier "
             "names expected same-tier T2/T3 movement. Keep fixed authority-core "
             "evidence separate from planner-learning coverage."
         )
@@ -4928,12 +4931,7 @@ def _build_feature_flags_block(
             return "?"
         return "ON" if current.get(name) else "OFF"
 
-    on = sorted(n for n, v in current.items() if v) if current else []
     lines: list[str] = []
-    if current:
-        lines.append(f"Currently ON ({len(on)}): " + (", ".join(on) or "(none)"))
-    else:
-        lines.append("Currently ON: (unknown — orchestrator /config not reachable)")
     denylisted_flags = set(denylisted_flags or set())
     if denylisted_flags:
         lines.append(
@@ -4946,31 +4944,14 @@ def _build_feature_flags_block(
         + ", ".join(sorted(PINNED_OBSERVE_ONLY_FLAGS))
         + " (never propose a change to these; the validator refuses it)"
     )
-    lines.append("")
-    lines.append(
-        "Flags WITH dependencies (single-variable rule, AP-9: enable a missing "
-        "dependency in its OWN trial first, then the dependent flag NEXT trial):"
-    )
-    any_dep = False
     for spec in schema:
         deps = spec.get("dependencies") or []
-        if not deps:
-            continue
-        any_dep = True
-        dep_states = ", ".join(f"{d}={state_str(d)}" for d in deps)
-        deps_met = bool(current) and all(current.get(d) for d in deps)
-        verdict = "DEPS MET — eligible" if deps_met else "DEPS MISSING — do NOT propose yet"
-        lines.append(
-            f"  - {spec['name']} (currently {state_str(spec['name'])}) "
-            f"requires [{dep_states}] → {verdict}"
-        )
-    if not any_dep:
-        lines.append("  (no dependency-bearing flags in registry)")
-    lines.append("")
+        dep_states = ", ".join(f"{dep}({state_str(dep)})" for dep in deps)
+        lines.append(f"{spec['name']}={state_str(spec['name'])} [requires: {dep_states or 'none'}]")
     lines.append(
-        "RULE: never propose structural_experiment for a flag whose dependencies "
-        "are not all currently ON. Setting a flag that is already ON is a no-op "
-        "and burns a trial."
+        "RULE: enable missing dependencies in their OWN trial first (one flag per trial). "
+        "Never propose structural_experiment unless all dependencies are ON; "
+        "changing a flag to its current state is a no-op. Unknown (?) state must be verified."
     )
     if denylisted_flags:
         lines.append(
@@ -6969,8 +6950,9 @@ def _build_action_availability(
         priority.append(
             "W8 candidate generation is the active strict blocker. For this turn, "
             "candidate generation actions are ONLY an explicit or Optuna-suggested "
-            "numeric_trial that journals applied params, or a one-flag "
-            "structural_experiment. Do not emit seed_batch, deep_eval, or "
+            "numeric_trial that journals applied params, a one-flag "
+            "structural_experiment, prompt_mutation, or gepa_optimize "
+            "(mutations need recorded served-file identity for replay). Do not emit seed_batch, deep_eval, or "
             "structural_prune; they are deferrals unless a seq due action is forcing "
             "them."
         )
@@ -6991,7 +6973,8 @@ def _build_action_availability(
             "W8 replay/confirmation evidence is active. For this turn, avoid "
             "seed_batch, deep_eval, and structural_prune unless a seq due action "
             "has already forced a specific replay or fresh-eval. Prefer a "
-            "replayable numeric_trial or one-flag structural_experiment with a "
+            "replayable numeric_trial, one-flag structural_experiment, prompt_mutation, or "
+            "gepa_optimize (mutations need recorded served-file identity for replay) with a "
             "W8 falsifier."
         )
         blocked["seed_batch"] = (
@@ -7187,6 +7170,9 @@ def _w8_replay_pressure_active(text: str) -> bool:
 def _w8_candidate_generation_deferral_reason(action: dict[str, Any]) -> str | None:
     """Return why an action cannot create replayable W8 candidate evidence."""
     action_type = str(action.get("type") or "")
+    if action_type in {"prompt_mutation", "gepa_optimize"}:
+        target = action.get("file")
+        return None if isinstance(target, str) and target.strip() else f"{action_type}_missing_file"
     if action_type == "numeric_trial":
         # Empty params are acceptable at dispatch time: NumericSwarm fills Optuna
         # params and actions.py journals the applied params before W8 recording.
@@ -9642,6 +9628,11 @@ def _build_controller_prompt(
         selectable_action_types = known_actions
         stagnation_signal = "unknown"
 
+    exploration_block += build_nonscalar_nudge(
+        journal.entries_with_supersessions(),
+        selectable_action_types,
+        observational_actions=OBSERVATIONAL_ACTION_BLACKLIST_DENYLIST,
+    )
     planner_strategy_hints_text = _build_planner_strategy_hints(strategy_store, journal)
     higher_tier_pressure_text = _build_higher_tier_planner_pressure(
         archive,

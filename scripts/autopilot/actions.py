@@ -36,6 +36,7 @@ import harness_layers
 from multitier_state import MultitierState
 import rejected_mutation_ledger
 from mutation_author_capture import author_capture_kwargs
+from nonscalar_unlock import prompt_replay_detail
 from safety_gate import EvalResult, SafetyGate
 from species.prompt_forge import diversity_coverage_penalty
 from src.autopilot_core.tier_specs import (
@@ -3131,6 +3132,15 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
                 "flags": dict(flags),
                 "apply_result": apply_result,
             }
+        elif candidate_type in {"prompt_mutation", "gepa_optimize"}:
+            try:
+                replay_detail = prompt_replay_detail(
+                    candidate_action, replay_marker,
+                    path=_served_prompt_path(ctx, candidate_action.get("file")), root=ORCH_ROOT,
+                )
+            except (OSError, ValueError) as exc:
+                return SkipOutcome("invalid", f"seq promotion candidate {exc}", "deep_eval"), "seeder"
+            ctx.state[SERVED_CONTENT_STATE_KEY] = replay_detail["served_content"]
         else:
             return (
                 SkipOutcome(
