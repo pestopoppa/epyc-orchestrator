@@ -16,6 +16,7 @@ import time
 from typing import AsyncGenerator
 
 from src.api.models import ChatRequest
+from src.api.routes.chat_pipeline.verify_monitor import monitor_stream
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
 from src.escalation import (
     EscalationAction,
@@ -539,6 +540,7 @@ async def _stream_repl(
 # ── Main entry point ──────────────────────────────────────────────────
 
 
+@monitor_stream
 async def generate_stream(
     request: ChatRequest,
     state,
