@@ -1170,8 +1170,11 @@ class TestPromptCueing:
 
     def test_descriptions_are_label_bound_and_native_layout_roundtrips(self):
         question = Question(
-            id="described", kind=QuestionKind.CHOICE, text="Pick.",
-            options=("beta", "alpha"), option_descriptions=(None, "first meaning"),
+            id="described",
+            kind=QuestionKind.CHOICE,
+            text="Pick.",
+            options=("beta", "alpha"),
+            option_descriptions=(None, "first meaning"),
         )
         native = _NativeQuestion(
             question=question,
@@ -1190,13 +1193,20 @@ class TestPromptCueing:
         unkeyed_prompt = build_native_prompt(STATE, (question,))
         assert "   candidates: beta | alpha" in unkeyed_prompt
         assert "   candidate description [alpha]: first meaning" in unkeyed_prompt
-        assert unkeyed_prompt.index("candidates: beta | alpha") < unkeyed_prompt.index(
-            "candidate description [alpha]"
-        ) < unkeyed_prompt.index("Answer (one of: beta, alpha):")
+        assert (
+            unkeyed_prompt.index("candidates: beta | alpha")
+            < unkeyed_prompt.index("candidate description [alpha]")
+            < unkeyed_prompt.index("Answer (one of: beta, alpha):")
+        )
 
         layout = _native_layout(
-            (native,), prompt=prompt, prompt_sha256="0" * 64, n_probs=2,
-            n_tokens=1, cue_style=CueStyle.ID_ONLY, excluded=(),
+            (native,),
+            prompt=prompt,
+            prompt_sha256="0" * 64,
+            n_probs=2,
+            n_tokens=1,
+            cue_style=CueStyle.ID_ONLY,
+            excluded=(),
         )
         question_record = layout["positions"][0]["question"]
         assert question_record["option_descriptions"] == [None, "first meaning"]
@@ -1229,13 +1239,20 @@ class TestPromptCueing:
         assert prompt == expected
         native = _NativeQuestion(
             question=question,
-            candidates=(_NativeCandidate("alpha", (11,), ("alpha",)),
-                        _NativeCandidate("beta", (12,), ("beta",))),
+            candidates=(
+                _NativeCandidate("alpha", (11,), ("alpha",)),
+                _NativeCandidate("beta", (12,), ("beta",)),
+            ),
             cue_token_ids=(990,),
         )
         layout = _native_layout(
-            (native,), prompt=prompt, prompt_sha256="0" * 64, n_probs=2,
-            n_tokens=1, cue_style=CueStyle.ID_ONLY, excluded=(),
+            (native,),
+            prompt=prompt,
+            prompt_sha256="0" * 64,
+            n_probs=2,
+            n_tokens=1,
+            cue_style=CueStyle.ID_ONLY,
+            excluded=(),
         )
         assert "option_descriptions" not in layout["positions"][0]["question"]
         assert _native_from_layout(layout["positions"][0]).question.option_descriptions == ()
@@ -2579,3 +2596,151 @@ class TestCapturedRowPositions:
         assert [decision.question_id for decision in result.decisions] == ["second"]
         assert len(result.failures) == 1
         assert native_diagnostics(result, primitives)["rows_captured"] == 4
+
+
+@pytest.mark.parametrize(
+    ("causal", "k", "depth", "requested", "expected"),
+    [
+        (True, 4, 1, None, 1),
+        (True, 9, 1, None, 1),
+        (True, 10, 1, None, 4),
+        (True, 4, 2, None, 1),
+        (True, 4, 3, None, 4),
+        (True, 4, 5, None, 4),
+        (False, 10, 5, None, 1),
+        (True, 10, 5, 1, 1),
+        (True, 10, 5, 2, 2),
+        (True, 10, 5, 6, 6),
+    ],
+)
+def test_causal_order_guard_thresholds_and_explicit_overrides(
+    causal,
+    k,
+    depth,
+    requested,
+    expected,
+):
+    from src.typed_decisions.native import _resolve_native_debias
+
+    catalogue = [
+        Question(
+            id=f"q{i}",
+            kind=QuestionKind.CHOICE,
+            text="Pick.",
+            options=tuple(f"opt{j}" for j in range(k)),
+        )
+        for i in range(depth)
+    ]
+    assert (
+        _resolve_native_debias(requested, catalogue, ROLE, {"attention_causal": causal}) == expected
+    )
+
+
+def test_causal_guard_recognizes_registered_role_without_auto_routing():
+    from src.typed_decisions.native import _resolve_native_debias
+    from src.typed_decisions.sidecar_profiles import ELEPHANT1_PROFILE, KNOWLINE4B_PROFILE
+
+    assert _resolve_native_debias(None, [CHOICE] * 3, KNOWLINE4B_PROFILE.role, None) == 4
+    assert _resolve_native_debias(None, [CHOICE] * 3, ELEPHANT1_PROFILE.role, None) == 1
+    assert _resolve_native_debias(None, [NOUL] * 3, KNOWLINE4B_PROFILE.role, None) == 4
+
+
+@pytest.mark.parametrize(("k", "depth"), [(10, 1), (4, 3), (4, 5)])
+@pytest.mark.parametrize(("requested", "calls"), [(None, 4), (1, 1), (2, 2)])
+def test_causal_guard_rotates_real_batches_and_keeps_greedy_capture(
+    monkeypatch,
+    requested,
+    calls,
+    k,
+    depth,
+):
+    import src.typed_decisions.native as native
+
+    monkeypatch.setattr(
+        native,
+        "_resolve_option_c_native",
+        lambda **kw: (ROLE, False, {"attention_causal": True}),
+    )
+    labels = tuple(f"opt{i}" for i in range(k))
+    vocab = {
+        text: (2000 + 2 * i + spaced,)
+        for i, label in enumerate(labels)
+        for spaced, text in enumerate((label, " " + label))
+    }
+    tokenizer = _FakeTokenizer(vocab=vocab, fallback=(_CUE_TOKEN,))
+    questions = [
+        Question(id=f"q{i}", kind=QuestionKind.CHOICE, text="Pick.", options=labels)
+        for i in range(depth)
+    ]
+
+    class GreedyCapture(_FakePrimitives):
+        def llm_call(self, prompt, **kwargs):
+            self.calls.append({"prompt": prompt, **kwargs})
+            layout = self._last_native_layout
+            rows = [{} for _ in range(layout["total_tokens"])]
+            for position in layout["positions"]:
+                token_id = position["candidates"][0]["token_ids"][0]
+                rows[position["row_index"]] = {
+                    "id": token_id,
+                    "top_probs": [{"id": token_id, "prob": 1.0}],
+                }
+            self._last_inference_meta = {"completion_probabilities": rows}
+            return "answer"
+
+    primitives = GreedyCapture("answer")
+    result = run_typed_decisions_native(
+        primitives,
+        state=STATE,
+        questions=questions,
+        role=ROLE,
+        tokenize_fn=tokenizer,
+        **({"debias": requested} if requested is not None else {}),
+    )
+    assert not result.failures
+    assert len(primitives.calls) == calls
+    assert all(c["temperature"] == 0.0 and c["seed"] == 0 for c in primitives.calls)
+    assert all(c["post_sampling_probs"] is True for c in primitives.calls)
+    assert sum(result.decisions[0].probabilities.values()) == pytest.approx(1.0)
+    report = native_diagnostics(result, primitives)
+    assert report["debias_auto_promoted"] is (requested is None)
+    assert report["probability_semantics"] == "greedy_post_sampler"
+    if calls > 1:
+        rotations = report["rotation_probability_telemetry"]
+        assert len(rotations) == calls * depth
+        assert all(r["one_hot"] and r["candidate_margin"] == 1.0 for r in rotations)
+        assert result.decisions[0].confidence < 1.0
+        assert report["positions"][0]["emitted_label"] == labels[0]
+
+
+@pytest.mark.parametrize(
+    ("weights", "margin", "one_hot"),
+    [
+        ({"a": 1.0, "b": 0.0}, 1.0, True),
+        ({"a": 0.6, "b": 0.4}, 0.2, False),
+        ({"a": 0.0, "b": 0.0}, None, False),
+    ],
+)
+def test_probability_telemetry_does_not_invent_confidence(weights, margin, one_hot):
+    from src.typed_decisions.native import _probability_telemetry
+
+    telemetry = _probability_telemetry(weights)
+    assert telemetry["one_hot"] is one_hot
+    assert telemetry["margin_is_model_confidence"] is False
+    if margin is None:
+        assert telemetry["candidate_margin"] is None
+    else:
+        assert telemetry["candidate_margin"] == pytest.approx(margin)
+
+
+def test_one_hot_answer_diagnostics_preserve_td1d2_decision():
+    row = {"id": _DEFAULT_IDS["red"], "top_probs": [{"id": _DEFAULT_IDS["red"], "prob": 1.0}]}
+    tokenizer = _FakeTokenizer()
+    primitives = _FakePrimitives("red", _build_meta([CHOICE], [row], tokenizer, CueStyle.ID_ONLY))
+    result = _run(primitives, [CHOICE], tokenize_fn=tokenizer)
+    assert not result.failures
+    assert result.decisions[0].value == "red"
+    assert result.decisions[0].probabilities["red"] == 1.0
+    position = native_diagnostics(result, primitives)["positions"][0]
+    assert position["one_hot"] is True
+    assert position["candidate_margin"] == 1.0
+    assert position["margin_is_model_confidence"] is False

@@ -74,26 +74,34 @@ revised 2026-09-24, TD-1d.2, against the frozen v10 tree):
     a ``/v1``-specific shape bug; it is the pre-existing raw-mass coverage gap
     biting harder on this workload than it did on 2026-09-17.
 
-    This module now sets ``post_sampling_probs=True`` (threaded through
-    ``LLMPrimitives.llm_call`` → ``InferenceRequest.post_sampling_probs`` →
-    both backend payload builders in ``src/backends/llama_server.py``,
-    opt-in and False everywhere else) so the server's top-k comes from
-    ``populate_token_probs``'s ``post_sampling=true`` branch:
-    ``common_sampler_get_candidates(slot.smpl.get(), true)``, i.e. candidates
-    AFTER the full sampler chain including the grammar mask. Illegal tokens
-    carry probability 0 there and the loop breaks on the first zero, so the
-    reported top-k can only ever contain still-legal candidates — the
-    coverage gap is closed by construction, not papered over by rescuing a
-    single unconfirmed weight (a genuinely-uncovered capture still fails
-    closed via ``REASON_NATIVE_UNKNOWN_CANDIDATE``, unchanged; see
-    ``test_no_candidate_token_in_the_capture_is_failure_not_uniform``, which
-    pins that fail-closed behavior and must never be "fixed" by fabricating a
-    weight-of-one distribution for an uncorroborated token). ``prob``
-    (linear, not log) replaces ``logprob`` in this mode — already-supported,
-    pinned in ``test_post_sampling_top_probs_shape_is_accepted``.
-    ``native_diagnostics`` still exposes the captured top-k live for
-    debugging: it reports the raw top-k rows, the sliced mass, the mass
-    outside the candidate set, and the argmax per question.
+    TD-ORDER audit (frozen production-consolidated-v13.1): keep
+    ``temperature=0`` + ``post_sampling_probs=True`` for deterministic decoding
+    and TD-1d.2 coverage. These are POST-CHAIN probabilities, not continuous
+    model confidence. ``common/sampling.cpp:330-332,507`` installs temp_ext(0);
+    :531 appends dist. The proof at :1430-1434 explicitly states temp<=0 keeps
+    only the first strict maximum. ``common_sampler_sample`` applies the chain
+    at :1051; an illegal proposal reloads logits (:1075), masks grammar
+    (:1079-1080), then reapplies the destructive chain (:1083). An already
+    legal proposal returns at :1067-1069 without masking the full row.
+    ``server-context.cpp:3692`` reads post-chain candidates; :3713-3714 drops
+    zeros. Thus the exported distribution is one-hot under greedy decoding.
+
+    No current request setting guarantees both continuous grammar-masked mass
+    and greedy continuation. Removing temperature leaves dist sampling (:531);
+    tiny/positive temperature plus a seed is reproducible sampling, not greedy.
+    Raw top-K renormalization is exact ONLY if all candidate tokens are captured:
+    n_probs>=K cannot guarantee coverage against a full vocabulary (payload cap
+    128). Changing an early answer changes subsequent questions' contexts.
+
+    A kernel fix needs a separate snapshot: grammar-mask a COPY of the current
+    logits BEFORE destructive pruning/temperature, compute stable T=1 softmax
+    over legal tokens, and export it while preserving greedy selection/accept.
+    Capture every row, including the already-legal early return and speculative
+    paths; post-chain -inf logits cannot recover the lost mass. Returning the
+    existing ``top_probs`` shape needs no parser change here. Until that kernel
+    fix, diagnostics flag one-hot slices and report margins as sampler telemetry,
+    never calibrated model certainty. Empty captures still fail closed; no
+    fabricated weights or silent raw-top-K fallback.
 
 Natural noul surface forms:
     ``true``/``false`` are the JSON labels but not always the model's natural
@@ -677,7 +685,7 @@ def run_typed_decisions_native(
     single_token_keys: bool = True,
     header: bool | None = None,
     header_min_questions: int = 1,
-    debias: int = 1,
+    debias: int | None = None,
     canonicalize_json_state: bool = False,
     question_family: Any = None,
 ) -> DecisionResult:
@@ -730,8 +738,11 @@ def run_typed_decisions_native(
             every question stem before ``STATE:``.
         header_min_questions: Minimum question count to emit the ``--header``
             block (default 1).
-        debias: MIT ``--debias N`` cyclic choice rotation count (default 1 =
-            off, byte-identical to single-pass native). Values ``N >= 2``
+        debias: MIT ``--debias N`` cyclic choice rotation count. None (auto)
+            uses 4 for causal sidecars at K>=10 or catalogue depth>=3, else 1.
+            Explicit integers, including 1, always win. Rotations apply only
+            to choices and are capped by K; score/noul retain single-pass
+            semantics. Values ``N >= 2``
             score each ``choice`` question across up to ``min(N, len(options))``
             evenly spaced cyclic rotations, map each rotation back to original
             option order, and average equally.
@@ -747,8 +758,10 @@ def run_typed_decisions_native(
         failure per unresolved position, all in catalogue order. Questions are
         never silently defaulted.
     """
-    if isinstance(debias, bool) or not isinstance(debias, int) or debias < 1:
-        raise ValueError(f"debias must be an int >= 1, got {debias!r}")
+    if debias is not None and (
+        isinstance(debias, bool) or not isinstance(debias, int) or debias < 1
+    ):
+        raise ValueError(f"debias must be an int >= 1 or None (auto), got {debias!r}")
     if (
         isinstance(header_min_questions, bool)
         or not isinstance(header_min_questions, int)
@@ -761,6 +774,8 @@ def run_typed_decisions_native(
         question_family=question_family,
     )
     catalogue = _validated_catalogue(questions)
+    requested_debias = debias
+    debias = _resolve_native_debias(debias, catalogue, role, sidecar_meta)
     style = _normalize_cue_style(cue_style)
     tokenize = tokenize_fn if tokenize_fn is not None else _resolve_tokenize_fn(primitives, role)
     own_tokenizer = (
@@ -768,7 +783,7 @@ def run_typed_decisions_native(
     )
     try:
         if debias == 1:
-            return _score_native_batch(
+            result = _score_native_batch(
                 primitives,
                 state=state,
                 catalogue=catalogue,
@@ -783,25 +798,63 @@ def run_typed_decisions_native(
                 canonicalize_json_state=canonicalize_json_state,
                 sidecar_profile=sidecar_meta,
             )
-        return _run_debiased_native(
-            primitives,
-            state=state,
-            catalogue=catalogue,
-            role=role,
-            n_tokens=n_tokens,
-            n_probs=n_probs,
-            cue_style=style,
-            tokenize=tokenize,
-            single_token_keys=single_token_keys,
-            header=effective_header,
-            header_min_questions=header_min_questions,
-            debias=debias,
-            canonicalize_json_state=canonicalize_json_state,
-            sidecar_profile=sidecar_meta,
-        )
+        else:
+            result = _run_debiased_native(
+                primitives,
+                state=state,
+                catalogue=catalogue,
+                role=role,
+                n_tokens=n_tokens,
+                n_probs=n_probs,
+                cue_style=style,
+                tokenize=tokenize,
+                single_token_keys=single_token_keys,
+                header=effective_header,
+                header_min_questions=header_min_questions,
+                debias=debias,
+                canonicalize_json_state=canonicalize_json_state,
+                sidecar_profile=sidecar_meta,
+            )
+        layout = getattr(primitives, "_last_native_layout", None)
+        if isinstance(layout, Mapping):
+            _record_native_layout(
+                primitives,
+                {
+                    **layout,
+                    "debias_requested": requested_debias,
+                    "debias": debias,
+                    "debias_auto_promoted": requested_debias is None and debias > 1,
+                },
+            )
+        return result
     finally:
         if own_tokenizer is not None:
             own_tokenizer.close()
+
+
+def _resolve_native_debias(
+    requested: int | None,
+    catalogue: Sequence[Question],
+    role: str,
+    sidecar_profile: Mapping[str, Any] | None,
+) -> int:
+    """Auto-guard causal sidecars; explicit integers always override auto.
+
+    Catalogue length measures autoregressive depth, including non-choice slots
+    conditioning later choices. Actual rotations remain capped by each choice's
+    K; non-choice slots cannot rotate. Explicit registered roles are recognized
+    even when Option C auto-routing is disabled.
+    """
+    if requested is not None:
+        return requested
+    from src.typed_decisions.sidecar_profiles import get_profile_by_role
+
+    profile = get_profile_by_role(role)
+    causal = bool(profile and profile.attention_causal)
+    if sidecar_profile is not None:
+        causal = causal or sidecar_profile.get("attention_causal") is True
+    large_choice = any(q.kind is QuestionKind.CHOICE and len(q.options) >= 10 for q in catalogue)
+    return 4 if causal and (large_choice or len(catalogue) >= 3) else 1
 
 
 def _run_debiased_native(
@@ -834,6 +887,7 @@ def _run_debiased_native(
     total_elapsed_ms = 0.0
     base_prompt_sha256 = ""
     base_layout: dict[str, Any] | None = None
+    rotation_telemetry: list[dict[str, Any]] = []
 
     for pass_idx in range(max_passes):
         pass_questions: list[Question] = []
@@ -864,6 +918,7 @@ def _run_debiased_native(
             snapshot = getattr(primitives, "_last_native_layout", None)
             if isinstance(snapshot, Mapping):
                 base_layout = dict(snapshot)
+                base_layout["debias_base_rows"] = _snapshot_rows(primitives)
         total_elapsed_ms += pass_result.elapsed_ms
         raw_parts.append(pass_result.raw_text)
 
@@ -878,6 +933,13 @@ def _run_debiased_native(
                 if f"question {qid!r}" in failure.detail:
                     failed_qids.add(qid)
         for decision in pass_result.decisions:
+            rotation_telemetry.append(
+                {
+                    "question_id": decision.question_id,
+                    "offset": pass_offsets[decision.question_id],
+                    **_probability_telemetry(decision.probabilities),
+                }
+            )
             by_qid_rotations[decision.question_id][pass_offsets[decision.question_id]] = decision
 
     decisions: list[Decision] = []
@@ -916,6 +978,7 @@ def _run_debiased_native(
     if base_layout is not None:
         base_layout["debias"] = debias
         base_layout["debias_passes"] = max_passes
+        base_layout["rotation_probability_telemetry"] = rotation_telemetry
         base_layout["header"] = header
         base_layout["canonicalize_json_state"] = canonicalize_json_state
         _record_native_layout(primitives, base_layout)
@@ -1050,8 +1113,9 @@ def _score_native_batch(
             # even though the grammar-forced sampled token IS one of them —
             # observed live as native_unknown_candidate on nearly every
             # answered position. post_sampling_probs=True captures the top-k
-            # AFTER the full sampler chain (grammar mask included), so it
-            # can only ever contain still-legal candidates.
+            # AFTER the full sampler chain. At temp=0 this preserves coverage
+            # by reporting the validated greedy token, but destroys continuous
+            # margins: see the C++ proof and required snapshot fix above.
             post_sampling_probs=True,
         )
         or ""
@@ -1157,6 +1221,7 @@ def _native_layout(
         "total_tokens": _total_generated_tokens(questions),
         "positions": positions,
         "excluded": [{"reason": failure.reason, "detail": failure.detail} for failure in excluded],
+        "probability_semantics": "greedy_post_sampler",
     }
     if sidecar_profile is not None:
         layout["sidecar_profile"] = dict(sidecar_profile)
@@ -2209,6 +2274,20 @@ def _decision_from_weights(
 # ── live diagnostics ──────────────────────────────────────────────────────
 
 
+def _probability_telemetry(weights: Mapping[Any, float]) -> dict[str, Any]:
+    """Describe observed support; an empty slice has no defensible margin."""
+    positive = sorted((float(w) for w in weights.values() if w > 0.0), reverse=True)
+    mass = sum(positive)
+    return {
+        "positive_candidate_count": len(positive),
+        "one_hot": len(positive) == 1 and len(weights) > 1,
+        "candidate_margin": (positive[0] - (positive[1] if len(positive) > 1 else 0.0)) / mass
+        if mass > 0.0
+        else None,
+        "margin_is_model_confidence": False,
+    }
+
+
 def native_diagnostics(result: DecisionResult, primitives_snapshot: Any) -> dict[str, Any]:
     """Report, per question, the raw capture at its answer position.
 
@@ -2242,6 +2321,10 @@ def native_diagnostics(result: DecisionResult, primitives_snapshot: Any) -> dict
     """
     rows = _snapshot_rows(primitives_snapshot)
     layout = _snapshot_layout(primitives_snapshot)
+    if layout is not None and isinstance(layout.get("debias_base_rows"), list):
+        # The restored base layout must be paired with its own capture, not the
+        # final rotation's rows (which can use different keys/answer indices).
+        rows = layout["debias_base_rows"]
     decisions = {decision.question_id: decision for decision in result.decisions}
     report: dict[str, Any] = {
         "mode": result.mode,
@@ -2268,6 +2351,15 @@ def native_diagnostics(result: DecisionResult, primitives_snapshot: Any) -> dict
             report["positions"].append(_row_diagnostic(row_index, row))
         return report
 
+    report["probability_semantics"] = layout.get("probability_semantics")
+    report["debias"] = layout.get("debias", 1)
+    report["debias_auto_promoted"] = layout.get("debias_auto_promoted", False)
+    report["rotation_probability_telemetry"] = layout.get("rotation_probability_telemetry", [])
+    if layout.get("probability_semantics") == "greedy_post_sampler":
+        report["notes"].append(
+            "Greedy post-sampler probabilities may be one-hot; margins are sampler "
+            "telemetry, not calibrated model confidence. Debiased averages may be vote fractions."
+        )
     report["cue_style"] = layout.get("cue_style")
     report["total_tokens_expected"] = layout.get("total_tokens")
     report["n_probs"] = layout.get("n_probs")
@@ -2300,12 +2392,10 @@ def native_diagnostics(result: DecisionResult, primitives_snapshot: Any) -> dict
 def _snapshot_rows(primitives_snapshot: Any) -> list[Mapping[str, Any]]:
     """Extract the captured rows from any supported snapshot shape.
 
-    TD-21.33b: ``native_diagnostics`` (this helper's only caller) has no
-    production call site today — every caller is a test that reads the
-    snapshot in the SAME synchronous call as the run it diagnoses — so the
-    per-call-safe getter applies cleanly, with a runtime ``isinstance`` guard
-    so a bare-mapping snapshot or a hand-rolled test double that predates the
-    getter keeps its pre-existing exact behavior.
+    Used synchronously by diagnostics and by debiasing to preserve the base
+    rotation's capture alongside its layout. Prefer the per-call-safe getter
+    with a runtime isinstance guard, retaining bare mappings and older test
+    doubles as supported snapshot seams.
     """
     meta: Any = primitives_snapshot
     if not isinstance(meta, Mapping):
@@ -2418,6 +2508,7 @@ def _position_diagnostic(
     diagnostic["candidate_weights_raw"] = {
         candidate.label: weights[candidate.label] for candidate in native.candidates
     }
+    diagnostic.update(_probability_telemetry(weights))
     diagnostic["candidate_mass_raw"] = sum(weights.values())
     diagnostic["candidate_weights_normalized"] = normalize_probabilities(weights)
     if any(weight > 0.0 for weight in weights.values()):

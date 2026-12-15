@@ -14,7 +14,7 @@ first, the shared state next and the question-specific catalogue last.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 PROMPT_SECTION_ORDER = ("RESPONSE JSON SCHEMA", "STATE:", "QUESTION CATALOG:")
