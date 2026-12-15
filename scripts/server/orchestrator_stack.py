@@ -35,6 +35,7 @@ import argparse
 import functools
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -242,6 +243,49 @@ def _kernel_server_binary(backend: str) -> Path:
 
 def _has_any_flag(cmd: list[str], flags: tuple[str, ...]) -> bool:
     return any(flag in cmd for flag in flags)
+
+
+def audit_mtp_moe_placement_args(argv: list[str], *, role: str = "server") -> bool:
+    """Warn about CPU expert offload and an unpinned separate drafter.
+
+    This argv audit does not prove tensor residency or change launch arguments.
+    """
+    cpu_moe = _last_argv_option_value(argv, ("-ncmoe", "--n-cpu-moe"))
+    try:
+        cpu_experts = cpu_moe is not None and int(cpu_moe) > 0
+    except ValueError:
+        cpu_experts = bool(cpu_moe)
+    overrides = []
+    for i, arg in enumerate(argv):
+        if arg in ("-ot", "--override-tensor") and i + 1 < len(argv):
+            overrides.append(argv[i + 1])
+        elif arg.startswith(("-ot=", "--override-tensor=")):
+            overrides.append(arg.split("=", 1)[1])
+    cpu_experts |= any(
+        re.search(r"(?:exps?|experts?)", value, re.IGNORECASE)
+        and re.search(r"=\s*CPU(?:\b|$)", value, re.IGNORECASE)
+        for value in overrides
+    )
+    draft = _last_argv_option_value(argv, ("-md", "--model-draft", "--spec-draft-model", "--draft"))
+    if not cpu_experts or not draft:
+        return False
+    layers = _last_argv_option_value(argv, ("-ngld", "--n-gpu-layers-draft"))
+    try:
+        gpu_layers = layers is not None and (layers.lower() == "all" or int(layers) > 0)
+    except ValueError:
+        gpu_layers = False
+    device = _last_argv_option_value(argv, ("--device-draft",))
+    if gpu_layers and (device is None or device.lower() not in ("none", "cpu")):
+        return False
+    logging.getLogger(__name__).warning(
+        "mtp_moe_placement_risk role=%s draft_gpu_layers=%s draft_device=%s: "
+        "CPU expert offload may leave the drafter on CPU (llama.cpp #34774); "
+        "consider -ngld 1 or more (or all) and a GPU draft device, then verify tensor residency",
+        role,
+        layers or "auto",
+        device or "auto",
+    )
+    return True
 
 
 def _append_device_args(cmd: list[str], flags: dict[str, Any] | None = None) -> None:
@@ -1881,6 +1925,7 @@ def build_server_command(
         prior_flags = {**(prior_flags or {}), "device": "none", "device_draft": "none"}
     _append_device_args(cmd, prior_flags)
     _append_gpu_verbosity_args(cmd, prior_flags)
+    audit_mtp_moe_placement_args(cmd, role=prior_role or "server")
     # MMID-UB-CEIL-1: refuse a GPU launch whose effective ubatch would abort mul_mat_id.
     _refuse_gpu_ubatch_above_mmid_ceiling(prior_role or "server", cmd)
     # SEC-ART-2/4: the FINAL argv is checked against the registry's GGUF sha256 pins and the served
