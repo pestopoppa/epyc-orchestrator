@@ -443,6 +443,14 @@ _MOCK_RESPONSE = json.dumps([{
 }])
 
 
+def _ensure_wildcard(skill: object) -> None:
+    """Keep specific task_types but add '*' so SkillRetriever matches any task type."""
+    tts = list(getattr(skill, "task_types", None) or [])
+    if "*" not in tts:
+        tts.append("*")
+        skill.task_types = tts
+
+
 def distill_trajectories(
     trajectories: list[dict],
     db_dir: str | Path,
@@ -496,7 +504,9 @@ def distill_trajectories(
         if not ok:
             with lock:
                 counts["rejected"] += 1
-        return ok
+            return False
+        _ensure_wildcard(skill)
+        return True
 
     bank = SkillBank(db_path=db_dir / "skills.db", faiss_path=db_dir, embedding_dim=_EMBED_DIM)
     bank._conn.close()  # reopen shareable across worker threads (all access is locked)

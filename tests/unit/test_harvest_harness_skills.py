@@ -295,3 +295,31 @@ def test_promote_rejects_contaminated(tmp_path):
     with pytest.raises(ValueError):
         hh.promote(src, dst)
     assert not (dst / "skills.db").exists()
+
+
+def test_distilled_specific_task_types_retrievable_via_wildcard(tmp_path):
+    import numpy as np
+    from orchestration.repl_memory.distillation.teachers import MockTeacher
+    from orchestration.repl_memory.skill_bank import SkillBank
+    from orchestration.repl_memory.skill_retriever import SkillRetrievalConfig, SkillRetriever
+
+    resp = json.dumps([{"title": "Locate code first", "skill_type": "routing",
+                        "principle": "Grep for the symbol before editing files.",
+                        "when_to_apply": "When asked to change unfamiliar code.",
+                        "task_types": ["harness_antigravity"], "source_outcome": "success"}])
+    rec = {"source_id": "s1", "harness": "claude", "outcome": "success",
+           "sanitized_turns": [{"role": "user", "text": "hi"}]}
+    db = tmp_path / "db"
+    res = hh.distill_trajectories([rec], db, teacher=MockTeacher(["```json\n" + resp + "\n```"], "mock-teacher"))
+    assert res["accepted"] == 1
+    bank = SkillBank(db_path=db / "skills.db", faiss_path=db, embedding_dim=hh._EMBED_DIM)
+    try:
+        stored = bank.get_skills(deprecated=False, limit=10)
+        assert stored and "harness_antigravity" in stored[0].task_types and "*" in stored[0].task_types
+        emb = np.asarray(hh._HashEmbedder().embed_text(
+            "Locate code first Grep for the symbol before editing files."), dtype=np.float32)
+        got = SkillRetriever(bank, SkillRetrievalConfig(min_similarity=-1.0, min_confidence=0.0)).retrieve_for_task(
+            emb, task_type="code")
+        assert any(r.skill.title == "Locate code first" for r in got)
+    finally:
+        bank.close()
