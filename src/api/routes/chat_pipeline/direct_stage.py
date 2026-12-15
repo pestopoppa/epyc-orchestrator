@@ -182,26 +182,49 @@ def _execute_direct_with_budget(
         ):
             import inspect
 
-            from src.backends.repl_thinking_budget import budget_scope
+            from src.backends.repl_thinking_budget import (
+                budget_scope,
+                thinking_controls_scope,
+            )
 
             parameters = inspect.signature(primitives.llm_call).parameters
             accepts_kwargs = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
             )
 
-            def cascade_call(prompt, *, role, max_tokens, enable_thinking, reasoning_budget_tokens):
+            def cascade_call(
+                prompt,
+                *,
+                role,
+                max_tokens,
+                enable_thinking,
+                reasoning_budget_tokens,
+                reasoning_effort=None,
+            ):
                 kwargs = {"role": role, "n_tokens": max_tokens}
                 for key, value in (
                     ("enable_thinking", enable_thinking),
                     ("reasoning_budget_tokens", reasoning_budget_tokens),
+                    ("reasoning_effort", reasoning_effort),
                 ):
-                    if key in parameters or accepts_kwargs:
+                    if value is not None and (key in parameters or accepts_kwargs):
                         kwargs[key] = value
-                with budget_scope(reasoning_budget_tokens):
+                # Wave O.1: the controls ride a flag-independent ContextVar to the wire, so a
+                # narrower llm_call signature (or repl_thinking_budget=0) no longer drops them.
+                with thinking_controls_scope(
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    reasoning_budget_tokens=reasoning_budget_tokens,
+                ), budget_scope(reasoning_budget_tokens):
                     return primitives.llm_call(prompt, **kwargs)
 
             cascade_result = run_tier2_first_consultation(cascade_call, direct_prompt)
             answer = cascade_result.answer
+            if cascade_result.resolved_by == "architect_general":
+                from src.backends.repl_thinking_budget import split_orphan_think
+
+                # Wave O.1: never surface DS41F's leaked "reasoning</think>" prefix.
+                answer = split_orphan_think(answer)[1]
         else:
             answer = primitives.llm_call(
                 direct_prompt,

@@ -30,14 +30,31 @@ from .chat_delegation_config import (
 log = logging.getLogger(__name__)
 
 
+def _split_think(text: str) -> tuple[str, str]:
+    """Return ``(reasoning, answer)`` for an orphan-``</think>`` response, else ``("", text)``.
+
+    DS41F (:8074) with enable_thinking=true opens ``<think>`` in the prompt prefix, so content
+    arrives as ``"Simple arithmetic. 2+2=4.</think>4"``: no opening tag, no reasoning_content.
+    """
+    from src.backends.repl_thinking_budget import split_orphan_think
+
+    return split_orphan_think(text)
+
+
 def _strip_think(text: str) -> str:
-    """Strip complete and incomplete <think> blocks.
+    """Strip complete, incomplete, and orphan-closed <think> blocks.
 
     During streaming, models may produce ``<think>I should delegate with
     I|brief:...`` without closing the tag.  The incomplete block must be
     stripped so that deliberation about delegation isn't mistaken for an
-    actual TOON decision.
+    actual TOON decision. A leading orphan ``</think>`` (DS41F thinking-on)
+    drops the reasoning prefix and keeps only the post-close answer; the
+    reasoning is logged for telemetry.
     """
+    # 0. Orphan close: "reasoning</think>answer" (no preceding <think>)
+    reasoning, text = _split_think(text)
+    if reasoning:
+        log.debug("orphan </think>: stripped %d reasoning chars", len(reasoning))
     # 1. Complete blocks
     result = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     # 2. Trailing incomplete block (opened but never closed)

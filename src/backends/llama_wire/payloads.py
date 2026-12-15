@@ -138,11 +138,17 @@ def build_chat_payload(
 
     from src.backends.repl_thinking_budget import (
         apply_role_thinking_defaults,
+        apply_thinking_controls,
         clamp_payload_thinking_budget,
         request_fields,
     )
 
+    _role = getattr(request, "role", None) or getattr(role_config, "name", "")
     payload.update(request_fields(request, ctk))
+    # Wave O.1: explicit caller controls (cascade enable_thinking / reasoning_effort /
+    # reasoning_budget_tokens) win over registry defaults independently of repl_thinking_budget,
+    # and DS41F reasoning_effort is coerced to a template-valid value (never "medium").
+    apply_thinking_controls(payload, _role)
     clamp_payload_thinking_budget(
         payload, role_name=str(getattr(role_config, "name", "") or "") or None
     )

@@ -1018,6 +1018,9 @@ class LLMPrimitives(
         on_chunk: Callable[[str], None] | None = None,
         raise_parked_errors: bool = False,
         disable_repetition_guard: bool = False,
+        enable_thinking: bool | None = None,
+        reasoning_effort: str | int | None = None,
+        reasoning_budget_tokens: int | None = None,
     ) -> str:
         """Call a sub-LM with optional context slice.
 
@@ -1049,6 +1052,10 @@ class LLMPrimitives(
                 when explicitly True. Defaults to False.
             raise_parked_errors: If True, propagate typed parked-role refusals
                 after logging them instead of converting them to an in-band error.
+            enable_thinking / reasoning_effort / reasoning_budget_tokens: Optional
+                explicit thinking controls for this call (Wave O.1). None inherits the
+                registry/role defaults; set values reach the chat-lane wire payload
+                regardless of the ``repl_thinking_budget`` flag.
 
         Returns:
             Sub-LM response (capped at output_cap chars).
@@ -1083,12 +1090,36 @@ class LLMPrimitives(
                 sampling_kwargs["disable_repetition_guard"] = True
             if post_sampling_probs:
                 sampling_kwargs["post_sampling_probs"] = True
-            return self._llm_call_impl(
-                prompt, context_slice, role, n_tokens, skip_suffix, stop_sequences,
-                persona, json_schema, grammar, **sampling_kwargs,
-                raise_parked_errors=raise_parked_errors,
-                on_chunk=on_chunk,
+            from src.backends.repl_thinking_budget import (
+                DS41F_ROLES,
+                split_orphan_think,
+                thinking_controls_scope,
             )
+
+            with thinking_controls_scope(
+                enable_thinking=enable_thinking,
+                reasoning_effort=reasoning_effort,
+                reasoning_budget_tokens=reasoning_budget_tokens,
+            ):
+                output = self._llm_call_impl(
+                    prompt, context_slice, role, n_tokens, skip_suffix, stop_sequences,
+                    persona, json_schema, grammar, **sampling_kwargs,
+                    raise_parked_errors=raise_parked_errors,
+                    on_chunk=on_chunk,
+                )
+            if role in DS41F_ROLES and isinstance(output, str):
+                # Wave O.1: DS41F thinking-on leaks "reasoning</think>answer" into content.
+                reasoning, answer = split_orphan_think(output)
+                if reasoning:
+                    self.last_orphan_think_reasoning = reasoning
+                    import logging
+
+                    logging.getLogger(__name__).debug(
+                        "DS41F orphan </think>: split %d reasoning chars from %s output",
+                        len(reasoning), role,
+                    )
+                    return answer
+            return output
         finally:
             self._recursion_depth_ctx.reset(depth_token)
 

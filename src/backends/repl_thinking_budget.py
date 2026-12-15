@@ -335,6 +335,9 @@ DS41F_GUARD_MIN_MAX_TOKENS = 512
 
 def _caller_enable_thinking(request: Any) -> bool | None:
     """enable_thinking set explicitly by the caller (not the registry), else None."""
+    explicit = current_thinking_controls().get("enable_thinking")
+    if isinstance(explicit, bool):
+        return explicit
     sources = (
         getattr(request, "chat_template_kwargs", None),
         (getattr(request, "extra", None) or {}).get("chat_template_kwargs")
@@ -414,3 +417,97 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
         # templates (e.g. DS41F) don't burn max_tokens in reasoning_content.
         ctk["enable_thinking"] = False
         payload["chat_template_kwargs"] = ctk
+
+
+# -- Wave O.1: explicit per-call thinking controls (flag-independent) -----------------------
+# The consultation cascade / request callers pass enable_thinking, reasoning_effort and
+# reasoning_budget_tokens. ``budget_scope`` above is a no-op while ``repl_thinking_budget`` is
+# off, so those controls used to vanish before the wire. This scope always carries them; the
+# chat payload builder applies them (``apply_thinking_controls``) after registry defaults.
+_THINKING_CONTROLS: ContextVar[dict[str, Any] | None] = ContextVar(
+    "explicit_thinking_controls", default=None
+)
+# deepseek-v41-flash-epyc-v1.jinja: low=50, high=75, max=100 or an int 1..100; "medium"/"none" -> 400.
+DS41F_ROLES = frozenset({"architect_general"})
+DS41F_VALID_EFFORTS = frozenset({"low", "high", "max"})
+DS41F_DEFAULT_EFFORT = "low"
+
+
+@contextmanager
+def thinking_controls_scope(
+    *,
+    enable_thinking: bool | None = None,
+    reasoning_effort: str | int | None = None,
+    reasoning_budget_tokens: int | None = None,
+) -> Iterator[None]:
+    """Carry explicit caller thinking controls to the wire payload; None fields are inherited."""
+    controls = dict(_THINKING_CONTROLS.get() or {})
+    if isinstance(enable_thinking, bool):
+        controls["enable_thinking"] = enable_thinking
+    if reasoning_effort is not None and not isinstance(reasoning_effort, bool):
+        controls["reasoning_effort"] = reasoning_effort
+    if (
+        isinstance(reasoning_budget_tokens, int)
+        and not isinstance(reasoning_budget_tokens, bool)
+        and reasoning_budget_tokens >= 0
+    ):
+        controls["reasoning_budget_tokens"] = reasoning_budget_tokens
+    token = _THINKING_CONTROLS.set(controls or None)
+    try:
+        yield
+    finally:
+        _THINKING_CONTROLS.reset(token)
+
+
+def current_thinking_controls() -> dict[str, Any]:
+    return dict(_THINKING_CONTROLS.get() or {})
+
+
+def ds41f_reasoning_effort(value: Any) -> str | int:
+    """Coerce an effort to one the DS41F template accepts ("medium"/"none"/junk -> "low")."""
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
+        return value
+    text = str(value or "").strip().lower()
+    return text if text in DS41F_VALID_EFFORTS else DS41F_DEFAULT_EFFORT
+
+
+def apply_thinking_controls(payload: dict[str, Any], role: str | None) -> None:
+    """Overlay explicit caller controls on a chat body, then make DS41F effort template-valid."""
+    controls = current_thinking_controls()
+    ctk = payload.get("chat_template_kwargs")
+    ctk = dict(ctk) if isinstance(ctk, dict) else {}
+    if "enable_thinking" in controls:
+        ctk["enable_thinking"] = controls["enable_thinking"]
+    if "reasoning_effort" in controls:
+        ctk["reasoning_effort"] = controls["reasoning_effort"]
+    budget = controls.get("reasoning_budget_tokens")
+    if budget is not None and ctk.get("enable_thinking") is not False:
+        for key in _BUDGET_KEYS:
+            payload.pop(key, None)
+        if budget > 0:
+            payload["reasoning_budget_tokens"] = budget
+    if str(role or "") in DS41F_ROLES:
+        if "reasoning_effort" in ctk:
+            ctk["reasoning_effort"] = ds41f_reasoning_effort(ctk["reasoning_effort"])
+        if "reasoning_effort" in payload:
+            payload["reasoning_effort"] = ds41f_reasoning_effort(payload["reasoning_effort"])
+    if ctk or "chat_template_kwargs" in payload:
+        payload["chat_template_kwargs"] = ctk
+
+
+def split_orphan_think(text: str | None) -> tuple[str, str]:
+    """Split ``reasoning</think>answer`` when ``</think>`` has no preceding ``<think>``.
+
+    DS41F with enable_thinking=true opens ``<think>`` inside the prompt prefix, so llama-server
+    returns ``content="...reasoning...</think>answer"`` with no reasoning_content (live :8074
+    probe). Returns ``(reasoning, answer)``; text without an orphan close tag (including
+    balanced ``<think>...</think>``) comes back unchanged as ``("", text)``.
+    """
+    text = text or ""
+    close = text.find("</think>")
+    if close < 0:
+        return "", text
+    opened = text.find("<think>")
+    if 0 <= opened < close:
+        return "", text
+    return text[:close].strip(), text[close + len("</think>"):].lstrip()

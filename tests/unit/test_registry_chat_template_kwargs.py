@@ -31,9 +31,11 @@ def test_chat_template_kwargs_for_role_reads_server_mode():
         **_ARCHITECT_THINKING,
         "preserve_thinking": True,
     }
+    # Wave O.1 (2026-12-15): DS41F :8074 thinks by default with template-valid effort "low".
     assert rl.chat_template_kwargs_for_role("architect_general") == {
-        "enable_thinking": False,
+        "enable_thinking": True,
         "preserve_thinking": True,
+        "reasoning_effort": "low",
     }
 
 
