@@ -40,7 +40,6 @@ import hashlib
 import json
 import os
 import re
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -170,14 +169,9 @@ def _now() -> str:
 
 
 def _write(rec: dict) -> bool:
-    if pii_scan(rec):
-        return False
-    d = trace_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    path = d / f"traces-{time.strftime('%Y%m%d', time.gmtime())}.jsonl"
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
-    return True
+    from scripts.benchmark.repl_retrieval_capture import write_trace_record
+
+    return write_trace_record(trace_dir(), rec)
 
 
 def record_search(bundle: Any, query: str, k: int, section: str | None, mode: str, hits: Iterable[Mapping]) -> None:

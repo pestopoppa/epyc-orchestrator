@@ -324,3 +324,56 @@ def test_scope_sync_follows_state_and_disables_under_deinflation(tmp_path):
         "pareto_epoch_ts": 100.0, "pareto_pre_epoch_speed_factor": 0.5,
     })
     assert j.segment_snapshots is False
+
+
+def test_full_2000_trial_rollover_cached_replay_and_prefix_invalidation(tmp_path, monkeypatch):
+    import src.autopilot_core.journal_snapshot_replay as replay
+    from journal_snapshot_create import append_archive_snapshot, build_archive_snapshot
+
+    journal = ExperimentJournal(journal_dir=tmp_path)
+    for trial_id in range(1, 2001):
+        journal.record(_entry(trial_id, 1.0 + trial_id / 10000, 40.0))
+
+    journal = ExperimentJournal(journal_dir=tmp_path)
+    events = journal.ledger_events()
+    snapshots = journal.journal_snapshot_events()
+    assert journal.count() == 2000
+    assert [event["through_trial_id"] for event in snapshots] == [999, 1999]
+    assert verify_snapshot_chain(events)["status"] == "ok"
+    for shard, through in (("autopilot_journal.jsonl", 999),
+                           ("autopilot_journal_1.jsonl", 1999)):
+        assert json.loads((tmp_path / shard).read_text().splitlines()[-1])["through_trial_id"] == through
+    assert json.loads((tmp_path / "autopilot_journal_2.jsonl").read_text().splitlines()[0])["trial_id"] == 2000
+
+    rows = _rows(journal)
+    expected = _full_fold(rows)
+    calls = []
+    original = replay.reconstruct_archive_from_journal_rows
+
+    def spy(rows, *args, **kwargs):
+        calls.append(sum("trial_id" in row for row in rows))
+        return original(rows, *args, **kwargs)
+
+    monkeypatch.setattr(replay, "reconstruct_archive_from_journal_rows", spy)
+    cache = {}
+    assert _canon(archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache)) == _canon(expected)
+    assert calls == [1999, 1]  # first startup verifies the prefix
+    calls.clear()
+    assert _canon(archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache)) == _canon(expected)
+    assert calls == [1]  # subsequent replay folds only the tail
+
+    current = append_archive_snapshot(journal, build_archive_snapshot(journal), actor="unit")
+    journal.append_supersession_event(
+        target_trial_ids=[1], fields={"bug_corrupted_by": "unit"},
+        reason="invalidate prefix", policy_version="unit", actor="unit",
+    )
+    rows, events = _rows(journal), journal.ledger_events()
+    diagnostic = build_snapshot_replay_diagnostic(rows, events, prefix_verification_cache=cache)
+    assert diagnostic.bounded_replay_readiness == "prefix_invalidated"
+    assert archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache) is None
+    replacement = build_archive_snapshot(journal)
+    assert replacement.status == "ready"
+    assert replacement.parent_snapshot_hash == current["snapshot_hash"]
+    append_archive_snapshot(journal, replacement, actor="unit")
+    assert verify_snapshot_chain(journal.ledger_events())["status"] == "ok"
+    assert build_snapshot_replay_diagnostic(_rows(journal), journal.ledger_events()).bounded_replay_readiness == "current"

@@ -101,6 +101,20 @@ RECORD_SUFFIX = ".record.json"
 #: is retrospective and contended; it is never replayed through this writer.
 HOOK_SINCE = "2026-10-20T00:00:00+00:00"
 
+
+def write_trace_record(directory: str | Path, record: Mapping[str, Any]) -> bool:
+    """Append a closed-shape native trace without changing its established JSONL schema."""
+    from src.repl_environment.trace_capture import pii_scan
+
+    if pii_scan(record):
+        return False
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    path = target / f"traces-{datetime.now(UTC):%Y%m%d}.jsonl"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+    return True
+
 #: REPL-EMB-2.1, registered 2026-09-27 (operator-approved). Changing any value needs a dated,
 #: operator-approved amendment, carried as ``rule["amendment"]``.
 REGISTERED_RULE: dict[str, Any] = {

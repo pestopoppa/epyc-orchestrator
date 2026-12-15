@@ -18,6 +18,7 @@ from __future__ import annotations
 from src.embedding_dims import resolve_store_embedding_dim
 import json
 import logging
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -65,7 +66,7 @@ def skill_embedding_text(
     return " | ".join(parts)
 
 
-SKILL_TYPES = ("general", "routing", "escalation", "failure_lesson")
+SKILL_TYPES = ("general", "routing", "escalation", "failure_lesson", "tool_use", "decomposition")
 
 # Limits
 MAX_SKILLS = 500
@@ -83,7 +84,7 @@ class Skill:
     Attributes:
         id: Unique identifier (e.g., "gen_001", "route_012", "fail_003")
         title: 3-7 word imperative title
-        skill_type: One of "general", "routing", "escalation", "failure_lesson"
+        skill_type: One of the types in SKILL_TYPES
         principle: 1-3 sentence actionable strategy
         when_to_apply: Applicability conditions
         task_types: Applicable task types, or ["*"] for general
@@ -220,7 +221,7 @@ class SkillBank:
             CREATE TABLE IF NOT EXISTS skills (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
-                skill_type TEXT NOT NULL CHECK(skill_type IN ('general', 'routing', 'escalation', 'failure_lesson')),
+                skill_type TEXT NOT NULL CHECK(skill_type IN ('general', 'routing', 'escalation', 'failure_lesson', 'tool_use', 'decomposition')),
                 principle TEXT NOT NULL,
                 when_to_apply TEXT NOT NULL,
                 task_types TEXT NOT NULL,
@@ -290,6 +291,7 @@ class SkillBank:
             self._conn.execute("ALTER TABLE skills ADD COLUMN distillation_run_id TEXT")
         if "batch_id" not in existing_cols:
             self._conn.execute("ALTER TABLE skills ADD COLUMN batch_id TEXT")
+        self._migrate_skill_types()
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_distillation_run_id ON skills(distillation_run_id)"
         )
@@ -303,6 +305,31 @@ class SkillBank:
                 "ALTER TABLE skill_revisions ADD COLUMN rolled_back INTEGER DEFAULT 0"
             )
         self._conn.commit()
+
+    def _migrate_skill_types(self) -> None:
+        """Expand the legacy type constraint while retaining rows and schema objects."""
+        schema = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'skills'"
+        ).fetchone()[0]
+        pattern = r"CHECK\s*\(\s*skill_type\s+IN\s*\([^)]*\)\s*\)"
+        match = re.search(pattern, schema, re.IGNORECASE)
+        if not match or all(f"'{kind}'" in match.group() for kind in SKILL_TYPES):
+            return
+        types = ", ".join(f"'{kind}'" for kind in SKILL_TYPES)
+        schema = schema[:match.start()] + f"CHECK(skill_type IN ({types}))" + schema[match.end():]
+        schema = re.sub(r"^(CREATE\s+TABLE\s+)(?:IF\s+NOT\s+EXISTS\s+)?(?:\"skills\"|skills)",
+                        r"\1skills_type_migration", schema, count=1, flags=re.IGNORECASE)
+        objects = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'skills' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ).fetchall()
+        with self._conn:
+            self._conn.execute(schema)
+            self._conn.execute("INSERT INTO skills_type_migration SELECT * FROM skills")
+            self._conn.execute("DROP TABLE skills")
+            self._conn.execute("ALTER TABLE skills_type_migration RENAME TO skills")
+            for obj in objects:
+                self._conn.execute(obj[0])
 
     def _get_embedding_store(self):
         """Lazy-init FAISS embedding store."""

@@ -50,7 +50,14 @@ _PRIVATE = re.compile(
 def refuse_opencode(path: str | Path) -> Path:
     """Reject database paths, including symlinks to them, before opening."""
     path = Path(path).expanduser()
-    if any("opencode.db" in str(p).lower() for p in (path, path.resolve())):
+    probe, visited = path, set()
+    while probe.is_symlink():
+        if probe in visited or "opencode.db" in str(probe).lower():
+            raise ValueError("OpenCode databases are not supported")
+        visited.add(probe)
+        target = probe.readlink()
+        probe = target if target.is_absolute() else probe.parent / target
+    if any("opencode.db" in str(p).lower() for p in (path, path.resolve(), probe)):
         raise ValueError("OpenCode databases are not supported")
     return path
 
@@ -122,7 +129,9 @@ def make_teacher(
     from orchestration.repl_memory.distillation.teachers import LocalLlamaTeacher, MockTeacher
 
     if name == "local":
-        return LocalLlamaTeacher(base_url=require_loopback(local_url), model_id="local-llama", timeout=timeout)
+        return LocalLlamaTeacher(
+            base_url=require_loopback(local_url), model_id="local-llama", timeout=timeout
+        )
     if name == "mock":
         return MockTeacher(responses=mock_responses, model_id="mock-teacher")
     raise ValueError(f"teacher {name!r} refused: only 'local' or 'mock' are permitted")
@@ -188,12 +197,21 @@ def parse_antigravity_transcript(path: str | Path) -> list[dict]:
         elif role in ("tool_result", "tool_response", "tool_output", "tool"):
             turns.append(_turn("tool_result", _text_of(obj.get("output", text))))
         elif role in ("tool_call", "tool_use"):
-            turns.append(_turn("tool_call", _call_summary(obj.get("name"), obj.get("args", obj.get("input")))))
+            turns.append(
+                _turn(
+                    "tool_call", _call_summary(obj.get("name"), obj.get("args", obj.get("input")))
+                )
+            )
         for call in calls if isinstance(calls, list) else []:
             if isinstance(call, dict):
                 fn = call.get("function") if isinstance(call.get("function"), dict) else call
                 turns.append(
-                    _turn("tool_call", _call_summary(fn.get("name"), fn.get("args", fn.get("arguments", fn.get("input")))))
+                    _turn(
+                        "tool_call",
+                        _call_summary(
+                            fn.get("name"), fn.get("args", fn.get("arguments", fn.get("input")))
+                        ),
+                    )
                 )
     return turns
 
@@ -210,7 +228,15 @@ def parse_vault_jsonl(path: str | Path) -> list[dict]:
                 if role in ("user", "assistant"):
                     turns.append(_turn(role, _text_of(payload.get("content"))))
             elif ptype in ("function_call", "custom_tool_call", "local_shell_call"):
-                turns.append(_turn("tool_call", _call_summary(payload.get("name"), payload.get("arguments", payload.get("input", payload.get("action"))))))
+                turns.append(
+                    _turn(
+                        "tool_call",
+                        _call_summary(
+                            payload.get("name"),
+                            payload.get("arguments", payload.get("input", payload.get("action"))),
+                        ),
+                    )
+                )
             elif ptype in ("function_call_output", "custom_tool_call_output"):
                 turns.append(_turn("tool_result", _text_of(payload.get("output"))))
             continue
@@ -232,7 +258,9 @@ def parse_vault_jsonl(path: str | Path) -> list[dict]:
             if btype == "text":
                 turns.append(_turn(otype, _text_of(block.get("text"))))
             elif btype == "tool_use":
-                turns.append(_turn("tool_call", _call_summary(block.get("name"), block.get("input"))))
+                turns.append(
+                    _turn("tool_call", _call_summary(block.get("name"), block.get("input")))
+                )
             elif btype == "tool_result":
                 turns.append(_turn("tool_result", _text_of(block.get("content"))))
     return turns
@@ -292,7 +320,9 @@ def harvest_file(
 ) -> tuple[dict | None, str]:
     """Harvest one transcript. Returns ``(record_or_None, status)``."""
     path = refuse_opencode(path)
-    turns = parse_antigravity_transcript(path) if harness == "antigravity" else parse_vault_jsonl(path)
+    turns = (
+        parse_antigravity_transcript(path) if harness == "antigravity" else parse_vault_jsonl(path)
+    )
     raw_chars = sum(len(t["text"]) for t in turns)
     stripped_chars = 0
     kept: list[dict] = []
@@ -329,8 +359,14 @@ def harvest_file(
 
 
 def harvest(sources: Iterable[tuple[str, Path]], **kw) -> tuple[list[dict], dict]:
-    stats = {"files_scanned": 0, "kept": 0, "dropped_ceremony": 0, "dropped_low_tool": 0,
-             "dropped_privacy": 0, "mean_ceremony_ratio": 0.0}
+    stats = {
+        "files_scanned": 0,
+        "kept": 0,
+        "dropped_ceremony": 0,
+        "dropped_low_tool": 0,
+        "dropped_privacy": 0,
+        "mean_ceremony_ratio": 0.0,
+    }
     records, ratios = [], []
     for harness, path in sources:
         stats["files_scanned"] += 1
@@ -374,7 +410,46 @@ _MAX_SUMMARY_CHARS = 3000
 _DONE_FILE = "distilled_sources.json"
 
 
+def trajectory_skill_type(rec: dict) -> str:
+    """Classify observed structure; teacher labels cannot override this decision."""
+    turns = rec.get("sanitized_turns", [])
+    error_seen = False
+    for turn in turns:
+        text = str(turn.get("text", ""))
+        if turn.get("role") == "tool_result":
+            if re.search(r"\b(error|failed|exception|traceback)\b", text, re.I):
+                error_seen = True
+            elif error_seen and re.search(r"\b(ok|passed|success|fixed|done)\b", text, re.I):
+                return "failure_lesson"
+    if rec.get("outcome") == "failure":
+        return "failure_lesson"
+    prose = "\n".join(t["text"] for t in turns if t.get("role") in ("user", "assistant"))
+    if re.search(r"\b(plan|parallel|fanout|subtasks?|decompos\w*)\b", prose, re.I) and (
+        len(re.findall(r"(?:^|\n)\s*(?:\d+[.)]|[-*])\s", prose)) >= 2
+        or re.search(r"\b(parallel|fanout|subtasks?)\b", prose, re.I)
+    ):
+        return "decomposition"
+    if sum(t.get("role") == "tool_call" for t in turns) >= 2:
+        return "tool_use"
+    return "routing"
+
+
+def _multi_type_bank(bank_class, **kwargs):
+    """Instantiate a SkillBank supporting multi-type procedural skills."""
+    return bank_class(**kwargs)
+
+
 def _to_pipeline_trajectory(rec: dict, max_chars: int = _MAX_SUMMARY_CHARS) -> dict | None:
+    # Archive skills must never learn benchmark answers, even when a caller
+    # bypasses harvest_file and supplies pre-harvested records directly.
+    if "evaluator_provenance" in rec:
+        return None
+    if re.search(
+        r"\b(?:autopilot|benchmark|humaneval|swe[-_ ]?bench|gsm8k|mmlu)\b",
+        "\n".join(str(t.get("text", "")) for t in rec.get("sanitized_turns", [])),
+        re.I,
+    ):
+        return None
     turns = []
     for t in rec.get("sanitized_turns", []):
         clean = scrub_text(str(t.get("text", "")))
@@ -397,6 +472,7 @@ def _to_pipeline_trajectory(rec: dict, max_chars: int = _MAX_SUMMARY_CHARS) -> d
         "routing_decision": rec.get("harness", "unknown"),
         "outcome": rec.get("outcome", "success"),
         "steps": steps,
+        "procedural_type": trajectory_skill_type(rec),
     }
 
 
@@ -433,14 +509,18 @@ def _save_done(db_dir: Path, done: set[str]) -> None:
     os.replace(tmp, db_dir / _DONE_FILE)
 
 
-_MOCK_RESPONSE = json.dumps([{
-    "title": "Verify changes with targeted tests",
-    "skill_type": "routing",
-    "principle": "Run the narrowest relevant test after each edit before widening scope.",
-    "when_to_apply": "Whenever a code change is made during a multi-step task.",
-    "task_types": ["*"],
-    "source_outcome": "success",
-}])
+_MOCK_RESPONSE = json.dumps(
+    [
+        {
+            "title": "Verify changes with targeted tests",
+            "skill_type": "routing",
+            "principle": "Run the narrowest relevant test after each edit before widening scope.",
+            "when_to_apply": "Whenever a code change is made during a multi-step task.",
+            "task_types": ["*"],
+            "source_outcome": "success",
+        }
+    ]
+)
 
 
 def _ensure_wildcard(skill: object) -> None:
@@ -484,9 +564,15 @@ def distill_trajectories(
     if max_trajectories is not None:
         pending = pending[: max(0, max_trajectories)]
 
-    shared_teacher = teacher if teacher is not None else make_teacher(
-        teacher_name, local_url, [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
-        timeout=int(per_call_timeout),
+    shared_teacher = (
+        teacher
+        if teacher is not None
+        else make_teacher(
+            teacher_name,
+            local_url,
+            [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
+            timeout=int(per_call_timeout),
+        )
     )
     probe = shared_teacher
     is_mock = getattr(probe, "model_id", "") == "mock-teacher"
@@ -508,21 +594,55 @@ def distill_trajectories(
         _ensure_wildcard(skill)
         return True
 
-    bank = SkillBank(db_path=db_dir / "skills.db", faiss_path=db_dir, embedding_dim=_EMBED_DIM)
+    bank = _multi_type_bank(
+        SkillBank, db_path=db_dir / "skills.db", faiss_path=db_dir, embedding_dim=_EMBED_DIM
+    )
     bank._conn.close()  # reopen shareable across worker threads (all access is locked)
     bank._conn = sqlite3.connect(str(bank.db_path), check_same_thread=False)
     bank._conn.row_factory = sqlite3.Row
     locked_bank = _Locked(bank, lock)
     locked_embedder = _Locked(embedder, lock)
 
+    class ProceduralPipeline(DistillationPipeline):
+        async def _distill_category(self, trajectories, skill_type, *args, **kwargs):
+            kind = trajectories[0]["procedural_type"]
+            original = self.teacher
+
+            class ProceduralTeacher:
+                model_id = original.model_id
+
+                async def distill(self, prompt, **kw):
+                    if kind != "routing":
+                        prompt = (
+                            f"Extract actionable {kind} skills from these sanitized trajectories. "
+                            "Return JSON array: title, principle, when_to_apply, task_types "
+                            "(include '*'), source_outcome and skill_type. Ground principles "
+                            "in observed steps; omit secrets and ceremony.\n"
+                            + json.dumps(trajectories)
+                        )
+                    return await original.distill(prompt, **kw)
+
+            self.teacher = ProceduralTeacher()
+            try:
+                return await super()._distill_category(trajectories, skill_type, *args, **kwargs)
+            finally:
+                self.teacher = original
+
+        def _raw_to_skill(self, raw, default_skill_type, source_trajectories, **kwargs):
+            skill = super()._raw_to_skill(raw, default_skill_type, source_trajectories, **kwargs)
+            skill.skill_type = source_trajectories[0]["procedural_type"]
+            return skill
+
     async def _run_all() -> int:
         semaphore = asyncio.Semaphore(concurrency)
 
         async def work(rec: dict) -> tuple[str, Any]:
+            if rec.get("ceremony_ratio", 0.0) > 0.15:
+                return str(rec.get("source_id")), None
             traj = _to_pipeline_trajectory(rec)
             if traj is None:
                 return str(rec.get("source_id")), None
-            pipe = DistillationPipeline(
+            pipe = ProceduralPipeline(
                 shared_teacher, locked_bank, embedder=locked_embedder, admission_prefilter=gate
             )
             try:
@@ -602,7 +722,10 @@ def inspect_db(db_dir: str | Path) -> dict:
 def _verify_staged(src: Path) -> int:
     import numpy as np
 
-    from orchestration.repl_memory.skill_bank import Skill
+    from orchestration.repl_memory import skill_bank as bank_module
+
+    Skill = bank_module.Skill
+    supported_types = set(bank_module.SKILL_TYPES)
 
     for name in _FILES:
         if not (src / name).is_file():
@@ -613,8 +736,14 @@ def _verify_staged(src: Path) -> int:
         rows = conn.execute("SELECT * FROM skills").fetchall()
         for row in rows:
             data = dict(row)
+            if data.get("skill_type") not in supported_types:
+                raise ValueError(
+                    "multi-type staged banks require production SkillBank type support before promotion"
+                )
             try:
-                skill = Skill.from_dict({k: v for k, v in data.items() if k in Skill.__dataclass_fields__})
+                skill = Skill.from_dict(
+                    {k: v for k, v in data.items() if k in Skill.__dataclass_fields__}
+                )
             except Exception:
                 skill = SimpleNamespace(**data, to_dict=lambda d=data: d)
             if not skill_allowed(skill):
@@ -673,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--vault-root", default=None)
         sp.add_argument("--limit", type=int, default=None)
         sp.add_argument("--min-tool-calls", type=int, default=3)
-        sp.add_argument("--max-ceremony-ratio", type=float, default=0.65)
+        sp.add_argument("--max-ceremony-ratio", type=float, default=0.15)
         sp.add_argument("--zero-ceremony-only", action="store_true")
         if name == "harvest":
             sp.add_argument("--out-dir", required=True)
@@ -708,10 +837,20 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 make_teacher(args.teacher, args.local_url)  # raises for cloud names
             recs = list(_jsonl(Path(args.trajectories)))
-            print(json.dumps(distill_trajectories(
-                recs, args.db_dir, args.teacher, args.local_url,
-                batch_size=args.batch_size, max_trajectories=args.max_trajectories,
-                concurrency=args.concurrency, per_call_timeout=args.per_call_timeout)))
+            print(
+                json.dumps(
+                    distill_trajectories(
+                        recs,
+                        args.db_dir,
+                        args.teacher,
+                        args.local_url,
+                        batch_size=args.batch_size,
+                        max_trajectories=args.max_trajectories,
+                        concurrency=args.concurrency,
+                        per_call_timeout=args.per_call_timeout,
+                    )
+                )
+            )
             return 0
         sources = discover_sources(args.agy_root, args.vault_root, args.limit)
         records, stats = harvest(

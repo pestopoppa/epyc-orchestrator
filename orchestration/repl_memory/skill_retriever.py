@@ -14,7 +14,7 @@ Based on: SkillRL (Xia et al., arXiv:2602.08234, Feb 2026)
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional
 
 import numpy as np

@@ -160,3 +160,19 @@ def test_kpf23_reconciled_policy_recorded_in_docstring():
     assert "never a hard pin" in doc
     assert "RETIRED on ``--kv-unified``" in doc
     assert "CONDITIONAL on INF-05 KV-6" in doc
+
+
+def test_selection_diagnostics_and_invalid_server():
+    from src.registry.prefix_cache_selection import evaluate
+
+    master = {"server_mode": {"worker": {"model_role": "model"}}, "roles": {
+        "model": {"prefix_cache": {"memory_kind": "hybrid", "fixed_mib": 100,
+                                   "per_token_bytes": 1000}}}}
+    config = {"workload": {"slots": 1, "kv_unified": False, "warm_sessions": 1,
+                            "p90_prompt_tokens": 100}, "cap_mib": 16384}
+    report = evaluate(master, {"worker": config})["worker"]
+    assert report["verdict"] == "set"
+    assert report["entries"] == 2
+    assert report["flags"] == ["--cache-ram", "8192"]
+    with pytest.raises(PrefixCachePolicyError, match="unknown server"):
+        evaluate(master, {"missing": config})

@@ -16,6 +16,14 @@ import pytest
 # ── compaction.py ────────────────────────────────────────────────────────
 
 
+def test_index_input_empty_when_prompt_exhausts_budget():
+    from src.graph.compaction import _cap_index_input
+
+    ctx = MagicMock()
+    with patch("src.backends.context_limits.get_context_limit_resolver", side_effect=RuntimeError):
+        assert _cap_index_input(ctx, "old context", prompt_chars=1000000) == ""
+
+
 class TestEstimateContextTokens:
     def test_uses_accurate_tokenizer_when_available(self):
         from src.graph.compaction import _estimate_context_tokens

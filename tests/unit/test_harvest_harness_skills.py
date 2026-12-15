@@ -49,13 +49,24 @@ def _w(path, rows):
 
 
 def _claude_rows(n_tools=4, extra_user=""):
-    rows = [{"type": "user", "message": {"role": "user", "content": "fix the parser bug " + extra_user}}]
+    rows = [
+        {"type": "user", "message": {"role": "user", "content": "fix the parser bug " + extra_user}}
+    ]
     for i in range(n_tools):
-        rows.append({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": f"step {i}"},
-            {"type": "tool_use", "name": "Bash", "input": {"command": f"pytest t{i}"}}]}})
-        rows.append({"type": "user", "message": {"content": [
-            {"type": "tool_result", "content": "ok"}]}})
+        rows.append(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": f"step {i}"},
+                        {"type": "tool_use", "name": "Bash", "input": {"command": f"pytest t{i}"}},
+                    ]
+                },
+            }
+        )
+        rows.append(
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}
+        )
     return rows
 
 
@@ -64,9 +75,18 @@ def test_parse_claude_and_codex(tmp_path):
     assert [t["role"] for t in turns].count("tool_call") == 2
     assert any(t["role"] == "tool_result" for t in turns)
     codex = [
-        {"type": "response_item", "payload": {"type": "message", "role": "user",
-         "content": [{"type": "input_text", "text": "hello"}]}},
-        {"type": "response_item", "payload": {"type": "function_call", "name": "sh", "arguments": "{}"}},
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            },
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "name": "sh", "arguments": "{}"},
+        },
         {"type": "response_item", "payload": {"type": "function_call_output", "output": "done"}},
     ]
     roles = [t["role"] for t in hh.parse_vault_jsonl(_w(tmp_path / "b.jsonl", codex))]
@@ -74,9 +94,11 @@ def test_parse_claude_and_codex(tmp_path):
 
 
 def test_parse_antigravity(tmp_path):
-    rows = [{"role": "user", "content": "do it"},
-            {"role": "assistant", "content": "ok", "tool_calls": [{"name": "run", "args": {"x": 1}}]},
-            {"role": "tool_result", "output": "fine"}]
+    rows = [
+        {"role": "user", "content": "do it"},
+        {"role": "assistant", "content": "ok", "tool_calls": [{"name": "run", "args": {"x": 1}}]},
+        {"role": "tool_result", "output": "fine"},
+    ]
     turns = hh.parse_antigravity_transcript(_w(tmp_path / "transcript.jsonl", rows))
     assert [t["role"] for t in turns] == ["user", "assistant", "tool_call", "tool_result"]
 
@@ -85,8 +107,13 @@ def test_discover_sources_skips_legacy(tmp_path):
     agy = tmp_path / "agy"
     _w(agy / "brain/x/.system_generated/logs/transcript.jsonl", [{"role": "user", "content": "a"}])
     v = tmp_path / "vault"
-    for rel in ("epyc/claude/s/a.jsonl", "twyne/codex/b.jsonl", "claude/legacy.jsonl",
-                "codex/legacy.jsonl", "epyc/claude/2025-08-02/old.jsonl"):
+    for rel in (
+        "epyc/claude/s/a.jsonl",
+        "twyne/codex/b.jsonl",
+        "claude/legacy.jsonl",
+        "codex/legacy.jsonl",
+        "epyc/claude/2025-08-02/old.jsonl",
+    ):
         _w(v / rel, [{"type": "user"}])
     found = hh.discover_sources(agy, v)
     names = sorted(p.name for _, p in found)
@@ -120,8 +147,9 @@ def test_ceremony_span_strip_and_ratio_drop(tmp_path):
     assert status == "kept" and 0 < rec["ceremony_ratio"] < 0.65
     assert not any(hh.contains_ceremony(t["text"]) for t in rec["sanitized_turns"])
     # zero-ceremony-only drops it
-    _, status = hh.harvest_file(_w(tmp_path / "b.jsonl", _claude_rows(4, "\n" + cer)), "claude",
-                                zero_ceremony_only=True)
+    _, status = hh.harvest_file(
+        _w(tmp_path / "b.jsonl", _claude_rows(4, "\n" + cer)), "claude", zero_ceremony_only=True
+    )
     assert status == "dropped_ceremony"
     # ceremony-dominated drops
     big = "\n".join("serialized" + "_push guard " * 30 for _ in range(20))
@@ -166,8 +194,14 @@ def test_cli_scan_aggregate_only(tmp_path, capsys):
 
 def test_cli_rejects_cloud_and_remote(tmp_path, capsys):
     t = _w(tmp_path / "t.jsonl", [{"source_id": "x"}])
-    for argv in (["--teacher", "claude"], ["--teacher", "local", "--local-url", "http://8.8.8.8:1"]):
-        assert hh.main(["distill", "--trajectories", str(t), "--db-dir", str(tmp_path / "db")] + argv) == 2
+    for argv in (
+        ["--teacher", "claude"],
+        ["--teacher", "local", "--local-url", "http://8.8.8.8:1"],
+    ):
+        assert (
+            hh.main(["distill", "--trajectories", str(t), "--db-dir", str(tmp_path / "db")] + argv)
+            == 2
+        )
     assert not (tmp_path / "db").exists()
 
 
@@ -179,8 +213,20 @@ def test_end_to_end_mock(tmp_path, capsys):
     assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
     assert (out_dir / "trajectories.jsonl").exists() and (out_dir / "stats.json").exists()
     capsys.readouterr()
-    assert hh.main(["distill", "--trajectories", str(out_dir / "trajectories.jsonl"),
-                    "--db-dir", str(db), "--teacher", "mock"]) == 0
+    assert (
+        hh.main(
+            [
+                "distill",
+                "--trajectories",
+                str(out_dir / "trajectories.jsonl"),
+                "--db-dir",
+                str(db),
+                "--teacher",
+                "mock",
+            ]
+        )
+        == 0
+    )
     res = json.loads(capsys.readouterr().out)
     assert res["accepted"] >= 1 and res["db_rows"] >= 1
     assert {"distilled", "accepted", "rejected_ceremony_or_privacy", "db_rows"} <= set(res)
@@ -188,22 +234,41 @@ def test_end_to_end_mock(tmp_path, capsys):
     from orchestration.repl_memory.skill_bank import SkillBank, skill_embedding_text
 
     bank = SkillBank(db_path=db / "skills.db", faiss_path=db, embedding_dim=256)
-    q = hh._HashEmbedder().embed_text(skill_embedding_text(
-        "Verify changes with targeted tests", "Whenever a code change is made during a multi-step task.", ["*"]))
+    q = hh._HashEmbedder().embed_text(
+        skill_embedding_text(
+            "Verify changes with targeted tests",
+            "Whenever a code change is made during a multi-step task.",
+            ["*"],
+        )
+    )
     hits = bank.search_by_embedding(q, k=3, min_similarity=0.1)
     bank.close()
     assert hits and hits[0][0].title == "Verify changes with targeted tests"
 
 
 def test_distill_gate_rejects_ceremony_skill(tmp_path):
-    bad = json.dumps([{"title": "Poll", "skill_type": "routing",
-                       "principle": "run serialized" + "_push first", "when_to_apply": "always",
-                       "task_types": ["*"]}])
+    bad = json.dumps(
+        [
+            {
+                "title": "Poll",
+                "skill_type": "routing",
+                "principle": "run serialized" + "_push first",
+                "when_to_apply": "always",
+                "task_types": ["*"],
+            }
+        ]
+    )
     from orchestration.repl_memory.distillation.teachers import MockTeacher
 
-    rec = {"source_id": "s1", "harness": "claude", "outcome": "success",
-           "sanitized_turns": [{"role": "user", "text": "hi"}]}
-    res = hh.distill_trajectories([rec], tmp_path / "db", teacher=MockTeacher(["```json\n" + bad + "\n```"], "mock-teacher"))
+    rec = {
+        "source_id": "s1",
+        "harness": "claude",
+        "outcome": "success",
+        "sanitized_turns": [{"role": "user", "text": "hi"}],
+    }
+    res = hh.distill_trajectories(
+        [rec], tmp_path / "db", teacher=MockTeacher(["```json\n" + bad + "\n```"], "mock-teacher")
+    )
     assert res["accepted"] == 0 and res["rejected_ceremony_or_privacy"] == 1
 
 
@@ -215,13 +280,22 @@ def test_live_bank_refused(tmp_path):
 
 
 def _recs(n):
-    return [{"source_id": f"s{i}", "harness": "claude", "outcome": "success",
-             "sanitized_turns": [{"role": "user", "text": "fix bug " + "x" * 5000}]} for i in range(n)]
+    return [
+        {
+            "source_id": f"s{i}",
+            "harness": "claude",
+            "outcome": "success",
+            "sanitized_turns": [{"role": "user", "text": "fix bug " + "x" * 5000}],
+        }
+        for i in range(n)
+    ]
 
 
 def test_batching_resume_and_compaction(tmp_path):
     db = tmp_path / "db"
-    r1 = hh.distill_trajectories(_recs(7), db, "mock", batch_size=3, max_trajectories=4, concurrency=3)
+    r1 = hh.distill_trajectories(
+        _recs(7), db, "mock", batch_size=3, max_trajectories=4, concurrency=3
+    )
     assert r1["batches"] == 2 and r1["skipped_resumed"] == 0
     assert stat.S_IMODE(db.stat().st_mode) == 0o700
     assert len(json.loads((db / "distilled_sources.json").read_text())) == 4
@@ -303,23 +377,178 @@ def test_distilled_specific_task_types_retrievable_via_wildcard(tmp_path):
     from orchestration.repl_memory.skill_bank import SkillBank
     from orchestration.repl_memory.skill_retriever import SkillRetrievalConfig, SkillRetriever
 
-    resp = json.dumps([{"title": "Locate code first", "skill_type": "routing",
-                        "principle": "Grep for the symbol before editing files.",
-                        "when_to_apply": "When asked to change unfamiliar code.",
-                        "task_types": ["harness_antigravity"], "source_outcome": "success"}])
-    rec = {"source_id": "s1", "harness": "claude", "outcome": "success",
-           "sanitized_turns": [{"role": "user", "text": "hi"}]}
+    resp = json.dumps(
+        [
+            {
+                "title": "Locate code first",
+                "skill_type": "routing",
+                "principle": "Grep for the symbol before editing files.",
+                "when_to_apply": "When asked to change unfamiliar code.",
+                "task_types": ["harness_antigravity"],
+                "source_outcome": "success",
+            }
+        ]
+    )
+    rec = {
+        "source_id": "s1",
+        "harness": "claude",
+        "outcome": "success",
+        "sanitized_turns": [{"role": "user", "text": "hi"}],
+    }
     db = tmp_path / "db"
-    res = hh.distill_trajectories([rec], db, teacher=MockTeacher(["```json\n" + resp + "\n```"], "mock-teacher"))
+    res = hh.distill_trajectories(
+        [rec], db, teacher=MockTeacher(["```json\n" + resp + "\n```"], "mock-teacher")
+    )
     assert res["accepted"] == 1
     bank = SkillBank(db_path=db / "skills.db", faiss_path=db, embedding_dim=hh._EMBED_DIM)
     try:
         stored = bank.get_skills(deprecated=False, limit=10)
-        assert stored and "harness_antigravity" in stored[0].task_types and "*" in stored[0].task_types
-        emb = np.asarray(hh._HashEmbedder().embed_text(
-            "Locate code first Grep for the symbol before editing files."), dtype=np.float32)
-        got = SkillRetriever(bank, SkillRetrievalConfig(min_similarity=-1.0, min_confidence=0.0)).retrieve_for_task(
-            emb, task_type="code")
+        assert (
+            stored and "harness_antigravity" in stored[0].task_types and "*" in stored[0].task_types
+        )
+        emb = np.asarray(
+            hh._HashEmbedder().embed_text(
+                "Locate code first Grep for the symbol before editing files."
+            ),
+            dtype=np.float32,
+        )
+        got = SkillRetriever(
+            bank, SkillRetrievalConfig(min_similarity=-1.0, min_confidence=0.0)
+        ).retrieve_for_task(emb, task_type="code")
         assert any(r.skill.title == "Locate code first" for r in got)
+    finally:
+        bank.close()
+
+
+@pytest.mark.parametrize(
+    "kind,turns",
+    [
+        (
+            "routing",
+            [{"role": "assistant", "text": "Select the architect model for architecture."}],
+        ),
+        (
+            "tool_use",
+            [
+                {"role": "tool_call", "text": "read: parser.py"},
+                {"role": "tool_call", "text": "shell: pytest"},
+            ],
+        ),
+        (
+            "decomposition",
+            [{"role": "assistant", "text": "Plan:\n1. Inspect parser\n2. Add tests"}],
+        ),
+        (
+            "failure_lesson",
+            [
+                {"role": "tool_result", "text": "Error: import failed"},
+                {"role": "tool_call", "text": "fix import"},
+                {"role": "tool_result", "text": "tests passed"},
+            ],
+        ),
+    ],
+)
+def test_structural_skill_types(kind, turns):
+    rec = {"source_id": kind, "harness": "claude", "outcome": "success", "sanitized_turns": turns}
+    assert hh.trajectory_skill_type(rec) == kind
+    assert hh._to_pipeline_trajectory(rec)["procedural_type"] == kind
+
+
+def test_multiple_types_stored_and_resumed(tmp_path):
+    from orchestration.repl_memory.skill_bank import SkillBank
+
+    records = [
+        {
+            "source_id": "tools",
+            "sanitized_turns": [
+                {"role": "tool_call", "text": "read"},
+                {"role": "tool_call", "text": "test"},
+            ],
+        },
+        {
+            "source_id": "plan",
+            "sanitized_turns": [
+                {"role": "assistant", "text": "Plan parallel subtasks for implementation."}
+            ],
+        },
+        {
+            "source_id": "recovery",
+            "sanitized_turns": [
+                {"role": "tool_result", "text": "error"},
+                {"role": "tool_result", "text": "passed"},
+            ],
+        },
+        {
+            "source_id": "route",
+            "sanitized_turns": [{"role": "assistant", "text": "Select a model"}],
+        },
+    ]
+    db = tmp_path / "db"
+    result = hh.distill_trajectories(records, db, "mock")
+    assert result["accepted"] == 4
+    assert hh.inspect_db(db)["by_type"] == {
+        "tool_use": 1,
+        "decomposition": 1,
+        "failure_lesson": 1,
+        "routing": 1,
+    }
+    bank = hh._multi_type_bank(
+        SkillBank, db_path=db / "skills.db", faiss_path=db, embedding_dim=hh._EMBED_DIM
+    )
+    try:
+        skills = bank.get_skills(limit=10)
+        assert len(skills) == 4 and all("*" in s.task_types for s in skills)
+    finally:
+        bank.close()
+    assert hh.distill_trajectories(records, db, "mock")["skipped_resumed"] == 4
+
+
+def test_distill_strict_ceremony_and_benchmark_guards(tmp_path):
+    records = _recs(3)
+    records[0]["ceremony_ratio"] = 0.151
+    records[1]["sanitized_turns"][0]["text"] = "Solve the T4 benchmark question"
+    records[2]["evaluator_provenance"] = {"schema": "untrusted"}
+    result = hh.distill_trajectories(records, tmp_path / "db", "mock")
+    assert result["accepted"] == result["distilled"] == 0
+    assert json.loads((tmp_path / "db" / "distilled_sources.json").read_text()) == []
+
+
+def test_refuses_intermediate_opencode_symlink(tmp_path):
+    target = tmp_path / "archive.db"
+    target.touch()
+    middle = tmp_path / "opencode.db"
+    middle.symlink_to(target)
+    alias = tmp_path / "innocent.db"
+    alias.symlink_to(middle)
+    with pytest.raises(ValueError):
+        refuse_opencode(alias)
+
+
+def test_multitype_promotion_requires_production_reader_support(tmp_path, monkeypatch):
+    from orchestration.repl_memory import skill_bank as bank_module
+
+    rec = {
+        "source_id": "tool",
+        "sanitized_turns": [
+            {"role": "tool_call", "text": "read"},
+            {"role": "tool_call", "text": "test"},
+        ],
+    }
+    hh.distill_trajectories([rec], tmp_path / "staged", "mock")
+    # Fail closed if production reader lacks type support
+    monkeypatch.setattr(bank_module, "SKILL_TYPES", ("general", "routing", "escalation", "failure_lesson"))
+    with pytest.raises(ValueError, match="production SkillBank type support"):
+        hh.promote(tmp_path / "staged", tmp_path / "blocked")
+    assert not (tmp_path / "blocked").exists()
+
+    # Succeeds and reloads cleanly when production SkillBank supports tool_use
+    monkeypatch.undo()
+    result = hh.promote(tmp_path / "staged", tmp_path / "production")
+    assert result["promoted"] >= 1
+    prod = tmp_path / "production"
+    bank = bank_module.SkillBank(db_path=prod / "skills.db", faiss_path=prod, embedding_dim=256)
+    try:
+        skills = bank.get_skills(skill_type="tool_use")
+        assert len(skills) >= 1
     finally:
         bank.close()

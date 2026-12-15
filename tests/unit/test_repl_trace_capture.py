@@ -82,6 +82,26 @@ def _good_search():
             "section": None, "mode": "hybrid", "hits": [["notes", 0, 10]]}
 
 
+def test_writer_receives_trace_provenance_and_preserves_native_schema(tmp_path, monkeypatch):
+    from scripts.benchmark import repl_retrieval_capture as cap
+
+    record = _good_search()
+    original = cap.write_trace_record
+    seen = []
+
+    def capture(directory, row):
+        seen.append(row.copy())
+        return original(directory, row)
+
+    monkeypatch.setenv(tc.ENV_DIR, str(tmp_path))
+    monkeypatch.setattr(cap, "write_trace_record", capture)
+    assert tc._write(record)
+    assert seen == [record] and seen[0]["provenance"] == "trace"
+    assert tc.load_records(tmp_path) == [record]
+    assert not cap.write_trace_record(tmp_path, {**record, "provenance": "synthetic"})
+    assert tc.load_records(tmp_path) == [record]
+
+
 def test_pii_scan_rejects_text_like():
     assert tc.pii_scan(_good_search()) == []
     for mut in (

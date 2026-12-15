@@ -26,6 +26,30 @@ def test_generated_banner_labels_canonical_and_worktree_master_inputs(tmp_path: 
     assert f"# canonical source of truth: {DEFAULT_MASTER_PATH.resolve()}\n" in worktree_banner
 
 
+def test_prefix_cache_opt_in_and_cache_invalidation(tmp_path: Path) -> None:
+    master = {"roles": {"worker": {"prefix_cache": {
+        "memory_kind": "attention", "fixed_mib": 0, "per_token_bytes": 1000,
+    }}}, "server_mode": {"worker": {"cache_ram": 8192}}}
+    selection = {"worker": {"workload": {"slots": 1, "kv_unified": False,
+        "warm_sessions": 1, "p90_prompt_tokens": 100}, "cap_mib": 16384,
+        "cache_idle_slots": False}}
+    master_path, topology = tmp_path / "master.yaml", tmp_path / "topology.yaml"
+    master_path.write_text(yaml.safe_dump(master))
+    topology.write_text(yaml.safe_dump({"prefix_cache_selection": selection}))
+    default = compile_lean(master_path, {"worker"}, topology)
+    default_key = cache_key(master_path, {"worker"}, topology)
+    enabled = compile_lean(master_path, {"worker"}, topology, enable_prefix_cache_policy=True)
+    enabled_key = cache_key(master_path, {"worker"}, topology, enable_prefix_cache_policy=True)
+    assert default["server_mode"]["worker"] == {"cache_ram": 8192}
+    assert enabled["server_mode"]["worker"] == {
+        "cache_ram": 8192, "cache_reuse": 256, "cache_idle_slots": False,
+    }
+    selection["worker"]["cache_idle_slots"] = True
+    topology.write_text(yaml.safe_dump({"prefix_cache_selection": selection}))
+    assert cache_key(master_path, {"worker"}, topology) == default_key
+    assert cache_key(master_path, {"worker"}, topology, enable_prefix_cache_policy=True) != enabled_key
+
+
 def test_active_roles_from_launch_meta_includes_shared_aliases() -> None:
     launch_meta = {
         "frontdoor": {

@@ -47,6 +47,9 @@ from src.registry.drafter_selection import (
     selection_cache_bytes,
 )
 from src.registry.serving_alternates import validate_registry_alternates
+from src.registry.prefix_cache_selection import evaluate as evaluate_prefix_cache
+from src.registry.prefix_cache_selection import load_selection as load_prefix_cache_selection
+from src.registry.prefix_cache_selection import project as project_prefix_cache
 from src.registry.surface_derivation import (
     alias_hosts,
     project_alias_models,
@@ -176,6 +179,7 @@ def cache_key(
     master_path: Path,
     active_roles: set[str],
     topology_path: Path | None = None,
+    *, enable_prefix_cache_policy: bool = False,
 ) -> str:
     """SHA-256 of master bytes + sorted active role names + drafter selection.
 
@@ -192,6 +196,9 @@ def cache_key(
         h.update(b"\x00")
     h.update(b"drafter_selection\x00")
     h.update(selection_cache_bytes(load_drafter_selection(topology_path)))
+    if enable_prefix_cache_policy:
+        h.update(b"prefix_cache_policy\x00")
+        h.update(yaml.safe_dump(load_prefix_cache_selection(topology_path), sort_keys=True).encode())
     return h.hexdigest()
 
 
@@ -318,6 +325,7 @@ def compile_lean(
     master_path: Path | None,
     active_roles: set[str],
     topology_path: Path | None = None,
+    *, enable_prefix_cache_policy: bool = False,
 ) -> dict:
     """Project master registry through the active stack manifest AND the topology's
     drafter selection.
@@ -395,6 +403,10 @@ def compile_lean(
         )
     project_drafters(out, master, resolution)
 
+    if enable_prefix_cache_policy:
+        report = evaluate_prefix_cache(master, load_prefix_cache_selection(topology_path))
+        project_prefix_cache(out, report)
+
     return out
 
 
@@ -452,6 +464,7 @@ def load_or_compile(
     output_path: Path,
     cache_key_path: Path,
     topology_path: Path | None = None,
+    *, enable_prefix_cache_policy: bool = False,
 ) -> dict:
     """Cache-aware compile.
 
@@ -485,7 +498,8 @@ def load_or_compile(
         _validate_alias_topology(
             yaml.safe_load(effective_master.read_text(encoding="utf-8")), topology_path
         )
-        current_key = cache_key(effective_master, active_roles, topology_path)
+        current_key = cache_key(effective_master, active_roles, topology_path,
+                                enable_prefix_cache_policy=enable_prefix_cache_policy)
         cached_key = (
             cache_key_path.read_text().strip()
             if cache_key_path.exists()
@@ -502,7 +516,8 @@ def load_or_compile(
         # Compile, then avoid rewriting an already-current generated file when only
         # the external cache-key file is missing or stale. This keeps default-on
         # startup from dirtying the tracked registry via timestamp-only banner churn.
-        compiled = compile_lean(effective_master, active_roles, topology_path)
+        compiled = compile_lean(effective_master, active_roles, topology_path,
+                                enable_prefix_cache_policy=enable_prefix_cache_policy)
         if output_path.exists():
             with output_path.open("r", encoding="utf-8") as f:
                 existing = yaml.safe_load(f)
@@ -567,6 +582,7 @@ def _main(argv: list[str] | None = None) -> int:
         help="Explicit active role list. If omitted, imports ROLE_LAUNCH_META keys.",
     )
     p.add_argument("--dry-run", action="store_true", help="Compile to stdout, do not write")
+    p.add_argument("--enable-prefix-cache-policy", action="store_true")
     p.add_argument("--force", action="store_true", help="Recompile even on cache hit")
     args = p.parse_args(argv)
 
@@ -594,14 +610,16 @@ def _main(argv: list[str] | None = None) -> int:
 
 def _compile_cli(args, active: set[str], master: Path, master_desc: str) -> int:
     if args.dry_run:
-        compiled = compile_lean(master, active, args.topology)
+        compiled = compile_lean(master, active, args.topology,
+                                enable_prefix_cache_policy=args.enable_prefix_cache_policy)
         yaml.safe_dump(compiled, sys.stdout, sort_keys=False, default_flow_style=False)
         return 0
 
     if args.force and args.cache_key.exists():
         args.cache_key.unlink()
 
-    out = load_or_compile(master, active, args.output, args.cache_key, args.topology)
+    out = load_or_compile(master, active, args.output, args.cache_key, args.topology,
+                          enable_prefix_cache_policy=args.enable_prefix_cache_policy)
     print(f"OK: {len(out.get('roles', {}))} roles in compiled output")
     print(f"  master:    {master_desc}")
     print(f"  output:    {args.output}")

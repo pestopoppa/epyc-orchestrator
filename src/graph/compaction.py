@@ -170,7 +170,9 @@ def _cap_index_input(ctx: Any, text: str, prompt_chars: int = 0) -> str:
     except Exception:
         log.debug("compaction: index worker window unknown", exc_info=True)
     cap = max(0, int(window * INDEX_INPUT_WINDOW_SHARE) * INDEX_CHARS_PER_TOKEN - int(prompt_chars))
-    return text[-cap:] if cap and len(text) > cap else text
+    if cap == 0:
+        return ""
+    return text[-cap:] if len(text) > cap else text
 
 
 # --- HAR-COMPACT-LEDGER-1 (flag ``compaction_failed_action_ledger``, default off) ---------------

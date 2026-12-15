@@ -21,6 +21,7 @@ from src.autopilot_core.journal_reconstruction import (  # noqa: E402
     reconstruct_archive_from_journal_rows,
 )
 from src.autopilot_core.journal_snapshot_replay import (  # noqa: E402
+    build_snapshot_replay_diagnostic,
     representative_replay_state_from_rows,
 )
 from src.autopilot_core.tier_specs import LEGACY_OBJECTIVE_POLICY  # noqa: E402
@@ -100,7 +101,11 @@ def build_archive_snapshot(
         )
 
     latest_through = _latest_snapshot_through_trial_id(journal)
-    if latest_through is not None and latest_through >= through_trial_id and not force:
+    rows = _journal_rows(journal)
+    if latest_through is not None and latest_through >= through_trial_id and not force and (
+        build_snapshot_replay_diagnostic(rows, journal.ledger_events()).bounded_replay_readiness
+        != "prefix_invalidated"
+    ):
         latest_event = journal.latest_journal_snapshot_event() or {}
         return JournalSnapshotBuildResult(
             status="up_to_date",
@@ -115,7 +120,6 @@ def build_archive_snapshot(
             ),
         )
 
-    rows = _journal_rows(journal)
     archive = reconstruct_archive_from_journal_rows(
         rows,
         None,
