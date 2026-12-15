@@ -231,22 +231,43 @@ def test_batching_resume_and_compaction(tmp_path):
     assert len(json.dumps(hh._to_pipeline_trajectory(_recs(1)[0])["steps"])) <= 3200
 
 
-def test_concurrency_uses_threads(tmp_path):
-    import threading
+def test_distill_uses_one_loop_across_batches(tmp_path):
+    import asyncio
     from orchestration.repl_memory.distillation.teachers import MockTeacher
 
-    class T(MockTeacher):
-        seen = set()
+    class LoopTeacher(MockTeacher):
+        def __init__(self):
+            super().__init__(["```json\n" + hh._MOCK_RESPONSE + "\n```"] * 6, "mock-teacher")
+            self.loops = []
+            self.active = 0
+            self.max_active = 0
+            self.close_loop = None
 
         async def distill(self, prompt, max_tokens=4096):
-            T.seen.add(threading.get_ident())
-            import asyncio
-            await asyncio.sleep(0.05)
-            return await super().distill(prompt, max_tokens)
+            loop = asyncio.get_running_loop()
+            assert not loop.is_closed()
+            self.loops.append(loop)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                await asyncio.sleep(0.01)
+                return await super().distill(prompt, max_tokens)
+            finally:
+                self.active -= 1
 
-    t = T(["```json\n" + hh._MOCK_RESPONSE + "\n```"] * 20, "mock-teacher")
-    hh.distill_trajectories(_recs(6), tmp_path / "db", teacher=t, batch_size=6, concurrency=3)
-    assert len(T.seen) > 1
+        async def close(self):
+            self.close_loop = asyncio.get_running_loop()
+            assert not self.close_loop.is_closed()
+
+    teacher = LoopTeacher()
+    result = hh.distill_trajectories(
+        _recs(6), tmp_path / "db", teacher=teacher, batch_size=2, concurrency=2
+    )
+    assert result["batches"] == 3
+    assert len(teacher.loops) == 6
+    assert all(loop is teacher.loops[0] for loop in teacher.loops)
+    assert teacher.close_loop is teacher.loops[0]
+    assert teacher.max_active == 2
 
 
 def test_inspect_and_promote(tmp_path, capsys):

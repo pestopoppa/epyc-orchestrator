@@ -18,7 +18,6 @@ import shutil
 import sqlite3
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -477,22 +476,11 @@ def distill_trajectories(
     if max_trajectories is not None:
         pending = pending[: max(0, max_trajectories)]
 
-    shared_teacher = teacher
-    local = threading.local()
-    made: list[Any] = []
-
-    def get_teacher():
-        if shared_teacher is not None:
-            return shared_teacher
-        if not hasattr(local, "t"):
-            local.t = make_teacher(
-                teacher_name, local_url, [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
-                timeout=int(per_call_timeout),
-            )
-            made.append(local.t)
-        return local.t
-
-    probe = get_teacher()
+    shared_teacher = teacher if teacher is not None else make_teacher(
+        teacher_name, local_url, [f"```json\n{_MOCK_RESPONSE}\n```"] * (len(pending) + 3),
+        timeout=int(per_call_timeout),
+    )
+    probe = shared_teacher
     is_mock = getattr(probe, "model_id", "") == "mock-teacher"
     if is_mock:
         embedder = _HashEmbedder()
@@ -517,23 +505,26 @@ def distill_trajectories(
     locked_bank = _Locked(bank, lock)
     locked_embedder = _Locked(embedder, lock)
 
-    def work(rec: dict) -> tuple[str, Any]:
-        traj = _to_pipeline_trajectory(rec)
-        if traj is None:
-            return str(rec.get("source_id")), None
-        pipe = DistillationPipeline(
-            get_teacher(), locked_bank, embedder=locked_embedder, admission_prefilter=gate
-        )
-        try:
-            return str(rec["source_id"]), asyncio.run(pipe.run([traj]))
-        except Exception:
-            return str(rec["source_id"]), None
+    async def _run_all() -> int:
+        semaphore = asyncio.Semaphore(concurrency)
 
-    try:
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        async def work(rec: dict) -> tuple[str, Any]:
+            traj = _to_pipeline_trajectory(rec)
+            if traj is None:
+                return str(rec.get("source_id")), None
+            pipe = DistillationPipeline(
+                shared_teacher, locked_bank, embedder=locked_embedder, admission_prefilter=gate
+            )
+            try:
+                async with semaphore:
+                    return str(rec["source_id"]), await pipe.run([traj])
+            except Exception:
+                return str(rec["source_id"]), None
+
+        try:
             for i in range(0, len(pending), batch_size):
                 batch = pending[i : i + batch_size]
-                for sid, report in pool.map(work, batch):
+                for sid, report in await asyncio.gather(*(work(rec) for rec in batch)):
                     if report is None:
                         continue
                     counts["proposed"] += report.skills_proposed
@@ -547,16 +538,19 @@ def distill_trajectories(
                     bank._conn.commit()
                 _save_done(db_dir, done)
                 counts["batches"] += 1
-        rows = bank.count(include_deprecated=True)
-    finally:
-        bank.close()
-        for t in made + ([shared_teacher] if shared_teacher is not None else []):
-            close = getattr(t, "close", None)
+            return bank.count(include_deprecated=True)
+        finally:
+            close = getattr(shared_teacher, "close", None)
             if close:
                 try:
-                    asyncio.run(close())
+                    await close()
                 except Exception:
                     pass
+
+    try:
+        rows = asyncio.run(_run_all())
+    finally:
+        bank.close()
     os.chmod(db_dir, 0o700)
     return {
         "distilled": counts["proposed"],
