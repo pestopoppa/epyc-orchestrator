@@ -142,6 +142,7 @@ def sample_disjoint_pool(pool_path: Any, exclude_ids: Set[str], n: int = 500,
                 progressed = True
         if not progressed:
             break
+    rng.shuffle(drawn)  # de-front-load: avoid slow alphabetical suites (e.g. 'aime') at index 0
     drawn_ids: Set[str] = set()
     for q in drawn:
         drawn_ids |= identities(q)
@@ -183,7 +184,8 @@ def cmd_plan(a: argparse.Namespace) -> int:
     return 0
 
 
-def _process(q: Dict[str, Any], chat_url: str, embed_url: str, dim: int) -> Optional[Dict[str, Any]]:
+def _process(q: Dict[str, Any], chat_url: str, embed_url: str, dim: int,
+             timeout: float = 180.0) -> Optional[Dict[str, Any]]:
     import requests
 
     from orchestration.repl_memory.embedder import EmbeddingConfig, TaskEmbedder
@@ -193,7 +195,7 @@ def _process(q: Dict[str, Any], chat_url: str, embed_url: str, dim: int) -> Opti
     qid = qid_of(q)
     r = requests.post(f"{chat_url}/chat", json={"prompt": q["prompt"], "real_mode": True},
                       headers={"X-Eval-Anti-Memorization": "1", "X-Eval-Question-Id": qid},
-                      timeout=900)
+                      timeout=timeout)
     r.raise_for_status()
     resp = r.json()
     route = str(resp.get("routed_to") or resp.get("model") or "").strip()
@@ -213,7 +215,7 @@ def _process(q: Dict[str, Any], chat_url: str, embed_url: str, dim: int) -> Opti
 
 
 def cmd_run(a: argparse.Namespace) -> int:
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
     ex = _reserved(a)
     drawn = sample_disjoint_pool(a.pool, ex, a.n, a.seed, a.exclude_suites)
@@ -222,18 +224,26 @@ def cmd_run(a: argparse.Namespace) -> int:
     todo = [q for q in drawn if qid_of(q) not in done]
     print(f"resume: {len(done)} done, {len(todo)} todo")
     ok = 0
+    finished = 0
     with ThreadPoolExecutor(max_workers=a.concurrency) as pool:
-        for row in pool.map(lambda q: _safe(q, a), todo):
+        futures = [pool.submit(_safe, q, a) for q in todo]
+        # Stream rows as they complete (no head-of-line blocking on slow questions).
+        for fut in as_completed(futures):
+            finished += 1
+            row = fut.result()
             if row:
-                append_row(out, row)  # single-threaded writer => no interleave
+                append_row(out, row)  # single-threaded writer (this loop) => no interleave
                 ok += 1
+            if finished == 1 or finished % 25 == 0:
+                print(f"progress: {finished}/{len(todo)} completed, {ok} rows written",
+                      flush=True)
     print(json.dumps({"new_rows": ok, "total": len(done) + ok}))
     return 0
 
 
 def _safe(q: Dict[str, Any], a: argparse.Namespace) -> Optional[Dict[str, Any]]:
     try:
-        return _process(q, a.chat_url, a.embed_url, a.dim)
+        return _process(q, a.chat_url, a.embed_url, a.dim, timeout=a.timeout)
     except Exception as e:  # noqa: BLE001 - one bad question must not kill the run
         print(f"skip {qid_of(q)}: {e}", file=sys.stderr)
         return None
@@ -343,6 +353,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--chat-url", default="http://localhost:8000")
     p.add_argument("--embed-url", default="http://127.0.0.1:8090")
     p.add_argument("--dim", type=int, default=256)
+    p.add_argument("--timeout", type=float, default=180.0,
+                   help="per-question /chat HTTP timeout in seconds")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("fit")
     common(p)
