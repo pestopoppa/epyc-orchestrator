@@ -492,13 +492,69 @@ def test_routing_meta_shadow_hook_and_safe_emit(monkeypatch, tmp_path: Path) -> 
     assert len(lines) == 1
     assert json.loads(lines[0])["request_id"] == "req-42"
 
-    # Unwritable path never raises
     assert (
         emit_uncertainty_escalation_shadow(
             {"decision_source": "rules"}, path="/proc/cannot/write/ure.jsonl"
         )
         is None
     )
+
+
+def _routing_signal_meta(router_meta):
+    state = SimpleNamespace(
+        active_requests=0,
+        llm_primitives=None,
+        registry=None,
+        hybrid_router=SimpleNamespace(last_decision_meta=router_meta),
+    )
+    return routing_meta(
+        ChatRequest(prompt="Test routing"), state, "learned", {}, 0.1, "low",
+        "shadow", 0.2, "easy", 0.001, "frontdoor",
+    )
+
+
+def test_routing_signal_flag_off_is_inert(monkeypatch):
+    monkeypatch.setattr("src.features.features", lambda: SimpleNamespace(
+        ure_uncertainty_shadow_log=False, ure_uncertainty_escalation=False,
+        uncertainty_escalation_signal=False,
+    ))
+    calls = []
+
+    def unexpected(*args, **kwargs):
+        calls.append(True)
+
+    monkeypatch.setattr("src.routing.uncertainty_escalation.evaluate_uncertainty_escalation", unexpected)
+    meta = _routing_signal_meta({"q_topk": [0.72, 0.719, 0.718]})
+    assert not calls
+    assert "uncertainty_escalation_signal" not in meta
+    assert meta["assigned_role"] == "frontdoor"
+
+
+@pytest.mark.parametrize("router_meta", [None, {}, {"q_topk": [float("nan")] }])
+def test_routing_signal_missing_or_invalid_metadata_fails_safe(monkeypatch, router_meta):
+    monkeypatch.setattr("src.features.features", lambda: SimpleNamespace(
+        ure_uncertainty_shadow_log=False, ure_uncertainty_escalation=False,
+        uncertainty_escalation_signal=True,
+    ))
+    meta = _routing_signal_meta(router_meta)
+    signal = meta["uncertainty_escalation_signal"]
+    assert signal["fail_closed"] is True
+    assert signal["should_escalate"] is True
+    assert signal["mode"] == "shadow"
+    assert meta["assigned_role"] == "frontdoor"
+
+
+def test_routing_signal_enabled_emits_escalation_recommendation(monkeypatch):
+    monkeypatch.setattr("src.features.features", lambda: SimpleNamespace(
+        ure_uncertainty_shadow_log=False, ure_uncertainty_escalation=False,
+        uncertainty_escalation_signal=True,
+    ))
+    meta = _routing_signal_meta({"q_topk": [0.72, 0.719, 0.718], "q_robust_confidence": 0.72})
+    signal = meta["uncertainty_escalation_signal"]
+    assert signal["should_escalate"] is True
+    assert signal["flat_q_regime"] is True
+    assert signal["route_mutated"] is False
+    assert meta["assigned_role"] == "frontdoor"
 
 
 # ── 6. Latency budget ────────────────────────────────────────────────────────

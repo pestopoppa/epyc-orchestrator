@@ -41,6 +41,8 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.typed_decisions.prefill_metrics import rollup_by_kind
+
 __all__ = ["CallLog", "record_llm_calls", "read_last_meta"]
 
 _MISSING = object()
@@ -128,6 +130,10 @@ class CallLog:
     calls: list[dict[str, Any]] = field(default_factory=list)
     errors: int = 0
 
+    def prefill_by_kind(self) -> dict[str, dict[str, Any]]:
+        """Report recorded prefill costs grouped by the caller-supplied kind."""
+        return rollup_by_kind(self.calls)
+
     def summary(self) -> dict[str, Any]:
         """Totals over every call. Sums skip unknowns; ``*_missing`` counts them."""
 
@@ -150,12 +156,13 @@ class CallLog:
 
 
 @contextlib.contextmanager
-def record_llm_calls(primitives: Any) -> Iterator[CallLog]:
+def record_llm_calls(primitives: Any, *, kind: str | None = None) -> Iterator[CallLog]:
     """Wrap ``primitives.llm_call`` and log every call's meta until the block exits.
 
     A call that raises is still logged (its meta is whatever the backend left,
     usually the previous call's, so it is recorded with ``error=True`` and no
-    numbers) and the exception propagates unchanged.
+    numbers) and the exception propagates unchanged. ``kind`` tags each call
+    for ``CallLog.prefill_by_kind``; omit it for the unknown group.
     """
     log = CallLog()
     original = getattr(primitives, "llm_call", None)
@@ -171,10 +178,14 @@ def record_llm_calls(primitives: Any) -> Iterator[CallLog]:
         except Exception:
             log.errors += 1
             record = _call_record(None)
+            if kind is not None:
+                record["kind"] = kind
             record["error"] = True
             log.calls.append(record)
             raise
         record = _call_record(read_last_meta(primitives))
+        if kind is not None:
+            record["kind"] = kind
         record["error"] = False
         log.calls.append(record)
         return result

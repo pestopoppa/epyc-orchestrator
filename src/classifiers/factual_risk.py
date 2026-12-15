@@ -19,7 +19,10 @@ Phase 3 of the routing-intelligence handoff.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +47,85 @@ class FactualRiskResult:
     risk_band: str = "low"
     risk_features: dict[str, Any] = field(default_factory=dict)
     role_adjustment: float = 1.0
+
+
+def generation_logprob_comparator(
+    token_logprobs: Sequence[float | None] | None, *, spec_enabled: bool | None
+) -> dict[str, Any]:
+    """Summarize generated-token log probabilities only for confirmed spec-OFF runs.
+
+    These are the selected tokens' log probabilities, not DeepConf's mean
+    negative log probability over each token's candidate distribution. Higher
+    values indicate greater confidence. Missing or invalid tokens invalidate the
+    whole sequence rather than silently changing the denominator.
+    """
+    result: dict[str, Any] = {
+        "eligible": False,
+        "reason": None,
+        "token_count": 0,
+        "mean_logprob": None,
+        "min_logprob": None,
+    }
+    if spec_enabled is not False:
+        result["reason"] = "spec_on" if spec_enabled is True else "spec_unknown"
+        return result
+    if token_logprobs is None or len(token_logprobs) == 0:
+        result["reason"] = "missing_logprobs"
+        return result
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value > 0
+        for value in token_logprobs
+    ):
+        result["reason"] = "invalid_logprobs"
+        return result
+    values = [float(value) for value in token_logprobs if value is not None]
+    result.update(
+        eligible=True,
+        token_count=len(values),
+        mean_logprob=sum(value / len(values) for value in values),
+        min_logprob=min(values),
+    )
+    return result
+
+
+def paired_comparator_summary(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return paired per-row scores for calibration, with exclusion counts.
+
+    Each row supplies ``factual_risk_score``, ``token_logprobs`` and an explicit
+    boolean ``spec_enabled``. Only complete pairs enter the summary; consumers
+    can join or stratify the returned pairs using their original ``row_index``.
+    """
+    pairs: list[dict[str, Any]] = []
+    exclusions: Counter[str] = Counter()
+    total = 0
+    for index, row in enumerate(rows):
+        total += 1
+        comparator = generation_logprob_comparator(
+            row.get("token_logprobs"), spec_enabled=row.get("spec_enabled")
+        )
+        if not comparator["eligible"]:
+            exclusions[comparator["reason"]] += 1
+            continue
+        risk = row.get("factual_risk_score")
+        if (
+            isinstance(risk, bool)
+            or not isinstance(risk, (int, float))
+            or not math.isfinite(risk)
+            or not 0 <= risk <= 1
+        ):
+            exclusions["invalid_factual_risk_score"] += 1
+            continue
+        pairs.append({"row_index": index, "factual_risk_score": risk, **comparator})
+    return {
+        "total_count": total,
+        "paired_count": len(pairs),
+        "excluded_count": total - len(pairs),
+        "exclusion_reasons": dict(exclusions),
+        "pairs": pairs,
+    }
 
 
 # ---------------------------------------------------------------------------

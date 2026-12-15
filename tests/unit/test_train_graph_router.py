@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import numpy as np
+import pytest
 import yaml
 
+from scripts.graph_router import train_graph_router as trainer
 from scripts.graph_router.train_graph_router import (
     load_model_fleet,
     populate_llm_roles,
@@ -243,3 +246,51 @@ def test_populate_llm_roles_accepts_explicit_fleet() -> None:
     assert call["tps"] == 12.5
     assert call["tier"] == "HOT"
     assert call["gb"] == 4.0
+
+
+@pytest.mark.parametrize("confirm_drop", [False, True])
+def test_cli_schema_mismatch_requires_confirmation(tmp_path, monkeypatch, capsys, confirm_drop):
+    from orchestration.repl_memory import embedder, episodic_store, routing_graph
+    from tests.unit.test_routing_graph_dims import _FakeKuzuRegistry, _make_fake_kuzu_module
+
+    registry = _FakeKuzuRegistry()
+    monkeypatch.setitem(sys.modules, "kuzu", _make_fake_kuzu_module(registry))
+    path = tmp_path / "routing_graph"
+    graph_class = routing_graph.BipartiteRoutingGraph
+    old_graph = graph_class(path=path, embedding_dim=1024)
+    old_graph.close()
+    monkeypatch.setenv("EPYC_EMBEDDING_TRUNCATE_DIM", "256")
+    monkeypatch.setattr(embedder, "TaskEmbedder", lambda: None)
+    monkeypatch.setattr(trainer, "populate_llm_roles", lambda *args: None)
+    opened = []
+
+    def open_graph(**kwargs):
+        graph = graph_class(path=path, **kwargs)
+        opened.append(graph)
+        return graph
+
+    monkeypatch.setattr(routing_graph, "BipartiteRoutingGraph", open_graph)
+    # Stop after schema initialization; the actual graph sync is outside this test.
+    monkeypatch.setattr(graph_class, "sync_from_episodic_store", lambda *args: {})
+    monkeypatch.setattr(trainer, "build_training_data", lambda graph: None)
+    monkeypatch.setattr(
+        episodic_store, "EpisodicStore", lambda: type("Store", (), {"count": lambda self: 1})()
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_graph_router", "--min-memories", "0"]
+        + (["--confirm-drop"] if confirm_drop else []),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        trainer.main()
+    assert exc.value.code == 1
+    tables = registry.get_store(str(path))["node_tables"]
+    if confirm_drop:
+        assert set(tables.values()) == {"DOUBLE[256]"}
+        assert opened[0].embedding_dim == 256
+        opened[0].close()
+    else:
+        assert set(tables.values()) == {"DOUBLE[1024]"}
+        assert "--confirm-drop" in capsys.readouterr().err

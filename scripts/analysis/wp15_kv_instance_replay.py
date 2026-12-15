@@ -186,6 +186,49 @@ def make_kv_aware(use_total: bool = True, threshold: float = KV_THRESHOLD) -> Se
     return sel
 
 
+def make_weighted(a: float, b: float) -> Selector:
+    """Minimize weighted reserved KV tokens and in-flight requests; ties use index."""
+    if a < 0 or b < 0 or a + b == 0:
+        raise ValueError("weights must be non-negative and not both zero")
+    return lambda fleet, req, sticky: min(
+        range(fleet.n), key=lambda i: (a * fleet.tokens[i] + b * fleet.reqs[i], i)
+    )
+
+
+def make_sticky_p2c(waiting_threshold: int, seed: int = 0) -> Selector:
+    """Keep sticky placement until in-flight exceeds threshold; cold sessions use P2C.
+
+    The input trace has no queue length, so in-flight is a load proxy, not waiting.
+    """
+    if waiting_threshold < 0:
+        raise ValueError("threshold must be non-negative")
+    rng = random.Random(seed)
+
+    def sel(fleet: Fleet, req: Req, sticky: int | None) -> int:
+        if sticky is not None and fleet.in_flight <= waiting_threshold:
+            return sticky
+        choices = rng.sample(range(fleet.n), min(2, fleet.n))
+        return min(choices, key=lambda i: (fleet.reqs[i], i))
+
+    return sel
+
+
+def make_two_tier(boundary: int) -> Selector:
+    """Route total length to half instances (indices 1+) or full (index 0)."""
+    if boundary < 0:
+        raise ValueError("boundary must be non-negative")
+
+    def sel(fleet: Fleet, req: Req, sticky: int | None) -> int:
+        if fleet.n < 2:
+            return 0
+        if req.total > boundary:
+            return 0
+        return min(range(1, fleet.n), key=lambda i: (fleet.reqs[i], fleet.tokens[i], i))
+
+    sel.tier_boundary = boundary
+    return sel
+
+
 def _bucket(n: int) -> str:
     for lo, hi, name in LOAD_BUCKETS:
         if lo <= n <= hi:
@@ -206,11 +249,20 @@ def replay(trace: list[Req], selector: Selector, speeds: list[float]) -> dict[st
     last_inst: dict[str, int] = {}
     strata: dict[str, dict[str, list[float]]] = {}
     moved_total = moved_reprefill = ret_prompt = 0
+    previous_tier: dict[str, bool] = {}
+    crossings = migrations = 0
+    boundary = getattr(selector, "tier_boundary", None)
     for req in sorted(trace, key=lambda r: r.ts_arrival):
         fleet.advance(req.ts_arrival)
         regime = _bucket(fleet.in_flight)
         sticky = last_inst.get(req.session) if req.session else None
         inst = selector(fleet, req, sticky)
+        if boundary is not None and req.session:
+            long = req.total > boundary
+            if req.session in previous_tier and previous_tier[req.session] != long:
+                crossings += 1
+                migrations += int(sticky is not None and inst != sticky)
+            previous_tier[req.session] = long
         # speed-weighted imbalance measured after placement
         fleet.place(inst, req)
         st = strata.setdefault(regime, {"imb": [], "ratio": [], "left": []})
@@ -240,20 +292,32 @@ def replay(trace: list[Req], selector: Selector, speeds: list[float]) -> dict[st
         }
     out["sticky_leave_total"] = moved_total
     out["reprefill_prompt_fraction"] = (moved_reprefill / ret_prompt) if ret_prompt else None
+    if boundary is not None:
+        out["tier_crossings"] = crossings
+        out["tier_crossing_migrations"] = migrations
     return out
 
 
-def build_arms(seed: int = 0) -> dict[str, Selector]:
-    return {
+def build_arms(seed: int = 0, valley: int | None = None) -> dict[str, Selector]:
+    arms = {
         "round_robin": make_round_robin(),
         "random": make_random(seed),
         "kv_prompt": make_kv_aware(use_total=False),
         "kv_total": make_kv_aware(use_total=True),
     }
+    for a, b in ((1, 0), (1, 1000), (0, 1)):
+        arms[f"weighted_{a}_{b}"] = make_weighted(a, b)
+    for threshold in (1, 2, 5):
+        arms[f"sticky_p2c_{threshold}"] = make_sticky_p2c(threshold, seed)
+    for boundary in (2048, 4096, 8192, 16384):
+        arms[f"two_tier_{boundary}"] = make_two_tier(boundary)
+    if valley is not None:
+        arms[f"two_tier_valley_{valley}"] = make_two_tier(valley)
+    return arms
 
 
-def score(trace: list[Req], speeds: list[float], seed: int = 0) -> dict[str, Any]:
-    return {name: replay(trace, sel, speeds) for name, sel in build_arms(seed).items()}
+def score(trace: list[Req], speeds: list[float], seed: int = 0, valley: int | None = None) -> dict[str, Any]:
+    return {name: replay(trace, sel, speeds) for name, sel in build_arms(seed, valley).items()}
 
 
 def split_window(trace: list[Req], fit_fraction: float = 0.5) -> tuple[list[Req], list[Req]]:
@@ -290,6 +354,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     ap.add_argument("--chars-per-token", type=float, default=DEFAULT_CHARS_PER_TOKEN)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--fit-fraction", type=float, default=0.5)
+    ap.add_argument("--valley", type=int, help="optional prompt-length histogram valley boundary")
     args = ap.parse_args(list(argv) if argv is not None else None)
     speeds = [float(x) for x in args.speeds.split(",")]
     trace = load_trace(args.trace, args.chars_per_token)
@@ -297,7 +362,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(json.dumps({"error": "no usable records"}))
         return 2
     fit, hold = split_window(trace, args.fit_fraction)
-    fit_res, hold_res = score(fit, speeds, args.seed), score(hold, speeds, args.seed)
+    fit_res, hold_res = score(fit, speeds, args.seed, args.valley), score(hold, speeds, args.seed, args.valley)
     report = {
         "n": len(trace),
         "fit": fit_res,

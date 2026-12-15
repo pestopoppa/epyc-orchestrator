@@ -2,7 +2,7 @@
 from src.typed_decisions.prefill_metrics import (
     prefix_ordering_violations, rollup_by_kind, shared_prefix_chars,
 )
-from src.typed_decisions.runner import _build_prompt
+from src.typed_decisions.runner import _build_prompt, run_typed_decisions
 from src.typed_decisions.schema import build_response_schema
 from src.typed_decisions.types import Question, QuestionKind
 
@@ -158,3 +158,42 @@ def test_partial_timings_do_not_fabricate_totals(stream):
     assert call["prompt_n"] == 4.0
     assert call["cache_n"] is None
     assert call["prompt_tokens"] is None
+
+
+def test_recorder_reports_kind_rollup_including_retries_and_unknowns():
+    class Primitives:
+        def llm_call(self, prompt, **kwargs):
+            self._last_inference_meta = (
+                {"prompt_n": 7, "cache_n": 3, "prompt_ms": 12.5}
+                if prompt == "first" else {}
+            )
+            return "ok"
+
+    primitives = Primitives()
+    with record_llm_calls(primitives, kind="noul") as log:
+        primitives.llm_call("first")
+        primitives.llm_call("retry")
+    assert log.prefill_by_kind() == {"noul": {
+        "calls": 2, "calls_with_counts": 1, "prompt_ms_total": 12.5,
+        "prompt_n_total": 7.0, "cache_n_total": 3.0, "prefix_reuse_rate": 0.3,
+    }}
+
+
+@pytest.mark.parametrize("pin_slot", [False, True])
+def test_runner_forwards_pin_slot_only_when_opted_in(pin_slot):
+    primitives = Mock()
+    primitives.llm_call.return_value = '{"answers":{"q1":{"noul":true}}}'
+    run_typed_decisions(
+        primitives, state="state", questions=[_q("ready?")], role="worker",
+        value_only=True, pin_slot=pin_slot,
+    )
+    kwargs = primitives.llm_call.call_args.kwargs
+    assert kwargs.get("pin_slot") is (True if pin_slot else None)
+
+
+def test_native_pinning_fails_explicitly():
+    with pytest.raises(ValueError, match="native runner"):
+        run_typed_decisions(
+            Mock(), state="state", questions=[_q("ready?")], role="worker",
+            mode="native", pin_slot=True,
+        )

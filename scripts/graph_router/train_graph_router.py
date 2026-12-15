@@ -315,12 +315,14 @@ def train(
     patience: int = 20,
     output_path: Path = DEFAULT_WEIGHTS_PATH,
     min_memories: int = 500,
+    confirm_drop: bool = False,
 ):
     """Run offline GAT training pipeline."""
     from orchestration.repl_memory.embedder import TaskEmbedder
     from orchestration.repl_memory.episodic_store import EpisodicStore
     from orchestration.repl_memory.lightweight_gat import LightweightGAT
     from orchestration.repl_memory.routing_graph import BipartiteRoutingGraph
+    from src.embedding_dims import effective_embedding_dim
 
     logger.info("=== GraphRouter Training Pipeline ===")
     t0 = time.time()
@@ -340,7 +342,9 @@ def train(
 
     # 2. Initialize components
     embedder = TaskEmbedder()
-    graph = BipartiteRoutingGraph()
+    graph = BipartiteRoutingGraph(
+        embedding_dim=effective_embedding_dim(), allow_schema_recreate=confirm_drop
+    )
 
     # 3. Populate LLM roles
     populate_llm_roles(graph, embedder)
@@ -475,6 +479,11 @@ def main():
     parser.add_argument("--lr", type=float, default=0.001, help="Learning rate")
     parser.add_argument("--patience", type=int, default=20, help="Early stop patience")
     parser.add_argument(
+        "--confirm-drop",
+        action="store_true",
+        help="Drop and recreate routing graph tables if their embedding dimensions mismatch",
+    )
+    parser.add_argument(
         "--min-memories", type=int, default=500, help="Min episodic memories required"
     )
     parser.add_argument(
@@ -485,13 +494,19 @@ def main():
     )
     args = parser.parse_args()
 
-    success = train(
-        epochs=args.epochs,
-        lr=args.lr,
-        patience=args.patience,
-        output_path=Path(args.output),
-        min_memories=args.min_memories,
-    )
+    from orchestration.repl_memory.routing_graph import RoutingGraphSchemaMismatch
+
+    try:
+        success = train(
+            epochs=args.epochs,
+            lr=args.lr,
+            patience=args.patience,
+            output_path=Path(args.output),
+            min_memories=args.min_memories,
+            confirm_drop=args.confirm_drop,
+        )
+    except RoutingGraphSchemaMismatch as exc:
+        parser.exit(1, f"{exc}\nTo drop and rebuild the graph, rerun with --confirm-drop.\n")
     sys.exit(0 if success else 1)
 
 

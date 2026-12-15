@@ -694,6 +694,16 @@ def routing_meta(
     except Exception:
         pass
 
+    try:
+        from src.features import features
+        if features().uncertainty_escalation_signal:
+            from src.routing.uncertainty_escalation import evaluate_uncertainty_escalation
+
+            decision = evaluate_uncertainty_escalation(meta, enabled_override=True)
+            meta["uncertainty_escalation_signal"] = decision.to_dict()
+    except Exception:
+        pass
+
     # ── Vision capture ────────────────────────────────────────────────────
     # A request carrying image data must leave a DURABLE reference in the
     # progress JSONL. Until this, `image_path` was forwarded to the VL backend

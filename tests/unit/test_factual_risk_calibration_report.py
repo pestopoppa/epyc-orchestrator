@@ -6,6 +6,44 @@ import json
 from pathlib import Path
 
 from scripts.analysis import factual_risk_calibration_report as report
+from src.classifiers.factual_risk import generation_logprob_comparator, paired_comparator_summary
+
+
+def test_generation_comparator_and_paired_summary() -> None:
+    result = generation_logprob_comparator([-0.2, -0.6], spec_enabled=False)
+    assert result == {
+        "eligible": True,
+        "reason": None,
+        "token_count": 2,
+        "mean_logprob": -0.4,
+        "min_logprob": -0.6,
+    }
+    summary = paired_comparator_summary([
+        {"factual_risk_score": 0.7, "token_logprobs": [-0.2, -0.6], "spec_enabled": False},
+        {"factual_risk_score": 0.1, "token_logprobs": [-0.1], "spec_enabled": True},
+        {"factual_risk_score": 0.2, "token_logprobs": [], "spec_enabled": False},
+        {"factual_risk_score": float("nan"), "token_logprobs": [-0.1], "spec_enabled": False},
+    ])
+    assert summary["total_count"] == 4
+    assert summary["paired_count"] == 1
+    assert summary["excluded_count"] == 3
+    assert summary["exclusion_reasons"] == {
+        "spec_on": 1, "missing_logprobs": 1, "invalid_factual_risk_score": 1,
+    }
+    assert summary["pairs"] == [{"row_index": 0, "factual_risk_score": 0.7, **result}]
+
+
+def test_generation_comparator_excludes_missing_or_invalid_inputs() -> None:
+    for values in (None, []):
+        result = generation_logprob_comparator(values, spec_enabled=False)
+        assert result["reason"] == "missing_logprobs"
+        assert result["mean_logprob"] is None
+    for values in ([None], [float("nan")], [float("-inf")], [-0.1, None], [0.1]):
+        result = generation_logprob_comparator(values, spec_enabled=False)
+        assert result["reason"] == "invalid_logprobs"
+        assert result["min_logprob"] is None
+    assert generation_logprob_comparator([-0.2], spec_enabled=True)["reason"] == "spec_on"
+    assert generation_logprob_comparator([-0.2], spec_enabled=None)["reason"] == "spec_unknown"
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:

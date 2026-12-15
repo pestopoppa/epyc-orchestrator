@@ -145,6 +145,7 @@ def run_typed_decisions(
     tokenize_fn: TokenizeFn | None = None,
     value_only: bool = False,
     question_family: QuestionFamily | str | None = None,
+    pin_slot: bool = False,
 ) -> DecisionResult:
     """Run one typed-decision pass and return typed decisions / failures.
 
@@ -177,6 +178,8 @@ def run_typed_decisions(
         value_only: For JSON shadow selection, request only selected values.
             Decisions carry an empty probability mapping and confidence None.
             The default retains the full distribution schema. Native mode ignores it.
+        pin_slot: Forward the pinning opt-in to a compatible JSON call seam.
+            Native mode does not support this option.
         tokenize_fn: Text -> token ids seam for native-mode candidate binding
             (TD-1b). IGNORED by the JSON arm, which never tokenizes
             candidates; forwarded to the native runner, which resolves a
@@ -189,6 +192,8 @@ def run_typed_decisions(
         first-attempt prompt, excluding any correction blocks, so it is a
         stable identity for identical inputs.
     """
+    if mode == "native" and pin_slot:
+        raise ValueError("pin_slot is not supported by the native runner")
     if mode == "native":
         # Lazy import: native.py imports this module's validation contract and
         # transport reason, so a module-level import here would be circular.
@@ -241,6 +246,7 @@ def run_typed_decisions(
                 json_schema=schema,
                 temperature=0.0,
                 seed=_DECODE_SEED,
+                **({"pin_slot": True} if pin_slot else {}),
             )
             or ""
         )

@@ -227,7 +227,49 @@ def test_cli_end_to_end(tmp_path, capsys):
     assert m.main([str(p), "--seed", "1"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["n"] == 40 and set(out["verdicts"]) == {"kv_prompt", "kv_total"}
-    assert set(out["fit"]) == {"round_robin", "random", "kv_prompt", "kv_total"}
+    assert {"round_robin", "random", "kv_prompt", "kv_total", "weighted_1_1000",
+            "sticky_p2c_2", "two_tier_4096"} <= set(out["fit"])
     empty = tmp_path / "e.jsonl"
     empty.write_text("")
     assert m.main([str(empty)]) == 2
+
+
+def test_weighted_load_and_ties():
+    f = m.Fleet([1, 1])
+    f.place(0, R(0, 0, pt=100))
+    f.place(1, R(1, 0, pt=40))
+    f.place(1, R(2, 0, pt=40))
+    assert m.make_weighted(1, 0)(f, R(3, 0), None) == 1
+    assert m.make_weighted(0, 1)(f, R(3, 0), None) == 0
+    assert m.make_weighted(1, 20)(f, R(3, 0), None) == 0
+    with pytest.raises(ValueError):
+        m.make_weighted(0, 0)
+
+
+def test_sticky_p2c_threshold_cold_and_determinism():
+    f = m.Fleet([1, 1])
+    f.place(0, R(0, 0))
+    sel = m.make_sticky_p2c(1, 7)
+    assert sel(f, R(1, 0), 0) == 0
+    assert sel(f, R(2, 0), None) == 1
+    f.place(0, R(3, 0))
+    assert sel(f, R(4, 0), 0) == 1
+    assert m.make_sticky_p2c(0)(m.Fleet([1, 1]), R(5, 0), None) == 0
+    a, b = m.make_sticky_p2c(0, 3), m.make_sticky_p2c(0, 3)
+    g = m.Fleet([1, 1, 1])
+    assert [a(g, R(i, 0), None) for i in range(20)] == [b(g, R(i, 0), None) for i in range(20)]
+
+
+def test_two_tier_crossings_and_migrations():
+    sel = m.make_two_tier(100)
+    f = m.Fleet([1, 0.5, 0.5])
+    assert sel(f, R(0, 0, pt=90, budget=10), None) == 1
+    assert sel(f, R(0, 0, pt=100, budget=1), None) == 0
+    f.place(1, R(1, 0))
+    assert sel(f, R(2, 0, pt=10), None) == 2
+    trace = [R(0, 0, 1, "s", 100), R(1, 2, 1, "s", 101),
+             R(2, 4, 1, "s", 110), R(3, 6, 1, "s", 100)]
+    result = m.replay(trace, sel, [1, 0.5, 0.5])
+    assert result["tier_crossings"] == result["tier_crossing_migrations"] == 2
+    assert result["sticky_leave_total"] == 2
+    assert "two_tier_valley_1234" in m.build_arms(valley=1234)

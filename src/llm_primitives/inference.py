@@ -1490,6 +1490,28 @@ class InferenceMixin:
         from src.backends.repl_thinking_budget import current_budget
 
         thinking_budget = current_budget()
+        reasoning_kwargs = {}
+        from src.features import features
+
+        if features().reasoning_level_routing_action:
+            from src.backends.repl_thinking_budget import current_thinking_controls
+            from src.routing.reasoning_action import (
+                apply_reasoning_action_if_enabled,
+                load_physical_models,
+            )
+
+            # Explicit caller controls take precedence over a routing default.
+            if ctk_override is None and thinking_budget is None and not current_thinking_controls():
+                try:
+                    matches = [
+                        model.model_id for model in load_physical_models() if role in model.roles
+                    ]
+                    if len(matches) == 1:
+                        reasoning_kwargs = apply_reasoning_action_if_enabled(
+                            {}, model_id=matches[0], enabled=True
+                        )
+                except (ValueError, OSError):
+                    log.warning("Reasoning action unavailable for role %s", role, exc_info=True)
         request = InferenceRequest(
             role=role,
             prompt=prompt,
@@ -1510,6 +1532,7 @@ class InferenceMixin:
             **({"chat_payload": chat_payload} if chat_payload is not None else {}),
             **({"chat_template_kwargs": ctk_override} if ctk_override is not None else {}),
             **({"thinking_budget": thinking_budget} if thinking_budget is not None else {}),
+            **reasoning_kwargs,
         )
         # A structured chat payload is templated server-side, so `prompt` cannot
         # tell us the reasoning state: leave its sampling alone.
@@ -2070,8 +2093,7 @@ class InferenceMixin:
                 elif (
                     not result.success
                     and not result.partial
-                    and getattr(result, "failure_reason", "")
-                    not in NON_TRANSPORT_FAILURE_REASONS
+                    and getattr(result, "failure_reason", "") not in NON_TRANSPORT_FAILURE_REASONS
                 ):
                     self.health_tracker.record_failure(backend_url)
                 # partial results: skip health tracking (neither success nor failure)
@@ -2177,7 +2199,8 @@ class InferenceMixin:
                     if kv_caller.queue_sequence is None:
                         kv_caller.queue_sequence = next(runtime.sequence)
                     priority = (
-                        request_priority if type(request_priority) is int
+                        request_priority
+                        if type(request_priority) is int
                         else (0 if request_priority == "background" else 1)
                     )
                     preemption_kwargs = {

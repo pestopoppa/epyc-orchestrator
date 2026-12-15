@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -122,7 +124,10 @@ def test_apply_on_requires_model_or_action():
 
 
 def test_apply_on_merges_and_strips_budget():
-    req = {"thinking_budget_tokens": 0, "chat_template_kwargs": {"keep": 1, "reasoning_effort": "high"}}
+    req = {
+        "thinking_budget_tokens": 0,
+        "chat_template_kwargs": {"keep": 1, "reasoning_effort": "high"},
+    }
     out = apply_reasoning_action_if_enabled(
         req, action=build_reasoning_action(M, "off"), enabled=True
     )
@@ -136,3 +141,60 @@ def test_apply_on_selects_from_band():
         None, model_id=M, complexity_band="high", certified_map={M: ["off", "high"]}, enabled=True
     )
     assert out["chat_template_kwargs"] == {"enable_thinking": True, "reasoning_effort": "high"}
+
+
+def test_dispatch_reasoning_action_wiring(monkeypatch):
+    from src.features import Features, set_features
+    from src.llm_primitives.inference import InferenceMixin
+    import src.backends.repl_thinking_budget as budget
+    import src.chat_completions_roles as chat_roles
+    import src.model_server as model_server
+    import src.routing.reasoning_action as actions
+
+    captured = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(**kwargs):
+        captured.append(kwargs)
+        raise Captured
+
+    monkeypatch.setattr(model_server, "InferenceRequest", capture)
+    monkeypatch.setattr(chat_roles, "current_chat_template_kwargs_override", lambda: None)
+    monkeypatch.setattr(budget, "current_budget", lambda: None)
+    monkeypatch.setattr(budget, "current_thinking_controls", lambda: {})
+    monkeypatch.setattr(
+        actions, "load_physical_models", lambda: [SimpleNamespace(model_id=M, roles=("worker",))]
+    )
+    apply = MagicMock(return_value={"chat_template_kwargs": {"enable_thinking": False}})
+    monkeypatch.setattr(actions, "apply_reasoning_action_if_enabled", apply)
+    instance = MagicMock()
+    instance.config.call_timeout = 30
+    instance.phase_sampler = None
+
+    def dispatch(role="worker"):
+        with pytest.raises(Captured):
+            InferenceMixin._call_caching_backend(instance, object(), "prompt", role)
+        return captured[-1]
+
+    try:
+        set_features(Features())
+        assert "chat_template_kwargs" not in dispatch()
+        apply.assert_not_called()
+
+        set_features(Features(reasoning_level_routing_action=True))
+        assert dispatch()["chat_template_kwargs"] == {"enable_thinking": False}
+        apply.assert_called_once_with({}, model_id=M, enabled=True)
+        apply.reset_mock()
+
+        assert "chat_template_kwargs" not in dispatch("unknown")
+        monkeypatch.setattr(budget, "current_thinking_controls", lambda: {"enable_thinking": True})
+        assert "chat_template_kwargs" not in dispatch()
+        monkeypatch.setattr(
+            chat_roles, "current_chat_template_kwargs_override", lambda: {"enable_thinking": True}
+        )
+        assert dispatch()["chat_template_kwargs"] == {"enable_thinking": True}
+        apply.assert_not_called()
+    finally:
+        set_features(Features())
