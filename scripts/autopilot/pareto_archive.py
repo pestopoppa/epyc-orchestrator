@@ -39,6 +39,25 @@ from src.autopilot_core.tier_specs import (  # noqa: E402
     objective_value,
     spec_for,
 )
+try:
+    from frontier_hygiene import (  # noqa: E402
+        PARETO_STATUS_OBSERVATIONAL,
+        PARETO_STATUS_PRIOR_COHORT,
+        cohort_key,
+        cohort_order,
+        is_observational_entry,
+        stamp_entry_cohort,
+    )
+except ImportError:  # package-style import (scripts.autopilot.pareto_archive)
+    from scripts.autopilot.frontier_hygiene import (  # noqa: E402
+        PARETO_STATUS_OBSERVATIONAL,
+        PARETO_STATUS_PRIOR_COHORT,
+        cohort_key,
+        cohort_order,
+        is_observational_entry,
+        stamp_entry_cohort,
+    )
+
 REFERENCE_POINT = DEFAULT_REFERENCE_POINT
 PARETO_STATUS_TIER_EXCLUDED = "fast_reject"
 
@@ -63,6 +82,10 @@ class ParetoEntry:
     # ordinary per-trial entries.
     config_fingerprint: str = ""
     n_reproductions: int = 1
+    # Wave Q.1 cohort: dominance only compares entries measured on the same question
+    # rotation + anti-memorization regime. None/None is the legacy (shared) cohort.
+    core_rotation_index: int | None = None
+    eval_anti_memorization: bool | None = None
 
     def dominates(self, other: ParetoEntry) -> bool:
         """True if self dominates other (>= on all, > on at least one)."""
@@ -99,6 +122,7 @@ class ParetoArchive:
         # Per-"{tier}:{fingerprint}" raw within-noise measurement clusters, used to
         # recompute robust-median representative objectives across reproductions.
         self._repro_clusters: dict[str, list[list[float]]] = {}
+        self._init_cohort_policy()
         self._load()
 
     @classmethod
@@ -121,8 +145,40 @@ class ParetoArchive:
         archive._all_entries = []
         archive._hv_history_by_tier = {}
         archive._repro_clusters = {}
+        archive._init_cohort_policy()
         archive._load_archive_payload(archive_payload or {})
         return archive
+
+    def _init_cohort_policy(self) -> None:
+        # Wave Q.1: installed by frontier_hygiene.configure_cohort_policy at startup. With
+        # no policy, unset cohort fields stay None and behaviour is the legacy one.
+        self._cohort_rotation_period: int | None = None
+        self._cohort_anti_mem_since: float | None = None
+        self._cohort_rotation_floor: int | None = None
+        self._active_cohort: dict[int, tuple[int | None, bool | None]] = {}
+
+    def _stamp_cohort(self, entry: ParetoEntry) -> None:
+        stamp_entry_cohort(
+            entry,
+            rotation_period=self._cohort_rotation_period,
+            anti_mem_since=self._cohort_anti_mem_since,
+        )
+
+    def _below_rotation_floor(self, entry: ParetoEntry) -> bool:
+        floor = self._cohort_rotation_floor
+        rotation = entry.core_rotation_index
+        return floor is not None and rotation is not None and int(rotation) < floor
+
+    def entry_pareto_role(self, entry: ParetoEntry) -> str:
+        """'observational' / 'prior_cohort' when excluded from dominance, else ''."""
+        if is_observational_entry(entry):
+            return PARETO_STATUS_OBSERVATIONAL
+        if self._below_rotation_floor(entry):
+            return PARETO_STATUS_PRIOR_COHORT
+        active = self._active_cohort.get(int(entry.eval_tier))
+        if active is not None and cohort_key(entry) != active:
+            return PARETO_STATUS_PRIOR_COHORT
+        return ""
 
     @property
     def read_only(self) -> bool:
@@ -263,7 +319,7 @@ class ParetoArchive:
     def _rebuild_frontier(self) -> None:
         """Recompute PER-TIER frontiers from all_entries (groups by eval_tier; dominance only
         within a tier; scrubs T0 + legacy single-frontier pollution)."""
-        by_tier: dict[int, list[ParetoEntry]] = {}
+        candidates_by_tier: dict[int, list[ParetoEntry]] = {}
         for entry in self._all_entries:
             if not self.is_frontier_eligible(entry):
                 entry.is_production_best = False
@@ -291,12 +347,29 @@ class ParetoArchive:
                 )
                 entry.is_production_best = False
                 continue
-            rebuilt = by_tier.setdefault(t, [])
-            if any(existing.dominates(entry) for existing in rebuilt):
+            # Wave Q.1: passive actions and below-floor rotations never dominate.
+            self._stamp_cohort(entry)
+            if is_observational_entry(entry) or self._below_rotation_floor(entry):
                 entry.is_production_best = False
                 continue
-            by_tier[t] = [existing for existing in rebuilt if not entry.dominates(existing)]
-            by_tier[t].append(entry)
+            candidates_by_tier.setdefault(t, []).append(entry)
+        by_tier: dict[int, list[ParetoEntry]] = {}
+        self._active_cohort = {}
+        for t, candidates in candidates_by_tier.items():
+            # Only the newest (rotation, anti-mem) cohort is the active frontier; older
+            # cohorts are soft historical priors that stay in all_entries.
+            active = max((cohort_key(e) for e in candidates), key=cohort_order)
+            self._active_cohort[t] = active
+            rebuilt: list[ParetoEntry] = []
+            for entry in candidates:
+                if cohort_key(entry) != active or any(
+                    existing.dominates(entry) for existing in rebuilt
+                ):
+                    entry.is_production_best = False
+                    continue
+                rebuilt = [existing for existing in rebuilt if not entry.dominates(existing)]
+                rebuilt.append(entry)
+            by_tier[t] = rebuilt
         self._frontiers = by_tier
 
     def is_pareto_candidate(self, objectives: tuple[float, ...], tier: int | None = None) -> bool:
@@ -340,9 +413,30 @@ class ParetoArchive:
                 "a different objective policy?)"
             )
         front = self._front(tier)
-        if not self.is_pareto_candidate(entry.objectives, tier):
+        # Wave Q.1: passive entries are observational; dominance is cohort-scoped.
+        self._stamp_cohort(entry)
+        key = cohort_key(entry)
+        active = self._active_cohort.get(tier) or (cohort_key(front[0]) if front else None)
+        demote = is_observational_entry(entry) or self._below_rotation_floor(entry)
+        if not demote and front and active is not None and key != active:
+            if cohort_order(key) > cohort_order(active):
+                for stale in front:
+                    stale.is_production_best = False
+                self._frontiers[tier] = front = []
+            else:
+                demote = True
+        if demote:
+            entry.is_production_best = False
+            status = (
+                PARETO_STATUS_OBSERVATIONAL
+                if is_observational_entry(entry)
+                else PARETO_STATUS_PRIOR_COHORT
+            )
+        elif not self.is_pareto_candidate(entry.objectives, tier):
+            self._active_cohort[tier] = key
             status = "dominated"
         else:
+            self._active_cohort[tier] = key
             self._frontiers[tier] = [f for f in front if not entry.dominates(f)]
             self._frontiers[tier].append(entry)
             status = "frontier"
@@ -421,7 +515,10 @@ class ParetoArchive:
             for e in self._front(tier)
         )
         self._hv_hist(tier).append((trial_id, self.hypervolume(tier=tier)))
-        return ("frontier" if on_frontier else "dominated"), median_objs
+        if on_frontier:
+            return "frontier", median_objs
+        role = self.entry_pareto_role(self._all_entries[-1])
+        return (role or "dominated"), median_objs
 
     def frontier(self, tier: int | None = None) -> list[ParetoEntry]:
         return list(self._front(tier))

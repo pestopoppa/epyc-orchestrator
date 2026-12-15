@@ -10805,6 +10805,8 @@ def _run_loop_inner(
         state,
         archive_payload,
     )
+    from frontier_hygiene import prune_stale_frontier_entries  # Wave Q.1 cohort frontier
+    prune_stale_frontier_entries(archive, trial_counter=int(state.get("trial_counter", 0) or 0))
     # Gate-frontier: install BEFORE SafetyGate(...) so no promotion check ever runs on the
     # legacy fallback scope in the live loop.
     _install_promotion_guard_scope(journal, state)
