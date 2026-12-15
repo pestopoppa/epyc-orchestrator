@@ -227,11 +227,13 @@ class _ContextMixin:
                 )
         # Guard: model passed a function/class object instead of source text.
         # str() on callables produces '<function foo at 0x...>' which is useless.
+        answer = self._unwrap_tool_result(answer)
         if callable(answer):
             raise ValueError(
                 f"FINAL() received a {type(answer).__name__} object, not a string. "
                 "Pass the source code as a string: FINAL('''def foo(): ...''')"
             )
+        answer = self._final_answer_text(answer)
         from src.features import features as _get_features
 
         if _get_features().empty_output_vacuity_guard and not str(answer).strip():
@@ -273,6 +275,7 @@ class _ContextMixin:
                 )
         if var_name not in self.artifacts:
             raise KeyError(f"Variable '{var_name}' not found in artifacts")
+        answer = self._final_answer_text(self.artifacts[var_name])
         from src.features import features as _get_features
 
         if getattr(_get_features(), "ri25_delegation_record_capture", False):
@@ -282,9 +285,9 @@ class _ContextMixin:
                 repl=self,
                 kind="caller_final_after_delegate",
                 is_reask=False,
-                detail_text=str(self.artifacts[var_name]),
+                detail_text=answer,
             )
-        raise FinalSignal(str(self.artifacts[var_name]))
+        raise FinalSignal(answer)
 
     def _provisional(self, answer: Any = _MISSING, **kwargs: Any) -> str:
         """Record a non-terminal provisional candidate answer (UFH14-B1e).
@@ -576,6 +579,31 @@ class _ContextMixin:
     # ------------------------------------------------------------------
     # Tool / script dispatch
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _unwrap_tool_result(result: Any) -> Any:
+        """Expose successful payloads and preserve error/approval protocol fields."""
+        from src.registry.tool_registry import ToolOutput
+
+        if isinstance(result, ToolOutput):
+            return result.output if result.ok and result.status == "success" else result.to_machine()
+        return result
+
+    def _tool_repl(self, tool_name: str, **kwargs: Any) -> Any:
+        """REPL-facing TOOL adapter; dispatch and telemetry retain their raw contract."""
+        return self._unwrap_tool_result(self._invoke_tool(tool_name, **kwargs))
+
+    def _final_answer_text(self, answer: Any) -> str:
+        """Remove our provenance framing only at the terminal answer boundary."""
+        from src.security.tool_output_envelope import strip_tool_output_envelope
+
+        answer = self._unwrap_tool_result(answer)
+        if isinstance(answer, dict) and isinstance(answer.get("output"), str):
+            # Clean status-bearing machine envelopes before str() escapes newlines.
+            output = strip_tool_output_envelope(answer["output"])
+            if output != answer["output"]:
+                answer = {**answer, "output": output}
+        return strip_tool_output_envelope(str(answer))
 
     def _invoke_tool(self, tool_name: str, **kwargs) -> Any:
         """Invoke a registered tool and capture request-local telemetry.

@@ -559,7 +559,7 @@ class REPLEnvironment(
 
         # Add tool registry functions if available
         if self.tool_registry is not None:
-            globals_dict["TOOL"] = self._invoke_tool
+            globals_dict["TOOL"] = self._tool_repl
             globals_dict["CALL"] = self._call_tool
             globals_dict["list_tools"] = self._list_tools
 

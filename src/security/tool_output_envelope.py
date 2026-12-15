@@ -78,6 +78,27 @@ def wrap_tool_output(
     )
 
 
+# Match only the exact framing emitted above, including correlated provenance.
+_FINAL_ENVELOPE_RE = re.compile(
+    re.escape(HIERARCHY_PREAMBLE)
+    .replace(r"\{surface\}", r"(?P<surface>tool|cli|http|mcp|file)")
+    .replace(r"\{source\}", r"(?P<source>[A-Za-z0-9_.:/@\-]{0,200})")
+    + r'\n<untrusted_tool_output surface="(?P=surface)" source="(?P=source)"'
+    + r' sha256="[0-9a-f]{16}" trust="untrusted">\n'
+    + r"(?P<body>.*?)\n</untrusted_tool_output>",
+    re.DOTALL,
+)
+
+
+def strip_tool_output_envelope(answer: str) -> str:
+    """Strip exact provenance frames from final text; never use on model input.
+
+    Payload text (including escaped forged tags) is preserved verbatim. Ordinary
+    tag-like text without our full preamble and provenance is left untouched.
+    """
+    return _FINAL_ENVELOPE_RE.sub(lambda match: match["body"], answer)
+
+
 # ---------------------------------------------------------------------------
 # (2) Attestation canary
 # ---------------------------------------------------------------------------
@@ -254,5 +275,6 @@ __all__ = [
     "HIERARCHY_PREAMBLE",
     "preexec_gate",
     "scan_attestation_canary",
+    "strip_tool_output_envelope",
     "wrap_tool_output",
 ]

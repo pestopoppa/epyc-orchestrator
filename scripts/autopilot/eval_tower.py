@@ -6491,9 +6491,28 @@ class EvalTower:
         aggregates several subsets of one batch drain the counters once; when
         None, this call drains them itself.
         """
+        sentinels = [r for r in results if r.eval_partition == "tool_sentinel"]
+        sentinel_n = len(sentinels)
+        sentinel_passed = sum(bool(r.correct) for r in sentinels)
+        sentinel_invoked = sum(bool(r.tools_used > 0 or r.tools_called) for r in sentinels)
+        tool_sentinel_summary = {
+            "n": sentinel_n,
+            "passed": sentinel_passed,
+            "pass_rate": sentinel_passed / sentinel_n if sentinel_n else None,
+            "tool_invoked": sentinel_invoked,
+            "tool_use_rate": sentinel_invoked / sentinel_n if sentinel_n else None,
+        }
+        if sentinel_n:
+            log.info(
+                "Tool sentinels [observe-only]: passed=%d/%d pass_rate=%.4f "
+                "tool_invoked=%d/%d tool_use_rate=%.4f",
+                sentinel_passed, sentinel_n, tool_sentinel_summary["pass_rate"],
+                sentinel_invoked, sentinel_n, tool_sentinel_summary["tool_use_rate"],
+            )
         if not results:
             sidecar_status = _question_sidecar_status(results)
             details: dict[str, Any] = {
+                "tool_sentinel_summary": tool_sentinel_summary,
                 "tool_use_trajectory_divergence": summarize_tool_use_trajectory_divergence(results),
             }
             if sidecar_status is not None:
@@ -7125,6 +7144,7 @@ class EvalTower:
                 "tool_helpfulness_n_with": len(with_tools),
                 "tool_helpfulness_n_without": len(without_tools),
                 "per_suite_tool_helpfulness": per_suite_tool_helpfulness,
+                "tool_sentinel_summary": tool_sentinel_summary,
                 "tool_use_trajectory_divergence": tool_use_divergence,
                 "rubric_dimension_means": rubric_dimension_means,
                 "rubric_n_questions": sum(1 for r in results if r.rubric_scores),
@@ -7229,6 +7249,7 @@ class EvalTower:
             "partition_suite_quality",
             "question_sidecar_persistence",
             "tool_use_trajectory_divergence",
+            "tool_sentinel_summary",
         ):
             result.details[key] = full_result.details.get(key, {})
 

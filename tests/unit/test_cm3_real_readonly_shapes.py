@@ -49,6 +49,7 @@ def _clean_flags(monkeypatch, tmp_path):
     monkeypatch.delenv("ORCHESTRATOR_STRUCTURED_TOOL_OUTPUT", raising=False)
     monkeypatch.delenv("ORCHESTRATOR_CODEMODE_STUBS", raising=False)
     monkeypatch.setenv("ORCHESTRATOR_REPLAY_RECORDING", "0")
+    monkeypatch.setenv("ORCHESTRATOR_TOOL_AUDIT_LOG", str(tmp_path / "tool_audit.jsonl"))
     reset_features()
     reset_flag_cache()
     yield
@@ -711,7 +712,7 @@ d_err = json.loads(CALL("boom_ro", x="q"))
 t_ok = TOOL("read_file", path={fx["small_txt"]!r})
 t_err = TOOL("boom_ro", x="r")
 rf = read_file({fx["small_txt"]!r})
-print(d_ok["date"], d_err["ok"], d_err["status"], t_ok.ok, t_err.ok, rf.ok)
+print(d_ok["date"], d_err["ok"], d_err["status"], t_ok["success"], t_err["ok"], rf.ok)
 """
     )
     assert res.error is None, res.error
