@@ -8,6 +8,7 @@ removed by RI-18c: its pre-registered DROP verdict.)
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from dataclasses import asdict
@@ -223,7 +224,12 @@ def _execute_direct_with_budget(
         getattr(routing, "routing_strategy", "") == "decision_model_pre_routing:closed_book_factual"
     )
     if _closed_book_fast:
-        default_tokens = 768  # Wave AU-1 compact closed-book fast lane
+        try:
+            default_tokens = max(
+                512, int(os.environ.get("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", "1536"))
+            )
+        except ValueError:
+            default_tokens = 1536
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
@@ -472,7 +478,9 @@ def _execute_direct_with_budget(
                 )
                 with upgrade_controls:
                     upgraded = primitives.llm_call(
-                        direct_prompt, role=target, n_tokens=768, skip_suffix=True
+                        direct_prompt, role=target,
+                        n_tokens=1536 if target == "architect_general" else 768,
+                        skip_suffix=True,
                     )
                 if isinstance(upgraded, str):
                     upgraded = (

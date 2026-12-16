@@ -1155,6 +1155,18 @@ async def _handle_chat(
         scout_holder: dict[str, Any] = {}
 
         def _finalize(resp: ChatResponse) -> ChatResponse:
+            try:
+                _ans = getattr(resp, "answer", None)
+                if (
+                    isinstance(_ans, str)
+                    and _ans.strip()
+                    and not _ans.lstrip().startswith("[ERROR:")
+                ):
+                    from src.graph.helpers import normalize_format_prefix
+
+                    resp.answer = normalize_format_prefix(_ans, request.prompt)
+            except Exception:  # fail-open
+                pass
             if scout_holder.get("report") is not None:
                 resp.scouts = scout_holder["report"]
             if predispatch_telemetry is not None:

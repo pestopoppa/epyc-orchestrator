@@ -98,6 +98,8 @@ def detect_tool_requirement(prompt: str) -> tuple[bool, str | None]:
     for keyword, hint in _TOOL_REQUIRED_KEYWORDS.items():
         if keyword in prompt_lower:
             return True, hint
+    if _requires_web_research_repl(prompt):
+        return True, "web_search"
     return False, None
 
 
@@ -129,6 +131,8 @@ def _should_use_direct(prompt: str, context: str | None) -> bool:
 
     # Code-execution prediction tasks must run in the REPL (exact vs. mental simulation)
     if _requires_executable_verification(prompt, context):
+        return False
+    if _requires_web_research_repl(prompt, context):
         return False
 
     # Never short-circuit coding tasks or multi-step indicators
@@ -212,6 +216,30 @@ _EXEC_CUE_RE = re.compile(
 )
 _EXEC_MCQ_RE = re.compile(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]")
 
+_WEB_RESEARCH_RE = re.compile(
+    r"\b(?:web\s+search|search\s+the\s+web|search\s+online|look\s+up\s+online|"
+    r"check\s+online|find\s+online|browse\s+the\s+web|"
+    r"fetch\s+(?:the\s+)?(?:url|webpage|page)|use\s+web_search|"
+    r"search\s+for\b.{0,40}\bonline|who\s+is\s+the\s+current|"
+    r"what\s+is\s+the\s+current|current\s+(?:ceo|president|prime\s+minister|"
+    r"chancellor|chair|leader|version|release|price|status|holder|champion|ranking)|"
+    r"latest\s+(?:release|version|update|news|paper|benchmark|stable\s+release)|"
+    r"most\s+recent\s+(?:release|version|update|winner|report)|as\s+of\s+202[5-9]|"
+    r"release\s+notes\s+for|official\s+(?:website|documentation|docs)\s+(?:for|of))\b",
+    re.IGNORECASE,
+)
+
+
+def _requires_web_research_repl(prompt: str, context: str | None = None) -> bool:
+    """Identify live research questions that need web access."""
+    import os
+
+    if os.environ.get("ORCHESTRATOR_REPL_WEB_RESEARCH_GUARD", "1").strip() == "0":
+        return False
+    if len((context or "").strip()) >= 200 or len(_EXEC_MCQ_RE.findall(prompt)) >= 2:
+        return False
+    return bool(_WEB_RESEARCH_RE.search(prompt))
+
 
 def _requires_executable_verification(prompt: str, context: str | None = None) -> bool:
     """True for short code-output/input prediction prompts best answered by executing code."""
@@ -266,6 +294,9 @@ def _select_mode(
 
     # Executable code verification: running the code is exact, mental simulation is not.
     if _requires_executable_verification(prompt, context):
+        return "repl"
+
+    if _requires_web_research_repl(prompt, context):
         return "repl"
 
     if detect_tool_requirement(prompt)[0]:

@@ -61,7 +61,7 @@ def test_unclosed_think_cap_3072(monkeypatch):
 def test_direct_stage_closed_book_fast_lane_source():
     src = inspect.getsource(ds._execute_direct_with_budget)
     assert "decision_model_pre_routing:closed_book_factual" in src
-    assert "default_tokens = 768" in src
+    assert "ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS" in src and "1536" in src
     assert "reasoning_effort=15 if _closed_book_fast" in src
 
 
