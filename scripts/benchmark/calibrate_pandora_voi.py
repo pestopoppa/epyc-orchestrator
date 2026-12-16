@@ -26,7 +26,11 @@ def percentile(values, fraction):
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
-def calibrate(rows):
+def calibrate(rows, *, multi_route_only: bool = False):
+    if multi_route_only:
+        rows = [r for r in rows if len(r.get("f_scores") or {}) > 1]
+        if len(rows) < 2:
+            raise ValueError("need at least 2 distinct multi-route rows for two periods")
     if len(rows) < 2 or len({r["id"] for r in rows}) != len(rows):
         raise ValueError("need distinct row identities and two periods")
     rows = sorted(rows, key=lambda r: (float(r["time"]), str(r["id"])))
@@ -98,6 +102,9 @@ def calibrate(rows):
         schema=SCHEMA,
         sigma_floor=0.05,
         input_n=len(rows),
+        multi_route_only=multi_route_only,
+        multi_route_calibration_n=len(multi_train),
+        multi_route_validation_n=len(eligible),
         calibration_n=len(train),
         validation_n=len(test),
         calibration_end=train[-1]["time"],
@@ -129,9 +136,11 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output-calib", type=Path, required=True)
     parser.add_argument("--output-receipt", type=Path, required=True)
+    parser.add_argument("--multi-route-only", action="store_true")
     args = parser.parse_args()
     result = calibrate(
-        [json.loads(line) for line in args.input.read_text().splitlines() if line.strip()]
+        [json.loads(line) for line in args.input.read_text().splitlines() if line.strip()],
+        multi_route_only=args.multi_route_only,
     )
     result["input"] = str(args.input)
     for path in (args.output_calib, args.output_receipt):

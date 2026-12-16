@@ -89,6 +89,44 @@ def test_legacy_and_tied_periods():
         calibration.calibrate(data)
 
 
+def test_multi_route_only_filters_before_chronological_split():
+    data = [
+        dict(
+            id=str(i),
+            time=i,
+            f_scores={"frontdoor": 0.5},
+            g_scores={"frontdoor": 1.0},
+            sidecar_latency_ms=10,
+        )
+        for i in range(20)
+    ]
+    data += [
+        dict(
+            id=str(i),
+            time=i,
+            f_scores={"frontdoor": 0.5, "coder": 0.3, "other": 0.2},
+            g_scores={"frontdoor": 0.6 if i < 26 else 0.9, "coder": 0.25, "other": 0.15},
+            sidecar_latency_ms=10,
+        )
+        for i in range(20, 30)
+    ]
+    default = calibration.calibrate(data)
+    assert default["legacy_winner_only_calibration"] is True
+    assert default["residuals"]["frontdoor"]["mu"] == 0.0
+    assert default["multi_route_only"] is False
+    result = calibration.calibrate(data, multi_route_only=True)
+    assert result["multi_route_only"] is True
+    assert result["multi_route_calibration_n"] == 6
+    assert result["multi_route_validation_n"] == 4
+    assert result["legacy_winner_only_calibration"] is False
+    assert result["residuals"]["frontdoor"]["mu"] == pytest.approx(0.1)
+    assert result["validation"]["legacy_single_route_n"] == 0
+    assert result["split_disjoint_verified"] is True
+    assert all(c["evaluable_n"] == 4 for c in result["validation"]["curves"])
+    with pytest.raises(ValueError, match="need at least 2 distinct multi-route rows"):
+        calibration.calibrate(data[:20], multi_route_only=True)
+
+
 @pytest.mark.parametrize(
     "probabilities", [{"frontdoor": 1.0}, {"frontdoor": 0.3, "coder_escalation": 0.7}]
 )

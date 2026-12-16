@@ -26,11 +26,24 @@ def test_completed_chat_stress(history_capacity: int) -> None:
     assert summary["batches"]["batch"]["active_unresolved"] == 0
     assert frame["active_leases"] == []
     assert frame["overflow"]["total"] == 0
-    wrapped = history_capacity == 512
-    assert summary["certificate_valid"] is (not wrapped)
-    assert summary["degraded"] is wrapped
-    assert (summary["history_critical_evictions"] > 0) is wrapped
-    assert summary["overflow_critical"] == summary["history_critical_evictions"]
+    assert summary["certificate_valid"] is True
+    assert summary["degraded"] is False
+    assert summary["history_critical_evictions"] == 0
+    assert summary["overflow_critical"] == 0
+    if history_capacity == 512:
+        assert frame["overflow"]["history_retirements"] > 0
+
+
+def test_history_wrap_with_inflight_requests_is_critical() -> None:
+    reducer = LiveTelemetryReducer(request_capacity=512, history_capacity=16)
+    for index in range(40):
+        identity = {"request_id": f"live-{index}", "batch_id": "batch"}
+        reducer.emit("api_request_started", **identity)
+        reducer.emit("placement_lease_acquired", lease_token=f"lease-{index}", **identity)
+    summary = reducer.publication_frame()["batch_activity"]
+    assert summary["history_critical_evictions"] > 0
+    assert summary["degraded"] is True
+    assert summary["certificate_valid"] is False
 
 
 @pytest.mark.parametrize(

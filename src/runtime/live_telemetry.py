@@ -116,6 +116,7 @@ class LiveTelemetryReducer:
         self._overflow_critical = 0
         self._history_evictions = 0
         self._history_critical_evictions = 0
+        self._history_retirements = 0
         self._request_evictions = 0
         self._request_retirements = 0
 
@@ -153,6 +154,37 @@ class LiveTelemetryReducer:
             self._overflow_total += 1
         self._pending.append(event)
 
+    @staticmethod
+    def _is_request_retirable(candidate: dict[str, Any]) -> bool:
+        return bool(
+            not candidate.get("lease_tokens")
+            and not candidate.get("api_active")
+            and (
+                (
+                    not candidate.get("api_seen")
+                    and candidate.get("stage") == "placement_lease_released"
+                )
+                or candidate.get("terminal") is True
+                # Handler exit need not emit a separate task terminal event.
+                or (candidate.get("api_seen") and candidate.get("api_finished_ts") is not None)
+            )
+        )
+
+    def _history_entry_retired(self, retained: dict[str, Any]) -> bool:
+        key = self._request_key(retained)
+        if key.startswith("anonymous:"):
+            return False
+        req = self._requests.get(key)
+        if req is not None and not self._is_request_retirable(req):
+            return False
+        token = retained.get("lease_token")
+        return not token or str(token) not in self._active_leases
+
+    def _drop_history_at(self, idx: int) -> None:
+        self._history.rotate(-idx)
+        self._history.popleft()
+        self._history.rotate(idx)
+
     def _append_history(self, event: dict[str, Any]) -> None:
         if len(self._history) >= self.history_capacity:
             evict_at = next(
@@ -163,14 +195,23 @@ class LiveTelemetryReducer:
                 ),
                 None,
             )
-            if evict_at is None:
-                evicted = self._history.popleft()
-                if evicted.get("transition") in _NON_EVICTABLE_TRANSITIONS:
-                    self._history_critical_evictions += 1
+            if evict_at is not None:
+                self._drop_history_at(evict_at)
             else:
-                self._history.rotate(-evict_at)
-                self._history.popleft()
-                self._history.rotate(evict_at)
+                retire_at = next(
+                    (
+                        idx
+                        for idx, retained in enumerate(self._history)
+                        if self._history_entry_retired(retained)
+                    ),
+                    None,
+                )
+                if retire_at is not None:
+                    self._drop_history_at(retire_at)
+                    self._history_retirements += 1
+                else:
+                    self._history.popleft()
+                    self._history_critical_evictions += 1
             self._history_evictions += 1
         self._history.append(event)
 
@@ -239,20 +280,7 @@ class LiveTelemetryReducer:
                 (
                     request_key
                     for request_key, candidate in self._requests.items()
-                    if not candidate.get("lease_tokens")
-                    and not candidate.get("api_active")
-                    and (
-                        (
-                            not candidate.get("api_seen")
-                            and candidate.get("stage") == "placement_lease_released"
-                        )
-                        or candidate.get("terminal") is True
-                        # Handler exit need not emit a separate task terminal event.
-                        or (
-                            candidate.get("api_seen")
-                            and candidate.get("api_finished_ts") is not None
-                        )
-                    )
+                    if self._is_request_retirable(candidate)
                 ),
                 None,
             )
@@ -324,6 +352,7 @@ class LiveTelemetryReducer:
                 "critical": self._overflow_critical,
                 "history_evictions": self._history_evictions,
                 "history_critical_evictions": self._history_critical_evictions,
+                "history_retirements": self._history_retirements,
                 "request_evictions": self._request_evictions,
                 "request_retirements": self._request_retirements,
                 "state_preserved": True,
@@ -390,6 +419,7 @@ class LiveTelemetryReducer:
             "overflow_critical": self._overflow_critical + self._history_critical_evictions,
             "history_evictions": self._history_evictions,
             "history_critical_evictions": self._history_critical_evictions,
+            "history_retirements": self._history_retirements,
             "request_evictions": self._request_evictions,
             "request_retirements": self._request_retirements,
             "active_unresolved": sum(item["active_unresolved"] for item in batches.values()),
@@ -413,6 +443,7 @@ class LiveTelemetryReducer:
             self._overflow_critical = 0
             self._history_evictions = 0
             self._history_critical_evictions = 0
+            self._history_retirements = 0
             self._request_evictions = 0
             self._request_retirements = 0
 
@@ -641,6 +672,7 @@ def _merge_worker_frames(
         "critical",
         "history_evictions",
         "history_critical_evictions",
+        "history_retirements",
         "request_evictions",
         "request_retirements",
     )
@@ -725,6 +757,7 @@ def _merge_worker_frames(
         "overflow_critical": overflow["critical"] + overflow["history_critical_evictions"],
         "history_evictions": overflow["history_evictions"],
         "history_critical_evictions": overflow["history_critical_evictions"],
+        "history_retirements": overflow["history_retirements"],
         "request_evictions": overflow["request_evictions"],
         "request_retirements": overflow["request_retirements"],
         "active_unresolved": sum(item["active_unresolved"] for item in batches.values()),
