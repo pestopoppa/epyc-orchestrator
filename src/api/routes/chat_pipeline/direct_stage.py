@@ -45,7 +45,7 @@ log = logging.getLogger(__name__)
 # 117 t/s); easy MCQs still stop early while hard GPQA/CoT MCQs are not
 # truncated mid-derivation before emitting the final letter.
 _MCQ_RE = re.compile(
-    r"(?:^|\n)\s*[A-H]\s*[).\]]",
+    r"(?:^|\n)\s*\(?[A-J]\s*[).\]]",
     re.MULTILINE,
 )
 _MCQ_MAX_TOKENS = 2048
@@ -53,6 +53,10 @@ _MCQ_MAX_TOKENS = 2048
 # Detect code-generation tasks to increase token budget and enforce code-only output.
 _CODE_TASK_RE = re.compile(
     r"(?:Write|Implement|Create|Build) (?:a |an? )?(?:Python|C\+\+|Java|program|solution|function)",
+    re.IGNORECASE,
+)
+_NON_PYTHON_LANG_RE = re.compile(
+    r"\b(?:C\+\+|C#)(?!\w)|\b(?:Java|JavaScript|TypeScript|Rust|Golang|SQL|Bash|Shell)\b",
     re.IGNORECASE,
 )
 _CODE_MAX_TOKENS = 4096
@@ -92,7 +96,7 @@ def _concise_lookup_hint(prompt: str) -> str:
     code_span = prompt if len(prompt) <= 2000 else tail
     if _CODE_TASK_RE.search(code_span):
         return ""
-    if _MCQ_RE.search(tail) and len(re.findall(r"(?:^|\n)\s*[A-D]\s*[).\]]", tail)) >= 2:
+    if _MCQ_RE.search(tail) and len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", tail)) >= 2:
         return _CONCISE_HINT
     m = _EXACT_LOOKUP_RE.search(tail)
     if m and not _OPEN_ENDED_RE.search(tail[m.start() :]):
@@ -181,14 +185,19 @@ def _execute_direct_with_budget(
     elif is_code_task:
         default_tokens = _CODE_MAX_TOKENS
     else:
-        default_tokens = 2048
+        try:
+            from src.config import get_config
+
+            default_tokens = max(512, int(get_config().chat.direct_default_max_tokens))
+        except (ImportError, AttributeError, TypeError, ValueError):
+            default_tokens = 4096
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
         default_tokens = max(default_tokens, 2048 if is_mcq else 4096)
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
-    if is_code_task and not is_mcq:
+    if is_code_task and not is_mcq and not _NON_PYTHON_LANG_RE.search(request.prompt):
         direct_prompt = (
             "Respond with ONLY valid Python code. No explanations, no markdown formatting. "
             "Start directly with imports or function definitions.\n\n" + direct_prompt

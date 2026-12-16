@@ -57,6 +57,7 @@ FIELD_BOUNDS: dict[tuple[str, str], tuple[int | float | None, int | float | None
     ("chat", "reasoning_budget_hard"): (0, 32000),
     ("chat", "generation_max_tokens_easy"): (1, 32768),
     ("chat", "generation_max_tokens_hard"): (1, 32768),
+    ("chat", "direct_default_max_tokens"): (1, 32768),
 }
 
 _TRUTHY = frozenset({"1", "true", "t", "yes", "y", "on"})

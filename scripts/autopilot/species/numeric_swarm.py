@@ -54,6 +54,7 @@ SURFACES: dict[str, list[ParamSpec]] = {
     ],
     "chat_pipeline": [
         ParamSpec("chat.try_cheap_first_q_threshold", 0.3, 0.9),
+        ParamSpec("chat.direct_default_max_tokens", 1024, 6144, "int"),
     ],
     "chat_long_context": [
         ParamSpec("chat.long_context_threshold_chars", 12000, 80000, "int"),

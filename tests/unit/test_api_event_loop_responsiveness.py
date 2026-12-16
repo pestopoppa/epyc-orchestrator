@@ -100,7 +100,14 @@ def test_cheap_first_call_runs_off_the_event_loop():
     state = SimpleNamespace(progress_logger=None, hybrid_router=None, registry=None)
 
     coro = _try_cheap_first(
-        ChatRequest(prompt="write a haiku about the sea", real_mode=True),
+        ChatRequest(
+            prompt="write a haiku about the sea",
+            real_mode=True,
+            server_urls={
+                "frontdoor": "http://localhost:8070",
+                "worker_general": "http://localhost:8082",
+            },
+        ),
         routing, primitives, state, time.perf_counter(), "frontdoor", "direct",
     )
     lag = asyncio.run(_loop_lag_during(call, coro))

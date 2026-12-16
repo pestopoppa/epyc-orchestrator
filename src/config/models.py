@@ -1347,6 +1347,10 @@ class ChatPipelineConfig:
     reasoning_budget_hard: int | None = None
     generation_max_tokens_easy: int | None = None
     generation_max_tokens_hard: int | None = None
+    direct_default_max_tokens: int = 4096
+    """Default direct-stage completion cap for non-MCQ non-code prompts; prevents
+    mid-<think> truncation on reasoning models while short answers stop naturally.
+    """
 
 
 def _review_plane_int(suffix: str, default: int, lo: int, hi: int) -> int:

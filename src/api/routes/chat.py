@@ -559,6 +559,46 @@ async def _try_cheap_first(
             phase=cfg.try_cheap_first_phase,
         )
         return None
+    if execution_mode in {"repl", "react", "edit"}:
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=False,
+            passed=None,
+            reason="tool_mode_required",
+            cheap_role=cheap_role,
+            phase=cfg.try_cheap_first_phase,
+            detail=execution_mode,
+        )
+        return None
+    if (
+        cfg.try_cheap_first_phase == "A"
+        and routing.routing_strategy == "decision_model_pre_routing"
+        and normalized_initial_role not in {None, Role.FRONTDOOR}
+    ):
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=False,
+            passed=None,
+            reason="decision_model_specialist",
+            cheap_role=cheap_role,
+            phase=cfg.try_cheap_first_phase,
+            initial_role=str(initial_role),
+        )
+        return None
+    if _cheap_first_same_backend(request, primitives, cheap_role, initial_role):
+        _log_cheap_first_counter(
+            state,
+            routing.task_id,
+            attempted=False,
+            passed=None,
+            reason="same_backend_as_initial",
+            cheap_role=cheap_role,
+            phase=cfg.try_cheap_first_phase,
+            initial_role=str(initial_role),
+        )
+        return None
 
     # RI-2: Skip cheap-first when factual risk is high — cheap models are
     # unreliable on factual questions and incorrect answers are worse than slow.
@@ -615,6 +655,11 @@ async def _try_cheap_first(
     prompt = request.prompt
     if request.context:
         prompt = f"{request.context}\n\n{request.prompt}"
+    skill_context = getattr(routing, "skill_context", "") or ""
+    if skill_context:
+        from src.security.control_tokens import neutralise_control_tokens
+
+        prompt = f"{neutralise_control_tokens(skill_context)}\n\n{prompt}"
 
     try:
         from src.api.routes.chat_utils import QWEN_STOP, apply_chat_template_for_role
@@ -670,6 +715,7 @@ async def _try_cheap_first(
             reason="empty_or_short_answer",
             cheap_role=cheap_role,
             phase=cfg.try_cheap_first_phase,
+            elapsed_seconds=time.perf_counter() - start_time,
             answer_chars=len(answer or ""),
         )
         return None
@@ -682,6 +728,7 @@ async def _try_cheap_first(
             reason="error_answer",
             cheap_role=cheap_role,
             phase=cfg.try_cheap_first_phase,
+            elapsed_seconds=time.perf_counter() - start_time,
             answer_chars=len(answer),
         )
         return None
@@ -700,6 +747,7 @@ async def _try_cheap_first(
             reason="quality_issue",
             cheap_role=cheap_role,
             phase=cfg.try_cheap_first_phase,
+            elapsed_seconds=time.perf_counter() - start_time,
             answer_chars=len(answer),
             detail=str(quality_issue)[:160],
         )
@@ -736,10 +784,41 @@ async def _try_cheap_first(
         mode="direct",
         cheap_first_attempted=True,
         cheap_first_passed=True,
-        skills_retrieved=len(routing.skill_ids),
-        skill_ids=routing.skill_ids,
+        skills_retrieved=len(routing.skill_ids) if skill_context else 0,
+        skill_ids=list(routing.skill_ids) if skill_context else [],
         tokens_generated=primitives.total_tokens_generated,
     )
+
+
+def _cheap_first_same_backend(request, primitives, cheap_role, initial_role) -> bool:
+    """True when cheap_role and initial_role resolve to the same backend URLs."""
+    from src.llm_primitives.backend import _normalise_role_urls
+
+    cheap_key = cheap_role.value if isinstance(cheap_role, Role) else str(cheap_role)
+    init_parsed = Role.from_string(str(initial_role)) if initial_role is not None else None
+    init_key = init_parsed.value if init_parsed is not None else str(initial_role)
+
+    merged: dict[str, str] = {}
+    sources = []
+    try:
+        sources.append(get_config().server_urls.as_dict())
+    except Exception:
+        pass
+    sources.extend([
+        getattr(primitives, "_server_urls", None),
+        getattr(primitives, "server_urls", None),
+        getattr(request, "server_urls", None),
+    ])
+    for src in sources:
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    merged[k] = v
+    a, b = merged.get(cheap_key), merged.get(init_key)
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    cheap_urls, initial_urls = _normalise_role_urls(a), _normalise_role_urls(b)
+    return bool(cheap_urls and initial_urls and cheap_urls == initial_urls)
 
 
 def _log_cheap_first_counter(
@@ -920,6 +999,7 @@ async def _run_cheap_first_gate(
             cheap_role=cheap_result.routed_to,
             phase=cheap_first_phase,
             answer_chars=len(cheap_result.answer),
+            elapsed_seconds=cheap_result.elapsed_seconds,
         )
         return None
     return cheap_result

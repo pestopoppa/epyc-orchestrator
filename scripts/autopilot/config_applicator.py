@@ -147,6 +147,7 @@ ENV_PARAMS = {
         "entropy_spike_threshold": "ORCHESTRATOR_MONITOR_ENTROPY_SPIKE_THRESHOLD",
     },
     "chat": {
+        "direct_default_max_tokens": "ORCHESTRATOR_CHAT_DIRECT_DEFAULT_MAX_TOKENS",
         "try_cheap_first_q_threshold": "ORCHESTRATOR_CHAT_TRY_CHEAP_FIRST_Q_THRESHOLD",
         # Back-compat for historical rows/blacklists emitted before the live
         # Phase-B/C gate name was corrected.
