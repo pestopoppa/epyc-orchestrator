@@ -688,21 +688,21 @@ def select_initial_route(
                 None,
             )
             if role and confidence is not None:
-                # The gate exposes confidence only for its selected role. Log
-                # only that observed score; never invent residual observations
-                # for the unreported alternatives.
-                paired_fg(
-                    gate_meta,
-                    f_scores,
-                    {role: float(confidence)},
-                    gate_meta.get("decision_model_elapsed_ms", 0.0),
-                )
+                # The gate exposes confidence on its selected role and uniform
+                # residual mass across the alternatives (0.0 when confidence=1.0),
+                # so g spans all f_scores keys and paired_fg logs full routes.
                 g = {
                     r: float(confidence)
                     if r == role
-                    else (1 - float(confidence)) / max(1, len(f_scores) - 1)
+                    else (1.0 - float(confidence)) / max(1, len(f_scores) - 1)
                     for r in f_scores
                 }
+                paired_fg(
+                    gate_meta,
+                    f_scores,
+                    g,
+                    gate_meta.get("decision_model_elapsed_ms", 0.0),
+                )
                 return g
             if role:
                 # Categorical decisions still reveal a route when probability

@@ -109,3 +109,20 @@ def test_hint_flag_disable(monkeypatch):
 
     monkeypatch.setattr("src.features.features", lambda: F())
     assert ds._concise_lookup_hint(LOOKUP) == ""
+
+
+@pytest.mark.parametrize("prompt", [UCI, STEPS])
+def test_symbolic_repl_prompt_appends_instruction(prompt):
+    from src.api.routes.chat_pipeline.repl_executor import _symbolic_repl_prompt
+
+    out = _symbolic_repl_prompt(prompt, None)
+    assert out.startswith(prompt)
+    assert "programmatically in the Python REPL before calling FINAL(answer)" in out
+
+
+def test_symbolic_repl_prompt_normal_and_disabled(monkeypatch):
+    from src.api.routes.chat_pipeline.repl_executor import _symbolic_repl_prompt
+
+    assert _symbolic_repl_prompt("What is 2+2?", None) == "What is 2+2?"
+    monkeypatch.setenv("ORCHESTRATOR_REPL_SYMBOLIC_GUARD", "0")
+    assert _symbolic_repl_prompt(UCI, None) == UCI

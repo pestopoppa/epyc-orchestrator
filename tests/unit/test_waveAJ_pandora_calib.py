@@ -169,3 +169,41 @@ def test_fail_soft(monkeypatch, tmp_path, content):
     rd.pandora_route({"frontdoor": 0.5}, Mock(), meta)
     assert seen[0]["frontdoor"] == pandora_voi.Residual(0, 0.25, 0, 0)
     assert meta["pandora_voi_decision"]["calibration_source"] == "default"
+
+
+def test_inspect_gate_logs_full_multi_route_fg(monkeypatch, tmp_path):
+    from src.api.models import ChatRequest
+    from src.typed_decisions import predispatch_classifier
+
+    log = tmp_path / "gate.jsonl"
+    monkeypatch.setattr(
+        rd, "features", lambda: SimpleNamespace(decision_model_pre_routing=False, binding_routing=False, skillbank=False)
+    )
+    monkeypatch.setattr(rd, "LONG_CONTEXT_CONFIG", {"enabled": False})
+    monkeypatch.setenv("ORCHESTRATOR_PANDORA_VOI_ROUTING", "1")
+    monkeypatch.setenv("ORCHESTRATOR_PANDORA_VOI_COST_G", "0.001")
+    monkeypatch.setenv("ORCHESTRATOR_PANDORA_FG_LOG", str(log))
+    monkeypatch.setattr(
+        predispatch_classifier,
+        "run_pre_routing_gate",
+        Mock(
+            return_value={
+                "decision_model_used": True,
+                "decision_model_elapsed_ms": 4.0,
+                "decision_model_gate": {"role": "coder_escalation", "catalogues": [{"confidence": 0.9}]},
+            }
+        ),
+    )
+    rd.select_initial_route(
+        ChatRequest(prompt="Implement a recursive optimizer"),
+        SimpleNamespace(hybrid_router=None),
+        {},
+        False,
+        {"frontdoor": 0.51, "coder_escalation": 0.49},
+        decision_model_telemetry={},
+    )
+    row = json.loads(log.read_text().splitlines()[-1])
+    assert len(row["f_scores"]) >= 2 and len(row["g_scores"]) >= 2
+    assert row["f_scores"].keys() == row["g_scores"].keys()
+    assert row["g_scores"]["coder_escalation"] == pytest.approx(0.9)
+    assert row["g_scores"]["frontdoor"] == pytest.approx(0.1)

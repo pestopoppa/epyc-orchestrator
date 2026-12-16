@@ -355,6 +355,20 @@ async def _execute_repl(
         )
 
 
+def _symbolic_repl_prompt(prompt: str, context: str | None) -> str:
+    """Append a compute-in-REPL instruction for symbolic state-tracking tasks."""
+    from src.api.routes.chat_routing import _requires_symbolic_repl
+
+    if not _requires_symbolic_repl(prompt, context):
+        return prompt
+    return (
+        prompt
+        + "\n\nCompute and verify the exact step-by-step state transitions "
+        "programmatically in the Python REPL before calling FINAL(answer); "
+        "do not estimate the final state mentally."
+    )
+
+
 def _build_repl_context(
     request: ChatRequest,
     routing: RoutingResult,
@@ -367,7 +381,7 @@ def _build_repl_context(
     task_id = routing.task_id
 
     context_bundle = None
-    root_prompt = request.prompt
+    root_prompt = _symbolic_repl_prompt(request.prompt, request.context)
     if getattr(request, "context_bundle", None) is not None:
         from src.repl_environment.context_bundle import ContextBundle
 
