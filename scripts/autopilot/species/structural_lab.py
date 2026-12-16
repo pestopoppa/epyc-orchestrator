@@ -58,6 +58,20 @@ CHECKPOINT_FILES = {
 }
 
 
+def _current_git_head_sha() -> str:
+    """Return ORCH_ROOT's git HEAD sha, or "" (fail-open) if unavailable."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(ORCH_ROOT), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0:
+            return ""
+        return (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+
+
 @dataclass
 class CheckpointMeta:
     timestamp: str
@@ -68,6 +82,7 @@ class CheckpointMeta:
     memory_count: int = 0
     is_production_best: bool = False
     notes: str = ""
+    git_head_sha: str = ""
 
 
 class StructuralLab:
@@ -140,6 +155,7 @@ class StructuralLab:
             memory_count=memory_count if memory_count is not None else -1,
             is_production_best=mark_production_best,
             notes=notes,
+            git_head_sha=_current_git_head_sha(),
         )
         (cp_dir / "checkpoint_meta.json").write_text(
             json.dumps(meta.__dict__, indent=2, default=str)
@@ -162,7 +178,11 @@ class StructuralLab:
         return cp_dir
 
     def restore_checkpoint(
-        self, checkpoint_path: Path | None = None, *, restore_prompts: bool = True
+        self,
+        checkpoint_path: Path | None = None,
+        *,
+        restore_prompts: bool = True,
+        allow_stale_git_files: bool = False,
     ) -> dict[str, Any]:
         """Restore routing intelligence from a checkpoint.
 
@@ -223,17 +243,46 @@ class StructuralLab:
                 shutil.copy2(src, dst)
                 restored.append(name)
 
+        # Git-tracked files (prompts/, classifier_config.yaml) must not be
+        # reverted from a checkpoint taken at a different git HEAD.
+        cp_sha = ""
+        meta_file = checkpoint_path / "checkpoint_meta.json"
+        if meta_file.exists():
+            try:
+                meta = json.loads(meta_file.read_text())
+                if isinstance(meta, dict):
+                    cp_sha = str(meta.get("git_head_sha") or "").strip()
+            except (OSError, ValueError):
+                pass
+        cur_sha = _current_git_head_sha()
+        stale_git_checkpoint = (
+            bool(cur_sha) and (not cp_sha or cp_sha != cur_sha) and not allow_stale_git_files
+        )
+        skipped_git_files: list[str] = []
+        if stale_git_checkpoint:
+            log.warning(
+                "Checkpoint %s git_head_sha=%s != current HEAD %s; "
+                "skipping restore of git-tracked prompts/ and classifier_config.yaml",
+                checkpoint_path.name, cp_sha or "<missing>", cur_sha,
+            )
+
         # Restore prompts
         prompts_cp = checkpoint_path / "prompts"
         if restore_prompts and prompts_cp.exists():
-            shutil.copytree(prompts_cp, PROMPTS_DIR, dirs_exist_ok=True)
-            restored.append("prompts/")
+            if stale_git_checkpoint:
+                skipped_git_files.append("prompts/:skipped_stale_git")
+            else:
+                shutil.copytree(prompts_cp, PROMPTS_DIR, dirs_exist_ok=True)
+                restored.append("prompts/")
 
         # Restore classifier config
         cc = checkpoint_path / "classifier_config.yaml"
         if cc.exists():
-            shutil.copy2(cc, CLASSIFIER_CONFIG)
-            restored.append("classifier_config.yaml")
+            if stale_git_checkpoint:
+                skipped_git_files.append("classifier_config.yaml:skipped_stale_git")
+            else:
+                shutil.copy2(cc, CLASSIFIER_CONFIG)
+                restored.append("classifier_config.yaml")
 
         # Restore or clear planner memory explicitly. Older checkpoints did not
         # carry these artifacts; clearing is safer than keeping post-checkpoint
@@ -271,7 +320,10 @@ class StructuralLab:
             restored.append(f"{STRATEGY_STORE_CHECKPOINT}/:cleared")
 
         log.info("Restored %d files from %s", len(restored), checkpoint_path.name)
-        return {"status": "ok", "restored": restored, "from": str(checkpoint_path)}
+        result: dict[str, Any] = {"status": "ok", "restored": restored, "from": str(checkpoint_path)}
+        if skipped_git_files:
+            result["skipped_git_files"] = skipped_git_files
+        return result
 
     def list_checkpoints(self) -> list[dict[str, Any]]:
         """List available checkpoints with metadata."""

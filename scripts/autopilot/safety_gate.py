@@ -2576,6 +2576,21 @@ def _add(leg: GateLeg, violations: list[str], warnings: list[str], categories: l
     categories.extend(leg.categories)
 
 
+def _speed_rebaseline_suite_advisory(leg: GateLeg, hold: bool) -> GateLeg:
+    if not hold or not leg.violations:
+        return leg
+    return GateLeg(
+        warnings=leg.warnings + tuple(
+            f"[speed_rebaseline_required: pre-relaunch per-suite baseline advisory] {violation}"
+            for violation in leg.violations
+        ),
+        categories=tuple(
+            "per_suite_rebaseline_required" if category == "per_suite_regression" else category
+            for category in leg.categories
+        ),
+    )
+
+
 def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
     """The SafetyGate verdict as a pure function of (candidate, explicit evidence).
 
@@ -2641,12 +2656,14 @@ def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
                 categories,
             )
         _add(
-            per_suite_regression_leg(
+            _speed_rebaseline_suite_advisory(per_suite_regression_leg(
                 result.per_suite_quality,
                 {} if hold else evidence.baseline_per_suite,
                 getattr(result, "per_suite_counts", None) or {},
                 evidence.baseline_per_suite_counts,
-            ),
+            ), not hold and evidence.speed_rebaseline_hold and (
+                baseline_q is None or quality >= baseline_q
+            )),
             violations,
             warnings,
             categories,
@@ -3474,7 +3491,7 @@ class SafetyGate:
             # 3. Per-suite regression (resolution-aware since 2026-06-06; N-aware binding).
             # Under the re-baseline hold the pre-boundary per-suite baselines are withheld.
             _add(
-                per_suite_regression_leg(
+                _speed_rebaseline_suite_advisory(per_suite_regression_leg(
                     result.per_suite_quality,
                     {}
                     if quality_rebaseline_hold
@@ -3482,7 +3499,9 @@ class SafetyGate:
                     getattr(result, "per_suite_counts", None) or {},
                     self.baseline.per_suite_counts_for_tier(result.tier),
                     observer=_constraint_observer,
-                ),
+                ), not quality_rebaseline_hold and self.speed_rebaseline_required and (
+                    baseline_q is None or result.quality >= baseline_q
+                )),
                 violations,
                 warnings,
                 categories,
