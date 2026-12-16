@@ -20,12 +20,14 @@ def clean_env(monkeypatch):
         "SYNTHESIS_BUDGET_TOKENS",
     ):
         monkeypatch.delenv(f"ORCHESTRATOR_DS41F_ARCHITECT_{suffix}", raising=False)
+    # Wave AS flipped the default to thinking=on; these tests pin the opt-out path.
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
 
 
 @pytest.mark.parametrize("value", [None, "medium", "junk", "none", 0, 101, True, 2.5])
 def test_invalid_effort_uses_integer_default(value):
-    assert rtb.DS41F_DEFAULT_EFFORT == 20
-    assert rtb.ds41f_reasoning_effort(value) == 20
+    assert rtb.DS41F_DEFAULT_EFFORT == 35
+    assert rtb.ds41f_reasoning_effort(value) == 35
 
 
 @pytest.mark.parametrize("value", ["low", "high", "max", 1, 20, 100])
@@ -40,7 +42,7 @@ def test_registry_integer_effort():
     assert kwargs["reasoning_effort"] == 20
 
 
-@pytest.mark.parametrize("setting,expected", [("34", 34), ("0", 1), ("101", 100), ("junk", 20)])
+@pytest.mark.parametrize("setting,expected", [("34", 34), ("0", 1), ("101", 100), ("junk", 35)])
 def test_effort_env_override(monkeypatch, setting, expected):
     monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_EFFORT", setting)
     assert rtb.ds41f_reasoning_effort("medium") == expected
@@ -48,16 +50,17 @@ def test_effort_env_override(monkeypatch, setting, expected):
     assert _architect_thinking_controls("architect_general", 2048)["reasoning_effort"] == expected
 
 
-@pytest.mark.parametrize("synthesis,effort,cap", [(False, 20, 640), (True, 25, 768)])
+@pytest.mark.parametrize("synthesis,effort,cap", [(False, 35, 1536), (True, 25, 1024)])
 @pytest.mark.parametrize("max_tokens", [512, 1024, 1280, 1536, 4096])
 def test_phase_budget_headroom(synthesis, effort, cap, max_tokens):
     controls = _architect_thinking_controls("architect_general", max_tokens, synthesis=synthesis)
     assert controls == {
         "enable_thinking": False,
         "reasoning_effort": effort,
-        "reasoning_budget_tokens": min(cap, max(256, max_tokens // 2)),
+        "reasoning_budget_tokens": min(
+            cap, max(256, max_tokens - 1024) if max_tokens >= 2048 else max(256, max_tokens // 2)
+        ),
     }
-    assert controls["reasoning_budget_tokens"] <= max_tokens // 2
 
 
 @pytest.mark.parametrize("synthesis,prefix", [(False, "INVESTIGATION"), (True, "SYNTHESIS")])
@@ -88,7 +91,7 @@ def primitives(monkeypatch):
     return prim
 
 
-@pytest.mark.parametrize("synthesis,effort", [(False, 20), (True, 25)])
+@pytest.mark.parametrize("synthesis,effort", [(False, 35), (True, 25)])
 def test_decision_controls_reach_call(primitives, synthesis, effort):
     seen = []
 
@@ -142,10 +145,10 @@ def test_delegation_selects_synthesis_controls(primitives, monkeypatch, forced):
         max_loops=0 if forced else 2,
     )
     assert "42" in answer
-    assert [controls["reasoning_effort"] for controls in seen] == [20, 25]
+    assert [controls["reasoning_effort"] for controls in seen] == [35, 25]
     assert all(controls["enable_thinking"] is False for controls in seen)
-    assert seen[0]["reasoning_budget_tokens"] <= 640
-    assert seen[1]["reasoning_budget_tokens"] <= 768
+    assert seen[0]["reasoning_budget_tokens"] <= 1536
+    assert seen[1]["reasoning_budget_tokens"] <= 1024
     assert rtb.current_thinking_controls() == {}
 
 

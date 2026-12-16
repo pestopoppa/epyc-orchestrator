@@ -86,6 +86,19 @@ from .chat_delegation_reports import (
 log = logging.getLogger(__name__)
 
 
+def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
+    """Wave AS: n_tok floor when DS41F thinking is on (budget + >=1024 answer headroom)."""
+    from src.api.routes import chat_delegation_config as _cfg
+
+    budget = _cfg._env_int(
+        "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS"
+        if synthesis
+        else "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS",
+        _cfg.DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else _cfg.DS41F_INVESTIGATION_BUDGET_TOKENS,
+    )
+    return max(2560 if synthesis else 3584, budget + 1024)
+
+
 def _truncated_proof_handoff_enabled() -> bool:
     return os.environ.get("ORCHESTRATOR_ARCHITECT_TRUNCATED_HANDOFF", "1").strip().lower() not in (
         "0",
@@ -173,7 +186,7 @@ def _run_architect_decision(
             return None, _aturn, arch_repl._tool_invocations, "timeout"
         n_tok = max(
             (
-                3072
+                _ds41f_think_tokens(architect_role, synthesis)
                 if _architect_thinking_controls(architect_role, 3072, synthesis=synthesis).get(
                     "enable_thinking"
                 )
@@ -1927,7 +1940,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
             if architect_role in DS41F_ROLES:
                 n_tokens = max(
-                    3072
+                    _ds41f_think_tokens(architect_role, True)
                     if _architect_thinking_controls(architect_role, 3072, synthesis=True).get(
                         "enable_thinking"
                     )

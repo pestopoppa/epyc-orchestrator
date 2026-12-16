@@ -15,7 +15,8 @@ from src.backends.repl_thinking_budget import current_thinking_controls, thinkin
 
 @pytest.fixture(autouse=True)
 def defaults(monkeypatch):
-    monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", raising=False)
+    # Wave AS flipped the default to thinking=on; Wave AA tests pin the opt-out path.
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", "128")
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_COMPUTE_N_TOKENS", "128")
 
@@ -32,13 +33,14 @@ def runtime(monkeypatch):
     return primitives, repl
 
 
-@pytest.mark.parametrize("thinking,floor", [(False, 1536), (True, 3072)])
-@pytest.mark.parametrize("synthesis,effort,budget", [(False, 20, 640), (True, 25, 768)])
+@pytest.mark.parametrize("thinking,floor", [(False, 1536), (True, None)])
+@pytest.mark.parametrize("synthesis,effort,budget", [(False, 35, 1536), (True, 25, 1024)])
 def test_phase_controls_and_floors(
     runtime, monkeypatch, thinking, floor, synthesis, effort, budget
 ):
     primitives, _ = runtime
     if thinking:
+        floor = 2560 if synthesis else 3584
         monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "1")
     seen = []
 
@@ -52,7 +54,10 @@ def test_phase_controls_and_floors(
     )
     assert result == ("D|588", 1, 0, None)
     expected_floor = 1024 if (synthesis and not thinking) else floor
-    expected_budget = min(budget, max(256, expected_floor // 2))
+    expected_budget = min(
+        budget,
+        max(256, expected_floor - 1024) if expected_floor >= 2048 else max(256, expected_floor // 2),
+    )
     assert seen == [
         (
             {

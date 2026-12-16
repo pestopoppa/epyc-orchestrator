@@ -432,7 +432,7 @@ _THINKING_CONTROLS: ContextVar[dict[str, Any] | None] = ContextVar(
 # other values are rejected by the template.
 DS41F_ROLES = frozenset({"architect_general"})
 DS41F_VALID_EFFORTS = frozenset({"low", "high", "max"})
-DS41F_DEFAULT_EFFORT = 20
+DS41F_DEFAULT_EFFORT = 35
 
 
 @contextmanager

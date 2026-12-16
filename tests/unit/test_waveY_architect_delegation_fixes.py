@@ -40,6 +40,7 @@ def test_long_symbolic_answer_is_accepted():
 
 
 def test_decision_floor_and_coding_cap(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")  # Wave AS opt-out path
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", "128")
     monkeypatch.delenv("ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_CODE", raising=False)
     primitives = MagicMock()

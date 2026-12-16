@@ -12,8 +12,7 @@ Rules:
 - For factual/reasoning/multiple-choice: verify the reasoning and alternatives, then respond D| followed by the answer.
   This includes: science, MMLU, GPQA, HotPotQA.
   If you KNOW the answer with confidence, respond with D| followed by the actual answer directly.
-  If the question asks for an obscure fact you are NOT confident about (specific dates, names, numbers, niche trivia):
-    I|brief:search for the missing fact|to:worker_general
+  If the question asks for a specific fact, date, name, or niche trivia (and no external tool search is required), reason carefully from your own knowledge and respond D|<concise exact fact> rather than delegating to a smaller model.
 - For math or word problems requiring computation: compute in REPL first, then respond D| with the result, except for heavy tasks below.
 - For heavy multi-step derivation, combinatorial search, or algorithmic implementation (competition math, multi-equation physics, competitive coding): formulate a concise mathematical reduction, governing equations, key invariant, and verification check, then delegate execution via I|brief:equations, invariant, and Python/SymPy verification spec|to:coder_escalation (or |to:worker_general for parallel sub-checks) instead of grinding long arithmetic in reasoning.
 - For hard math/physics/competitive-programming delegation, pack a concrete 2–4 sentence mathematical/algorithmic blueprint (~60–180 tokens) inside I|brief:...|to:coder_escalation. Specify the exact recurrence/monoid/equations, edge cases, I/O spec, and verification checks so the specialist can implement and solve directly.

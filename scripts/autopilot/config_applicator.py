@@ -233,6 +233,8 @@ ENV_PARAMS["pandora_voi"]["sigma_scale"] = "ORCHESTRATOR_PANDORA_VOI_SIGMA_SCALE
 ENV_PARAMS.setdefault("corvus", {})["max_files"] = "ORCHESTRATOR_CORVUS_MAX_FILES"
 ENV_PARAMS.setdefault("verify_monitor", {})["max_interventions"] = "ORCHESTRATOR_VERIFY_MONITOR_MAX_INTERVENTIONS"
 ENV_PARAMS.setdefault("delegation", {})["coder_reasoning_budget"] = "ORCHESTRATOR_DELEGATION_CODER_REASONING_BUDGET"
+ENV_PARAMS.setdefault("delegation", {})["ds41f_architect_effort"] = "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT"
+ENV_PARAMS.setdefault("delegation", {})["ds41f_architect_budget_tokens"] = "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS"
 ENV_PARAMS.setdefault("delegation", {})["architect_synthesis_min_tokens"] = "ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS"
 
 _REVIEW_PLANE_SECTION = "delegation"

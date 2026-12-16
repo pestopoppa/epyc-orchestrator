@@ -82,7 +82,7 @@ def _valid_direct_answer(answer: object) -> bool:
         isinstance(answer, str)
         and bool(answer.strip())
         and answer.strip().lower() not in _DIRECT_PLACEHOLDERS
-        and (answer.strip() in tuple("ABCDEFGH") or answer.strip().lower() not in _PROSE_STOPWORDS)
+        and (answer.strip() in tuple("ABCDEFGHIJ") or answer.strip().lower() not in _PROSE_STOPWORDS)
     )
 
 
@@ -150,8 +150,8 @@ def _extract_toon_decision(text: str) -> str | None:
         if "```" in rest:
             return "D|" + rest
 
-    # 1. MCQ: D|X where X is A-D, followed by non-alpha or end
-    mcq = re.search(r"D\|([A-D])(?=[^a-zA-Z]|$)", text)
+    # 1. MCQ: D|X where X is A-J, followed by non-alpha/non-pipe or EOL (never D|I|brief:...)
+    mcq = re.search(r"D\|([A-J])(?=[^a-zA-Z|]|$)", text)
     if mcq:
         return "D|" + mcq.group(1)
 
@@ -264,7 +264,7 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
         if len(raw_answer) > 50 and "```" not in raw_answer:
             # Try MCQ letter on the same line as D|
             first_line = raw_answer.split("\n", 1)[0].strip()
-            mcq_match = re.match(r"^([A-D])(?:[^a-zA-Z]|$)", first_line)
+            mcq_match = re.match(r"^([A-J])(?:\s*[).\]:\-]|\s*$)", first_line)
             if mcq_match:
                 raw_answer = mcq_match.group(1)
             else:
@@ -274,26 +274,30 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                 #   "answer is A", "answer would be A", "answer should be A"
                 #   "option A seems", "option A with"
                 rescue = re.search(
-                    r"(?:the\s+)?(?:correct\s+)?answer\s*(?:is|would\s+be|should\s+be|:)\s*([A-D])(?=[^a-zA-Z]|$)",
+                    r"(?i:(?:the\s+)?(?:correct\s+)?answer\s*(?:is|would\s+be|should\s+be|:)\s*\(?)(?-i:([A-J]))(?=[^a-zA-Z]|$)",
                     raw_answer,
-                    re.IGNORECASE,
                 )
                 if not rescue:
                     rescue = re.search(
-                        r"\boption\s+([A-D])(?:\s+(?:seems|with|is|looks)\b|[^a-zA-Z]|$)",
+                        r"(?i:\boption\s+\(?)(?-i:([A-J]))(?:\)?(?:\s+(?:seems|with|is|looks)\b|[^a-zA-Z]|$))",
                         raw_answer,
-                        re.IGNORECASE,
                     )
                 if not rescue:
                     # Last resort: find the last D|X (MCQ) in the reasoning.
                     # Handles models that emit empty D| first, then reason,
                     # then conclude with D|B at the end.
-                    last_toon = list(re.finditer(r"D\|([A-D])(?=[^a-zA-Z]|$)", raw_answer))
+                    last_toon = list(re.finditer(r"D\|([A-J])(?=[^a-zA-Z|]|$)", raw_answer))
                     if last_toon:
                         rescue = last_toon[-1]
                 if rescue:
                     raw_answer = rescue.group(1).upper()
-                elif strict and not re.search(r"[=\\]|[∑∫√]", raw_answer):
+                elif (extracted := _extract_boxed_or_final_answer(raw_answer)):
+                    raw_answer = extracted
+                elif strict and not (
+                    re.search(r"[=\\]|[∑∫√]", raw_answer)
+                    and len(raw_answer) <= 240
+                    and raw_answer.count("\n") <= 3
+                ):
                     # TD-21.4: no MCQ rescue found and the "answer" is long
                     # enough to plausibly be un-rescued reasoning/prose, not
                     # a genuine short answer -- let the caller repair it

@@ -271,6 +271,7 @@ def test_approval_placeholder_forces_verified_synthesis(primitives, specialist, 
 
 @pytest.mark.parametrize("setting", ["128", "2048"])
 def test_decision_override_preserves_thinking_headroom(primitives, repl, monkeypatch, setting):
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")  # Wave AS opt-out path
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", setting)
     primitives.llm_call.return_value = "D|42"
     assert decide(primitives)[0] == "D|42"

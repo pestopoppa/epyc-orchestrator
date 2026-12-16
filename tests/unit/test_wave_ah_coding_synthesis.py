@@ -199,7 +199,7 @@ def test_synthesis_mini_repl_turn_cap(runtime, role, synthesis):
 @pytest.mark.parametrize("synthesis, floor", [(False, 1536), (True, 1024)])
 def test_non_thinking_architect_floor(runtime, monkeypatch, synthesis, floor):
     prim, _ = runtime
-    monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
     monkeypatch.setenv("ORCHESTRATOR_DELEGATION_ARCHITECT_DECISION_N_TOKENS", "128")
     prim.llm_call.return_value = "D|42"
     delegation._run_architect_decision(
