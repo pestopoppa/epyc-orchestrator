@@ -44,6 +44,8 @@ _REPL_KEYWORDS = (
     "algorithm", "data structure", "fix the bug", "compile",
     "step by step", "step-by-step", "multi-step", "research",
     "analyze", "investigate", "explore", "search for",
+    "web search", "search the web", "search online", "look up online",
+    "browse the web", "fix the bugs", "bug fixing",
     "read the file", "run the", "execute", "calculate",
     "```",  # code blocks in prompt
 )
@@ -51,6 +53,10 @@ _REPL_KEYWORDS = (
 # Keywords that strongly indicate tool use is required (not just REPL mode).
 # Used for forced tool use: if matched, model must invoke a tool on first turn.
 _TOOL_REQUIRED_KEYWORDS = {
+    "web search": "web_search",
+    "search the web": "web_search",
+    "search online": "web_search",
+    "look up online": "web_search",
     "search for": "grep",
     "find in": "grep",
     "grep": "grep",
@@ -180,6 +186,8 @@ def _requires_symbolic_repl(prompt: str, context: str | None = None) -> bool:
     text = f"{context}\n{prompt}" if context else (prompt or "")
     if not _STATE_OUTPUT_RE.search(text):
         return False
+    if len(re.findall(r"\b(?:problem\s+node_\d+|subproblem\s+\d+|node_\d+:)", text, re.IGNORECASE)) >= 3:
+        return True
     uci = len(_UCI_MOVE_RE.findall(text))
     if uci >= _SYMBOLIC_MIN_STEPS:
         return True
@@ -214,13 +222,16 @@ def _select_mode(
     Returns:
         One of "direct" or "repl".
     """
-    # Heuristic short-circuit for obviously simple questions
+    # Heuristic short-circuit for obviously simple questions (never triggers on _REPL_KEYWORDS)
     if _should_use_direct(prompt, context):
         log.debug("Heuristic: direct mode for simple question")
         return "direct"
 
-    # Symbolic state-simulation needs REPL; MemRL must not demote it to direct.
+    # Symbolic state-simulation & explicit tool-requiring requests need REPL; MemRL must not demote them.
     if _requires_symbolic_repl(prompt, context):
+        return "repl"
+
+    if detect_tool_requirement(prompt)[0]:
         return "repl"
 
     # Try MemRL-based mode selection if available

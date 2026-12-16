@@ -30,6 +30,35 @@ from typing import Any
 from src.roles import Role
 
 
+def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
+    """Identify short, unaided requests for particularly specific facts."""
+    if len((context or "").strip()) >= 200 or len(prompt) > 1000 or "```" in prompt:
+        return False
+    if len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", prompt)) >= 2:
+        return False
+    if re.search(
+        r"\b(?:web search|search the web|search online|look up online|read the file|"
+        r"run the|grep|calculate|compute)\b|\bTOOL\(",
+        prompt,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:ASC\s+Topic|U\.S\.\s+GAAP|IFRS|SEC\s+filers|CFR|"
+            r"IRC\s+Section|ISO\s+\d+|RFC\s+\d+|statute|subsection|clause|regulation)\b"
+            r"|\bexact\s+(?:effective\s+)?date\b"
+            r"|\bwho\s+(?:won|received|was\s+awarded|authored|composed|discovered|"
+            r"invented|founded|directed)\b.*\b(?:1[5-9]\d{2}|20[0-2]\d)\b"
+            r"|\b(?:award|prize|medal|fellowship)\s+in\s+(?:1[89]\d{2}|20[0-2]\d)\b"
+            r"|\bif\s+you\s+do\s+not\s+know\s+the\s+answer\b"
+            r"|\bsay\s+[\"']i\s+don't\s+know[\"']",
+            prompt,
+            re.IGNORECASE | re.DOTALL,
+        )
+    )
+
+
 @dataclass
 class FactualRiskResult:
     """Result from factual-risk assessment.

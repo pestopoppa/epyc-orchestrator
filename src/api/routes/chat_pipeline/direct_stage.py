@@ -70,6 +70,16 @@ _OPEN_ENDED_RE = re.compile(
     r"\b(?:summari[sz]e|essay|explain|prove|proof|discuss|describe|write|implement)\b",
     re.IGNORECASE,
 )
+_DEBUG_TASK_RE = re.compile(
+    r"\b(?:bug\s+fixing|find\s+and\s+fix\s+the\s+bug|fix\s+(?:only\s+)?the\s+bug"
+    r"|provide\s+the\s+corrected\s+code|debug\s+the\s+following)\b",
+    re.IGNORECASE,
+)
+_MULTI_Q_HINT = (
+    "Answer ONLY the final question at the end of the prompt. Output ONLY the exact "
+    "requested choice letter(s) on the final line, with no markdown table, bolding, "
+    "or prose wrapper."
+)
 _CONCISE_HINT = (
     "Output ONLY the exact requested value or choice letter on the final line, "
     "with no markdown bolding or prose wrapper."
@@ -94,9 +104,14 @@ def _concise_lookup_hint(prompt: str) -> str:
             pass
     tail = prompt[-1200:]
     code_span = prompt if len(prompt) <= 2000 else tail
-    if _CODE_TASK_RE.search(code_span):
+    if _DEBUG_TASK_RE.search(code_span) or _CODE_TASK_RE.search(code_span):
         return ""
     if _MCQ_RE.search(tail) and len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", tail)) >= 2:
+        if (
+            len(prompt) > 4000
+            and len(re.findall(r"(?:^|\n)\s*Question\s+\d+\b", prompt, re.IGNORECASE)) >= 2
+        ):
+            return _MULTI_Q_HINT
         return _CONCISE_HINT
     m = _EXACT_LOOKUP_RE.search(tail)
     if m and not _OPEN_ENDED_RE.search(tail[m.start() :]):
@@ -179,10 +194,13 @@ def _execute_direct_with_budget(
     mcq_tokens = _MCQ_MAX_TOKENS
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
     is_ds41f = str(initial_role) in DS41F_ROLES
+    is_debug_task = bool(_DEBUG_TASK_RE.search(request.prompt))
 
     if is_mcq:
         default_tokens = mcq_tokens
     elif is_code_task:
+        default_tokens = _CODE_MAX_TOKENS
+    elif is_debug_task:
         default_tokens = _CODE_MAX_TOKENS
     else:
         try:
@@ -191,13 +209,15 @@ def _execute_direct_with_budget(
             default_tokens = max(512, int(get_config().chat.direct_default_max_tokens))
         except (ImportError, AttributeError, TypeError, ValueError):
             default_tokens = 4096
+    if is_debug_task and not is_mcq:
+        default_tokens = max(default_tokens, _CODE_MAX_TOKENS)
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
         default_tokens = max(default_tokens, 2048 if is_mcq else 4096)
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
-    if is_code_task and not is_mcq and not _NON_PYTHON_LANG_RE.search(request.prompt):
+    if is_code_task and not is_debug_task and not is_mcq and not _NON_PYTHON_LANG_RE.search(request.prompt):
         direct_prompt = (
             "Respond with ONLY valid Python code. No explanations, no markdown formatting. "
             "Start directly with imports or function definitions.\n\n" + direct_prompt
@@ -235,7 +255,7 @@ def _execute_direct_with_budget(
 
     # Merge default stop sequences with any request-level overrides
     # (e.g. benchmark seeding passes "</answer>" to halt after answer tags).
-    stop_seqs = ["\n\n\n", QWEN_STOP, "</answer>"]
+    stop_seqs = [QWEN_STOP, "</answer>"]
     if request.stop_sequences:
         stop_seqs = list(dict.fromkeys(stop_seqs + request.stop_sequences))
     if is_ds41f:

@@ -573,7 +573,7 @@ async def _try_cheap_first(
         return None
     if (
         cfg.try_cheap_first_phase == "A"
-        and routing.routing_strategy == "decision_model_pre_routing"
+        and str(routing.routing_strategy or "").startswith("decision_model_pre_routing")
         and normalized_initial_role not in {None, Role.FRONTDOOR}
     ):
         _log_cheap_first_counter(

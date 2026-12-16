@@ -15,10 +15,10 @@ from src.env_parsing import env_int as _env_int
 from src.roles import Role
 from src.registry.stack_priors import live_stack_role_records
 
-DS41F_INVESTIGATION_EFFORT = 35
-DS41F_SYNTHESIS_EFFORT = 25
-DS41F_INVESTIGATION_BUDGET_TOKENS = 1536
-DS41F_SYNTHESIS_BUDGET_TOKENS = 1024
+DS41F_INVESTIGATION_EFFORT = 20
+DS41F_SYNTHESIS_EFFORT = 20
+DS41F_INVESTIGATION_BUDGET_TOKENS = 1024
+DS41F_SYNTHESIS_BUDGET_TOKENS = 768
 
 
 def _architect_thinking_controls(
@@ -52,7 +52,7 @@ def _architect_thinking_controls(
         "reasoning_effort": max(1, min(100, _env_int(effort_env, effort_default))),
         "reasoning_budget_tokens": min(
             max(256, _env_int(budget_env, budget_default)),
-            max(256, max_tokens - 1024) if max_tokens >= 2048 else max(256, max_tokens // 2),
+            max(256, max_tokens - 768) if max_tokens >= 1536 else max(256, max_tokens // 2),
         ),
     }
     controls.update(current_thinking_controls())

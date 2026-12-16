@@ -12,6 +12,8 @@ DECISION_MODEL_STRATEGIES = frozenset(
         "tier2_first_consultation_cascade",
         "deterministic",
         "decision_model_pre_routing",
+        "decision_model_pre_routing:debug_specialist",
+        "decision_model_pre_routing:closed_book_factual",
     }
 )
 

@@ -147,6 +147,7 @@ def test_web_search_fails_when_all_backends_return_no_relevant_results(monkeypat
         ],
     )
     monkeypatch.setattr(search_mod, "_search_duckduckgo", lambda query, max_results=5: [])
+    monkeypatch.setattr(search_mod, "_search_wikipedia_api", lambda query, max_results=5: [])
 
     result = search_mod.web_search(
         "current Python 3.13.5 release notes JSON decoder strict control characters",
@@ -154,7 +155,7 @@ def test_web_search_fails_when_all_backends_return_no_relevant_results(monkeypat
     )
 
     assert result["success"] is False
-    assert result["backend"] == "duckduckgo"
+    assert result["backend"] in ("duckduckgo", "wikipedia_api")
     assert result["result_count"] == 0
     assert "No relevant search results" in result["error"]
 
@@ -174,13 +175,15 @@ def test_web_search_fails_when_fallback_results_are_low_relevance(monkeypatch):
         ],
     )
 
+    monkeypatch.setattr(search_mod, "_search_wikipedia_api", lambda query, max_results=5: [])
+
     result = search_mod.web_search(
         "current Python 3.13.5 release notes JSON decoder strict control characters",
         max_results=5,
     )
 
     assert result["success"] is False
-    assert result["backend"] == "duckduckgo"
+    assert result["backend"] in ("duckduckgo", "wikipedia_api")
     assert result["result_count"] == 0
     assert "No relevant search results" in result["error"]
 

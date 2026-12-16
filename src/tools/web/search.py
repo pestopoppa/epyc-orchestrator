@@ -10,12 +10,13 @@ Provides web search functionality with:
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
 import re
 from typing import Any
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote, quote_plus, urlencode
 
 import threading
 import time
@@ -232,6 +233,47 @@ def _search_searxng(
     return results
 
 
+def _search_wikipedia_api(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Search Wikipedia's public API, enriching the first two hits if possible."""
+    endpoint = "https://en.wikipedia.org/w/api.php"
+
+    def fetch(params: dict[str, Any], timeout: int) -> dict[str, Any]:
+        request = urllib.request.Request(
+            f"{endpoint}?{urlencode(params)}", headers={"User-Agent": "epyc-orchestrator/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    data = fetch({"action": "query", "list": "search", "srsearch": query,
+                  "format": "json", "srlimit": max_results}, 8)
+    hits = data.get("query", {}).get("search", [])[:max_results]
+    results = []
+    for hit in hits:
+        title = hit.get("title", "")
+        if not title:
+            continue
+        snippet = html.unescape(re.sub(r"<[^>]+>", "", hit.get("snippet", ""))).strip()
+        url = f"https://en.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+        results.append({"title": title, "url": url, "snippet": snippet})
+
+    pageids = [str(hit["pageid"]) for hit in hits[:2] if hit.get("pageid") and hit.get("title")]
+    if pageids:
+        try:
+            data = fetch({"action": "query", "prop": "extracts", "exintro": 1,
+                          "explaintext": 1, "exchars": 700, "pageids": "|".join(pageids),
+                          "format": "json"}, 6)
+            pages = data.get("query", {}).get("pages", {})
+            intros = {page.get("title"): page.get("extract", "").strip()
+                      for page in pages.values()}
+            for result in results[:2]:
+                intro = intros.get(result["title"], "")
+                if len(intro) > len(result["snippet"]):
+                    result["snippet"] = intro
+        except Exception as exc:
+            logger.debug("Wikipedia extract enrichment failed: %s", exc)
+    return results
+
+
 def _query_terms(query: str) -> set[str]:
     """Return non-trivial query terms for coarse search-result sanity checks."""
     terms: set[str] = set()
@@ -359,21 +401,23 @@ def web_search(
         timeout_seconds=20,
     )
 
-    if not result.success:
-        return {
-            "success": False,
-            "error": result.error,
-            "query": query,
-        }
+    fallback_results = (result.data or []) if result.success else []
+    if not fallback_results or not _results_pass_relevance_guard(search_query, fallback_results):
+        result = safe_execute(
+            _search_wikipedia_api, search_query, max_results=max_results, timeout_seconds=16,
+        )
+        fallback_results = (result.data or []) if result.success else []
+        backend = "wikipedia_api"
+    else:
+        backend = "duckduckgo"
 
-    fallback_results = result.data or []
     if not fallback_results or not _results_pass_relevance_guard(search_query, fallback_results):
         return {
             "success": False,
             "error": "No relevant search results from configured search backends",
             "query": query,
             "result_count": 0,
-            "backend": "duckduckgo",
+            "backend": backend,
             "elapsed_ms": result.elapsed_ms,
         }
 
@@ -383,7 +427,7 @@ def web_search(
         "query": query,
         "result_count": len(fallback_results),
         "elapsed_ms": result.elapsed_ms,
-        "backend": "duckduckgo",
+        "backend": backend,
     }
 
 

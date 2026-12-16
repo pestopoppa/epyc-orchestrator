@@ -34,13 +34,13 @@ def runtime(monkeypatch):
 
 
 @pytest.mark.parametrize("thinking,floor", [(False, 1536), (True, None)])
-@pytest.mark.parametrize("synthesis,effort,budget", [(False, 35, 1536), (True, 25, 1024)])
+@pytest.mark.parametrize("synthesis,effort,budget", [(False, 20, 1024), (True, 20, 768)])
 def test_phase_controls_and_floors(
     runtime, monkeypatch, thinking, floor, synthesis, effort, budget
 ):
     primitives, _ = runtime
     if thinking:
-        floor = 2560 if synthesis else 3584
+        floor = 1536 if synthesis else 2048
         monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "1")
     seen = []
 
@@ -56,7 +56,7 @@ def test_phase_controls_and_floors(
     expected_floor = 1024 if (synthesis and not thinking) else floor
     expected_budget = min(
         budget,
-        max(256, expected_floor - 1024) if expected_floor >= 2048 else max(256, expected_floor // 2),
+        max(256, expected_floor - 768) if expected_floor >= 1536 else max(256, expected_floor // 2),
     )
     assert seen == [
         (

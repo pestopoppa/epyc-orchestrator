@@ -590,6 +590,32 @@ def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
     return chosen
 
 
+def _promote_frontdoor_specialist_route(
+    prompt: str, context: str, live_roles: set[str] | frozenset[str]
+) -> tuple[str, str] | None:
+    """Promote narrowly identified tasks only to available specialists."""
+    if os.environ.get("ORCHESTRATOR_WAVE_AT_SPECIALIST_PROMOTION", "1") == "0":
+        return None
+    if (
+        "coder_escalation" in live_roles
+        and "```" in prompt
+        and re.search(
+            r"\b(?:bug\s+fixing|find\s+and\s+fix\s+the\s+bug|fix\s+(?:only\s+)?the\s+bug|"
+            r"debug\s+the\s+following|fix\s+the\s+error\s+in\s+the\s+(?:code|function|program)|"
+            r"provide\s+the\s+corrected\s+code)\b",
+            prompt,
+            re.IGNORECASE,
+        )
+    ):
+        return "coder_escalation", "decision_model_pre_routing:debug_specialist"
+    if "architect_general" in live_roles:
+        from src.classifiers.factual_risk import is_closed_book_niche_factual
+
+        if is_closed_book_niche_factual(prompt, context):
+            return "architect_general", "decision_model_pre_routing:closed_book_factual"
+    return None
+
+
 def select_initial_route(
     request: ChatRequest,
     state,
@@ -719,9 +745,23 @@ def select_initial_route(
         if decision_model_telemetry is not None:
             decision_model_telemetry.update(gate_meta)
         if gate_meta["decision_model_used"]:
+            target_role = gate_meta["decision_model_gate"]["role"]
+            routing_strategy = "decision_model_pre_routing"
+            if target_role == "frontdoor":
+                try:
+                    from src.registry.stack_priors import live_stack_role_ids
+
+                    live_roles = set(live_stack_role_ids())
+                except Exception:
+                    live_roles = set()
+                promotion = _promote_frontdoor_specialist_route(
+                    request.prompt, request.context or "", live_roles
+                )
+                if promotion:
+                    target_role, routing_strategy = promotion
             return (
-                [gate_meta["decision_model_gate"]["role"]],
-                "decision_model_pre_routing",
+                [target_role],
+                routing_strategy,
                 skill_context,
                 skill_ids,
             )

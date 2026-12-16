@@ -87,7 +87,7 @@ log = logging.getLogger(__name__)
 
 
 def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
-    """Wave AS: n_tok floor when DS41F thinking is on (budget + >=1024 answer headroom)."""
+    """Wave AT: bounded n_tok floor when DS41F thinking is on (fits 180s queue timeout)."""
     from src.api.routes import chat_delegation_config as _cfg
 
     budget = _cfg._env_int(
@@ -96,7 +96,9 @@ def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
         else "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS",
         _cfg.DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else _cfg.DS41F_INVESTIGATION_BUDGET_TOKENS,
     )
-    return max(2560 if synthesis else 3584, budget + 1024)
+    if synthesis:
+        return max(1536, budget + 512)
+    return max(2048, budget + 768)
 
 
 def _truncated_proof_handoff_enabled() -> bool:
@@ -208,7 +210,23 @@ def _run_architect_decision(
         # kill generation and keep whatever answer appeared between them.
         _think_reentry_re = re.compile(r"</think>.*<think>", re.DOTALL)
 
+        _think_controls = _architect_thinking_controls(architect_role, n_tok, synthesis=synthesis)
+        ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
+            _think_controls.get("enable_thinking")
+        )
+        max_unclosed_think_chars = _env_int(
+            "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS",
+            max(2400, int(_think_controls.get("reasoning_budget_tokens") or 1024) * 5),
+        )
+
         def _architect_early_stop(text: str) -> bool:
+            if (
+                ds41f_thinking_on
+                and max_unclosed_think_chars > 0
+                and "</think>" not in text
+                and len(text) >= max_unclosed_think_chars
+            ):
+                return True
             if _toon_re.search(_strip_think(text)):
                 return True
             if _think_reentry_re.search(text):

@@ -225,5 +225,5 @@ def test_other_direct_roles_keep_mcq_cap_and_stops(routing, state, monkeypatch):
     )
     assert response.answer == "42"
     assert generate.call_args.kwargs["n_tokens"] == 2048
-    assert "\n\n\n" in generate.call_args.kwargs["stop_sequences"]
+    assert "\n\n\n" not in generate.call_args.kwargs["stop_sequences"]
     assert rtb.current_thinking_controls() == {}

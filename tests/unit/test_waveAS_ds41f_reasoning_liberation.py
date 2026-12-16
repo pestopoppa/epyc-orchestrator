@@ -53,17 +53,17 @@ def test_default_controls(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     c = cfg._architect_thinking_controls("architect_general", 3584)
     assert c["enable_thinking"] is True
-    assert c["reasoning_effort"] == 35
-    assert c["reasoning_budget_tokens"] == 1536
+    assert c["reasoning_effort"] == 20
+    assert c["reasoning_budget_tokens"] == 1024
     from src.api.routes.chat_delegation import _ds41f_think_tokens
     from src.backends.repl_thinking_budget import DS41F_DEFAULT_EFFORT
 
-    assert _ds41f_think_tokens("architect_general", False) >= 3584
-    assert _ds41f_think_tokens("architect_general", True) >= 2560
+    assert _ds41f_think_tokens("architect_general", False) >= 2048
+    assert _ds41f_think_tokens("architect_general", True) >= 1536
     assert DS41F_DEFAULT_EFFORT == cfg.DS41F_INVESTIGATION_EFFORT
     monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
     c = cfg._architect_thinking_controls("architect_general", 3584)
-    assert c["enable_thinking"] is False and c["reasoning_budget_tokens"] == 1536
+    assert c["enable_thinking"] is False and c["reasoning_budget_tokens"] == 1024
 
 
 def test_headroom_leaves_1024():
