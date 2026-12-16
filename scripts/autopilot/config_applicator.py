@@ -55,6 +55,7 @@ DEFAULT_MODEL_REGISTRY_PATH = ORCH_ROOT / "orchestration" / "model_registry.yaml
 # Parameters that can be hot-swapped via POST /config (feature flags)
 HOT_SWAP_FEATURES = {
     "corvus_file_registry", "interwhen_verify_monitor", "pandora_voi_routing",
+    "repl_symbolic_guard", "direct_concise_lookup",
     # autopilot_bsv2_accept_gate / autopilot_bsv2_accept_rigor are deliberately ABSENT: pinned observe-only
     # (AP-BSV2-RIGOR-PIN, species/structural_lab.py PINNED_OBSERVE_ONLY_FLAGS); the operator sets them at a window boundary.
     "memrl", "tools", "scripts", "streaming", "openai_compat", "repl",
@@ -227,6 +228,7 @@ ENV_PARAMS["delegation"] = {
 
 # Wave AI-1 env-backed tuning surfaces.
 ENV_PARAMS.setdefault("pandora_voi", {})["cost_g"] = "ORCHESTRATOR_PANDORA_VOI_COST_G"
+ENV_PARAMS["pandora_voi"]["sigma_scale"] = "ORCHESTRATOR_PANDORA_VOI_SIGMA_SCALE"
 ENV_PARAMS.setdefault("corvus", {})["max_files"] = "ORCHESTRATOR_CORVUS_MAX_FILES"
 ENV_PARAMS.setdefault("verify_monitor", {})["max_interventions"] = "ORCHESTRATOR_VERIFY_MONITOR_MAX_INTERVENTIONS"
 ENV_PARAMS.setdefault("delegation", {})["coder_reasoning_budget"] = "ORCHESTRATOR_DELEGATION_CODER_REASONING_BUDGET"
@@ -925,6 +927,7 @@ def normalize_knob_params(params: dict[str, Any]) -> dict[str, Any]:
 
 WAVE_AI_KNOB_SPECS = {
     "pandora_voi.cost_g": ReviewPlaneKnob("cost_g", "float", 0.025, 0.005, 0.2, section="pandora_voi"),
+    "pandora_voi.sigma_scale": ReviewPlaneKnob("sigma_scale", "float", 1.0, 0.25, 2.0, section="pandora_voi"),
     "corvus.max_files": ReviewPlaneKnob("max_files", "int", 12, 4, 32, section="corvus"),
     "verify_monitor.max_interventions": ReviewPlaneKnob("max_interventions", "int", 2, 1, 6, section="verify_monitor"),
     "delegation.coder_reasoning_budget": ReviewPlaneKnob("coder_reasoning_budget", "int", 768, 0, 2048, section="delegation"),

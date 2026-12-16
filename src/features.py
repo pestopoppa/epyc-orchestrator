@@ -223,6 +223,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("corvus_file_registry", False, False, "CORVUS_FILE_REGISTRY", "CORVUS synchronized live-file registry in PromptBuilder"),
     FeatureSpec("interwhen_verify_monitor", False, False, "INTERWHEN_VERIFY_MONITOR", "Deterministic VerifyMonitor mid-stream/REPL syntax, schema, and tool-policy monitor"),
     FeatureSpec("pandora_voi_routing", False, False, "PANDORA_VOI_ROUTING", "Pandora VoI cost-gated routing inspection over Venn/episodic vs typed sidecars"),
+    FeatureSpec("repl_symbolic_guard", True, True, "REPL_SYMBOLIC_GUARD", "Prevent MemRL direct-mode demotion on programmatic multi-step state-simulation prompts"),
+    FeatureSpec("direct_concise_lookup", True, True, "DIRECT_CONCISE_LOOKUP", "Concise exact-value and MCQ final-line formatting hint in direct mode"),
     FeatureSpec("tool_output_compression", False, False, "TOOL_OUTPUT_COMPRESSION", "Compress verbose output"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
     FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
@@ -1071,6 +1073,8 @@ class Features:
     corvus_file_registry: bool = False
     interwhen_verify_monitor: bool = False
     pandora_voi_routing: bool = False
+    repl_symbolic_guard: bool = True
+    direct_concise_lookup: bool = True
     tool_output_compression: bool = False  # Compress pytest/git/build output to preserve actionable info only
 
     # CMV-style output spill (Action 11): write truncated output/error to temp file with peek() pointer

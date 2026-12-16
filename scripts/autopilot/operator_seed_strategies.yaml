@@ -718,3 +718,45 @@
   confidence: medium
   bind_status: live
   bind_identifiers: [delegation.coder_reasoning_budget, delegation.architect_synthesis_min_tokens]
+
+- slug: repl-symbolic-guard
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Repl symbolic guard
+  description: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  insight: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  evidence_trial_ids: []
+  source_handoff: wave-aj-4
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [repl_symbolic_guard]
+
+- slug: direct-concise-lookup
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Direct concise lookup
+  description: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  insight: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  evidence_trial_ids: []
+  source_handoff: wave-aj-4
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [direct_concise_lookup]
+
+- slug: pandora-voi-sigma-scale
+  tranche: green
+  species: numeric_swarm
+  entry_type: pattern
+  title: Pandora voi sigma scale
+  description: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  insight: Re-discover and re-validate this Wave AJ optimization after stack changes; gate on held-out quality.
+  evidence_trial_ids: []
+  source_handoff: wave-aj-4
+  seeded_reason: Preserve reproducible stack-adaptive experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [pandora_voi.sigma_scale, pandora_voi.cost_g]

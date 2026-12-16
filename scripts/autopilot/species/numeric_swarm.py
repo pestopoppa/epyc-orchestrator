@@ -33,6 +33,7 @@ class ParamSpec:
 
 SURFACES: dict[str, list[ParamSpec]] = {
     "pandora_voi.cost_g": [ParamSpec("pandora_voi.cost_g", 0.005, 0.2, "float")],  # Default 0.025
+    "pandora_voi.sigma_scale": [ParamSpec("pandora_voi.sigma_scale", 0.25, 2.0, "float")],  # Default 1.0
     "corvus.max_files": [ParamSpec("corvus.max_files", 4, 32, "int")],  # Default 12
     "verify_monitor.max_interventions": [ParamSpec("verify_monitor.max_interventions", 1, 6, "int")],  # Default 2
     "delegation.coder_reasoning_budget": [ParamSpec("delegation.coder_reasoning_budget", 0, 2048, "int")],  # Default 768
