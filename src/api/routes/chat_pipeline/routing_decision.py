@@ -492,12 +492,67 @@ def paired_fg(meta: dict, f: dict, g: dict, latency_ms: float) -> None:
         log.debug("Pandora paired telemetry unavailable", exc_info=True)
 
 
+_PANDORA_CALIB_CACHE = None
+
+
+def _pandora_calibration():
+    """Load validated residuals, caching by path and file modification time."""
+    global _PANDORA_CALIB_CACHE
+    from src.config import get_config
+    from src.routing.pandora_voi import Residual
+
+    try:
+        path = Path(
+            os.environ.get("ORCHESTRATOR_PANDORA_CALIB_PATH")
+            or get_config().paths.project_root / "orchestration/pandora_voi_calibration.json"
+        )
+        stat = path.stat()
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+        if _PANDORA_CALIB_CACHE is not None and _PANDORA_CALIB_CACHE[0] == key:
+            return _PANDORA_CALIB_CACHE[1]
+        payload = json.loads(path.read_text())
+        if payload["schema"] != "epyc.pandora_voi_calibration.v1":
+            raise ValueError("unsupported schema")
+        model = {}
+        for route, values in payload["residuals"].items():
+            residual = Residual(**values)
+            if (
+                not all(
+                    math.isfinite(v)
+                    for v in (residual.mu, residual.sigma, residual.tail_3sigma_rate)
+                )
+                or residual.sigma < 0.05
+                or not isinstance(residual.n, int)
+                or residual.n < 1
+                or not 0 <= residual.tail_3sigma_rate <= 1
+            ):
+                raise ValueError("invalid residual")
+            model[route] = residual
+        if not model:
+            raise ValueError("empty calibration")
+        _PANDORA_CALIB_CACHE = (key, model)
+        return model
+    except Exception:
+        return {}
+
+
 def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
-    """Lazy, once-per-vector inspection with conservative uncalibrated residuals."""
+    """Use empirical residuals to gate once-per-vector sidecar inspection."""
     from src.routing.pandora_voi import Residual, expected_improvement, inspect_policy
 
     cost = float(os.environ.get("ORCHESTRATOR_PANDORA_VOI_COST_G", "0.025"))
-    model = {r: Residual(0.0, 0.25, 0, 0.0) for r in f}
+    empirical = _pandora_calibration()
+    try:
+        sigma_scale = float(os.environ.get("ORCHESTRATOR_PANDORA_VOI_SIGMA_SCALE", "1.0"))
+        if not math.isfinite(sigma_scale):
+            sigma_scale = 1.0
+    except ValueError:
+        sigma_scale = 1.0
+    sigma_scale = min(2.0, max(0.25, sigma_scale))
+    model = {}
+    for r in f:
+        prior = empirical.get(r, Residual(0.0, 0.25, 0, 0.0))
+        model[r] = Residual(prior.mu, prior.sigma * sigma_scale, prior.n, prior.tail_3sigma_rate)
     g = None
 
     def open_route(route):
@@ -507,11 +562,15 @@ def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
         return g[route]
 
     decision = inspect_policy(f, model, cost, open_route)
+    # Calibration gates observation; a skipped sidecar preserves the cheap route.
+    chosen = decision.route if g is not None else max(f, key=f.get)
     margin = (
         max(
             (
-                expected_improvement(f[r], model[r].sigma, max(f[s] for s in f if s != r))
-                - max(f[r] - max(f[s] for s in f if s != r), 0)
+                expected_improvement(
+                    f[r] + model[r].mu, model[r].sigma, max(f[s] + model[s].mu for s in f if s != r)
+                )
+                - max(f[r] + model[r].mu - max(f[s] + model[s].mu for s in f if s != r), 0)
                 - cost
                 for r in f
             ),
@@ -521,9 +580,14 @@ def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
         else -cost
     )
     meta["pandora_voi_decision"] = dict(
-        inspected=g is not None, cost_g=cost, chosen_route=decision.route, voi_margin=margin
+        inspected=g is not None,
+        cost_g=cost,
+        chosen_route=chosen,
+        voi_margin=margin,
+        calibration_source="empirical" if any(r in empirical for r in f) else "default",
+        sigma_scale=sigma_scale,
     )
-    return decision.route
+    return chosen
 
 
 def select_initial_route(

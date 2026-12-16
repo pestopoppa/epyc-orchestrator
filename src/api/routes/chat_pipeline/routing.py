@@ -732,7 +732,11 @@ def _paired_route_shadow(primitives, routing, request, f_scores):
         elapsed = (time.perf_counter() - started) * 1000
         for decision in result.decisions:
             if str(decision.question_id) == "role" and not result.failures:
-                paired_fg(routing.routing_metadata, f_scores, dict(decision.probabilities), elapsed)
+                g_scores = {
+                    option: decision.probabilities.get(option, 0.0)
+                    for option in questions[0].options
+                }
+                paired_fg(routing.routing_metadata, f_scores, g_scores, elapsed)
         path = shadow._resolve_log_path(None)
         if path is not None:
             shadow._append_jsonl(
