@@ -57,6 +57,53 @@ _CODE_TASK_RE = re.compile(
 )
 _CODE_MAX_TOKENS = 4096
 
+_EXACT_LOOKUP_RE = re.compile(
+    r"(?:^|\n)\s*(?:Question:\s*)?What (?:is|was|are) the (?:\w+\s+){0,3}?"
+    r"(?:value|magic number|passkey|pass key|code|number|password|key|id)\b",
+    re.IGNORECASE,
+)
+_OPEN_ENDED_RE = re.compile(
+    r"\b(?:summari[sz]e|essay|explain|prove|proof|discuss|describe|write|implement)\b",
+    re.IGNORECASE,
+)
+_CONCISE_HINT = (
+    "Output ONLY the exact requested value or choice letter on the final line, "
+    "with no markdown bolding or prose wrapper."
+)
+
+
+def _concise_lookup_hint(prompt: str) -> str:
+    """Return a one-line concise-answer hint for exact lookup/MCQ prompts, else ''."""
+    import os
+
+    env = os.environ.get("ORCHESTRATOR_DIRECT_CONCISE_LOOKUP")
+    if env is not None:
+        if env.strip() == "0":
+            return ""
+    else:
+        try:
+            from src.features import features
+
+            if not getattr(features(), "direct_concise_lookup", True):
+                return ""
+        except Exception:
+            pass
+    tail = prompt[-1200:]
+    code_span = prompt if len(prompt) <= 2000 else tail
+    if _CODE_TASK_RE.search(code_span):
+        return ""
+    if _MCQ_RE.search(tail) and len(re.findall(r"(?:^|\n)\s*[A-D]\s*[).\]]", tail)) >= 2:
+        return _CONCISE_HINT
+    m = _EXACT_LOOKUP_RE.search(tail)
+    if m and not _OPEN_ENDED_RE.search(tail[m.start() :]):
+        return _CONCISE_HINT
+    if len(prompt) <= 2000:
+        m_head = _EXACT_LOOKUP_RE.search(prompt)
+        if m_head and not _OPEN_ENDED_RE.search(prompt):
+            return _CONCISE_HINT
+    return ""
+
+
 
 def _cap_direct_tokens(request: ChatRequest, default_tokens: int) -> int:
     """Clamp direct-stage generation when a caller supplies a request cap."""
@@ -146,6 +193,10 @@ def _execute_direct_with_budget(
             "Respond with ONLY valid Python code. No explanations, no markdown formatting. "
             "Start directly with imports or function definitions.\n\n" + direct_prompt
         )
+
+    _hint = _concise_lookup_hint(request.prompt)
+    if _hint:
+        direct_prompt = f"{direct_prompt}\n\n{_hint}"
 
     # F2: registry-selected agent file ahead of the task (flag default off -> no-op)
     from src.prompt_builders.agent_file import agent_file_block

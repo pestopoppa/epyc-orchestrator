@@ -142,6 +142,52 @@ def _should_use_direct(prompt: str, context: str | None) -> bool:
     return False
 
 
+_UCI_MOVE_RE = re.compile(r"\b[a-h][1-8][a-h][1-8][qrbn]?\b")
+_STEP_LINE_RE = re.compile(
+    r"(?:^|\n)\s*(?:\d+[.):]|[-*])\s*\S+", re.MULTILINE
+)
+_STATE_OUTPUT_RE = re.compile(
+    r"\b(?:final|resulting|end(?:ing)?)\s+(?:fen|board|state|position|grid|"
+    r"register|registers|tape|memory|configuration|trace|output)\b|"
+    r"\bsolution\s*=|\bwhat is the (?:fen|final state)\b",
+    re.IGNORECASE,
+)
+_SIM_CUE_RE = re.compile(
+    r"\b(?:simulat\w*|apply (?:the|these|all)|execute (?:the|these)|"
+    r"after (?:all|the following|these) (?:moves|steps|operations|instructions)|"
+    r"starting (?:from|position|state))\b",
+    re.IGNORECASE,
+)
+_SYMBOLIC_MIN_STEPS = 15
+
+
+def _requires_symbolic_repl(prompt: str, context: str | None = None) -> bool:
+    """True for genuine multi-step state-tracking/simulation tasks needing code."""
+    import os
+
+    env = os.environ.get("ORCHESTRATOR_REPL_SYMBOLIC_GUARD")
+    if env is not None:
+        if env.strip() == "0":
+            return False
+    else:
+        try:
+            from src.features import features
+
+            if not getattr(features(), "repl_symbolic_guard", True):
+                return False
+        except Exception:
+            pass
+    text = f"{context}\n{prompt}" if context else (prompt or "")
+    if not _STATE_OUTPUT_RE.search(text):
+        return False
+    uci = len(_UCI_MOVE_RE.findall(text))
+    if uci >= _SYMBOLIC_MIN_STEPS:
+        return True
+    if _SIM_CUE_RE.search(text) and len(_STEP_LINE_RE.findall(text)) >= _SYMBOLIC_MIN_STEPS:
+        return True
+    return False
+
+
 @routing_stage_timing.timed_stage("mode")
 def _select_mode(
     prompt: str,
@@ -172,6 +218,10 @@ def _select_mode(
     if _should_use_direct(prompt, context):
         log.debug("Heuristic: direct mode for simple question")
         return "direct"
+
+    # Symbolic state-simulation needs REPL; MemRL must not demote it to direct.
+    if _requires_symbolic_repl(prompt, context):
+        return "repl"
 
     # Try MemRL-based mode selection if available
     # (M-12k: episodic_lookups=False skips this lookup; the caller computes it via episodic_lookups_enabled.)
