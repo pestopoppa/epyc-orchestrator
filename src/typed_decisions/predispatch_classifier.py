@@ -811,6 +811,47 @@ def _default_pre_routing_gate_timeout_s() -> float:
     return 8.0
 
 
+_SPECIALIST_PRIOR_ROLES = frozenset(
+    {"coder_escalation", "architect_general", "architect_critic", "ingest_long_context"}
+)
+
+
+def _filter_v2_memrl_priors(compact: dict[str, Any]) -> dict[str, Any]:
+    """Keep specialist evidence without forwarding generalist frequency bias."""
+    neighbors = [
+        row for row in compact.get("neighbors", []) if row["role"] in _SPECIALIST_PRIOR_ROLES
+    ]
+    top_role = compact.get("top_role")
+    if top_role not in _SPECIALIST_PRIOR_ROLES and not neighbors:
+        return {}
+    filtered = {key: compact[key] for key in ("strategy", "confidence") if key in compact}
+    if top_role in _SPECIALIST_PRIOR_ROLES:
+        filtered["top_role"] = top_role
+    if neighbors:
+        filtered["neighbors"] = neighbors
+    return filtered
+
+
+def _format_v2_memrl_context(priors: dict[str, Any]) -> str:
+    """Render specialist evidence as a short routing hint."""
+    if not priors:
+        return ""
+    parts = []
+    if priors.get("top_role"):
+        parts.append(f"top_role={priors['top_role']}")
+    neighbors = []
+    for row in priors.get("neighbors", []):
+        metrics = [
+            f"{label}={row[key]}"
+            for key, label in (("q", "q"), ("similarity", "sim"), ("p_win", "p_win"))
+            if key in row
+        ]
+        neighbors.append(row["role"] + (f"({','.join(metrics)})" if metrics else ""))
+    if neighbors:
+        parts.append(f"neighbors={', '.join(neighbors)}")
+    return f"Historical routing prior: {'; '.join(parts)}." if parts else ""
+
+
 def _compact_memrl_priors(priors: dict[str, Any] | None) -> dict[str, Any]:
     """Keep only bounded evidence fields; omit non-finite numeric values."""
     if not priors:
@@ -902,14 +943,27 @@ def run_pre_routing_gate(
             questions = _routing_gate_questions()
             routing_v2 = questions is _ROUTING_GATE_QUESTIONS_V2
             tiebreak_conf = _routing_gate_tiebreak_conf()
-            payload = {
-                "request": _head_tail_window(prompt, 1000 if compact_priors else 1200),
-                "context": _head_tail_window(context, 200),
-            }
             json_kwargs = {}
-            if compact_priors:
-                payload["memrl_priors"] = compact_priors
-                json_kwargs = {"ensure_ascii": False, "separators": (",", ":")}
+            if routing_v2:
+                gate_priors = _filter_v2_memrl_priors(compact_priors)
+                prior_note = _format_v2_memrl_context(gate_priors)
+                context_window = _head_tail_window(context, 200)
+                combined_context = (
+                    f"{prior_note}\n{context_window}".strip() if prior_note else context_window
+                )
+                payload = {
+                    "request": _head_tail_window(prompt, 1000 if prior_note else 1200),
+                    "context": combined_context,
+                }
+            else:
+                gate_priors = compact_priors
+                payload = {
+                    "request": _head_tail_window(prompt, 1000 if gate_priors else 1200),
+                    "context": _head_tail_window(context, 200),
+                }
+                if gate_priors:
+                    payload["memrl_priors"] = gate_priors
+                    json_kwargs = {"ensure_ascii": False, "separators": (",", ":")}
             state = json.dumps(payload, **json_kwargs)
             # Trim text before evidence; retain valid JSON and the request's tail.
             while len(state) > 1500:
@@ -920,7 +974,10 @@ def run_pre_routing_gate(
                     shrink = min(max(1, (len(state) - 1500) // 2), max(1, len(payload[key]) // 2))
                     payload[key] = _head_tail_window(payload[key], len(payload[key]) - shrink)
                 else:
-                    compact_priors["neighbors"].pop()
+                    if gate_priors.get("neighbors"):
+                        gate_priors["neighbors"].pop()
+                    else:
+                        payload.pop("memrl_priors", None)
                 state = json.dumps(payload, **json_kwargs)
             decisions = []
             calls = 0
