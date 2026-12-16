@@ -12,6 +12,7 @@ import math
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from src.runtime.xproc_reservations import ReservationStore, ReservationUnavailable
 
@@ -199,6 +200,7 @@ _XP_STORE = ReservationStore(
 # KVU-15a: tokens added back to the uncached-suffix estimate when a cached
 # prefix is credited (< 0 disables the credit: whole-prompt sizing).
 KV_POOL_CACHE_CREDIT_MARGIN_ENV = "ORCHESTRATOR_KV_POOL_CACHE_CREDIT_MARGIN_TOKENS"
+KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV = "ORCHESTRATOR_KV_FP_HISTORY_CREDIT_DISABLED_PORTS"
 DEFAULT_CACHE_CREDIT_MARGIN_TOKENS = 4096
 # Same ratio as context_limits.CONSERVATIVE_CHARS_PER_TOKEN (the estimator the
 # caller sizes the whole prompt with), so whole and suffix estimates agree.
@@ -528,6 +530,15 @@ class SharedKVPoolAdmission:
         ``facts`` carries ``matched_chars`` / ``prefix_tokens_est`` on a match,
         else ``reason``."""
         prompt_tokens = int(prompt_tokens)
+        disabled_ports = os.environ.get(KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV, "8070")
+        ports = {int(part.strip()) for part in disabled_ports.split(",")
+                 if part.strip().isdigit()}
+        try:
+            port = urlparse(url).port
+        except ValueError:
+            port = None
+        if port in ports:
+            return prompt_tokens, {"reason": "disabled_port"}
         margin = self.cache_credit_margin()
         if margin < 0:
             return prompt_tokens, {"reason": "disabled"}
@@ -617,6 +628,8 @@ class SharedKVPoolAdmission:
                 "fp_history": hist.get("reason") or "no_credit",
                 "slots_text": slots_reason or "no_credit",
             }
+        elif hist.get("reason") == "disabled_port":
+            info["cache_credit_unavailable"] = {"fp_history": "disabled_port"}
         info["cache_credited_tokens"] = max(0, tokens - best)
         info["prefill_tokens_est"] = best
         return best, info
@@ -1306,6 +1319,8 @@ class SharedKVPoolAdmission:
                                   cache_credit_prefix_tokens_est=m.tokens_est,
                                   cache_credit_matched_chars=m.matched_chars,
                                   cache_credit_unavailable=None)
+                    if prior_reason and prior_reason.get("fp_history") == "disabled_port":
+                        credit["cache_credit_unavailable"] = {"fp_history": "disabled_port"}
                     # Review D5: keep why the legacy sources gave nothing (or
                     # which one this credit beat) instead of erasing it.
                     if prior_reason is not None:

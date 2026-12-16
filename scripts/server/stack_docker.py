@@ -65,6 +65,35 @@ def docker_container_running(name: str) -> bool:
         return False
 
 
+def _ensure_image_present(service: dict) -> bool:
+    """Pre-pull guard: pull the image if absent so run_timeout never eats a cold pull."""
+    image = service["image"]
+    try:
+        probe = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return True  # cannot probe; let docker run decide
+    if probe.returncode == 0:
+        return True
+    pull_timeout = service.get("pull_timeout", 300)
+    print(f"    Image {image} missing locally; pulling (timeout {pull_timeout}s)...")
+    try:
+        pull = subprocess.run(
+            ["docker", "pull", image],
+            capture_output=True, text=True, timeout=pull_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"    [FAIL] docker pull {image} timed out after {pull_timeout}s")
+        return False
+    if pull.returncode != 0:
+        print(f"    [FAIL] docker pull {image} failed: {pull.stderr.strip()[:200]}")
+        return False
+    print(f"    Pulled {image}")
+    return True
+
+
 def start_docker_container(service: dict) -> ProcessInfo | None:
     """Start a Docker service. Removes any existing container with the same name first."""
     name = service["name"]
@@ -76,6 +105,9 @@ def start_docker_container(service: dict) -> ProcessInfo | None:
         ["docker", "rm", "-f", name],
         capture_output=True, timeout=10,
     )
+
+    if not _ensure_image_present(service):
+        return None
 
     cmd = ["docker", "run", "-d", "--name", name]
     if shm_size := service.get("shm_size"):
@@ -140,3 +172,39 @@ def stop_docker_container(name: str) -> bool:
         capture_output=True, text=True, timeout=15,
     )
     return result.returncode == 0
+
+
+def check_docker_services_health(services: list[dict] | None = None) -> list[dict]:
+    """Read-only health probe of DOCKER_SERVICES; returns name/port/image/healthy/reason."""
+    if services is None:
+        from scripts.server.stack_manifest import DOCKER_SERVICES
+        services = DOCKER_SERVICES
+    results: list[dict] = []
+    for svc in services:
+        name, port = svc["name"], svc["port"]
+        entry = {"name": name, "port": port, "image": svc.get("image", ""),
+                 "healthy": False, "reason": ""}
+        if not docker_container_running(name):
+            entry["reason"] = "container not running"
+        elif not wait_for_health(port, timeout=2, path=svc.get("health_path", "/health")):
+            entry["reason"] = "health endpoint not responding"
+        else:
+            entry["healthy"] = True
+            entry["reason"] = "ok"
+        results.append(entry)
+    return results
+
+
+def ensure_docker_services(services: list[dict] | None = None) -> dict[str, bool]:
+    """Start only unhealthy/missing docker services; healthy ones are untouched."""
+    if services is None:
+        from scripts.server.stack_manifest import DOCKER_SERVICES
+        services = DOCKER_SERVICES
+    by_name = {s["name"]: s for s in services}
+    outcome: dict[str, bool] = {}
+    for entry in check_docker_services_health(services):
+        if entry["healthy"]:
+            outcome[entry["name"]] = True
+            continue
+        outcome[entry["name"]] = start_docker_container(by_name[entry["name"]]) is not None
+    return outcome

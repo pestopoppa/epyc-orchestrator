@@ -108,6 +108,7 @@ def test_start_docker_container_happy_path(monkeypatch) -> None:
     # 2: docker run -d ... (returns container id)
     responses = [
         _Result(returncode=0),
+        _Result(returncode=0),  # image inspect
         _Result(returncode=0, stdout="abcdef1234567890\n"),
     ]
     fake_run, calls = _make_run_recorder(responses)
@@ -121,7 +122,7 @@ def test_start_docker_container_happy_path(monkeypatch) -> None:
     assert info.pid == -1
     assert info.model_path == "searxng/searxng:latest"
     # Verify docker run command had volume + image + args wired in
-    run_cmd = calls[1]
+    run_cmd = calls[2]
     assert "docker" in run_cmd and "run" in run_cmd
     assert "-p" in run_cmd
     assert "8090:8080" in run_cmd
@@ -144,6 +145,7 @@ def test_start_docker_container_supports_nondefault_container_options(monkeypatc
     }
     responses = [
         _Result(returncode=0),
+        _Result(returncode=0),  # image inspect
         _Result(returncode=0, stdout="abcdef1234567890\n"),
     ]
     timeouts = []
@@ -161,7 +163,7 @@ def test_start_docker_container_supports_nondefault_container_options(monkeypatc
 
     assert isinstance(info, ProcessInfo)
     assert info.role == "crawl4ai"
-    run_cmd = calls[1]
+    run_cmd = calls[2]
     assert run_cmd[:5] == ["docker", "run", "-d", "--name", "crawl4ai"]
     assert "--shm-size" in run_cmd
     assert "1g" in run_cmd
@@ -204,6 +206,7 @@ def test_start_docker_container_returns_none_when_run_fails(monkeypatch) -> None
     service = {"name": "x", "port": 1234, "image": "img", "description": "d"}
     responses = [
         _Result(returncode=0),
+        _Result(returncode=0),  # image inspect
         _Result(returncode=1, stderr="image not found\n"),
     ]
     fake_run, _ = _make_run_recorder(responses)
@@ -255,3 +258,38 @@ def test_ensure_bind_mount_dirs_precreates_missing_absolute_dirs(tmp_path) -> No
     assert missing_dir.stat().st_uid == os.getuid()
     assert existing_file.is_file()
     assert not (Path.cwd() / "named_docker_vol").exists()
+
+
+def test_pre_pull_guard_pulls_missing_image_before_run(monkeypatch) -> None:
+    svc = {"name": "s", "port": 1, "image": "img:1", "description": "d"}
+    fake_run, calls = _make_run_recorder(
+        {("docker", "image"): _Result(returncode=1), ("docker", "run"): _Result(stdout="cid\n")}
+    )
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(stack_docker, "wait_for_health", lambda port, timeout, path: True)
+    assert start_docker_container(svc) is not None
+    subs = [c[1] for c in calls]
+    assert subs.index("pull") < subs.index("run")
+
+
+def test_pre_pull_failure_aborts_run(monkeypatch) -> None:
+    svc = {"name": "s", "port": 1, "image": "img:1", "description": "d"}
+    fake_run, calls = _make_run_recorder(
+        {("docker", "image"): _Result(returncode=1), ("docker", "pull"): _Result(returncode=1)}
+    )
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert start_docker_container(svc) is None
+    assert all(c[1] != "run" for c in calls)
+
+
+def test_ensure_docker_services_starts_only_unhealthy(monkeypatch) -> None:
+    svcs = [{"name": "a", "port": 1, "image": "i"}, {"name": "b", "port": 2, "image": "i"}]
+    monkeypatch.setattr(stack_docker, "docker_container_running", lambda n: True)
+    monkeypatch.setattr(stack_docker, "wait_for_health", lambda port, timeout, path: port == 1)
+    started = []
+    monkeypatch.setattr(stack_docker, "start_docker_container",
+                        lambda s: started.append(s["name"]) or object())
+    assert stack_docker.ensure_docker_services(svcs) == {"a": True, "b": True}
+    assert started == ["b"]
+    h = stack_docker.check_docker_services_health(svcs)
+    assert [e["healthy"] for e in h] == [True, False]
