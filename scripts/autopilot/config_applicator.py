@@ -235,6 +235,9 @@ ENV_PARAMS.setdefault("verify_monitor", {})["max_interventions"] = "ORCHESTRATOR
 ENV_PARAMS.setdefault("delegation", {})["coder_reasoning_budget"] = "ORCHESTRATOR_DELEGATION_CODER_REASONING_BUDGET"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_architect_effort"] = "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_architect_budget_tokens"] = "ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS"
+ENV_PARAMS.setdefault("delegation", {})["ds41f_max_unclosed_think_chars"] = "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS"
+ENV_PARAMS.setdefault("delegation", {})["min_synthesis_remaining_s"] = "ORCHESTRATOR_DELEGATION_MIN_SYNTHESIS_REMAINING_S"
+ENV_PARAMS.setdefault("chat", {})["long_doc_min_chars"] = "ORCHESTRATOR_LONG_DOC_MIN_CHARS"
 ENV_PARAMS.setdefault("delegation", {})["architect_synthesis_min_tokens"] = "ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS"
 
 _REVIEW_PLANE_SECTION = "delegation"

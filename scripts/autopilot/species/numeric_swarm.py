@@ -38,8 +38,10 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "verify_monitor.max_interventions": [ParamSpec("verify_monitor.max_interventions", 1, 6, "int")],  # Default 2
     "delegation.coder_reasoning_budget": [ParamSpec("delegation.coder_reasoning_budget", 0, 2048, "int")],  # Default 768
     "delegation.architect_synthesis_min_tokens": [ParamSpec("delegation.architect_synthesis_min_tokens", 256, 2048, "int")],  # Default 1024
-    "delegation.ds41f_architect_effort": [ParamSpec("delegation.ds41f_architect_effort", 15, 75, "int")],  # Default 35
-    "delegation.ds41f_architect_budget_tokens": [ParamSpec("delegation.ds41f_architect_budget_tokens", 512, 2560, "int")],  # Default 1536
+    "delegation.ds41f_architect_effort": [ParamSpec("delegation.ds41f_architect_effort", 15, 75, "int")],  # Default 20
+    "delegation.ds41f_architect_budget_tokens": [ParamSpec("delegation.ds41f_architect_budget_tokens", 512, 2560, "int")],  # Default 1024
+    "delegation.ds41f_max_unclosed_think_chars": [ParamSpec("delegation.ds41f_max_unclosed_think_chars", 1536, 6144, "int")],  # Default 3072
+    "delegation.min_synthesis_remaining_s": [ParamSpec("delegation.min_synthesis_remaining_s", 30.0, 180.0, "float")],  # Default 120.0
     "memrl_retrieval": [
         ParamSpec("memrl_retrieval.q_weight", 0.3, 0.95),
         ParamSpec("memrl_retrieval.min_similarity", 0.1, 0.6),
@@ -57,6 +59,7 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "chat_pipeline": [
         ParamSpec("chat.try_cheap_first_q_threshold", 0.3, 0.9),
         ParamSpec("chat.direct_default_max_tokens", 1024, 6144, "int"),
+        ParamSpec("chat.long_doc_min_chars", 6000, 32000, "int"),  # Default 12000
     ],
     "chat_long_context": [
         ParamSpec("chat.long_context_threshold_chars", 12000, 80000, "int"),
