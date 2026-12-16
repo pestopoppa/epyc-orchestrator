@@ -239,9 +239,20 @@ class LiveTelemetryReducer:
                 (
                     request_key
                     for request_key, candidate in self._requests.items()
-                    if not candidate.get("api_seen")
-                    and not candidate.get("lease_tokens")
-                    and candidate.get("stage") == "placement_lease_released"
+                    if not candidate.get("lease_tokens")
+                    and not candidate.get("api_active")
+                    and (
+                        (
+                            not candidate.get("api_seen")
+                            and candidate.get("stage") == "placement_lease_released"
+                        )
+                        or candidate.get("terminal") is True
+                        # Handler exit need not emit a separate task terminal event.
+                        or (
+                            candidate.get("api_seen")
+                            and candidate.get("api_finished_ts") is not None
+                        )
+                    )
                 ),
                 None,
             )
