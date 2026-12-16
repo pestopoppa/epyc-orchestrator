@@ -58,7 +58,7 @@ class ClaudeTeacher:
 
     def __init__(
         self,
-        model: str = "claude-opus-4-6",
+        model: str = "opus",
         timeout: int = 300,
     ):
         self._model = model
@@ -137,7 +137,7 @@ class LocalLlamaTeacher:
     def __init__(
         self,
         base_url: str = "http://localhost:8083",
-        model_id: str = "qwen3-235b-a22b",
+        model_id: str = "qwen3.8-flash-next",
         timeout: float = 300,
     ):
         self._base_url = base_url.rstrip("/")
@@ -213,7 +213,7 @@ class CodexTeacher:
     def __init__(
         self,
         binary_path: Optional[str] = None,
-        model: str = "gpt-5.3-codex",
+        model: str = "gpt-6.1-sol",
         timeout: int = 300,
     ):
         self._binary = binary_path or self.DEFAULT_BINARY

@@ -45,7 +45,34 @@ BENCHMARK = re.compile(
     r"\b(?:gpqa|aime|ruler|longbench|usaco|mmlu|humaneval|livecodebench|simpleqa|cruxeval|debugbench|bigcodebench|zeroscrolls|leval|longcot)\b",
     re.I,
 )
+META_OR_STALE = re.compile(
+    r"claude\.md|handoff|antigravity|harness_antigravity|/workspace/|codex skills|opencode|research-intake|seeding log|seeding run|\bssot\b|progress note|wrap-up|census data|self-modification guard|github connector|\b(?:7b|14b|32b|235b|480b|27b|qwen3-235b|qwen2\.5)\b",
+    re.I,
+)
 FIELDS = ("title", "skill_type", "principle", "when_to_apply", "task_types")
+
+
+def is_meta_or_stale_skill(item: dict) -> str | None:
+    text = " ".join(str(item.get(key, "")) for key in ("title", "principle", "when_to_apply"))
+    match = META_OR_STALE.search(text)
+    return f"meta or stale: {match.group()}" if match else None
+
+
+def dedup_by_embedding(items, vectors, max_cosine=0.82):
+    import numpy as np
+
+    if len(items) != len(vectors):
+        raise ValueError("items and vectors must have equal length")
+    accepted, normalized = [], []
+    for item, vector in zip(items, vectors, strict=True):
+        vector = np.asarray(vector, dtype=float)
+        norm = np.linalg.norm(vector)
+        unit = vector / norm if norm else vector
+        if any(np.dot(unit, prior) > max_cosine for prior in normalized):
+            continue
+        accepted.append(item)
+        normalized.append(unit)
+    return accepted
 
 
 def tokens(text):
@@ -71,7 +98,12 @@ def read_existing(path):
 
 
 def validate_candidate_skill(candidate, existing, leakage_index):
-    if not isinstance(candidate, dict) or set(candidate) != set(FIELDS):
+    if (
+        not isinstance(candidate, dict)
+        or not set(FIELDS) <= set(candidate)
+        or set(candidate) - set(FIELDS) - {"teacher_model"}
+        or ("teacher_model" in candidate and not isinstance(candidate["teacher_model"], str))
+    ):
         return "schema"
     title, kind, principle, when, types = (candidate[k] for k in FIELDS)
     if (
@@ -88,7 +120,9 @@ def validate_candidate_skill(candidate, existing, leakage_index):
         or any(not isinstance(t, str) or not t.strip() for t in types)
     ):
         return "schema"
-    skill = Skill(id="candidate", **candidate)
+    if is_meta_or_stale_skill(candidate):
+        return "meta_or_stale"
+    skill = Skill(id="candidate", **{key: candidate[key] for key in FIELDS})
     with tempfile.TemporaryDirectory(prefix="vault-scan-") as directory:
         if scan_skill(skill, source="vault_distill", bank_dir=Path(directory)):
             return "security"
@@ -167,24 +201,24 @@ def teach(batch, teacher):
             "claude",
             "-p",
             "--model",
-            "sonnet",
+            "opus" if teacher == "opus" else "sonnet",
             "--effort",
-            "low",
+            "medium",
             "--max-turns",
             "1",
             "--no-session-persistence",
             "--setting-sources",
             "user",
         ]
-        if teacher == "claude"
+        if teacher in ("claude", "opus", "sonnet")
         else [
             "codex",
             "exec",
             "--ephemeral",
             "-c",
-            'model="gpt-6.1-terra"',
+            'model="gpt-6.1-sol"' if teacher == "sol" else 'model="gpt-6.1-terra"',
             "-c",
-            "model_reasoning_effort=low",
+            "model_reasoning_effort=medium" if teacher == "sol" else "model_reasoning_effort=low",
             "-",
         ]
     )
@@ -200,18 +234,17 @@ def teach(batch, teacher):
     return result
 
 
-def ingest(path, staged, embedder):
+def ingest(path, staged, embedder, *, teacher_model="unknown", max_cosine=0.82):
     import numpy as np
 
     bank = SkillBank(db_path=Path(path), faiss_path=Path(path).parent)
     try:
-        if bank.count(include_deprecated=True) + len(staged) > MAX_SKILLS:
-            raise ValueError("ingestion exceeds SkillBank capacity")
         live = None
         if embedder == "live":
             from orchestration.repl_memory.embedder import TaskEmbedder
 
             live = TaskEmbedder()
+        vectors = []
         for item in staged:
             text = skill_embedding_text(item["title"], item["when_to_apply"], item["task_types"])
             if live:
@@ -223,7 +256,20 @@ def ingest(path, staged, embedder):
                     .standard_normal(bank.embedding_dim)
                     .astype("float32")
                 )
-            bank.store(Skill(id="vault_" + uuid.uuid4().hex, **item), embedding=vector)
+            vectors.append(vector)
+        indices = dedup_by_embedding(list(range(len(staged))), vectors, max_cosine)
+        if bank.count(include_deprecated=True) + len(indices) > MAX_SKILLS:
+            raise ValueError("ingestion exceeds SkillBank capacity")
+        for index in indices:
+            item = staged[index]
+            fields = {key: item[key] for key in FIELDS}
+            skill = Skill(
+                id="vault_" + uuid.uuid4().hex,
+                **fields,
+                teacher_model=item.get("teacher_model") or teacher_model,
+            )
+            bank.store(skill, embedding=vectors[index])
+        return [staged[index] for index in indices]
     finally:
         bank.close()
 
@@ -235,22 +281,41 @@ def main(argv=None):
     parser.add_argument("--leakage-pool", default=DEFAULT_POOL)
     parser.add_argument("--output-json", default=DEFAULT_OUTPUT)
     parser.add_argument("--output-receipt", default=DEFAULT_RECEIPT)
-    parser.add_argument("--teacher", choices=("claude", "codex", "mock"), default="claude")
+    parser.add_argument(
+        "--teacher", choices=("claude", "opus", "sonnet", "codex", "sol", "mock"), default="claude"
+    )
     parser.add_argument("--ingest-db")
-    parser.add_argument("--embedder", choices=("mock", "live"), default="mock")
+    parser.add_argument("--rebuild-from-json")
+    parser.add_argument("--teacher-model", default="unknown")
+    parser.add_argument("--embedder", choices=("mock", "live"), default=None)
     parser.add_argument("--max-trajectories", type=int, default=40)
     parser.add_argument("--max-skills", type=int, default=36)
     args = parser.parse_args(argv)
     if args.max_trajectories < 0 or args.max_skills < 0:
         parser.error("limits must be non-negative")
-    existing = read_existing(args.existing_db)
+    if args.rebuild_from_json and not args.ingest_db:
+        parser.error("--rebuild-from-json requires --ingest-db")
+    if args.rebuild_from_json and Path(args.ingest_db).exists():
+        parser.error("--rebuild-from-json requires a fresh --ingest-db")
+    existing = [] if args.rebuild_from_json else read_existing(args.existing_db)
     counts = Counter(x["skill_type"] for x in existing)
     if not Path(args.leakage_pool).is_file():
         raise FileNotFoundError(f"leakage pool not found: {args.leakage_pool}")
     leak = LeakageIndex.from_pool(args.leakage_pool)
     pool = []
-    with open(args.input_jsonl, encoding="utf-8") as stream:
-        for line in stream:
+    if args.rebuild_from_json:
+        with open(args.rebuild_from_json, encoding="utf-8") as stream:
+            candidates = json.load(stream)
+        if not isinstance(candidates, list):
+            raise ValueError("rebuild input must be a JSON array")
+    else:
+        candidates = []
+    with (
+        open(args.input_jsonl, encoding="utf-8")
+        if not args.rebuild_from_json
+        else open(args.rebuild_from_json, encoding="utf-8") as stream
+    ):
+        for line in () if args.rebuild_from_json else stream:
             item = json.loads(line)
             choices = [
                 kind
@@ -277,6 +342,12 @@ def main(argv=None):
         picked[best_target] += 1
         selected.append((pool[best_i][0], best_target))
     accepted, reasons = [], Counter()
+    for candidate in candidates:
+        reason = validate_candidate_skill(candidate, existing + accepted, leak)
+        if reason:
+            reasons[reason] += 1
+        else:
+            accepted.append(candidate)
     for start in range(0, len(selected), 5):
         if len(accepted) >= args.max_skills:
             break
@@ -293,7 +364,15 @@ def main(argv=None):
             else:
                 accepted.append(candidate)
     if args.ingest_db:
-        ingest(args.ingest_db, accepted, args.embedder)
+        before = len(accepted)
+        accepted = ingest(
+            args.ingest_db,
+            accepted,
+            args.embedder or ("live" if args.rebuild_from_json else "mock"),
+            teacher_model=args.teacher_model,
+        )
+        if before > len(accepted):
+            reasons["semantic_duplicate"] += before - len(accepted)
     receipt = {
         "schema": "epyc.vault_skill_distill.v1",
         "existing_skills_n": len(existing),

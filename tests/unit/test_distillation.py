@@ -430,7 +430,7 @@ class TestCodexTeacherConfig:
         from orchestration.repl_memory.distillation.teachers import CodexTeacher
 
         teacher = CodexTeacher()
-        assert teacher.model_id == "gpt-5.3-codex"
+        assert teacher.model_id == "gpt-6.1-sol"
         assert teacher._binary.endswith("codex")
 
     def test_custom_model(self):
