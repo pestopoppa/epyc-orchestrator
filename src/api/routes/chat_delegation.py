@@ -85,6 +85,14 @@ from .chat_delegation_reports import (
 
 log = logging.getLogger(__name__)
 
+
+def _truncated_proof_handoff_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_ARCHITECT_TRUNCATED_HANDOFF", "1").strip().lower() not in (
+        "0",
+        "false",
+    )
+
+
 if TYPE_CHECKING:
     from src.llm_primitives import LLMPrimitives
 
@@ -1561,6 +1569,33 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             architect_role=architect_role,
         )
         decision_answer = str(decision.get("answer", "") or "").strip()
+        _handoff_body = arch_response.strip() if isinstance(arch_response, str) else ""
+        if _handoff_body.startswith("D|"):
+            _handoff_body = _handoff_body[2:].strip()
+        if (
+            decision["mode"] == "direct"
+            and decision_answer.startswith("[ERROR:")
+            and _truncated_proof_handoff_enabled()
+            and loop == 0
+            and not full_reports
+            and "coder_escalation" in _valid_delegate_roles()
+            and len(_handoff_body) >= 200
+            and not _handoff_body.startswith(("[ERROR:", "I|", "{"))
+        ):
+            log.info(
+                "[architect-handoff] converting truncated/unframed architect derivation "
+                "(%d chars) to coder_escalation repl",
+                len(_handoff_body),
+            )
+            decision = {
+                "mode": "investigate",
+                "answer": "",
+                "brief": "Complete and verify the architect's partial derivation in Python/SymPy "
+                "and return the exact final answer:\n" + _handoff_body[-1600:],
+                "delegate_to": "coder_escalation",
+                "delegate_mode": "repl",
+            }
+            decision_answer = ""
         if decision["mode"] == "direct" and decision_answer.startswith("[ERROR:"):
             stats["break_reason"] = _classify_failure_reason(RuntimeError(decision_answer))
             stats["phases"].append(

@@ -86,6 +86,46 @@ def _valid_direct_answer(answer: object) -> bool:
     )
 
 
+_FINAL_ANSWER_LINE_RE = re.compile(
+    r"(?:final\s+answer|therefore,?\s+the\s+(?:final\s+)?answer\s+is)\s*[:\-]?\s*(.+)",
+    re.IGNORECASE,
+)
+
+
+def _last_boxed(text: str) -> str | None:
+    """Content of the LAST balanced ``\\boxed{...}`` (nested braces ok)."""
+    last = None
+    for m in re.finditer(r"\\boxed\s*\{", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        if depth == 0:
+            last = text[m.end() : i - 1]
+    return last.strip() if last is not None else None
+
+
+def _extract_boxed_or_final_answer(text: str) -> str | None:
+    """Deterministic rescue of a finished answer lacking a ``D|`` prefix."""
+    if not isinstance(text, str):
+        return None
+    boxed = _last_boxed(text)
+    if boxed and _valid_direct_answer(boxed):
+        return boxed
+    matches = list(_FINAL_ANSWER_LINE_RE.finditer(text))
+    if not matches:
+        return None
+    ans = matches[-1].group(1).strip().replace("**", "").strip().rstrip(".").strip()
+    if ans and len(ans) <= 120 and "\n" not in ans and _valid_direct_answer(ans):
+        return ans
+    return None
+
+
+def _is_admission_failure(msg: object) -> bool:
+    m = str(msg or "")
+    return "Backend queue full" in m or "admission" in m.lower()
+
+
 def _extract_toon_decision(text: str) -> str | None:
     """Extract D|answer or I|brief:...|to:... from anywhere in model output.
 
@@ -454,33 +494,57 @@ def resolve_architect_decision(
     if strict is not None:
         return strict
 
+    rescued = _extract_boxed_or_final_answer(response)
+    if rescued:
+        return {
+            "mode": "direct",
+            "answer": rescued,
+            "brief": "",
+            "delegate_to": "",
+            "delegate_mode": "react",
+        }
+
     schema = _decision_repair_schema()
     backends = getattr(primitives, "_backends", None)
-    repair_role = (
-        "frontdoor"
-        if isinstance(backends, dict) and backends.get("frontdoor") is not None
-        else architect_role
-    )
-    complete = primitives_completer(primitives, repair_role, n_tokens=512)
-    with thinking_controls_scope(enable_thinking=False):
-        result = parse_with_repair(
-            response,
-            schema=schema,
-            complete=complete,
-            instruction=_DECISION_REPAIR_INSTRUCTION,
-            site=site,
-            # TD-21.34: `answer`/`brief` are content the architect must have
-            # already produced -- an invented one would serve fabricated prose
-            # (or a fabricated investigation brief) as if the model had said it.
-            # `mode`/`delegate_to`/`delegate_mode` are exempt: they are
-            # CLASSIFICATIONS this schema's `enum`s ask the model to map its own
-            # free-form decision onto, and the raw reply essentially never
-            # spells "investigate" or a role name like "coder_escalation"
-            # verbatim, so evidence-checking them would spuriously fail every
-            # legitimate repair.
-            require_evidence=True,
-            evidence_exempt={"mode", "delegate_to", "delegate_mode"},
-        )
+    repair_roles: list[str] = []
+    if isinstance(backends, dict):
+        for cand in ("frontdoor", "coder_escalation", architect_role):
+            if backends.get(cand) is not None and cand not in repair_roles:
+                repair_roles.append(cand)
+    if not repair_roles:
+        repair_roles = [architect_role]
+    result = None
+    for idx, repair_role in enumerate(repair_roles):
+        is_last = idx == len(repair_roles) - 1
+        complete = primitives_completer(primitives, repair_role, n_tokens=512)
+        try:
+            with thinking_controls_scope(enable_thinking=False):
+                result = parse_with_repair(
+                    response,
+                    schema=schema,
+                    complete=complete,
+                    instruction=_DECISION_REPAIR_INSTRUCTION,
+                    site=site,
+                    # TD-21.34: answer/brief must be model-produced content;
+                    # classification fields are evidence-exempt.
+                    require_evidence=True,
+                    evidence_exempt={"mode", "delegate_to", "delegate_mode"},
+                )
+        except Exception as exc:  # noqa: BLE001
+            if not is_last and (
+                type(exc).__name__ == "AdmissionDenied" or _is_admission_failure(exc)
+            ):
+                log.warning(
+                    "[architect-parse] repair on %s denied (%s); failing over", repair_role, exc
+                )
+                continue
+            raise
+        if not is_last and result.status == "failed" and _is_admission_failure(result.reason):
+            log.warning(
+                "[architect-parse] repair on %s admission-failed; failing over", repair_role
+            )
+            continue
+        break
     if result.status in ("parsed", "repaired") and (
         _valid_direct_answer(result.value.get("answer"))
         if result.value.get("mode") == "direct"
