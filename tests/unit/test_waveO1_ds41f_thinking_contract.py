@@ -198,9 +198,13 @@ def test_tier3_cascade_controls_reach_architect_payload(build):
 
     payloads = {}
 
-    def cascade_call(prompt, *, role, max_tokens, enable_thinking, reasoning_budget_tokens):
+    def cascade_call(
+        prompt, *, role, max_tokens, enable_thinking, reasoning_budget_tokens, reasoning_effort=None
+    ):
         with rtb.thinking_controls_scope(
-            enable_thinking=enable_thinking, reasoning_budget_tokens=reasoning_budget_tokens
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            reasoning_budget_tokens=reasoning_budget_tokens,
         ):
             payloads[role] = build(role=role, n_tokens=max_tokens)
         return "" if role == "coder_escalation" else ORPHAN

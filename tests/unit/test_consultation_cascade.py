@@ -47,7 +47,7 @@ def test_escalation(answer):
 
 def test_gate(monkeypatch):
     monkeypatch.setenv("ORCHESTRATOR_CONSULT_CASCADE_MIN_CHARS", "4")
-    monkeypatch.delenv("ORCHESTRATOR_CONSULT_CASCADE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_CONSULT_CASCADE", "1")
 
     def gate(role, prompt, real=True, compression=True):
         return should_use_consultation_cascade(
@@ -103,7 +103,7 @@ def test_direct_stage_routes_cascade(monkeypatch, mock_llm_primitives, mock_app_
         routing_strategy="test",
     )
     monkeypatch.setenv("ORCHESTRATOR_CONSULT_CASCADE_MIN_CHARS", "1")
-    monkeypatch.delenv("ORCHESTRATOR_CONSULT_CASCADE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_CONSULT_CASCADE", "1")
     mock_llm_primitives.llm_call.side_effect = ["{}", "Solved"]
     with (
         patch("src.features.features", return_value=Features(escalation_compression=True)),

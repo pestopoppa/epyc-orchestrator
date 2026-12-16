@@ -310,7 +310,7 @@ def build_architect_synthesis_prompt(
     if can_reinvestigate:
         investigate_option = (
             f"\nThe specialist FAILED. If you need to retry (loop {loop_num}/{max_loops}), respond with:\n"
-            "I|brief:<what to investigate differently>|to:coder_escalation\n"
+            '<delegate to="coder_escalation">what to investigate differently</delegate>\n'
         )
     else:
         investigate_option = "\nDo NOT delegate or request further investigation. Answer now.\n"

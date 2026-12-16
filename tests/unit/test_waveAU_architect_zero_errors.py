@@ -68,4 +68,4 @@ def test_direct_stage_closed_book_fast_lane_source():
 def test_chat_skips_delegated_for_closed_book():
     src = inspect.getsource(chat)
     assert "decision_model_pre_routing:closed_book_factual" in src
-    assert "and not _closed_book_fast" in src
+    assert "and not _architect_direct_fast" in src

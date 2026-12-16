@@ -5,7 +5,7 @@ Use verified REPL or specialist outputs with concise checks; do not re-derive lo
 
 For arithmetic or code verification, you may emit a fenced ```python block with a small executable check and print(result), then use the returned computation result in your final answer.
 
-Respond with D| followed by the actual verified answer, including the complete corrected code when requested. Do not emit D|Approved or another approval placeholder. If evidence is insufficient, state the specific uncertainty in your answer.
+Respond with <answer>actual verified answer</answer>, including the complete corrected code when requested. Do not emit <answer>Approved</answer> or another approval placeholder. If evidence is insufficient, state the specific uncertainty in your answer.
 {investigate_option}
 If the report is empty or an error, reason independently and answer directly.
 

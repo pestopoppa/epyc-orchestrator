@@ -46,8 +46,8 @@ def should_use_consultation_cascade(
         and escalation_compression
         and role == "architect_general"
         and len(prompt) >= minimum
-        and os.getenv("ORCHESTRATOR_CONSULT_CASCADE", "1").strip().lower()
-        not in {"0", "false", "off"}
+        and os.getenv("ORCHESTRATOR_CONSULT_CASCADE", "0").strip().lower()
+        in {"1", "true", "on"}
     )
 
 
@@ -84,8 +84,9 @@ def run_tier2_first_consultation(
         answer = llm_call_fn(
             prompt,
             role="architect_general",
-            max_tokens=512,
+            max_tokens=1024,
             enable_thinking=True,
+            reasoning_effort=20,
             reasoning_budget_tokens=tier3_reasoning_budget,
         ).strip()
         t3_wall = time.perf_counter() - t3_start
@@ -128,8 +129,9 @@ def run_tier2_first_consultation(
         answer = llm_call_fn(
             arch_prompt,
             role="architect_general",
-            max_tokens=512,
+            max_tokens=1024,
             enable_thinking=True,
+            reasoning_effort=20,
             reasoning_budget_tokens=tier3_reasoning_budget,
         ).strip()
         t3_wall = time.perf_counter() - t3_start

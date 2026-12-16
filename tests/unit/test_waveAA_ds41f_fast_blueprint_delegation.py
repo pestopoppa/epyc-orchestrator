@@ -161,6 +161,6 @@ def test_prompt_contains_concrete_blueprint_within_line_budget():
         "recurrence/monoid/equations",
         "edge cases",
         "I/O spec",
-        "I|brief:...|to:coder_escalation",
+        '<delegate to="coder_escalation">...</delegate>',
     ):
         assert phrase in prompt

@@ -1045,9 +1045,8 @@ class TestArchitectPromptBuilders:
         from src.prompt_builders import build_architect_investigate_prompt
 
         prompt = build_architect_investigate_prompt("What is X?")
-        assert "D|" in prompt
-        assert "I|" in prompt
-        assert "brief:" in prompt
+        assert "<answer>" in prompt
+        assert "<delegate to=" in prompt
         assert "Question:" in prompt
         assert "open questions" in prompt
         assert "Do NOT propose an implementation" in prompt

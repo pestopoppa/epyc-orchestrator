@@ -70,6 +70,7 @@ from .chat_delegation_decision import (
     _classify_failure_reason,
     _extract_toon_decision,
     _parse_architect_decision,
+    _parse_native_architect_decision,
     _strip_think,
     resolve_architect_decision,
 )
@@ -99,8 +100,10 @@ def _min_synthesis_remaining_s(architect_role: str) -> float:
 
 def _latest_clean_report(full_reports: list[str]) -> str | None:
     for r in reversed(full_reports or []):
-        if isinstance(r, str) and r.strip() and not r.startswith(
-            ("[ERROR:", "[Delegation timeout")
+        if (
+            isinstance(r, str)
+            and r.strip()
+            and not r.startswith(("[ERROR:", "[Delegation timeout"))
         ):
             return r
     return None
@@ -247,6 +250,23 @@ def _run_architect_decision(
                 and len(text) >= max_unclosed_think_chars
             ):
                 return True
+            if (
+                not ds41f_thinking_on
+                or "</think>" in text.lower()
+                or text.lstrip().lower().startswith(("<answer>", "<delegate"))
+            ):
+                post_think = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
+                post_think = re.split(r"<think>", post_think, maxsplit=1, flags=re.IGNORECASE)[0]
+                if any(
+                    match.group(1).strip()
+                    for match in re.finditer(
+                        r"<delegate\b[^>]*>(.*?)</delegate>", post_think, re.S | re.I
+                    )
+                ) or any(
+                    match.group(1).strip()
+                    for match in re.finditer(r"<answer>(.*?)</answer>", post_think, re.S | re.I)
+                ):
+                    return True
             if _toon_re.search(_strip_think(text)):
                 return True
             if _think_reentry_re.search(text):
@@ -290,6 +310,10 @@ def _run_architect_decision(
                 arch_repl._tool_invocations,
                 _classify_failure_reason(RuntimeError(stripped)),
             )
+        outside_fences = re.sub(r"```.*?```", "", stripped, flags=re.DOTALL)
+        if _parse_native_architect_decision(outside_fences) is not None:
+            arch_response = outside_fences
+            break
         # With Python, accept only a strict decision line outside the code.
         # Never mistake a directive in a string/comment for the computed answer.
         fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", stripped, re.DOTALL)

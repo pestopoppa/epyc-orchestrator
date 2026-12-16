@@ -15,9 +15,9 @@ def fields(template):
 def test_template_placeholders_and_decision_protocol():
     assert fields(INVESTIGATE) == {"valid_roles_section", "context_section", "question"}
     assert fields(SYNTHESIS) == {"investigate_option", "question", "report"}
-    assert "D|" in INVESTIGATE and "I|brief:description of task|to:role_name" in INVESTIGATE
-    assert "D|" in SYNTHESIS and "D|Approved" in SYNTHESIS
-    assert "Do not emit D|Approved" in SYNTHESIS
+    assert "<answer>" in INVESTIGATE and '<delegate to="role_name">' in INVESTIGATE
+    assert "<answer>" in SYNTHESIS and "<answer>Approved</answer>" in SYNTHESIS
+    assert "Do not emit <answer>Approved</answer>" in SYNTHESIS
 
 
 def test_symbolic_computation_and_heavy_delegation():
@@ -36,8 +36,8 @@ def test_symbolic_computation_and_heavy_delegation():
         "governing equations",
         "key invariant",
         "verification check",
-        "to:coder_escalation",
-        "to:worker_general",
+        '<delegate to="coder_escalation">',
+        '<delegate to="worker_general">',
         "grinding long arithmetic",
     ):
         assert guidance in INVESTIGATE

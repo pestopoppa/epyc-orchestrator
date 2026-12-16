@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -166,6 +167,22 @@ _FACTUAL_QUESTION_PREFIXES = (
 # Task types that require multi-step REPL execution and cannot be handled
 # by the cheap-first single-shot path.
 _REPL_ONLY_TASK_TYPES = frozenset({"coder", "agentic"})
+
+def _is_architect_direct_mcq(prompt: str, context: str = "") -> bool:
+    """Wave AY-3: short non-code, non-repo MCQs default to 1-call direct DS41F."""
+    if os.environ.get("ORCHESTRATOR_ARCHITECT_MCQ_DIRECT_FAST", "1") == "0":
+        return False
+    prompt = prompt or ""
+    if len(prompt) > 2500 or len((context or "").strip()) >= 2000 or "```" in prompt:
+        return False
+    if len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", prompt)) < 2:
+        return False
+    return not re.search(
+        r"\b(?:write\s+a\s+(?:function|program|script)|implement|repository|codebase|file\s+path|patch)\b",
+        prompt,
+        re.IGNORECASE,
+    )
+
 
 router = APIRouter()
 
@@ -1338,12 +1355,18 @@ async def _handle_chat(
             and getattr(routing, "routing_strategy", "")
             == "decision_model_pre_routing:closed_book_factual"
         )
-        if _closed_book_fast and execution_mode != "direct":
-            # Wave AU-1: promoted closed-book factual -> single-call DS41F direct.
+        _architect_direct_fast = _closed_book_fast or (
+            str(initial_role) == "architect_general"
+            and forced_mode is None
+            and request.real_mode
+            and _is_architect_direct_mcq(request.prompt, request.context or "")
+        )
+        if _architect_direct_fast and execution_mode != "direct":
+            # Wave AU-1/AY-3: closed-book factual and short non-code MCQs -> 1-call DS41F direct.
             execution_mode = "direct"
         if execution_mode == "delegated" or (
             str(initial_role) == "architect_general"
-            and not _closed_book_fast
+            and not _architect_direct_fast
             and forced_mode is None
             and request.real_mode
             and request.task_root is None

@@ -69,7 +69,7 @@ def test_prompt_split_preserves_legacy_builder():
     assert "UNIQUE_QUESTION" in legacy and "UNIQUE_EVIDENCE" in legacy
     assert "UNIQUE_QUESTION" not in system and "UNIQUE_EVIDENCE" not in system
     assert "UNIQUE_QUESTION" in user and "UNIQUE_EVIDENCE" in user
-    assert "I|brief:" in system
+    assert "<delegate to=" in system
 
 
 @pytest.mark.parametrize("recover", [True, False])
@@ -140,11 +140,11 @@ def test_architect_system_role_with_narrow_stub_fallback(monkeypatch, narrow):
     assert "UNIQUE_QUESTION" in prompt
     if narrow:
         assert kwargs == {}
-        assert "I|brief:" in prompt
+        assert "<delegate to=" in prompt
     else:
-        assert "I|brief:" in kwargs["system_prompt"]
+        assert "<delegate to=" in kwargs["system_prompt"]
         assert "UNIQUE_QUESTION" not in kwargs["system_prompt"]
-        assert "I|brief:" not in prompt
+        assert "<delegate to=" not in prompt
 
 
 @pytest.mark.parametrize(

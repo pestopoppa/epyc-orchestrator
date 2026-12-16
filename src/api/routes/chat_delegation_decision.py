@@ -82,7 +82,9 @@ def _valid_direct_answer(answer: object) -> bool:
         isinstance(answer, str)
         and bool(answer.strip())
         and answer.strip().lower() not in _DIRECT_PLACEHOLDERS
-        and (answer.strip() in tuple("ABCDEFGHIJ") or answer.strip().lower() not in _PROSE_STOPWORDS)
+        and (
+            answer.strip() in tuple("ABCDEFGHIJ") or answer.strip().lower() not in _PROSE_STOPWORDS
+        )
     )
 
 
@@ -115,7 +117,7 @@ def _extract_boxed_or_final_answer(text: str) -> str | None:
     tagged = re.findall(r"<answer>(.*?)</answer>", text, re.DOTALL | re.IGNORECASE)
     if tagged:
         inner = tagged[-1].strip()
-        if inner and _valid_direct_answer(inner):
+        if inner and "[ERROR:" not in inner.upper() and _valid_direct_answer(inner):
             return inner
     matches = list(_FINAL_ANSWER_LINE_RE.finditer(text))
     if not matches:
@@ -198,6 +200,65 @@ def _extract_toon_decision(text: str) -> str | None:
     return None
 
 
+def _parse_native_architect_decision(text: str) -> dict | None:
+    """Read explicit native decisions outside reasoning; the last valid tag wins."""
+    # Also handle orphan closes and case variants from streamed model output.
+    text = re.split(r"</think>", text, flags=re.IGNORECASE)[-1]
+    text = re.split(r"<think>", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    decisions = []
+    delegates = list(re.finditer(r"<delegate\b([^>]*)>(.*?)</delegate>", text, re.S | re.I))
+    if delegates:
+        match = delegates[-1]
+        brief = match.group(2).strip()
+        if brief:
+            attrs = {
+                m.group(1).lower(): next(v for v in m.groups()[1:] if v is not None)
+                for m in re.finditer(
+                    r"\b(to|mode)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))",
+                    match.group(1),
+                    re.I,
+                )
+            }
+            roles = _valid_delegate_roles()
+            role = _normalize_delegate_role(attrs.get("to", "coder_escalation"))
+            if role not in roles:
+                role = (
+                    "coder_escalation" if "coder_escalation" in roles else next(iter(sorted(roles)))
+                )
+            mode = attrs.get("mode", "react").lower()
+            if mode not in ("react", "repl", "direct"):
+                mode = "react"
+            decisions.append(
+                (
+                    match.start(),
+                    {
+                        "mode": "investigate",
+                        "answer": "",
+                        "brief": brief,
+                        "delegate_to": role,
+                        "delegate_mode": mode,
+                    },
+                )
+            )
+    for match in re.finditer(r"<answer>(.*?)</answer>", text, re.S | re.I):
+        answer = match.group(1).strip()
+        # Explicit answer tags allow short values and structured or prose answers.
+        if answer and "[ERROR:" not in answer.upper():
+            decisions.append(
+                (
+                    match.start(),
+                    {
+                        "mode": "direct",
+                        "answer": answer,
+                        "brief": "",
+                        "delegate_to": "",
+                        "delegate_mode": "react",
+                    },
+                )
+            )
+    return max(decisions, key=lambda item: item[0])[1] if decisions else None
+
+
 def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | None:
     """Parse architect's TOON-encoded decision.
 
@@ -229,6 +290,9 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
         delegate_to, delegate_mode ("react"/"repl"); or ``None`` when
         ``strict=True`` and the response did not parse with confidence.
     """
+    native = _parse_native_architect_decision(response)
+    if native is not None:
+        return native
     text = _strip_think(response).strip()
     if not text:
         if strict or response.strip():
@@ -296,7 +360,7 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
                         rescue = last_toon[-1]
                 if rescue:
                     raw_answer = rescue.group(1).upper()
-                elif (extracted := _extract_boxed_or_final_answer(raw_answer)):
+                elif extracted := _extract_boxed_or_final_answer(raw_answer):
                     raw_answer = extracted
                 elif strict and not (
                     re.search(r"[=\\]|[∑∫√]", raw_answer)
@@ -498,6 +562,9 @@ def resolve_architect_decision(
            (``decision_answer.startswith("[ERROR:")``) to end the loop and
            surface/escalate the failure -- no new plumbing needed downstream.
     """
+    native = _parse_native_architect_decision(response)
+    if native is not None:
+        return native
     response = _strip_think(response).strip()
     strict = _parse_architect_decision(response, strict=True)
     if strict is not None:

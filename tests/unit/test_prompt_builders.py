@@ -1236,9 +1236,9 @@ class TestBuildArchitectInvestigatePrompt:
 
         result = build_architect_investigate_prompt("What is the capital of France?")
         assert "What is the capital of France?" in result
-        assert "D|" in result  # Direct answer format
-        assert "I|" in result  # Investigate/delegate format
-        assert "brief:" in result
+        assert "<answer>" in result  # Direct answer format
+        assert "<delegate" in result  # Investigate/delegate format
+        assert "<delegate to=" in result
 
     def test_with_context(self):
         from src.prompt_builders import build_architect_investigate_prompt
@@ -1251,8 +1251,8 @@ class TestBuildArchitectInvestigatePrompt:
         assert "Evidence bundle" in result
         assert "not a solution plan" in result
         # Structural: Should have both D| and I| decision options
-        assert result.count("D|") >= 1
-        assert result.count("I|") >= 1
+        assert result.count("<answer>") >= 1
+        assert result.count("<delegate") >= 1
 
     def test_discovery_framing_is_non_prescriptive(self):
         from src.prompt_builders import build_architect_investigate_prompt
@@ -1328,8 +1328,8 @@ class TestBuildArchitectInvestigatePrompt:
         assert "worker_explore" not in result
         assert "worker_fast" not in result
         # Structural: Options should be distinct (D| and I| both present)
-        assert result.count("D|") >= 1
-        assert result.count("I|") >= 1
+        assert result.count("<answer>") >= 1
+        assert result.count("<delegate") >= 1
 
 
 class TestBuildArchitectSynthesisPrompt:
@@ -1346,7 +1346,7 @@ class TestBuildArchitectSynthesisPrompt:
         )
         assert "What is X?" in result
         assert "Investigation found: X is Y." in result
-        assert "D|" in result  # Direct answer format
+        assert "<answer>" in result  # Direct answer format
         # Structural: Should be substantial multiline synthesis prompt
         assert len(result) > 200
         assert result.count("\n") > 5
@@ -1358,7 +1358,7 @@ class TestBuildArchitectSynthesisPrompt:
         # Should allow another investigation
         assert "I|" in result or "investigation" in result.lower()
         # Structural: Should have decision format options
-        assert result.count("D|") >= 1 or result.count("I|") >= 1
+        assert result.count("<answer>") >= 1 or result.count("<delegate") >= 1
 
     def test_no_investigation_at_max_loops(self):
         from src.prompt_builders import build_architect_synthesis_prompt
@@ -1371,7 +1371,7 @@ class TestBuildArchitectSynthesisPrompt:
         investigate_mentioned = any("loop" in line and "3/3" in line for line in lines)
         assert not investigate_mentioned
         # Structural: Should still have decision option
-        assert "D|" in result
+        assert "<answer>" in result
 
     def test_truncates_long_report(self):
         from src.prompt_builders import build_architect_synthesis_prompt
@@ -1381,7 +1381,7 @@ class TestBuildArchitectSynthesisPrompt:
         # Report should be truncated to 6000 chars
         assert result.count("x") < 7000
         # Structural: Should still have decision options
-        assert "D|" in result
+        assert "<answer>" in result
 
 
 # ── build_formalizer_prompt ───────────────────────────────────────────────
