@@ -86,6 +86,26 @@ from .chat_delegation_reports import (
 log = logging.getLogger(__name__)
 
 
+def _min_synthesis_remaining_s(architect_role: str) -> float:
+    """Wave AW-3: minimum remaining deadline needed to start an architect synthesis turn."""
+    raw = os.environ.get("ORCHESTRATOR_DELEGATION_MIN_SYNTHESIS_REMAINING_S")
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return 120.0 if architect_role in DS41F_ROLES else 30.0
+
+
+def _latest_clean_report(full_reports: list[str]) -> str | None:
+    for r in reversed(full_reports or []):
+        if isinstance(r, str) and r.strip() and not r.startswith(
+            ("[ERROR:", "[Delegation timeout")
+        ):
+            return r
+    return None
+
+
 def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
     """Wave AT: bounded n_tok floor when DS41F thinking is on (fits 180s queue timeout)."""
     from src.api.routes import chat_delegation_config as _cfg
@@ -1533,6 +1553,19 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
             stats["break_reason"] = "wall_clock_budget"
             break
+        if loop > 0:
+            _min_synth_s = _min_synthesis_remaining_s(architect_role)
+            _remaining_s = delegation_deadline_s - time.perf_counter()
+            if _remaining_s < _min_synth_s and _latest_clean_report(full_reports) is not None:
+                log.warning(
+                    "Skipping architect synthesis loop %d: %.1fs remaining < %.1fs margin; "
+                    "preserving clean specialist report",
+                    loop,
+                    _remaining_s,
+                    _min_synth_s,
+                )
+                stats["break_reason"] = "deadline_margin_preserve_report"
+                break
         phase_start = time.perf_counter()
 
         # ── Phase A: Architect call with computation REPL ──
@@ -1918,6 +1951,15 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             and not _specialist_output_incomplete(full_reports[-1], specialist_infer_meta)
         ):
             return full_reports[-1], stats
+        _clean_report = _latest_clean_report(full_reports)
+        if _clean_report is not None and (
+            stats.get("break_reason") == "deadline_margin_preserve_report"
+            or (
+                delegation_deadline_s - time.perf_counter()
+                < _min_synthesis_remaining_s(architect_role)
+            )
+        ):
+            return _clean_report, stats
         if time.perf_counter() >= delegation_deadline_s or (
             cfg.skip_synthesis_on_timeout
             and stats.get("break_reason") == "specialist_timeout"

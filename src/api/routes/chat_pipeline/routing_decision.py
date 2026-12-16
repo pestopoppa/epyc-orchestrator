@@ -590,6 +590,31 @@ def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
     return chosen
 
 
+_LONG_DOC_CODE_DEF_RE = re.compile(
+    r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|#include\s*[<\"])"
+)
+
+
+def _should_keep_long_doc_on_frontdoor(
+    prompt: str, context: str, live_roles: set[str] | frozenset[str]
+) -> bool:
+    """Wave AW-3: long non-code prose documents belong on the 256K frontdoor."""
+    if os.environ.get("ORCHESTRATOR_LONG_DOC_FRONTDOOR_GUARD", "1") == "0":
+        return False
+    if "frontdoor" not in live_roles:
+        return False
+    try:
+        threshold = int(os.environ.get("ORCHESTRATOR_LONG_DOC_MIN_CHARS", "12000"))
+    except ValueError:
+        threshold = 12000
+    text = (prompt or "") + (context or "")
+    if len(text) < threshold:
+        return False
+    if "```" in text or _LONG_DOC_CODE_DEF_RE.search(text):
+        return False
+    return True
+
+
 def _promote_frontdoor_specialist_route(
     prompt: str, context: str, live_roles: set[str] | frozenset[str]
 ) -> tuple[str, str] | None:
@@ -747,13 +772,19 @@ def select_initial_route(
         if gate_meta["decision_model_used"]:
             target_role = gate_meta["decision_model_gate"]["role"]
             routing_strategy = "decision_model_pre_routing"
-            if target_role == "frontdoor":
+            if target_role in ("frontdoor", "coder_escalation"):
                 try:
                     from src.registry.stack_priors import live_stack_role_ids
 
                     live_roles = set(live_stack_role_ids())
                 except Exception:
                     live_roles = set()
+            if target_role == "coder_escalation" and _should_keep_long_doc_on_frontdoor(
+                request.prompt, request.context or "", live_roles
+            ):
+                target_role = "frontdoor"
+                routing_strategy = "decision_model_pre_routing:long_doc_frontdoor"
+            elif target_role == "frontdoor":
                 promotion = _promote_frontdoor_specialist_route(
                     request.prompt, request.context or "", live_roles
                 )

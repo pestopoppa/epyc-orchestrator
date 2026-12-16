@@ -127,6 +127,10 @@ def _should_use_direct(prompt: str, context: str | None) -> bool:
 
     prompt_lower = prompt.lower()
 
+    # Code-execution prediction tasks must run in the REPL (exact vs. mental simulation)
+    if _requires_executable_verification(prompt, context):
+        return False
+
     # Never short-circuit coding tasks or multi-step indicators
     if any(kw in prompt_lower for kw in _REPL_KEYWORDS):
         return False
@@ -196,6 +200,35 @@ def _requires_symbolic_repl(prompt: str, context: str | None = None) -> bool:
     return False
 
 
+_EXEC_DEF_RE = re.compile(r"(?:^|\n)\s*def\s+[A-Za-z_]\w*\s*\(")
+_EXEC_ASSERT_RE = re.compile(r"assert\s+[A-Za-z_]\w*\s*\(")
+_EXEC_CUE_RE = re.compile(
+    r"\b(?:predict\s+the\s+(?:exact\s+)?output|"
+    r"what\s+(?:is\s+the\s+output|does\s+\w+\s+return|will\s+be\s+(?:returned|printed|output))|"
+    r"output\s+of\s+(?:calling\s+)?[A-Za-z_]\w*\s*\(|"
+    r"find\s+(?:an?\s+)?input\b.*?\b(?:produces|returns|outputs|gives)|"
+    r"given\s+the\s+(?:following\s+)?(?:python\s+)?(?:function|code)\b.*?\b(?:output|input|assert|return))\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_EXEC_MCQ_RE = re.compile(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]")
+
+
+def _requires_executable_verification(prompt: str, context: str | None = None) -> bool:
+    """True for short code-output/input prediction prompts best answered by executing code."""
+    import os
+
+    if os.environ.get("ORCHESTRATOR_REPL_EXEC_VERIFY_GUARD", "1").strip() == "0":
+        return False
+    if len((context or "").strip()) >= 4000:
+        return False
+    prompt = prompt or ""
+    if not _EXEC_DEF_RE.search(prompt):
+        return False
+    if len(_EXEC_MCQ_RE.findall(prompt)) >= 2:
+        return False
+    return bool(_EXEC_ASSERT_RE.search(prompt) or _EXEC_CUE_RE.search(prompt))
+
+
 @routing_stage_timing.timed_stage("mode")
 def _select_mode(
     prompt: str,
@@ -229,6 +262,10 @@ def _select_mode(
 
     # Symbolic state-simulation & explicit tool-requiring requests need REPL; MemRL must not demote them.
     if _requires_symbolic_repl(prompt, context):
+        return "repl"
+
+    # Executable code verification: running the code is exact, mental simulation is not.
+    if _requires_executable_verification(prompt, context):
         return "repl"
 
     if detect_tool_requirement(prompt)[0]:

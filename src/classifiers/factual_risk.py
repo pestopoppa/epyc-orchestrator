@@ -43,16 +43,58 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
         re.IGNORECASE,
     ):
         return False
+    if re.search(
+        r"\b(?:ASC\s+Topic|U\.S\.\s+GAAP|IFRS|SEC\s+filers|CFR|"
+        r"IRC\s+Section|ISO\s+\d+|RFC\s+\d+|statute|subsection|clause|regulation)\b"
+        r"|\bexact\s+(?:effective\s+)?date\b"
+        r"|\bwho\s+(?:won|received|was\s+awarded|authored|composed|discovered|"
+        r"invented|founded|directed)\b.*\b(?:1[5-9]\d{2}|20[0-2]\d)\b"
+        r"|\b(?:award|prize|medal|fellowship)\s+in\s+(?:1[89]\d{2}|20[0-2]\d)\b"
+        r"|\bif\s+you\s+do\s+not\s+know\s+the\s+answer\b"
+        r"|\bsay\s+[\"']i\s+don't\s+know[\"']",
+        prompt,
+        re.IGNORECASE | re.DOTALL,
+    ):
+        return True
+    if len(prompt.strip()) > 420 or re.search(
+        r"\b(?:python|javascript|typescript|java|c\+\+|rust|golang|sql|regex|algorithm|"
+        r"function|program|implement|write\s+a\s+(?:script|function|class|program)|"
+        r"debug|refactor|compile)\b"
+        r"|\b(?:solve|prove|evaluate|simplify|factor|integral|derivative|matrix|"
+        r"polynomial|equation|probability|find\s+the\s+value\s+of|how\s+many\s+ways)\b"
+        r"|\\(?:frac|sum|int|sqrt)\b"
+        r"|\b(?:explain|describe|compare|contrast|summarize|outline|list\s+\d+|"
+        r"give\s+(?:me\s+)?examples|why\s+(?:does|do|is|are|did|would)|"
+        r"how\s+(?:does|do|to|can|would|should)|pros\s+and\s+cons|"
+        r"difference\s+between|advantages\s+of)\b",
+        prompt,
+        re.IGNORECASE,
+    ):
+        return False
+
+    year = re.search(r"\b(?:1[4-9]\d{2}|20[0-2]\d)\b", prompt)
+    specific = re.search(
+        r"\b(?:in\s+what\s+year|what\s+year\s+(?:was|did|were)|"
+        r"on\s+what\s+(?:exact\s+)?date|what\s+(?:was|is)\s+the\s+"
+        r"(?:full\s+|middle\s+|birth\s+|maiden\s+|original\s+|official\s+)?name\s+of\s+the|"
+        r"who\s+(?:was|is)\s+the\s+(?:(?:first|second|third|fourth|last|only)\s+recipient|"
+        r"first|second|third|fourth|last|only|author|"
+        r"co-author|director|founder|co-founder|creator|inventor|composer|editor|"
+        r"governor|mayor|president|prime\s+minister|chancellor|archbishop|recipient|winner)"
+        r"\s+of)\b",
+        prompt,
+        re.IGNORECASE,
+    )
+    if specific:
+        return True
+    if len(prompt.strip()) < 55 and not year:
+        return False
     return bool(
-        re.search(
-            r"\b(?:ASC\s+Topic|U\.S\.\s+GAAP|IFRS|SEC\s+filers|CFR|"
-            r"IRC\s+Section|ISO\s+\d+|RFC\s+\d+|statute|subsection|clause|regulation)\b"
-            r"|\bexact\s+(?:effective\s+)?date\b"
-            r"|\bwho\s+(?:won|received|was\s+awarded|authored|composed|discovered|"
-            r"invented|founded|directed)\b.*\b(?:1[5-9]\d{2}|20[0-2]\d)\b"
-            r"|\b(?:award|prize|medal|fellowship)\s+in\s+(?:1[89]\d{2}|20[0-2]\d)\b"
-            r"|\bif\s+you\s+do\s+not\s+know\s+the\s+answer\b"
-            r"|\bsay\s+[\"']i\s+don't\s+know[\"']",
+        (year and "?" in prompt and re.search(r"\b(?:who|what|which|where|when)\b", prompt, re.I))
+        or re.search(
+            r"\b(?:born\s+in|died\s+in|buried\s+in|published\s+in|released\s+in|"
+            r"directed\s+by|written\s+by|composed\s+by|named\s+after|alma\s+mater|"
+            r"headquartered\s+in|won\s+the|received\s+the|awarded\s+the)\b.*\?",
             prompt,
             re.IGNORECASE | re.DOTALL,
         )
