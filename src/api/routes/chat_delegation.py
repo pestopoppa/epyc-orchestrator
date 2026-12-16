@@ -790,6 +790,39 @@ def _specialist_output_incomplete(text: str, metadata: dict) -> bool:
     )
 
 
+_VERIFIED_FAST_EXIT_DISCOVERY_RE = re.compile(
+    r"\b(?:map\s+the\s+open\s+questions|identify\s+the\s+files|file\s+relationships"
+    r"|missing\s+evidence|discovery\s+only|do\s+not\s+propose\s+a\s+solution"
+    r"|subtask\s+\d|part\s+1\s+of)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_verified_standalone_specialist_result(
+    *,
+    loop: int,
+    brief: str,
+    delegate_to: str,
+    report: str,
+    specialist_tools: int,
+    specialist_infer_meta: dict,
+) -> bool:
+    """Wave AZ-3: skip the CPU architect rubber-stamp for REPL-verified specialist answers."""
+    if os.environ.get("ORCHESTRATOR_DELEGATION_VERIFIED_FAST_EXIT", "1") == "0":
+        return False
+    meta = specialist_infer_meta or {}
+    return bool(
+        loop == 0
+        and delegate_to in {"coder_escalation", "worker_general"}
+        and isinstance(report, str)
+        and report.strip()
+        and not report.startswith(("[ERROR:", "[Delegation timeout"))
+        and not _specialist_output_incomplete(report, meta)
+        and meta.get("verified_clean") is True
+        and not _VERIFIED_FAST_EXIT_DISCOVERY_RE.search(brief or "")
+    )
+
+
 def _is_coding_task(question: str) -> bool:
     return any(
         signal in question.lower()
@@ -1216,6 +1249,20 @@ def _run_specialist_loop(
                 # Specialist already reached a terminal answer; return directly
                 # instead of spending another architect synthesis turn.
                 report_rescued = True
+                # Wave AZ-3: REPL executed real code/tools and reached FINAL() cleanly.
+                if not (getattr(result, "error", "") or "").strip() and report.strip():
+                    _has_non_final_exec = any(
+                        ln.strip()
+                        and not ln.strip().startswith("#")
+                        and not ln.strip().startswith("FINAL(")
+                        for ln in (code or "").splitlines()
+                    )
+                    if (
+                        _has_non_final_exec
+                        or _turn > 0
+                        or getattr(deleg_repl, "_tool_invocations", 0) > 0
+                    ):
+                        infer_meta_last["verified_clean"] = True
                 break
             deleg_last_output = result.output or ""
             deleg_last_error = result.error or ""
@@ -1943,6 +1990,23 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         )
 
         log.info(f"Specialist {delegate_to} done ({phase_b_ms:.0f}ms, {len(final_report)} chars)")
+
+        if _is_verified_standalone_specialist_result(
+            loop=loop,
+            brief=brief,
+            delegate_to=delegate_to,
+            report=final_report,
+            specialist_tools=deleg_tools if _cached is None else 0,
+            specialist_infer_meta=specialist_infer_meta,
+        ):
+            log.info(
+                "Verified specialist fast-exit (role=%s, tools=%d): skipping redundant architect loop-1 review",
+                delegate_to,
+                deleg_tools if _cached is None else 0,
+            )
+            stats["break_reason"] = "verified_specialist_fast_exit"
+            run.finalize_tool_stats(loop + 1)
+            return final_report, stats
 
         # Specialist timeout is a strong signal of lock pressure or decode stall.
         # Force synthesis immediately instead of re-delegating into another stall.

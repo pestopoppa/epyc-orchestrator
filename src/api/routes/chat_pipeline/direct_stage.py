@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import asdict
 from contextlib import nullcontext
 
 from src.api.models import ChatRequest, ChatResponse
@@ -30,6 +31,11 @@ from src.api.routes.chat_pipeline.telemetry import (
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
 from src.api.structured_logging import task_extra
 from src.llm_primitives import LLMPrimitives
+from src.routing.uncertainty_gate import (
+    evaluate_uncertainty_voi,
+    summarize_completion_probabilities,
+    uncertainty_gate_mode,
+)
 from src.backends.repl_thinking_budget import (
     DS41F_ROLES,
     ds41f_reasoning_effort,
@@ -121,7 +127,6 @@ def _concise_lookup_hint(prompt: str) -> str:
         if m_head and not _OPEN_ENDED_RE.search(prompt):
             return _CONCISE_HINT
     return ""
-
 
 
 def _cap_direct_tokens(request: ChatRequest, default_tokens: int) -> int:
@@ -222,7 +227,12 @@ def _execute_direct_with_budget(
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
-    if is_code_task and not is_debug_task and not is_mcq and not _NON_PYTHON_LANG_RE.search(request.prompt):
+    if (
+        is_code_task
+        and not is_debug_task
+        and not is_mcq
+        and not _NON_PYTHON_LANG_RE.search(request.prompt)
+    ):
         direct_prompt = (
             "Respond with ONLY valid Python code. No explanations, no markdown formatting. "
             "Start directly with imports or function definitions.\n\n" + direct_prompt
@@ -266,7 +276,21 @@ def _execute_direct_with_budget(
     if is_ds41f:
         stop_seqs = [stop for stop in stop_seqs if stop != "\n\n\n"]
 
+    gate_mode = uncertainty_gate_mode()
+    gate_enabled = (
+        gate_mode in ("shadow", "enforce")
+        and str(initial_role) == "frontdoor"
+        and request.n_probs is None
+        and len(request.prompt or "") <= 4000
+        and len(request.context or "") < 2000
+    )
+    effective_n_probs = 2 if gate_enabled else request.n_probs
+    gate_telemetry = None
+    direct_called = False
+
     def direct_call(n_tokens: int) -> str:
+        nonlocal direct_called
+        direct_called = True
         controls = (
             thinking_controls_scope(
                 enable_thinking=True,
@@ -283,7 +307,7 @@ def _execute_direct_with_budget(
                 skip_suffix=True,
                 stop_sequences=stop_seqs,
                 json_schema=request.output_schema,
-                n_probs=request.n_probs,
+                n_probs=effective_n_probs,
             )
         return split_orphan_think(output)[1] if is_ds41f else output
 
@@ -396,6 +420,72 @@ def _execute_direct_with_budget(
         except Exception as e2:
             answer = f"[ERROR: Direct LLM call failed after retry: {e2}]"
 
+    if gate_enabled and direct_called and answer and not answer.startswith("[ERROR"):
+        try:
+            meta = (
+                primitives.get_last_inference_meta() or {}
+                if hasattr(primitives, "get_last_inference_meta")
+                else {}
+            )
+            summary = summarize_completion_probabilities(
+                meta.get("completion_probabilities"), answer_text=answer
+            )
+            admission = getattr(state, "admission", None)
+            urls = getattr(primitives, "server_urls", None) or {}
+
+            def queue_depth(role: str, fallback: int) -> int:
+                raw = urls.get(role, "") if isinstance(urls, dict) else ""
+                if not isinstance(raw, str) or not raw or admission is None:
+                    return fallback
+                try:
+                    snapshots = [
+                        admission.slot_capacity(url.strip(), role=role) for url in raw.split(",")
+                    ]
+                    if not snapshots or any(snapshot is None for snapshot in snapshots):
+                        return fallback
+                    return sum(snapshot.queued for snapshot in snapshots)
+                except Exception:
+                    return fallback
+
+            decision = evaluate_uncertainty_voi(
+                summary,
+                queue_depth_gpu1=queue_depth("coder_escalation", 0),
+                queue_depth_arch=queue_depth("architect_general", 2),
+                is_code_task=is_code_task or is_debug_task,
+            )
+            gate_telemetry = asdict(decision)
+            routing.uncertainty_gate = gate_telemetry
+            if decision.action != "accept":
+                log.info(
+                    "Uncertainty gate %s: %s (%s)", gate_mode, decision.action, decision.reason
+                )
+            if gate_mode == "enforce" and decision.action != "accept":
+                target = (
+                    "coder_escalation"
+                    if decision.action == "escalate_gpu1"
+                    else "architect_general"
+                )
+                upgrade_controls = (
+                    thinking_controls_scope(enable_thinking=True, reasoning_effort=15)
+                    if target == "architect_general"
+                    else nullcontext()
+                )
+                with upgrade_controls:
+                    upgraded = primitives.llm_call(
+                        direct_prompt, role=target, n_tokens=768, skip_suffix=True
+                    )
+                if isinstance(upgraded, str):
+                    upgraded = (
+                        split_orphan_think(upgraded)[1].strip()
+                        if target == "architect_general"
+                        else upgraded.strip()
+                    )
+                    if upgraded and not upgraded.startswith("[ERROR:"):
+                        answer = upgraded
+                        initial_role = target
+        except Exception:
+            log.debug("Uncertainty gate failed open", exc_info=True)
+
     # Defense-in-depth: truncate if model loops back to prompt
     if answer and not answer.startswith("[ERROR"):
         answer = _truncate_looped_answer(answer, direct_prompt)
@@ -443,6 +533,7 @@ def _execute_direct_with_budget(
                 "final_answer_role": str(initial_role),
                 "answer_chars": answer_chars,
                 **llm_completion_meta(primitives),
+                **({"uncertainty_gate": gate_telemetry} if gate_telemetry else {}),
                 # M-11a2b: the answer itself, not just its length. `answer_chars`
                 # alone is why every episodic row could say a route succeeded but
                 # never what it produced.
@@ -489,7 +580,9 @@ def _execute_direct_with_budget(
         prompt_eval_ms=primitives.total_prompt_eval_ms,
         generation_ms=primitives.total_generation_ms,
         predicted_tps=primitives._last_predicted_tps,
-        completion_probabilities=llm_completion_probabilities(primitives),
+        completion_probabilities=(
+            llm_completion_probabilities(primitives) if request.n_probs else []
+        ),
         http_overhead_ms=primitives.total_http_overhead_ms,
         skills_retrieved=len(routing.skill_ids),
         **wave_ai_telemetry(routing),

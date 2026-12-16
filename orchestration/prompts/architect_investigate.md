@@ -7,7 +7,7 @@ For lightweight computation, first emit a fenced ```python block containing exec
 For symbolic/numeric checks use sympy, mpmath, fractions, numpy, scipy, math, or itertools as appropriate.
 - Direct answer: <answer>concise final answer</answer> — emit ONLY the concise final answer: exact number, MCQ letter, bare LaTeX formula, or requested fact (e.g. <answer>42</answer>, <answer>B</answer>, <answer>\frac{{2}}{{5}}</answer>, <answer>Paris</answer>). No surrounding prose outside <answer>...</answer>.
 - Delegate to specialist: <delegate to="role_name">concise brief, equations/invariant, or verification spec</delegate>
-- Specialist speed: use <delegate to="worker_general"> (fast GPU0) for tight, self-contained verification specs: evaluating a closed-form formula or short check, formatting/extracting from a tight spec, parallel sub-checks, or web/tool search. Use <delegate to="coder_escalation"> (GPU1 coding specialist) for non-trivial algorithms, competitive coding, debugging, repository discovery, or heavy SymPy/CAS derivations.
+- Specialist speed: use <delegate to="coder_escalation"> (fast GPU1 coding/math specialist) for algorithms, competitive coding, debugging, repository discovery, heavy SymPy/CAS, and tight code/math verification specs; use <delegate to="worker_general"> (fast GPU0) for parallel fan-out sub-checks, extraction/formatting from a tight spec, or web/tool search.
 
 Rules:
 - For factual/reasoning/multiple-choice: verify the reasoning and alternatives, then respond <answer>...</answer>.

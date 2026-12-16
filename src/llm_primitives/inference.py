@@ -1613,10 +1613,17 @@ class InferenceMixin:
             if hasattr(request, "max_tokens"):
                 request.max_tokens = clamped
         wants_probabilities = n_probs is not None and int(n_probs) > 0
-        # Probability capture and structured chat payloads (tool calls arrive
-        # whole) both need the batch response, never the text stream.
-        batch_only = wants_probabilities or (
-            getattr(request, "chat_payload", None) is not None and on_chunk is None
+        # Tool calls and probabilities need the whole batch response. Plain chat
+        # can stream for early-stop/cancellation, but keep unobserved chat batched.
+        cp = getattr(request, "chat_payload", None)
+        batch_only = (
+            wants_probabilities
+            or (isinstance(cp, dict) and bool(cp.get("tools")))
+            or (
+                cp is not None
+                and on_chunk is None
+                and getattr(self, "_early_stop_check", None) is None
+            )
         )
         req_started = time.perf_counter()
 
@@ -1851,12 +1858,8 @@ class InferenceMixin:
                                 ),
                             },
                         )
-                    can_stream = (
-                        tap_enabled
-                        and hasattr(backend, "infer_stream_text")
-                        and _tap_should_stream_role(role)
-                        and not batch_only
-                    )
+                    can_stream = hasattr(backend, "infer_stream_text") and not batch_only
+                    tap_stream_chunks = tap_enabled and can_stream and _tap_should_stream_role(role)
                     if tap_enabled:
                         tap_metadata = _build_tap_metadata(
                             request,
@@ -1886,14 +1889,14 @@ class InferenceMixin:
                         if trace_keys:
                             tap_metadata["request_keys"] = trace_keys
                         with tap_section(role, prompt, metadata=tap_metadata) as tap:
-                            if can_stream:
+                            if tap_stream_chunks:
                                 observer = _new_observer(tap)
                                 result = backend.infer_stream_text(
                                     role_config, request, on_chunk=observer
                                 )
                             else:
                                 # Prefer streaming for cancellation support
-                                if not batch_only and hasattr(backend, "infer_stream_text"):
+                                if can_stream:
                                     observer = _new_observer()
                                     result = backend.infer_stream_text(
                                         role_config, request, on_chunk=observer
@@ -1902,7 +1905,7 @@ class InferenceMixin:
                                     result = backend.infer(role_config, request)
                                 _emit_first_output(result.output)
                             tap.set_metadata(guard_fired=guard_fired)
-                            _tap_record_tool_calls(tap, result, request, streamed=can_stream)
+                            _tap_record_tool_calls(tap, result, request, streamed=tap_stream_chunks)
                             _emit_first_output(result.output)
                             tap.write_timings(
                                 result.tokens_generated,
@@ -1920,7 +1923,7 @@ class InferenceMixin:
                         # Use streaming even without tap — each chunk is a
                         # cancellation checkpoint, preventing indefinite lock
                         # hold when the httpx batch read hangs.
-                        if not batch_only and hasattr(backend, "infer_stream_text"):
+                        if can_stream:
                             observer = _new_observer()
                             result = backend.infer_stream_text(
                                 role_config, request, on_chunk=observer

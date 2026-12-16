@@ -1321,6 +1321,62 @@ def _best_effort_last_inference_meta(primitives: Any) -> dict[str, Any]:
     return dict(getattr(primitives, "_last_inference_meta", {}) or {})
 
 
+_THINK_TRUNCATION_RETRY_PROMPT = (
+    "\n\n[SYSTEM: Your previous turn spent its budget on reasoning without emitting "
+    "executable Python. Thinking is disabled for this retry. Emit ONLY concise "
+    "executable Python code ending with FINAL(...) now \u2014 no prose, no comments-only block.]"
+)
+
+
+def _think_truncation_retry_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_REPL_THINK_TRUNCATION_RETRY", "1") != "0"
+
+
+def _think_truncation_retry_eligible(raw_llm_output: str, code: str, meta: dict[str, Any]) -> bool:
+    """True when extraction left nothing executable AND the turn burned its budget on thinking/prose."""
+    if not _think_truncation_retry_enabled() or not _is_comment_only(code):
+        return False
+    raw = raw_llm_output or ""
+    return bool(
+        (meta or {}).get("completion_reason") == "length"
+        or ("<think>" in raw and "</think>" not in raw)
+        or (code.strip() == "" and len(raw.strip()) >= 400)
+    )
+
+
+async def _think_truncation_retry(
+    deps: Any, state: Any, role: Any, prompt: str, llm_kwargs: dict[str, Any],
+) -> tuple[str, dict[str, Any]] | None:
+    """Wave AZ-2: one flag-independent thinking-off retry. Returns (output, meta) or None on failure."""
+    from src.backends.repl_thinking_budget import thinking_controls_scope
+
+    try:
+        with thinking_controls_scope(enable_thinking=False):
+            out, meta = await _call_llm_capturing_meta(
+                deps.primitives.llm_call, deps.primitives,
+                prompt + _THINK_TRUNCATION_RETRY_PROMPT, role=str(role),
+                stop_sequences=["\n```\n"], skip_suffix=True, **llm_kwargs,
+            )
+    except Exception as e:
+        log.warning("Wave AZ-2 think-truncation retry failed on turn %s (role=%s, %s); keeping primary output",
+                    getattr(state, "turns", "?"), role, type(e).__name__)
+        return None
+    meta = dict(meta or {})
+    out = out if isinstance(out, str) else ""
+    if _backend_infra_sentinel(out) or meta.get("error") or meta.get("completion_reason") in {
+        "exception", "error", "timeout", "read_timeout", "read_timeout_partial",
+        "request_error", "http_error", "server_error",
+    }:
+        log.warning("Wave AZ-2 think-truncation retry returned error/infra on turn %s (role=%s); keeping primary output",
+                    getattr(state, "turns", "?"), role)
+        return None
+    tokens = meta.get("output_tokens_reported")
+    if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+        state.aggregate_tokens += tokens
+    return out, meta
+
+
+
 async def _call_llm_capturing_meta(
     llm_call_fn: Any, primitives: Any, *args: Any, **kwargs: Any
 ) -> tuple[str, dict[str, Any]]:
@@ -2484,6 +2540,21 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
 
     code = extract_code_from_response(code)
     code = auto_wrap_final(code)
+
+    # Wave AZ-2: nothing executable survived and the turn burned its budget thinking
+    # -> one thinking-off retry (flag-independent; MF-RR-1 may be off).
+    if not _reasoning_retry_attempted and _think_truncation_retry_eligible(
+        raw_llm_output, code, _turn_call_meta,
+    ):
+        _reasoning_retry_attempted = True
+        _tt = await _think_truncation_retry(deps, state, role, prompt, llm_kwargs)
+        if _tt is not None:
+            raw_llm_output, _turn_call_meta = _tt
+            code = raw_llm_output
+            if _repl_loop_guard_enabled():
+                code = _repair_unclosed_code_fence(code)
+            code = extract_code_from_response(code)
+            code = auto_wrap_final(code)
 
     # REPL loop-guard Fix B: count consecutive no-progress turns (no file write / no FINAL).
     loop_guard_enabled = _repl_loop_guard_enabled()
