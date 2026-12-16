@@ -56,6 +56,37 @@ _DEFAULT_STACK_PRIORS_PATH = (
 _FALLBACK_VISION_ONLY_ROLES = frozenset({"worker_vision", "vision_escalation"})
 
 
+def _load_live_roles() -> dict:
+    try:
+        from src.runtime.live_lineup import load_live_lineup
+
+        roles = (load_live_lineup() or {}).get("roles")
+        return roles if isinstance(roles, dict) else {}
+    except Exception:
+        return {}
+
+
+def _build_stack_state(registry_roles: Any, live_roles: dict) -> dict:
+    out: dict = {}
+    for name, cfg in registry_roles.items():
+        if name.startswith("draft_"):
+            continue
+        entry = {
+            "model": str(getattr(cfg.model, "name", cfg.model))[:60],
+            "tier": cfg.tier,
+            "instances": getattr(cfg, "numa_instances", 1),
+        }
+        live = live_roles.get(name)
+        if isinstance(live, dict) and live.get("model_id"):
+            entry["model"] = str(live["model_id"])[:60]
+            entry["source"] = "live_lineup"
+            tps = live.get("live_decode_tps")
+            if isinstance(tps, (int, float)) and not isinstance(tps, bool):
+                entry["live_decode_tps"] = tps
+        out[name] = entry
+    return out
+
+
 def _vision_only_roles() -> frozenset[str]:
     """Return roles that serve ONLY multimodal VL traffic (declarative source).
 
@@ -1062,15 +1093,9 @@ def routing_meta(
             pass
     if state.registry and hasattr(state.registry, "roles"):
         try:
-            meta["stack_state"] = {
-                name: {
-                    "model": str(getattr(cfg.model, "name", cfg.model))[:60],
-                    "tier": cfg.tier,
-                    "instances": getattr(cfg, "numa_instances", 1),
-                }
-                for name, cfg in state.registry.roles.items()
-                if not name.startswith("draft_")
-            }
+            meta["stack_state"] = _build_stack_state(
+                state.registry.roles, _load_live_roles()
+            )
         except Exception:
             pass
     if state.hybrid_router and hasattr(state.hybrid_router, "last_decision_meta"):

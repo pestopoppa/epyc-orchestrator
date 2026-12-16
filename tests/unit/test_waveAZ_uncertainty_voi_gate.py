@@ -104,3 +104,97 @@ def test_direct_gate(monkeypatch, mock_llm_primitives, mock_app_state, mode, exp
         assert seen_controls[-1]["reasoning_effort"] == 15
         assert "reasoning_effort" not in primitives.llm_call.call_args.kwargs
     assert response.completion_probabilities == []
+
+
+@pytest.mark.parametrize("n_probs", [0, 1])
+def test_direct_gate_explicit_low_n_probs_opts_out(
+    monkeypatch, mock_llm_primitives, mock_app_state, n_probs
+):
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_MODE", "shadow")
+    primitives = mock_llm_primitives
+    primitives.llm_call.return_value = "original"
+    primitives.get_last_inference_meta.return_value = {
+        "completion_probabilities": [row(-0.7, -0.8)]
+    }
+    primitives.server_urls = {"coder_escalation": "gpu", "architect_general": "arch"}
+    mock_app_state.admission = SimpleNamespace(
+        slot_capacity=lambda *a, **k: SimpleNamespace(queued=0)
+    )
+    routing = RoutingResult(
+        task_id="az-optout", task_ir={}, use_mock=False, routing_decision=["frontdoor"]
+    )
+    with (
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._should_formalize",
+            return_value=(False, None),
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._quality_escalate",
+            side_effect=lambda a, p, pr, r, **kw: (a, r),
+        ),
+        patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"),
+        patch(
+            "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
+            return_value=False,
+        ),
+    ):
+        _execute_direct(
+            ChatRequest(prompt="Explain", real_mode=True, n_probs=n_probs),
+            routing,
+            primitives,
+            mock_app_state,
+            time.perf_counter(),
+            "frontdoor",
+        )
+    assert primitives.llm_call.call_count == 1
+    assert primitives.llm_call.call_args.kwargs["n_probs"] == n_probs
+    assert getattr(routing, "uncertainty_gate", None) is None
+
+
+def test_direct_gate_shadow_reuses_explicit_n_probs(
+    monkeypatch, mock_llm_primitives, mock_app_state
+):
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_MODE", "shadow")
+    primitives = mock_llm_primitives
+    primitives.llm_call.return_value = "original"
+    primitives.get_last_inference_meta.return_value = {
+        "completion_probabilities": [row(-0.7, -0.8)]
+    }
+    primitives.server_urls = {"coder_escalation": "gpu", "architect_general": "arch"}
+    mock_app_state.admission = SimpleNamespace(
+        slot_capacity=lambda *a, **k: SimpleNamespace(queued=0)
+    )
+    routing = RoutingResult(
+        task_id="az-n5", task_ir={}, use_mock=False, routing_decision=["frontdoor"]
+    )
+    with (
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._should_formalize",
+            return_value=(False, None),
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._quality_escalate",
+            side_effect=lambda a, p, pr, r, **kw: (a, r),
+        ),
+        patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"),
+        patch(
+            "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
+            return_value=False,
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage.llm_completion_probabilities",
+            return_value=[row(-0.7, -0.8)],
+        ),
+    ):
+        response = _execute_direct(
+            ChatRequest(prompt="Explain", real_mode=True, n_probs=5),
+            routing,
+            primitives,
+            mock_app_state,
+            time.perf_counter(),
+            "frontdoor",
+        )
+    assert primitives.llm_call.call_args_list[0].kwargs["n_probs"] == 5
+    assert routing.uncertainty_gate is not None
+    assert routing.uncertainty_gate["action"] == "consult_architect"
+    assert response.completion_probabilities == [row(-0.7, -0.8)]

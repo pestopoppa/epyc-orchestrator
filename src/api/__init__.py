@@ -95,6 +95,14 @@ async def lifespan(app: FastAPI):
         logger.info(f"Registry file not found or invalid, using defaults: {e}")
         state.registry = None
 
+    if not f.mock_mode:
+        try:
+            from src.runtime.live_lineup import publish_live_lineup_and_log_drift
+
+            publish_live_lineup_and_log_drift(min_refresh_interval_s=5.0)
+        except Exception as e:
+            logger.warning(f"Live lineup publish failed: {e}")
+
     # Core components (always initialized)
     from src.llm_primitives import LLMPrimitives
     from src.gate_runner import GateRunner

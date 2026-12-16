@@ -577,6 +577,7 @@ _NON_SCORING_HOST_ALIASES: frozenset[str] = frozenset(
 )
 
 PRIOR_SOURCE_STACK_PRIORS = "stack_priors"
+PRIOR_SOURCE_LIVE_LINEUP = "live_lineup"
 PRIOR_SOURCE_MODEL_DESCRIPTORS = "model_descriptors"
 PRIOR_SOURCE_REGISTRY = "registry"
 PRIOR_SOURCE_DEGRADED_FALLBACK = "degraded_fallback"
@@ -790,8 +791,45 @@ def _descriptor_overall_quality(descriptor: dict[str, Any]) -> float | None:
     return _valid_quality(suite_vector.get("overall"))
 
 
+def _apply_live_lineup_tps(
+    tps_by_role: Dict[str, float],
+    tps_sources: Dict[str, str],
+    stack_priors_path: Path,
+    live_lineup_path: Optional[Path],
+) -> None:
+    """Overlay measured live decode TPS (fail-open; mutates in place)."""
+    try:
+        from src.runtime.live_lineup import load_live_lineup
+
+        resolved = live_lineup_path
+        if resolved is None:
+            env = os.environ.get("EPYC_LIVE_LINEUP_PATH")
+            if stack_priors_path == DEFAULT_STACK_PRIORS_PATH and env:
+                resolved = Path(env)
+            else:
+                resolved = Path(stack_priors_path).parent / "live_lineup.json"
+        lineup = load_live_lineup(resolved)
+        if not isinstance(lineup, dict) or not isinstance(lineup.get("roles"), dict):
+            return
+        for role, info in lineup["roles"].items():
+            if role in _NON_SCORING_HOST_ALIASES or not isinstance(info, dict):
+                continue
+            samples = info.get("live_decode_samples") or 0
+            if not isinstance(samples, int) or isinstance(samples, bool) or samples < 3:
+                continue
+            tps = _coerce_tps(info.get("live_decode_tps"))
+            if tps is None:
+                continue
+            for target_role in (role, *STACK_PRIOR_SCORER_ROLE_ALIASES.get(role, ())):
+                tps_by_role[target_role] = tps
+                tps_sources[target_role] = PRIOR_SOURCE_LIVE_LINEUP
+    except Exception as exc:
+        logger.debug("live_lineup overlay skipped: %s", exc)
+
+
 def stack_prior_q_scorer_priors_by_role(
     stack_priors_path: Path = DEFAULT_STACK_PRIORS_PATH,
+    live_lineup_path: Optional[Path] = None,
 ) -> QScorerPriors:
     """Return live q_scorer priors from the generated stack-priors contract.
 
@@ -877,6 +915,10 @@ def stack_prior_q_scorer_priors_by_role(
             for target_role in target_roles:
                 memory_by_role[target_role] = float(memory_cost)
                 memory_sources[target_role] = PRIOR_SOURCE_STACK_PRIORS
+
+    _apply_live_lineup_tps(
+        tps_by_role, tps_sources, stack_priors_path, live_lineup_path
+    )
 
     return _materialize_q_scorer_priors(
         QScorerPriors(
@@ -988,6 +1030,8 @@ def validate_live_q_scorer_prior_sources(
         for prior_name, source_by_role in source_maps:
             source = source_by_role.get(role, "<missing>")
             if source == PRIOR_SOURCE_STACK_PRIORS:
+                continue
+            if prior_name == "throughput" and source == PRIOR_SOURCE_LIVE_LINEUP:
                 continue
             if (
                 prior_name == "quality"

@@ -286,11 +286,13 @@ def _execute_direct_with_budget(
     gate_enabled = (
         gate_mode in ("shadow", "enforce")
         and str(initial_role) == "frontdoor"
-        and request.n_probs is None
+        and (request.n_probs is None or request.n_probs >= 2)
         and len(request.prompt or "") <= 4000
         and len(request.context or "") < 2000
     )
-    effective_n_probs = 2 if gate_enabled else request.n_probs
+    effective_n_probs = (
+        (2 if request.n_probs is None else request.n_probs) if gate_enabled else request.n_probs
+    )
     gate_telemetry = None
     direct_called = False
 

@@ -701,6 +701,19 @@ def _structured_tap_requests_for_dashboard(
 # ---------------------------------------------------------------------------
 
 
+@router.get("/dashboard/api/live_lineup")
+async def dashboard_live_lineup(refresh: bool = False) -> dict[str, Any]:
+    """Live model lineup derived from /props + /proc, with registry drift."""
+    from src.runtime.live_lineup import load_live_lineup, publish_live_lineup_and_log_drift
+
+    data = (
+        await asyncio.to_thread(publish_live_lineup_and_log_drift, None, min_refresh_interval_s=0.0)
+        if refresh
+        else load_live_lineup()
+    )
+    return data or {"status": "absent", "drift": [], "drift_count": 0, "ports": {}, "roles": {}}
+
+
 @router.get("/dashboard/api/inference_tap")
 async def inference_tap_snapshot(max_sections: int = 20) -> JSONResponse:
     """Return parsed inference sections + current prompt + REPL tail.

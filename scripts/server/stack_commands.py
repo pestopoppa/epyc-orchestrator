@@ -1779,7 +1779,7 @@ def _validate_active_template_for_launch(args: argparse.Namespace) -> bool:
     return True
 
 
-def cmd_start(args: argparse.Namespace) -> int:
+def _cmd_start_impl(args: argparse.Namespace) -> int:
     """Start the orchestrator stack."""
     # A migration validates its explicitly selected target in migrate_to_template;
     # it is not a launch of the currently active profile. Every ordinary start
@@ -2568,7 +2568,7 @@ def _ancestry_refusal(ref: str | None, last: str | None) -> str | None:
     return None  # ref unknown to this clone etc.: cannot prove a rollback
 
 
-def cmd_reload(args: argparse.Namespace) -> int:
+def _cmd_reload_impl(args: argparse.Namespace) -> int:
     """Reload components."""
     if not _capacity_launch_gate():
         return 2
@@ -3591,3 +3591,28 @@ def build_cpu_48t_half_b_nodes23_command(
 ) -> PostV13ProfileCommand:
     """Deprecated alias: delegates to the 40T cool-disjoint profile (ce1e11286)."""
     return build_cpu_40t_cool_disjoint_nodes23_command(research_registry, port)
+
+
+def _publish_lineup_failopen() -> None:
+    try:
+        from src.runtime.live_lineup import publish_live_lineup_and_log_drift
+
+        publish_live_lineup_and_log_drift(
+            Path(__file__).resolve().parents[2], min_refresh_interval_s=0.0, sync_symlinks=True
+        )
+    except Exception as exc:  # fail-open: never disrupt startup
+        print(f"  [WARN] live lineup publish failed: {exc}")
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    rc = _cmd_start_impl(args)
+    if rc == 0 and not getattr(args, "validate_only", False):
+        _publish_lineup_failopen()
+    return rc
+
+
+def cmd_reload(args: argparse.Namespace) -> int:
+    rc = _cmd_reload_impl(args)
+    if rc == 0:
+        _publish_lineup_failopen()
+    return rc
