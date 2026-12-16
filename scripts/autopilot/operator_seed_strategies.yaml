@@ -760,3 +760,17 @@
   confidence: medium
   bind_status: live
   bind_identifiers: [pandora_voi.sigma_scale, pandora_voi.cost_g]
+
+- slug: decision-model-routing-v2
+  tranche: green
+  species: structural_lab
+  entry_type: pattern
+  title: Domain-grounded decision-model routing
+  description: Compare v2 domain-grounded routing and borderline second opinions against v1 via hot-swappable flag.
+  insight: Distill routing quality, specialist utilization (coder_escalation and architect_general), and latency across routine, coding, and quantitative work.
+  evidence_trial_ids: []
+  source_handoff: wave-ak-1
+  seeded_reason: Preserve reversible stack-adaptive routing experiments
+  confidence: medium
+  bind_status: live
+  bind_identifiers: [decision_model_routing_v2]

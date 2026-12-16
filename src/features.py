@@ -225,6 +225,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("pandora_voi_routing", False, False, "PANDORA_VOI_ROUTING", "Pandora VoI cost-gated routing inspection over Venn/episodic vs typed sidecars"),
     FeatureSpec("repl_symbolic_guard", True, True, "REPL_SYMBOLIC_GUARD", "Prevent MemRL direct-mode demotion on programmatic multi-step state-simulation prompts"),
     FeatureSpec("direct_concise_lookup", True, True, "DIRECT_CONCISE_LOOKUP", "Concise exact-value and MCQ final-line formatting hint in direct mode"),
+    FeatureSpec("decision_model_routing_v2", False, False, "DECISION_MODEL_ROUTING_V2", "Domain-grounded decision-model routing with borderline frontdoor second opinions"),
     FeatureSpec("tool_output_compression", False, False, "TOOL_OUTPUT_COMPRESSION", "Compress verbose output"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
     FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
@@ -1075,6 +1076,7 @@ class Features:
     pandora_voi_routing: bool = False
     repl_symbolic_guard: bool = True
     direct_concise_lookup: bool = True
+    decision_model_routing_v2: bool = False
     tool_output_compression: bool = False  # Compress pytest/git/build output to preserve actionable info only
 
     # CMV-style output spill (Action 11): write truncated output/error to temp file with peek() pointer

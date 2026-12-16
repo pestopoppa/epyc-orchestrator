@@ -55,7 +55,7 @@ DEFAULT_MODEL_REGISTRY_PATH = ORCH_ROOT / "orchestration" / "model_registry.yaml
 # Parameters that can be hot-swapped via POST /config (feature flags)
 HOT_SWAP_FEATURES = {
     "corvus_file_registry", "interwhen_verify_monitor", "pandora_voi_routing",
-    "repl_symbolic_guard", "direct_concise_lookup",
+    "repl_symbolic_guard", "direct_concise_lookup", "decision_model_routing_v2",
     # autopilot_bsv2_accept_gate / autopilot_bsv2_accept_rigor are deliberately ABSENT: pinned observe-only
     # (AP-BSV2-RIGOR-PIN, species/structural_lab.py PINNED_OBSERVE_ONLY_FLAGS); the operator sets them at a window boundary.
     "memrl", "tools", "scripts", "streaming", "openai_compat", "repl",

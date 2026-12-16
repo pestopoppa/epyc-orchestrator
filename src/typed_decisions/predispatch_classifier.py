@@ -731,6 +731,73 @@ _ROUTING_GATE_QUESTIONS = (
 )
 
 
+_ROUTING_GATE_QUESTIONS_V2 = (
+    Question(
+        id="route_tier",
+        kind=QuestionKind.CHOICE,
+        text=(
+            "Which reasoning tier best fits the request's actual work? Use simple_worker "
+            "for routine tasks, hard_code_math for non-trivial coding/debugging, and "
+            "architect_consult for deep quantitative/scientific derivation or complex "
+            "architectural reasoning. Respect confident coder_escalation/architect_general "
+            "memrl_priors, but select hard_code_math or architect_consult whenever task "
+            "semantics clearly require them even if historical priors defaulted to "
+            "frontdoor. Q and similarity are not win probabilities. Use uncertain only "
+            "when genuinely ambiguous between tiers or insufficiently confident."
+        ),
+        options=("simple_worker", "hard_code_math", "architect_consult", "uncertain"),
+        option_descriptions=(
+            "Direct factual lookup, short QA, translation, summarization, formatting, "
+            "document extraction, or straightforward single-step tool/file operations "
+            "handled fast by frontdoor.",
+            "Writing, debugging, refactoring, tracing, or optimizing non-trivial code, "
+            "algorithmic programming, data structures, or software engineering tasks "
+            "suited for coder_escalation.",
+            "Deep multi-step mathematical derivations or proofs, competition-level math, "
+            "graduate-level physics/chemistry/biology/quantitative science, formal "
+            "logic/combinatorics, or complex multi-constraint architectural reasoning "
+            "suited for architect_general.",
+            "Genuinely ambiguous between tiers or insufficient confidence; escalate "
+            "for second opinion.",
+        ),
+    ),
+)
+
+
+def _routing_gate_questions() -> tuple[Question, ...]:
+    override = os.environ.get("ORCHESTRATOR_DECISION_MODEL_ROUTING_V2")
+    if override in ("0", "1"):
+        enabled = override == "1"
+    else:
+        from src.features import features
+
+        enabled = getattr(features(), "decision_model_routing_v2", False)
+    return _ROUTING_GATE_QUESTIONS_V2 if enabled else _ROUTING_GATE_QUESTIONS
+
+
+def _head_tail_window(text: str, max_chars: int) -> str:
+    """Keep setup and trailing constraints within a strict character budget."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n...\n"
+    if max_chars <= len(marker):
+        return text[-max_chars:]
+    available = max_chars - len(marker)
+    head = int(available * 0.6)
+    tail = available - head
+    return text[:head] + marker + text[-tail:]
+
+
+def _routing_gate_tiebreak_conf() -> float:
+    try:
+        value = float(os.environ.get("EPYC_DECISION_GATE_TIEBREAK_CONF", "0.72"))
+    except ValueError:
+        return 0.72
+    return max(0.50, min(0.95, value)) if math.isfinite(value) else 0.72
+
+
 def _default_pre_routing_gate_timeout_s() -> float:
     raw = os.environ.get("EPYC_DECISION_GATE_TIMEOUT_S", "").strip()
     if raw:
@@ -832,22 +899,29 @@ def run_pre_routing_gate(
             from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
             from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE
 
-            state = json.dumps({"request": prompt[:1200], "context": context[:200]})[:1500]
+            questions = _routing_gate_questions()
+            routing_v2 = questions is _ROUTING_GATE_QUESTIONS_V2
+            tiebreak_conf = _routing_gate_tiebreak_conf()
+            payload = {
+                "request": _head_tail_window(prompt, 1000 if compact_priors else 1200),
+                "context": _head_tail_window(context, 200),
+            }
+            json_kwargs = {}
             if compact_priors:
-                payload = {
-                    "request": prompt[:1000],
-                    "context": context[:200],
-                    "memrl_priors": compact_priors,
-                }
-                state = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                # Trim text before evidence; preserve valid JSON even with escapes.
-                while len(state) > 1500:
-                    if payload["context"] or payload["request"]:
-                        key = "context" if payload["context"] else "request"
-                        payload[key] = payload[key][: -max(1, (len(state) - 1500) // 2)]
-                    else:
-                        compact_priors["neighbors"].pop()
-                    state = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                payload["memrl_priors"] = compact_priors
+                json_kwargs = {"ensure_ascii": False, "separators": (",", ":")}
+            state = json.dumps(payload, **json_kwargs)
+            # Trim text before evidence; retain valid JSON and the request's tail.
+            while len(state) > 1500:
+                if payload["context"] or payload["request"]:
+                    key = "context" if payload["context"] else "request"
+                    # Escapes can cost six JSON characters per input character;
+                    # shrink gradually so a large encoded excess cannot erase text.
+                    shrink = min(max(1, (len(state) - 1500) // 2), max(1, len(payload[key]) // 2))
+                    payload[key] = _head_tail_window(payload[key], len(payload[key]) - shrink)
+                else:
+                    compact_priors["neighbors"].pop()
+                state = json.dumps(payload, **json_kwargs)
             decisions = []
             calls = 0
             for profile in (KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE):
@@ -858,7 +932,7 @@ def run_pre_routing_gate(
                 result = run_typed_decisions_native(
                     client,
                     state=state,
-                    questions=_ROUTING_GATE_QUESTIONS,
+                    questions=questions,
                     role=profile.role,
                     tokenize_fn=client.tokenize,
                 )
@@ -923,7 +997,17 @@ def run_pre_routing_gate(
                             "total_orchestration_decisions": calls,
                             "decision_model_gate": {"role": target, "catalogues": list(decisions)},
                         }
-                if choice not in ("architect_consult", "uncertain") and abstention == "known":
+                borderline_simple = (
+                    routing_v2
+                    and choice == "simple_worker"
+                    and max_prob is not None
+                    and 0.50 <= max_prob < tiebreak_conf
+                )
+                if (
+                    choice not in ("architect_consult", "uncertain")
+                    and abstention == "known"
+                    and not borderline_simple
+                ):
                     break
             target = {
                 "simple_worker": "frontdoor",
