@@ -234,7 +234,7 @@ def teach(batch, teacher):
     return result
 
 
-def ingest(path, staged, embedder, *, teacher_model="unknown", max_cosine=0.82):
+def ingest(path, staged, embedder, *, teacher_model="unknown", max_cosine=0.91):
     import numpy as np
 
     bank = SkillBank(db_path=Path(path), faiss_path=Path(path).parent)
@@ -263,6 +263,9 @@ def ingest(path, staged, embedder, *, teacher_model="unknown", max_cosine=0.82):
         for index in indices:
             item = staged[index]
             fields = {key: item[key] for key in FIELDS}
+            fields["task_types"] = list(item["task_types"])
+            if "*" not in fields["task_types"]:
+                fields["task_types"].append("*")
             skill = Skill(
                 id="vault_" + uuid.uuid4().hex,
                 **fields,
@@ -290,6 +293,7 @@ def main(argv=None):
     parser.add_argument("--embedder", choices=("mock", "live"), default=None)
     parser.add_argument("--max-trajectories", type=int, default=40)
     parser.add_argument("--max-skills", type=int, default=36)
+    parser.add_argument("--max-cosine", type=float, default=0.91)
     args = parser.parse_args(argv)
     if args.max_trajectories < 0 or args.max_skills < 0:
         parser.error("limits must be non-negative")
@@ -370,6 +374,7 @@ def main(argv=None):
             accepted,
             args.embedder or ("live" if args.rebuild_from_json else "mock"),
             teacher_model=args.teacher_model,
+            max_cosine=args.max_cosine,
         )
         if before > len(accepted):
             reasons["semantic_duplicate"] += before - len(accepted)

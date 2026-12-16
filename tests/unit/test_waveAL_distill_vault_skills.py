@@ -1,8 +1,11 @@
 import json
 import sqlite3
 
+import numpy as np
 import pytest
 
+from orchestration.repl_memory.skill_bank import SkillBank
+from orchestration.repl_memory.skill_retriever import SkillRetriever
 from scripts.skillbank import distill_vault_skills as distill
 
 
@@ -40,12 +43,39 @@ def test_ingest_stamps_teacher(tmp_path):
         assert connection.execute("SELECT teacher_model FROM skills").fetchone()[0] == "claude-opus"
 
 
+@pytest.mark.parametrize("tags", [["coding"], ["coding", "*"]])
+def test_ingest_adds_wildcard_for_retrieval(tmp_path, tags, monkeypatch):
+    item = clean_skill()
+    item.update(skill_type="routing", task_types=tags.copy())
+    monkeypatch.setattr(np.random, "default_rng", lambda _seed: np.random.RandomState(0))
+    db = tmp_path / "skills.db"
+    distill.ingest(db, [item], "mock")
+    assert item["task_types"] == tags
+    bank = SkillBank(db_path=db, faiss_path=tmp_path)
+    try:
+        skill = bank.get_skills()[0]
+        assert skill.task_types == ["coding", "*"]
+        vector = np.random.RandomState(0).standard_normal(bank.embedding_dim).astype("float32")
+        results = SkillRetriever(bank).retrieve_for_task(vector, task_type="math")
+        assert [result.skill.id for result in results] == [skill.id]
+    finally:
+        bank.close()
+
+
 def test_rebuild_from_json(tmp_path, monkeypatch):
     source = tmp_path / "input.json"
     source.write_text(json.dumps([clean_skill()]))
     pool = tmp_path / "pool.jsonl"
     pool.write_text("")
     monkeypatch.setattr(distill, "teach", lambda *_: pytest.fail("teacher invoked"))
+    original_ingest = distill.ingest
+    seen = []
+
+    def capture_ingest(*args, **kwargs):
+        seen.append(kwargs["max_cosine"])
+        return original_ingest(*args, **kwargs)
+
+    monkeypatch.setattr(distill, "ingest", capture_ingest)
     db = tmp_path / "skills.db"
     assert (
         distill.main(
@@ -58,6 +88,8 @@ def test_rebuild_from_json(tmp_path, monkeypatch):
                 str(pool),
                 "--embedder",
                 "mock",
+                "--max-cosine",
+                "0.73",
                 "--teacher-model",
                 "claude-opus",
                 "--output-json",
@@ -68,5 +100,6 @@ def test_rebuild_from_json(tmp_path, monkeypatch):
         )
         == 0
     )
+    assert seen == [0.73]
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT teacher_model FROM skills").fetchone()[0] == "claude-opus"
