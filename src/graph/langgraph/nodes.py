@@ -127,8 +127,11 @@ def _handle_end(
     Calls ``_make_end_result`` for side effects (evidence recording, workspace
     update), then builds the terminal state dict with delta-trimmed append fields.
     """
-    # _make_end_result produces side effects we need
-    _make_end_result(ctx, answer, success)
+    # _make_end_result produces side effects and applies Wave AU-3 format-prefix normalization.
+    end_res = _make_end_result(ctx, answer, success)
+    normalized_answer = getattr(getattr(end_res, "data", None), "answer", answer)
+    if isinstance(normalized_answer, str):
+        answer = normalized_answer
     update = task_state_to_lg(task_state)
     state_update_delta(update, snap)
     update["next_node"] = END

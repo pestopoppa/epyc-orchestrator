@@ -216,7 +216,7 @@ def _run_architect_decision(
         )
         max_unclosed_think_chars = _env_int(
             "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS",
-            max(2400, int(_think_controls.get("reasoning_budget_tokens") or 1024) * 5),
+            max(2048, int(_think_controls.get("reasoning_budget_tokens") or 1024) * 3),
         )
 
         def _architect_early_stop(text: str) -> bool:

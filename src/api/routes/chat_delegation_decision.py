@@ -112,6 +112,11 @@ def _extract_boxed_or_final_answer(text: str) -> str | None:
     boxed = _last_boxed(text)
     if boxed and _valid_direct_answer(boxed):
         return boxed
+    tagged = re.findall(r"<answer>(.*?)</answer>", text, re.DOTALL | re.IGNORECASE)
+    if tagged:
+        inner = tagged[-1].strip()
+        if inner and _valid_direct_answer(inner):
+            return inner
     matches = list(_FINAL_ANSWER_LINE_RE.finditer(text))
     if not matches:
         return None
@@ -512,7 +517,7 @@ def resolve_architect_decision(
     backends = getattr(primitives, "_backends", None)
     repair_roles: list[str] = []
     if isinstance(backends, dict):
-        for cand in ("frontdoor", "coder_escalation", architect_role):
+        for cand in ("coder_escalation", "frontdoor", architect_role):
             if backends.get(cand) is not None and cand not in repair_roles:
                 repair_roles.append(cand)
     if not repair_roles:
@@ -520,7 +525,23 @@ def resolve_architect_decision(
     result = None
     for idx, repair_role in enumerate(repair_roles):
         is_last = idx == len(repair_roles) - 1
-        complete = primitives_completer(primitives, repair_role, n_tokens=512)
+        _raw_complete = primitives_completer(primitives, repair_role, n_tokens=512)
+
+        def complete(*a, _raw=_raw_complete, **k):
+            out = _raw(*a, **k)
+            if isinstance(out, str) and out.lstrip().startswith("[ERROR:"):
+                low = out.lower()
+                if (
+                    _is_admission_failure(out)
+                    or "timed out" in low
+                    or "timeout" in low
+                    or "connection" in low
+                    or "unavailable" in low
+                    or "503" in low
+                ):
+                    raise RuntimeError(out)
+            return out
+
         try:
             with thinking_controls_scope(enable_thinking=False):
                 result = parse_with_repair(
@@ -543,9 +564,20 @@ def resolve_architect_decision(
                 )
                 continue
             raise
-        if not is_last and result.status == "failed" and _is_admission_failure(result.reason):
+        low_reason = str(result.reason).lower()
+        if (
+            not is_last
+            and result.status == "failed"
+            and (
+                _is_admission_failure(result.reason)
+                or "transport_error" in low_reason
+                or "timed out" in low_reason
+                or "timeout" in low_reason
+            )
+        ):
             log.warning(
-                "[architect-parse] repair on %s admission-failed; failing over", repair_role
+                "[architect-parse] repair on %s transport/admission-failed; failing over",
+                repair_role,
             )
             continue
         break

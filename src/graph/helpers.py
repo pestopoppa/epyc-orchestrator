@@ -92,7 +92,7 @@ from src.graph.decision_gates import (  # noqa: F401
     _check_approval_gate,
     _check_coder_escalation_patch_pre_gate,
     _is_infra_failure,
-    _make_end_result,
+    _make_end_result as _make_end_result_base,
     _should_escalate,
     _should_retry,
     _timeout_skip,
@@ -112,6 +112,46 @@ log = logging.getLogger(__name__)
 
 # Type aliases
 Ctx = GraphRunContext[TaskState, TaskDeps]
+
+
+_FORMAT_PREFIX_RE = re.compile(
+    r"\b(?:in\s+the|exact|output|following|this)\s+format\s*:\s*`?([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+_GENERIC_FORMAT_IDENTS = frozenset({"key", "name", "field", "var", "variable"})
+
+
+def extract_explicit_format_prefix(prompt: str) -> str | None:
+    """Return a literal ``ident = `` prefix demanded by "in the format: ident = ..." else None."""
+    m = _FORMAT_PREFIX_RE.search(prompt or "")
+    if not m:
+        return None
+    ident = m.group(1)
+    if ident.lower() in _GENERIC_FORMAT_IDENTS:
+        return None
+    return f"{ident} = "
+
+
+def normalize_format_prefix(answer: str, prompt: str) -> str:
+    """Prepend the explicitly requested ``ident = `` prefix to a bare answer (else unchanged)."""
+    pfx = extract_explicit_format_prefix(prompt)
+    if not pfx or not isinstance(answer, str) or not answer.strip():
+        return answer
+    body = answer.strip()
+    ident = pfx.split("=", 1)[0].strip()
+    if body.startswith("[ERROR:") or re.search(rf"(?:^|\b){re.escape(ident)}\s*=", body, re.IGNORECASE):
+        return answer
+    return pfx + body
+
+
+def _make_end_result(ctx: Ctx, answer: str, success: bool):
+    """Wrap decision_gates._make_end_result with explicit-format-prefix preservation."""
+    if success:
+        try:
+            answer = normalize_format_prefix(answer, getattr(ctx.state, "prompt", "") or "")
+        except Exception:
+            pass
+    return _make_end_result_base(ctx, answer, success)
 
 
 def _typed_repl_timeout_error(repl: Any) -> str:

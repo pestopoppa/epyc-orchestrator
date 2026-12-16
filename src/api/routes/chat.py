@@ -1331,8 +1331,19 @@ async def _handle_chat(
         # 8a: Delegated mode (architect → specialist)
         # _execute_delegated checks delegation_allowed internally and returns None if not allowed
         # Natural mode selection returns direct/repl; preserve caller mode and task scope.
+        _closed_book_fast = (
+            str(initial_role) == "architect_general"
+            and forced_mode is None
+            and request.real_mode
+            and getattr(routing, "routing_strategy", "")
+            == "decision_model_pre_routing:closed_book_factual"
+        )
+        if _closed_book_fast and execution_mode != "direct":
+            # Wave AU-1: promoted closed-book factual -> single-call DS41F direct.
+            execution_mode = "direct"
         if execution_mode == "delegated" or (
             str(initial_role) == "architect_general"
+            and not _closed_book_fast
             and forced_mode is None
             and request.real_mode
             and request.task_root is None

@@ -65,8 +65,8 @@ def test_frontdoor_admission_denied_fails_over_to_coder_escalation():
         PROSE + " the result is forty-two", primitives=p, architect_role="architect_general"
     )
     assert p.llm_call.call_count == 2
-    assert p.llm_call.call_args_list[0].kwargs["role"] == "frontdoor"
-    assert p.llm_call.call_args_list[1].kwargs["role"] == "coder_escalation"
+    assert p.llm_call.call_args_list[0].kwargs["role"] == "coder_escalation"
+    assert p.llm_call.call_args_list[1].kwargs["role"] == "frontdoor"
     assert d["mode"] == "direct" and d["answer"] == "forty-two"
 
 

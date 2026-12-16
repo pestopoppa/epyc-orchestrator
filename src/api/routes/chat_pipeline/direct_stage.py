@@ -214,6 +214,11 @@ def _execute_direct_with_budget(
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
         default_tokens = max(default_tokens, 2048 if is_mcq else 4096)
+    _closed_book_fast = is_ds41f and (
+        getattr(routing, "routing_strategy", "") == "decision_model_pre_routing:closed_book_factual"
+    )
+    if _closed_book_fast:
+        default_tokens = 768  # Wave AU-1 compact closed-book fast lane
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
@@ -264,7 +269,8 @@ def _execute_direct_with_budget(
     def direct_call(n_tokens: int) -> str:
         controls = (
             thinking_controls_scope(
-                enable_thinking=True, reasoning_effort=ds41f_reasoning_effort(None)
+                enable_thinking=True,
+                reasoning_effort=15 if _closed_book_fast else ds41f_reasoning_effort(None),
             )
             if is_ds41f
             else nullcontext()
@@ -289,7 +295,7 @@ def _execute_direct_with_budget(
             should_use_consultation_cascade,
         )
 
-        if should_use_consultation_cascade(
+        if not _closed_book_fast and should_use_consultation_cascade(
             str(initial_role),
             direct_prompt,
             real_mode=request.real_mode,

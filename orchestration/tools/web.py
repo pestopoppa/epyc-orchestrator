@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
 import urllib.request
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -156,13 +156,74 @@ def _fallback_wikipedia_search(query: str, max_results: int = 5) -> list[dict]:
                 "snippet": snippet,
                 "source": "wikipedia",
             })
+        if results:
+            return results
+        params = urllib.parse.urlencode({
+            "action": "query", "list": "search", "srsearch": query,
+            "srlimit": max_results, "format": "json",
+        })
+        result = http_get(f"https://en.wikipedia.org/w/api.php?{params}", timeout=10)
+        if result.get("error") or result.get("status_code") != 200:
+            return [{"error": "wikipedia_no_results", "error_type": "network"}]
+        data = json.loads(result["body"])
+        results = [
+            {
+                "title": item["title"],
+                "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(
+                    item["title"].replace(" ", "_")
+                ),
+                "snippet": _strip_html_tags(item.get("snippet", "")),
+                "source": "wikipedia",
+            }
+            for item in data.get("query", {}).get("search", [])
+            if item.get("title")
+        ]
         return results if results else [{"error": "wikipedia_no_results", "error_type": "parse_error"}]
     except (json.JSONDecodeError, IndexError, KeyError) as e:
         return [{"error": f"wikipedia_parse_failed: {e}", "error_type": "parse_error"}]
 
 
+def _searxng_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_SEARXNG_DEFAULT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _search_searxng(query: str, max_results: int = 10) -> list[dict]:
+    """Search the configured SearXNG instance, failing open on errors."""
+    if not _searxng_enabled():
+        return []
+    base_url = os.environ.get("SEARXNG_URL", "http://localhost:8888").rstrip("/")
+    params = urllib.parse.urlencode({"q": query, "format": "json"})
+    try:
+        response = http_get(f"{base_url}/search?{params}", headers={"Accept": "application/json"}, timeout=10)
+        if response.get("error") or response.get("status_code") != 200:
+            logger.debug("SearXNG unavailable: %s", response.get("error", response.get("status_code")))
+            return []
+        data = json.loads(response["body"])
+        results = [
+            {"title": item.get("title", ""), "url": item.get("url", ""),
+             "snippet": item.get("content", ""), "source": "searxng"}
+            for item in data.get("results", [])[:max_results]
+            if item.get("title") and item.get("url")
+        ]
+        if not results:
+            logger.debug("SearXNG returned no results for: %s", query)
+        return results
+    except (OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        logger.debug("SearXNG search failed: %s", exc)
+        return []
+
+
 def web_search(query: str, max_results: int = 10, region: str = "wt-wt") -> list[dict]:
-    """Search web using DuckDuckGo HTML with retry + Wikipedia fallback."""
+    """Search SearXNG, then DuckDuckGo and Wikipedia as fallbacks."""
+    if _searxng_enabled():
+        results = _search_searxng(query, max_results=max_results)
+        if results:
+            return results
     params = urllib.parse.urlencode({"q": query, "kl": region})
     url = f"https://html.duckduckgo.com/html/?{params}"
 
