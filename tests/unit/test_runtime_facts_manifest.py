@@ -548,3 +548,26 @@ def test_w30_selected_servers_equal_healthy_launched_roles(tmp_path: Path) -> No
     assert down["selected_servers"] == []
     assert down["selected_ports"] == []
     assert down["stack_numa_mode"] is None
+
+
+def test_w30_markers_adopt_healthy_warm_servers_missing_from_state(tmp_path: Path) -> None:
+    write_llama_marker(8083, ["frontdoor"], tmp_dir=tmp_path)
+    write_llama_marker(8074, ["coder_escalation"], tmp_dir=tmp_path)
+    state = {"orchestrator": {"role": "orchestrator", "port": 8000, "pid": 1}}
+
+    def build(healthy: set[int]) -> dict:
+        return build_runtime_facts_manifest(
+            state=state,
+            launch_contracts={},
+            stack_priors_path=tmp_path / "p.json",
+            tmp_dir=tmp_path,
+            source="test",
+            pid_alive=lambda pid: True,
+            port_healthy=lambda port: port in healthy,
+        )["runtime_stack"]
+
+    rs = build({8083})
+    assert rs["selected_ports"] == [8083]
+    assert rs["selected_servers"][0]["roles"] == ["frontdoor"]
+    down = build(set())
+    assert down["selected_servers"] == [] and down["selected_ports"] == []

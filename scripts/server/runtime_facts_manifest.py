@@ -28,6 +28,18 @@ from src.registry.stack_priors import (
 )
 
 PidAliveFn = Callable[[int], bool]
+PortHealthyFn = Callable[[int], bool]
+
+
+def _default_port_healthy(port: int) -> bool:
+    """Live ``/health`` probe against a local llama-server (short timeout)."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.75) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
 
 
 RUNTIME_FACTS_MANIFEST_NAME = "orchestrator_runtime_facts.json"
@@ -140,6 +152,8 @@ def _realized_selected_servers(
     state: Mapping[str, Any],
     *,
     is_alive: PidAliveFn,
+    markers: Mapping[int, Mapping[str, Any]] | None = None,
+    port_healthy: PortHealthyFn | None = None,
 ) -> list[dict[str, Any]]:
     """Derive the realized serving fleet from the launcher ``state``.
 
@@ -177,9 +191,27 @@ def _realized_selected_servers(
         if isinstance(key, str) and key and not key.startswith("server_"):
             roles_by_port[p].add(key)
 
+    # Externally-launched / warm servers absent from ``state`` (e.g. a reload
+    # that only recorded the orchestrator): adopt ports that have a fleet marker
+    # AND answer /health. Nothing running => nothing adopted (down-stack => []).
+    adopted: set[int] = set()
+    if markers:
+        probe = port_healthy or _default_port_healthy
+        for mport, meta in markers.items():
+            p = _int_port(mport)
+            if p is None or p in roles_by_port:
+                continue
+            mroles = {r for r in (meta.get("roles") or []) if isinstance(r, str) and r}
+            if mroles and probe(p):
+                roles_by_port[p] = mroles
+                adopted.add(p)
+                primary_by_port.setdefault(p, sorted(mroles)[0])
+
     servers: list[dict[str, Any]] = []
     for port in sorted(roles_by_port):
-        roles = sorted(role for role in roles_by_port[port] if role in known)
+        roles = sorted(
+            role for role in roles_by_port[port] if port in adopted or role in known
+        )
         if not roles:
             continue  # non-llama row (orchestrator/document_formalizer/docker)
         primary = primary_by_port.get(port)
@@ -234,8 +266,12 @@ def _runtime_stack_summary(
     stack_priors_path: Path,
     tmp_dir: Path | None,
     is_alive: PidAliveFn,
+    markers: Mapping[int, Mapping[str, Any]] | None = None,
+    port_healthy: PortHealthyFn | None = None,
 ) -> dict[str, Any]:
-    selected_servers = _realized_selected_servers(state, is_alive=is_alive)
+    selected_servers = _realized_selected_servers(
+        state, is_alive=is_alive, markers=markers, port_healthy=port_healthy
+    )
     selected_ports = sorted({server["port"] for server in selected_servers})
 
     # Mode: honor an explicit caller-supplied mode; otherwise DERIVE from the
@@ -268,6 +304,7 @@ def build_runtime_facts_manifest(
     repo_short_sha: str | None = None,
     source: str,
     pid_alive: PidAliveFn | None = None,
+    port_healthy: PortHealthyFn | None = None,
 ) -> dict[str, Any]:
     """Build a serializable runtime-facts payload from existing sources.
 
@@ -276,10 +313,8 @@ def build_runtime_facts_manifest(
     """
     marker_dir = tmp_dir or _PATHS["tmp_dir"]
     is_alive = pid_alive or _default_pid_alive
-    llama_markers = {
-        str(port): metadata
-        for port, metadata in sorted(discover_llama_markers(tmp_dir=marker_dir).items())
-    }
+    raw_markers = dict(sorted(discover_llama_markers(tmp_dir=marker_dir).items()))
+    llama_markers = {str(port): metadata for port, metadata in raw_markers.items()}
     return {
         "schema": RUNTIME_FACTS_SCHEMA,
         "schema_version": RUNTIME_FACTS_MANIFEST_VERSION,
@@ -294,6 +329,8 @@ def build_runtime_facts_manifest(
             stack_priors_path=stack_priors_path,
             tmp_dir=tmp_dir,
             is_alive=is_alive,
+            markers=raw_markers,
+            port_healthy=port_healthy,
         ),
         "stack_priors": _stack_priors_summary(stack_priors_path),
         "launch_contracts": _jsonable(launch_contracts),
