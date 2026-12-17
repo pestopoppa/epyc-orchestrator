@@ -61,6 +61,7 @@ from .chat_delegation_config import (
     _delegation_specialist_turn_token_cap,
     _get_delegation_depth,
     _normalize_delegate_role,
+    _sanitize_delegate_role,
     _valid_delegate_roles,
 )
 from .chat_delegation_decision import (
@@ -1407,6 +1408,15 @@ def _run_specialist_loop(
     )
 
 
+def _delegation_has_image(state: Any, tool_context: dict | None, context: str) -> bool:
+    for src in (tool_context, state):
+        for key in ("has_image", "image_path", "image_base64", "images"):
+            val = src.get(key) if isinstance(src, dict) else getattr(src, key, None)
+            if val is True or (val and not isinstance(val, (bool, type(None))) and val is not None and not callable(val) and isinstance(val, (str, list, tuple))):
+                return True
+    return False
+
+
 def _delegation_compute_task(question: str) -> bool:
     """Allow CPU decode time and answer space for coding and computation."""
     return bool(
@@ -1783,7 +1793,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
         # ── Phase B: Specialist execution ──
         brief = decision["brief"]
-        delegate_to = decision["delegate_to"]
+        _urls = getattr(primitives, "server_urls", None) or getattr(primitives, "_backends", None)
+        delegate_to = _sanitize_delegate_role(
+            decision["delegate_to"],
+            has_image=_delegation_has_image(run.state, tool_context, context),
+            available_roles=set(_urls) if isinstance(_urls, dict) and _urls else None,
+        )
         delegate_mode = decision["delegate_mode"]
 
         # ── Loop guard 1: Semantic dedup ──
@@ -2060,7 +2075,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 stats.get("break_reason"),
             )
             fallback = (
-                full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]"
+                _clean_report
+                if _clean_report is not None
+                else (full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]")
             )
             return fallback, stats
         # Force architect to synthesize with whatever we have

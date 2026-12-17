@@ -58,292 +58,366 @@
 # 27B — is NOT satisfied by this and remains open work, tracked as a task rather
 # than as a waiver for a gap that no longer fires.
 # ---------------------------------------------------------------------------
+# 2026-12-17: operator approved a 14-day renewal of all 36 waivers.
+# Renewed through 2026-12-31; retire speed/throughput gaps after Wave 31 evidence.
 accepted_gaps:
 - role: architect_general
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: architect_general
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: architect_general
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: architect_general
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: deepseek_v41_flash_mxfp4_cpu_local
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: deepseek_v41_flash_mxfp4_cpu_local
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: deepseek_v41_flash_mxfp4_cpu_local
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: deepseek_v41_flash_mxfp4_cpu_local
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: frontdoor
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: frontdoor
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: frontdoor
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: frontdoor
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: toolrunner
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: toolrunner
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: toolrunner
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: toolrunner
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_explore
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_explore
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_explore
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_explore
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_general
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_general
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_general
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_general
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_math
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_math
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_math
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_math
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_summarize
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_summarize
   gap: Missing quality suite_vector evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_summarize
   gap: Missing speed measurement evidence
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'
 - role: worker_summarize
   gap: Missing throughput prior
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
-    before treating priors as calibrated.
-  owner: v12 rollout operator
+    before treating priors as calibrated. Renewed 2026-12-17 by operator decision
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
+    evidence is logged.
+  owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
-  expires: '2026-12-17'
+  expires: '2026-12-31'

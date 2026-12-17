@@ -7,7 +7,9 @@ patches against src.api.routes.chat_delegation.* keep working.
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Collection
 import threading
 from dataclasses import dataclass
 
@@ -59,6 +61,8 @@ def _architect_thinking_controls(
     return controls
 
 
+_log = logging.getLogger(__name__)
+
 _VALID_DELEGATE_ROLE_FALLBACKS = frozenset(
     {
         "coder_escalation",
@@ -83,11 +87,43 @@ def _normalize_delegate_role(role: object) -> str:
     return role
 
 
-def _valid_delegate_roles() -> frozenset[str]:
+_VISION_DELEGATE_ROLES = frozenset({"worker_vision", "vision_escalation"})
+
+
+def _valid_delegate_roles(*, include_vision: bool = True) -> frozenset[str]:
     """Return the live delegate-role allowlist from stack priors."""
     live_roles = live_stack_role_records()
     allowed = {role for role in _VALID_DELEGATE_ROLE_FALLBACKS if role in live_roles}
-    return frozenset(allowed or _VALID_DELEGATE_ROLE_FALLBACKS)
+    roles = frozenset(allowed or _VALID_DELEGATE_ROLE_FALLBACKS)
+    if not include_vision:
+        roles = frozenset(r for r in roles if r not in _VISION_DELEGATE_ROLES) or frozenset(
+            {"worker_general"}
+        )
+    return roles
+
+
+def _sanitize_delegate_role(
+    role: object,
+    *,
+    has_image: bool,
+    available_roles: Collection[str] | None = None,
+) -> str:
+    """Redirect vision delegates on text-only tasks or when the vision role is unserved."""
+    normalized = _normalize_delegate_role(role)
+    if normalized not in _VISION_DELEGATE_ROLES:
+        return normalized
+    unserved = available_roles is not None and normalized not in available_roles
+    if has_image and not unserved:
+        return normalized
+    allowed = _valid_delegate_roles(include_vision=False)
+    target = "coder_escalation" if "coder_escalation" in allowed else "worker_general"
+    _log.info(
+        "Vision delegate %s redirected to %s (%s)",
+        normalized,
+        target,
+        "vision role unserved" if has_image else "text-only task",
+    )
+    return target
 
 
 # Thread-local delegation depth counter to detect re-entrance
