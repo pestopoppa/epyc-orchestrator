@@ -1639,7 +1639,21 @@ class ConcurrencyAwareBackend:
             and bool(str(getattr(request, "batch_id", "") or "").strip())
             and batch_placement_mode is not BatchPlacementMode.MIXED_ROLE_SPLIT
         )
-        if native_batch and request is not None:
+        gpu_lane_info = None
+        if not native_batch and self._full is not None and not self._quarters:
+            from src.runtime.cpu_region_lock import (
+                _gpu_host_lane_exempt_enabled,
+                gpu_host_lane_info,
+            )
+
+            if _gpu_host_lane_exempt_enabled():
+                gpu_lane_info = gpu_host_lane_info(self._topology_role)
+        gpu_native = gpu_lane_info is not None
+        native_capacity = self._native_batch_width
+        if gpu_native:
+            native_batch = True
+            native_capacity = max(self._native_batch_width, gpu_lane_info[1])
+        if native_batch and request is not None and not gpu_native:
             # Guard native_batch shortcut against narrow full-instance overflow when enabled.
             from src.backends.prefix_len_router import prefix_len_router_enabled
 
@@ -1649,7 +1663,11 @@ class ConcurrencyAwareBackend:
                 except Exception:
                     native_batch = False
         if native_batch:
-            request_tag = str(getattr(request, "batch_id", "") or "")
+            request_tag = str(
+                getattr(request, "batch_id", None)
+                or (getattr(request, "request_id", None) if gpu_native else None)
+                or ("interactive" if gpu_native else "")
+            )
             try:
                 placement_timeout_s = max(
                     60.0, float(getattr(request, "timeout", 60.0) or 60.0)
@@ -1662,7 +1680,7 @@ class ConcurrencyAwareBackend:
                 timeout_s=placement_timeout_s,
                 request_tag=request_tag,
                 shared=True,
-                capacity=self._native_batch_width,
+                capacity=native_capacity,
             )
             with shared_ctx:
                 with self._lock:

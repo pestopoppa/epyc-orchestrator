@@ -1314,6 +1314,35 @@ def cpu_region_lock(
                 logger.debug("failed to emit placement_lease_released telemetry", exc_info=True)
 
 
+def _gpu_host_lane_exempt_enabled() -> bool:
+    """Wave BC: GPU host-lane roles lock their MI210 (gpuN), not CPU quarters."""
+    return os.environ.get("ORCHESTRATOR_GPU_HOST_LANE_LOCK_EXEMPT", "1").strip() != "0"
+
+
+def gpu_host_lane_info(role: str) -> tuple[int, int] | None:
+    """Return ``(gpu_device, default_native_slots)`` for a gpu_host_lane role."""
+    try:
+        from scripts.server.stack_numa import NUMA_CONFIG
+
+        cfg = NUMA_CONFIG.get(role)
+        if not isinstance(cfg, dict) or not cfg.get("gpu_host_lane"):
+            return None
+        raw_dev = cfg.get("gpu_device", 0)
+        if isinstance(raw_dev, bool):
+            return None
+        gpu_dev = int(raw_dev)
+        if gpu_dev < 0:
+            return None
+        slots = cfg.get("slots")
+        if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0:
+            default_slots = slots
+        else:
+            default_slots = 4 if role in ("frontdoor", "architect_critic") else 1
+        return gpu_dev, default_slots
+    except Exception:
+        return None
+
+
 @contextmanager
 def cpu_region_lock_for_instance(
     role: str,
@@ -1339,6 +1368,13 @@ def cpu_region_lock_for_instance(
     from src.runtime.instance_topology import get_instance_regions
 
     regions = get_instance_regions().get((role, instance_idx), frozenset())
+    if regions and instance_idx == 0 and _gpu_host_lane_exempt_enabled():
+        info = gpu_host_lane_info(role)
+        if info is not None:
+            gpu_dev, default_slots = info
+            regions = frozenset({f"gpu{gpu_dev}"})
+            shared = True
+            capacity = max(1, int(capacity), default_slots)
     with cpu_region_lock(
         role,
         regions,

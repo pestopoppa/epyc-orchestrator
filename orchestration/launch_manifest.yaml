@@ -88,8 +88,7 @@ port_map:
   # 2026-09-27 ARCHITECT SWAP (operator-decided): the labels swapped over
   # unchanged processes. architect_general = Qwen3.8-Flash-Next UD-IQ4_XS on the
   # full CPU instance (:8074, the terminal escalation rung); architect_critic =
-  # Qwen3.8-27B Q8 on the MI210 (:8083), host of coder_escalation +
-  # ingest_long_context.
+  # Qwen3.8-27B Q8 on the MI210 (:8083), host of coder_escalation.
   # History: 2026-08-01 W1 CUTOVER — architect_critic took the full CPU instance
   # the 122B UD-Q4_K_M vacated in architect_general; from the 2026-09-22 lineup
   # change it served Qwen3.8-Flash-Next on that instance (122B retired).
@@ -98,7 +97,7 @@ port_map:
   architect_general: 8074
   architect_critic: 8083
   # architect_coding REMOVED 2026-05-06 — REAP-246B 70% coder < frontdoor 97%; role eliminated. 139 GB freed.
-  ingest_long_context: 8083  # Alias -> architect_critic Qwen3.8-27B GPU server (host was architect_general until 2026-09-27; Next-80B retired 2026-09-22)
+  ingest_long_context: 8070  # Alias -> frontdoor GPU0 Qwen4-35B-A3B-Q4_K_M; 2.6x faster prefill, 4x262k dedicated q8_0/q8_0 KV
   # Embedding servers (single thermal-safe primary since 2026-12-11)
   embedder: 8090           # Primary embedding server
   embedder_granite_97m_r2: 8096
@@ -260,13 +259,13 @@ role_launch_meta:
     tier: hot
     mode: default
   # architect_critic — a dense 27B Q8 on MI210 (ROCm0), port 8083, HOSTS
-  # coder_escalation and ingest_long_context as aliases on its :8083 process.
+  # coder_escalation as an alias on its :8083 process.
   # Model: Qwen3.6-27B from 2026-08-01, Qwen3.8-27B-Q8_0 since 2026-08-20; served
   # as architect_general until the 2026-09-27 swap.
   architect_critic:
     tier: hot
     mode: default
-    # aliases DERIVED: server_mode.architect_critic.shared_with -> [coder_escalation, ingest_long_context]
+    # aliases DERIVED: server_mode.architect_critic.shared_with -> [coder_escalation]
   # 2026-08-01 W1 CUTOVER: one MI210 vision process serving BOTH role names.
   # vision_escalation lost its own entry — it no longer launches anything.
   worker_vision:
@@ -1064,8 +1063,8 @@ aux_services:
            "-ngl", "99",
            "-fa", "on",
            "-t", "4",
-           "-np", "1",
-           "-c", "4096",
+           "-np", "4",
+           "-c", "16384",
            "-b", "4096", "-ub", "4096",
            "--no-mmap",
            "--ctx-checkpoints", "4",
@@ -1099,8 +1098,8 @@ aux_services:
            "-ngl", "99",
            "-fa", "on",
            "-t", "4",
-           "-np", "1",
-           "-c", "4096",
+           "-np", "4",
+           "-c", "16384",
            "-b", "2048", "-ub", "2048",
            "--no-mmap",
            "--ctx-checkpoints", "8",

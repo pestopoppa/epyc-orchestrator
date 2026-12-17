@@ -566,6 +566,15 @@ def _direct_native_batch_lock_spec(
             full_url=backend_url,
             logical_role=role,
         )
+        from src.runtime.cpu_region_lock import (
+            _gpu_host_lane_exempt_enabled,
+            gpu_host_lane_info,
+        )
+
+        if _gpu_host_lane_exempt_enabled() and lock_idx == 0:
+            gpu_info = gpu_host_lane_info(lock_role)
+            if gpu_info is not None:
+                return lock_role, lock_idx, max(native_width, gpu_info[1])
         if (
             native_width > 1
             and _cross_role_mutex_enabled()
@@ -1754,7 +1763,11 @@ class InferenceMixin:
                     lock_kwargs.update(
                         shared=True,
                         capacity=native_width,
-                        request_tag=str(getattr(request, "batch_id", "") or ""),
+                        request_tag=str(
+                            getattr(request, "batch_id", "")
+                            or self.get_request_task_id()
+                            or "interactive"
+                        ),
                     )
                 lock_ctx = cpu_region_lock_for_instance(lock_role, lock_idx, **lock_kwargs)
             else:

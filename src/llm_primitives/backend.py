@@ -10,6 +10,15 @@ from src.registry.slot_declarations import parse_slots_by_instance
 _log = logging.getLogger(__name__)
 
 
+def _full_or_gpu_slots(slots_by_shape: Any, server: Any) -> Any:
+    sbs = slots_by_shape or {}
+    if "full" in sbs:
+        return sbs["full"]
+    if "gpu_host_lane" in sbs:
+        return sbs["gpu_host_lane"]
+    return server.get("slots", 1)
+
+
 def _certified_native_batch_width(
     owner: Any,
     *,
@@ -26,7 +35,8 @@ def _certified_native_batch_width(
     allowed = {
         role.strip()
         for role in os.environ.get(
-            "ORCHESTRATOR_NATIVE_BATCH_SHARED_ROLES", "frontdoor,worker_general"
+            "ORCHESTRATOR_NATIVE_BATCH_SHARED_ROLES",
+            "frontdoor,worker_general,coder_escalation,architect_critic,ingest_long_context",
         ).split(",")
         if role.strip()
     }
@@ -116,7 +126,7 @@ def _certified_native_batch_width(
     declared = None
     if instance_slots and any(width is not None for _, width in candidates):
         try:
-            legacy_width = int((slots_by_shape or {}).get("full", server.get("slots", 1)))
+            legacy_width = int(_full_or_gpu_slots(slots_by_shape, server))
         except (TypeError, ValueError):
             return 1
         declared = min(
@@ -125,7 +135,7 @@ def _certified_native_batch_width(
         )
     if declared is None:
         try:
-            declared = int((slots_by_shape or {}).get("full", server.get("slots", 1)))
+            declared = int(_full_or_gpu_slots(slots_by_shape, server))
         except (TypeError, ValueError):
             return 1
     admission = getattr(owner, "admission_controller", None)

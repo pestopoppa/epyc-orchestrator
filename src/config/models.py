@@ -284,17 +284,12 @@ _LEGACY_SERVER_URL_FALLBACKS: dict[str, str] = {
     # 2026-09-27 ARCHITECT SWAP (operator-decided): the role labels swapped over
     # unchanged processes. architect_general = Qwen3.8-Flash-Next UD-IQ4_XS on the
     # full CPU instance (:8074); architect_critic = Qwen3.8-27B Q8 on the MI210
-    # (:8083) and host of coder_escalation + ingest_long_context.
+    # (:8083) and host of coder_escalation.
     # (architect_critic was added 2026-08-01 (W1) on :8074 as the 122B on CPU.)
     "architect_general": "http://localhost:8074",
     "architect_critic": "http://localhost:8083",
-    # 2026-09-23 (SSU-F8): ingest_long_context is an alias on its host's single GPU
-    # process (server_mode.<host>.shared_with; host = architect_critic since the
-    # 2026-09-27 swap, architect_general before), not a three-
-    # instance CPU fleet of its own. The :8085/:8185/:8285 fleet this row named was
-    # retired with the role's own server; recomputed from its host it is the bare
-    # :8083 the host declares. Found by the sixth-surface check, not by a reader.
-    "ingest_long_context": "http://localhost:8083",
+    # Long-context ingest shares the frontdoor GPU server.
+    "ingest_long_context": "http://localhost:8070",
     "api_url": "http://localhost:8000",
     "ocr_server": "http://localhost:9001",
     "vision_api": "http://localhost:8000/v1/vision/analyze",
@@ -317,7 +312,7 @@ _CANONICAL_SERVER_URL_ALIASES: dict[str, str] = {
 # Degraded last-resort fallback if the lean registry cannot be read at import.
 _FALLBACK_RUNTIME_SELECTED_ROLE_ALIASES: dict[str, str] = {
     "coder_escalation": "architect_critic",
-    "ingest_long_context": "architect_critic",
+    "ingest_long_context": "frontdoor",
     "vision_escalation": "worker_vision",
     "worker_summarize": "frontdoor",
     "worker_general": "frontdoor",

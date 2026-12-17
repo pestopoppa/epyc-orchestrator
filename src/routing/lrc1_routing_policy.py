@@ -112,7 +112,7 @@ DEFAULT_ROLE_TO_MODEL_MAP: dict[str, str] = {
     "toolrunner": "qwen3.6-35b-a3b-mtp-q8_0",
     "coder_escalation": "qwen3.8-27b-q8_0",
     "architect_critic": "qwen3.8-27b-q8_0",
-    "ingest_long_context": "qwen3.8-27b-q8_0",
+    "ingest_long_context": "qwen4-35b-a3b-q4_k_m",
     "architect_general": "qwen3.8-flash-next-ud-iq4_xs",
 }
 _LEGACY_ROLE_ALIASES: dict[str, str] = {

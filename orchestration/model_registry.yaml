@@ -2,8 +2,9 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# master registry materialized from research origin/main:orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-wave-ag3-H0vjoI/orchestration/stack_topology.yaml
+# noncanonical master input at /mnt/raid0/llm/tmp/wt-waveBC-res/orchestration/model_registry.yaml
+# canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/wt-waveBC-orch/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -12,8 +13,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-15T14:49:59+00:00
-# Cache key:   93547a32a19d0243...
+# Compiled at: 2026-12-17T08:36:31+00:00
+# Cache key:   053def9dc1708549...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -7541,7 +7542,7 @@ server_mode:
       kv_geometry_source: 'Conservative f16 bound including QSA indexer: 10 full-attention layers * (2048 KV + 768 indexer) bytes; q8/q4 retain upper bound until measured.'
     chat_template_kwargs:
       enable_thinking: false
-    model_role: qwen4_35b_a3b_q8_local
+    model_role: qwen4_35b_a3b_q4km_local
     shared_with:
     - worker_summarize
     - worker_general
@@ -7549,12 +7550,13 @@ server_mode:
     - worker_math
     - toolrunner
     - worker
+    - ingest_long_context
     description: 'v12: always-resident Qwen4 Q8 + MTP on MI210 #0; worker aliases share :8070.'
     benchmark_date: null
     benchmark_score: null
-    model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-    model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-    memory_gb: 46.0
+    model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+    model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+    memory_gb: 32.9
     tier: hot
     numa_instances: 0
     numa_ports: []
@@ -7569,7 +7571,7 @@ server_mode:
       k: 4
       drafter_selection: &id001
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
     recipe:
@@ -7632,24 +7634,23 @@ server_mode:
     no_mmap: true
     url: http://localhost:8083
     port: 8083
-    slots: 1
+    slots: 4
     chat_template_kwargs:
       enable_thinking: true
       reasoning_effort: medium
-    model_role: qwen38_27b_q8_local
+    model_role: qwen38_flash_next_exl3_305bpw_local
+    alias_of: architect_critic
     description: 'Coding escalation — Qwen3.8-27B dense Q8 MTP on MI210 (ROCm0). 2026-08-20: artifact swapped from Qwen3.6-27B-MTP-Q8_0. 2026-07-31: MOVED off frontdoor''s :8070 shared 35B process onto
       architect_general''s :8083 GPU process; alias, launches no server of its own. 2026-09-27 ARCHSWAP: the :8083 host role is now architect_critic (same process, same model). Quality on this model NOT
       yet measured for the coder suite. Former Qwen2.5-Coder-32B-Q4 was preserved as qwen25_coder_32b_q4km (deprecated, GGUF deleted 2026-11-02).'
-    alias_of: architect_critic
     benchmark_date: null
     benchmark_score: null
-    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-    model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    model: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
+    model_path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
     kv_quant:
       k: q8_0
-      v: q8_0
-    memory_gb: 27
-    vram_gib: 36.7
+      v: q4_0
+    memory_gb: 78.5
     tier: hot
     acceleration:
       type: none
@@ -7657,18 +7658,17 @@ server_mode:
       lookup: false
       corpus_retrieval: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection:
         server: architect_critic
-        model_role: qwen38_27b_q8_local
+        model_role: qwen38_flash_next_exl3_305bpw_local
         drafter: dflash2
         source: stack_topology.drafter_selection
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: coder_escalation
-    throughput: 47.79
+    throughput: null
     previous_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
     device: ROCm1
     gpu_device: 1
@@ -7680,11 +7680,11 @@ server_mode:
       k: q8_0
       v: q8_0
     alias_of: frontdoor
-    model_role: qwen4_35b_a3b_q8_local
+    model_role: qwen4_35b_a3b_q4km_local
     description: 'Try-cheap-first worker — ALIAS on frontdoor''s :8070 Qwen3.6-35B-A3B MTP Q8 process. 2026-09-22: gemma4-26B-A4B Q4_K_M RETIRED; worker_general and its worker_explore / worker_math / toolrunner
       aliases moved onto the 35B that was already serving frontdoor and worker_summarize. Not a distinct model and not a distinct server.'
-    model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-    model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
+    model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+    model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
     chat_template_kwargs:
       enable_thinking: false
     memory_gb: 0
@@ -7702,7 +7702,7 @@ server_mode:
       k: 4
       drafter_selection:
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
         inherited_by: worker
@@ -7773,13 +7773,13 @@ server_mode:
     cache_idle_slots: false
     ctx_checkpoints: 32
     serving_shape:
-      n_ctx: 393216
+      n_ctx: 268288
       batch: 512
       ubatch: 512
       kv_unified: true
       kv_quant:
         k: q8_0
-        v: q8_0
+        v: q4_0
       kv_kib_per_token_f16: 64.0
       vram_non_kv_gib: 38.03
       vram_non_kv_drafter: dflash2
@@ -7808,32 +7808,29 @@ server_mode:
       base: froggeric v22.3 minus inline-tag scan plus Sharp terseness
       evidence: 'CT-1b A/B artifacts: /workspace/artifacts/chat-templates/epyc-qwen3x-v1/ab-cpu-20260821/ct1b-terse/ (measured on Qwen3.6-35B-A3B; UNMEASURED on this role''s Qwen3.8-27B). E-7: this role''s
         calibration stamps are voided by the template axis and must re-measure. NOTE this REPLACES the Unsloth-embedded template documented under the qwen38_27b_q8_local role row.'
-    model_role: qwen38_27b_q8_local
+    model_role: qwen38_flash_next_exl3_305bpw_local
     description: 'System architecture — Qwen3.8-27B dense Q8 MTP on MI210 (ROCm0), at MEDIUM reasoning effort as of 2026-09-22. 2026-08-20: artifact swapped from Qwen3.6-27B-MTP-Q8_0 (former rollback anchor
       qwen36_27b_mtp_q8_local; GGUF deleted 2026-10-20, anchor withdrawn). 2026-07-31: 122B vacated to the new architect_critic role. PRIMARY for the :8083 GPU process; coder_escalation AND, from 2026-09-22,
       ingest_long_context are aliases on it. n_ctx raised 65536 -> 196608 once worker_vision vacated the card.'
     shared_with:
     - coder_escalation
-    - ingest_long_context
     agent_file_compression_operating_point: none
-    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-    memory_gb: 27
-    vram_gib: 36.7
+    model: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
+    memory_gb: 78.5
     tier: hot
     acceleration:
       type: speculative_decoding
       lookup: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection: &id002
         server: architect_critic
-        model_role: qwen38_27b_q8_local
+        model_role: qwen38_flash_next_exl3_305bpw_local
         drafter: dflash2
         source: stack_topology.drafter_selection
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
     device: ROCm1
     ngl: all
     recipe:
@@ -7847,7 +7844,7 @@ server_mode:
     numa_instances: 1
     numa_ports:
     - 8083
-    throughput: 113.78
+    throughput: null
     previous_model: Qwen3-235B-A22B-Q4_K_M.gguf
     gpu_device: 1
     device_draft: ROCm1
@@ -7856,7 +7853,7 @@ server_mode:
       ld_library_path:
       - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       - /opt/rocm/lib
-    draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+    draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
   architect_general:
     no_mmap: true
     url: http://localhost:8074
@@ -8006,14 +8003,14 @@ server_mode:
         receipts:
         - data/2026-12-12/EXL3-27B-W5-Q8HEAD-AND-Q38FN-CTX-MI210.json
   ingest_long_context:
-    url: http://localhost:8083
-    port: 8083
+    url: http://localhost:8070
+    port: 8070
     slots: 4
     kv_quant:
       k: q8_0
       v: q8_0
-    alias_of: architect_critic
-    model_role: qwen38_27b_q8_local
+    alias_of: frontdoor
+    model_role: qwen4_35b_a3b_q4km_local
     chat_template_kwargs:
       enable_thinking: true
       reasoning_effort: medium
@@ -8025,25 +8022,24 @@ server_mode:
       shared the card). See server_mode.architect_critic.serving_shape.'
     previous_model: Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf
     agent_file_compression_operating_point: medium
-    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
     memory_gb: 0
     tier: hot
-    device: ROCm1
+    device: ROCm0
     acceleration:
       type: none
-      inherits_spec_from: architect_critic
+      inherits_spec_from: frontdoor
       lookup: false
-      spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
-      draft_max: 7
-      n_gpu_layers_draft: 99
-      k: 7
+      spec_type: draft-mtp
+      draft_model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
+      draft_max: 4
+      draft_p_min: 0.0
+      k: 4
       drafter_selection:
-        server: architect_critic
-        model_role: qwen38_27b_q8_local
-        drafter: dflash2
+        server: frontdoor
+        model_role: qwen4_35b_a3b_q4km_local
+        drafter: mtp
         source: stack_topology.drafter_selection
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: ingest_long_context
     throughput: null
     throughput_previous_model: 14.4-20.8
@@ -8052,8 +8048,8 @@ server_mode:
       pure-attention models at extreme context. The Qwen3.8-27B is a DENSE model with 65 blocks x 4 kv-heads — the KV-densest artifact in the fleet, 3x the 35B''s per-token cost — and it is exactly that
       density that caps this process at 196608. The role keeps its name and loses its reason. Recorded here rather than argued away; a long-context quality and cost re-measure is the gate, not an optional
       follow-up. Stage-2 review of three_stage_summarization escalates to frontdoor, which is unchanged (Qwen3.6-35B-A3B Q8, CPU :8070), so that pipeline hop is NOT affected by this change.'
-    model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-    gpu_device: 1
+    model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+    gpu_device: 0
 roles:
   frontdoor:
     kv_unified: false
@@ -8063,23 +8059,23 @@ roles:
     backend:
       type: local
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     candidate_roles:
     - frontdoor
     - general
@@ -8127,17 +8123,17 @@ roles:
       :8083; same stamps). 2026-07-31: MOVED off frontdoor. Alias on architect_general''s :8083 process; NO LONGER the same model as frontdoor and no longer shares its GGUF mmap. Absorbs the eliminated
       architect_coding role. Former Qwen2.5-Coder-32B-Q4 was preserved as qwen25_coder_32b_q4km (deprecated, GGUF deleted 2026-11-02).'
     model:
-      name: Qwen3.8-27B-Q8_0
-      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      shard_sha256:
+        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
+      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
       uploader_class: allowlisted_requantizer
-      hf_repo: unsloth/Qwen3.8-27B-GGUF
-      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
-      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
-      quant: Q8_0
-      size_gb: 27.05
-      architecture: qwen35
-      attention_layers: 64
-      n_embd: 5120
+      hf_repo: null
+      hf_revision: null
+      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
+      quant: EXL3-3.05bpw
+      size_gb: 73.15
+      architecture: qwen4exp
       ctx_max: 262144
       previous_model: 'Qwen3.6-35B-A3B-MTP-Q8_0 (2026-07-31: role moved off frontdoor''s shared :8070 35B process onto architect_general''s :8083 GPU 27B). Prior: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M (swapped
         2026-05-06).'
@@ -8154,21 +8150,20 @@ roles:
       lookup: false
       corpus_retrieval: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection:
         server: architect_critic
-        model_role: qwen38_27b_q8_local
+        model_role: qwen38_flash_next_exl3_305bpw_local
         drafter: dflash2
         source: stack_topology.drafter_selection
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: coder_escalation
     performance:
       inherits_from: architect_critic
-      baseline_tps: 30.87
-      optimized_tps: 47.79
+      baseline_tps: null
+      optimized_tps: null
       optimized_tps_long_context: 36.71
       optimized_tps_attest: '[published stack measurement record §01, 2026-07-31]'
       contended_tps: 19.81
@@ -8217,19 +8212,22 @@ roles:
       three dedicated CPU instances of Qwen3-Next-80B-A3B-Instruct Q4_K_M on :8085/:8185/:8285, RETIRED.'
     agent_file_compression_operating_point: medium
     model:
-      name: Qwen3.8-27B-Q8_0
-      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      shard_sha256:
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
       uploader_class: allowlisted_requantizer
-      hf_repo: unsloth/Qwen3.8-27B-GGUF
-      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
-      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
-      quant: Q8_0
-      size_gb: 27.05
-      architecture: qwen35
-      attention_layers: 64
+      hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
+      quant: Q4_K_M
+      size_gb: 30.64
+      architecture: qwen4exp
+      attention_layers: 10
       mtp_capable: true
-      ctx_max: 262144
-      shared_gguf_with: architect_critic
+      ctx_max: 1048576
+      shared_gguf_with: frontdoor
       use_chat_api: true
       disable_thinking: false
       reasoning: auto
@@ -8241,18 +8239,17 @@ roles:
     - architect
     acceleration:
       type: none
-      inherits_spec_from: architect_critic
-      spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
-      draft_max: 7
-      n_gpu_layers_draft: 99
-      k: 7
+      inherits_spec_from: frontdoor
+      spec_type: draft-mtp
+      draft_model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
+      draft_max: 4
+      draft_p_min: 0.0
+      k: 4
       drafter_selection:
-        server: architect_critic
-        model_role: qwen38_27b_q8_local
-        drafter: dflash2
+        server: frontdoor
+        model_role: qwen4_35b_a3b_q4km_local
+        drafter: mtp
         source: stack_topology.drafter_selection
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: ingest_long_context
     performance:
       baseline_tps: null
@@ -8352,17 +8349,17 @@ roles:
       Q8 on the MI210 (:8083, the process that was architect_general; host of coder_escalation + ingest_long_context). Reached by direct request and the critique_plan consult skill; not an escalation target.
     agent_file_compression_operating_point: none
     model:
-      name: Qwen3.8-27B-Q8_0
-      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      shard_sha256:
+        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
+      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
       uploader_class: allowlisted_requantizer
-      hf_repo: unsloth/Qwen3.8-27B-GGUF
-      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
-      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
-      quant: Q8_0
-      size_gb: 27.05
-      architecture: qwen35
-      attention_layers: 64
-      n_embd: 5120
+      hf_repo: null
+      hf_revision: null
+      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
+      quant: EXL3-3.05bpw
+      size_gb: 73.15
+      architecture: qwen4exp
       ctx_max: 262144
       use_chat_api: true
       disable_thinking: false
@@ -8383,7 +8380,7 @@ roles:
         '
       benchmarked: 2026-07-31
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
@@ -8405,8 +8402,8 @@ roles:
         quality_score: 2.57/3
         spec_acceptance_moe4: 54.8%
         spec_acceptance_full: 52.7%
-      baseline_tps: 30.87
-      optimized_tps: 47.79
+      baseline_tps: null
+      optimized_tps: null
       optimized_tps_long_context: 36.71
       optimized_tps_attest: '[published stack measurement record §01, 2026-07-31, production-optimal rows]'
       contended_tps: 19.81
@@ -8456,23 +8453,23 @@ roles:
     description: 'General worker — since the 2026-09-22 lineup change an ALIAS on frontdoor''s :8070 process (Qwen3.6-35B-A3B-MTP-Q8_0, halves :8080/:8180; binding server_mode.frontdoor.shared_with). gemma4-26B-A4B
       Q4_K_M (MTP, 2026-05-08 .. 2026-09-22) is RETIRED; lineage before it: Meta-Llama-3-8B / Qwen3-Coder-30B-A3B. Mirrors the live orchestrator worker_general target for benchmark correctness.'
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     candidate_roles:
     - worker
     - general
@@ -8489,7 +8486,7 @@ roles:
       k: 4
       drafter_selection:
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
         inherited_by: worker_general
@@ -8524,23 +8521,23 @@ roles:
     tier: C
     description: Edge cases, invariants, property-test generation
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     candidate_roles:
     - math
     - worker
@@ -8555,7 +8552,7 @@ roles:
       k: 4
       drafter_selection:
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
         inherited_by: worker_math
@@ -8758,23 +8755,23 @@ roles:
     tier: C
     description: Short-context document summarization (sub-5000 tokens; longer inputs trigger three_stage_summarization). Qwen3.6-35B-A3B Q8 — same model as frontdoor, shared GGUF mmap.
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     candidate_roles:
     - summarization
     - ingest
@@ -8790,7 +8787,7 @@ roles:
       k: 4
       drafter_selection:
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
         inherited_by: worker_summarize
@@ -8831,23 +8828,23 @@ roles:
     tier: C
     description: Summarize tool outputs, triage logs, propose next commands
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     candidate_roles:
     - worker
     - general
@@ -8862,7 +8859,7 @@ roles:
       k: 4
       drafter_selection:
         server: frontdoor
-        model_role: qwen4_35b_a3b_q8_local
+        model_role: qwen4_35b_a3b_q4km_local
         drafter: mtp
         source: stack_topology.drafter_selection
         inherited_by: toolrunner
@@ -8885,148 +8882,27 @@ roles:
       Propose next command if appropriate.
 
       '
-  qwen38_27b_q8_local:
-    tier: A
-    description: 'Qwen3.8-27B Q8_0 exact local artifact (unsloth build, embeds the nextn/MTP head). 2026-08-20: PROMOTED to the PRODUCTION model backing architect_general (:8083, MI210 ROCm0) and its coder_escalation
-      alias, replacing qwen36_27b_mtp_q8_local. 2026-09-22: it ALSO backs the ingest_long_context alias on the same process (operator ruling C2), and the process now runs thinking ON at MEDIUM reasoning
-      effort (ruling C1) with n_ctx raised 65536 -> 196608. ⚠ EVERY PERFORMANCE FIGURE BELOW WAS TAKEN WITH THINKING OFF, at np=1 and short context. None of it transfers to the medium-effort, 196608-context,
-      three-role configuration; those are the re-measurements this lineup change owes. That row is RETAINED unmodified as the rollback anchor — do not delete it. Same-file MTP self-draft, exactly like the
-      Qwen3.6 it replaces; the ggml-org mtp-*.gguf sidecar is redundant for this base.'
-    production_throughput:
-      optimized_tps: 55.46
-      baseline_tps: 27.78
-      optimized_tps_long_context: null
-      contended_tps: null
-      vram_gib: 37.22
-      attest: epyc-inference-research/artifacts/architect-bench-gpu-20260814/ — mtp_ab_20260819/ (plain-vs-MTP), mtp_nmax_sweep_20260819/ (depth sweep), q38_vram_shape_20260820/ (VRAM at production shape).
-        All OBSERVATIONS per MEASUREMENT.md.
-    model:
-      name: Qwen3.8-27B-Q8_0
-      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-      uploader_class: allowlisted_requantizer
-      hf_repo: unsloth/Qwen3.8-27B-GGUF
-      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
-      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
-      quant: Q8_0
-      size_gb: 27.05
-      architecture: qwen35
-      mtp_capable: true
-    artifact_status:
-      download: present
-      observed_date: 2026-08-20
-      file_bytes: 29047086048
-      provenance: unsloth/Qwen3.8-27B-GGUF
-    candidate_roles:
-    - architect_critic
-    - coder_escalation
-    - architect
-    - general
-    - reasoning
-    acceleration:
-      type: speculative_decoding
-      spec_type: native_mtp_candidate
-      optimal_gpu_serving:
-        date: 2026-08-19
-        kernel: production-consolidated-v9
-        binary: /mnt/raid0/llm/llama.cpp/build-hip/bin/llama-server
-        device: MI210 (ROCm0)
-        spec_type: draft-mtp
-        spec_draft_n_max: 8
-        flags: -np 1 -c 32768 -t 8 -tb 8 -b 2048 -ub 2048 -ctk f16 -ctv f16 --device ROCm0 -ngl all -fa on --reasoning off --spec-type draft-mtp --spec-draft-n-max 8
-        decode_t_s: 55.46
-        kv_quant:
-          k: q8_0
-          v: q8_0
-        kv_layers: 16
-        kv_bytes_per_token: 34816
-        kv_bytes_per_token_by_dtype:
-          f16: 65536
-          q8_0: 34816
-          q4_0: 18432
-        dflash2_kv_bytes_per_token_unbounded: 0
-        dflash2_swa_window: 2048
-        kv_source: gguf_header+c27r5_vram_verified
-      challenger_under_evaluation:
-        name: dflash2-block8
-        status: SUPERSEDED_BY_drafters.dflash2
-        measured_2026_08_20:
-          np: 1
-          dflash2_block8_decode_t_s: 70.0
-          matched_mtp_n8_decode_t_s: 55.2
-          gain_vs_matched_mtp_pct: 26.81
-          mean_draft_acceptance: 0.62804
-          paired_identity: same 12 prompt fingerprints in order, 36/36 requests, zero errors
-        evidence:
-        - artifacts/architect-bench-gpu-20260814/dflash2_np1_20260820/campaign-summary.json
-        evidence_sha256: e4f9e21fd399c37fceca31e171be0299bcd4c35284d5a5828e3201a8bf50b053
-        manifest_sha256: ebfc55f5706d549e7c5e00cf814e968f299491fe9ab23466f83a7dfb6cb6be4e
-        build: 'llama.cpp-experimental ak/dflash2-qwen38-20260820 @ 2046c64e (PR #27342 forward-port; frozen v9 NOT edited). Requires this non-production binary — it cannot run on v9.'
-        blocking_before_selection:
-        - np2/4/8 scaling (this role serves np up to 8; the np1 win does not transfer by assumption, and the upstream PR's own reviewers report scaling problems at concurrency >1)
-        - exact greedy parity vs --spec-type none at temp 0 (losslessness is CLAIMED, not yet verified here; an unverified-parity config must not become a serving selection however fast it is)
-        - block-verify dispatch proof (our gfx90a MMQ patch a6b4b5263 is MTP-verify-shaped, ne11<=1; a block verify is ne11~8 and may miss that path)
-    drafters:
-      mtp:
-        spec_type: draft-mtp
-        draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-        draft_max: 4
-        evidence:
-        - artifacts/architect-bench-gpu-20260814/mtp_nmax_sweep_20260819/
-        - artifacts/np_context_kvu_study_20260924/q38_27b_q8_depth/
-      dflash2:
-        spec_type: draft-dflash
-        draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
-        draft_max: 7
-        ngld: 99
-        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
-        min_kernel: production-consolidated-v10
-        operator_rulings:
-        - '2026-08-27 epyc-root handoffs/active/autokernel-champion-aggregate.md ruling 3: DFlash2 for Qwen3.8-27B, rest of stack on MTP; lean compiler selects per role'
-        - '2026-10-01 operator: ALWAYS use dflash2 (for the 27B)'
-        evidence:
-        - artifacts/architect-bench-gpu-20260814/dflash2_np1_20260820/campaign-summary.json
-        qualification_note: v10 was qualified on candidate DFlash2 vs v9 MTP self-draft (/workspace/artifacts/operator/v10-qualification-20260921-ffc1bac82.json)
-        device_draft: ROCm1
-    memory:
-      residency: cold
-      pinned: false
-      cpu_only_candidate: false
-      gpu_only_candidate: true
-      hybrid_candidate: false
-    chat_template:
-      provenance: unsloth_patched_not_stock
-      evidence_strength: direct_artifact_digest
-      served_template_bytes: 9993
-      served_template_sha256_12: 12827f24b742
-      upstream_template_bytes: 8952
-      upstream_template_sha256_12: c3cf9e34abf4
-      upstream_ref: Qwen/Qwen3.8-27B
-      trailing_marker: '{#- Unsloth fixes - developer role, merged system messages, tool calling #}'
-      evidence: 'Extracted 2026-08-21 from the GGUF header of /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf without loading the model; 1,041 bytes larger than stock. Divergences that matter: reasoning_effort
-        ''high'' is silently coerced to ''xhigh'' (template :60-61) where stock raises; the xhigh default injects a 209-char instruction (:59, :66); and the assistant branch (:113-120) reads only message.reasoning_content,
-        never inline <think>, so inline-think history yields a duplicated blank <think></think>. All three sit inside the enable_thinking gate (:58) and are unreachable while chat_template_kwargs.enable_thinking
-        is false. Reachability audit: epyc-root handoffs/active/qwen38-27b-replace-qwen36.md -> Research Intake 2026-08-21 (Q38-T1/T3).'
-  qwen4_35b_a3b_q8_local:
+  qwen4_35b_a3b_q4km_local:
     tier: C
-    description: Operator-authorized v12 frontdoor, 2026-12-10; prior quality stamps do not transfer.
+    description: Operator-authorized v13.1 frontdoor (Q4_K_M on GPU0 :8070, --no-kv-unified -ctk q8_0 -ctv q8_0); prior quality stamps do not transfer.
     model:
-      name: Qwen4-35B-A3B-Q8_0
-      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf
-      quant: Q8_0
-      size_gb: 46.0
+      name: Qwen4-35B-A3B-Q4_K_M
+      path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      quant: Q4_K_M
+      size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
-      sha256: b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97
+      hf_revision: null
+      sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
       shard_sha256:
-        Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf: 3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7
-        Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf: 1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d
+        Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf: 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634
+        Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf: 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7
     drafters:
       mtp:
         spec_type: draft-mtp
@@ -9034,6 +8910,34 @@ roles:
         draft_max: 4
         draft_p_min: 0.0
         device_draft: ROCm0
+    performance:
+      baseline_tps: null
+      optimized_tps: null
+  qwen38_flash_next_exl3_305bpw_local:
+    tier: C
+    description: Operator-authorized v13.1 GPU1 :8083 specialist (Qwen3.8-Flash-Next-EXL3-3.05bpw + DFlash2-Q8_0); local conversion, prior quality stamps do not transfer.
+    model:
+      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
+      quant: EXL3-3.05bpw
+      size_gb: 73.15
+      architecture: qwen4exp
+      ctx_max: 262144
+      mtp_capable: true
+      use_chat_api: true
+      hf_repo: null
+      hf_revision: null
+      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
+      uploader_class: allowlisted_requantizer
+      shard_sha256:
+        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
+    drafters:
+      dflash2:
+        spec_type: draft-dflash
+        draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+        draft_max: 7
+        ngld: 99
+        device_draft: ROCm1
     performance:
       baseline_tps: null
       optimized_tps: null

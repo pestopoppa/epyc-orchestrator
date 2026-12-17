@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-15T14:50:01Z'
+compiled_at: '2026-12-17T08:36:32Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: d261d896
-    sha256: 755f73cfb845187afc592e6a2e33fad75d7ffff7d85e0340a01457bc76f8b214
+    repo_commit: 08adc795
+    sha256: 9841f654867a64b4344de8dae0d7e07415d818a8bf8cceab349f927f12ebabc4
   research:
-    path: origin/main:orchestration/model_registry.yaml
-    repo_commit: 49c69b8d8
-    sha256: 6a25b76b6399d75eb545e4133bf8fcfc17ef0d87f0d43c782c449ed856c03bad
+    path: /mnt/raid0/llm/tmp/wt-waveBC-res/orchestration/model_registry.yaml
+    repo_commit: 8d77d05c2
+    sha256: 02b4bbfc4686d0c6e16cc0db39ed9a540fcc7b6c7787cda4be8601a9afc307ce
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
@@ -236,14 +236,14 @@ models:
     requirements:
       mmproj_path: /mnt/raid0/llm/models/lmstudio-community/Qwen3-VL-30B-A3B-Instruct-GGUF/mmproj-Qwen3-VL-30B-A3B-Instruct-F16.gguf
   known_gaps: []
-- model_id: qwen3.8-27b-q8_0
-  display_name: Qwen3.8-27B-Q8_0
-  family: qwen3.8
-  arch: qwen35
-  params_b: 27.0
+- model_id: qwen3.8-flash-next-exl3-3.05bpw
+  display_name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+  family: qwen3.8-flash-next-exl3-3.05bpw
+  arch: qwen4exp
+  params_b: 3.05
   active_b: null
-  quant: Q8_0
-  mem_gb: 27.05
+  quant: EXL3-3.05bpw
+  mem_gb: 73.15
   ctx_max: 262144
   ctx_model_max: null
   modalities:
@@ -252,12 +252,10 @@ models:
     roles:
     - architect_critic
     - coder_escalation
-    - ingest_long_context
-    - qwen38_27b_q8_local
+    - qwen38_flash_next_exl3_305bpw_local
     server_roles:
     - architect_critic
     - coder_escalation
-    - ingest_long_context
     runtime_aliases: []
     shared_mmap: true
   quality:
@@ -290,8 +288,8 @@ models:
           quality_score: 2.57/3
           spec_acceptance_moe4: 54.8%
           spec_acceptance_full: 52.7%
-        baseline_tps: 30.87
-        optimized_tps: 47.79
+        baseline_tps: null
+        optimized_tps: null
         optimized_tps_long_context: 36.71
         optimized_tps_attest: '[published stack measurement record §01, 2026-07-31, production-optimal rows]'
         contended_tps: 19.81
@@ -315,8 +313,8 @@ models:
       protocol: registry performance block
       value:
         inherits_from: architect_critic
-        baseline_tps: 30.87
-        optimized_tps: 47.79
+        baseline_tps: null
+        optimized_tps: null
         optimized_tps_long_context: 36.71
         optimized_tps_attest: '[published stack measurement record §01, 2026-07-31]'
         contended_tps: 19.81
@@ -338,29 +336,17 @@ models:
       value:
         baseline_tps: null
         optimized_tps: null
-        speedup: n/a
-        previous_model_record:
-          model: Qwen3-Next-80B-A3B-Instruct-Q4_K_M
-          baseline_tps: 10.12
-          optimized_tps: 10.12
-          long_context_tps_range: 14.4-20.8 t/s @ ~12K context (May-4 long_context suite)
-          summarization_benchmark: 73.8s for 464 tokens on Twyne whitepaper (10K context)
-          long_context_quality: 25/27 (93%) on canonical long_context suite, May-4 Claude-as-Judge
-        long_context_quality: null
   speed:
-    solo_96t_tps: 113.78
+    solo_96t_tps: null
     quarter_48t_tps: null
     prefill_tps: null
-    optimized_tps: 47.79
+    optimized_tps: null
     source: orchestration/model_registry.yaml
-    measured:
-    - date: '2026-08-22'
-      protocol: server_mode throughput
-      value_tps: 113.78
+    measured: []
   acceleration:
     spec_type: draft-dflash
     draft_compat:
-    - qwen3.8-27b-dflash2-q8_0
+    - qwen3.8-flash-next-dflash2-q8_0
     enable_thinking: true
     thinking_control:
       mode: toggle_on
@@ -381,18 +367,16 @@ models:
     - 8083
     server_role: architect_critic
     requirements: {}
-  known_gaps: []
-  architecture:
-    attention_layers: 64
-    source: registry.model
-- model_id: qwen4-35b-a3b-q8_0
-  display_name: Qwen4-35B-A3B-Q8_0
+  known_gaps:
+  - Missing speed measurement evidence
+- model_id: qwen4-35b-a3b-q4_k_m
+  display_name: Qwen4-35B-A3B-Q4_K_M
   family: qwen4
   arch: qwen4exp
   params_b: 35.0
   active_b: 3.0
-  quant: Q8_0
-  mem_gb: 46.0
+  quant: Q4_K_M
+  mem_gb: 30.64
   ctx_max: 1048576
   ctx_model_max: null
   modalities:
@@ -400,7 +384,8 @@ models:
   role_bindings:
     roles:
     - frontdoor
-    - qwen4_35b_a3b_q8_local
+    - ingest_long_context
+    - qwen4_35b_a3b_q4km_local
     - toolrunner
     - worker
     - worker_explore
@@ -409,6 +394,7 @@ models:
     - worker_summarize
     server_roles:
     - frontdoor
+    - ingest_long_context
     - worker
     runtime_aliases:
     - frontdoor
@@ -424,6 +410,20 @@ models:
       value:
         baseline_tps: null
         optimized_tps: null
+    - date: null
+      protocol: registry performance block
+      value:
+        baseline_tps: null
+        optimized_tps: null
+        speedup: n/a
+        previous_model_record:
+          model: Qwen3-Next-80B-A3B-Instruct-Q4_K_M
+          baseline_tps: 10.12
+          optimized_tps: 10.12
+          long_context_tps_range: 14.4-20.8 t/s @ ~12K context (May-4 long_context suite)
+          summarization_benchmark: 73.8s for 464 tokens on Twyne whitepaper (10K context)
+          long_context_quality: 25/27 (93%) on canonical long_context suite, May-4 Claude-as-Judge
+        long_context_quality: null
     - date: null
       protocol: registry performance block
       value:

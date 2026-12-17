@@ -330,7 +330,7 @@ def test_bootstrap_runtime_facts_rejects_stale_or_dead_facts(tmp_path, monkeypat
     servers = [
         _server(8080, "frontdoor"),
         _server(8082, "worker_general"),
-        _server(8185, "ingest_long_context"),
+        _server(8185, "coder_escalation"),
     ]
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "quarter")
     monkeypatch.setenv("ORCHESTRATOR_PATHS_TMP_DIR", str(tmp_path))
