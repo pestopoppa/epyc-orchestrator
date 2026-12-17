@@ -72,6 +72,19 @@ def _current_git_head_sha() -> str:
         return ""
 
 
+def _current_process_holds_daemon_lock(state_path: Path) -> bool:
+    """Check whether this process owns the lock protecting the state file."""
+    try:
+        try:
+            from state_ownership import daemon_lock_holder_pids, daemon_lock_path_for
+        except ImportError:
+            from scripts.autopilot.state_ownership import daemon_lock_holder_pids, daemon_lock_path_for
+
+        return os.getpid() in (daemon_lock_holder_pids(daemon_lock_path_for(state_path)) or set())
+    except Exception:
+        return False
+
+
 @dataclass
 class CheckpointMeta:
     timestamp: str
@@ -183,6 +196,7 @@ class StructuralLab:
         *,
         restore_prompts: bool = True,
         allow_stale_git_files: bool = False,
+        restore_state: bool | None = None,
     ) -> dict[str, Any]:
         """Restore routing intelligence from a checkpoint.
 
@@ -236,9 +250,19 @@ class StructuralLab:
                 return {"status": "error", "error": f"Cannot verify embedding dimension: {exc}"}
 
         restored = []
+        skipped_live_state = []
         for name, dst in CHECKPOINT_FILES.items():
             src = checkpoint_path / name
             if src.exists():
+                if name == "autopilot_state.json" and (
+                    restore_state is False
+                    or (restore_state is None and _current_process_holds_daemon_lock(dst))
+                ):
+                    log.info(
+                        "Skipped autopilot_state.json: restore_state=False or live daemon owns in-memory state"
+                    )
+                    skipped_live_state.append(name)
+                    continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
                 restored.append(name)
@@ -323,6 +347,8 @@ class StructuralLab:
         result: dict[str, Any] = {"status": "ok", "restored": restored, "from": str(checkpoint_path)}
         if skipped_git_files:
             result["skipped_git_files"] = skipped_git_files
+        if skipped_live_state:
+            result["skipped_live_state"] = skipped_live_state
         return result
 
     def list_checkpoints(self) -> list[dict[str, Any]]:

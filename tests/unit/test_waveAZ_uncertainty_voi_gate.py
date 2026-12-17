@@ -10,6 +10,7 @@ from src.api.models import ChatRequest
 from src.api.routes.chat_pipeline.direct_stage import _execute_direct
 from src.api.routes.chat_utils import RoutingResult
 from src.routing.uncertainty_gate import (
+    TokenConfidenceSummary,
     evaluate_uncertainty_voi,
     extract_explicit_consult,
     summarize_completion_probabilities,
@@ -19,6 +20,55 @@ from src.routing.uncertainty_gate import (
 
 def row(a, b):
     return {"top_logprobs": [{"logprob": a}, {"logprob": b}]}
+
+
+def test_mean_logprob_avoids_single_token_outlier():
+    summary = summarize_completion_probabilities([row(-0.01, -5.0)] * 15 + [row(-0.8, -0.9)])
+    decision = evaluate_uncertainty_voi(summary)
+    assert decision.action == "accept"
+    assert decision.summary["uncertainty_score"] < 0.2
+    assert decision.summary["uncertainty_signal"] == "mean_logprob"
+
+
+@pytest.mark.parametrize(
+    "logprob,is_code,action",
+    [
+        (-0.45, False, "escalate_gpu1"),
+        (-0.70, False, "consult_architect"),
+        (-0.70, True, "escalate_gpu1"),
+    ],
+)
+def test_mean_logprob_decisions(logprob, is_code, action):
+    summary = summarize_completion_probabilities([row(logprob, -2.0)])
+    assert evaluate_uncertainty_voi(summary, is_code_task=is_code).action == action
+
+
+def test_margin_fallback_and_explicit_consult():
+    summary = TokenConfidenceSummary(1, None, -0.8, 0.1, 0.1, 1)
+    decision = evaluate_uncertainty_voi(summary)
+    assert decision.summary["uncertainty_signal"] == "min_margin_fallback"
+    assert decision.summary["uncertainty_score"] == 1.0
+    summary.explicit_consult = True
+    decision = evaluate_uncertainty_voi(summary)
+    assert decision.summary["uncertainty_signal"] == "explicit_consult"
+    assert decision.summary["uncertainty_score"] == 0.85
+
+
+@pytest.mark.parametrize("low,span", [("bad", "nan"), ("-1", "0.01"), ("inf", "-inf")])
+def test_logprob_config_invalid_falls_back(monkeypatch, low, span):
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_LP_LOW", low)
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_LP_SPAN", span)
+    summary = summarize_completion_probabilities([row(-0.45, -2.0)])
+    assert evaluate_uncertainty_voi(summary).summary["uncertainty_score"] == pytest.approx(0.5)
+
+
+def test_logprob_config_overrides(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_LP_LOW", "0.25")
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_LP_SPAN", "0.40")
+    summary = summarize_completion_probabilities([row(-0.45, -2.0)])
+    assert evaluate_uncertainty_voi(summary).summary["uncertainty_score"] == pytest.approx(0.5)
+    monkeypatch.setenv("ORCHESTRATOR_UNCERTAINTY_GATE_LP_SPAN", "0.80")
+    assert evaluate_uncertainty_voi(summary).summary["uncertainty_score"] == pytest.approx(0.25)
 
 
 def test_tail_and_payloads():

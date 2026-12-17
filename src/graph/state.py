@@ -224,6 +224,7 @@ class TaskState:
 
     # Tool requirement (from routing classification)
     tool_required: bool = False
+    tool_required_nudge_sent: bool = False  # one-shot: FINAL with 0 tool calls rejected once
     tool_hint: str | None = None
 
     # Difficulty-adaptive signal (from routing classifier, used for token budget modulation)

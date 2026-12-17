@@ -9,6 +9,14 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
+def _env_float(name: str, default: float, *, min_value: float) -> float:
+    try:
+        value = float(os.environ[name])
+    except (KeyError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) and value >= min_value else default
+
+
 def uncertainty_gate_mode() -> str:
     mode = os.environ.get("ORCHESTRATOR_UNCERTAINTY_GATE_MODE", "shadow").strip().lower()
     return mode if mode in {"off", "shadow", "enforce"} else "off"
@@ -101,17 +109,25 @@ def evaluate_uncertainty_voi(
 ) -> UncertaintyDecision:
     mode = uncertainty_gate_mode()
     data = asdict(summary)
+    lp_low = _env_float("ORCHESTRATOR_UNCERTAINTY_GATE_LP_LOW", 0.15, min_value=0.0)
+    lp_span = _env_float("ORCHESTRATOR_UNCERTAINTY_GATE_LP_SPAN", 0.60, min_value=0.05)
     if summary.explicit_consult:
         uncertainty = 0.85
+        signal = "explicit_consult"
+    elif summary.mean_logprob is not None:
+        uncertainty = min(1.0, max(0.0, (-summary.mean_logprob - lp_low) / lp_span))
+        signal = "mean_logprob"
     elif summary.min_top1_top2_margin is not None:
         margin = summary.min_top1_top2_margin
         uncertainty = min(1.0, max(0.0, (2.0 - margin) / 1.4))
         if summary.min_logprob is not None:
             tail_risk = min(1.0, max(0.0, (-summary.min_logprob - 1.5) / 1.5))
             uncertainty = max(uncertainty, tail_risk)
+        signal = "min_margin_fallback"
     else:
         return UncertaintyDecision("accept", 0.0, 0.0, 0.0, "no_logprob_signal", mode, data)
     data["uncertainty_score"] = uncertainty
+    data["uncertainty_signal"] = signal
     gpu_cost = 0.12 * (1.0 + 0.5 * max(0, queue_depth_gpu1))
     arch_cost = 0.35 * (1.0 + 0.85 * max(0, queue_depth_arch))
     gpu_gain = uncertainty * (0.65 if is_code_task else 0.45)

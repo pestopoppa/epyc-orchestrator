@@ -249,13 +249,79 @@ def compute_drift(
     return drift
 
 
+def _discover_live_orchestrator_progress_dir(port: int = 8000) -> Path | None:
+    """Find logs/progress under the cwd of the process serving the orchestrator port."""
+    pat = re.compile(rf"(?:--port[= ]|--port\0){port}(?!\d)")
+    for cmdf in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            raw = cmdf.read_bytes().decode("utf-8", "replace")
+            if "uvicorn" not in raw and "src.api" not in raw:
+                continue
+            args = raw.split("\0")
+            if not (pat.search(raw) or any(
+                a == str(port) or a == f"--port={port}" for a in args
+            )):
+                continue
+            cand = Path(os.readlink(cmdf.parent / "cwd")) / "logs" / "progress"
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _newest_jsonl_mtime(d: Path) -> float | None:
+    best = None
+    try:
+        for f in Path(d).glob("*.jsonl"):
+            try:
+                m = f.stat().st_mtime
+            except OSError:
+                continue
+            if best is None or m > best:
+                best = m
+    except OSError:
+        return None
+    return best
+
+
+def _resolve_progress_dir(
+    repo_root: Path, *, extra_dirs: Iterable[Path] = (), discover_live: bool = False,
+    orch_dir_fn=None,
+) -> Path:
+    default = Path(repo_root) / "logs" / "progress"
+    cands: list[Path] = [default]
+    env = os.environ.get("AUTOPILOT_RUNTIME_DIR", "").strip()
+    if env:
+        cands.append(Path(env) / "logs" / "progress")
+    cands.extend(Path(d) for d in extra_dirs)
+    if discover_live:
+        live = (orch_dir_fn or _discover_live_orchestrator_progress_dir)()
+        if live is not None:
+            cands.append(Path(live))
+    seen: set[Path] = set()
+    best, best_m = default, None
+    for c in cands:
+        if c in seen:
+            continue
+        seen.add(c)
+        m = _newest_jsonl_mtime(c)
+        if m is not None and (best_m is None or m > best_m):
+            best, best_m = c, m
+    return best
+
+
 def build_live_lineup(
     repo_root: Path, *, progress_dir: Path | None = None, ports: Iterable[int] | None = None,
     probe_fn=None, proc_fn=None, now_ts: float | None = None,
 ) -> dict[str, Any]:
     repo_root = Path(repo_root)
     now = time.time() if now_ts is None else now_ts
-    progress_dir = progress_dir or repo_root / "logs" / "progress"
+    if progress_dir is None:
+        progress_dir = _resolve_progress_dir(
+            repo_root,
+            discover_live=(proc_fn is None and not str(repo_root.resolve()).startswith(("/tmp/", "/var/tmp/"))),
+        )
     probe_fn = probe_fn or probe_port_props
     procs = (proc_fn or discover_live_llama_processes)()
     reg_path = repo_root / "orchestration" / "model_registry.yaml"
@@ -306,6 +372,7 @@ def build_live_lineup(
         "schema": SCHEMA_VERSION,
         "generated_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
         "generated_ts": now, "repo_root": str(repo_root),
+        "progress_dir": str(progress_dir),
         "status": "drift" if drift else "ok", "drift_count": len(drift), "drift": drift,
         "ports": ports_out, "roles": roles_out,
     }

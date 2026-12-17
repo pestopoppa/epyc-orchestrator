@@ -1020,6 +1020,13 @@ def _note_turn_health(state: TaskState, result: Any) -> None:
         state.harness_tool_failures += 1
 
 
+def _tool_call_directive(tool_hint: str | None) -> str:
+    hint = (tool_hint or "").strip()
+    if hint:
+        return f'TOOL("{hint}", ...) (pass the arguments from the prompt)'
+    return "the required tool via TOOL(...)"
+
+
 def _no_executable_code_nudge(state: TaskState, *, comment_ratio: float | None = None) -> str:
     if state.tool_required:
         prefix = (
@@ -1029,9 +1036,9 @@ def _no_executable_code_nudge(state: TaskState, *, comment_ratio: float | None =
         )
         return (
             prefix
-            + "This turn requires a tool call. Write executable Python now, call the required tool "
-            'with TOOL("get_eval_secret", name="...") using the name from the prompt, and then '
-            "call FINAL(secret). Do not explain or re-derive."
+            + "This turn requires a tool call. Write executable Python now, call "
+            f"{_tool_call_directive(state.tool_hint)}, and then "
+            "call FINAL(...) with the result. Do not explain or re-derive."
         )
     if comment_ratio is not None:
         return (
@@ -2822,6 +2829,32 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
                 "You must call FINAL with the actual computed value — e.g. FINAL(\"B\") or FINAL(42). "
                 "If the task asks for code, call FINAL with the complete program text as a string."
             )
+        _record_session_turn(
+            state, role=str(role), code=code, nudge=nudge,
+            tool_calls=_get_exploration_tool_calls(deps, _exploration_baseline),
+            trajectory_log_events=_trajectory_log_events(deps, _exploration_baseline),
+            trajectory_supersede_calls=_trajectory_supersede_calls(deps, _supersede_baseline),
+            **_verbatim_result,
+        )
+        return "", None, False, {"_nudge": nudge}
+
+    # Tool-required guard: reject a first FINAL with zero tool calls (one-shot).
+    if (
+        result.is_final
+        and not timeout_terminal
+        and state.tool_required
+        and deps.repl is not None
+        and int(getattr(deps.repl, "_tool_invocations", 0) or 0) == 0
+        and not getattr(state, "tool_required_nudge_sent", False)
+        and state.turns < state.max_turns
+    ):
+        state.tool_required_nudge_sent = True
+        log.info("tool_required FINAL with 0 tool calls rejected (turn %d)", state.turns)
+        nudge = (
+            "This task requires a tool call before FINAL(...). Call "
+            f"{_tool_call_directive(state.tool_hint)} first, inspect the result, "
+            "then call FINAL(...) with the answer."
+        )
         _record_session_turn(
             state, role=str(role), code=code, nudge=nudge,
             tool_calls=_get_exploration_tool_calls(deps, _exploration_baseline),

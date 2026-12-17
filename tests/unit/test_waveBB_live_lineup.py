@@ -109,3 +109,49 @@ def test_publish_skip(tmp_path, monkeypatch):
     _repo(tmp_path)
     assert ll.publish_live_lineup_and_log_drift(tmp_path)["status"] == "ok"
     assert os.path.exists(tmp_path / ll.DEFAULT_LINEUP_RELPATH)
+
+
+def _jl(d, mtime):
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "x.jsonl"
+    f.write_text("{}\n")
+    os.utime(f, (mtime, mtime))
+
+
+def test_resolve_progress_env_and_repo(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    rt = tmp_path / "rt"
+    monkeypatch.setenv("AUTOPILOT_RUNTIME_DIR", str(rt))
+    _jl(repo / "logs" / "progress", 1000)
+    _jl(rt / "logs" / "progress", 2000)
+    assert ll._resolve_progress_dir(repo) == rt / "logs" / "progress"
+    _jl(repo / "logs" / "progress", 3000)
+    assert ll._resolve_progress_dir(repo) == repo / "logs" / "progress"
+
+
+def test_resolve_progress_live(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOPILOT_RUNTIME_DIR", raising=False)
+    repo = tmp_path / "repo"
+    live = tmp_path / "live" / "logs" / "progress"
+    _jl(repo / "logs" / "progress", 1000)
+    _jl(live, 2000)
+    assert ll._resolve_progress_dir(repo, discover_live=True, orch_dir_fn=lambda: live) == live
+    assert ll._resolve_progress_dir(repo, orch_dir_fn=lambda: live) == repo / "logs" / "progress"
+
+
+def test_build_progress_dir_payload_explicit_and_hermetic(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    rt = tmp_path / "rt"
+    monkeypatch.setenv("AUTOPILOT_RUNTIME_DIR", str(rt))
+    _jl(rt / "logs" / "progress", 2000)
+
+    def boom(*a, **k):
+        raise AssertionError("live discovery invoked")
+
+    monkeypatch.setattr(ll, "_discover_live_orchestrator_progress_dir", boom)
+    explicit = tmp_path / "explicit"
+    explicit.mkdir()
+    d = ll.build_live_lineup(repo, progress_dir=explicit, probe_fn=lambda p: None, proc_fn=lambda: {})
+    assert d["progress_dir"] == str(explicit)
+    d = ll.build_live_lineup(repo, probe_fn=lambda p: None, proc_fn=lambda: {})
+    assert d["progress_dir"] == str(rt / "logs" / "progress")
