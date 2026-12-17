@@ -2611,6 +2611,11 @@ def _shape_pareto_entry(entry: dict[str, Any]) -> dict[str, Any]:
         "eval_tier": entry.get("eval_tier", entry.get("tier", DEFAULT_FRONTIER_TIER)),
         "speed_deinflated": bool(entry.get("speed_deinflated", False)),
         "real_suite_v1": real_suite,
+        **{
+            k: entry[k]
+            for k in ("pareto_status", "core_rotation_index", "eval_anti_memorization")
+            if entry.get(k) is not None
+        },
     }
 
 
@@ -3626,8 +3631,13 @@ def _pareto_from_journal(
     exclude_before_ts: float | None = None,
     objective_policy: str = LEGACY_OBJECTIVE_POLICY,
     rows: list[dict[str, Any]] | None = None,
+    **hygiene_kwargs: Any,
 ) -> dict[str, Any] | None:
-    """Reconstruct Pareto data from the append-only journal."""
+    """Reconstruct Pareto data from the append-only journal.
+
+    ``hygiene_kwargs`` forwards Wave Q.1 ``apply_frontier_hygiene`` / ``rotation_period`` /
+    ``current_rotation_floor`` / ``anti_mem_since`` to the reconstruction.
+    """
     if rows is None:
         rows = _read_autopilot_journal_rows()
     if rows is None:
@@ -3642,6 +3652,7 @@ def _pareto_from_journal(
         deinflate_factor=deinflate_factor,
         exclude_before_ts=exclude_before_ts,
         objective_policy=objective_policy,
+        **hygiene_kwargs,
     )
 
 

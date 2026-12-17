@@ -18,6 +18,7 @@ from scripts.autopilot.state_lock import (
     supersede_pause_lease,
 )
 from scripts.autopilot.state_ownership import clear_halt_latch, halt_latch_message
+from src.autopilot_core.frontier_hygiene import anti_mem_since_ts, default_core_rotation_period
 from src.autopilot_core.tier_specs import DEFAULT_FRONTIER_TIER, LEGACY_OBJECTIVE_POLICY
 
 
@@ -509,7 +510,9 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
         journal_rows,
         current_run_only=True,
     )
-    all_eras = str(scope).strip().lower() in {"all", "all_eras", "history"}
+    scope_norm = str(scope).strip().lower()
+    all_eras = scope_norm in {"all", "all_eras", "history"}
+    unfiltered = scope_norm in {"unfiltered", "current_unfiltered"}
     era_regions: list[dict[str, Any]] = []
     era_registry_error: str | None = None
     if all_eras:
@@ -547,6 +550,19 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
             "(era-labeled; comparative visualization, not decision-grade)"
         )
     else:
+        hygiene_kwargs: dict[str, Any] = {}
+        if not unfiltered:
+            period = default_core_rotation_period()
+            hygiene_kwargs = {
+                "apply_frontier_hygiene": True,
+                "rotation_period": period,
+                "anti_mem_since": anti_mem_since_ts(),
+                "current_rotation_floor": (
+                    max(0, state_trial_counter) // period
+                    if state_trial_counter is not None
+                    else None
+                ),
+            }
         journal_archive = await asyncio.to_thread(
             _pareto_from_journal,
             None,
@@ -557,11 +573,22 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
             exclude_before_ts=pareto_exclude_before_ts,
             objective_policy=active_objective_policy,
             rows=journal_rows,
+            **hygiene_kwargs,
         )
-        source = "journal_current_run"
-        source_reason = (
-            "reconstructed from latest trial-id reset segment in autopilot_journal.jsonl"
-        )
+        if unfiltered:
+            source = "journal_current_run_unfiltered"
+            source_reason = (
+                "latest trial-id reset segment WITHOUT Wave Q.1 frontier hygiene "
+                "(diagnostic; observational/prior-cohort entries may inflate HV)"
+            )
+        else:
+            source = "journal_current_cohort"
+            source_reason = (
+                "Wave Q.1 active-cohort frontier hygiene: frontier/HV use only eligible "
+                "entries in each tier's newest (rotation, anti-mem) cohort; demoted "
+                "observational and prior-cohort entries stay in dominated/all_entries "
+                "with their pareto_status"
+            )
 
     stale_state_warning = None
     if journal_archive:
@@ -795,13 +822,15 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 "state_generation": _autopilot_state_generation(),
                 "source": source,
                 "source_reason": source_reason,
-                "scope": "all_eras" if all_eras else "current",
+                "scope": "all_eras" if all_eras else "unfiltered" if unfiltered else "current",
                 "objective_policy": (
                     LEGACY_OBJECTIVE_POLICY if all_eras else active_objective_policy
                 ),
                 "active_objective_policy": active_objective_policy,
                 "objective_policy_warning": objective_policy_warning,
-                "decision_grade": not all_eras and objective_policy_warning is None,
+                "decision_grade": not all_eras
+                and not unfiltered
+                and objective_policy_warning is None,
                 "objective_policy_context": (
                     "historical_legacy_comparator" if all_eras else "active"
                 ),
@@ -834,6 +863,11 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 if isinstance(archive, dict)
                 else None,
                 "exclusions": archive.get("exclusions") if isinstance(archive, dict) else None,
+                "frontier_hygiene": (
+                    archive.get("frontier_hygiene") or {"enabled": False}
+                    if isinstance(archive, dict)
+                    else {"enabled": False}
+                ),
                 "baseline_promotions": baseline_promotions,
                 "frontier": frontier,
                 "frontiers_by_tier": frontiers_by_tier,
@@ -845,6 +879,12 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                     "frontier_size": len(frontier),
                     "all_entries": len(all_raw),
                     "hv_points": len(hv_shaped),
+                    "demoted_observational": (archive.get("frontier_hygiene") or {}).get(
+                        "demoted_observational_count", 0
+                    ),
+                    "demoted_prior_cohort": (archive.get("frontier_hygiene") or {}).get(
+                        "demoted_prior_cohort_count", 0
+                    ),
                 },
                 "canonical_tier": canonical_tier,
                 "session_start_ts": archive.get("session_start_ts"),

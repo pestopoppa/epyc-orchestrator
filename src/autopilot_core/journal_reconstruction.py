@@ -6,6 +6,15 @@ import copy
 from typing import Any, Iterable, Sequence
 
 from src.autopilot_core.action_identity import representative_cluster_key
+from src.autopilot_core.frontier_hygiene import (
+    PARETO_STATUS_OBSERVATIONAL,
+    PARETO_STATUS_PRIOR_COHORT,
+    cohort_key,
+    cohort_order,
+    default_core_rotation_period,
+    is_observational_entry,
+    stamp_entry_cohort,
+)
 from src.autopilot_core.journal_fields import parse_ts, trial_id_of
 from src.autopilot_core.learning_exclusions import row_is_representative_member
 from src.autopilot_core.pareto_math import dominates, hypervolume, median_objectives
@@ -491,6 +500,10 @@ def reconstruct_archive_from_journal_rows(
     deinflate_factor: float = 1.0,
     exclude_before_ts: float | None = None,
     objective_policy: str = LEGACY_OBJECTIVE_POLICY,
+    apply_frontier_hygiene: bool = False,
+    rotation_period: int | None = None,
+    current_rotation_floor: int | None = None,
+    anti_mem_since: float | None = None,
 ) -> dict[str, Any] | None:
     """Replay journal rows into the dashboard/offline Pareto archive shape.
 
@@ -549,6 +562,16 @@ def reconstruct_archive_from_journal_rows(
         if shaped["eval_tier"] < MIN_FRONTIER_EVAL_TIER:
             t0_audit.append(shaped)
             continue
+        if apply_frontier_hygiene:
+            snapshot = row.get("config_snapshot")
+            shaped["config_snapshot"] = (
+                {"type": snapshot["type"]}
+                if isinstance(snapshot, dict) and snapshot.get("type")
+                else None
+            )
+            for field in ("core_rotation_index", "eval_anti_memorization"):
+                if row.get(field) is not None:
+                    shaped[field] = row[field]
         # Trusted within-noise rows AND stamped clean representatives (decision (c)).
         if row_is_representative_member(row):
             key = (shaped["eval_tier"], representative_cluster_key(row))
@@ -569,12 +592,67 @@ def reconstruct_archive_from_journal_rows(
     frontiers_by_tier: dict[int, list[dict[str, Any]]] = {}
     hv_history_by_tier: dict[int, list[list[float]]] = {}
     reference_point = _reference_point_for_policy(objective_policy)
-    for trial_id, shaped in processed:
-        all_entries.append(shaped)
-        fold_frontier_entry(
-            frontiers_by_tier, hv_history_by_tier, shaped["eval_tier"], trial_id, shaped,
-            reference_point,
-        )
+    hygiene: dict[str, Any] = {"enabled": False}
+    if apply_frontier_hygiene:
+        period = int(rotation_period) if rotation_period else default_core_rotation_period()
+        if current_rotation_floor is None and journal_max_trial_id is not None:
+            current_rotation_floor = max(0, journal_max_trial_id) // period
+        eligible: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        for trial_id, shaped in processed:
+            all_entries.append(shaped)
+            stamp_entry_cohort(shaped, rotation_period=period, anti_mem_since=anti_mem_since)
+            rotation = shaped.get("core_rotation_index")
+            if is_observational_entry(shaped):
+                shaped["pareto_status"] = PARETO_STATUS_OBSERVATIONAL
+            elif (
+                current_rotation_floor is not None
+                and rotation is not None
+                and int(rotation) < current_rotation_floor
+            ):
+                shaped["pareto_status"] = PARETO_STATUS_PRIOR_COHORT
+            else:
+                eligible.setdefault(shaped["eval_tier"], []).append((trial_id, shaped))
+        active_by_tier: dict[int, tuple[Any, Any]] = {}
+        for tier, items in eligible.items():
+            active = max((cohort_key(e) for _, e in items), key=cohort_order)
+            active_by_tier[tier] = active
+            for trial_id, shaped in items:
+                if cohort_key(shaped) != active:
+                    shaped["pareto_status"] = PARETO_STATUS_PRIOR_COHORT
+                    continue
+                fold_frontier_entry(
+                    frontiers_by_tier, hv_history_by_tier, tier, trial_id, shaped,
+                    reference_point,
+                )
+        for tier in {e["eval_tier"] for e in all_entries}:
+            frontiers_by_tier.setdefault(tier, [])
+            hv_history_by_tier.setdefault(tier, [])
+        on_frontier = {id(e) for fr in frontiers_by_tier.values() for e in fr}
+        for entry in all_entries:
+            if "pareto_status" not in entry:
+                entry["pareto_status"] = "frontier" if id(entry) in on_frontier else "dominated"
+        hygiene = {
+            "enabled": True,
+            "rotation_period": period,
+            "current_rotation": current_rotation_floor,
+            "active_cohort_by_tier": {
+                str(t): {"rotation": a[0], "anti_mem": a[1]}
+                for t, a in sorted(active_by_tier.items())
+            },
+            "demoted_observational_count": sum(
+                1 for e in all_entries if e["pareto_status"] == PARETO_STATUS_OBSERVATIONAL
+            ),
+            "demoted_prior_cohort_count": sum(
+                1 for e in all_entries if e["pareto_status"] == PARETO_STATUS_PRIOR_COHORT
+            ),
+        }
+    else:
+        for trial_id, shaped in processed:
+            all_entries.append(shaped)
+            fold_frontier_entry(
+                frontiers_by_tier, hv_history_by_tier, shaped["eval_tier"], trial_id, shaped,
+                reference_point,
+            )
 
     if not all_entries and not t0_audit:
         return None
@@ -604,6 +682,7 @@ def reconstruct_archive_from_journal_rows(
             "unmeasured_objectives": slots[_EXCLUSION_UNMEASURED],
         },
         "supersessions": supersession_meta,
+        "frontier_hygiene": hygiene,
     }
     archive.update(run_meta)
     return archive

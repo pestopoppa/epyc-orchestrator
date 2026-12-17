@@ -19,101 +19,27 @@ without a cycle.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-from datetime import datetime, timezone
 from typing import Any
 
-NON_FRONTIER_ACTIONS: frozenset[str] = frozenset(
-    {
-        "seed_batch",
-        "deep_eval",
-        "distill_knowledge",
-        "distill_skillbank",
-        "train_routing_models",
-        "reset_memories",
-        "rollback",
-    }
+from src.autopilot_core.frontier_hygiene import (  # noqa: F401  (re-exported)
+    _AM_RANK,
+    _parse_ts,
+    ANTI_MEM_SINCE_ENV,
+    DEFAULT_ANTI_MEM_SINCE_TS,
+    NON_FRONTIER_ACTIONS,
+    PARETO_STATUS_OBSERVATIONAL,
+    PARETO_STATUS_PRIOR_COHORT,
+    anti_mem_since_ts,
+    cohort_key,
+    cohort_order,
+    default_core_rotation_period,
+    entry_action_type,
+    is_observational_entry,
+    stamp_entry_cohort,
 )
-PARETO_STATUS_OBSERVATIONAL = "observational"
-PARETO_STATUS_PRIOR_COHORT = "prior_cohort"
-
-# Wave N (f56c6d3c, 2026-12-14T20:08:56Z) added the X-Eval-Anti-Memorization header. Rows
-# carry no explicit flag, so the regime is dated by the entry timestamp unless stamped.
-ANTI_MEM_SINCE_ENV = "AUTOPILOT_ANTI_MEM_SINCE_TS"
-DEFAULT_ANTI_MEM_SINCE_TS = "2026-12-14T20:08:56+00:00"
-
-_AM_RANK = {None: -1, False: 0, True: 1}
 
 log = logging.getLogger(__name__)
-
-
-def _parse_ts(value: Any) -> float | None:
-    if not value:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
-def anti_mem_since_ts() -> float | None:
-    return _parse_ts(os.environ.get(ANTI_MEM_SINCE_ENV) or DEFAULT_ANTI_MEM_SINCE_TS)
-
-
-def entry_action_type(entry: Any) -> str:
-    """Action type from ``config_snapshot['type']`` or the JSON action in ``reasoning``."""
-    snapshot = getattr(entry, "config_snapshot", None)
-    if isinstance(snapshot, dict) and snapshot.get("type"):
-        return str(snapshot["type"])
-    reasoning = getattr(entry, "reasoning", "") or ""
-    if isinstance(reasoning, str) and reasoning.lstrip().startswith("{"):
-        try:
-            parsed = json.loads(reasoning)
-        except (TypeError, ValueError):
-            return ""
-        if isinstance(parsed, dict) and parsed.get("type"):
-            return str(parsed["type"])
-    return ""
-
-
-def is_observational_entry(entry: Any) -> bool:
-    """Passive/non-replayable actions never enter or dominate the frontier."""
-    return entry_action_type(entry) in NON_FRONTIER_ACTIONS
-
-
-def cohort_key(entry: Any) -> tuple[int | None, bool | None]:
-    return (
-        getattr(entry, "core_rotation_index", None),
-        getattr(entry, "eval_anti_memorization", None),
-    )
-
-
-def cohort_order(key: tuple[int | None, bool | None]) -> tuple[int, int]:
-    rotation, anti_mem = key
-    return (-1 if rotation is None else int(rotation), _AM_RANK.get(anti_mem, -1))
-
-
-def stamp_entry_cohort(
-    entry: Any,
-    *,
-    rotation_period: int | None,
-    anti_mem_since: float | None,
-) -> None:
-    """Fill unset cohort fields from trial_id / timestamp. Explicit values are kept."""
-    if getattr(entry, "core_rotation_index", None) is None and rotation_period:
-        try:
-            entry.core_rotation_index = max(0, int(entry.trial_id)) // int(rotation_period)
-        except (TypeError, ValueError):
-            pass
-    if getattr(entry, "eval_anti_memorization", None) is None and anti_mem_since is not None:
-        ts = _parse_ts(getattr(entry, "timestamp", ""))
-        if ts is not None:
-            entry.eval_anti_memorization = ts >= anti_mem_since
 
 
 def configure_cohort_policy(
