@@ -3596,6 +3596,47 @@ def _question_sidecar_status(results: Sequence[QuestionResult]) -> dict[str, Any
     return dict(status) if isinstance(status, dict) else None
 
 
+def _merge_question_sidecar_statuses(
+    statuses: Sequence[dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Merge per-chunk sidecar statuses honestly (degraded if any chunk is)."""
+    parts = [s for s in statuses if isinstance(s, dict)]
+    if not parts:
+        return None
+    if len(parts) == 1 and len(statuses) == 1:
+        merged = dict(parts[0])
+        merged["chunks"] = 1
+        return merged
+    merged = dict(parts[0])
+    for key in sorted(set().union(*parts)):
+        vals = [p.get(key) for p in parts]
+        if all(isinstance(v, bool) for v in vals):
+            merged[key] = all(vals)
+        elif all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+            merged[key] = sum(vals)
+        elif all(isinstance(v, list) for v in vals):
+            items = [x for v in vals for x in v]
+            merged[key] = items[:8] if key == "failure_reasons" else items
+        elif all(v == vals[0] for v in vals):
+            merged[key] = vals[0]
+    if any(p.get("completed_n") is None for p in parts):
+        merged["completed_n"] = None
+    missing_chunk_status = len(parts) < len(statuses)
+    merged["archive_complete"] = (
+        not missing_chunk_status
+        and all(bool(p.get("archive_complete")) for p in parts)
+    )
+    if missing_chunk_status:
+        merged["archive_status"] = "incomplete"
+    elif any(p.get("archive_status") != "complete" for p in parts):
+        bad = [p.get("archive_status") for p in parts if p.get("archive_status") != "complete"]
+        merged["archive_status"] = bad[0] or "incomplete"
+    elif not merged["archive_complete"]:
+        merged["archive_status"] = "incomplete"
+    merged["chunks"] = len(statuses)
+    return merged
+
+
 def _new_question_sidecar_status(requested_n: int) -> dict[str, Any]:
     return {
         "requested_n": max(0, int(requested_n)),
@@ -8190,7 +8231,9 @@ class EvalTower:
                     f"{futility_meta['z']:.3f}" if futility_meta["z"] is not None else "n/a",
                     futility_meta["reason"],
                 )
+                head_wall_s = max((r.eval_wall_s for r in head_results), default=0.0)
                 if futility_meta["stop"]:
+                    futility_meta["head_wall_s"] = head_wall_s
                     results = head_results
                     questions = head
                     tool_sentinel_questions = []
@@ -8205,7 +8248,23 @@ class EvalTower:
                     }
                 else:
                     tail_results = self._eval_batch(rest, client, log_every=50, label="T2")
+                    tail_wall_s = max((r.eval_wall_s for r in tail_results), default=0.0)
+                    combined_wall_s = head_wall_s + tail_wall_s
+                    if combined_wall_s > 0:
+                        for r in (*head_results, *tail_results):
+                            r.eval_wall_s = combined_wall_s
+                    futility_meta["head_wall_s"] = head_wall_s
+                    futility_meta["tail_wall_s"] = tail_wall_s
+                    futility_meta["combined_wall_s"] = combined_wall_s
+                    merged_sidecar = _merge_question_sidecar_statuses(
+                        [
+                            _question_sidecar_status(head_results),
+                            _question_sidecar_status(tail_results),
+                        ]
+                    )
                     results = list(head_results) + list(tail_results)
+                    if merged_sidecar is not None:
+                        results = _EvalBatchResults(results, sidecar_persistence=merged_sidecar)
                     questions = head + rest
             else:
                 results = self._eval_batch(questions, client, log_every=50, label="T2")
