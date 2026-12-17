@@ -332,6 +332,7 @@ _config_fingerprint = config_fingerprint
 STATE_PATH = ORCH_ROOT / "orchestration" / "autopilot_state.json"
 LOCK_PATH = ORCH_ROOT / "orchestration" / ".autopilot.lock"
 from state_store import BLACKLIST_PATH  # noqa: E402
+
 OPERATOR_OUTBOX_PATH = ORCH_ROOT / "orchestration" / "autopilot_operator_outbox.jsonl"
 EXIT_BREADCRUMB_PATH = ORCH_ROOT / "logs" / "autopilot_exit_breadcrumb.jsonl"
 # Prompt-budget cap (2026-06-10): only the most-recent N blacklist entries are
@@ -348,6 +349,55 @@ SETTINGS = AutopilotSettings.from_env(os.environ)
 BLACKLIST_RENDER_CAP = SETTINGS.blacklist_render_cap
 MULTITIER_PROMOTION_ENABLED = SETTINGS.multitier_promotion
 MULTITIER_MAX_ATTEMPTS_PER_TIER = SETTINGS.multitier_max_attempts_per_tier
+
+
+def _multitier_tier_attempt_cap() -> int:
+    """Fixed-N formal tier evaluation (OP-ABSEQ/PQP/ALPHAWIN, 2026-11-11)."""
+    return max(1, int(os.environ.get("AUTOPILOT_MULTITIER_TIER_MAX_ATTEMPTS", "1")))
+
+
+def _rotation_counter(state: dict[str, Any], trial_counter: int) -> int:
+    if os.environ.get("AUTOPILOT_ROTATION_ACTIVE_MUTATIONS_ONLY", "1") != "1":
+        return trial_counter
+    return int(state.setdefault("active_mutation_counter", int(state.get("trial_counter", 0) or 0)))
+
+
+def _active_core_rotation_index(state: dict[str, Any], trial_counter: int) -> int:
+    from eval_tower import core_rotation_index
+
+    return core_rotation_index(_rotation_counter(state, trial_counter))
+
+
+def _advance_active_mutation_counter(
+    state: dict[str, Any],
+    *,
+    action: dict[str, Any],
+    outcome_status: str,
+) -> None:
+    from frontier_hygiene import is_observational_entry
+
+    counter = _rotation_counter(state, int(state.get("trial_counter", 0) or 0))
+    if (
+        os.environ.get("AUTOPILOT_ROTATION_ACTIVE_MUTATIONS_ONLY", "1") == "1"
+        and outcome_status == "ok"
+        and not str(action.get("type", "")).startswith(("distill_", "train_", "reset_"))
+        and not is_observational_entry(
+            {"config_snapshot": action, "action_type": action.get("type", "")}
+        )
+    ):
+        state["active_mutation_counter"] = counter + 1
+
+
+def _install_active_rotation_sampling(tower: Any, state: dict[str, Any]) -> None:
+    """Route T1 sampling through the active clock while keeping journal IDs unique."""
+    original = tower.eval_t1
+
+    def eval_t1(n=100, seed=42, trial_id=None, **kwargs):
+        if os.environ.get("AUTOPILOT_ROTATION_ACTIVE_MUTATIONS_ONLY", "1") == "1":
+            trial_id = _rotation_counter(state, int(state.get("trial_counter", 0) or 0))
+        return original(n=n, seed=seed, trial_id=trial_id, **kwargs)
+
+    tower.eval_t1 = eval_t1
 
 
 def _multitier_attempt_cap() -> int:
@@ -1767,48 +1817,79 @@ def _latest_seq_baseline_reference_vector(
     *,
     tier: int,
     candidate_fingerprint: Mapping[str, Any] | None = None,
+    candidate_qids: set[str] | None = None,
+    exclude_trial_id: int | None = None,
+    allow_same_cohort_fallback: bool = True,
 ) -> dict[str, Any] | None:
-    """Return the latest trusted marked baseline-reference vector for a tier.
+    """Prefer trusted marked references, then a matched current-cohort incumbent."""
+    rows = list(reversed(journal.entries_with_supersessions()))
+    threshold = max(5, int(0.5 * len(candidate_qids or ())))
 
-    AP-55 (b): with ``candidate_fingerprint``, a reference draw from a different
-    infra regime (NON_COMPARABLE) is skipped; the chosen draw's regime verdict is
-    returned as ``regime`` (UNVERIFIED for an unfingerprinted legacy draw).
-    """
-    for entry in reversed(journal.entries_with_supersessions()):
+    def reference(entry: Any, *, marked: bool) -> dict[str, Any] | None:
         if getattr(entry, "bug_corrupted_by", ""):
-            continue
-        if getattr(entry, "outcome_status", "ok") in {"invalid", "skipped"}:
-            continue
+            return None
+        status = getattr(entry, "outcome_status", "ok")
+        if status in {"invalid", "skipped"} or (not marked and status != "ok"):
+            return None
+        if exclude_trial_id is not None and getattr(entry, "trial_id", None) == exclude_trial_id:
+            return None
         try:
             if int(getattr(entry, "tier", -1)) != int(tier):
-                continue
+                return None
         except (TypeError, ValueError):
-            continue
-        eval_details = getattr(entry, "eval_details", {}) or {}
-        if not isinstance(eval_details, dict):
-            continue
-        if not eval_details.get("seq_baseline_reference_draw"):
-            continue
+            return None
+        details = getattr(entry, "eval_details", {}) or {}
+        if not isinstance(details, dict) or (
+            marked and not details.get("seq_baseline_reference_draw")
+        ):
+            return None
         regime = ""
         if candidate_fingerprint is not None:
             regime = compare_infra_fingerprints(
                 candidate_fingerprint, getattr(entry, "infra_fingerprint", None)
             )["status"]
             if regime == INFRA_NON_COMPARABLE:
-                continue
+                return None
         vector = _question_outcome_vector(
-            eval_details.get("question_results"),
-            trial_id=getattr(entry, "trial_id", None),
+            details.get("question_results"), trial_id=getattr(entry, "trial_id", None)
         )
-        if vector:
-            return {
-                "trial_id": getattr(entry, "trial_id", None),
-                "timestamp": getattr(entry, "timestamp", ""),
-                "reason": eval_details.get("seq_baseline_reference_reason", ""),
-                "vector": vector,
-                "regime": regime,
-            }
-    return None
+        if not vector:
+            return None
+        return {
+            "trial_id": getattr(entry, "trial_id", None),
+            "timestamp": getattr(entry, "timestamp", ""),
+            "reason": details.get("seq_baseline_reference_reason", ""),
+            "vector": vector,
+            "regime": regime,
+        }
+
+    stale_marked = None
+    for entry in rows:
+        ref = reference(entry, marked=True)
+        if ref is None:
+            continue
+        if candidate_qids is None or len(ref["vector"].keys() & candidate_qids) >= threshold:
+            return {**ref, "reference_kind": "marked_baseline_reference"}
+        if stale_marked is None:
+            stale_marked = {**ref, "reference_kind": "marked_baseline_reference_low_overlap"}
+    if allow_same_cohort_fallback and candidate_qids:
+        dominated = None
+        for entry in rows:
+            ref = reference(entry, marked=False)
+            if ref is None or len(ref["vector"].keys() & candidate_qids) < threshold:
+                continue
+            ref["reference_kind"] = "latest_same_cohort_incumbent"
+            if (
+                getattr(entry, "pareto_status", "") == "frontier"
+                or getattr(entry, "action_type", "") == "rollback"
+                or getattr(entry, "keep_revert_decision", "") == "keep"
+            ):
+                return ref
+            if dominated is None:
+                dominated = ref
+        if dominated is not None:
+            return dominated
+    return stale_marked
 
 
 def _seq_paired_baseline_diagnostics(
@@ -1833,7 +1914,11 @@ def _seq_paired_baseline_diagnostics(
             "used_for_gating": False,
         }
     baseline = _latest_seq_baseline_reference_vector(
-        journal, tier=tier, candidate_fingerprint=candidate_fingerprint
+        journal,
+        tier=tier,
+        candidate_fingerprint=candidate_fingerprint,
+        candidate_qids=set(candidate_vector),
+        exclude_trial_id=candidate_trial_id,
     )
     if baseline is None:
         return {
@@ -1871,6 +1956,7 @@ def _seq_paired_baseline_diagnostics(
             "baseline_reference_trial_id": baseline.get("trial_id"),
             "baseline_reference_timestamp": baseline.get("timestamp", ""),
             "baseline_reference_reason": baseline.get("reason", ""),
+            "reference_kind": baseline.get("reference_kind", ""),
             "baseline_reference_regime": baseline.get("regime", ""),
             "baseline_reference_vector_qids": len(baseline["vector"]),
             "comparison": "latest_seq_baseline_reference_vs_candidate",
@@ -3090,8 +3176,14 @@ def _multitier_candidate_is_eligible(
     verdict: Any,
     pareto_status: str,
     served_content: Mapping[str, Any] | None = None,
+    archive: Any = None,
+    current_cohort_best_quality: float | None = None,
+    current_cohort_best_speed: float | None = None,
+    current_trial_id: int | None = None,
 ) -> tuple[bool, str]:
-    blocked = rejection_guard.rejection_reason(state, action, candidate_fp=_config_fingerprint(action))
+    blocked = rejection_guard.rejection_reason(
+        state, action, candidate_fp=_config_fingerprint(action)
+    )
     if blocked:
         return False, blocked
     if not MULTITIER_PROMOTION_ENABLED:
@@ -3137,7 +3229,59 @@ def _multitier_candidate_is_eligible(
     if pareto_status != "frontier":
         return False, "candidate is not on the T1 frontier"
     baseline_quality = _strict_baseline_quality(gate.baseline, DEFAULT_FRONTIER_TIER)
-    if baseline_quality is None or eval_result.quality <= baseline_quality:
+    if current_trial_id is None:
+        current_trial_id = state.get("trial_counter")
+    peers = (
+        [
+            e
+            for e in archive.frontier(DEFAULT_FRONTIER_TIER)
+            if e.objectives and getattr(e, "trial_id", None) != current_trial_id
+        ]
+        if archive is not None
+        else []
+    )
+    cohort_q = current_cohort_best_quality
+    if cohort_q is None:
+        cohort_q = max((e.objectives[0] for e in peers), default=None)
+    qualities = [q for q in (baseline_quality, cohort_q) if q is not None]
+    if not qualities:
+        return False, "candidate has no strict T1 incumbent"
+    incumbent_q = max(qualities)
+    min_q_delta = float(os.environ.get("AUTOPILOT_MULTITIER_STAGE_MIN_QUALITY_DELTA", "0.06"))
+    min_speed_gain = float(os.environ.get("AUTOPILOT_MULTITIER_STAGE_MIN_SPEED_GAIN", "0.05"))
+    from src.autopilot_core.tier_specs import objective_axes as _objective_axes
+
+    use_rate_axis = (
+        len(_objective_axes(DEFAULT_FRONTIER_TIER)) > 1
+        and _objective_axes(DEFAULT_FRONTIER_TIER)[1] == "rate"
+    )
+    cand_rate = 0.0
+    if use_rate_axis:
+        try:
+            objs = objectives_from(eval_result, tier=DEFAULT_FRONTIER_TIER)
+            cand_rate = float(objs[1]) if len(objs) > 1 and objs[1] is not None else 0.0
+        except (UnmeasuredObjectiveError, TypeError, ValueError):
+            cand_rate = float(seq_task_rate_qph_from(eval_result) or task_rate_qph_from(eval_result) or 0.0)
+    if cand_rate > 0.0:
+        cand_speed = cand_rate
+        base_speed = float(getattr(gate.baseline, "frontdoor_task_rate_qph", 0.0) or 0.0)
+        peer_speeds = [e.objectives[1] for e in peers if len(e.objectives) > 1]
+    else:
+        cand_speed = float(getattr(eval_result, "speed", 0.0) or 0.0)
+        base_speed = float(getattr(gate.baseline, "speed", 0.0) or 0.0)
+        # Never mix tok/s candidate speed against qph frontier objectives[1].
+        peer_speeds = [] if use_rate_axis else [e.objectives[1] for e in peers if len(e.objectives) > 1]
+    incumbent_speed = current_cohort_best_speed
+    if incumbent_speed is None:
+        incumbent_speed = max([base_speed] + peer_speeds)
+    if not (
+        eval_result.quality >= incumbent_q + min_q_delta
+        or (
+            eval_result.quality >= incumbent_q - 0.03
+            and incumbent_speed > 0
+            and cand_speed >= incumbent_speed * (1.0 + min_speed_gain)
+        )
+    ):
         return False, "candidate does not improve the strict T1 incumbent"
     if gate.use_sequential:
         seq = getattr(verdict, "seq", None)
@@ -3277,6 +3421,13 @@ def _maybe_force_multitier_due_action(
             {"stage": "rollback", **_public_pending_copy(pending)},
         )
 
+    if tier == 2:
+        baseline = _multitier_baseline_for(state, 2) or {}
+        baseline_outcomes = baseline.get("outcomes")
+        if isinstance(baseline_outcomes, Mapping) and baseline_outcomes:
+            state["_pending_t2_baseline_outcomes"] = {
+                str(qid): bool(correct) for qid, correct in baseline_outcomes.items()
+            }
     context = {
         "policy_version": MULTITIER_POLICY_VERSION,
         "stage": "final_t1" if next_tier == "final_t1" else f"tier_{tier}",
@@ -3372,8 +3523,8 @@ def _record_multitier_validation_result(
     attempts_by_tier = pending.setdefault("attempts_by_tier", {})
     attempts = attempts_by_tier.setdefault(str(tier), [])
     evidence = build_tier_candidate_evidence(eval_result)
-    if progress_aware_retry_cap_enabled() and eval_incomplete(eval_result):
-        evidence["incomplete"] = True  # flag on only; off keeps persisted state byte-identical
+    if eval_incomplete(eval_result):
+        evidence["incomplete"] = True
     attempts.append(evidence)
     baseline = _multitier_baseline_for(state, tier)
     tier_verdict = evaluate_tier_validation(attempts, baseline, tier=tier)
@@ -3383,6 +3534,17 @@ def _record_multitier_validation_result(
         verdict_payload["reason"] = "same-tier SafetyGate failed: " + "; ".join(
             getattr(verdict, "violations", [])[:3]
         )
+    tier_cap = _multitier_tier_attempt_cap()
+    charged = _multitier_charged_attempts(attempts)
+    if (getattr(eval_result, "details", {}) or {}).get("early_stop_reason") == "t2_chunk_futility":
+        verdict_payload["status"] = "futility"
+        verdict_payload["reason"] = "t2_chunk_futility"
+    if verdict_payload["status"] == "pass":
+        if charged < tier_cap:
+            verdict_payload["status"] = "provisional_pass_awaiting_final_n"
+        elif evidence.get("incomplete"):
+            verdict_payload["status"] = "inconclusive"
+            verdict_payload["reason"] = "formal tier evaluation is incomplete at the attempt cap"
     pending.setdefault("verdicts_by_tier", {})[str(tier)] = verdict_payload
     state["multitier_last_event"] = {
         "event": "tier_validation",
@@ -3397,9 +3559,9 @@ def _record_multitier_validation_result(
             pending.setdefault("higher_tier_improvements", []).append(tier)
         remaining = [required for required in REQUIRED_VALIDATION_TIERS if required > tier]
         pending["next_tier"] = remaining[0] if remaining else "final_t1"
-    elif verdict_payload["status"] == "inconclusive" and _multitier_charged_attempts(
-        attempts
-    ) < max(1, _multitier_attempt_cap()):
+    elif verdict_payload["status"] == "provisional_pass_awaiting_final_n" or (
+        verdict_payload["status"] == "inconclusive" and charged < tier_cap
+    ):
         pending["next_tier"] = tier
     else:
         _reject_multitier_candidate(
@@ -10340,6 +10502,7 @@ def _admit_representative(
     species_name: str,
     timestamp: str,
     memory_count: int,
+    core_rotation_index: int | None = None,
 ) -> tuple[str, Any]:
     """Median-representative Pareto admission, always stamped with the journal row ts."""
     return archive.upsert_representative(
@@ -10352,6 +10515,7 @@ def _admit_representative(
         timestamp=timestamp,
         memory_count=memory_count,
         reasoning=json.dumps(effective_action),
+        core_rotation_index=core_rotation_index,
     )
 
 
@@ -10365,6 +10529,7 @@ def _stage_multitier_if_eligible(
     pareto_status: str,
     served_content: dict[str, Any] | None,
     trial_counter: int,
+    archive: Any = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Start binding T2/T3 validation for an eligible T1 candidate.
 
@@ -10373,6 +10538,8 @@ def _stage_multitier_if_eligible(
     """
     eligible, eligibility_reason = _multitier_candidate_is_eligible(
         state=state,
+        archive=archive,
+        current_trial_id=trial_counter,
         gate=gate,
         action=action,
         eval_result=eval_result,
@@ -10792,7 +10959,9 @@ def _run_loop_inner(
     eval_quality_era, quality_exclude_before_ts = _quality_epoch_params_from_state(state)
     journal = ExperimentJournal()
     _sync_segment_snapshot_scope(journal, state)  # W3: scope rollover snapshots from the start
-    _seq_speed_cutoff_from_state(state)  # Validate raw cutoff types before using the canonical value.
+    _seq_speed_cutoff_from_state(
+        state
+    )  # Validate raw cutoff types before using the canonical value.
     _deinfl_ts, _deinfl_factor, _exclude_ts = _archive_epoch_params_from_state(state)
     archive_payload = _journal_archive_payload_for_authority(
         journal,
@@ -10806,7 +10975,10 @@ def _run_loop_inner(
         archive_payload,
     )
     from frontier_hygiene import prune_stale_frontier_entries  # Wave Q.1 cohort frontier
-    prune_stale_frontier_entries(archive, trial_counter=int(state.get("trial_counter", 0) or 0))
+
+    prune_stale_frontier_entries(
+        archive, trial_counter=_rotation_counter(state, int(state.get("trial_counter", 0) or 0))
+    )
     # Gate-frontier: install BEFORE SafetyGate(...) so no promotion check ever runs on the
     # legacy fallback scope in the live loop.
     _install_promotion_guard_scope(journal, state)
@@ -10849,6 +11021,7 @@ def _run_loop_inner(
     tower = EvalTower(
         url=ORCHESTRATOR_URL,
     )
+    _install_active_rotation_sampling(tower, state)
     meta = MetaOptimizer()
 
     # Phase 5 — OrchestratorWatcher for exogenous-restart detection.
@@ -11143,11 +11316,13 @@ def _run_loop_inner(
                 log.critical("AUTOPILOT HEALTH ESCALATION: %s", _escalation.message)
                 try:
                     from alert_push import alert_degraded  # flag autopilot_alert_push (default off)
+
                     alert_degraded(str(_health.failure_reason), _escalation.consecutive)
                 except Exception:  # noqa: BLE001
                     pass
             try:
                 from alert_push import check_escalations  # 15-min unacked re-push (flag-gated)
+
                 check_escalations()
             except Exception:  # noqa: BLE001
                 pass
@@ -11180,6 +11355,7 @@ def _run_loop_inner(
         if _recovery is not None:
             try:
                 from alert_push import clear_degraded  # auto-ack (flag-gated no-op state clear)
+
                 clear_degraded()
             except Exception:  # noqa: BLE001
                 pass
@@ -11570,7 +11746,9 @@ def _run_loop_inner(
             )
 
         if not action:
-            action, fallback_halt = _fallback_when_no_action(state, planner_decision, trial_counter, memory_count, blacklist)
+            action, fallback_halt = _fallback_when_no_action(
+                state, planner_decision, trial_counter, memory_count, blacklist
+            )
             if fallback_halt is not None:
                 exit_trigger = _latch_operator_halt(state, phase, trial_counter, fallback_halt)
                 break
@@ -12038,6 +12216,7 @@ def _run_loop_inner(
             regime_digest=trial_regime_digest,
             served_content=trial_served,
         )
+        provisional_row["core_rotation_index"] = _active_core_rotation_index(state, trial_counter)
         # Re-review B2: the decision mutates gate.baseline in memory. Keep the pre-decision
         # baseline so a journal/decision mismatch can be rolled back before anything persists.
         baseline_before_decision = copy.deepcopy(gate.baseline)
@@ -12149,6 +12328,7 @@ def _run_loop_inner(
                     species_name=species_name,
                     timestamp=trial_journal_ts,
                     memory_count=memory_count,
+                    core_rotation_index=_active_core_rotation_index(state, trial_counter),
                 )
             elif rate_measured:
                 pareto_status = archive.update(
@@ -12161,6 +12341,7 @@ def _run_loop_inner(
                         eval_tier=eval_result.tier,
                         memory_count=memory_count,
                         reasoning=json.dumps(effective_action),
+                        core_rotation_index=_active_core_rotation_index(state, trial_counter),
                     )
                 )
             else:
@@ -12175,6 +12356,7 @@ def _run_loop_inner(
                     pareto_status=pareto_status,
                     served_content=trial_served_content,
                     trial_counter=trial_counter,
+                    archive=archive,
                 )
                 if eligible:
                     log.info(
@@ -12214,12 +12396,7 @@ def _run_loop_inner(
         # branch above. It still needs to exercise the existing baseline gate;
         # otherwise the staged policy could validate T2/T3 correctly and then
         # reject forever merely because the final confirmation reproduced.
-        if (
-            is_final_t1
-            and baseline_update is None
-            and bool(verdict)
-            and not ap55_gate.get("hold")
-        ):
+        if is_final_t1 and baseline_update is None and bool(verdict) and not ap55_gate.get("hold"):
             baseline_update = gate.update_baseline(
                 eval_result,
                 source_trial_id=trial_counter,
@@ -12246,11 +12423,10 @@ def _run_loop_inner(
                 pareto_status=pareto_status,
                 served_content=trial_served_content,
                 trial_counter=trial_counter,
+                archive=archive,
             )
 
-        if (
-            is_final_t1
-        ):
+        if is_final_t1:
             _finish_multitier_promotion(
                 state,
                 baseline_update=baseline_update,
@@ -12306,7 +12482,9 @@ def _run_loop_inner(
         # to an error record: lineage is provenance and must never lose a trial.
         try:
             trial_lineage = select_lineage_parent(
-                journal, species_name, before_trial_id=trial_counter,
+                journal,
+                species_name,
+                before_trial_id=trial_counter,
                 # AP-DGM-PROV option A: observe-only menu/decoding_id/holdout capture,
                 # default off (AUTOPILOT_SELECTOR_MENU_CAPTURE=1); never changes the choice.
                 capture_menu=selection_menu_capture_enabled(),
@@ -12436,6 +12614,7 @@ def _run_loop_inner(
         except UnmeasuredObjectiveError:
             live_objectives = None
         eval_details_dict: dict[str, Any] = {
+            "core_rotation_index": _active_core_rotation_index(state, trial_counter),
             **eval_result_count_fields(eval_result),
             "per_suite_quality": eval_result.per_suite_quality,
             "routing_distribution": eval_result.routing_distribution,
@@ -12680,7 +12859,9 @@ def _run_loop_inner(
             if phase_observation is not None:
                 journal.append_ledger_event(phase_observation)
         except Exception as exc:  # Advisory data does not interrupt the trial loop.
-            log.warning("Serving-phase shadow observation unavailable for trial %s: %s", trial_counter, exc)
+            log.warning(
+                "Serving-phase shadow observation unavailable for trial %s: %s", trial_counter, exc
+            )
         _record_reproposal_rate_windows(journal)  # VB-AP53-RATE
         # Evidence is the already-durable trial, supplied here rather than by the
         # planner, so a resolution can never cite a trial that did not run.
@@ -12744,6 +12925,9 @@ def _run_loop_inner(
 
         # Save state
         phase.set("save_state", trial_id=trial_counter, species=species_name)
+        _advance_active_mutation_counter(
+            state, action=action, outcome_status=getattr(journal_entry, "outcome_status", "ok")
+        )
         trial_counter += 1
         state["trial_counter"] = trial_counter
         state["consecutive_meta_actions"] = 0  # a real metric-collecting trial ran
@@ -12757,7 +12941,10 @@ def _run_loop_inner(
         state["last_invalid_status"] = ""
         state["consecutive_failures"] = gate.consecutive_failures
         try:
-            from alert_push import alert_consecutive_failures  # flag autopilot_alert_push (default off)
+            from alert_push import (
+                alert_consecutive_failures,
+            )  # flag autopilot_alert_push (default off)
+
             alert_consecutive_failures(gate.consecutive_failures)
         except Exception:  # noqa: BLE001
             pass
@@ -13034,6 +13221,10 @@ def _belief_settings_from_args(args: argparse.Namespace) -> "_loop_beliefs.Belie
 
 def _journal_rows_for_archive(journal: ExperimentJournal) -> list[dict[str, Any]]:
     rows = [asdict(entry) for entry in journal.all_entries()]
+    for row in rows:
+        rotation = (row.get("eval_details") or {}).get("core_rotation_index")
+        if rotation is not None:
+            row["core_rotation_index"] = rotation
     if hasattr(journal, "supersession_events"):
         rows.extend(journal.supersession_events())
     return rows

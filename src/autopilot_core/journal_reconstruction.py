@@ -569,9 +569,13 @@ def reconstruct_archive_from_journal_rows(
                 if isinstance(snapshot, dict) and snapshot.get("type")
                 else None
             )
+            eval_details = row.get("eval_details")
             for field in ("core_rotation_index", "eval_anti_memorization"):
-                if row.get(field) is not None:
-                    shaped[field] = row[field]
+                val = row.get(field)
+                if val is None and isinstance(eval_details, dict):
+                    val = eval_details.get(field)
+                if val is not None:
+                    shaped[field] = val
         # Trusted within-noise rows AND stamped clean representatives (decision (c)).
         if row_is_representative_member(row):
             key = (shaped["eval_tier"], representative_cluster_key(row))

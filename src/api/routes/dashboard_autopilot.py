@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -553,14 +554,20 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
         hygiene_kwargs: dict[str, Any] = {}
         if not unfiltered:
             period = default_core_rotation_period()
+            rot_counter = state_trial_counter
+            if os.environ.get("AUTOPILOT_ROTATION_ACTIVE_MUTATIONS_ONLY", "1") == "1":
+                raw_active = data.get("active_mutation_counter")
+                if raw_active is not None:
+                    try:
+                        rot_counter = int(raw_active)
+                    except (TypeError, ValueError):
+                        pass
             hygiene_kwargs = {
                 "apply_frontier_hygiene": True,
                 "rotation_period": period,
                 "anti_mem_since": anti_mem_since_ts(),
                 "current_rotation_floor": (
-                    max(0, state_trial_counter) // period
-                    if state_trial_counter is not None
-                    else None
+                    max(0, rot_counter) // period if rot_counter is not None else None
                 ),
             }
         journal_archive = await asyncio.to_thread(

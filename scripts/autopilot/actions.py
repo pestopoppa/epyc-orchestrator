@@ -3159,6 +3159,11 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
                 "exclude_qids": _recent_eval_qids(ctx.journal),
             }
         )
+    _base_out = ctx.state.pop("_pending_t2_baseline_outcomes", None)
+    if _base_out is None:
+        _base_out = action.pop("_baseline_outcomes", None)
+    if _base_out and int(eval_kwargs.get("tier") or 0) == 2:
+        eval_kwargs["baseline_outcomes"] = _base_out
     eval_result = ctx.tower.evaluate(**eval_kwargs)
     if replay_detail is not None:
         eval_result.details.setdefault("seq_promotion_candidate_replay", replay_detail)
@@ -3357,7 +3362,13 @@ def _action_rollback(action: dict[str, Any], ctx: _ActionContext):
             )
         mt_state.clear_after_rollback(restore_result, runtime_restore)
     ctx.gate.reset_failures()
-    eval_result = ctx.tower.hybrid_eval()
+    if os.environ.get("AUTOPILOT_ROLLBACK_FAST_CHECK", "1") == "1":
+        # Wave BG-3: the restore is already attested above; a full hybrid (T1)
+        # re-eval burned ~12.5 min. T0 (10 sentinels, ~30s) is a liveness check
+        # that still yields an EvalResult so journaling stays consistent.
+        eval_result = ctx.tower.eval_t0()
+    else:
+        eval_result = ctx.tower.hybrid_eval()
     return eval_result, "structural_lab"
 
 

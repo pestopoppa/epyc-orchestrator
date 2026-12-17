@@ -4514,6 +4514,79 @@ def _derive_question_confidence(
     return confidence, source
 
 
+def check_chunk_futility(
+    chunk_results: Sequence[Any],
+    baseline_outcomes: Mapping[str, bool] | None,
+    *,
+    min_paired: int = 100,
+    min_discordant: int = 10,
+    z_threshold: float = -1.5,
+) -> dict[str, Any]:
+    """Futility-only paired McNemar look over a fully drained chunk (pure).
+
+    ``b`` = candidate pass & baseline fail, ``c`` = candidate fail & baseline pass.
+    ``stop`` is True only for a sufficiently large, sufficiently discordant,
+    significantly NEGATIVE ``z``; a positive ``z`` never stops.
+    """
+    b = c = n_paired = 0
+    for r in chunk_results:
+        if getattr(r, "error", None):
+            continue
+        if str(getattr(r, "eval_partition", "core") or "core") != "core":
+            continue
+        if str(getattr(r, "disposition", DISPOSITION_SCORED)) not in (
+            DISPOSITION_SCORED,
+            "task_failed",
+        ):
+            continue
+        suite = str(getattr(r, "suite", "") or "")
+        if suite.startswith("sentinel_"):
+            continue
+        base = None
+        for key in (getattr(r, "qid", ""), getattr(r, "question_id", "")):
+            if key and baseline_outcomes and key in baseline_outcomes:
+                base = bool(baseline_outcomes[key])
+                break
+        if base is None:
+            continue
+        n_paired += 1
+        cand = bool(getattr(r, "correct", False))
+        if cand and not base:
+            b += 1
+        elif base and not cand:
+            c += 1
+    discordant = b + c
+    z = (b - c) / math.sqrt(discordant) if discordant > 0 else None
+    delta_pp = 100.0 * (b - c) / n_paired if n_paired else None
+    stop = bool(
+        n_paired >= min_paired
+        and discordant >= min_discordant
+        and z is not None
+        and z <= z_threshold
+    )
+    reason = (
+        "futility_z_below_threshold"
+        if stop
+        else (
+            "insufficient_paired"
+            if n_paired < min_paired
+            else "insufficient_discordant"
+            if discordant < min_discordant
+            else "z_above_threshold"
+        )
+    )
+    return {
+        "stop": stop,
+        "n_paired": n_paired,
+        "b": b,
+        "c": c,
+        "discordant": discordant,
+        "z": z,
+        "delta_pp": delta_pp,
+        "reason": reason,
+    }
+
+
 class EvalTower:
     """Progressive evaluation: T0 → T1 → T2, with T3 expert/hard workflow eval."""
 
@@ -7899,6 +7972,7 @@ class EvalTower:
         verification_n: int = 10,
         surrogate_verifier: Any | None = None,
         surrogate_verifier_model: str | None = None,
+        baseline_outcomes: Mapping[str, bool] | None = None,
     ) -> EvalResult:
         """Tier 2 with an opt-in whole-call owned-process drain boundary."""
         try:
@@ -7912,6 +7986,7 @@ class EvalTower:
                 verification_n=verification_n,
                 surrogate_verifier=surrogate_verifier,
                 surrogate_verifier_model=surrogate_verifier_model,
+                baseline_outcomes=baseline_outcomes,
             )
         finally:
             finalize = getattr(process_verifier, "finalize", None)
@@ -7930,6 +8005,7 @@ class EvalTower:
         verification_n: int = 10,
         surrogate_verifier: Any | None = None,
         surrogate_verifier_model: str | None = None,
+        baseline_outcomes: Mapping[str, bool] | None = None,
     ) -> EvalResult:
         """Tier 2: 500+ full benchmark, ~30min."""
         pool = self._load_pool()
@@ -8080,8 +8156,59 @@ class EvalTower:
         questions = _filter_unavailable_vision_questions(questions)
         if not questions:
             return _unmeasured_result(2, "t2_no_available_questions")
+        futility_meta: dict[str, Any] | None = None
+        early_stop_details: dict[str, Any] | None = None
+        core_qs = [q for q in questions if q.get("eval_partition", "core") == "core"]
+        orig_core_n = len(core_qs)
+        look = max(50, int(os.environ.get("AUTOPILOT_T2_FUTILITY_LOOK", "200")))
+        use_chunk = (
+            os.environ.get("AUTOPILOT_T2_CHUNK_FUTILITY", "1") == "1"
+            and bool(baseline_outcomes)
+            and len(core_qs) >= look + 50
+        )
         with httpx.Client(timeout=self.timeout) as client:
-            results = self._eval_batch(questions, client, log_every=50, label="T2")
+            if use_chunk:
+                z_thr = float(os.environ.get("AUTOPILOT_T2_FUTILITY_Z", "-1.5"))
+                head = core_qs[:look]
+                head_ids = {id(q) for q in head}
+                rest = [q for q in questions if id(q) not in head_ids]
+                # Fully drain the fixed-index head chunk before looking (no
+                # completed-first bias), then decide whether to run the rest.
+                head_results = self._eval_batch(head, client, log_every=50, label="T2")
+                futility_meta = check_chunk_futility(
+                    head_results, baseline_outcomes, z_threshold=z_thr
+                )
+                futility_meta["look"] = look
+                futility_meta["z_threshold"] = z_thr
+                log.info(
+                    "T2 chunk futility look@%d: stop=%s paired=%d b=%d c=%d z=%s (%s)",
+                    look,
+                    futility_meta["stop"],
+                    futility_meta["n_paired"],
+                    futility_meta["b"],
+                    futility_meta["c"],
+                    f"{futility_meta['z']:.3f}" if futility_meta["z"] is not None else "n/a",
+                    futility_meta["reason"],
+                )
+                if futility_meta["stop"]:
+                    results = head_results
+                    questions = head
+                    tool_sentinel_questions = []
+                    early_stop_details = {
+                        "early_stop": True,
+                        "early_stop_reason": "t2_chunk_futility",
+                        "early_stop_look": look,
+                        "early_stop_paired_z": futility_meta["z"],
+                        "early_stop_n_paired": futility_meta["n_paired"],
+                        "early_stop_discordant": futility_meta["discordant"],
+                        "early_stop_delta_pp": futility_meta["delta_pp"],
+                    }
+                else:
+                    tail_results = self._eval_batch(rest, client, log_every=50, label="T2")
+                    results = list(head_results) + list(tail_results)
+                    questions = head + rest
+            else:
+                results = self._eval_batch(questions, client, log_every=50, label="T2")
 
         process_summary = None
         if process_verifier is not None:
@@ -8108,6 +8235,10 @@ class EvalTower:
             excluded_partitions=excluded_partitions,
             exclusion_reasons=exclusion_reasons,
         )
+        if futility_meta is not None:
+            result.details["t2_futility_check"] = futility_meta
+        if early_stop_details:
+            result.details.update(early_stop_details)
         if process_summary is not None:
             result.details["process_verification"] = process_summary
         if tool_sentinel_questions:
@@ -8142,7 +8273,7 @@ class EvalTower:
             surrogate_verifier=surrogate_verifier,
             surrogate_verifier_model=surrogate_verifier_model,
         )
-        return _stamp_eval_instrument(
+        stamped = _stamp_eval_instrument(
             result,
             questions=instrument_questions,
             core_id=core_id,
@@ -8162,6 +8293,11 @@ class EvalTower:
                 else None,
             },
         )
+        if early_stop_details:
+            stamped.n_questions_requested = orig_core_n
+            stamped.details["n_questions_requested"] = orig_core_n
+            stamped.details["early_stop_original_requested_n"] = orig_core_n
+        return stamped
 
     def eval_t3(
         self,
@@ -8808,6 +8944,7 @@ class EvalTower:
         trial_id: int | None = None,
         promotion_eval: bool = False,
         exclude_qids: set[str] | None = None,
+        baseline_outcomes: Mapping[str, bool] | None = None,
     ) -> EvalResult:
         """Run the production eval spec for a tier.
 
@@ -8827,6 +8964,9 @@ class EvalTower:
                 trial_id=trial_id,
             )
         elif tier == 2:
+            extra: dict[str, Any] = (
+                {"baseline_outcomes": baseline_outcomes} if baseline_outcomes else {}
+            )
             if promotion_eval or trial_id is not None or exclude_qids:
                 return self.eval_t2(
                     n=EVAL_T2_SPEC_N,
@@ -8834,8 +8974,9 @@ class EvalTower:
                     promotion_eval=promotion_eval,
                     trial_id=trial_id,
                     exclude_qids=exclude_qids,
+                    **extra,
                 )
-            return self.eval_t2(n=EVAL_T2_SPEC_N, seed=EVAL_SPEC_SEED)
+            return self.eval_t2(n=EVAL_T2_SPEC_N, seed=EVAL_SPEC_SEED, **extra)
         elif tier == 3:
             return self.eval_t3(
                 n=EVAL_T3_SPEC_N,
