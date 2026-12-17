@@ -1939,8 +1939,11 @@ def _latest_seq_baseline_reference_vector(
         if allow_same_cohort_fallback:
             for entry in rows:
                 ref = reference(entry, marked=False)
-                if ref is not None and len(ref["vector"]) >= 200:
-                    return {**ref, "reference_kind": "latest_comparable_incumbent"}
+                if ref is None or len(ref["vector"]) < 200:
+                    continue
+                if candidate_fingerprint is not None and ref.get("regime") != "COMPARABLE":
+                    continue
+                return {**ref, "reference_kind": "latest_comparable_incumbent"}
         return None
 
     stale_marked = None

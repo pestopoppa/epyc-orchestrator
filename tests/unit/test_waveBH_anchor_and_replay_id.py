@@ -80,7 +80,13 @@ def test_t2_fallback_prefers_latest_large_comparable_vector(monkeypatch, baselin
     monkeypatch.setattr(
         autopilot,
         "compare_infra_fingerprints",
-        lambda a, b: {"status": autopilot.INFRA_NON_COMPARABLE if b == "bad" else "comparable"},
+        lambda a, b: {
+            "status": (
+                autopilot.INFRA_NON_COMPARABLE
+                if b == "bad"
+                else ("UNVERIFIED" if b == "unverified" else "COMPARABLE")
+            )
+        },
     )
     marked = row(1, 54)
     marked.eval_details["seq_baseline_reference_draw"] = True
@@ -91,6 +97,7 @@ def test_t2_fallback_prefers_latest_large_comparable_vector(monkeypatch, baselin
             row(3, bug_corrupted_by="bad"),
             row(4, infra_fingerprint="bad"),
             row(5, 199),
+            row(6, infra_fingerprint="unverified"),
         ]
     )
     state = {
