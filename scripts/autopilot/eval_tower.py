@@ -8986,6 +8986,58 @@ class EvalTower:
         else:
             raise ValueError(f"Unknown eval tier: {tier}")
 
+    def evaluate_selective_screening(
+        self,
+        *,
+        questions: "Sequence[Mapping[str, Any] | str]",
+        action: "Mapping[str, Any] | None",
+        baseline_rows: "Sequence[Mapping[str, Any]]",
+        baseline_fingerprint: "Mapping[str, Any] | None",
+        candidate_fingerprint: "Mapping[str, Any] | None",
+        run_subset: "Callable[[list[str]], Sequence[Mapping[str, Any]]]",
+        tier: int = 1,
+        promotion_eval: bool = False,
+        canary_n: int = 10,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Opt-in role-scoped replay for SCREENING only (Wave BH-A). Fail-closed.
+
+        Returns ``{"used": False, "reason": ...}`` (caller runs a full eval) when
+        refused; otherwise ``{"used": True, "rows": merged, ...}``. A canary
+        divergence re-runs the reused QIDs, so rows then come from a full eval.
+        """
+        from src.autopilot_core.selective_replay import (
+            merge_selective_replay_results,
+            plan_selective_replay,
+            target_roles_for_action,
+        )
+
+        if os.environ.get("AUTOPILOT_SELECTIVE_REPLAY", "1").strip() == "0":
+            return {"used": False, "reason": "env_disabled"}
+        if promotion_eval or int(tier) >= 2:
+            return {"used": False, "reason": "promotion_or_high_tier_requires_full_eval"}
+        roles = target_roles_for_action(action)
+        if roles is None:
+            return {"used": False, "reason": "untargeted_action"}
+        plan = plan_selective_replay(
+            questions, baseline_rows, roles,
+            baseline_fingerprint=baseline_fingerprint,
+            candidate_fingerprint=candidate_fingerprint,
+            canary_n=canary_n, seed=seed,
+        )
+        if not plan["eligible"]:
+            return {"used": False, "reason": plan["reason"], "plan": plan}
+        replayed = list(run_subset(list(plan["replay_qids"])))
+        merged = merge_selective_replay_results(
+            replayed, baseline_rows, plan["reused_qids"], plan["canary_qids"]
+        )
+        if merged["canary_ok"]:
+            return {"used": True, "canary_ok": True, "rows": merged["merged"], "plan": plan}
+        extra = list(run_subset(list(merged["rerun_qids"])))
+        return {"used": True, "canary_ok": False, "fell_back_to_full": True,
+                "rows": replayed + extra, "plan": plan,
+                "diverged_qids": merged["diverged_qids"]}
+
     # ── trace capture ──────────────────────────────────────────
 
     TAP_PATH = Path("/mnt/raid0/llm/tmp/inference_tap.log")

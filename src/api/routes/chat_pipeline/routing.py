@@ -538,6 +538,14 @@ def _route_request(
     # NO_WEB_TASK_TYPES never matches.
     derive_task_type_from_route(task_ir, routing_decision)
 
+    if skill_ids:
+        try:
+            from src.api.services.memrl import register_task_skills
+
+            register_task_skills(task_id, skill_ids)
+        except Exception as e:  # never fail a chat request on SkillBank bookkeeping
+            log.warning("register_task_skills failed: %s", e)
+
     result = RoutingResult(
         task_id=task_id,
         task_ir=task_ir,

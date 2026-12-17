@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -253,20 +254,57 @@ def get_script_registry_class() -> type | None:
     return ScriptRegistry
 
 
+_task_skill_ids: dict[str, list[str]] = {}
+_task_skill_ids_lock = threading.Lock()
+_TASK_SKILL_IDS_MAX = 2048
+
+
+def register_task_skills(task_id: str, skill_ids: list[str] | None) -> None:
+    """Remember which skills were retrieved+injected for a task (for reward writeback)."""
+    if not task_id or not skill_ids:
+        return
+    with _task_skill_ids_lock:
+        if len(_task_skill_ids) >= _TASK_SKILL_IDS_MAX:
+            _task_skill_ids.pop(next(iter(_task_skill_ids)), None)
+        _task_skill_ids[task_id] = list(skill_ids)
+
+
+def _writeback_skill_reward(state: "AppState", task_id: str, result: object) -> None:
+    """Credit the task's scored reward to its injected skills (reward only).
+
+    record_picked is deliberately NOT called: all retrieved skills are injected
+    wholesale (no selection step), so picked would equal offered.
+    Never raises: a SkillBank error must not affect serving.
+    """
+    with _task_skill_ids_lock:
+        skill_ids = _task_skill_ids.pop(task_id, None)
+    if not skill_ids:
+        return
+    try:
+        reward = result.get("reward") if isinstance(result, dict) else None
+        bank = getattr(state, "skill_bank", None)
+        if reward is None or bank is None or not hasattr(bank, "record_reward"):
+            return
+        bank.record_reward(skill_ids, float(reward))
+    except Exception as e:
+        logger.warning("SkillBank reward writeback failed for task %s: %s", task_id, e)
+
+
 def _do_score(state: "AppState", task_id: str, mode: str | None = None) -> None:
     """Synchronous scoring helper — runs in a worker thread."""
     try:
         if mode is not None:
-            state.q_scorer._score_task(task_id, mode_context=mode)
+            result = state.q_scorer._score_task(task_id, mode_context=mode)
         else:
-            state.q_scorer._score_task(task_id)
+            result = state.q_scorer._score_task(task_id)
+        _writeback_skill_reward(state, task_id, result)
         if state.progress_logger:
             state.progress_logger.flush()
     except Exception as e:
         logger.warning(f"Q-scoring failed for task {task_id}: {e}", exc_info=True)
 
 
-import threading
+
 from concurrent.futures import ThreadPoolExecutor
 
 # Bounded thread pool for Q-scoring. Prevents unbounded thread accumulation

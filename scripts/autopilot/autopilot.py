@@ -368,6 +368,77 @@ def _active_core_rotation_index(state: dict[str, Any], trial_counter: int) -> in
     return core_rotation_index(_rotation_counter(state, trial_counter))
 
 
+def _init_rotation_anchors(state: dict[str, Any], current_rot: int) -> None:
+    """Grandfather the active rotation on an existing run."""
+    if "rotation_anchors" not in state:
+        state["rotation_anchors"] = (
+            {str(current_rot): {"skipped_initial": True}}
+            if int(state.get("trial_counter", 0) or 0) > 0
+            else {}
+        )
+
+
+def _maybe_force_rotation_anchor(
+    state: dict[str, Any], *, trial_counter: int, pending_multitier: Any = None
+) -> tuple[dict, dict, dict] | None:
+    is_pending = isinstance(pending_multitier, Mapping) and pending_multitier.get("status") in (
+        None,
+        "pending",
+    )
+    if (
+        os.environ.get("AUTOPILOT_ROTATION_ANCHOR", "1") != "1"
+        or is_pending
+        or state.get("multitier_rollback_pending")
+    ):
+        return None
+    rot = _active_core_rotation_index(state, trial_counter)
+    if str(rot) in state.setdefault("rotation_anchors", {}):
+        return None
+    return (
+        {"type": "deep_eval", "tier": 1, "rotation_anchor": True, "rotation": rot},
+        {"rotation_anchor": True, "reason": f"rotation_{rot}_anchor"},
+        {"rotation": rot},
+    )
+
+
+def _record_rotation_anchor(
+    state: dict[str, Any],
+    *,
+    rot: int,
+    trial_id: int,
+    eval_result: Any,
+    eval_details_dict: dict[str, Any],
+) -> None:
+    from src.autopilot_core.pareto_math import hypervolume
+
+    try:
+        ref_pt = spec_for(DEFAULT_FRONTIER_TIER).reference_point
+        hv = round(hypervolume([objectives_from(eval_result)], ref=ref_pt), 4)
+    except (UnmeasuredObjectiveError, TypeError, ValueError):
+        hv = 0.0
+    anchors = state.setdefault("rotation_anchors", {})
+    prior = [
+        (int(key), value)
+        for key, value in anchors.items()
+        if int(key) < rot and not value.get("skipped_initial") and value.get("hv", 0) > 0
+    ]
+    prev_rot, prev = max(prior, key=lambda item: item[0]) if prior else (None, None)
+    scale = prev["hv"] / hv if prev and hv > 0 else 1.0
+    record = {
+        "trial_id": trial_id,
+        "rotation": rot,
+        "hv": hv,
+        "prev_rotation": prev_rot,
+        "prev_hv": prev["hv"] if prev else None,
+        "scale_vs_prev": scale,
+        "cumulative_scale": prev.get("cumulative_scale", 1.0) * scale if prev else 1.0,
+    }
+    anchors[str(rot)] = record
+    eval_details_dict["seq_baseline_reference_draw"] = True
+    eval_details_dict["seq_baseline_reference_reason"] = f"rotation_{rot}_anchor"
+    eval_details_dict["rotation_anchor"] = dict(record)
+
+
 def _advance_active_mutation_counter(
     state: dict[str, Any],
     *,
@@ -1820,6 +1891,7 @@ def _latest_seq_baseline_reference_vector(
     candidate_qids: set[str] | None = None,
     exclude_trial_id: int | None = None,
     allow_same_cohort_fallback: bool = True,
+    prefer_latest_comparable_when_no_qids: bool = False,
 ) -> dict[str, Any] | None:
     """Prefer trusted marked references, then a matched current-cohort incumbent."""
     rows = list(reversed(journal.entries_with_supersessions()))
@@ -1862,6 +1934,14 @@ def _latest_seq_baseline_reference_vector(
             "vector": vector,
             "regime": regime,
         }
+
+    if prefer_latest_comparable_when_no_qids and candidate_qids is None:
+        if allow_same_cohort_fallback:
+            for entry in rows:
+                ref = reference(entry, marked=False)
+                if ref is not None and len(ref["vector"]) >= 200:
+                    return {**ref, "reference_kind": "latest_comparable_incumbent"}
+        return None
 
     stale_marked = None
     for entry in rows:
@@ -2957,7 +3037,10 @@ def _maybe_force_seq_promotion_fresh_eval(
         return action, rationale, None
     tier = max(MIN_FRONTIER_EVAL_TIER, int(pending.get("tier") or SEQ_PROMOTION_FRESH_EVAL_TIER))
     candidate_action = pending.get("action")
-    replay_blocker = _seq_promotion_replay_blocker(candidate_action)
+    replay_blocker = _seq_promotion_replay_blocker(
+        candidate_action,
+        served_content=pending.get("candidate_served_content") or pending.get("served_content"),
+    )
     if replay_blocker:
         state.pop("seq_pending_promotion_fresh_eval", None)
         state.pop("_seq_promotion_candidate_replay", None)
@@ -2995,6 +3078,8 @@ def _maybe_force_seq_promotion_fresh_eval(
         "candidate": pending.get("candidate"),
         "source_trial_id": pending.get("source_trial_id"),
         "action": candidate_action,
+        "candidate_served_content": pending.get("candidate_served_content")
+        or pending.get("served_content"),
     }
     next_rationale = dict(rationale or {})
     next_rationale["seq_promotion_fresh_eval"] = True
@@ -3346,6 +3431,8 @@ def _maybe_force_multitier_due_action(
     state: dict[str, Any],
     blacklist: list[dict[str, Any]],
     trial_counter: int,
+    journal: ExperimentJournal | None = None,
+    candidate_fingerprint: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     if not MULTITIER_PROMOTION_ENABLED:
         return None, None, None
@@ -3424,6 +3511,22 @@ def _maybe_force_multitier_due_action(
     if tier == 2:
         baseline = _multitier_baseline_for(state, 2) or {}
         baseline_outcomes = baseline.get("outcomes")
+        if journal is not None and (
+            not baseline
+            or str(baseline.get("core_id", "")).startswith("legacy_")
+            or not isinstance(baseline_outcomes, Mapping)
+            or len(baseline_outcomes) < 100
+        ):
+            reference = _latest_seq_baseline_reference_vector(
+                journal,
+                tier=2,
+                candidate_fingerprint=candidate_fingerprint,
+                allow_same_cohort_fallback=True,
+                prefer_latest_comparable_when_no_qids=True,
+            )
+            if reference is not None:
+                baseline_outcomes = reference["vector"]
+        state.pop("_pending_t2_baseline_outcomes", None)
         if isinstance(baseline_outcomes, Mapping) and baseline_outcomes:
             state["_pending_t2_baseline_outcomes"] = {
                 str(qid): bool(correct) for qid, correct in baseline_outcomes.items()
@@ -3685,7 +3788,14 @@ def _seq_candidate_replay_payload(
         if max_k > 0 and k >= max_k:
             continue
         action = getattr(entry, "config_snapshot", {}) or {}
-        if _seq_promotion_replay_blocker(action):
+        details = getattr(entry, "eval_details", {}) or {}
+        served_files = details.get("served_files") or getattr(entry, "served_files", None)
+        served_content = (
+            details.get(SERVED_CONTENT_KEY)
+            or getattr(entry, "served_content", None)
+            or ({"files": served_files} if served_files is not None else None)
+        )
+        if _seq_promotion_replay_blocker(action, served_content=served_content):
             continue
         combined = _seq_combined_e(seq)
         if combined is None:
@@ -3718,6 +3828,7 @@ def _seq_candidate_replay_payload(
             "candidate": candidate,
             "source_trial_id": int(getattr(entry, "trial_id", 0) or 0),
             "action": dict(action),
+            "candidate_served_content": served_content,
             "k": k,
             "combined_E": round(combined_f, 6),
             "E_quality": round(e_quality, 6),
@@ -9392,6 +9503,8 @@ def _select_preplanner_forced(
         state=state,
         blacklist=blacklist,
         trial_counter=trial_counter,
+        journal=journal,
+        candidate_fingerprint=_infra_fingerprint_for_trial(),
     )
     multitier_context = selection.multitier_validation_context
     if (
@@ -9419,6 +9532,14 @@ def _select_preplanner_forced(
             enabled=gate.use_sequential,
             lab=lab,
         )
+    if selection.action is None:
+        anchor = _maybe_force_rotation_anchor(
+            state,
+            trial_counter=trial_counter,
+            pending_multitier=state.get(MULTITIER_PENDING_STATE_KEY),
+        )
+        if anchor is not None:
+            selection.action, selection.rationale, _ = anchor
     if selection.action is None:
         preplanner_action, preplanner_rationale = _maybe_force_frontier_rerun_action(
             {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N},
@@ -9982,6 +10103,8 @@ def _apply_post_planner_policies(
     can: it fingerprints the live serving regime, which may change during a planner
     turn of up to 600 s. It is re-checked when AP-55 forcing is armed.
     """
+    if selection.action and selection.action.get("rotation_anchor"):
+        return None
     action, rationale = selection.action, selection.rationale
     if not selection.seq_due_bypassed_planner:
         selection.critic_repeat_skip = _critic_rejected_signature_skip(action, state)
@@ -11121,6 +11244,7 @@ def _run_loop_inner(
         archive,
         trial_counter,
     )
+    _init_rotation_anchors(state, _active_core_rotation_index(state, trial_counter))
     if breadcrumb is not None:
         breadcrumb.set_context(trial_id=trial_counter)
     _sync_startup_archive_from_journal_authority(state, journal, archive)
@@ -12683,6 +12807,14 @@ def _run_loop_inner(
         # payload (they only reached the METRIC grep-lines). Null-gated; see
         # _eval_details_from_result. These feed H-LB (AP-4 axes comment on EvalResult).
         eval_details_dict.update(_eval_details_from_result(eval_result))
+        if action.get("rotation_anchor") and objectives_measurable(eval_result):
+            _record_rotation_anchor(
+                state,
+                rot=int(action["rotation"]),
+                trial_id=trial_counter,
+                eval_result=eval_result,
+                eval_details_dict=eval_details_dict,
+            )
         if seq_paired_baseline_payload:
             eval_details_dict["seq_paired_baseline"] = seq_paired_baseline_payload
         if learning_excluded_by:
