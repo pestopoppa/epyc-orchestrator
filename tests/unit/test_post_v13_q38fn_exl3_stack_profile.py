@@ -78,7 +78,7 @@ def test_cpu_40t_cool_disjoint_nodes23(registry: Path) -> None:
     for flag in ("-fa on", "-ctk q8_0", "-ctv q8_0", "--no-kv-unified", "--no-mmap", "-np 2",
                  "-c 131072", "-b 2048", "-ub 2048", "--jinja", "--cache-ram 32768", "--ctx-checkpoints 32"):
         assert flag in j
-    assert a[a.index("--chat-template-file") + 1] == "/mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v1.jinja"
+    assert a[a.index("--chat-template-file") + 1] == "/mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v2.jinja"
     cores = {c for p in a[6].split(",") for c in range(int(p.split("-")[0]), int(p.split("-")[-1]) + 1)}
     assert len(cores) == 48
     assert not cores & set(range(0, 48))  # nothing on Node 0/1 (incl. :8000/:8090/:9000/:9002)

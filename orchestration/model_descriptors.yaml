@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-17T08:36:32Z'
+compiled_at: '2026-12-17T16:21:51Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: 08adc795
-    sha256: 9841f654867a64b4344de8dae0d7e07415d818a8bf8cceab349f927f12ebabc4
+    repo_commit: 8877f056
+    sha256: 165a9099e7f6050ccf26a8f9aa88e4433055973ce94d09de873682875927c7fd
   research:
-    path: /mnt/raid0/llm/tmp/wt-waveBC-res/orchestration/model_registry.yaml
-    repo_commit: 8d77d05c2
-    sha256: 02b4bbfc4686d0c6e16cc0db39ed9a540fcc7b6c7787cda4be8601a9afc307ce
+    path: /mnt/raid0/llm/tmp/wt-ds41f-v2-eir/orchestration/model_registry.yaml
+    repo_commit: 0de599ca0
+    sha256: 27161bf4ed505488998ea18e91568f29da952a280ba2b7b1a6902733bb3e1cc4
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
