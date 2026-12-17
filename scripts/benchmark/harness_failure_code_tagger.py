@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import re
 import sys
 from collections import Counter, defaultdict
@@ -76,6 +77,120 @@ CTX_RE = re.compile(r"(context (length|window|overflow)|truncat|overflow|too lon
 
 def _s(x: Any) -> str:
     return x if isinstance(x, str) else ""
+
+
+def tag_ras_conditions(trace: dict[str, Any]) -> dict[str, Any]:
+    """Report observed routing, adherence, and scope support without guessing."""
+    routing = trace.get("skill_routed")
+    if not isinstance(routing, bool):
+        expected = trace.get("expected_skill")
+        offered = trace.get("skills_offered")
+        route = trace.get("route")
+        if expected is not None and isinstance(offered, (list, tuple, set)):
+            routing = expected in offered
+        elif expected is not None and route is not None:
+            routing = expected == route
+        elif isinstance(offered, (list, tuple, set)):
+            routing = bool(offered)
+        else:
+            routing = None
+    adherence = trace.get("skill_followed")
+    if not isinstance(adherence, bool):
+        adherence = trace.get("tool_adherence")
+    if not isinstance(adherence, bool):
+        used = trace.get("tools_used")
+        adherence = used > 0 if trace.get("tool_required") is True and isinstance(used, (int, float)) else None
+    scope = trace.get("scope_ok")
+    if not isinstance(scope, bool):
+        touched, allowed = trace.get("touched_paths"), trace.get("allowed_paths")
+        if isinstance(touched, (list, tuple, set)) and isinstance(allowed, (list, tuple, set)):
+            scope = set(touched) <= set(allowed)
+        else:
+            scope = None
+    values = (routing, adherence, scope)
+    overall = False if False in values else True if all(v is True for v in values) else None
+    return {
+        "routing_supported": routing,
+        "adherence_supported": adherence,
+        "scope_supported": scope,
+        "all_ras_supported": overall,
+        "ras_tags": [tag for value, tag in zip(values, ("RAS_ROUTING_MISS", "RAS_ADHERENCE_MISS", "RAS_SCOPE_DRIFT")) if value is False],
+    }
+
+
+def summarize_ras_regression(traces: Iterable[dict[str, Any]], *, support_threshold: float = 0.30) -> dict[str, Any]:
+    """Summarize observable support; the 30% threshold is exploratory and correlational (2612.26833)."""
+    tagged = [tag_ras_conditions(trace) for trace in traces]
+    rates = {}
+    for condition in ("routing_supported", "adherence_supported", "scope_supported"):
+        observed = [row[condition] for row in tagged if row[condition] is not None]
+        rates[condition] = sum(observed) / len(observed) if observed else None
+    return {
+        "total_traces": len(tagged),
+        "support_rates": rates,
+        "all_ras_supported_count": sum(row["all_ras_supported"] is True for row in tagged),
+        "support_threshold": support_threshold,
+        "meets_threshold": all(rate >= support_threshold for rate in rates.values()) if all(rate is not None for rate in rates.values()) else None,
+    }
+
+
+def summarize_raw_attempt_ci(trials: Iterable[dict[str, Any]], *, n_bootstrap: int = 1000, seed: int = 0, alpha: float = 0.05) -> dict[str, Any]:
+    """Summarize all raw attempts and bootstrap whole tasks, including errors."""
+    if n_bootstrap < 1 or not 0 < alpha < 1:
+        raise ValueError("n_bootstrap must be positive and alpha must be between 0 and 1")
+    rows = list(trials)
+    groups: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        groups[row["task_id"]].append(row)
+    passed = sum(row.get("passed") is True for row in rows)
+    rate = passed / len(rows) if rows else None
+    first = [row for row in rows if row.get("attempt_index", 1) == 1 and not row.get("stitched", False)]
+    first_passed = sum(row.get("passed") is True for row in first)
+    ci_low = ci_high = rate
+    if len(groups) > 1:
+        rng = random.Random(seed)
+        clusters = list(groups.values())
+        estimates = []
+        for _ in range(n_bootstrap):
+            sample = [rng.choice(clusters) for _ in clusters]
+            estimates.append(sum(row.get("passed") is True for cluster in sample for row in cluster) / sum(map(len, sample)))
+        estimates.sort()
+        ci_low = min(rate, estimates[int((alpha / 2) * (n_bootstrap - 1))])
+        ci_high = max(rate, estimates[int((1 - alpha / 2) * (n_bootstrap - 1))])
+    return {
+        "total_trials": len(rows), "passed_trials": passed,
+        "error_trials": sum(bool(row.get("error")) for row in rows), "raw_pass_rate": rate,
+        "first_attempt_total": len(first), "first_attempt_passed": first_passed,
+        "first_attempt_pass_rate": first_passed / len(first) if first else None,
+        "stitched_trials": sum(bool(row.get("stitched")) for row in rows),
+        "unique_tasks": len(groups), "ci_low": ci_low, "ci_high": ci_high,
+    }
+
+
+def audit_harness_hygiene(trace: dict[str, Any]) -> list[str]:
+    """Flag timeouts, context exhaustion, and edits lacking a later check."""
+    steps = trace.get("steps", trace.get("events", trace.get("turns", []))) or []
+    steps = [step for step in steps if isinstance(step, (dict, str))]
+    records = [trace, *(step for step in steps if isinstance(step, dict))]
+    text = json.dumps(trace, default=str).lower()
+    timeout_text = " ".join(str(row.get(key, "")) for row in records for key in ("command", "error", "error_detail", "step"))
+    timeout = bool(re.search(r"timeout|timed[ _-]+out", timeout_text, re.I)) or any(
+        row.get("returncode") == 124 or (
+            isinstance(row.get("timeout_s"), (int, float))
+            and isinstance(row.get("duration_s", row.get("elapsed_s")), (int, float))
+            and row.get("duration_s", row.get("elapsed_s")) > row["timeout_s"]
+        ) for row in records
+    )
+    context = bool(re.search(r"context[_ ]length[_ ]exceeded|context[_ ]overflow|context_budget_exhausted", text)) or any(
+        isinstance(row.get("prompt_tokens"), (int, float)) and isinstance(row.get("n_ctx"), (int, float))
+        and row["prompt_tokens"] > row["n_ctx"] for row in records
+    )
+    names = [step if isinstance(step, str) else " ".join(_s(step.get(k)) for k in ("name", "tool", "type", "action", "command")) for step in steps]
+    edits = [i for i, name in enumerate(names) if EDIT_RE.search(name)]
+    last_edit = edits[-1] if edits else -1
+    wrote = bool(edits or trace.get("touched_paths"))
+    checked = any(re.search(r"read|view|verify|test", name, re.I) for name in names[last_edit + 1:]) if edits else False
+    return [tag for flag, tag in ((timeout, "AUDIT_COMMAND_TIMEOUT"), (context, "AUDIT_CONTEXT_OVERFLOW"), (wrote and not checked, "AUDIT_NO_REREAD_BEFORE_DONE")) if flag]
 
 
 def tag_item(it: dict[str, Any]) -> list[str]:

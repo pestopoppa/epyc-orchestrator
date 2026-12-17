@@ -25,7 +25,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+import math
 
 import numpy as np
 
@@ -125,6 +126,22 @@ class Skill:
     teacher_model: str = "unknown"
     distillation_run_id: Optional[str] = None
     batch_id: Optional[str] = None
+    # ICSL-style counters (2612.23799): offered = surfaced as candidate,
+    # picked = actually applied, reward_* = accumulated outcome reward.
+    offered_count: int = 0
+    picked_count: int = 0
+    reward_sum: float = 0.0
+    reward_count: int = 0
+
+    @property
+    def pick_rate(self) -> float:
+        """picked_count / offered_count, or 0.0 if never offered."""
+        return self.picked_count / self.offered_count if self.offered_count > 0 else 0.0
+
+    @property
+    def mean_reward(self) -> Optional[float]:
+        """reward_sum / reward_count, or None if no rewards recorded."""
+        return self.reward_sum / self.reward_count if self.reward_count > 0 else None
 
     def __post_init__(self):
         if self.skill_type not in SKILL_TYPES:
@@ -155,6 +172,10 @@ class Skill:
             "teacher_model": self.teacher_model,
             "distillation_run_id": self.distillation_run_id,
             "batch_id": self.batch_id,
+            "offered_count": self.offered_count,
+            "picked_count": self.picked_count,
+            "reward_sum": self.reward_sum,
+            "reward_count": self.reward_count,
         }
 
     @classmethod
@@ -247,6 +268,10 @@ class SkillBank:
                 teacher_model TEXT NOT NULL,
                 distillation_run_id TEXT,
                 batch_id TEXT,
+                offered_count INTEGER DEFAULT 0,
+                picked_count INTEGER DEFAULT 0,
+                reward_sum REAL DEFAULT 0.0,
+                reward_count INTEGER DEFAULT 0,
                 FOREIGN KEY (parent_id) REFERENCES skills(id)
             );
 
@@ -300,6 +325,17 @@ class SkillBank:
         if "batch_id" not in existing_cols:
             self._conn.execute("ALTER TABLE skills ADD COLUMN batch_id TEXT")
         self._migrate_skill_types()
+        cur_cols = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(skills)").fetchall()
+        }
+        for col, ddl in (
+            ("offered_count", "INTEGER DEFAULT 0"),
+            ("picked_count", "INTEGER DEFAULT 0"),
+            ("reward_sum", "REAL DEFAULT 0.0"),
+            ("reward_count", "INTEGER DEFAULT 0"),
+        ):
+            if col not in cur_cols:
+                self._conn.execute(f"ALTER TABLE skills ADD COLUMN {col} {ddl}")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_distillation_run_id ON skills(distillation_run_id)"
         )
@@ -394,8 +430,10 @@ class SkillBank:
                     source_trajectory_ids, source_outcome, confidence, retrieval_count,
                     effectiveness_score, embedding_idx, created_at, updated_at,
                     revision, deprecated, parent_id, teacher_model,
-                    distillation_run_id, batch_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    distillation_run_id, batch_id,
+                    offered_count, picked_count, reward_sum, reward_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                           ?, ?, ?, ?)""",
                 (
                     skill.id,
                     skill.title,
@@ -417,6 +455,10 @@ class SkillBank:
                     skill.teacher_model,
                     skill.distillation_run_id,
                     skill.batch_id,
+                    skill.offered_count,
+                    skill.picked_count,
+                    skill.reward_sum,
+                    skill.reward_count,
                 ),
             )
             self._conn.commit()
@@ -515,6 +557,7 @@ class SkillBank:
                 "source_trajectory_ids", "confidence", "retrieval_count",
                 "effectiveness_score", "revision", "deprecated", "parent_id",
                 "distillation_run_id", "batch_id",
+                "offered_count", "picked_count", "reward_sum", "reward_count",
             }
             updates = {}
             for k, v in fields.items():
@@ -562,6 +605,104 @@ class SkillBank:
                 except sqlite3.Error:
                     pass
                 logger.debug("Skill retrieval counter update failed: %s", e)
+
+    # ── ICSL counters (2612.23799) ─────────────────────────────────────────
+    def _bump(self, sql: str, rows: List[tuple]) -> None:
+        with self._lock:
+            if not rows:
+                return
+            try:
+                self._conn.executemany(sql, rows)
+                self._conn.commit()
+            except sqlite3.DatabaseError as e:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                logger.debug("ICSL counter update failed: %s", e)
+
+    def record_offered(self, skill_ids: Sequence[str]) -> None:
+        """Increment offered_count (surfaced as retrieval candidate)."""
+        self._bump(
+            "UPDATE skills SET offered_count = offered_count + 1 WHERE id = ?",
+            [(sid,) for sid in skill_ids],
+        )
+
+    def record_picked(self, skill_ids: Sequence[str]) -> None:
+        """Increment picked_count (skill actually selected/applied)."""
+        self._bump(
+            "UPDATE skills SET picked_count = picked_count + 1 WHERE id = ?",
+            [(sid,) for sid in skill_ids],
+        )
+
+    def record_reward(self, skill_ids: Sequence[str], reward: float) -> None:
+        """Add reward to reward_sum and bump reward_count; non-finite ignored."""
+        try:
+            r = float(reward)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(r):
+            return
+        self._bump(
+            "UPDATE skills SET reward_sum = reward_sum + ?, reward_count = reward_count + 1 "
+            "WHERE id = ?",
+            [(r, sid) for sid in skill_ids],
+        )
+
+    @staticmethod
+    def _icsl_stats_of(skill: Skill) -> Dict[str, Any]:
+        return {
+            "offered_count": skill.offered_count,
+            "picked_count": skill.picked_count,
+            "reward_sum": skill.reward_sum,
+            "reward_count": skill.reward_count,
+            "pick_rate": skill.pick_rate,
+            "mean_reward": skill.mean_reward,
+        }
+
+    def get_icsl_stats(self, skill_id: str) -> Dict[str, Any]:
+        """ICSL counters and derived rates for a skill (zeros if unknown)."""
+        skill = self.get_by_id(skill_id)
+        if skill is None:
+            return self._icsl_stats_of(Skill(
+                id=skill_id, title="", skill_type="general", principle="", when_to_apply="",
+            ))
+        return self._icsl_stats_of(skill)
+
+    def identify_icsl_prune_candidates(
+        self,
+        *,
+        min_offered: int = 5,
+        max_pick_rate: float = 0.10,
+        min_picked: int = 3,
+        max_mean_reward: float = 0.30,
+        include_deprecated: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Read-only advisory query for ICSL prune candidates.
+
+        NEVER mutates ``deprecated``. ICSL pruning thresholds are unablated in
+        2612.23799 and must be gated on an offline A/B replay over saved traces
+        (see ``replay_icsl_prune_ab``) before deprecating live skills.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM skills" + ("" if include_deprecated else " WHERE deprecated = 0")
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            sk = self._row_to_skill(row)
+            reason = None
+            if sk.offered_count >= min_offered and sk.pick_rate < max_pick_rate:
+                reason = "low_pick_rate"
+            elif (
+                sk.picked_count >= min_picked
+                and sk.mean_reward is not None
+                and sk.mean_reward < max_mean_reward
+            ):
+                reason = "low_mean_reward"
+            if reason:
+                out.append({"skill_id": sk.id, "reason": reason, **self._icsl_stats_of(sk)})
+        return out
 
     # ── Provenance, Snapshots & Transitive Rollback ───────────────────────
 
@@ -1134,6 +1275,10 @@ class SkillBank:
             teacher_model=row["teacher_model"],
             distillation_run_id=row["distillation_run_id"] if "distillation_run_id" in keys else None,
             batch_id=row["batch_id"] if "batch_id" in keys else None,
+            offered_count=(row["offered_count"] or 0) if "offered_count" in keys else 0,
+            picked_count=(row["picked_count"] or 0) if "picked_count" in keys else 0,
+            reward_sum=(row["reward_sum"] or 0.0) if "reward_sum" in keys else 0.0,
+            reward_count=(row["reward_count"] or 0) if "reward_count" in keys else 0,
         )
 
     @staticmethod
@@ -1157,3 +1302,67 @@ class SkillBank:
                 self._embedding_store.save()
             self._conn.close()
             logger.debug("SkillBank closed")
+
+
+def replay_icsl_prune_ab(
+    records: Iterable[Dict[str, Any]],
+    *,
+    min_offered: int = 5,
+    max_pick_rate: float = 0.10,
+    min_picked: int = 3,
+    max_mean_reward: float = 0.30,
+) -> Dict[str, Any]:
+    """Pure offline A/B replay of ICSL pruning over saved traces.
+
+    Records are ``{"offered": [...], "picked": [...], "reward": float}``.
+    Computes cumulative counters, the pruned-set candidates, and the mean
+    reward over records not depending on (offered/picked) any pruned skill.
+    Never touches any SkillBank.
+    """
+    recs = [r for r in records]
+    offered: Dict[str, int] = {}
+    picked: Dict[str, int] = {}
+    rsum: Dict[str, float] = {}
+    rcnt: Dict[str, int] = {}
+
+    def _reward(r: Dict[str, Any]) -> Optional[float]:
+        try:
+            v = float(r.get("reward"))
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) else None
+
+    for r in recs:
+        rw = _reward(r)
+        for sid in r.get("offered") or []:
+            offered[sid] = offered.get(sid, 0) + 1
+        for sid in r.get("picked") or []:
+            picked[sid] = picked.get(sid, 0) + 1
+            if rw is not None:
+                rsum[sid] = rsum.get(sid, 0.0) + rw
+                rcnt[sid] = rcnt.get(sid, 0) + 1
+    pruned = set()
+    for sid in sorted(set(offered) | set(picked)):
+        o, p = offered.get(sid, 0), picked.get(sid, 0)
+        if o >= min_offered and p / o < max_pick_rate:
+            pruned.add(sid)
+        elif p >= min_picked and rcnt.get(sid, 0) > 0 and rsum[sid] / rcnt[sid] < max_mean_reward:
+            pruned.add(sid)
+    rewards = [(r, _reward(r)) for r in recs]
+    base = [v for _, v in rewards if v is not None]
+    kept = [
+        v for r, v in rewards
+        if v is not None and not (pruned & (set(r.get("offered") or []) | set(r.get("picked") or [])))
+    ]
+    base_mean = sum(base) / len(base) if base else None
+    cf_mean = sum(kept) / len(kept) if kept else None
+    return {
+        "n_records": len(recs),
+        "baseline_n": len(base),
+        "baseline_mean_reward": base_mean,
+        "pruned_skill_ids": sorted(pruned),
+        "counterfactual_n": len(kept),
+        "counterfactual_mean_reward": cf_mean,
+        "delta_mean_reward": (cf_mean - base_mean) if base_mean is not None and cf_mean is not None else None,
+        "no_live_mutation": True,
+    }

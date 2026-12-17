@@ -150,6 +150,10 @@ class SkillRetriever:
         skill_ids = [r.skill.id for r in results]
         if skill_ids:
             self.skill_bank.increment_retrieval(skill_ids)
+            # ICSL: every retrieved candidate is "offered". "picked"/"reward" are
+            # left to explicit callers (all-in prompting would make picked==offered).
+            if hasattr(self.skill_bank, "record_offered"):
+                self.skill_bank.record_offered(skill_ids)
 
         logger.debug(
             "Retrieved %d skills (%d general, %d specific) for task_type=%s",

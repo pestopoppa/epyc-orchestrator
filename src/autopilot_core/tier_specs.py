@@ -20,6 +20,7 @@ ORCH_ROOT on sys.path) and `src/api`, so `TIER_SPECS` is one shared registry obj
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -684,9 +685,16 @@ TIER_SPECS: dict[int, TierSpec] = {
 }
 
 
+# T5 FactorioBench verifier pilot: registered OUTSIDE TIER_SPECS so it can never enter the
+# T0-T3 frontier/system-card iteration. It does NOT replace T4 (local 60-task baseline, 44/60).
+PILOT_TIER_SPECS: dict[int, TierSpec] = {
+    5: TierSpec(5, "T5 (FactorioBench 2-world verifier pilot, separate from T4, non-frontier)"),
+}
+
+
 def spec_for(tier: int) -> TierSpec:
     """TierSpec for a tier; defaults to the 4D shape for any unregistered tier."""
-    s = TIER_SPECS.get(int(tier))
+    s = TIER_SPECS.get(int(tier)) or PILOT_TIER_SPECS.get(int(tier))
     return s if s is not None else TierSpec(int(tier), f"T{int(tier)}")
 
 
@@ -766,3 +774,58 @@ def rate_axis_unit(objective_policy: str | None) -> str | None:
 def reference_point_for(tier: int) -> tuple[float, ...]:
     """Hypervolume reference point for a tier."""
     return spec_for(tier).reference_point
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+FACTORIO_T5_CATEGORIES = ("circuits", "repair")
+
+
+def validate_factorio_t5_export(manifest: dict, results: list[dict]) -> dict:
+    """Validate the T5 pilot contract; raise ValueError on a bad manifest/result.
+
+    Missing-as-failure: ``total`` is always the declared world count; a world with no
+    valid scored result counts as failed. T5 is never frontier-eligible.
+    """
+    worlds = manifest.get("worlds")
+    if not isinstance(worlds, list) or len(worlds) != 2:
+        raise ValueError("T5 manifest must declare exactly 2 worlds")
+    if sorted(str(w.get("category")) for w in worlds) != sorted(FACTORIO_T5_CATEGORIES):
+        raise ValueError("T5 manifest needs exactly one circuits and one repair world")
+    ids = []
+    for w in worlds:
+        if not w.get("world_id"):
+            raise ValueError("world_id required")
+        if not _SHA256_RE.fullmatch(str(w.get("save_sha256") or "")):
+            raise ValueError(f"save_sha256 must be 64-hex for {w.get('world_id')}")
+        if w.get("frozen") is not True:
+            raise ValueError(f"world {w['world_id']} must be frozen")
+        ids.append(w["world_id"])
+    if len(set(ids)) != 2:
+        raise ValueError("duplicate world_id")
+    seen: set[str] = set()
+    passed_ids: set[str] = set()
+    for r in results:
+        wid = r.get("world_id")
+        if wid not in ids:
+            continue
+        if r.get("no_change_control_passed") is not False:
+            raise ValueError(f"no-change control must fail for {wid}")
+        if r.get("known_failure_control_passed") is not False:
+            raise ValueError(f"known-failure control must fail for {wid}")
+        if not isinstance(r.get("unseen_shift_replay"), bool):
+            raise ValueError(f"unseen_shift_replay bool required for {wid}")
+        if r.get("headless_isolated") is not True:
+            raise ValueError(f"headless_isolated must be True for {wid}")
+        if not isinstance(r.get("passed"), bool):
+            continue  # not a valid scored entry -> missing
+        seen.add(wid)
+        if r["passed"]:
+            passed_ids.add(wid)
+    total = len(ids)
+    return {
+        "total": total,
+        "passed": len(passed_ids),
+        "pass_rate": len(passed_ids) / total,
+        "missing_worlds": [i for i in ids if i not in seen],
+        "frontier_eligible": False,
+    }
