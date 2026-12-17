@@ -1883,6 +1883,35 @@ def _question_outcome_vector(
     return vector
 
 
+def _futility_regime_matches(
+    candidate_fp: Mapping[str, Any] | None,
+    entry_fp: Mapping[str, Any] | None,
+    cmp_result: Mapping[str, Any],
+) -> bool:
+    """Futility-only look@200 regime check; tolerates declared_only kernel and HEAD-only diffs."""
+    if not fingerprint_digest(candidate_fp) or not fingerprint_digest(entry_fp):
+        return False
+    if cmp_result.get("evaluator_method_mismatch"):
+        return False
+    diff = set(cmp_result.get("differing_components") or ())
+    unv = set(cmp_result.get("unverified_components") or ())
+    if diff - {"orchestrator"} or unv - {"kernel"}:
+        return False
+    if "kernel" in unv and cmp_result.get("kernel_basis") not in ("declared_only", "live"):
+        return False
+    cand_reg, entry_reg = regime_digest(candidate_fp), regime_digest(entry_fp)
+    if (cand_reg or entry_reg) and cand_reg != entry_reg:
+        return False
+    status = cmp_result.get("status")
+    if status == "COMPARABLE":
+        return not diff and not unv
+    if status == INFRA_NON_COMPARABLE:
+        return diff == {"orchestrator"}
+    if status == "UNVERIFIED":
+        return not diff and unv == {"kernel"}
+    return False
+
+
 def _latest_seq_baseline_reference_vector(
     journal: ExperimentJournal,
     *,
@@ -1897,7 +1926,9 @@ def _latest_seq_baseline_reference_vector(
     rows = list(reversed(journal.entries_with_supersessions()))
     threshold = max(5, int(0.5 * len(candidate_qids or ())))
 
-    def reference(entry: Any, *, marked: bool) -> dict[str, Any] | None:
+    def reference(
+        entry: Any, *, marked: bool, skip_infra_check: bool = False
+    ) -> dict[str, Any] | None:
         if getattr(entry, "bug_corrupted_by", ""):
             return None
         status = getattr(entry, "outcome_status", "ok")
@@ -1916,7 +1947,7 @@ def _latest_seq_baseline_reference_vector(
         ):
             return None
         regime = ""
-        if candidate_fingerprint is not None:
+        if candidate_fingerprint is not None and not skip_infra_check:
             regime = compare_infra_fingerprints(
                 candidate_fingerprint, getattr(entry, "infra_fingerprint", None)
             )["status"]
@@ -1938,11 +1969,15 @@ def _latest_seq_baseline_reference_vector(
     if prefer_latest_comparable_when_no_qids and candidate_qids is None:
         if allow_same_cohort_fallback:
             for entry in rows:
-                ref = reference(entry, marked=False)
+                ref = reference(entry, marked=False, skip_infra_check=True)
                 if ref is None or len(ref["vector"]) < 200:
                     continue
-                if candidate_fingerprint is not None and ref.get("regime") != "COMPARABLE":
-                    continue
+                if candidate_fingerprint is not None:
+                    entry_fp = getattr(entry, "infra_fingerprint", None)
+                    cmp = compare_infra_fingerprints(candidate_fingerprint, entry_fp)
+                    if not _futility_regime_matches(candidate_fingerprint, entry_fp, cmp):
+                        continue
+                    ref["regime"] = cmp.get("status", "")
                 return {**ref, "reference_kind": "latest_comparable_incumbent"}
         return None
 
@@ -3514,9 +3549,10 @@ def _maybe_force_multitier_due_action(
     if tier == 2:
         baseline = _multitier_baseline_for(state, 2) or {}
         baseline_outcomes = baseline.get("outcomes")
+        is_legacy = str(baseline.get("core_id", "")).startswith("legacy_")
         if journal is not None and (
             not baseline
-            or str(baseline.get("core_id", "")).startswith("legacy_")
+            or is_legacy
             or not isinstance(baseline_outcomes, Mapping)
             or len(baseline_outcomes) < 100
         ):
@@ -3529,10 +3565,21 @@ def _maybe_force_multitier_due_action(
             )
             if reference is not None:
                 baseline_outcomes = reference["vector"]
+                log.info(
+                    "T2 futility baseline fallback: journal trial %s (%d/%d true, regime=%s)",
+                    reference.get("trial_id"),
+                    sum(1 for v in baseline_outcomes.values() if getattr(v, "correct", v)),
+                    len(baseline_outcomes),
+                    reference.get("regime"),
+                )
+            elif is_legacy:
+                baseline_outcomes = None
+                log.info("T2 futility baseline: stale legacy baseline skipped, no matching journal T2")
         state.pop("_pending_t2_baseline_outcomes", None)
         if isinstance(baseline_outcomes, Mapping) and baseline_outcomes:
             state["_pending_t2_baseline_outcomes"] = {
-                str(qid): bool(correct) for qid, correct in baseline_outcomes.items()
+                str(qid): bool(val.correct) if hasattr(val, "correct") else bool(val)
+                for qid, val in baseline_outcomes.items()
             }
     context = {
         "policy_version": MULTITIER_POLICY_VERSION,

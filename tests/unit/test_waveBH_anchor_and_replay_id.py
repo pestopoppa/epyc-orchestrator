@@ -66,6 +66,24 @@ def row(tid, count=200, **kw):
     )
 
 
+def fp(digest="d", reg="r"):
+    return {"digest": digest, "component_digests": {"evaluator": reg}} if digest else {"digest": digest}
+
+
+def _cmp_for(table):
+    def cmp(a, b):
+        return table.get(b.get("digest") if isinstance(b, dict) else b, {"status": "COMPARABLE"})
+
+    return cmp
+
+
+DECLARED = {
+    "status": "UNVERIFIED",
+    "unverified_components": ["kernel"],
+    "kernel_basis": "declared_only",
+}
+
+
 @pytest.mark.parametrize(
     "baseline",
     [
@@ -80,24 +98,23 @@ def test_t2_fallback_prefers_latest_large_comparable_vector(monkeypatch, baselin
     monkeypatch.setattr(
         autopilot,
         "compare_infra_fingerprints",
-        lambda a, b: {
-            "status": (
-                autopilot.INFRA_NON_COMPARABLE
-                if b == "bad"
-                else ("UNVERIFIED" if b == "unverified" else "COMPARABLE")
-            )
-        },
+        _cmp_for(
+            {
+                "bad": {"status": autopilot.INFRA_NON_COMPARABLE, "differing_components": ["models"]},
+                "unv": {"status": "UNVERIFIED"},
+            }
+        ),
     )
     marked = row(1, 54)
     marked.eval_details["seq_baseline_reference_draw"] = True
     journal = NS(
         entries_with_supersessions=lambda: [
             marked,
-            row(2),
-            row(3, bug_corrupted_by="bad"),
-            row(4, infra_fingerprint="bad"),
-            row(5, 199),
-            row(6, infra_fingerprint="unverified"),
+            row(2, infra_fingerprint=fp()),
+            row(3, bug_corrupted_by="bad", infra_fingerprint=fp()),
+            row(4, infra_fingerprint=fp("bad")),
+            row(5, 199, infra_fingerprint=fp()),
+            row(6, infra_fingerprint=fp("unv")),
         ]
     )
     state = {
@@ -113,12 +130,91 @@ def test_t2_fallback_prefers_latest_large_comparable_vector(monkeypatch, baselin
         blacklist=[],
         trial_counter=6,
         journal=journal,
-        candidate_fingerprint={},
+        candidate_fingerprint=fp(),
     )
     assert action == {"type": "deep_eval", "tier": 2}
     assert len(state["_pending_t2_baseline_outcomes"]) == 200
     assert "old" not in state["_pending_t2_baseline_outcomes"]
     assert autopilot._latest_seq_baseline_reference_vector(journal, tier=2)["trial_id"] == 1
+
+
+def _run_t2(monkeypatch, rows, baseline, cmp=None):
+    monkeypatch.setattr(autopilot, "MULTITIER_PROMOTION_ENABLED", True)
+    monkeypatch.setattr(autopilot, "_multitier_baseline_for", lambda *a: baseline)
+    if cmp is not None:
+        monkeypatch.setattr(autopilot, "compare_infra_fingerprints", lambda a, b: cmp)
+    journal = NS(entries_with_supersessions=lambda: rows)
+    state = {
+        autopilot.MULTITIER_PENDING_STATE_KEY: {
+            "status": "pending",
+            "candidate": "x",
+            "next_tier": 2,
+            "candidate_action": {"type": "numeric_trial", "params": {"routing.x": 1}},
+        }
+    }
+    autopilot._maybe_force_multitier_due_action(
+        state=state, blacklist=[], trial_counter=6, journal=journal, candidate_fingerprint=fp()
+    )
+    return state
+
+
+def test_question_outcome_bool_preserved(monkeypatch):
+
+    r = row(2, 0, infra_fingerprint=fp())
+    r.eval_details["question_results"] = [
+        {"qid": str(i), "correct": i % 3 == 0} for i in range(200)
+    ]
+    state = _run_t2(monkeypatch, [r], None, {"status": "COMPARABLE"})
+    out = state["_pending_t2_baseline_outcomes"]
+    assert len(out) == 200
+    assert all(out[str(i)] is (i % 3 == 0) for i in range(200))
+
+
+@pytest.mark.parametrize(
+    "cmp",
+    [
+        {"status": "COMPARABLE"},
+        DECLARED,
+        {**DECLARED, "unverified_components": ["kernel"], "kernel_basis": "live"},
+        {"status": autopilot.INFRA_NON_COMPARABLE, "differing_components": ["orchestrator"]},
+        {
+            **DECLARED,
+            "status": autopilot.INFRA_NON_COMPARABLE,
+            "differing_components": ["orchestrator"],
+        },
+    ],
+)
+def test_futility_regime_accepts(cmp):
+    assert autopilot._futility_regime_matches(fp(), fp(), cmp)
+
+
+@pytest.mark.parametrize(
+    "cand,ent,cmp",
+    [
+        (fp(), fp(""), {"status": "COMPARABLE"}),
+        (fp(), {"digest": None}, {"status": "COMPARABLE"}),
+        (fp(), fp(), {**DECLARED, "differing_components": ["evaluator"]}),
+        (fp(), fp(), {**DECLARED, "differing_components": ["models"]}),
+        (fp(), fp(), {**DECLARED, "differing_components": ["kernel"]}),
+        (fp(), fp(), {**DECLARED, "unverified_components": ["models"]}),
+        (fp(), fp(), {"status": "UNVERIFIED"}),
+        (fp(), fp(), {"status": "UNVERIFIED", "unverified_components": ["kernel"]}),
+        (fp(), fp(), {**DECLARED, "evaluator_method_mismatch": True}),
+        (fp(reg="a"), fp(reg="b"), DECLARED),
+    ],
+)
+def test_futility_regime_rejects(cand, ent, cmp):
+    assert not autopilot._futility_regime_matches(cand, ent, cmp)
+
+
+def test_stale_legacy_baseline_not_passed(monkeypatch):
+    state = _run_t2(
+        monkeypatch,
+        [row(2, 54, infra_fingerprint=fp())],
+        {"core_id": "legacy_t2", "outcomes": {"old": True}},
+        {"status": "COMPARABLE"},
+    )
+    assert "_pending_t2_baseline_outcomes" not in state
 
 
 def test_rotation_initialization_and_scheduling(monkeypatch):
