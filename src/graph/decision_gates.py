@@ -18,6 +18,8 @@ from typing import Any, Callable, Mapping
 
 from pydantic_graph import End, GraphRunContext
 
+from src.autopilot_core.anchoropt_boundary_guard import RAW_TOOL_GUARD as _ANCHOROPT_RAW_TOOL_GUARD
+from src.autopilot_core.anchoropt_boundary_guard import guard_mode as _anchoropt_guard_mode
 from src.escalation import ErrorCategory
 from src.graph.escalation_helpers import detect_role_cycle as _detect_role_cycle_impl
 from src.graph.observability import _add_evidence
@@ -618,11 +620,19 @@ def decide_after_turn(
             else (artifacts.get("_invoked_tools") or state.artifacts.get("_invoked_tools"))
         )
         reason = _is_unrendered_tool_final(answer, tool_outputs, _invoked)
-        if (
-            reason
-            and state.turns < state.max_turns
-            and not state.artifacts.get("_raw_tool_final_nudge_sent")
-        ):
+        _ao_sent = bool(state.artifacts.get("_raw_tool_final_nudge_sent"))
+        _ao_budget = state.turns < state.max_turns
+        _ao_fire = bool(reason) and _ao_budget and not _ao_sent
+        _ao_active = _anchoropt_guard_mode() != "noop"
+        _ao_outcome = (
+            ("retry_emitted" if _ao_active else "noop_bypassed")
+            if _ao_fire
+            else "already_sent" if reason and _ao_sent
+            else "budget_exhausted" if reason else "passed"
+        )
+        _ANCHOROPT_RAW_TOOL_GUARD.record(fired=_ao_fire, executed=_ao_fire and _ao_active, outcome=_ao_outcome)
+        state.artifacts["_anchoropt_raw_tool_guard"] = _ANCHOROPT_RAW_TOOL_GUARD.snapshot()
+        if _ao_fire and _ao_active:
             state.artifacts["_raw_tool_final_nudge_sent"] = True
             artifacts["_raw_tool_final_nudge_sent"] = True
             a = answer.strip()
