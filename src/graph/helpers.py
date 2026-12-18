@@ -132,6 +132,9 @@ def extract_explicit_format_prefix(prompt: str) -> str | None:
     return f"{ident} = "
 
 
+_FAILURE_MARKERS = ("[ERROR:", "[FAILED:", "[Max turns")
+
+
 def normalize_format_prefix(answer: str, prompt: str) -> str:
     """Prepend the explicitly requested ``ident = `` prefix to a bare answer (else unchanged)."""
     pfx = extract_explicit_format_prefix(prompt)
@@ -139,7 +142,7 @@ def normalize_format_prefix(answer: str, prompt: str) -> str:
         return answer
     body = answer.strip()
     ident = pfx.split("=", 1)[0].strip()
-    if body.startswith("[ERROR:") or re.search(rf"(?:^|\b){re.escape(ident)}\s*=", body, re.IGNORECASE):
+    if body.startswith(_FAILURE_MARKERS) or re.search(rf"(?:^|\b){re.escape(ident)}\s*=", body, re.IGNORECASE):
         return answer
     return pfx + body
 
@@ -1023,8 +1026,8 @@ def _note_turn_health(state: TaskState, result: Any) -> None:
 def _tool_call_directive(tool_hint: str | None) -> str:
     hint = (tool_hint or "").strip()
     if hint:
-        return f'TOOL("{hint}", ...) (pass the arguments from the prompt)'
-    return "the required tool via TOOL(...)"
+        return f'CALL("{hint}", ...) (pass the arguments from the prompt)'
+    return "the required tool via CALL(...)"
 
 
 def _no_executable_code_nudge(state: TaskState, *, comment_ratio: float | None = None) -> str:
@@ -1037,8 +1040,8 @@ def _no_executable_code_nudge(state: TaskState, *, comment_ratio: float | None =
         return (
             prefix
             + "This turn requires a tool call. Write executable Python now, call "
-            f"{_tool_call_directive(state.tool_hint)}, and then "
-            "call FINAL(...) with the result. Do not explain or re-derive."
+            f"{_tool_call_directive(state.tool_hint)}, inspect its output first, then "
+            "call FINAL(...) with your concise answer. Do not explain or re-derive."
         )
     if comment_ratio is not None:
         return (

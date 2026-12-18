@@ -1106,8 +1106,10 @@ class LlamaServerBackend(ModelBackend):
             if thinking_exhausted or reasoning_only:
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
-                    "Thinking exhausted the cap for %s (tokens=%s): empty content, reasoning present",
-                    role_config.name, tokens_generated,
+                    "%s for %s (tokens=%s completion_reason=%s): empty content, reasoning present",
+                    "Thinking exhausted the cap" if thinking_exhausted
+                    else "Reasoning-only response (cap not hit)",
+                    role_config.name, tokens_generated, completion_reason or "unknown",
                 )
             if empty_generation:
                 logger.warning(
@@ -1968,8 +1970,10 @@ class LlamaServerBackend(ModelBackend):
             if thinking_exhausted or reasoning_only:
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
-                    "Thinking exhausted the cap for %s (stream): empty content, reasoning present",
-                    role_config.name,
+                    "%s for %s (stream, completion_reason=%s): empty content, reasoning present",
+                    "Thinking exhausted the cap" if thinking_exhausted
+                    else "Reasoning-only response (cap not hit)",
+                    role_config.name, completion_reason or "unknown",
                 )
             if empty_generation:
                 logger.warning(

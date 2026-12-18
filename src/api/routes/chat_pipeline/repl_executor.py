@@ -1086,7 +1086,7 @@ def _assemble_repl_response(
     if request.real_mode and primitives._backends:
         cache_stats = primitives.get_cache_stats()
 
-    success = not answer.startswith("[ERROR") and not answer.startswith("[Max turns")
+    success = not (answer or "").lstrip().startswith(("[ERROR", "[Max turns", "[FAILED"))
     repl.log_exploration_completed(success=success, result=answer)
 
     from src.repl_environment.recall_telemetry import (

@@ -57,16 +57,24 @@ _TOOL_REQUIRED_KEYWORDS = {
     "search the web": "web_search",
     "search online": "web_search",
     "look up online": "web_search",
-    "search for": "grep",
-    "find in": "grep",
     "grep": "grep",
-    "look up": "peek",
     "read the file": "peek",
     "list the files": "list_dir",
-    "calculate": None,  # Need tools but no specific hint
-    "compute": None,
     "run the": "run_shell",
 }
+_TOOL_REQUIRED_PATTERNS = tuple(
+    (re.compile(r"\b" + re.escape(keyword) + r"\b", re.IGNORECASE), hint)
+    for keyword, hint in _TOOL_REQUIRED_KEYWORDS.items()
+)
+# Prose verbs that should keep REPL mode available (preventing MemRL demotion to direct)
+# without forcing an external CALL(...) invocation on turn 1.
+_REPL_KEEP_PROSE_RE = re.compile(
+    r"\b(?:calculate|compute|search for|find in|look up)\b", re.IGNORECASE
+)
+
+
+def _directive_window(prompt: str) -> str:
+    return prompt if len(prompt) <= 4000 else prompt[:1000] + "\n" + prompt[-1000:]
 _EXPLICIT_TOOL_CALL_RE = re.compile(
     r"\b(?:TOOL|CALL)\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_.:-]*)['\"]"
 )
@@ -94,11 +102,11 @@ def detect_tool_requirement(prompt: str) -> tuple[bool, str | None]:
     if explicit_tool and _EXPLICIT_TOOL_FORCE_CONTEXT_RE.search(prompt):
         return True, explicit_tool.group(1)
 
-    prompt_lower = prompt.lower()
-    for keyword, hint in _TOOL_REQUIRED_KEYWORDS.items():
-        if keyword in prompt_lower:
+    directive_text = _directive_window(prompt)
+    for pattern, hint in _TOOL_REQUIRED_PATTERNS:
+        if pattern.search(directive_text):
             return True, hint
-    if _requires_web_research_repl(prompt):
+    if _requires_web_research_repl(directive_text):
         return True, "web_search"
     return False, None
 
@@ -299,7 +307,7 @@ def _select_mode(
     if _requires_web_research_repl(prompt, context):
         return "repl"
 
-    if detect_tool_requirement(prompt)[0]:
+    if detect_tool_requirement(prompt)[0] or _REPL_KEEP_PROSE_RE.search(_directive_window(prompt)):
         return "repl"
 
     # Try MemRL-based mode selection if available

@@ -154,6 +154,25 @@ def _coder_reasoning_override(cap: int) -> dict | None:
     return {"enable_thinking": True, "reasoning_budget_tokens": min(value, cap // 2)}
 
 
+def _failure_detail(error: object, *, in_band: bool = False) -> str:
+    """Describe failures without copying backend messages or request data."""
+    message = str(error).lower()
+    if ("admission" in message or "queue" in message or "region" in message) and (
+        "timeout" in message or "timed out" in message or "deadline" in message
+    ):
+        category = "admission_queue_timeout"
+    elif "timeout" in message or "timed out" in message or "deadline" in message:
+        category = "timeout"
+    else:
+        category = "in_band_error" if in_band else "exception"
+    kind = "InBandError" if in_band else type(error).__name__
+    return f"{kind}; {category}"[:160]
+
+
+def _delegation_error(reason: str, detail: str, elapsed_s: float) -> str:
+    return f"[ERROR: Architect delegation failed: {detail}; break_reason={reason}; phase=A; elapsed_s={elapsed_s:.1f}]"
+
+
 @closes_lanes
 def _run_architect_decision(
     prompt_text: str,
@@ -164,7 +183,7 @@ def _run_architect_decision(
     tool_context: dict | None = None,
     *,
     synthesis: bool = False,
-) -> tuple[str | None, int, int]:
+) -> tuple:
     """Run architect's mini-REPL decision loop (Phase A).
 
     Returns:
@@ -209,7 +228,13 @@ def _run_architect_decision(
         # architect turn, independent of legacy role-map defaults.
         deadline = primitives.get_request_deadline_s()
         if isinstance(deadline, (int, float)) and time.perf_counter() >= deadline:
-            return None, _aturn, arch_repl._tool_invocations, "timeout"
+            return (
+                None,
+                _aturn,
+                arch_repl._tool_invocations,
+                "timeout",
+                "DeadlineExhausted; timeout",
+            )
         n_tok = max(
             (
                 _ds41f_think_tokens(architect_role, synthesis)
@@ -277,7 +302,11 @@ def _run_architect_decision(
         previous_early_stop = primitives._early_stop_check
         primitives._early_stop_check = _architect_early_stop
         try:
-            with thinking_controls_scope(
+            with (
+                _delegation_deadline_context(primitives, deadline)
+                if isinstance(deadline, (int, float))
+                else nullcontext()
+            ), thinking_controls_scope(
                 **_architect_thinking_controls(architect_role, n_tok, synthesis=synthesis)
             ):
                 raw = primitives.llm_call(
@@ -289,10 +318,22 @@ def _run_architect_decision(
                 )
         except (InferenceError, ConnectionError, TimeoutError, OSError) as e:
             log.warning(f"Architect call failed (turn {_aturn}): {e}")
-            return None, _aturn + 1, arch_repl._tool_invocations, _classify_failure_reason(e)
+            return (
+                None,
+                _aturn + 1,
+                arch_repl._tool_invocations,
+                _classify_failure_reason(e),
+                _failure_detail(e),
+            )
         except Exception as e:
             log.warning(f"Architect call failed unexpectedly (turn {_aturn}): {e}")
-            return None, _aturn + 1, arch_repl._tool_invocations, _classify_failure_reason(e)
+            return (
+                None,
+                _aturn + 1,
+                arch_repl._tool_invocations,
+                _classify_failure_reason(e),
+                _failure_detail(e),
+            )
         finally:
             primitives._early_stop_check = previous_early_stop
 
@@ -310,6 +351,7 @@ def _run_architect_decision(
                 _aturn + 1,
                 arch_repl._tool_invocations,
                 _classify_failure_reason(RuntimeError(stripped)),
+                _failure_detail(stripped, in_band=True),
             )
         outside_fences = re.sub(r"```.*?```", "", stripped, flags=re.DOTALL)
         if _parse_native_architect_decision(outside_fences) is not None:
@@ -1412,7 +1454,13 @@ def _delegation_has_image(state: Any, tool_context: dict | None, context: str) -
     for src in (tool_context, state):
         for key in ("has_image", "image_path", "image_base64", "images"):
             val = src.get(key) if isinstance(src, dict) else getattr(src, key, None)
-            if val is True or (val and not isinstance(val, (bool, type(None))) and val is not None and not callable(val) and isinstance(val, (str, list, tuple))):
+            if val is True or (
+                val
+                and not isinstance(val, (bool, type(None)))
+                and val is not None
+                and not callable(val)
+                and isinstance(val, (str, list, tuple))
+            ):
                 return True
     return False
 
@@ -1433,6 +1481,22 @@ def _delegation_deadline_context(primitives: "LLMPrimitives", deadline_s: float)
     parent = primitives.get_request_deadline_s()
     if isinstance(parent, (int, float)):
         deadline_s = min(deadline_s, parent)
+    remaining_ms = max(0, int((deadline_s - time.perf_counter()) * 1000))
+    queue_ms = primitives.get_max_queue_wait_ms()
+    if not isinstance(queue_ms, (int, float)):
+        from src.scheduling.contention_gate import (
+            _DEFAULT_BACKGROUND_WAIT_MS,
+            _DEFAULT_FOREGROUND_WAIT_MS,
+        )
+
+        queue_ms = (
+            _DEFAULT_BACKGROUND_WAIT_MS
+            if primitives.get_request_priority() == "background"
+            else _DEFAULT_FOREGROUND_WAIT_MS
+        )
+        queue_ms = min(queue_ms, remaining_ms)
+    else:
+        queue_ms = min(queue_ms, remaining_ms)
     return primitives.request_context(
         cancel_check=primitives.get_request_cancel_check(),
         deadline_s=deadline_s,
@@ -1442,7 +1506,7 @@ def _delegation_deadline_context(primitives: "LLMPrimitives", deadline_s: float)
         trial_id=primitives.get_request_trial_id(),
         batch_id=primitives.get_request_batch_id(),
         batch_placement_mode=primitives.get_batch_placement_mode(),
-        max_queue_wait_ms=primitives.get_max_queue_wait_ms(),
+        max_queue_wait_ms=queue_ms,
         priority=primitives.get_request_priority(),
         workload_class=primitives.get_request_workload_class(),
     )
@@ -1680,12 +1744,21 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             tool_context=tool_context,
             synthesis=loop > 0,
         )
+        phase_a_failure_detail = "ArchitectError; unknown"
         if len(decision_result) == 3:
             # Backward-compatible path for tests/patches that still mock the legacy tuple.
             arch_response, computation_turns, arch_tools = decision_result
             phase_a_failure_reason = None
-        else:
+        elif len(decision_result) == 4:
             arch_response, computation_turns, arch_tools, phase_a_failure_reason = decision_result
+        else:
+            (
+                arch_response,
+                computation_turns,
+                arch_tools,
+                phase_a_failure_reason,
+                phase_a_failure_detail,
+            ) = decision_result
         run.total_tools += arch_tools
 
         if arch_response is None:
@@ -1700,9 +1773,14 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     "computation_turns": computation_turns,
                 }
             )
+            stats["failure_detail"] = phase_a_failure_detail
             if full_reports:
                 return full_reports[-1], stats
-            return "[ERROR: Architect delegation failed]", stats
+            return _delegation_error(
+                stats["break_reason"],
+                phase_a_failure_detail,
+                time.perf_counter() - orchestration_started,
+            ), stats
 
         phase_a_ms = (time.perf_counter() - phase_start) * 1000
         # TD-21.4: fish first (unchanged behaviour on a clean parse); repair
@@ -1752,9 +1830,14 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     "computation_turns": computation_turns,
                 }
             )
+            stats["failure_detail"] = _failure_detail(decision_answer, in_band=True)
             if full_reports:
                 return full_reports[-1], stats
-            return "[ERROR: Architect delegation failed]", stats
+            return _delegation_error(
+                stats["break_reason"],
+                stats["failure_detail"],
+                time.perf_counter() - orchestration_started,
+            ), stats
         stats["phases"].append(
             {
                 "loop": loop,
@@ -2077,7 +2160,9 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             fallback = (
                 _clean_report
                 if _clean_report is not None
-                else (full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]")
+                else (
+                    full_reports[-1] if full_reports else "[ERROR: Delegation deadline exhausted]"
+                )
             )
             return fallback, stats
         # Force architect to synthesize with whatever we have
@@ -2112,7 +2197,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     else 1536,
                     n_tokens,
                 )
-            with thinking_controls_scope(
+            with _delegation_deadline_context(primitives, delegation_deadline_s), thinking_controls_scope(
                 **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
             ):
                 answer = primitives.llm_call(

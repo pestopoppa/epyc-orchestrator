@@ -167,7 +167,7 @@ class TestArchitectDelegatedAnswer:
             state=state,
         )
 
-        assert answer.startswith("[ERROR: Architect delegation failed]")
+        assert answer.startswith("[ERROR: Architect delegation failed:")
         assert stats.get("break_reason") == "pre_delegation_lock_timeout"
         assert stats.get("loops") == 0
 
@@ -190,7 +190,7 @@ class TestArchitectDelegatedAnswer:
             state=state,
         )
 
-        assert answer.startswith("[ERROR: Architect delegation failed]")
+        assert answer.startswith("[ERROR: Architect delegation failed:")
         assert stats.get("break_reason") == "pre_delegation_lock_timeout"
         assert stats.get("loops") == 0
 

@@ -68,6 +68,7 @@ def _delegation_diagnostics(
         "loops": int(delegation_stats.get("loops", 0) or 0),
         "phases_count": len(delegation_stats.get("phases", []) or []),
         "break_reason": str(delegation_stats.get("break_reason", "") or ""),
+        "failure_detail": str(delegation_stats.get("failure_detail", "") or "")[:160],
         "cap_reached": bool(delegation_stats.get("cap_reached", False)),
         "effective_max_loops": int(delegation_stats.get("effective_max_loops", 0) or 0),
         "reentrant_depth": int(delegation_stats.get("reentrant_depth", 0) or 0),

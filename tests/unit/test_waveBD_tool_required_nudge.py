@@ -20,9 +20,9 @@ def _state(**kw):
 
 
 def test_directive():
-    assert 'TOOL("web_search"' in _tool_call_directive(" web_search ")
-    assert "TOOL(" in _tool_call_directive(None)
-    assert "TOOL(" in _tool_call_directive("  ")
+    assert 'CALL("web_search"' in _tool_call_directive(" web_search ")
+    assert "CALL(" in _tool_call_directive(None)
+    assert "CALL(" in _tool_call_directive("  ")
 
 
 def test_no_code_nudge_uses_hint():
@@ -32,7 +32,7 @@ def test_no_code_nudge_uses_hint():
 
 def test_no_code_nudge_generic_without_hint():
     msg = _no_executable_code_nudge(_state(tool_hint=None))
-    assert "get_eval_secret" not in msg and "TOOL(" in msg
+    assert "get_eval_secret" not in msg and "CALL(" in msg
 
 
 def test_no_code_nudge_explicit_secret_hint():

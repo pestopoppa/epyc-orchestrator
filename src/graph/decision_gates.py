@@ -525,6 +525,40 @@ class TurnTransition:
     escalate_role: Role | None = None
 
 
+def _is_unrendered_tool_final(answer: str, tool_outputs: Any, invoked_tools: Any) -> str | None:
+    """Return a reason when a FINAL answer is raw tool output / empty tag / raw CALL()."""
+    a = (answer or "").strip()
+    if a.startswith("[STDERR]"):
+        return "raw tool stderr"
+    if re.fullmatch(r"<answer>\s*</answer>", a, re.I):
+        return "empty <answer></answer>"
+    if re.match(r"""^CALL\(\s*["'][A-Za-z_][A-Za-z0-9_.:-]*["']""", a):
+        return "raw CALL(...) text"
+    if len(a) <= 160:
+        return None
+    raws: list[Any] = list(tool_outputs or [])
+    raws += [getattr(inv, "result", None) for inv in (invoked_tools or [])]
+    for r in raws:
+        if r is None:
+            continue
+        cands = {str(r).strip()}
+        if isinstance(r, (dict, list)):
+            for kw in ({"indent": 2}, {}):
+                try:
+                    cands.add(json.dumps(r, **kw).strip())
+                except (TypeError, ValueError):
+                    pass
+        try:
+            from src.security.tool_output_envelope import strip_tool_output_envelope
+
+            cands.add(strip_tool_output_envelope(str(r)).strip())
+        except Exception:
+            pass
+        if a in cands:
+            return "raw tool output"
+    return None
+
+
 def decide_after_turn(
     ctx: Ctx,
     output: str,
@@ -576,6 +610,28 @@ def decide_after_turn(
     if is_final:
         tool_outputs = artifacts.get("_tool_outputs", [])
         answer = resolve_answer(output, tool_outputs)
+        _repl = getattr(getattr(ctx, "deps", None), "repl", None)
+        _repl_inv = getattr(_repl, "_invoked_tools", None)
+        _invoked = (
+            _repl_inv
+            if isinstance(_repl_inv, (list, tuple)) and _repl_inv
+            else (artifacts.get("_invoked_tools") or state.artifacts.get("_invoked_tools"))
+        )
+        reason = _is_unrendered_tool_final(answer, tool_outputs, _invoked)
+        if (
+            reason
+            and state.turns < state.max_turns
+            and not state.artifacts.get("_raw_tool_final_nudge_sent")
+        ):
+            state.artifacts["_raw_tool_final_nudge_sent"] = True
+            artifacts["_raw_tool_final_nudge_sent"] = True
+            a = answer.strip()
+            state.last_output = a[-2000:] if a.startswith("[STDERR]") else a[:2000]
+            state.last_error = (
+                f"FINAL() received {reason} instead of a synthesized answer. Read the tool output above "
+                "and call FINAL(...) with a concise synthesized answer (inside <answer>...</answer> if requested)."
+            )
+            return TurnTransition(action=TurnAction.RETRY)
         if record_mitigation and state.escalation_count > 0:
             prev_role = state.role_history[-2] if len(state.role_history) > 1 else "unknown"
             record_mitigation_fn(ctx, prev_role, str(state.current_role))

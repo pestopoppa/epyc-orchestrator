@@ -127,8 +127,20 @@ def _k_fail(msg):
 
 
 class _KPathBeneath(_k_ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [("allowed_access", _k_ctypes.c_uint64), ("parent_fd", _k_ctypes.c_int32)]
+    # Linux ABI: packed {__u64 allowed_access; __s32 parent_fd;} = 12 bytes.
+    # Built from 32-bit words (align 4) so no _pack_ (deprecated on 3.14) is needed.
+    _fields_ = [
+        ("_access_lo", _k_ctypes.c_uint32),
+        ("_access_hi", _k_ctypes.c_uint32),
+        ("parent_fd", _k_ctypes.c_int32),
+    ]
+
+    def __init__(self, allowed_access=0, parent_fd=-1):
+        super().__init__(allowed_access & 0xFFFFFFFF, (allowed_access >> 32) & 0xFFFFFFFF, parent_fd)
+
+    @property
+    def allowed_access(self):
+        return (self._access_hi << 32) | self._access_lo
 
 
 class _KRulesetAttrV6(_k_ctypes.Structure):
