@@ -1,0 +1,191 @@
+{
+  "task": "QWEN4-GEN-DEFAULTS-1",
+  "canonical_source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+  "stale_checkout_sha": "ab2f9aa3d4b846f13a7042b91bd273bdfcd53091",
+  "stale_checkout_finding": "Stale checkout has no Qwen4 entry on :8070; frontdoor there is Qwen3.6-35B-A3B Q8 (roles.frontdoor L7838) with non-think sampling T=0.7/top_p=0.8/top_k=20/min_p=0/presence=1.5. Canonical frontdoor is Qwen4-35B-A3B-Q4_K_M with think-profile sampling T=1.0/0.95/20/0/0.0 while enable_thinking=false.",
+  "model_registry_entries": [
+    {
+      "path": "orchestration/model_registry.yaml",
+      "key": "server_mode.frontdoor",
+      "line": 7413,
+      "port": 8070,
+      "model_role": "qwen4_35b_a3b_q4km_local",
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "quant": "Q4_K_M"
+    },
+    {
+      "path": "orchestration/model_registry.yaml",
+      "key": "roles.frontdoor",
+      "line": 8054,
+      "model": "Qwen4-35B-A3B-Q4_K_M",
+      "generation_defaults_line": 8105,
+      "generation_defaults": {
+        "n_tokens": -1,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      }
+    },
+    {
+      "path": "orchestration/model_registry.yaml",
+      "key": "roles.ingest_long_context",
+      "line": 8209,
+      "alias_of": "frontdoor",
+      "url": "http://localhost:8070",
+      "generation_defaults_line": 8269,
+      "generation_defaults": {
+        "n_tokens": -1,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "chat_template_kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      },
+      "note": "server_mode alias block at L8005 declares enable_thinking true"
+    }
+  ],
+  "runtime_consumers": [
+    {
+      "file": "src/registry/registry_loader.py",
+      "line": 160,
+      "role": "GenerationDefaults dataclass"
+    },
+    {
+      "file": "src/registry/registry_loader.py",
+      "line": 507,
+      "role": "parses generation_defaults from role YAML"
+    },
+    {
+      "file": "src/backends/llama_server.py",
+      "line": 176,
+      "role": "resolve_sampler_params: request > acceleration.temperature > generation_defaults > legacy (top_k 40, top_p 0.95, repeat 1.1)"
+    },
+    {
+      "file": "src/backends/llama_server.py",
+      "line": 1505,
+      "role": "_apply_deterministic_sampling writes sampler onto payload (/completion and chat)"
+    },
+    {
+      "file": "src/backends/llama_server.py",
+      "line": 1622,
+      "role": "/completion payload n_predict=request.n_tokens"
+    },
+    {
+      "file": "src/backends/llama_wire/payloads.py",
+      "line": 92,
+      "role": "chat max_tokens = n_tokens if >0 else 4096"
+    },
+    {
+      "file": "src/backends/llama_server.py",
+      "line": 262,
+      "role": "_chat_template_kwargs: enable_thinking from registry/request"
+    },
+    {
+      "file": "src/backends/repl_thinking_budget.py",
+      "line": 366,
+      "role": "per-role enable_thinking defaults"
+    },
+    {
+      "file": "src/inference/model_server.py",
+      "line": 416,
+      "role": "temperature from generation_defaults"
+    }
+  ],
+  "current_effective_request_settings": {
+    "frontdoor": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0,
+      "max_tokens_when_n_tokens_le_0": 4096,
+      "enable_thinking": false,
+      "profile_mismatch": "think-profile sampling with thinking disabled"
+    }
+  },
+  "target_official_sampling": {
+    "think": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "output_cap": 262144
+    },
+    "non_think": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "presence_penalty": 1.5,
+      "output_cap": 131072
+    },
+    "loop_guard_le_UD_IQ2_XXS": {
+      "min_p": 0.01,
+      "presence_penalty": 1.5,
+      "applies_to_live_8070": false,
+      "reason": "live :8070 is Q4_K_M"
+    }
+  },
+  "deltas": [
+    "frontdoor non-think: temperature 1.0->0.7",
+    "top_p 0.95->0.80",
+    "presence_penalty 0.0->1.5",
+    "max_tokens fallback 4096 vs 131072 cap (n_tokens=-1 resolves to 4096 on chat lane; not changed here)",
+    "repeat_penalty 1.0 retained (official does not set it)",
+    "ingest_long_context is thinking-on: its think-profile values already match"
+  ],
+  "proposed_registry_diff": {
+    "file": "orchestration/model_registry.yaml",
+    "role": "frontdoor",
+    "block": "generation_defaults",
+    "changes": {
+      "temperature": {
+        "from": 1.0,
+        "to": 0.7
+      },
+      "top_p": {
+        "from": 0.95,
+        "to": 0.8
+      },
+      "presence_penalty": {
+        "from": 0.0,
+        "to": 1.5
+      }
+    },
+    "unchanged": [
+      "top_k",
+      "min_p",
+      "repeat_penalty",
+      "n_tokens"
+    ],
+    "applied": false,
+    "unified_diff": "--- a/orchestration/model_registry.yaml\n+++ b/orchestration/model_registry.yaml\n@@ roles.frontdoor.generation_defaults (L8105; frontdoor is non-think: chat_template_kwargs.enable_thinking=false)\n-      temperature: 1.0\n-      top_p: 0.95\n+      temperature: 0.7\n+      top_p: 0.8\n       top_k: 20\n       min_p: 0.0\n-      presence_penalty: 0.0\n+      presence_penalty: 1.5\n       repeat_penalty: 1.0\n"
+  },
+  "paired_trial_conditions": {
+    "required": true,
+    "arms": [
+      "control=current registry",
+      "treatment=proposed diff"
+    ],
+    "gates": [
+      "same seeds/suites, AutoPilot paired trial",
+      "no regression on general/hotpotqa/simpleqa floors",
+      "loop/repetition rate not worse",
+      "operator approval before live restart"
+    ],
+    "g4h_cost_this_task": 0,
+    "apply_only_after": "paired trial PASS and operator sign-off"
+  },
+  "live_8070_modified": false
+}

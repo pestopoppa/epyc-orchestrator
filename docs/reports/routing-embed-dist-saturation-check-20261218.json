@@ -1,0 +1,294 @@
+{
+  "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+  "step0_verdict": "STOP_NO_MULTISTEP_CONSUMER",
+  "multi_step_consumers": [],
+  "inspected_symbols": [
+    {
+      "file": "orchestration/repl_memory/faiss_store.py",
+      "line": 446,
+      "symbol": "search",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "FAISS nearest-neighbor backend",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/faiss_store.py",
+      "line": 642,
+      "symbol": "search",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "NumPy nearest-neighbor fallback",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/episodic_store.py",
+      "line": 805,
+      "symbol": "retrieve_by_similarity",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "MemRL recall",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/retriever.py",
+      "line": 108,
+      "symbol": "_drop_eval_self_matches",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Evaluation self-match exclusion",
+      "classification": "dedup_or_threshold",
+      "config_keys": [
+        "EPYC_EVAL_MAX_SELF_SIMILARITY"
+      ]
+    },
+    {
+      "file": "orchestration/repl_memory/retriever.py",
+      "line": 148,
+      "symbol": "_effective_min_similarity",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "EG2 similarity floor",
+      "classification": "dedup_or_threshold",
+      "config_keys": [
+        "EPYC_EG2_MIN_SIMILARITY",
+        "min_similarity",
+        "eg2_min_similarity"
+      ]
+    },
+    {
+      "file": "orchestration/repl_memory/retriever.py",
+      "line": 360,
+      "symbol": "retrieve_for_scaffold_eligibility",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Scaffold eligibility ranking",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/retriever.py",
+      "line": 501,
+      "symbol": "_retrieve",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Routing ranks neighbors with Q and similarity",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/retriever.py",
+      "line": 1036,
+      "symbol": "_retrieve",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Graph-enhanced routing ranking",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/skill_bank.py",
+      "line": 1213,
+      "symbol": "search_by_embedding",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Skill recall",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/skill_bank.py",
+      "line": 1244,
+      "symbol": "find_duplicates",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Skill duplicate detection",
+      "classification": "dedup_or_threshold",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/skill_retriever.py",
+      "line": 121,
+      "symbol": "retrieve_for_task",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Task-specific skill selection",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/distillation/pipeline.py",
+      "line": 609,
+      "symbol": "_deduplicate_and_store",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Skill duplicate merging",
+      "classification": "dedup_or_threshold",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/q_scorer.py",
+      "line": 2606,
+      "symbol": "score_external_result",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Existing memory matching for reward update",
+      "classification": "dedup_or_threshold",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/routing_graph.py",
+      "line": 342,
+      "symbol": "sync_from_episodic_store",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Cluster representative selection",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/routing_graph.py",
+      "line": 586,
+      "symbol": "get_query_cluster_for_embedding",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Nearest query cluster selection",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/venn_bilinear_head.py",
+      "line": 735,
+      "symbol": "memory_policy_knn",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "KNN outcome-head memory policy",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/venn_bilinear_head.py",
+      "line": 439,
+      "symbol": "forward_logits",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Learned option logits, not distance",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/raw_log_hybrid.py",
+      "line": 282,
+      "symbol": "_dense",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Hybrid raw-log dense ranking",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/strategy_store.py",
+      "line": 1794,
+      "symbol": "retrieve",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Hybrid strategy retrieval",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/strategy_store.py",
+      "line": 1884,
+      "symbol": "retrieve",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Adjusted reciprocal-rank fusion, not cosine",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "scripts/autopilot/species/prompt_forge.py",
+      "line": 381,
+      "symbol": "diversity_coverage_penalty",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Observe-only neighborhood density from adjusted RRF",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "scripts/autopilot/actions.py",
+      "line": 712,
+      "symbol": "_mutation_diversity_coverage_pressure",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Proposal-shaping context and coverage telemetry",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "scripts/autopilot/species/structural_lab.py",
+      "line": 535,
+      "symbol": "distill_skillbank",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Structural experiment memory sampling",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "scripts/autopilot/species/structural_lab.py",
+      "line": 693,
+      "symbol": "distill_pool_preview",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Structural experiment memory recall",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "scripts/autopilot/diversity_metrics.py",
+      "line": 60,
+      "symbol": "semantic_embedding_agreement",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Optional diversity metric; former stall detector deleted",
+      "classification": "diagnostic_only",
+      "config_keys": []
+    },
+    {
+      "file": "src/tools/diversity/metrics.py",
+      "line": 143,
+      "symbol": "semantic_embedding_agreement",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Optional pairwise cosine diversity metric",
+      "classification": "diagnostic_only",
+      "config_keys": []
+    },
+    {
+      "file": "src/classifiers/classification_retriever.py",
+      "line": 176,
+      "symbol": "classify_for_routing",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Exemplar classification weighting",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "src/classifiers/classification_retriever.py",
+      "line": 255,
+      "symbol": "_should_use_learned",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Classification confidence floor",
+      "classification": "dedup_or_threshold",
+      "config_keys": []
+    },
+    {
+      "file": "src/repl_environment/routing.py",
+      "line": 265,
+      "symbol": "_recall_legacy",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "REPL routing memory lookup",
+      "classification": "one_step_retrieval",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/hybrid_router.py",
+      "line": 228,
+      "symbol": "_record_decision_meta",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Routing telemetry",
+      "classification": "diagnostic_only",
+      "config_keys": []
+    },
+    {
+      "file": "orchestration/repl_memory/distillation/memory_probes.py",
+      "line": 195,
+      "symbol": "pair_census",
+      "source_sha": "d9aea9b638a4b539c31b2716e7be32453c5b87dc",
+      "consumer": "Offline backup pair census",
+      "classification": "diagnostic_only",
+      "config_keys": []
+    }
+  ],
+  "t5_waypoint_planner_gate": "EVAL-FACTORIO-T5-VERIFIER-PILOT-1",
+  "planner_implemented": false
+}
