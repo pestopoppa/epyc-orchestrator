@@ -34,9 +34,9 @@ def test_frontdoor_resident_gpu0():
     assert draft["draft_model"].endswith("mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf")
     assert draft["spec_type"] == "draft-mtp"
     assert draft["device_draft"] == "ROCm0"
-    for key, expected in dict(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0).items():
+    for key, expected in dict(temperature=0.7, top_p=0.8, top_k=20, min_p=0.0).items():
         assert doc["roles"]["frontdoor"]["generation_defaults"][key] == expected
-    assert doc["roles"]["frontdoor"]["generation_defaults"]["presence_penalty"] == 0.0
+    assert doc["roles"]["frontdoor"]["generation_defaults"]["presence_penalty"] == 1.5
     assert "worker_general" in row["shared_with"]
 
 

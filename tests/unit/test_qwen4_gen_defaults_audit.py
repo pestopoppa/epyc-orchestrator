@@ -67,6 +67,13 @@ def test_effective_sampling_matches_receipt():
         top_p = None
 
     s = resolve_sampler_params(Role(), Req())
-    want = _receipt()["current_effective_request_settings"]["frontdoor"]
-    for k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"):
+    r = _receipt()
+    # Immutable pre-application (d9aea9b6) receipt keeps the old effective values.
+    old = r["current_effective_request_settings"]["frontdoor"]
+    assert old["temperature"] == 1.0 and old["top_p"] == 0.95 and old["presence_penalty"] == 0.0
+    # Wave BQ applied the proposed diff on top of that receipt: non-think profile.
+    want = r["target_official_sampling"]["non_think"]
+    assert (want["temperature"], want["top_p"], want["top_k"], want["presence_penalty"]) == (0.7, 0.8, 20, 1.5)
+    for k in ("temperature", "top_p", "top_k", "presence_penalty"):
         assert s[k] == want[k], k
+    assert s["min_p"] == 0.0 and s["repeat_penalty"] == 1.0
