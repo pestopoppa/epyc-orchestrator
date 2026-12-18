@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
 
 from src.prompt_builders import (
     auto_wrap_final,
@@ -790,6 +791,26 @@ class TestDetectFormatConstraints:
         assert any("json" in c.lower() for c in constraints)
         # Structural: Should find constraints
         assert len(constraints) > 0
+
+    @pytest.mark.parametrize("text", [
+        "unforgettable", "uninhabitable", "vegetables", "Table of contents",
+        "lookup table", "pyyaml six", "in the table below, what is X?",
+        "do not wrap in a markdown table", "with no markdown table", "not in JSON",
+    ])
+    def test_false_positives_rejected(self, text):
+        assert detect_format_constraints(text) == []
+
+    def test_table_positive(self):
+        assert detect_format_constraints("Format as a markdown table") == ["table format"]
+        assert detect_format_constraints("Show the results in a table") == ["table format"]
+
+    def test_long_prompt_window(self):
+        body = "x " * 3000
+        assert detect_format_constraints("Q. " + body + " in a table " + body + "end") == []
+        assert detect_format_constraints("Q. " + body + "Return in a table.") == ["table format"]
+
+    def test_negated_json_then_yaml(self):
+        assert detect_format_constraints("Do not use JSON; return as YAML format") == ["YAML format"]
 
 
 # ── Prompt Types ──────────────────────────────────────────────────────────
