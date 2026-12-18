@@ -336,3 +336,46 @@ def test_anchor_preplanner_priority_and_policy_preservation(monkeypatch):
         lambda **kw: ({"type": "deep_eval", "tier": 2}, None, {}, None, None),
     )
     assert autopilot._select_preplanner_forced(**kwargs).action == {"type": "deep_eval", "tier": 2}
+
+
+def test_forced_rotation_anchor_bypasses_ap9_only_when_marked(monkeypatch):
+    import actions
+    import controller_io
+
+    monkeypatch.setenv("AUTOPILOT_ROTATION_ANCHOR", "1")
+    monkeypatch.setattr(autopilot, "_active_core_rotation_index", lambda *a: 84)
+    monkeypatch.setattr(autopilot, "_infra_fingerprint_for_trial", lambda: {})
+    monkeypatch.setattr(
+        autopilot, "_maybe_force_multitier_due_action", lambda **kw: (None, None, None)
+    )
+    monkeypatch.setattr(autopilot, "_maybe_force_seq_due_action", lambda **kw: (None,) * 5)
+
+    state = {"trial_counter": 1696}
+    selection = autopilot._select_preplanner_forced(
+        state=state,
+        journal=None,
+        archive=None,
+        gate=NS(use_sequential=False),
+        lab=None,
+        blacklist=[],
+        trial_counter=1696,
+        phase=None,
+    )
+    action = selection.action
+    assert action == {"type": "deep_eval", "tier": 1, "rotation_anchor": True, "rotation": 84}
+    # Planner schema remains closed: spoofed/unmarked rotation_anchor is still rejected by AP-9.
+    assert "rotation_anchor" not in controller_io._ACTION_SCHEMAS["deep_eval"]["allowed"]
+    assert controller_io.validate_single_variable(action)
+    assert not actions._is_forced_rotation_anchor(action, {"trial_counter": 1696})
+    # Exact marker + matching trial_counter passes; stale trial, wrong tier, or extra key fail.
+    assert actions._is_forced_rotation_anchor(action, state)
+    assert not actions._is_forced_rotation_anchor(action, {**state, "trial_counter": 1697})
+    bad_tier = {**action, "tier": 2}
+    assert not actions._is_forced_rotation_anchor(
+        bad_tier, {"trial_counter": 1696, "rotation_anchor_forced": {"trial_id": 1696, "action": bad_tier}}
+    )
+    bool_tier = {**action, "tier": True}
+    assert not actions._is_forced_rotation_anchor(
+        bool_tier, {"trial_counter": 1696, "rotation_anchor_forced": {"trial_id": 1696, "action": bool_tier}}
+    )
+

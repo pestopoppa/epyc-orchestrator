@@ -9590,6 +9590,10 @@ def _select_preplanner_forced(
         )
         if anchor is not None:
             selection.action, selection.rationale, _ = anchor
+            state["rotation_anchor_forced"] = {
+                "trial_id": trial_counter,
+                "action": dict(selection.action),
+            }
     if selection.action is None:
         preplanner_action, preplanner_rationale = _maybe_force_frontier_rerun_action(
             {"type": "seed_batch", "n_questions": SAFE_FALLBACK_SEED_N},

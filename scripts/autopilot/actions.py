@@ -3791,6 +3791,36 @@ def _is_forced_seq_candidate_replay(
     return marker_trial == current_trial
 
 
+def _is_forced_rotation_anchor(
+    action: dict[str, Any],
+    state: dict[str, Any],
+) -> bool:
+    """Return True for the exact rotation-anchor deep_eval forced for the current trial."""
+    if set(action) != {"type", "tier", "rotation_anchor", "rotation"}:
+        return False
+    tier = action.get("tier")
+    rot = action.get("rotation")
+    if (
+        action.get("type") != "deep_eval"
+        or isinstance(tier, bool)
+        or tier != 1
+        or action.get("rotation_anchor") is not True
+        or isinstance(rot, bool)
+        or not isinstance(rot, int)
+        or rot < 0
+    ):
+        return False
+    marker = state.get("rotation_anchor_forced")
+    if not isinstance(marker, dict) or marker.get("action") != action:
+        return False
+    try:
+        marker_trial = int(marker.get("trial_id"))
+        current_trial = int(state.get("trial_counter"))
+    except (TypeError, ValueError):
+        return False
+    return marker_trial == current_trial
+
+
 def validate_restart_class_dispatch(
     action: dict[str, Any],
     *,
@@ -4040,6 +4070,12 @@ def dispatch_action(
         log.info(
             "AP-9 scope check bypassed for forced seq candidate replay (trial=%s)",
             state.get("trial_counter"),
+        )
+    elif _is_forced_rotation_anchor(action, state):
+        log.info(
+            "AP-9 scope check bypassed for forced rotation anchor (trial=%s, rotation=%s)",
+            state.get("trial_counter"),
+            action.get("rotation"),
         )
     else:
         scope_err = validate_single_variable(action)
