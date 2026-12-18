@@ -669,7 +669,7 @@ class SkillBank:
             ))
         return self._icsl_stats_of(skill)
 
-    def identify_icsl_prune_candidates(
+    def identify_icsl_prune_advisory(
         self,
         *,
         min_offered: int = 5,
@@ -677,22 +677,29 @@ class SkillBank:
         min_picked: int = 3,
         max_mean_reward: float = 0.30,
         include_deprecated: bool = False,
-    ) -> List[Dict[str, Any]]:
-        """Read-only advisory query for ICSL prune candidates.
+        pick_opportunity_measured: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Structured, read-only ICSL prune advisory (never mutates ``deprecated``).
 
-        NEVER mutates ``deprecated``. ICSL pruning thresholds are unablated in
-        2612.23799 and must be gated on an offline A/B replay over saved traces
-        (see ``replay_icsl_prune_ab``) before deprecating live skills.
+        All-in prompt injection offers skills without any pick event, so
+        offered-with-zero-picks is NOT evidence of low value. Low-pick
+        decisions are refused (``low_pick_status="refused_no_pick_opportunity"``)
+        when ``pick_opportunity_measured`` is False, or (when None) when the
+        bank-wide total of picks is 0. Low-mean-reward needs picks, so it is
+        unaffected. Live eviction requires the causal gate in
+        docs/design/skillbank-icsl-causal-prune-gate-20261218.md.
         """
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM skills" + ("" if include_deprecated else " WHERE deprecated = 0")
             ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for row in rows:
-            sk = self._row_to_skill(row)
+        skills = [self._row_to_skill(r) for r in rows]
+        total_picks = sum(sk.picked_count for sk in skills)
+        measured = (total_picks > 0) if pick_opportunity_measured is None else bool(pick_opportunity_measured)
+        candidates: List[Dict[str, Any]] = []
+        for sk in skills:
             reason = None
-            if sk.offered_count >= min_offered and sk.pick_rate < max_pick_rate:
+            if measured and sk.offered_count >= min_offered and sk.pick_rate < max_pick_rate:
                 reason = "low_pick_rate"
             elif (
                 sk.picked_count >= min_picked
@@ -701,8 +708,41 @@ class SkillBank:
             ):
                 reason = "low_mean_reward"
             if reason:
-                out.append({"skill_id": sk.id, "reason": reason, **self._icsl_stats_of(sk)})
-        return out
+                candidates.append({"skill_id": sk.id, "reason": reason, **self._icsl_stats_of(sk)})
+        return {
+            "candidates": candidates,
+            "pick_opportunity_measured": measured,
+            "total_measured_picks": total_picks,
+            "low_pick_status": "evaluated" if measured else "refused_no_pick_opportunity",
+            "low_pick_refusal_reason": None if measured else (
+                "no measured pick event (all-in prompting?); offered-with-zero-picks "
+                "is not evidence of low value"
+            ),
+            "advisory_only": True,
+            "no_live_mutation": True,
+        }
+
+    def identify_icsl_prune_candidates(
+        self,
+        *,
+        min_offered: int = 5,
+        max_pick_rate: float = 0.10,
+        min_picked: int = 3,
+        max_mean_reward: float = 0.30,
+        include_deprecated: bool = False,
+        pick_opportunity_measured: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read-only advisory candidate list (see ``identify_icsl_prune_advisory``).
+
+        Low-pick candidates are omitted when no pick opportunity was measured;
+        use the advisory method to see the structured refusal status.
+        """
+        return self.identify_icsl_prune_advisory(
+            min_offered=min_offered, max_pick_rate=max_pick_rate,
+            min_picked=min_picked, max_mean_reward=max_mean_reward,
+            include_deprecated=include_deprecated,
+            pick_opportunity_measured=pick_opportunity_measured,
+        )["candidates"]
 
     # ── Provenance, Snapshots & Transitive Rollback ───────────────────────
 
@@ -1318,6 +1358,11 @@ def replay_icsl_prune_ab(
     Computes cumulative counters, the pruned-set candidates, and the mean
     reward over records not depending on (offered/picked) any pruned skill.
     Never touches any SkillBank.
+
+    CAVEAT: this is DESCRIPTIVE cohort filtering, not causal eviction
+    evidence. Dropping records that touched pruned skills selects a cohort
+    by an outcome-correlated criterion (selection bias; no matched
+    full-denominator later window). Do not use it to justify live eviction.
     """
     recs = [r for r in records]
     offered: Dict[str, int] = {}
@@ -1365,4 +1410,10 @@ def replay_icsl_prune_ab(
         "counterfactual_mean_reward": cf_mean,
         "delta_mean_reward": (cf_mean - base_mean) if base_mean is not None and cf_mean is not None else None,
         "no_live_mutation": True,
+        "analysis_type": "descriptive_cohort_filter",
+        "causal_evidence": False,
+        "selection_bias_caveat": (
+            "selection bias: cohort filtered by skill exposure; not matched/full-denominator; "
+            "not causal evidence for eviction"
+        ),
     }

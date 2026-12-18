@@ -1,0 +1,68 @@
+{
+  "schema": "worker_message_evidence_audit.v1",
+  "causal_cmr_estimated": false,
+  "training_performed": false,
+  "rl_performed": false,
+  "limitations": [
+    "Lexical exact-phrase support is not truth or entailment verification.",
+    "Claims and downstream quality must be explicitly annotated.",
+    "Equal budgets group exact counts and identical tokenizer provenance; no causal comparison is implied.",
+    "Fixture whitespace counts are proxies, not model tokens."
+  ],
+  "saved_trace_scan": {
+    "files_scanned": 3163,
+    "records_scanned": 16434,
+    "invalid_json": 0,
+    "invalid_audit_records": 0,
+    "read_errors": [],
+    "eligible_records": 0
+  },
+  "observed_traces": [],
+  "observed_equal_budget_summary": [],
+  "fixture_traces": [
+    {
+      "task_id": "fixture-1",
+      "message": "Tests passed",
+      "claims": [
+        "Tests passed"
+      ],
+      "claim_supported": [
+        true
+      ],
+      "sourced_facts": 1,
+      "unsupported_final_guesses": 0,
+      "message_tokens": 2,
+      "tokenizer": "fixture whitespace words (proxy)",
+      "downstream_quality": "correct"
+    },
+    {
+      "task_id": "fixture-2",
+      "message": "Tests failed",
+      "claims": [
+        "Tests failed"
+      ],
+      "claim_supported": [
+        false
+      ],
+      "sourced_facts": 0,
+      "unsupported_final_guesses": 1,
+      "message_tokens": 2,
+      "tokenizer": "fixture whitespace words (proxy)",
+      "downstream_quality": "incorrect"
+    }
+  ],
+  "fixture_equal_budget_summary": [
+    {
+      "tokenizer": "fixture whitespace words (proxy)",
+      "message_tokens": 2,
+      "trace_count": 2,
+      "sourced_facts": 1,
+      "unsupported_final_guesses": 1,
+      "downstream_quality": {
+        "correct": 1,
+        "incorrect": 1,
+        "unknown": 0
+      }
+    }
+  ]
+}

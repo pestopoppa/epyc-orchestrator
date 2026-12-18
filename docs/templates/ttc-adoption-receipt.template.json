@@ -1,0 +1,23 @@
+{
+  "schema_version": "ttc-adoption-receipt.v1",
+  "refinement": {
+    "n_tasks": 400,
+    "baseline_pass_rate": 0.5,
+    "ttc_pass_rate": 0.6,
+    "delta_pp": 10.0,
+    "ci_95": [5.0, 15.0],
+    "compute_budget_ratio": 2.0
+  },
+  "composition": {
+    "n_tasks": 400,
+    "baseline_pass_rate": 0.4,
+    "ttc_pass_rate": 0.45,
+    "delta_pp": 5.0,
+    "ci_95": [1.0, 9.0],
+    "compute_budget_ratio": 2.0
+  },
+  "delta_threshold_pp": 5.0,
+  "claim": "composition_generalization",
+  "existing_ttc_gate_passed": false,
+  "adoption_gate_passed": false
+}
