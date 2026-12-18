@@ -86,6 +86,8 @@ def _delegation_diagnostics(
         "avg_prompt_ms": avg_prompt_ms,
         "avg_gen_ms": avg_gen_ms,
     }
+    if "python_executions" in delegation_stats:
+        diag["python_executions"] = int(delegation_stats["python_executions"] or 0)
     dcp_seed = delegation_stats.get("dcp_seed")
     dcp_seed = dcp_seed if isinstance(dcp_seed, dict) else {}
     diag["dcp_seed_status"] = str(

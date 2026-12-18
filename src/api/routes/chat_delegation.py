@@ -183,8 +183,12 @@ def _run_architect_decision(
     tool_context: dict | None = None,
     *,
     synthesis: bool = False,
+    telemetry: dict | None = None,
 ) -> tuple:
     """Run architect's mini-REPL decision loop (Phase A).
+
+    ``telemetry`` (optional out-param) receives ``python_executions``: the
+    number of inline ``arch_repl.execute`` calls (distinct from tools_used).
 
     Returns:
         (arch_response, computation_turns, tool_invocations, failure_reason)
@@ -208,6 +212,10 @@ def _run_architect_decision(
     raw = ""
 
     max_turns = 1 if synthesis and architect_role in DS41F_ROLES else 4
+    python_executions = 0
+    _decision_started = time.perf_counter()
+    if telemetry is not None:
+        telemetry["python_executions"] = 0
     for _aturn in range(max_turns):
         if _aturn == 0:
             full_prompt = prompt_text
@@ -346,6 +354,18 @@ def _run_architect_decision(
         # llm_call may return "[ERROR: ...]" strings instead of raising.
         # Treat these as Phase-A failures so break_reason is populated.
         if stripped.startswith("[ERROR:"):
+            _reason = _classify_failure_reason(RuntimeError(stripped))
+            _detail = _failure_detail(stripped, in_band=True)
+            log.warning(
+                "Architect in-band error: role=%s phase=A turn=%d elapsed_s=%.1f "
+                "break_reason=%s detail=%s raw=%s",
+                architect_role,
+                _aturn + 1,
+                time.perf_counter() - _decision_started,
+                _reason,
+                _detail,
+                stripped[:300].replace("\n", "\\n"),
+            )
             return (
                 None,
                 _aturn + 1,
@@ -429,6 +449,9 @@ def _run_architect_decision(
             )
             arch_response = raw
             break
+        python_executions += 1
+        if telemetry is not None:
+            telemetry["python_executions"] = python_executions
         result = arch_repl.execute(code)
         if result.is_final:
             arch_response = result.final_answer or ""
@@ -1735,6 +1758,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 ),
             )
 
+        _phase_a_tele: dict = {}
         decision_result = _run_architect_decision(
             prompt_text,
             question,
@@ -1743,7 +1767,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             tool_registry,
             tool_context=tool_context,
             synthesis=loop > 0,
+            telemetry=_phase_a_tele,
         )
+        if _phase_a_tele:
+            stats["python_executions"] = int(stats.get("python_executions", 0)) + int(
+                _phase_a_tele.get("python_executions", 0)
+            )
         phase_a_failure_detail = "ArchitectError; unknown"
         if len(decision_result) == 3:
             # Backward-compatible path for tests/patches that still mock the legacy tuple.

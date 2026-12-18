@@ -13,6 +13,8 @@ def _req(prompt, context=None):
     r.prompt, r.context, r.real_mode = prompt, context, True
     r.task_root = None
     r.context_bundle = None
+    r.force_role = None
+    r.allow_delegation = None
     return r
 
 

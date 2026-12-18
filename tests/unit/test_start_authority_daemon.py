@@ -296,3 +296,128 @@ def test_preflight_exits_zero_only_for_pid_age_verified_landed(
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "no_action"
     assert payload["pid_age_verified_landed"] is True
+
+
+# ---- Wave BK-1: --replace (all os.kill mocked; tmp proc_root) ----
+import fcntl  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+SUP = ["/v/bin/python3", "scripts/autopilot/autopilot_supervisor.py", "--", "x"]
+AP = ["/v/bin/python3", "/r/scripts/autopilot/autopilot.py", "start", "--max-trials", "6"]
+
+
+def _proc(root: Path, pid: int, argv: list[str], ppid: int = 1) -> None:
+    d = root / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "cmdline").write_bytes(b"\x00".join(a.encode() for a in argv) + b"\x00")
+    (d / "stat").write_text(f"{pid} (py) with) S {ppid} 0 0\n")
+
+
+def test_find_classification(tmp_path: Path) -> None:
+    _proc(tmp_path, 100, SUP)
+    _proc(tmp_path, 101, AP)
+    _proc(tmp_path, 102, ["/v/python3", "scripts/autopilot/autopilot.py", "status"])
+    _proc(tmp_path, 103, ["bash", "-c", "python scripts/autopilot/autopilot.py start"])
+    _proc(tmp_path, 104, ["vim", "scripts/autopilot/autopilot_supervisor.py"])
+    assert launcher.find_live_autopilot_pids(tmp_path) == {
+        "supervisor": [100],
+        "autopilot": [101],
+    }
+
+
+def test_find_excludes_self_and_ancestors(tmp_path: Path) -> None:
+    me = os.getpid()
+    _proc(tmp_path, me, AP, ppid=200)
+    _proc(tmp_path, 200, SUP, ppid=1)
+    _proc(tmp_path, 300, AP)
+    assert launcher.find_live_autopilot_pids(tmp_path) == {
+        "supervisor": [],
+        "autopilot": [300],
+    }
+
+
+def test_supervisor_first_sigterm(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(launcher.os, "kill", lambda p, s: calls.append((p, s)))
+    # proc entries absent => both treated as gone
+    ok, rem, held = launcher.stop_and_wait_autopilot(
+        {"supervisor": [100], "autopilot": [101]},
+        lock_path=tmp_path / "lock", timeout_s=1, poll_interval_s=0.01, proc_root=tmp_path,
+    )
+    assert (ok, rem, held) == (True, [], False)
+    assert calls == [(100, signal.SIGTERM)]
+
+
+def test_standalone_autopilot_sigterm(tmp_path: Path, monkeypatch) -> None:
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(launcher.os, "kill", lambda p, s: calls.append((p, s)))
+    ok, *_ = launcher.stop_and_wait_autopilot(
+        {"supervisor": [], "autopilot": [101]},
+        lock_path=tmp_path / "lock", timeout_s=1, poll_interval_s=0.01, proc_root=tmp_path,
+    )
+    assert ok and calls == [(101, signal.SIGTERM)]
+
+
+def test_pid_reuse_counts_as_gone(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher.os, "kill", lambda p, s: None)
+    _proc(tmp_path, 100, ["/usr/bin/python3", "unrelated.py"])
+    ok, rem, _ = launcher.stop_and_wait_autopilot(
+        {"supervisor": [100], "autopilot": []},
+        lock_path=tmp_path / "lock", timeout_s=1, poll_interval_s=0.01, proc_root=tmp_path,
+    )
+    assert ok and rem == []
+
+
+def test_lock_held_blocks_until_released(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher.os, "kill", lambda p, s: None)
+    lock = tmp_path / "lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    threading.Timer(0.3, lambda: (fcntl.flock(fd, fcntl.LOCK_UN), os.close(fd))).start()
+    t0 = time.monotonic()
+    ok, rem, held = launcher.stop_and_wait_autopilot(
+        {"supervisor": [100], "autopilot": []},
+        lock_path=lock, timeout_s=5, poll_interval_s=0.05, proc_root=tmp_path,
+    )
+    assert ok and not held and time.monotonic() - t0 >= 0.25
+
+
+def test_timeout_returns_false(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launcher.os, "kill", lambda p, s: None)
+    _proc(tmp_path, 100, SUP)
+    ok, rem, held = launcher.stop_and_wait_autopilot(
+        {"supervisor": [100], "autopilot": []},
+        lock_path=tmp_path / "lock", timeout_s=0.1, poll_interval_s=0.02, proc_root=tmp_path,
+    )
+    assert not ok and rem == [100] and not held
+
+
+def _main_env(monkeypatch, tmp_path, found, stop):
+    monkeypatch.setattr(launcher, "find_live_autopilot_pids", lambda *a, **k: found)
+    monkeypatch.setattr(launcher, "stop_and_wait_autopilot", stop)
+    monkeypatch.setattr(launcher, "live_autopilot_processes", lambda: [])
+    monkeypatch.setattr(launcher, "authority_env", lambda **k: {})
+
+    def no_popen(*a, **k):
+        raise AssertionError("must not launch")
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", no_popen)
+
+
+def test_main_replace_timeout_exit_76(tmp_path: Path, monkeypatch) -> None:
+    _main_env(monkeypatch, tmp_path, {"supervisor": [9], "autopilot": []},
+              lambda *a, **k: (False, [9], True))
+    rc = launcher.main(["--replace", "--log-dir", str(tmp_path)])
+    assert rc == 76
+
+
+def test_main_dry_run_replace_never_kills(tmp_path: Path, monkeypatch) -> None:
+    def boom(*a, **k):
+        raise AssertionError("no signal/stop on dry-run")
+
+    _main_env(monkeypatch, tmp_path, {"supervisor": [9], "autopilot": []}, boom)
+    monkeypatch.setattr(launcher.os, "kill", boom)
+    assert launcher.main(["--replace", "--dry-run", "--log-dir", str(tmp_path)]) == 0

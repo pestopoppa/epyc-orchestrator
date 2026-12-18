@@ -10,13 +10,16 @@ sentinels from the live process.
 from __future__ import annotations
 
 import argparse
+import fcntl
 from datetime import datetime, timezone
 import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import time
 from typing import Any
 
 from planner_roster import (
@@ -30,6 +33,10 @@ DEFAULT_LOG_DIR = Path("/mnt/raid0/llm/tmp")
 LIVE_PROCESS_PATTERN = "scripts/autopilot/autopilot.py start"
 LIVE_SUPERVISOR_PATTERN = "scripts/autopilot/autopilot_supervisor.py"
 RUNNING_REFUSAL_EXIT = 75
+REPLACE_TIMEOUT_EXIT = 76
+LOCK_PATH = ORCH_ROOT / "orchestration" / ".autopilot.lock"
+_SUPERVISOR_SCRIPT = "scripts/autopilot/autopilot_supervisor.py"
+_AUTOPILOT_SCRIPT = "scripts/autopilot/autopilot.py"
 REPO_READINESS_PICKUP_ENV = "AUTOPILOT_REPO_READINESS_PICKUP"
 REPO_READINESS_DIR_ENV = "AUTOPILOT_REPO_READINESS_DIR"
 DEFAULT_REPO_READINESS_DIRS = (
@@ -308,6 +315,133 @@ def live_autopilot_processes() -> list[str]:
     return sorted(set(live))
 
 
+def _matches_script(tok: str, script: str) -> bool:
+    return tok == script or tok.endswith("/" + script)
+
+
+def _classify_argv(argv: list[str]) -> str | None:
+    """Return "supervisor", "autopilot" or None for a decoded argv."""
+    if not argv or not os.path.basename(argv[0]).startswith("python"):
+        return None
+    if any(_matches_script(t, _SUPERVISOR_SCRIPT) for t in argv[1:]):
+        return "supervisor"
+    for i in range(1, len(argv)):
+        if _matches_script(argv[i], _AUTOPILOT_SCRIPT) and "start" in argv[i + 1:]:
+            return "autopilot"
+    return None
+
+
+def _read_argv(pid: int, proc_root: Path) -> list[str] | None:
+    """argv of pid, or None when the process is gone."""
+    try:
+        raw = (proc_root / str(pid) / "cmdline").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+
+
+def _self_and_ancestors(proc_root: Path) -> set[int]:
+    seen: set[int] = set()
+    pid = os.getpid()
+    while pid > 0 and pid not in seen:
+        seen.add(pid)
+        try:
+            stat = (proc_root / str(pid) / "stat").read_text(errors="replace")
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+        if pid == 1:
+            seen.add(1)
+            break
+    return seen
+
+
+def find_live_autopilot_pids(proc_root: Path = Path("/proc")) -> dict[str, list[int]]:
+    """Scan proc_root for live supervisor/autopilot python processes (no pgrep)."""
+    excluded = _self_and_ancestors(proc_root)
+    found: dict[str, list[int]] = {"supervisor": [], "autopilot": []}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) in excluded:
+            continue
+        pid = int(entry.name)
+        try:
+            argv = _read_argv(pid, proc_root)
+        except OSError:
+            continue
+        kind = _classify_argv(argv or [])
+        if kind:
+            found[kind].append(pid)
+    for pids in found.values():
+        pids.sort()
+    return found
+
+
+def _lock_held(lock_path: Path) -> bool:
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def stop_and_wait_autopilot(
+    pids: dict[str, list[int]],
+    *,
+    lock_path: Path,
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 2.0,
+    proc_root: Path = Path("/proc"),
+) -> tuple[bool, list[int], bool]:
+    """SIGTERM supervisor(s) (else autopilot) and wait for exit + lock release.
+
+    Returns (ok, remaining_pids, lock_held). Never uses SIGKILL/killpg.
+    """
+    tracked = sorted(set(pids.get("supervisor", [])) | set(pids.get("autopilot", [])))
+    targets = pids.get("supervisor") or pids.get("autopilot") or []
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False, tracked, _lock_held(lock_path)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining: list[int] = []
+        for pid in tracked:
+            try:
+                argv = _read_argv(pid, proc_root)
+            except PermissionError:
+                return False, [pid], _lock_held(lock_path)
+            if argv is None or _classify_argv(argv) is None:
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                return False, [pid], _lock_held(lock_path)
+            remaining.append(pid)
+        held = _lock_held(lock_path)
+        if not remaining and not held:
+            return True, [], False
+        if time.monotonic() >= deadline:
+            return False, remaining, held
+        time.sleep(poll_interval_s)
+
+
 def _timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -357,6 +491,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="Print the command/env payload without starting a process.",
+    )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        default=False,
+        help="SIGTERM verified live supervisor/autopilot PIDs, wait for exit + lock release.",
+    )
+    parser.add_argument(
+        "--replace-timeout-s",
+        type=float,
+        default=600.0,
+        help="Max seconds to wait for --replace drain before exit 76.",
     )
     parser.add_argument(
         "--no-supervisor",
@@ -430,6 +576,24 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     log_path = args.log_dir / f"autopilot_authority_{_timestamp()}.log"
+
+    if args.replace:
+        found = find_live_autopilot_pids()
+        if args.dry_run:
+            print(
+                "--replace --dry-run: would SIGTERM " + json.dumps(found, sort_keys=True),
+                file=sys.stderr,
+            )
+        elif found["supervisor"] or found["autopilot"]:
+            ok, remaining, held = stop_and_wait_autopilot(
+                found, lock_path=LOCK_PATH, timeout_s=args.replace_timeout_s
+            )
+            if not ok:
+                print(
+                    f"--replace timed out: live pids={remaining} lock_held={held}",
+                    file=sys.stderr,
+                )
+                return REPLACE_TIMEOUT_EXIT
 
     live = live_autopilot_processes()
     if live and not args.allow_existing and not args.dry_run:

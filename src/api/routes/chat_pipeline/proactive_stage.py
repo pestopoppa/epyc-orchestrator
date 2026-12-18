@@ -352,6 +352,11 @@ async def _execute_proactive(
     """
     if not (features().parallel_execution and request.real_mode):
         return None
+    _force_role = getattr(request, "force_role", None)
+    if getattr(request, "allow_delegation", None) is False or (
+        _force_role and _force_role != "proactive_delegation"
+    ):
+        return None
     # INF-78 (OAB-1/OAB-7/OAB-8): a task_root-scoped request is ONE agentic call in a given
     # worktree (the AutoKernel planner/author/critic), and a context_bundle request asked
     # for the REPL loop over ITS bundle. This stage runs before mode selection, ignores

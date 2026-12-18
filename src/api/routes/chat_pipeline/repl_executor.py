@@ -727,6 +727,9 @@ async def _run_graph_with_schema_validation(
     except Exception:
         pass
 
+    if getattr(request, "force_role", None) and getattr(request, "allow_delegation", None) is False:
+        graph_config.max_escalations = 0
+
     from src.features import features as _get_features
     from src.graph.helpers import (
         _format_validation_failure_message,
