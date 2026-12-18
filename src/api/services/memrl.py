@@ -327,6 +327,23 @@ def _get_score_pool() -> ThreadPoolExecutor:
     return _score_pool
 
 
+def _eval_freeze_episodic(task_id: str) -> bool:
+    """Wave BO-3: EvalTower requests (knowledge fence installed) must not mutate episodic.db.
+
+    Excludes the task from the idle backlog sweep too. No-op in production / seed_batch.
+    """
+    if os.environ.get("ORCHESTRATOR_EVAL_FREEZE_EPISODIC", "1") != "1":
+        return False
+    from src.repl_environment import knowledge_fence
+
+    if knowledge_fence.current() is None:
+        return False
+    from src.runtime import quiescence
+
+    quiescence.exclude_task(task_id)
+    return True
+
+
 def score_completed_task(
     state: "AppState",
     task_id: str,
@@ -359,7 +376,7 @@ def score_completed_task(
     # is excluded from the idle backlog so it is not scored later either. No-op otherwise.
     from src.runtime import quiescence
 
-    if quiescence.suppress_scoring(task_id):
+    if _eval_freeze_episodic(task_id) or quiescence.suppress_scoring(task_id):
         return
     _get_score_pool().submit(_do_score, state, task_id)
 
@@ -416,7 +433,7 @@ def score_completed_task_with_mode(
         return
     from src.runtime import quiescence
 
-    if quiescence.suppress_scoring(task_id):
+    if _eval_freeze_episodic(task_id) or quiescence.suppress_scoring(task_id):
         return
     _get_score_pool().submit(_do_score, state, task_id, mode)
 

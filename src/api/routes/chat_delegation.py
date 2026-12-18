@@ -1577,6 +1577,13 @@ def _delegation_deadline_context(primitives: "LLMPrimitives", deadline_s: float)
     )
 
 
+def _delegation_cache_bypassed() -> bool:
+    """True for any EvalTower request (armed or unarmed fence); None = production."""
+    from src.repl_environment import knowledge_fence
+
+    return knowledge_fence.current() is not None
+
+
 def _architect_delegated_answer(
     question: str,
     context: str,
@@ -2014,12 +2021,19 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         _cache_key = _deleg_cache.make_key(brief, delegate_to)
         phase_tool_timings: list[dict] = []
         specialist_repl_errors: list[dict] = []
-        stats["delegation_cache_lookups"] = int(stats.get("delegation_cache_lookups", 0) or 0) + 1
-        # Legacy cache entries contain only the loop-compressed text. They
-        # cannot safely stand in for the original user-facing report.
-        _cached = _deleg_cache.get(_cache_key, require_full_report=True)
-        if _cached is not None and not getattr(_cached, "full_report", None):
-            _cached = None
+        _cache_bypassed = _delegation_cache_bypassed()
+        _cached = None
+        if _cache_bypassed:
+            stats["delegation_cache_bypassed"] = True
+        else:
+            stats["delegation_cache_lookups"] = (
+                int(stats.get("delegation_cache_lookups", 0) or 0) + 1
+            )
+            # Legacy cache entries contain only the loop-compressed text. They
+            # cannot safely stand in for the original user-facing report.
+            _cached = _deleg_cache.get(_cache_key, require_full_report=True)
+            if _cached is not None and not getattr(_cached, "full_report", None):
+                _cached = None
         if _cached is not None:
             report = _cached.report
             report_for_loop = report
@@ -2039,7 +2053,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 _cached.age_seconds,
             )
         else:
-            stats["delegation_cache_misses"] = int(stats.get("delegation_cache_misses", 0) or 0) + 1
+            if not _cache_bypassed:
+                stats["delegation_cache_misses"] = (
+                    int(stats.get("delegation_cache_misses", 0) or 0) + 1
+                )
             specialist_deadline_s = min(
                 delegation_deadline_s, time.perf_counter() + specialist_budget_s
             )
@@ -2082,7 +2099,11 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
 
             # Store in cache for future reuse (skip failed/error reports)
             cache_report = final_report
-            if cache_report and not cache_report.startswith(("[ERROR", "[Delegation failed")):
+            if (
+                not _cache_bypassed
+                and cache_report
+                and not cache_report.startswith(("[ERROR", "[Delegation failed"))
+            ):
                 delegate_tokens_for_cache = primitives.total_tokens_generated - tokens_before
                 _deleg_cache.put(
                     _cache_key,

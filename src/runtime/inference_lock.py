@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Callable
 
@@ -236,6 +237,59 @@ def _erase_port_slots(port: int) -> None:
                     _SLOT_ERASE_CAPABILITY[port] = None
     except Exception as e:
         log.debug("Slot erase failed on port %d: %s", port, e)
+
+
+def flush_idle_slots(ports: Iterable[int], *, timeout_s: float = 2.0) -> dict[int, int]:
+    """Best-effort erase of idle slots between evaluation trials."""
+    try:
+        import httpx
+    except ImportError:
+        return {}
+
+    counts: dict[int, int] = {}
+    for port in dict.fromkeys(ports):
+        counts[port] = 0
+        if _SLOT_ERASE_CAPABILITY.get(port) is False:
+            continue
+        try:
+            response = httpx.get(f"http://127.0.0.1:{port}/slots", timeout=timeout_s)
+            if response.status_code != 200:
+                continue
+            slots = response.json()
+            if not isinstance(slots, list):
+                continue
+            for slot in slots:
+                if slot.get("is_processing"):
+                    continue
+                slot_id = slot.get("id", 0)
+                cap = _SLOT_ERASE_CAPABILITY.get(port)
+                strategies = (cap,) if isinstance(cap, str) else (
+                    "POST_QUERY", "GET_QUERY", "POST_JSON"
+                )
+                unsupported = 0
+                for strategy in strategies:
+                    url = f"http://127.0.0.1:{port}/slots/{slot_id}"
+                    if strategy == "POST_QUERY":
+                        result = httpx.post(f"{url}?action=erase", timeout=timeout_s)
+                    elif strategy == "GET_QUERY":
+                        result = httpx.get(f"{url}?action=erase", timeout=timeout_s)
+                    elif strategy == "POST_JSON":
+                        result = httpx.post(url, json={"action": "erase"}, timeout=timeout_s)
+                    else:
+                        continue
+                    if result.status_code == 200:
+                        _SLOT_ERASE_CAPABILITY[port] = strategy
+                        counts[port] += 1
+                        break
+                    if result.status_code in {404, 405, 501}:
+                        unsupported += 1
+                if unsupported == 3:
+                    _SLOT_ERASE_CAPABILITY[port] = False
+                    break
+        except Exception as exc:
+            log.debug("Idle slot flush failed on port %d: %s", port, exc)
+            counts[port] = 0
+    return counts
 
 
 def _lock_holder_ports(lock_file: Path) -> list[int]:

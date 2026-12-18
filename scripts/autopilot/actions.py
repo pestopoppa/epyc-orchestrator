@@ -3062,6 +3062,33 @@ def _recent_eval_qids(
     return qids
 
 
+def _flush_eval_kv_slots() -> None:
+    """Flush configured model servers before a new evaluation trial."""
+    from urllib.parse import urlparse
+
+    try:
+        from src.config import get_config
+
+        urls = get_config().server_urls
+        ports = set()
+        for role in ("frontdoor", "coder_escalation", "architect_general", "architect_critic"):
+            for url in getattr(urls, role).removeprefix("full:").split(","):
+                port = urlparse(url.strip()).port
+                if port is None:
+                    raise ValueError(f"Missing port in {url!r}")
+                ports.add(port)
+    except Exception:
+        ports = {8070, 8083, 8074}
+    try:
+        from src.runtime.inference_lock import flush_idle_slots
+
+        counts = flush_idle_slots(ports)
+        if sum(counts.values()) > 0:
+            log.info("Flushed idle KV slots before deep_eval: %s", counts)
+    except Exception as exc:
+        log.debug("Idle slot flush before deep_eval failed: %s", exc)
+
+
 def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
     tier = action.get("tier", 2)
     multitier_marker = ctx.state.pop("_multitier_candidate_validation", None)
@@ -3164,6 +3191,12 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
         _base_out = action.pop("_baseline_outcomes", None)
     if _base_out and int(eval_kwargs.get("tier") or 0) == 2:
         eval_kwargs["baseline_outcomes"] = _base_out
+    if (
+        int(eval_kwargs.get("tier") or 0) >= 1
+        and os.environ.get("AUTOPILOT_FLUSH_KV_BEFORE_TRIAL", "1") == "1"
+        and (not os.environ.get("PYTEST_CURRENT_TEST") or "AUTOPILOT_FLUSH_KV_BEFORE_TRIAL" in os.environ)
+    ):
+        _flush_eval_kv_slots()
     eval_result = ctx.tower.evaluate(**eval_kwargs)
     if replay_detail is not None:
         eval_result.details.setdefault("seq_promotion_candidate_replay", replay_detail)
