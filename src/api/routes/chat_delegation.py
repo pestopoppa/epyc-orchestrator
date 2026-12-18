@@ -163,10 +163,37 @@ def _failure_detail(error: object, *, in_band: bool = False) -> str:
         category = "admission_queue_timeout"
     elif "timeout" in message or "timed out" in message or "deadline" in message:
         category = "timeout"
+    elif ("admission" in message or "queue" in message or "region" in message) and (
+        "full" in message or "denied" in message
+    ):
+        category = "admission_queue_full"
     else:
         category = "in_band_error" if in_band else "exception"
     kind = "InBandError" if in_band else type(error).__name__
     return f"{kind}; {category}"[:160]
+
+
+_INTENT_PREAMBLE_RE = re.compile(
+    r"^(?:i\s+will|i['’]ll|let\s+me|let['’]s|first,?\s+(?:i\s+will|i['’]ll|let\s+me|let['’]s)"
+    r"|next,?\s+(?:i\s+will|i['’]ll|let\s+me)"
+    r"|to\s+solve\s+this,?\s+(?:i\s+will|i['’]ll|let\s+me))\b",
+    re.IGNORECASE,
+)
+_ANSWER_IS_RE = re.compile(r"\b(?:answer|result|value|option|choice)\s+is\b", re.IGNORECASE)
+
+
+def _is_intent_only_preamble(text: str) -> bool:
+    """True for a single short line that states intent but computes/decides nothing."""
+    t = (text or "").strip()
+    if not t or len(t) > 220 or "\n" in t:
+        return False
+    if any(tok in t for tok in ("<answer>", "<delegate", "\\boxed", "####", "=", ":")):
+        return False
+    if not _INTENT_PREAMBLE_RE.match(t) or _ANSWER_IS_RE.search(t):
+        return False
+    if re.search(r"(?:\d|(?<![A-Za-z])[A-Z])[.!]?$", t):
+        return False
+    return True
 
 
 def _delegation_error(reason: str, detail: str, elapsed_s: float) -> str:
@@ -213,6 +240,7 @@ def _run_architect_decision(
 
     max_turns = 1 if synthesis and architect_role in DS41F_ROLES else 4
     python_executions = 0
+    _preamble_nudged = False
     _decision_started = time.perf_counter()
     if telemetry is not None:
         telemetry["python_executions"] = 0
@@ -420,6 +448,20 @@ def _run_architect_decision(
             if prose:
                 arch_response = f"D|{prose}"
                 log.info("Architect turn 0: no TOON, prose rescue -> D|%s", prose[:50])
+            elif (
+                not (stripped and re.match(r"^[DI]\|", stripped))
+                and not synthesis
+                and _aturn + 1 < max_turns
+                and not _preamble_nudged
+                and _is_intent_only_preamble(stripped)
+            ):
+                _preamble_nudged = True
+                arch_last_output = (
+                    "You stated an intent without computing or deciding. Either emit an "
+                    "executable fenced ```python block now, or provide your final answer directly."
+                )
+                log.info("Architect turn 0: bare intent-only preamble, nudging once")
+                continue
             else:
                 # Avoid double-wrapping: if stripped already starts with
                 # D| or I| (but _extract_toon_decision couldn't parse it,

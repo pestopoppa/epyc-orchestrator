@@ -18,6 +18,7 @@ import ast
 import functools
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -1733,6 +1734,33 @@ def _corvus_prompt_kwargs(state: Any, deps: Any) -> dict:
         return {}
 
 
+def _latest_silent_tool_preview(deps: Any, tool_baseline: int, max_chars: int = 1500) -> str | None:
+    """Return the latest nonempty tool result recorded during this turn."""
+    from collections.abc import Sequence
+
+    invocations = getattr(getattr(deps, "repl", None), "_invoked_tools", None)
+    if not isinstance(invocations, Sequence) or isinstance(invocations, (str, bytes)):
+        return None
+    for invocation in reversed(invocations[tool_baseline:]):
+        result = getattr(invocation, "result", None)
+        if result is None:
+            continue
+        try:
+            preview = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
+        except (TypeError, ValueError):
+            preview = str(result)
+        try:
+            from src.security.tool_output_envelope import strip_tool_output_envelope
+
+            preview = strip_tool_output_envelope(preview)
+        except Exception:
+            pass
+        preview = _ct_neutralise(preview.strip())
+        if preview:
+            return preview[:max_chars] + "\n... [truncated]" if len(preview) > max_chars else preview
+    return None
+
+
 async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bool, dict]:
     """Execute one LLM → REPL turn.
 
@@ -2826,6 +2854,8 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
                 "Call print(...) to inspect the returned data before calling FINAL(...) "
                 "with the answer."
             )
+            if preview := _latest_silent_tool_preview(deps, _tool_baseline):
+                nudge += f"\n\nLatest returned tool output (preview):\n{preview}"
         else:
             nudge = (
                 "Your code ran but produced no output and did not call FINAL(). "

@@ -762,6 +762,17 @@ def _request_trace_keys(owner: Any) -> dict[str, Any]:
     return dict(keys) if isinstance(keys, dict) else {}
 
 
+def _model_fallback_grace_s() -> float:
+    """Grace budget (s) for model-fallback after the deadline expires."""
+    try:
+        val = float(os.environ.get("ORCHESTRATOR_MODEL_FALLBACK_GRACE_S", "45.0"))
+    except ValueError:
+        return 45.0
+    if not math.isfinite(val):
+        return 45.0
+    return min(max(val, 0.0), 120.0)
+
+
 class InferenceMixin:
     """Mixin for real inference methods."""
 
@@ -1231,6 +1242,15 @@ class InferenceMixin:
                 reason = self.health_tracker.classify_failure(primary_error)
 
             log = logging.getLogger(__name__)
+            cancel_check = (
+                self.get_request_cancel_check()
+                if hasattr(self, "get_request_cancel_check")
+                else None
+            )
+            if cancel_check is not None and cancel_check():
+                raise
+            grace_s = _model_fallback_grace_s()
+            deadline_ctx = getattr(self, "_request_deadline_s_ctx", None)
             for fallback_role in fallback_roles:
                 fb_role_str = str(fallback_role)
                 log.warning(
@@ -1239,18 +1259,37 @@ class InferenceMixin:
                     fb_role_str,
                     reason,
                 )
+                orig_deadline = (
+                    self.get_request_deadline_s()
+                    if hasattr(self, "get_request_deadline_s")
+                    else None
+                )
+                token = None
+                if (
+                    grace_s > 0
+                    and deadline_ctx is not None
+                    and orig_deadline is not None
+                    and orig_deadline - time.perf_counter() < grace_s
+                ):
+                    token = deadline_ctx.set(time.perf_counter() + grace_s)
                 try:
-                    result = _call_on(fb_role_str)
-                    break
-                except RuntimeError:
+                    fb_result = _call_on(fb_role_str)
+                except (RuntimeError, AdmissionDenied):
                     if streamed_chunks:
                         # Never splice a later fallback answer after this
                         # fallback has exposed any part of its own response.
                         raise
                     continue
+                finally:
+                    if token is not None:
+                        deadline_ctx.reset(token)
+                if isinstance(fb_result, str) and fb_result.startswith("[ERROR:"):
+                    continue
+                result = fb_result
+                break
             else:
                 # All fallbacks failed
-                raise
+                raise primary_error
 
         # Store in content cache on success
         if result is not None and cache_key is not None and cache is not None:
@@ -2191,6 +2230,14 @@ class InferenceMixin:
                 deadline_s=deadline_s,
                 cancel_check=cancel_check,
             ):
+                if deadline_s is not None and time.perf_counter() >= deadline_s:
+                    raise AdmissionDenied(
+                        f"[ERROR: admission] Deadline expired before acquiring {backend_url}"
+                    )
+                if cancel_check is not None and cancel_check():
+                    raise AdmissionDenied(
+                        f"[ERROR: admission] Request cancelled before acquiring {backend_url}"
+                    )
                 raise AdmissionDenied(f"[ERROR: admission] Backend queue full for {backend_url}")
 
         if backend_url and "," not in (self.server_urls.get(role, "") or ""):
