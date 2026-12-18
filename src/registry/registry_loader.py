@@ -211,6 +211,7 @@ class RoleConfig:
     generation_defaults: GenerationDefaults | None = None
     system_prompt_suffix: str | None = None
     backend_config: BackendConfig = field(default_factory=BackendConfig)
+    cache_prompt: bool | None = None
 
 
 @dataclass
@@ -539,6 +540,7 @@ class RegistryLoader:
             generation_defaults=gen_defaults,
             system_prompt_suffix=data.get("system_prompt_suffix"),
             backend_config=backend_config,
+            cache_prompt=val if isinstance((val := data.get("cache_prompt")), bool) else None,
         )
 
     def _validate_model_path(self, role: RoleConfig) -> None:

@@ -227,13 +227,16 @@ def _apply_pinned_slot(payload: dict[str, Any], request: Any) -> None:
         payload["id_slot"] = slot
 
 
-def _cache_prompt(request: Any) -> bool:
+def _cache_prompt(request: Any, role_config: Any = None) -> bool:
     """The request's ``cache_prompt`` override, else True (llama-server's own default).
 
     UFH14-B4: the /completion lane always sent this; the chat lanes omitted it, so a
     caller's ``cache_prompt=False`` was silently ignored there and a server launched
     with ``--no-cache-prompt`` would have disabled reuse for every chat-lane call.
     """
+    if role_config is not None and getattr(role_config, "cache_prompt", None) is False:
+        # Wave BP: fail-closed for backends with broken KV-cache restore.
+        return False
     value = getattr(request, "cache_prompt", None)
     return bool(value) if value is not None else True
 
@@ -962,7 +965,7 @@ class LlamaServerBackend(ModelBackend):
             apply_sampling=self._apply_deterministic_sampling,
             apply_schema=self._apply_schema_constraint,
             chat_payload_fn=_chat_payload,
-            cache_prompt_fn=_cache_prompt,
+            cache_prompt_fn=lambda req: _cache_prompt(req, role_config),
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
@@ -1620,7 +1623,7 @@ class LlamaServerBackend(ModelBackend):
         payload: dict[str, Any] = {
             "prompt": request.prompt or "",
             "n_predict": request.n_tokens,
-            "cache_prompt": _cache_prompt(request),
+            "cache_prompt": _cache_prompt(request, role_config),
         }
 
         # Deterministic sampling (temperature honors generation_defaults; pinned
@@ -1704,7 +1707,7 @@ class LlamaServerBackend(ModelBackend):
             apply_sampling=self._apply_deterministic_sampling,
             apply_schema=self._apply_schema_constraint,
             chat_payload_fn=_chat_payload,
-            cache_prompt_fn=_cache_prompt,
+            cache_prompt_fn=lambda req: _cache_prompt(req, role_config),
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )

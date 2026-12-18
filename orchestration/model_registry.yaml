@@ -7859,8 +7859,8 @@ server_mode:
     url: http://localhost:8074
     port: 8074
     slots: 1
-    cache_ram: 32768
-    ctx_checkpoints: 32
+    cache_ram: 0  # Wave BP: DS41F cache-restore corruption (T1681..T1703)
+    ctx_checkpoints: 0
     kv_unified: false
     kv_quant:
       k: q8_0
@@ -8285,6 +8285,7 @@ roles:
       '
   architect_general:
     tier: A
+    cache_prompt: false  # Wave BP: DS41F cache-restore corruption (T1681..T1703)
     description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
     agent_file_compression_operating_point: aggressive
     kv_quant:
