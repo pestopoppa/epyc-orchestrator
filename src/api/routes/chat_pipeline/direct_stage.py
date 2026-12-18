@@ -89,8 +89,16 @@ _MULTI_Q_HINT = (
 )
 _CONCISE_HINT = (
     "Output ONLY the exact requested value or choice letter on the final line, "
-    "with no markdown bolding or prose wrapper."
+    "copying any identifier verbatim (do not drop prefixes or wrap in a markdown table, "
+    "bolding, or prose)."
 )
+
+
+def _closed_book_effort() -> int:
+    try:
+        return int(os.environ.get("ORCHESTRATOR_DS41F_CLOSED_BOOK_EFFORT", "15"))
+    except (TypeError, ValueError):
+        return 15
 
 
 def _concise_lookup_hint(prompt: str) -> str:
@@ -299,14 +307,21 @@ def _execute_direct_with_budget(
     def direct_call(n_tokens: int) -> str:
         nonlocal direct_called
         direct_called = True
-        controls = (
-            thinking_controls_scope(
-                enable_thinking=True,
-                reasoning_effort=15 if _closed_book_fast else ds41f_reasoning_effort(None),
+        if not is_ds41f:
+            controls = nullcontext()
+        elif _closed_book_fast:
+            _eff = _closed_book_effort()
+            controls = (
+                thinking_controls_scope(enable_thinking=False)
+                if _eff <= 0
+                else thinking_controls_scope(
+                    enable_thinking=True, reasoning_effort=min(100, _eff)
+                )
             )
-            if is_ds41f
-            else nullcontext()
-        )
+        else:
+            controls = thinking_controls_scope(
+                enable_thinking=True, reasoning_effort=ds41f_reasoning_effort(None)
+            )
         with controls:
             output = primitives.llm_call(
                 direct_prompt,

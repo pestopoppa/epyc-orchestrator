@@ -808,7 +808,8 @@ def select_initial_route(
                     from src.registry.stack_priors import live_stack_role_ids
 
                     live_roles = set(live_stack_role_ids())
-                except Exception:
+                except Exception as exc:
+                    log.warning("live_stack_role_ids() failed: %s", exc)
                     live_roles = set()
             if target_role == "coder_escalation" and _should_keep_long_doc_on_frontdoor(
                 request.prompt, request.context or "", live_roles

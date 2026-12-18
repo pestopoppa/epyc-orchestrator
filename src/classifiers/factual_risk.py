@@ -38,7 +38,7 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
         return False
     if re.search(
         r"\b(?:web search|search the web|search online|look up online|read the file|"
-        r"run the|grep|calculate|compute)\b|\bTOOL\(",
+        r"run the|grep|calculate|compute)\b|\b(?:TOOL|CALL)\(",
         prompt,
         re.IGNORECASE,
     ):
@@ -66,7 +66,8 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
         r"|\b(?:explain|describe|compare|contrast|summarize|outline|list\s+\d+|"
         r"give\s+(?:me\s+)?examples|why\s+(?:does|do|is|are|did|would)|"
         r"how\s+(?:does|do|to|can|would|should)|pros\s+and\s+cons|"
-        r"difference\s+between|advantages\s+of)\b",
+        r"difference\s+between|advantages\s+of|plan\s+a|what\s+steps|workflow|"
+        r"verify\s+or\s+refute|design\s+a|draft\s+a|propose\s+a|how\s+would\s+you)\b",
         prompt,
         re.IGNORECASE,
     ):
