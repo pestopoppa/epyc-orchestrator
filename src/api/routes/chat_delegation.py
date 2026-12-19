@@ -1922,7 +1922,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     _is_compute_task = _delegation_compute_task(question)
     total_budget_s = cfg.total_max_seconds * (2.0 if _is_compute_task else 1.0)
     if architect_role in DS41F_ROLES:
-        total_budget_s = max(total_budget_s, PHASE_A_CPU_MIN_SECONDS)
+        total_budget_s = max(
+            total_budget_s,
+            PHASE_A_CPU_MIN_SECONDS + _min_synthesis_remaining_s(architect_role),
+        )
     delegation_deadline_s = orchestration_started + total_budget_s
     request_deadline = primitives.get_request_deadline_s()
     if isinstance(request_deadline, (int, float)):

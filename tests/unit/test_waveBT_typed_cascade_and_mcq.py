@@ -23,13 +23,13 @@ def isolated_flags(monkeypatch):
 
 def test_seed_schema_and_rendering(monkeypatch):
     monkeypatch.setenv("ORCHESTRATOR_ARCHITECT_FRONTDOOR_SEED", "1")
-    data = {"constraints": ["one choice"], "eliminated": ["A"], "strategy": "compare"}
+    data = {"constraints": ["one choice"], "key_facts": ["A"], "strategy": "compare"}
     call = Mock(return_value=json.dumps(data))
     prompt = "Question: Which?\nA) one\nB) two"
     result = cascade.prepend_initial_analysis(call, prompt)
     assert call.call_args.kwargs["json_schema"] == cascade.SEED_SCHEMA
     assert call.call_args.kwargs["enable_thinking"] is False
-    assert "Constraints: one choice\nEliminated: A\nStrategy: compare" in result
+    assert "Constraints: one choice\nKey facts: A\nStrategy: compare" in result
     assert result.endswith(prompt)
 
 
@@ -187,7 +187,7 @@ def test_direct_reasoning_then_grammar(monkeypatch, mock_llm_primitives, mock_ap
 def test_seed_schema_reaches_wire(monkeypatch, mock_llm_primitives, mock_app_state):
     monkeypatch.setenv("ORCHESTRATOR_ARCHITECT_FRONTDOOR_SEED", "1")
     mock_llm_primitives.llm_call.side_effect = [
-        json.dumps({"constraints": [], "eliminated": [], "strategy": "compare"}),
+        json.dumps({"constraints": [], "key_facts": [], "strategy": "compare"}),
         "Solved",
     ]
     result = _execute(monkeypatch, mock_llm_primitives, mock_app_state, "Explain the constraints")

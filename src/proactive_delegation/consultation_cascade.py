@@ -27,10 +27,10 @@ SEED_SCHEMA = {
     "type": "object",
     "properties": {
         "constraints": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-        "eliminated": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "key_facts": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
         "strategy": {"type": "string"},
     },
-    "required": ["constraints", "eliminated", "strategy"],
+    "required": ["constraints", "key_facts", "strategy"],
     "additionalProperties": False,
 }
 DISTILLATION_SCHEMA = {
@@ -91,24 +91,26 @@ def prepend_initial_analysis(llm_call_fn, prompt: str) -> str:
         seed, data = _typed_frontdoor(
             llm_call_fn,
             "Give terse initial analysis only, under these headings: Core constraints; "
-            "Obvious eliminations / first steps; Candidate strategy. Do not solve fully.\n\n"
+            "Key given facts; Candidate strategy. Do not eliminate options or solve fully.\n\n"
             + prompt,
             SEED_SCHEMA,
-            "Return JSON with constraints (up to 4 strings), eliminated (up to 4 strings), "
+            "Return JSON with constraints (up to 4 strings), key_facts (up to 4 strings: objective given facts/variables only, never eliminate options), "
             "and strategy (string). Give terse initial analysis; do not solve fully.\n\n" + prompt,
             role="frontdoor",
-            max_tokens=220,
+            max_tokens=320,
             enable_thinking=False,
             reasoning_budget_tokens=0,
         )
         if data is not None:
             seed = (
                 f"Constraints: {'; '.join(data['constraints'])}\n"
-                f"Eliminated: {'; '.join(data['eliminated'])}\n"
+                f"Key facts: {'; '.join(data['key_facts'])}\n"
                 f"Strategy: {data['strategy']}"
             )
         else:
             seed = split_orphan_think(seed)[1].strip()
+            if seed.lstrip().startswith("{"):
+                return prompt  # truncated/broken JSON: fail open
     except Exception:
         log.debug("Frontdoor initial analysis failed", exc_info=True)
         return prompt

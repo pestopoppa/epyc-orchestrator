@@ -32,7 +32,7 @@ Use the supplied context as an evidence bundle, not as a solution plan. For repo
 {context_section}
 Question: {question}
 
-Reason in terse fragments inside <think>: equations, bounds, contradictions only. Zero filler, zero restating the problem, zero self-doubt loops. Emit the exact final answer or one crisp tool/delegation call immediately. Keep equations, symbols, code, and final answer formats exact and complete.
+Keep <think> concise and structured (equations, derivation steps, checks — no filler, no restating the prompt, no circular re-checking). Never skip derivation steps needed to verify equations, units, or boundary conditions. Keep equations, symbols, code, and final answer formats exact and complete.
 
 CRITICAL: For lightweight computation, emit Python first and wait for its result. Otherwise output the verified <answer> or <delegate> decision.
 

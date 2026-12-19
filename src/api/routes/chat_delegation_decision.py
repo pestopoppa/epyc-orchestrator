@@ -657,6 +657,9 @@ _DECISION_REPAIR_INSTRUCTION = (
     "named (or 'react' if none) in `delegate_mode`. Use an empty string for "
     "any field that does not apply to the mode you chose. Never invent an "
     "answer, brief, or role that is not already present in the reply. "
+    "For mode 'direct', extract ONLY the final concise answer (or the complete "
+    "corrected code if code was requested); NEVER copy long step-by-step "
+    "derivations verbatim into `answer`. "
     "Put ONLY the concise final answer (or complete code when requested) in "
     "`answer` -- NEVER copy chain-of-thought or multi-paragraph reasoning "
     "into `answer` or `brief`."
@@ -815,11 +818,36 @@ def resolve_architect_decision(
             )
             continue
         break
-    if result.status in ("parsed", "repaired") and (
-        _valid_direct_answer(result.value.get("answer"))
-        if result.value.get("mode") == "direct"
-        else bool(result.value.get("brief", "").strip())
-    ):
+    _reject_reason = ""
+    if result.status in ("parsed", "repaired"):
+        _v = result.value
+        _ans = _v.get("answer") or ""
+        _brf = _v.get("brief") or ""
+        if _v.get("mode") == "direct":
+            if not _valid_direct_answer(_ans) and _valid_direct_answer(_brf):
+                _v["answer"] = _brf
+                _ans = _brf
+            _ok = _valid_direct_answer(_ans)
+            if not _ok:
+                _reject_reason = (
+                    "semantic_reject:empty_answer"
+                    if not str(_ans).strip()
+                    else "semantic_reject:invalid_direct_answer"
+                )
+        else:
+            if (
+                _v.get("mode") == "investigate"
+                and not _brf.strip()
+                and not (_v.get("delegate_to") or "").strip()
+                and _valid_direct_answer(_ans)
+            ):
+                _v["mode"] = "direct"
+            _ok = _v.get("mode") == "direct" or bool(_brf.strip())
+            if not _ok:
+                _reject_reason = "semantic_reject:empty_brief"
+    else:
+        _ok = False
+    if _ok:
         value = result.value
         mode = value["mode"]
         if mode == "investigate":
@@ -854,6 +882,8 @@ def resolve_architect_decision(
             "delegate_to": "",
             "delegate_mode": "react",
         }
+    if not str(result.reason or "").strip():
+        result.reason = _reject_reason or f"repair_{result.status}_no_reason"
     log.warning(
         "[architect-parse] TD-21.4 repair failed (site=%s, reason=%r); "
         "surfacing as an error instead of serving unparsed prose",

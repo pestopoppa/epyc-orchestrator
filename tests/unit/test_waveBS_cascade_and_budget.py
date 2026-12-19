@@ -118,7 +118,7 @@ def test_seed_fail_open_and_full_prompt(monkeypatch, outcome):
     result = cascade.prepend_initial_analysis(call, prompt)
     assert result.endswith(prompt)
     assert calls[0]["role"] == "frontdoor"
-    assert calls[0]["max_tokens"] == 220
+    assert calls[0]["max_tokens"] == 320
     assert calls[0]["enable_thinking"] is False
     assert ("[Initial Analysis]" in result) == bool(isinstance(outcome, str) and outcome.strip())
 
@@ -213,7 +213,7 @@ def test_seed_direct_lane_and_cascade_telemetry(
         assert meta["producer_role"] == meta["final_answer_role"] == result.routed_to
         assert meta["delegation_lineage"] == result.role_history
     elif mode in {"enabled", "seed_failure"}:
-        assert calls[0][1]["n_tokens"] == 220
+        assert calls[0][1]["n_tokens"] == 320
         assert calls[0][2]["enable_thinking"] is False
     else:
         assert len(calls) == 1
