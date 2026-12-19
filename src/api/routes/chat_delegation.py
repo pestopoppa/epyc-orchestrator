@@ -55,6 +55,7 @@ from src.repl_environment.child_lane import closes_lanes
 # patches against e.g. chat_delegation._parse_architect_decision keep working.
 from .chat_delegation_config import (
     PHASE_A_BUDGET_FRACTION,
+    PHASE_A_CPU_MIN_SECONDS,
     DelegationConfig,
     _architect_thinking_controls,
     _delegation_config,
@@ -1878,6 +1879,8 @@ def _architect_delegated_answer(
     try:
         cfg = _delegation_config()
         budget_s = cfg.total_max_seconds * (2.0 if _delegation_compute_task(question) else 1.0)
+        if run.architect_role in DS41F_ROLES:
+            budget_s = max(budget_s, PHASE_A_CPU_MIN_SECONDS)
         with _delegation_deadline_context(primitives, time.perf_counter() + budget_s):
             answer, result_stats = _architect_delegated_answer_inner(run)
         interaction.complete()
@@ -1918,6 +1921,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     orchestration_started = time.perf_counter()
     _is_compute_task = _delegation_compute_task(question)
     total_budget_s = cfg.total_max_seconds * (2.0 if _is_compute_task else 1.0)
+    if architect_role in DS41F_ROLES:
+        total_budget_s = max(total_budget_s, PHASE_A_CPU_MIN_SECONDS)
     delegation_deadline_s = orchestration_started + total_budget_s
     request_deadline = primitives.get_request_deadline_s()
     if isinstance(request_deadline, (int, float)):
@@ -1978,9 +1983,12 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         _phase_a_tele: dict = {}
         # WAVE-BS-1: a single Phase-A call may use at most a fixed share of the
         # total delegation budget, so one turn cannot hang for minutes.
+        phase_a_budget_s = cfg.total_max_seconds * PHASE_A_BUDGET_FRACTION
+        if architect_role in DS41F_ROLES:
+            phase_a_budget_s = max(phase_a_budget_s, PHASE_A_CPU_MIN_SECONDS)
         phase_a_deadline_s = min(
             delegation_deadline_s,
-            time.perf_counter() + cfg.total_max_seconds * PHASE_A_BUDGET_FRACTION,
+            time.perf_counter() + phase_a_budget_s,
         )
         with _phase_a_deadline_scope(primitives, phase_a_deadline_s):
             decision_result = _run_architect_decision(

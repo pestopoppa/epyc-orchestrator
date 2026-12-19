@@ -487,6 +487,7 @@ class LlamaServerBackend(ModelBackend):
         # Server health
         self._healthy = False
         self._last_health_check = 0.0
+        self._thinking_rescue_state = threading.local()
 
     def load(self, role_config: RoleConfig) -> int:
         """Verify server is running and healthy.
@@ -937,6 +938,86 @@ class LlamaServerBackend(ModelBackend):
             metrics.record(role_config.name, first[0], "retried_ok", first[1])
         return retried  # type: ignore[return-value]
 
+    def _attempt_thinking_exhausted_rescue(
+        self,
+        role_config: RoleConfig,
+        payload: dict[str, Any],
+        reasoning_text: str,
+        tokens_generated: int,
+        elapsed: float,
+        remaining_timeout: float,
+    ) -> InferenceResult | None:
+        """Try one thinking-off continuation; any failure preserves the original result."""
+        if (
+            os.environ.get("ORCHESTRATOR_THINKING_EXHAUSTED_SAME_ROLE_RESCUE", "1") == "0"
+            or not reasoning_text.strip()
+            or getattr(self._thinking_rescue_state, "active", False)
+        ):
+            return None
+        rescue_start = time.perf_counter()
+        self._thinking_rescue_state.active = True
+        try:
+            if remaining_timeout <= 0:
+                raise TimeoutError("No request time remaining for continuation")
+            # Build from scratch: no inherited budgets, tools, or streaming options.
+            rescue_payload = {
+                "messages": [
+                    *(dict(message) for message in payload.get("messages", [])),
+                    {"role": "assistant", "content": reasoning_text[-3000:]},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Reasoning complete. Based on your analysis above, output ONLY "
+                            "the final answer (or complete corrected code if requested). No preamble."
+                        ),
+                    },
+                ],
+                "chat_template_kwargs": {"enable_thinking": False},
+                "max_tokens": min(2048, max(512, int(payload.get("max_tokens") or 1024) // 2)),
+                "stream": False,
+                "temperature": 0.0,
+            }
+            if "model" in payload:
+                rescue_payload["model"] = payload["model"]
+            # Direct HTTP deliberately avoids re-entering either inference path.
+            response = self.client.post(
+                "/v1/chat/completions",
+                json=rescue_payload,
+                timeout=min(60.0, remaining_timeout),
+            )
+            response.raise_for_status()
+            data = response.json()
+            rescued_text = (data["choices"][0]["message"].get("content") or "").strip()
+            if not rescued_text:
+                raise ValueError("Continuation returned empty content")
+            usage = data.get("usage") or {}
+            rescued_tokens = _server_count(usage.get("completion_tokens")) or 0
+            total_tokens = tokens_generated + rescued_tokens
+            total_elapsed = elapsed + time.perf_counter() - rescue_start
+            result = InferenceResult(
+                role=role_config.name,
+                output=rescued_text,
+                tokens_generated=total_tokens,
+                generation_speed=total_tokens / total_elapsed if total_elapsed > 0 else 0.0,
+                elapsed_time=total_elapsed,
+                success=True,
+                degraded=False,
+                failure_stage="",
+                failure_reason="",
+                completion_reason=data["choices"][0].get("finish_reason") or "stop",
+                reasoning_content=reasoning_text,
+            )
+            logger.info(
+                "Thinking-exhausted same-role rescue succeeded for %s (rescued_chars=%d)",
+                role_config.name, len(rescued_text),
+            )
+            return result
+        except Exception as exc:
+            logger.warning("Thinking-exhausted same-role rescue failed for %s: %s", role_config.name, exc)
+            return None
+        finally:
+            self._thinking_rescue_state.active = False
+
     def _infer_chat_completions(
         self,
         role_config: RoleConfig,
@@ -1107,6 +1188,12 @@ class LlamaServerBackend(ModelBackend):
                 output, reasoning_content, tool_calls, completion_reason
             )
             if thinking_exhausted or reasoning_only:
+                rescued = self._attempt_thinking_exhausted_rescue(
+                    role_config, payload, reasoning_content or "", tokens_generated,
+                    elapsed, _overall - (time.time() - start_time),
+                )
+                if rescued is not None:
+                    return rescued
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
                     "%s for %s (tokens=%s completion_reason=%s): empty content, reasoning present",
@@ -1971,6 +2058,12 @@ class LlamaServerBackend(ModelBackend):
                 output, "".join(reasoning_chunks), tool_call_parts, completion_reason
             )
             if thinking_exhausted or reasoning_only:
+                rescued = self._attempt_thinking_exhausted_rescue(
+                    role_config, payload, "".join(reasoning_chunks), tokens_generated,
+                    elapsed, _overall - (time.time() - start_time),
+                )
+                if rescued is not None:
+                    return rescued
                 empty_generation = False  # distinct, more specific failure
                 logger.warning(
                     "%s for %s (stream, completion_reason=%s): empty content, reasoning present",

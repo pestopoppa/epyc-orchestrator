@@ -286,5 +286,6 @@ def test_phase_a_call_wrapped_in_bounded_deadline(monkeypatch):
     total = delegation._delegation_config().total_max_seconds
     assert seen, "Phase-A was not wrapped in a deadline context"
     phase_a = min(seen)
-    assert phase_a <= delegation.time.perf_counter() + total * dcfg.PHASE_A_BUDGET_FRACTION
-    assert phase_a >= before + total * dcfg.PHASE_A_BUDGET_FRACTION - 1.0
+    budget = max(total * dcfg.PHASE_A_BUDGET_FRACTION, dcfg.PHASE_A_CPU_MIN_SECONDS)
+    assert phase_a <= delegation.time.perf_counter() + budget
+    assert phase_a >= before + budget - 1.0

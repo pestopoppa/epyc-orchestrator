@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 from src.backends.repl_thinking_budget import thinking_controls_scope
 from src.graph.answer_resolution import _PROSE_STOPWORDS
+from src.env_parsing import env_int as _env_int
 from src.registry.stack_priors import DEFAULT_OUTPUT as DEFAULT_STACK_PRIORS
 from src.security.control_tokens import neutralise_control_tokens
 from src.structured_output.repair import parse_with_repair, primitives_completer
@@ -655,8 +656,16 @@ _DECISION_REPAIR_INSTRUCTION = (
     "specialist role it named in `delegate_to`, and the execution mode it "
     "named (or 'react' if none) in `delegate_mode`. Use an empty string for "
     "any field that does not apply to the mode you chose. Never invent an "
-    "answer, brief, or role that is not already present in the reply."
+    "answer, brief, or role that is not already present in the reply. "
+    "Put ONLY the concise final answer (or complete code when requested) in "
+    "`answer` -- NEVER copy chain-of-thought or multi-paragraph reasoning "
+    "into `answer` or `brief`."
 )
+
+
+def _repair_max_tokens() -> int:
+    """Repair/typed-decision token cap (env-tunable, clamped >= 256)."""
+    return max(256, _env_int("ORCHESTRATOR_ARCHITECT_REPAIR_MAX_TOKENS", 1536))
 
 
 def _decision_repair_schema() -> dict:
@@ -671,10 +680,10 @@ def _decision_repair_schema() -> dict:
         "type": "object",
         "properties": {
             "mode": {"type": "string", "enum": ["direct", "investigate"]},
-            "answer": {"type": "string"},
-            "brief": {"type": "string"},
             "delegate_to": {"type": "string", "enum": ["", *delegate_roles]},
             "delegate_mode": {"type": "string", "enum": ["", "react", "repl"]},
+            "brief": {"type": "string", "maxLength": 400},
+            "answer": {"type": "string", "maxLength": 3500},
         },
         "required": ["mode"],
         "additionalProperties": False,
@@ -750,7 +759,7 @@ def resolve_architect_decision(
     result = None
     for idx, repair_role in enumerate(repair_roles):
         is_last = idx == len(repair_roles) - 1
-        _raw_complete = primitives_completer(primitives, repair_role, n_tokens=512)
+        _raw_complete = primitives_completer(primitives, repair_role, n_tokens=_repair_max_tokens())
 
         def complete(*a, _raw=_raw_complete, **k):
             out = _raw(*a, **k)
@@ -1150,7 +1159,7 @@ def emit_typed_phase_a_decision(
     *,
     primitives: "LLMPrimitives",
     architect_role: str,
-    n_tokens: int = _PHASE_A_TYPED_N_TOKENS,
+    n_tokens: int | None = None,
 ) -> dict | None:
     """Phase 2 of think -> typed: a json_schema-constrained, thinking-off decision.
 
@@ -1176,7 +1185,7 @@ def emit_typed_phase_a_decision(
             neutralise_control_tokens(prompt),  # CT-12.3c
             role=architect_role,
             skip_suffix=True,
-            n_tokens=n_tokens,
+            n_tokens=_repair_max_tokens() if n_tokens is None else n_tokens,
             json_schema=_phase_a_typed_schema(),
             temperature=0.0,
         )

@@ -1229,6 +1229,14 @@ class InferenceMixin:
             # Model fallback: try same-tier alternatives on infrastructure failure
             if not _get_features().model_fallback:
                 raise
+            # Local region-admission queue wait is not an unreachable backend;
+            # switching roles would only burn grace time with a mismatched prompt.
+            _err_text = str(primary_error)
+            if (
+                "region admission deadline exceeded" in _err_text
+                or "admission_queue_timeout" in _err_text
+            ):
+                raise
 
             from src.roles import get_fallback_roles
 

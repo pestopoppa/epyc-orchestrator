@@ -129,7 +129,8 @@ def _run(role_config, stream: bool, content: str, reasoning: str | None, n_token
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_on_clamps_body_and_stamps_thinking_exhausted(role_config, stream):
+def test_on_clamps_body_and_stamps_thinking_exhausted(role_config, stream, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_THINKING_EXHAUSTED_SAME_ROLE_RESCUE", "0")
     _flags(True)
     captured, result = _run(role_config, stream, "", "long thought")
     assert captured["thinking_budget_tokens"] == 744

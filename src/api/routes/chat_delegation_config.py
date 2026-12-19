@@ -310,4 +310,20 @@ def _delegation_specialist_turn_token_cap(
 
 
 # WAVE-BS-1: Phase-A wall-clock share of the total delegation budget.
-PHASE_A_BUDGET_FRACTION = 0.55
+def _env_float(name: str, default: float) -> float:
+    import os
+
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+PHASE_A_BUDGET_FRACTION = _env_float(
+    "ORCHESTRATOR_ARCHITECT_PHASE_A_BUDGET_FRACTION", 0.85
+)
+# CPU architect roles queue behind the CPU region lock; floor the Phase-A budget
+# so a queued first turn is not killed while waiting for admission.
+PHASE_A_CPU_MIN_SECONDS = _env_float(
+    "ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 240.0
+)
