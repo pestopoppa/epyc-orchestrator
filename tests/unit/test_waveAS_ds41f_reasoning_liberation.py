@@ -53,7 +53,7 @@ def test_default_controls(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     c = cfg._architect_thinking_controls("architect_general", 3584)
     assert c["enable_thinking"] is True
-    assert c["reasoning_effort"] == 40
+    assert c["reasoning_effort"] == 20
     assert c["reasoning_budget_tokens"] == 2048
     from src.api.routes.chat_delegation import _ds41f_think_tokens
     from src.backends.repl_thinking_budget import DS41F_DEFAULT_EFFORT

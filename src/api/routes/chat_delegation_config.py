@@ -17,8 +17,8 @@ from src.env_parsing import env_int as _env_int
 from src.roles import Role
 from src.registry.stack_priors import live_stack_role_records
 
-DS41F_INVESTIGATION_EFFORT = 40
-DS41F_SYNTHESIS_EFFORT = 35
+DS41F_INVESTIGATION_EFFORT = 20
+DS41F_SYNTHESIS_EFFORT = 20
 DS41F_INVESTIGATION_BUDGET_TOKENS = 2048
 DS41F_SYNTHESIS_BUDGET_TOKENS = 1280
 

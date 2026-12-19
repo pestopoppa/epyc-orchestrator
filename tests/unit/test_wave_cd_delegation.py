@@ -6,8 +6,8 @@ from src.api.routes.chat_delegation_decision import _apply_decision_guards
 def test_ds41f_lifted_constants(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_INVESTIGATION_BUDGET_TOKENS", raising=False)
     monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS", raising=False)
-    assert cfgm.DS41F_INVESTIGATION_EFFORT == 40
-    assert cfgm.DS41F_SYNTHESIS_EFFORT == 35
+    assert cfgm.DS41F_INVESTIGATION_EFFORT == 20
+    assert cfgm.DS41F_SYNTHESIS_EFFORT == 20
     assert cd._ds41f_think_tokens("architect_general", False) == 3072
     assert cd._ds41f_think_tokens("architect_general", True) == 2048
 

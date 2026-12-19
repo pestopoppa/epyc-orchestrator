@@ -109,6 +109,12 @@ def evaluate_uncertainty_voi(
 ) -> UncertaintyDecision:
     mode = uncertainty_gate_mode()
     data = asdict(summary)
+    try:
+        max_tokens = int(os.environ.get("ORCHESTRATOR_UNCERTAINTY_GATE_MAX_TOKENS", "200"))
+    except ValueError:
+        max_tokens = 200
+    if mode != "off" and max_tokens > 0 and summary.token_count > max_tokens:
+        return UncertaintyDecision("accept", 0.0, 0.0, 0.0, "long_output_skip", mode, data)
     lp_low = _env_float("ORCHESTRATOR_UNCERTAINTY_GATE_LP_LOW", 0.15, min_value=0.0)
     lp_span = _env_float("ORCHESTRATOR_UNCERTAINTY_GATE_LP_SPAN", 0.60, min_value=0.05)
     if summary.explicit_consult:

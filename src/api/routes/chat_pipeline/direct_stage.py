@@ -33,6 +33,7 @@ from src.api.services.memrl import failure_disposition_meta, score_completed_tas
 from src.api.structured_logging import task_extra
 from src.env_parsing import env_int
 from src.llm_primitives import LLMPrimitives
+from src.roles import Role
 from src.routing.uncertainty_gate import (
     evaluate_uncertainty_voi,
     summarize_completion_probabilities,
@@ -140,6 +141,31 @@ def _is_raw_tool_call_leak(answer: str) -> bool:
     stripped = answer.lstrip()
     return stripped.startswith("<tool_call>") or (
         stripped.startswith("<function=") and "<parameter=" in stripped
+    )
+
+
+def _needs_abstention_escalation(answer: str, prompt: str) -> bool:
+    """Detect leaked attempts and short, unsolicited abstentions."""
+    if not answer.strip() or answer.startswith("[ERROR:"):
+        return False
+    if re.match(r"^\s*\[Attempt\s+\d+:", answer, re.IGNORECASE):
+        return True
+    if len(answer.strip()) > 450 or re.search(
+        r"\b(?:say\s+['\"]?i\s+don'?t\s+know|respond\s+['\"]?i\s+don'?t\s+know|"
+        r"if\s+(?:the\s+)?(?:context|passage|document|text)\s+does\s+not|"
+        r"unanswerable|insufficient\s+information)\b",
+        prompt,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:i\s+don'?t\s+know|i\s+do\s+not\s+know|"
+            r"i\s+need\s+to\s+(?:research|find|search)|"
+            r"don'?t\s+have\s+sufficient\s+confidence|not\s+confident\s+enough\s+to)\b",
+            answer,
+            re.IGNORECASE,
+        )
     )
 
 
@@ -587,6 +613,42 @@ def _execute_direct_with_budget(
                     answer = _stitch_continuation(answer, continuation)
         except Exception:
             log.debug("Direct length continuation failed open", exc_info=True)
+
+    if (
+        direct_called
+        and str(initial_role) == "frontdoor"
+        and not request.force_role
+        and os.getenv("ORCHESTRATOR_DIRECT_ABSTENTION_ESCALATE", "1").strip().lower()
+        not in ("0", "false")
+        and _needs_abstention_escalation(answer, request.prompt)
+    ):
+        try:
+            deadline = primitives.get_request_deadline_s()
+            backends = getattr(primitives, "_backends", None)
+            urls = getattr(primitives, "server_urls", None)
+            available = (isinstance(backends, dict) and bool(backends.get("architect_critic"))) or (
+                isinstance(urls, dict) and bool(urls.get("architect_critic"))
+            )
+            if available and (deadline is None or deadline - time.perf_counter() >= 25.0):
+                with thinking_controls_scope(enable_thinking=False):
+                    upgraded = primitives.llm_call(
+                        direct_prompt,
+                        role="architect_critic",
+                        n_tokens=min(2048, default_tokens),
+                        skip_suffix=True,
+                        stop_sequences=stop_seqs,
+                    )
+                if isinstance(upgraded, str):
+                    upgraded = upgraded.strip()
+                    if (
+                        upgraded
+                        and not upgraded.startswith("[ERROR:")
+                        and not _needs_abstention_escalation(upgraded, request.prompt)
+                    ):
+                        answer = upgraded
+                        initial_role = Role.ARCHITECT_CRITIC
+        except Exception:
+            log.debug("Direct abstention escalation failed open", exc_info=True)
 
     if gate_enabled and direct_called and answer and not answer.startswith("[ERROR"):
         try:
