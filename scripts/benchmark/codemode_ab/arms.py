@@ -28,9 +28,9 @@ ARMS_V1 = ("A", "B", "C1", "C2")
 # B2 = B1 + turn memory; C3 = B2 + typed stubs + hardened picker + pre-exec name repair.
 ARMS_V2 = ("A_pick", "B1", "B2", "C3")
 ARMS = ARMS_V1 + ARMS_V2
-ARMS = ARMS + ("compact", "C3_compact")
+ARMS = ARMS + ("compact", "C3_compact", "pure_stdlib")
 REPL_ARMS = ("B", "C1", "C2", "B1", "B2", "C3")
-REPL_ARMS = REPL_ARMS + ("compact", "C3_compact")
+REPL_ARMS = REPL_ARMS + ("compact", "C3_compact", "pure_stdlib")
 K_SELECTED = 8
 MAX_TURNS_REPL = 12
 MAX_TURNS_A = 40
@@ -53,6 +53,8 @@ ARM_ENV: dict[str, dict[str, str]] = {
 }
 ARM_ENV["compact"] = dict(ARM_ENV["C3"])
 ARM_ENV["C3_compact"] = {**ARM_ENV["C3"], _F + "CODEMODE_PROMPT_COMPACT": "1"}
+# Sandboxed REPL arm (B) + pure-stdlib surface; REPLEnvironment sandbox, CM-5 handles, permissions unchanged.
+ARM_ENV["pure_stdlib"] = {_F + "REPL_PURE_STDLIB_ARM": "1"}
 # Flags that must NOT leak into a v1 arm run in the same process.
 _ALL_FLAGS = sorted({k for env in ARM_ENV.values() for k in env} | {_F + "TOOL_SELECTOR", _F + "CODEMODE_PROMPT_COMPACT"})
 

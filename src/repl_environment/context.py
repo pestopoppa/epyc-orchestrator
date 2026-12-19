@@ -1385,7 +1385,13 @@ class _ContextMixin:
             from src.repl_environment.tool_surface import split_tools
 
             visible, rest = split_tools(self.role, tools)
-            return rest if deferred else visible
+            if deferred:
+                return rest
+            tools = visible
+        if getattr(_features(), "repl_pure_stdlib_arm", False) and not deferred:
+            from src.repl_environment.tool_surface import filter_pure_stdlib_surface
+
+            tools = filter_pure_stdlib_surface(tools, enabled=True)
         return tools
 
     def _grep_history(

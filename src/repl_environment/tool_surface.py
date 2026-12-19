@@ -112,3 +112,37 @@ def record_turn(env: Any, turn_index: int) -> dict[str, Any] | None:
         return rec
     except Exception:
         return None
+
+
+# --- HARNESS-REPL-PURE-STDLIB-ARM-1 (default OFF) -----------------------------------------------------
+# Hides redundant predefined file/shell wrappers from the model-visible list; the model uses the stdlib
+# inside the SAME sandboxed persistent REPL. Registry, permission checks and Landlock are untouched.
+PURE_STDLIB_HIDDEN_WRAPPERS: frozenset[str] = frozenset({
+    "read_file", "write_file", "edit_file", "list_dir", "glob_files", "grep_search", "run_shell", "bash",
+})
+# Never hidden, even if someone adds them to the hidden set.
+PURE_STDLIB_PRESERVED: frozenset[str] = frozenset({
+    "FINAL", "FINAL_VAR", "list_tools", "call_tool", "peek", "grep", "llm_call", "get_state",
+})
+
+
+def is_pure_stdlib_arm_enabled() -> bool:
+    try:
+        from src.features import features
+
+        return bool(getattr(features(), "repl_pure_stdlib_arm", False))
+    except Exception:
+        return False
+
+
+def filter_pure_stdlib_surface(tools: list[Any], enabled: bool | None = None) -> list[Any]:
+    """Visible tool list for the arm. OFF (default) returns the input unchanged (same list object)."""
+    if not (is_pure_stdlib_arm_enabled() if enabled is None else enabled):
+        return tools
+    hidden = PURE_STDLIB_HIDDEN_WRAPPERS - PURE_STDLIB_PRESERVED
+    out = []
+    for t in tools:
+        name = t.get("name") if isinstance(t, dict) else getattr(t, "name", str(t))
+        if name not in hidden:
+            out.append(t)
+    return out
