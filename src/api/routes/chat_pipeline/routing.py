@@ -58,6 +58,78 @@ from src.api.structured_logging import task_extra
 
 log = logging.getLogger(__name__)
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def apply_long_doc_frontdoor_guard(
+    request: ChatRequest,
+    routing_decision: list,
+    routing_strategy: str,
+    task_id: str,
+) -> tuple[list, str]:
+    """Keep long-document reads off CPU architect_general (65k ctx, slow prefill)."""
+    threshold = _env_int("ORCHESTRATOR_LONG_DOC_FRONTDOOR_MIN_CHARS", 20000)
+    if threshold <= 0 or getattr(request, "force_role", None):
+        return routing_decision, routing_strategy
+    if not routing_decision or not str(routing_decision[0]).startswith("architect_general"):
+        return routing_decision, routing_strategy
+    prompt = request.prompt or ""
+    context = request.context or ""
+    total_chars = len(prompt) + len(context)
+    if total_chars < threshold:
+        return routing_decision, routing_strategy
+    from src.proactive_delegation.complexity import has_architect_trigger
+
+    edge = " ".join(
+        part for text in (prompt, context) for part in (text[:1000], text[-1000:]) if part
+    )
+    if has_architect_trigger(edge):
+        return routing_decision, routing_strategy
+    log.info(
+        "Long-doc frontdoor guard: %s -> frontdoor (total_chars=%d, threshold=%d)",
+        routing_decision[0],
+        total_chars,
+        threshold,
+        extra=task_extra(
+            task_id=task_id, role="frontdoor", stage="routing", strategy="long_doc_frontdoor"
+        ),
+    )
+    return ["frontdoor"], f"{routing_strategy}:long_doc_frontdoor"
+
+
+def apply_architect_queue_backpressure(
+    request: ChatRequest,
+    routing_decision: list,
+    routing_strategy: str,
+    task_id: str,
+) -> tuple[list, str]:
+    """Opt-in shed of architect_general to coder_escalation when its queue is deep."""
+    threshold = _env_int("ORCHESTRATOR_ARCHITECT_QUEUE_SHED_DEPTH", 0)
+    if threshold <= 0 or getattr(request, "force_role", None):
+        return routing_decision, routing_strategy
+    if not routing_decision or not str(routing_decision[0]).startswith("architect_general"):
+        return routing_decision, routing_strategy
+    from src.runtime.cpu_region_lock import get_role_queue_depth
+
+    depth = get_role_queue_depth("architect_general")
+    if depth["waiting"] < threshold:
+        return routing_decision, routing_strategy
+    log.warning(
+        "Architect queue shed: architect_general -> coder_escalation (active=%d, waiting=%d, threshold=%d)",
+        depth["active"],
+        depth["waiting"],
+        threshold,
+        extra=task_extra(
+            task_id=task_id, role="coder_escalation", stage="routing", strategy="architect_queue_shed"
+        ),
+    )
+    return ["coder_escalation"], f"{routing_strategy}:architect_queue_shed"
+
 _XMAS_MAX_EVIDENCE_LATENCY_RATIO = 1.10
 _XMAS_MIN_SPEEDUP_FOR_TIE = 0.95
 _EVAL_BATCH_FRONTDOOR_URL_ENV = "ORCHESTRATOR_EVAL_BATCH_FRONTDOOR_URL"
@@ -465,6 +537,12 @@ def _route_request(
         routing_strategy,
         _difficulty_band,
         task_id,
+    )
+    routing_decision, routing_strategy = apply_long_doc_frontdoor_guard(
+        request, routing_decision, routing_strategy, task_id
+    )
+    routing_decision, routing_strategy = apply_architect_queue_backpressure(
+        request, routing_decision, routing_strategy, task_id
     )
 
     # TR-3.2: Trinity tri-role classification (shadow mode). Always populates

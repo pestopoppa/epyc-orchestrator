@@ -24,6 +24,21 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+@router.get("/health/queue-depth")
+async def queue_depth_health() -> dict[str, Any]:
+    """Cross-process architect_general region-lock queue depth (read-only)."""
+    from src.runtime.cpu_region_lock import get_role_queue_depth
+
+    try:
+        shed = int(os.environ.get("ORCHESTRATOR_ARCHITECT_QUEUE_SHED_DEPTH", "0") or 0)
+    except ValueError:
+        shed = 0
+    return {
+        "roles": {"architect_general": get_role_queue_depth("architect_general")},
+        "shed_depth_threshold": shed,
+    }
+
+
 @router.get("/health/serving-calls")
 async def serving_calls_health() -> dict[str, Any]:
     """Return recorder counters from the worker handling this request."""

@@ -61,6 +61,7 @@ from src.runtime.lock_queue import (
     install_ticket_sigterm_cleanup as _fifo_install_sigterm_cleanup,
     is_fifo_enabled,
     queue_dir as _fifo_queue_dir,
+    read_live_tickets,
     remove_ticket as _fifo_remove_ticket,
     restore_ticket_sigterm_cleanup as _fifo_restore_sigterm_cleanup,
     wait_for_admission,
@@ -181,6 +182,26 @@ def _update_region_occupancy(
         if add is not None:
             entries.append(add)
         _write_occupancy_entries_unlocked(entries)
+
+
+def get_role_queue_depth(role: str) -> dict[str, int]:
+    """Cross-process active/waiting counts for ``role`` (fail-open to zeros)."""
+    try:
+        active = 0
+        for entry in _read_occupancy_entries_unlocked():
+            if str(entry.get("role") or "") != role:
+                continue
+            if _pid_is_alive(entry.get("pid")):
+                active += 1
+        prefix = f"role:{role}:"
+        waiting = 0
+        for ticket in read_live_tickets(_fifo_queue_dir(_tmp_dir()), reap=False):
+            resources = ticket.get("resources") or []
+            if any(str(r).startswith(prefix) for r in resources):
+                waiting += 1
+        return {"active": active, "waiting": waiting, "total": active + waiting}
+    except Exception:  # noqa: BLE001 - telemetry must never raise
+        return {"active": 0, "waiting": 0, "total": 0}
 
 
 def _new_occupancy_entry(
