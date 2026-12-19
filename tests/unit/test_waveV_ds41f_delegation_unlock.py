@@ -138,7 +138,7 @@ def test_direct_ds41f_controls_stops_budget_and_orphan(
     for controls, kwargs in seen:
         assert controls["enable_thinking"] is True
         assert type(controls["reasoning_effort"]) is int
-        assert controls["reasoning_effort"] == 20
+        assert controls["reasoning_effort"] == 40
         assert "\n\n\n" not in kwargs["stop_sequences"]
         assert "custom-stop" in kwargs["stop_sequences"]
         floor = 3072 if mcq else 4096

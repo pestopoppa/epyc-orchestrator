@@ -284,12 +284,16 @@ def _maybe_summarize_specialist_report(
             f"Specialist report:\n{text[:12000]}"
         )
     try:
-        summarized = primitives.llm_call(
-            neutralise_control_tokens(prompt),  # CT-12.3c: specialist report is untrusted
-            role="worker_summarize",
-            skip_suffix=True,
-            n_tokens=cfg.summarize_n_tokens,
-        )
+        from src.backends.repl_thinking_budget import thinking_controls_scope
+        from src.chat_completions_roles import thinking_off
+
+        with thinking_off(), thinking_controls_scope(enable_thinking=False):
+            summarized = primitives.llm_call(
+                neutralise_control_tokens(prompt),  # CT-12.3c: specialist report is untrusted
+                role="worker_summarize",
+                skip_suffix=True,
+                n_tokens=cfg.summarize_n_tokens,
+            )
         summarized = (summarized or "").strip()
         if summarized:
             if cfg.trace_enabled:

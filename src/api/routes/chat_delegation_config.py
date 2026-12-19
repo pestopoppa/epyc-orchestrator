@@ -17,10 +17,10 @@ from src.env_parsing import env_int as _env_int
 from src.roles import Role
 from src.registry.stack_priors import live_stack_role_records
 
-DS41F_INVESTIGATION_EFFORT = 20
-DS41F_SYNTHESIS_EFFORT = 20
-DS41F_INVESTIGATION_BUDGET_TOKENS = 1024
-DS41F_SYNTHESIS_BUDGET_TOKENS = 768
+DS41F_INVESTIGATION_EFFORT = 40
+DS41F_SYNTHESIS_EFFORT = 35
+DS41F_INVESTIGATION_BUDGET_TOKENS = 2048
+DS41F_SYNTHESIS_BUDGET_TOKENS = 1280
 
 
 def _architect_thinking_controls(
@@ -168,7 +168,7 @@ class DelegationConfig:
     def from_env(cls) -> "DelegationConfig":
         return cls(
             specialist_turn_n_tokens=_env_int(
-                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS", 256
+                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS", 1024
             ),
             specialist_turn_n_tokens_summary=_env_int(
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_SUMMARY", 192
@@ -177,7 +177,7 @@ class DelegationConfig:
                 "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_CODE", 4096
             ),
             specialist_turn_n_tokens_default=_env_int(
-                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT", 224
+                "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT", 1024
             ),
             forced_synthesis_n_tokens=max(
                 512,
@@ -217,7 +217,7 @@ class DelegationConfig:
             ),
             summarize_n_tokens=max(
                 96,
-                _env_int("ORCHESTRATOR_DELEGATION_SUMMARIZE_N_TOKENS", 220),
+                _env_int("ORCHESTRATOR_DELEGATION_SUMMARIZE_N_TOKENS", 384),
             ),
             specialist_question_chars=max(
                 600,

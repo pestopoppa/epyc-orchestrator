@@ -1364,6 +1364,24 @@ def _apply_decision_guards(
                 except Exception as exc:
                     log.warning("MCQ misroute re-prompt failed: %s", exc)
 
+    # ── Internal delegation memo guard (Wave CD) ──
+    if decision["mode"] == "direct" and loop == 0:
+        _ans = str(decision.get("answer", "") or "").strip()
+        if len(_ans) < 240 and "```" not in _ans and "=" not in _ans:
+            _memo = re.search(
+                r"\bdelegate\s+to\s+(coder_escalation|worker_general|worker_math|worker_summarize)\b",
+                _ans,
+                re.IGNORECASE,
+            )
+            if _memo:
+                decision = {
+                    "mode": "investigate",
+                    "answer": "",
+                    "brief": _ans,
+                    "delegate_to": _memo.group(1).lower(),
+                    "delegate_mode": "react",
+                }
+
     # ── Short-answer delegation guard ──
     # If the architect wants to delegate but the brief is essentially a
     # computed answer (short, numeric, or a factual statement), force

@@ -141,8 +141,25 @@ def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
         _cfg.DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else _cfg.DS41F_INVESTIGATION_BUDGET_TOKENS,
     )
     if synthesis:
-        return max(1536, budget + 512)
-    return max(2048, budget + 768)
+        return max(2048, budget + 768)
+    return max(3072, budget + 1024)
+
+
+def _gpu_fast_synthesis_available(architect_role: str, remaining_s: float) -> bool:
+    """Wave CD: GPU architect_critic can synthesize when CPU DS41F lacks margin."""
+    if architect_role not in DS41F_ROLES or architect_role == "architect_critic":
+        return False
+    flag = os.environ.get("ORCHESTRATOR_DELEGATION_FAST_SYNTHESIS_FALLBACK", "1")
+    if flag.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if remaining_s < 30.0:
+        return False
+    try:
+        from src.registry.stack_priors_reader import live_stack_role_records
+
+        return "architect_critic" in live_stack_role_records()
+    except Exception:
+        return False
 
 
 def _truncated_proof_handoff_enabled() -> bool:
@@ -1957,10 +1974,23 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
             stats["break_reason"] = "wall_clock_budget"
             break
+        synthesis_role = architect_role
         if loop > 0:
             _min_synth_s = _min_synthesis_remaining_s(architect_role)
             _remaining_s = delegation_deadline_s - time.perf_counter()
-            if _remaining_s < _min_synth_s and _latest_clean_report(full_reports) is not None:
+            if (
+                _remaining_s < _min_synth_s
+                and _latest_clean_report(full_reports) is not None
+                and _gpu_fast_synthesis_available(architect_role, _remaining_s)
+            ):
+                log.warning(
+                    "CPU DS41F synthesis margin short (%.1fs < %.1fs): GPU fast synthesis via architect_critic",
+                    _remaining_s,
+                    _min_synth_s,
+                )
+                stats["fast_synthesis_fallback"] = True
+                synthesis_role = "architect_critic"
+            elif _remaining_s < _min_synth_s and _latest_clean_report(full_reports) is not None:
                 log.warning(
                     "Skipping architect synthesis loop %d: %.1fs remaining < %.1fs margin; "
                     "preserving clean specialist report",
@@ -1987,7 +2017,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 loop,
                 max_loops,
                 **(
-                    {"separate_system": architect_role in DS41F_ROLES and supports_system}
+                    {"separate_system": synthesis_role in DS41F_ROLES and supports_system}
                     if "separate_system"
                     in inspect.signature(build_architect_synthesis_prompt).parameters
                     else {}
@@ -1998,7 +2028,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         # WAVE-BS-1: a single Phase-A call may use at most a fixed share of the
         # total delegation budget, so one turn cannot hang for minutes.
         phase_a_budget_s = cfg.total_max_seconds * PHASE_A_BUDGET_FRACTION
-        if architect_role in DS41F_ROLES:
+        if synthesis_role in DS41F_ROLES:
             phase_a_budget_s = max(phase_a_budget_s, PHASE_A_CPU_MIN_SECONDS)
         phase_a_deadline_s = min(
             delegation_deadline_s,
@@ -2009,7 +2039,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 prompt_text,
                 question,
                 primitives,
-                architect_role,
+                synthesis_role,
                 tool_registry,
                 tool_context=tool_context,
                 synthesis=loop > 0,
@@ -2068,7 +2098,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         decision = resolve_architect_decision(
             arch_response,
             primitives=primitives,
-            architect_role=architect_role,
+            architect_role=synthesis_role,
         )
         decision_answer = str(decision.get("answer", "") or "").strip()
         if decision["mode"] == "direct" and (

@@ -38,9 +38,11 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "verify_monitor.max_interventions": [ParamSpec("verify_monitor.max_interventions", 1, 6, "int")],  # Default 2
     "delegation.coder_reasoning_budget": [ParamSpec("delegation.coder_reasoning_budget", 0, 2048, "int")],  # Default 768
     "delegation.architect_synthesis_min_tokens": [ParamSpec("delegation.architect_synthesis_min_tokens", 256, 2048, "int")],  # Default 1024
-    "delegation.ds41f_architect_effort": [ParamSpec("delegation.ds41f_architect_effort", 15, 75, "int")],  # Default 20
-    "delegation.ds41f_architect_budget_tokens": [ParamSpec("delegation.ds41f_architect_budget_tokens", 512, 2560, "int")],  # Default 1024
-    "delegation.ds41f_max_unclosed_think_chars": [ParamSpec("delegation.ds41f_max_unclosed_think_chars", 1536, 6144, "int")],  # Default 3072
+    "delegation.ds41f_architect_effort": [ParamSpec("delegation.ds41f_architect_effort", 15, 75, "int")],  # Default 40
+    "delegation.ds41f_architect_budget_tokens": [ParamSpec("delegation.ds41f_architect_budget_tokens", 512, 3584, "int")],  # Default 2048
+    "delegation.ds41f_max_unclosed_think_chars": [ParamSpec("delegation.ds41f_max_unclosed_think_chars", 2048, 10240, "int")],  # Default 6144
+    "delegation.ds41f_synthesis_budget_tokens": [ParamSpec("delegation.ds41f_synthesis_budget_tokens", 512, 2048, "int")],  # Default 1280
+    "delegation.specialist_turn_n_tokens_default": [ParamSpec("delegation.specialist_turn_n_tokens_default", 256, 2048, "int")],  # Default 1024
     "delegation.min_synthesis_remaining_s": [ParamSpec("delegation.min_synthesis_remaining_s", 30.0, 180.0, "float")],  # Default 120.0
     "memrl_retrieval": [
         ParamSpec("memrl_retrieval.q_weight", 0.3, 0.95),
@@ -62,7 +64,8 @@ SURFACES: dict[str, list[ParamSpec]] = {
         ParamSpec("chat.long_doc_min_chars", 6000, 32000, "int"),  # Default 12000
     ],
     "chat_long_context": [
-        ParamSpec("chat.long_context_threshold_chars", 12000, 80000, "int"),
+        # Above 26k, medium-long documents cannot explore the long-context path.
+        ParamSpec("chat.long_context_threshold_chars", 12000, 26000, "int"),
     ],
     "chat_summarization": [
         ParamSpec("chat.summarization_threshold_tokens", 3000, 30000, "int"),

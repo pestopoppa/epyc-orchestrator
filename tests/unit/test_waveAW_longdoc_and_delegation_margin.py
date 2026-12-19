@@ -1,3 +1,4 @@
+import time
 """Wave AW-3: long-doc anti-coder guard + delegation deadline-margin report preservation."""
 
 from types import SimpleNamespace
@@ -111,7 +112,9 @@ def _run_delegation(monkeypatch, min_synth):
     cache.get.return_value = cached
     monkeypatch.setattr("src.delegation_cache.get_delegation_cache", lambda: cache)
     prims = MagicMock()
-    prims.get_request_deadline_s.return_value = None
+    prims.get_request_deadline_s.return_value = (
+        time.perf_counter() + 60.0 if min_synth > 1000.0 else None
+    )
     prims.total_tokens_generated = 0
     state = SimpleNamespace(tool_registry=None)
     out, stats = delegation._architect_delegated_answer(
@@ -121,6 +124,7 @@ def _run_delegation(monkeypatch, min_synth):
 
 
 def test_low_margin_preserves_clean_report(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DELEGATION_FAST_SYNTHESIS_FALLBACK", "0")
     out, stats, calls = _run_delegation(monkeypatch, 1e9)
     assert out == CLEAN
     assert stats["break_reason"] == "deadline_margin_preserve_report"

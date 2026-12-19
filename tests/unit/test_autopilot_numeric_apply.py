@@ -55,7 +55,7 @@ def test_approved_chat_threshold_surfaces_have_operator_ranges() -> None:
     long_context = surfaces["chat_long_context"][0]
     assert long_context.name == "chat.long_context_threshold_chars"
     assert long_context.param_type == "int"
-    assert (long_context.low, long_context.high) == (12000, 80000)
+    assert (long_context.low, long_context.high) == (12000, 26000)
 
     summarization = surfaces["chat_summarization"][0]
     assert summarization.name == "chat.summarization_threshold_tokens"

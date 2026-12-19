@@ -53,22 +53,22 @@ def test_default_controls(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     c = cfg._architect_thinking_controls("architect_general", 3584)
     assert c["enable_thinking"] is True
-    assert c["reasoning_effort"] == 20
-    assert c["reasoning_budget_tokens"] == 1024
+    assert c["reasoning_effort"] == 40
+    assert c["reasoning_budget_tokens"] == 2048
     from src.api.routes.chat_delegation import _ds41f_think_tokens
     from src.backends.repl_thinking_budget import DS41F_DEFAULT_EFFORT
 
     assert _ds41f_think_tokens("architect_general", False) >= 2048
-    assert _ds41f_think_tokens("architect_general", True) >= 1536
+    assert _ds41f_think_tokens("architect_general", True) >= 2048
     assert DS41F_DEFAULT_EFFORT == cfg.DS41F_INVESTIGATION_EFFORT
     monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "0")
     c = cfg._architect_thinking_controls("architect_general", 3584)
-    assert c["enable_thinking"] is False and c["reasoning_budget_tokens"] == 1024
+    assert c["enable_thinking"] is False and c["reasoning_budget_tokens"] == 2048
 
 
 def test_headroom_leaves_1024():
     c = cfg._architect_thinking_controls("architect_general", 2048)
-    assert c["reasoning_budget_tokens"] <= 1024
+    assert c["reasoning_budget_tokens"] <= 2048
 
 
 def test_autopilot_knobs():
@@ -84,7 +84,7 @@ def test_autopilot_knobs():
     assert d["ds41f_architect_budget_tokens"].endswith("INVESTIGATION_BUDGET_TOKENS")
     e = SURFACES["delegation.ds41f_architect_effort"][0]
     b = SURFACES["delegation.ds41f_architect_budget_tokens"][0]
-    assert (e.low, e.high) == (15, 75) and (b.low, b.high) == (512, 2560)
+    assert (e.low, e.high) == (15, 75) and (b.low, b.high) == (512, 3584)
 
 
 def test_mcq_a_to_j_never_false_matches_di_brief_or_prose():

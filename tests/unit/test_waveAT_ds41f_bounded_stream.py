@@ -10,7 +10,7 @@ from src.api.routes import chat_delegation as delegation
 from src.api.routes import chat_delegation_config as cfg
 from src.backends import repl_thinking_budget as rtb
 
-DERIV = "Let x be the side length; expand the quadratic and collect terms carefully. " * 75  # ~5.5k
+DERIV = "Let x be the side length; expand the quadratic and collect terms carefully. " * 100  # ~7.4k
 
 
 @pytest.fixture(autouse=True)
@@ -27,14 +27,14 @@ def _clean_env(monkeypatch):
 
 
 def test_calibrated_defaults():
-    assert rtb.DS41F_DEFAULT_EFFORT == 20
-    inv = cfg._architect_thinking_controls("architect_general", 2048)
-    syn = cfg._architect_thinking_controls("architect_general", 1536, synthesis=True)
+    assert rtb.DS41F_DEFAULT_EFFORT == 40
+    inv = cfg._architect_thinking_controls("architect_general", 3072)
+    syn = cfg._architect_thinking_controls("architect_general", 2048, synthesis=True)
     assert inv["enable_thinking"] is True and syn["enable_thinking"] is True
-    assert (inv["reasoning_effort"], inv["reasoning_budget_tokens"]) == (20, 1024)
-    assert (syn["reasoning_effort"], syn["reasoning_budget_tokens"]) == (20, 768)
-    assert delegation._ds41f_think_tokens("architect_general", False) == 2048
-    assert delegation._ds41f_think_tokens("architect_general", True) == 1536
+    assert (inv["reasoning_effort"], inv["reasoning_budget_tokens"]) == (40, 2048)
+    assert (syn["reasoning_effort"], syn["reasoning_budget_tokens"]) == (35, 1280)
+    assert delegation._ds41f_think_tokens("architect_general", False) == 3072
+    assert delegation._ds41f_think_tokens("architect_general", True) == 2048
 
 
 def _harness(monkeypatch, llm):
@@ -72,7 +72,7 @@ def _probe(monkeypatch, probes, reply="D|42"):
 
 
 PROBES = {
-    "unclosed_long": "r" * 5200,
+    "unclosed_long": "r" * 7000,
     "unclosed_short": "r" * 500,
     "closed_long": "r" * 9000 + "</think>D|42",
 }

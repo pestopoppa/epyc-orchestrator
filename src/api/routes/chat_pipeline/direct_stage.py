@@ -200,6 +200,33 @@ def _cap_direct_tokens(request: ChatRequest, default_tokens: int) -> int:
     return min(default_tokens, max(1, int(request.max_tokens)))
 
 
+def _needs_length_continuation(
+    answer: str, *, is_code_task: bool, completion_reason: str | None
+) -> bool:
+    """Detect length-limited output that appears to end inside code."""
+    tail = answer.strip()
+    if completion_reason != "length" or not tail or tail.startswith("[ERROR:"):
+        return False
+    if answer.count("```") % 2:
+        return True
+    if not is_code_task:
+        return False
+    last_line = tail.splitlines()[-1].strip()
+    if re.search(r"(?:[+*/%=<>!&|^.,:\-]|\b(?:and|or|not))$", last_line):
+        return True
+    if re.search(r"(?:}|```|\bpass|\breturn(?:\s+[^=]+)?)\s*[;]?$", last_line):
+        return False
+    return True
+
+
+def _stitch_continuation(answer: str, continuation: str) -> str:
+    """Remove a repeated trailing line before appending the continuation."""
+    last_line = answer.split("\n")[-1]
+    if last_line.strip() and continuation.startswith(last_line):
+        continuation = continuation[len(last_line) :]
+    return answer + continuation
+
+
 def _restore_stripped_answer_stop(answer: str) -> str:
     """Restore answer close tag omitted when ``</answer>`` fires as a stop sequence."""
     if answer and "<answer>" in answer and "</answer>" not in answer:
@@ -526,6 +553,40 @@ def _execute_direct_with_budget(
             answer = answer.strip()
         except Exception as e2:
             answer = f"[ERROR: Direct LLM call failed after retry: {e2}]"
+
+    if direct_called and os.getenv(
+        "ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "1"
+    ).strip().lower() not in ("0", "false"):
+        try:
+            meta = primitives.get_last_inference_meta() or {}
+            deadline = primitives.get_request_deadline_s()
+            if _needs_length_continuation(
+                answer,
+                is_code_task=is_code_task or is_debug_task,
+                completion_reason=meta.get("completion_reason"),
+            ) and (deadline is None or deadline - time.perf_counter() >= 25.0):
+                continuation_prompt = (
+                    f"{direct_prompt}\n\n"
+                    "Your previous response was cut off at the token limit. Continue directly "
+                    "from the exact cut-off point without repeating already-written text.\n\n"
+                    f"Cut-off tail:\n{answer[-2000:]}"
+                )
+                with thinking_controls_scope(enable_thinking=False):
+                    continuation = primitives.llm_call(
+                        continuation_prompt,
+                        role=str(initial_role),
+                        n_tokens=1024,
+                        skip_suffix=True,
+                        stop_sequences=stop_seqs,
+                    )
+                if (
+                    isinstance(continuation, str)
+                    and continuation.strip()
+                    and not continuation.lstrip().startswith("[ERROR:")
+                ):
+                    answer = _stitch_continuation(answer, continuation)
+        except Exception:
+            log.debug("Direct length continuation failed open", exc_info=True)
 
     if gate_enabled and direct_called and answer and not answer.startswith("[ERROR"):
         try:
