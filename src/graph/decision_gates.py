@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import queue
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from enum import Enum
@@ -216,6 +220,161 @@ def _should_retry(ctx: Ctx, error_category: ErrorCategory) -> bool:
         return False
     cfg = ctx.deps.config
     return ctx.state.consecutive_failures < cfg.max_retries
+
+
+# ---------------------------------------------------------------------------
+# Shadow KnowLine gate logger (default OFF, fire-and-forget, never authoritative)
+# ---------------------------------------------------------------------------
+SHADOW_GRAMMAR = 'root ::= "escalate" | "retry" | "continue"'
+SHADOW_ACTIONS = ("escalate", "retry", "continue")
+SHADOW_URL = "http://127.0.0.1:8198/completion"
+_SHADOW_QUEUE_MAX = 64
+_SHADOW_BREAKER_THRESHOLD = 3
+_SHADOW_BREAKER_COOLDOWN_S = 60.0
+
+
+def shadow_knowline_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_GATE_SHADOW_KNOWLINE", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def shadow_state_snapshot(ctx: Ctx, error_category: Any, heuristic: str) -> dict[str, Any]:
+    """Compact, frozen, side-effect-free state snapshot for the shadow call."""
+    st = ctx.state
+    cat = getattr(error_category, "value", error_category)
+    return {
+        "request_id": str(getattr(st, "task_id", "") or ""),
+        "current_role": str(getattr(st, "current_role", "")),
+        "turn": int(getattr(st, "turns", 0) or 0),
+        "failure_category": str(cat),
+        "consecutive_failures": int(getattr(st, "consecutive_failures", 0) or 0),
+        "error": str(getattr(st, "last_error", "") or "")[:400],
+        "heuristic_action": heuristic,
+    }
+
+
+def _default_shadow_transport(snapshot: dict[str, Any], timeout: float = 2.0) -> str:
+    import urllib.request
+
+    prompt = "Gate state: " + json.dumps(
+        {k: v for k, v in snapshot.items() if k != "heuristic_action"}, sort_keys=True
+    ) + "\nNext action (escalate|retry|continue): "
+    body = json.dumps(
+        {"prompt": prompt, "n_predict": 4, "temperature": 0.0, "grammar": SHADOW_GRAMMAR}
+    ).encode()
+    req = urllib.request.Request(SHADOW_URL, body, {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+        return str(json.loads(r.read()).get("content", "")).strip()
+
+
+class ShadowGateLogger:
+    """Bounded non-blocking queue + daemon worker + circuit breaker + JSONL pair log."""
+
+    def __init__(
+        self,
+        transport: Callable[[dict[str, Any]], str] | None = None,
+        log_path: str | Path | None = None,
+        *,
+        maxsize: int = _SHADOW_QUEUE_MAX,
+        threshold: int = _SHADOW_BREAKER_THRESHOLD,
+        cooldown_s: float = _SHADOW_BREAKER_COOLDOWN_S,
+        clock: Callable[[], float] = time.monotonic,
+        autostart: bool = True,
+    ) -> None:
+        self._transport = transport or _default_shadow_transport
+        self._log_path = Path(
+            log_path
+            or os.environ.get("ORCHESTRATOR_GATE_SHADOW_LOG", "logs/gate_shadow_knowline.jsonl")
+        )
+        self._q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=maxsize)
+        self._threshold = threshold
+        self._cooldown = cooldown_s
+        self._clock = clock
+        self._errors = 0
+        self._open_until = 0.0
+        self._lock = threading.Lock()
+        self.dropped = 0
+        self._autostart = autostart
+        self._thread: threading.Thread | None = None
+
+    def submit(self, snapshot: dict[str, Any]) -> bool:
+        """Never blocks; drop-newest when full."""
+        try:
+            self._q.put_nowait(snapshot)
+        except queue.Full:
+            self.dropped += 1
+            return False
+        if self._autostart and self._thread is None:
+            with self._lock:
+                if self._thread is None:
+                    self._thread = threading.Thread(
+                        target=self._run, name="gate-shadow-knowline", daemon=True
+                    )
+                    self._thread.start()
+        return True
+
+    def breaker_open(self) -> bool:
+        return self._clock() < self._open_until
+
+    def _run(self) -> None:
+        while True:
+            self.process_one(self._q.get())
+
+    def process_one(self, snap: dict[str, Any]) -> None:
+        if self.breaker_open():
+            return
+        t0 = time.perf_counter()
+        try:
+            raw = str(self._transport(snap)).strip().lower()
+            shadow = raw if raw in SHADOW_ACTIONS else None
+            if shadow is None:
+                raise ValueError("bad shadow output")
+        except Exception:  # noqa: BLE001 - shadow must never raise
+            self._errors += 1
+            if self._errors >= self._threshold:
+                self._open_until = self._clock() + self._cooldown
+                self._errors = 0
+            return
+        self._errors = 0
+        row = dict(snap)
+        row.update(
+            shadow_action=shadow,
+            agreed=shadow == snap.get("heuristic_action"),
+            latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+            ts=datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except Exception:  # noqa: BLE001
+            log.debug("shadow gate log write failed", exc_info=True)
+
+
+_SHADOW_LOGGER: ShadowGateLogger | None = None
+
+
+def get_shadow_logger() -> ShadowGateLogger:
+    global _SHADOW_LOGGER
+    if _SHADOW_LOGGER is None:
+        _SHADOW_LOGGER = ShadowGateLogger()
+    return _SHADOW_LOGGER
+
+
+def _shadow_wrap(fn: Callable[..., bool], positive: str, sink: ShadowGateLogger | None = None):
+    """Wrap a heuristic gate; return value is always the heuristic's own."""
+
+    def wrapped(ctx: Ctx, error_category: Any, *a: Any, **kw: Any) -> bool:
+        result = fn(ctx, error_category, *a, **kw)
+        try:
+            snap = shadow_state_snapshot(ctx, error_category, positive if result else "continue")
+            (sink or get_shadow_logger()).submit(snap)
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    return wrapped
 
 
 def _check_approval_gate(
@@ -620,6 +779,9 @@ def decide_after_turn(
     build_think_harder_config = h.get("_build_think_harder_config", _build_think_harder_config)
     should_escalate = h.get("_should_escalate", _should_escalate)
     should_retry = h.get("_should_retry", _should_retry)
+    if shadow_knowline_enabled():
+        should_escalate = _shadow_wrap(should_escalate, "escalate")
+        should_retry = _shadow_wrap(should_retry, "retry")
     add_evidence = h.get("_add_evidence", _add_evidence)
     repeated_nudge_failure = h.get("_repeated_nudge_failure")
     record_role_fn = h.get("_record_escalation_role")

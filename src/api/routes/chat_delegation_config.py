@@ -290,7 +290,6 @@ def _delegation_specialist_turn_token_cap(
         "api",
         "middleware",
         "algorithm",
-        "usaco",
         "codeforces",
         "leetcode",
         "sample input",

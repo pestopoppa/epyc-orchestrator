@@ -892,6 +892,44 @@ def _compact_memrl_priors(priors: dict[str, Any] | None) -> dict[str, Any]:
     return compact
 
 
+def build_decision_model_telemetry(
+    gate_result: Mapping[str, Any] | None, request_id: str | None = None
+) -> dict[str, Any]:
+    """Flatten a pre-routing gate result into calibration telemetry. Never raises."""
+    try:
+        gate = (gate_result or {}).get("decision_model_gate") or {}
+        cats = [c for c in gate.get("catalogues", []) if isinstance(c, dict)]
+        first = cats[0] if cats else {}
+        second = cats[1] if len(cats) > 1 else None
+        k_tier = first.get("route_tier")
+        e_tier = second.get("route_tier") if second else None
+        k_conf = first.get("confidence")
+        e_conf = second.get("confidence") if second else None
+        margin = None
+        if isinstance(k_conf, (int, float)) and isinstance(e_conf, (int, float)):
+            margin = round(abs(float(k_conf) - float(e_conf)), 6)
+        reason = None
+        if (gate_result or {}).get("decision_model_fallback_reason"):
+            reason = str(gate_result["decision_model_fallback_reason"])
+        elif gate.get("tiebreak_fallback"):
+            reason = str(gate["tiebreak_fallback"])
+        elif second is not None:
+            reason = "knowline_unknown" if first.get("abstention") == "unknown" else "elephant_tiebreak"
+        return {
+            "knowline_confidence": k_conf,
+            "knowline_action": k_tier,
+            "elephant_invoked": second is not None,
+            "elephant_action": e_tier,
+            "elephant_confidence": e_conf,
+            "elephant_disagreed": (second is not None and k_tier != e_tier),
+            "elephant_margin": margin,
+            "escalation_reason": reason,
+            "request_id": request_id,
+        }
+    except Exception:
+        return {"request_id": request_id}
+
+
 def run_pre_routing_gate(
     prompt: str,
     context: str = "",
@@ -1108,4 +1146,5 @@ def run_pre_routing_gate(
     except queue.Empty:
         result = fallback_result("timeout")
     result["decision_model_elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
+    result["decision_model_telemetry"] = build_decision_model_telemetry(result)
     return result

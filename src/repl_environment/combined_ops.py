@@ -30,6 +30,24 @@ _MAX_QUERIES = 5
 _MAX_SCHEMA_RETRIES = 2
 
 
+def _log_schema_retry(
+    source: str, attempt: int, max_retries: int, ok: bool, reason: str | None
+) -> None:
+    """Fail-open parse-event record for one schema retry attempt."""
+    try:
+        from src.structured_output.parse_events import record_parse_event
+
+        record_parse_event(
+            "schema_retry",
+            source,
+            "parsed" if ok else "failed",
+            reason="" if ok else str(reason or "unknown validation error"),
+            extra={"attempt": attempt, "max_retries": max_retries, "ok": ok, "source": source},
+        )
+    except Exception:
+        pass
+
+
 def _feature_enabled() -> bool:
     """Check whether combined ops are enabled via env var."""
     return env_bool("REPL_COMBINED_OPS", default=False)
@@ -447,6 +465,7 @@ class _CombinedOpsMixin:
                 )
                 current_raw = retry_result[0] if retry_result else ""
                 ok, err, parsed = _validate_final_answer(current_raw, schema)
+                _log_schema_retry("repl_combined_ops", retry_count, retry_budget, ok, err)
 
             if not ok:
                 validation_failures += 1

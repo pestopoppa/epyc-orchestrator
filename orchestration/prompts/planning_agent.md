@@ -18,7 +18,7 @@ Examples:
 
 User question: "Compare transformer architectures across parameter scales and their tradeoffs"
 
-1. [BENCHMARK] What are the published quality metrics (MMLU, GSM8K, MATH, HumanEval) for each of the leading transformer models at the 7B / 30B / 70B / 300B+ parameter tiers as of 2026?
+1. [BENCHMARK] What are the standard published quality metrics for each of the leading transformer models at the 7B / 30B / 70B / 300B+ parameter tiers as of 2026?
 2. [WEB] What are the canonical architectural variants used at each parameter tier (dense, mixture-of-experts, sparse, hybrid state-space)?
 3. [WEB] What are the inference-cost tradeoffs (latency, memory, cost per token) of each variant at each tier?
 4. [CITATION] What do recent papers identify as the primary quality/cost tradeoffs at each scale?

@@ -111,6 +111,7 @@ def emit_uncertainty_shadow(meta: dict, *, request_id: str | None = None, path=N
             "uncertainty_score": u["score"],
             "uncertainty_components": u["components"],
             "n_alternatives": u["n_alternatives"],
+            "decision_model_telemetry": meta.get("decision_model_telemetry"),
         }
         p = Path(path) if path else DEFAULT_SHADOW_PATH
         p.parent.mkdir(parents=True, exist_ok=True)

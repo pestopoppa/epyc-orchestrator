@@ -39,6 +39,24 @@ logger = logging.getLogger(__name__)
 
 
 
+def _log_schema_retry(
+    source: str, attempt: int, max_retries: int, ok: bool, reason: str | None
+) -> None:
+    """Fail-open parse-event record for one schema retry attempt."""
+    try:
+        from src.structured_output.parse_events import record_parse_event
+
+        record_parse_event(
+            "schema_retry",
+            source,
+            "parsed" if ok else "failed",
+            reason="" if ok else str(reason or "unknown validation error"),
+            extra={"attempt": attempt, "max_retries": max_retries, "ok": ok, "source": source},
+        )
+    except Exception:
+        pass
+
+
 def _recall_memory_scope() -> dict:
     """Describe the capture contract, not the provenance of an individual hit."""
     return {
@@ -792,6 +810,7 @@ class _RoutingMixin:
                         json_schema=schema,
                     )
                     ok, err, parsed = _validate_final_answer(result, schema)
+                    _log_schema_retry("repl_routing", retry_count, retry_budget, ok, err)
 
             elapsed = time.perf_counter() - start
 

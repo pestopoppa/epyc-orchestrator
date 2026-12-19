@@ -617,9 +617,28 @@ def _strip_think(text: str) -> str:
     return _THINK_RE.sub("", text or "").strip()
 
 
+SCOUT_DECISION_SCHEMA = {
+    "type": "object", "properties": {
+        "action": {"type": "string", "enum": ["summary", "continue"]},
+        "summary": {"type": "string"},
+        "next_step": {"type": "string", "description": "READ or GREP command lines"},
+    }, "required": ["action", "summary", "next_step"], "additionalProperties": False,
+}
+
+
 def parse_reply(text: str) -> tuple[str | None, list[tuple[str, list[str]]]]:
     """(summary or None, commands). A SUMMARY line wins over any commands before it."""
     body = _strip_think(text)
+    if os.getenv("ORCHESTRATOR_SCOUT_TYPED_GBNF", "0") == "1":
+        try:
+            decision = json.loads(body)
+            if isinstance(decision, dict):
+                if decision.get("action") == "summary" and isinstance(decision.get("summary"), str):
+                    return decision["summary"], []
+                if decision.get("action") == "continue" and isinstance(decision.get("next_step"), str):
+                    body = decision["next_step"]
+        except ValueError:
+            pass
     lines = body.splitlines()
     for i, line in enumerate(lines):
         head = line.strip().lstrip("#*` ").rstrip("*:` ")
@@ -699,6 +718,11 @@ def run_scout(index: int, target: ScoutTarget, *, reader: ScopedReader,
                 + f"\nEvidence gathered by the orchestrator:\n{seed}\n\n"
                 + f"Replies left: {config.max_turns}.")},
         ]
+        if os.getenv("ORCHESTRATOR_SCOUT_TYPED_GBNF", "0") == "1":
+            messages[0]["content"] += (
+                '\nReturn JSON with action ("summary" or "continue"), summary (findings), '
+                'and next_step (READ/GREP command lines). On the last turn use action "summary".'
+            )
         pull_left = PULL_BUDGET_CHARS - len(seed)
         for turn in range(1, config.max_turns + 1):
             if should_stop():
@@ -850,7 +874,8 @@ class ChatCompletionsTransport:
     def complete(self, messages: list[dict[str, str]], *, max_tokens: int,
                  should_stop: Callable[[], bool], timeout_s: float,
                  on_first_chunk: Callable[[], None] | None = None,
-                 checkpoint_at: list[Any] | None = None) -> CompletionResult:
+                 checkpoint_at: list[Any] | None = None,
+                 _typed_schema: bool = True) -> CompletionResult:
         """``on_first_chunk`` runs once, at the first streamed choice (the
         prefill is over: the pool gate hands the long-prefill lease and the
         trunk on). ``checkpoint_at`` (KPF-27e, RTG-58 P1 server only) is sent
@@ -863,6 +888,8 @@ class ChatCompletionsTransport:
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": bool(self.enable_thinking)},
         }
+        if _typed_schema and os.getenv("ORCHESTRATOR_SCOUT_TYPED_GBNF", "0") == "1":
+            payload["json_schema"] = SCOUT_DECISION_SCHEMA
         if checkpoint_at:
             payload["checkpoint_at"] = checkpoint_at
         timeout = httpx.Timeout(max(1.0, timeout_s), connect=CONNECT_TIMEOUT_S)
@@ -883,6 +910,13 @@ class ChatCompletionsTransport:
             with client.stream("POST", f"{self.url}/v1/chat/completions", json=payload,
                                timeout=timeout) as resp:
                 _status = getattr(resp, "status_code", None)
+                if "json_schema" in payload and resp.status_code in (400, 422):
+                    resp.read()
+                    return self.complete(
+                        messages, max_tokens=max_tokens, should_stop=should_stop,
+                        timeout_s=timeout_s, on_first_chunk=on_first_chunk,
+                        checkpoint_at=checkpoint_at, _typed_schema=False,
+                    )
                 resp.raise_for_status()
                 for line in resp.iter_lines():
                     if should_stop() or time.monotonic() - started > timeout_s:

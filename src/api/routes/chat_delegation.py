@@ -1093,7 +1093,6 @@ def _is_coding_task(question: str) -> bool:
     return any(
         signal in question.lower()
         for signal in (
-            "usaco",
             "codeforces",
             "leetcode",
             "sample input",
@@ -1183,7 +1182,7 @@ def _run_specialist_loop(
         delegate_to=delegate_to,
         cfg=cfg,
     )
-    # Coding tasks (USACO, competitive programming) need more specialist time
+    # Competitive programming tasks need more specialist time
     _is_coding = _is_coding_task(question)
     _specialist_cap = cfg.specialist_max_seconds * 2.5 if _is_coding else cfg.specialist_max_seconds
     specialist_time_budget_s = (
@@ -1692,7 +1691,7 @@ def _delegation_compute_task(question: str) -> bool:
     """Allow CPU decode time and answer space for coding and computation."""
     return bool(
         re.search(
-            r"\b(?:code|coding|python|program|function|implement|algorithm|math|calculate|compute|solve|equation|probability|usaco|codeforces|leetcode|stdin|sample input|input format|output format)\b|\d\s*[-+*/^=]",
+            r"\b(?:code|coding|python|program|function|implement|algorithm|math|calculate|compute|solve|equation|probability|codeforces|leetcode|stdin|sample input|input format|output format)\b|\d\s*[-+*/^=]",
             question,
             re.IGNORECASE,
         )

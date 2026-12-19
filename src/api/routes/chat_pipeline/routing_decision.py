@@ -1183,6 +1183,14 @@ def routing_meta(
     # shadow logging is enabled. The sidecar remains for older ingest jobs, but
     # W7 requires the QScorer/replay path to see these fields directly.
     try:
+        dmt = meta.get("decision_model_telemetry")
+        if isinstance(dmt, dict):
+            dmt["request_id"] = getattr(request, "request_id", None) or getattr(
+                request, "session_id", None
+            )
+    except Exception:
+        pass
+    try:
         from src.features import features
 
         if features().ure_uncertainty_shadow_log:
@@ -1195,7 +1203,11 @@ def routing_meta(
             meta["uncertainty_score"] = uncertainty["score"]
             meta["uncertainty_components"] = uncertainty["components"]
             meta["uncertainty_n_alternatives"] = uncertainty["n_alternatives"]
-            emit_uncertainty_shadow(meta, request_id=getattr(request, "session_id", None))
+            emit_uncertainty_shadow(
+                meta,
+                request_id=getattr(request, "request_id", None)
+                or getattr(request, "session_id", None),
+            )
     except Exception:
         pass
     try:

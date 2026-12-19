@@ -7,6 +7,8 @@ other ``chat_pipeline/*_stage.py`` modules.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from typing import Any, Callable
 
@@ -16,6 +18,55 @@ from src.api.models import ChatRequest, ChatResponse
 from src.api.routes.chat_pipeline.direct_stage import _execute_direct
 from src.features import features
 from src.repl_environment import task_root as task_root_mod
+
+
+EDIT_OPERATIONS_SCHEMA = {
+    "type": "object", "properties": {
+        "files": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"], "additionalProperties": False}},
+        "deletes": {"type": "array", "items": {"type": "string"}},
+    }, "required": ["files", "deletes"], "additionalProperties": False,
+}
+
+
+def _edit_blocks(text: str) -> str:
+    """Adapt JSON to the transaction parser, retaining legacy text on failure."""
+    try:
+        data = json.loads(text)
+        files, deletes = data["files"], data["deletes"]
+        if not isinstance(files, list) or not isinstance(deletes, list):
+            return text
+        if any(not isinstance(item, dict) or not isinstance(item.get("path"), str)
+               or not isinstance(item.get("content"), str) for item in files):
+            return text
+        if any(not isinstance(path, str) for path in deletes):
+            return text
+        return "\n".join(
+            [f"<<<FILE: {item['path']}>>>\n{item['content']}\n<<<END>>>" for item in files]
+            + [f"<<<DELETE: {path}>>>" for path in deletes])
+    except (ValueError, KeyError, TypeError):
+        return text
+
+
+class _EditPrimitives:
+    """Preserve direct-stage behavior and tolerate older call signatures."""
+
+    def __init__(self, inner: Any):
+        self.inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def llm_call(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self.inner.llm_call(*args, **kwargs)
+        except TypeError as exc:
+            if "json_schema" not in kwargs or "json_schema" not in str(exc):
+                raise
+            kwargs.pop("json_schema")
+            return self.inner.llm_call(*args, **kwargs)
 
 
 async def _execute_edit(
@@ -70,14 +121,23 @@ async def _execute_edit(
             p = apply_chat_template_for_role(
                 str(initial_role), p, registry=getattr(state, "registry", None)
             )
+        typed = os.getenv("ORCHESTRATOR_EDIT_STAGE_TYPED_SCHEMA", "1") == "1"
+        if typed:
+            p += '\nReturn JSON: files [{"path": "relative/path", "content": "full content"}], deletes ["relative/path"].'
+        updates = {"prompt": p}
+        if typed:
+            updates["output_schema"] = EDIT_OPERATIONS_SCHEMA
         req2 = (
-            request.model_copy(update={"prompt": p})
+            request.model_copy(update=updates)
             if hasattr(request, "model_copy")
-            else request.copy(update={"prompt": p})
+            else request.copy(update=updates)
         )
-        resp = execute_direct_fn(req2, routing, primitives, state, start_time, initial_role)
+        resp = execute_direct_fn(
+            req2, routing, _EditPrimitives(primitives) if typed else primitives,
+            state, start_time, initial_role
+        )
         _captured["resp"] = resp
-        return resp.answer or ""
+        return _edit_blocks(resp.answer or "") if typed else resp.answer or ""
 
     review_enabled = bool(features().review_before_commit_consult)
     review_before_commit = None

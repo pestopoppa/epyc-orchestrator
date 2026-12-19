@@ -260,7 +260,7 @@ Research: `results = CALL("search_arxiv", query="speculative decoding"); FINAL(j
 Run tests: `results = CALL("run_tests", test_path="tests/"); FINAL(json.loads(results))`
 Summarize PDF: `doc = json.loads(ocr_document('/path.pdf')); FINAL(doc['full_text'][:2000])`
 
-## EXAMPLES: Competitive Programming (stdin/stdout: USACO, Codeforces, etc.)
+## EXAMPLES: Competitive Programming (stdin/stdout)
 NOTE: input() is BLOCKED in the REPL. Wrap code in a string, test with CALL, submit with FINAL.
 ```
 solution = '''

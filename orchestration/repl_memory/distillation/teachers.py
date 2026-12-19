@@ -14,10 +14,24 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
+
+
+TEACHER_DISTILL_SCHEMA = {
+    "type": "array", "items": {
+        "type": "object", "properties": {
+            **{key: {"type": "string"} for key in (
+                "title", "skill_type", "principle", "when_to_apply", "source_outcome")},
+            "task_types": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["title", "skill_type", "principle", "when_to_apply", "task_types", "source_outcome"],
+        "additionalProperties": False,
+    },
+}
 
 
 @runtime_checkable
@@ -175,16 +189,25 @@ class LocalLlamaTeacher:
             ) from e
 
         client = await self._get_client()
-        response = await client.post(
-            f"{self._base_url}/v1/chat/completions",
-            json={
-                "model": self._model_id,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tokens,
-                "temperature": 0.3,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-        )
+        payload = {
+            "model": self._model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens, "temperature": 0.3,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if os.getenv("ORCHESTRATOR_TEACHER_TYPED_SCHEMA", "1") == "1":
+            payload["response_format"] = {
+                "type": "json_schema", "json_schema": {
+                    "name": "distillation_skills", "strict": True,
+                    "schema": TEACHER_DISTILL_SCHEMA},
+            }
+        response = await client.post(f"{self._base_url}/v1/chat/completions", json=payload)
+        if "response_format" in payload and (
+            response.status_code == 400
+            or (response.is_error and "response_format" in response.text)
+        ):
+            payload.pop("response_format")
+            response = await client.post(f"{self._base_url}/v1/chat/completions", json=payload)
         response.raise_for_status()
         data = response.json()
         content = data["choices"][0]["message"]["content"]
