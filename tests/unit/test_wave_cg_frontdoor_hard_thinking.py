@@ -88,17 +88,16 @@ def test_frontdoor_disabled_and_small(monkeypatch):
     "prompt,running,effort,budget",
     [
         ("Choose:\nA) one\nB) two", 1, 20, 2560),
-        ("Explain this", 1, 30, 2560),
+        ("Explain this", 1, 25, 2048),
         ("Explain this", 2, 20, None),
     ],
 )
 def test_ds41f_dynamic(
     monkeypatch, mock_llm_primitives, mock_app_state, prompt, running, effort, budget
 ):
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: {})
     mock_llm_primitives.server_urls = {"architect_general": "http://h:1"}
-    mock_app_state.admission.slot_capacity.return_value = SimpleNamespace(
-        running=running, queued=0
-    )
+    mock_app_state.admission.slot_capacity.return_value = SimpleNamespace(running=running, queued=0)
     monkeypatch.delenv("ORCHESTRATOR_DS41F_ARCHITECT_EFFORT", raising=False)
     monkeypatch.setenv("ORCHESTRATOR_DS41F_DYNAMIC_THINKING_POLICY", "1")
     controls = run_direct(

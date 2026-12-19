@@ -24,19 +24,25 @@ DS41F_SYNTHESIS_BUDGET_TOKENS = 1280
 
 DS41F_CONCISE_EFFORT = 20
 DS41F_CONCISE_BUDGET_TOKENS = 1536
-DS41F_DEEP_EFFORT = 30
-DS41F_DEEP_BUDGET_TOKENS = 2560
+DS41F_DEEP_EFFORT = 25
+DS41F_DEEP_BUDGET_TOKENS = 2048
 DS41F_QUEUE_CONCISE_DEPTH = 2
 
 
 def _live_architect_queue_depth(
     role: str, *, state: object | None = None, primitives: object | None = None
 ) -> int:
+    try:
+        from src.runtime.cpu_region_lock import get_role_queue_depth
+
+        region_total = int((get_role_queue_depth(role) or {}).get("total", 0))
+    except Exception:
+        region_total = 0
     admission = getattr(state, "admission", None) if state is not None else None
     urls = getattr(primitives, "server_urls", None) if primitives is not None else None
     raw = urls.get(role, "") if isinstance(urls, dict) else ""
     if admission is None or not isinstance(raw, str) or not raw:
-        return 0
+        return region_total
     try:
         total = 0
         for url in raw.split(","):
@@ -46,9 +52,9 @@ def _live_architect_queue_depth(
             snap = admission.slot_capacity(u, role=role)
             if snap is not None:
                 total += int(getattr(snap, "running", 0)) + int(getattr(snap, "queued", 0))
-        return total
+        return max(region_total, total)
     except Exception:
-        return 0
+        return region_total
 
 
 def resolve_ds41f_thinking_profile(

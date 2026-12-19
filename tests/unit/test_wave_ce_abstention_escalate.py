@@ -113,7 +113,7 @@ def test_abstention_escalation(
         ("[ERROR: I don't know]", "", False),
         (" [attempt 12: leak]", "unanswerable", True),
         ("I do not know", "", True),
-        ("I don't know " + "x" * 450, "", False),
+        ("I don't know " + "x" * 1000, "", False),
         ("I don't know", "If the passage does not contain it", False),
     ],
 )

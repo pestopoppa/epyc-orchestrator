@@ -390,7 +390,8 @@ def _run_architect_decision(
             )
         q_depth = (
             _live_architect_queue_depth(architect_role, state=state, primitives=primitives)
-            if architect_role in DS41F_ROLES else None
+            if architect_role in DS41F_ROLES
+            else None
         )
         profile_controls = _architect_thinking_controls(
             architect_role,
@@ -401,7 +402,7 @@ def _run_architect_decision(
         )
         if architect_role in DS41F_ROLES and profile_controls.get("enable_thinking"):
             budget = int(profile_controls.get("reasoning_budget_tokens") or 0)
-            floor = max(2048, budget + 768) if synthesis else max(3072, budget + 1024)
+            floor = max(2048, budget + 768) if synthesis else max(2560, budget + 1024)
         else:
             floor = (
                 (_delegation_synth_min_tokens() if synthesis else 1536)
@@ -429,6 +430,15 @@ def _run_architect_decision(
             thinking_tier=thinking_tier,
             queue_depth=q_depth,
         )
+        if isinstance(telemetry, dict) and architect_role in DS41F_ROLES:
+            telemetry["ds41f_thinking_profile"] = {
+                "thinking_tier": thinking_tier,
+                "queue_depth": q_depth,
+                "effort": _think_controls.get("reasoning_effort"),
+                "budget_tokens": _think_controls.get("reasoning_budget_tokens"),
+                "n_tok": n_tok,
+                "synthesis": synthesis,
+            }
         ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
             _think_controls.get("enable_thinking")
         )
@@ -2061,6 +2071,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 telemetry=_phase_a_tele,
                 thinking_tier=run.thinking_tier,
                 state=run.state,
+            )
+        if _phase_a_tele.get("ds41f_thinking_profile"):
+            stats.setdefault("ds41f_thinking_profiles", []).append(
+                _phase_a_tele["ds41f_thinking_profile"]
             )
         if _phase_a_tele.get("phase_a_typed_decision"):
             stats.setdefault("phase_a_typed_decision", []).extend(

@@ -16,7 +16,7 @@ from src.backends.repl_thinking_budget import current_thinking_controls
 @pytest.mark.parametrize(
     "tier,depth,expected",
     [
-        ("deep", 0, ("deep", 30, 2560)),
+        ("deep", 0, ("deep", 25, 2048)),
         ("deep", 2, ("concise", 20, 1536)),
         ("concise", 0, ("concise", 20, 1536)),
         ("", 0, ("default", 20, 2048)),
@@ -46,11 +46,10 @@ def test_overrides_and_legacy(monkeypatch):
     assert (controls["reasoning_effort"], controls["reasoning_budget_tokens"]) == (41, 1900)
 
 
-@pytest.mark.parametrize(
-    "running,effort,budget,tokens", [(1, 30, 2560, 3584), (2, 20, 1536, 3072)]
-)
+@pytest.mark.parametrize("running,effort,budget,tokens", [(1, 25, 2048, 3072), (2, 20, 1536, 2560)])
 def test_decision_budget(monkeypatch, running, effort, budget, tokens):
     monkeypatch.setenv("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "1")
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: {})
     state = MagicMock()
     state.admission.slot_capacity.return_value = SimpleNamespace(running=running, queued=0)
     repl = MagicMock()

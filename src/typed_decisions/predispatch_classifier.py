@@ -958,12 +958,42 @@ def build_decision_model_telemetry(
         return {"request_id": request_id}
 
 
+_OFF_VALUES = ("0", "false", "no", "off")
+_MATH_SPAN_RE = re.compile(r"\$[^$\n]+\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]")
+_LATEX_CMD_RE = re.compile(
+    r"\\(?:frac|sum|int|sqrt|partial|nabla|infty|theta|alpha|beta|gamma|omega|lambda"
+    r"|leq|geq|neq|cdot|times)(?![A-Za-z])"
+)
+_DERIVE_CUE_RE = re.compile(
+    r"\b(?:prove|derive|calculate|compute|determine|find\s+the\s+(?:value|probability|number"
+    r"|acceleration|velocity|energy|minimum|maximum|expected|ratio|integral|limit|eigenvalue))\b",
+    re.IGNORECASE,
+)
+_MCQ_RE = re.compile(r"(?:^|\n)\s*\(?[A-E]\s*[).\]]")
+
+
+def _needs_simple_worker_tiebreak(prompt: str, *, difficulty_band: str = "") -> bool:
+    """True when a simple_worker verdict deserves a second look (quantitative/formal work)."""
+    if os.environ.get("ORCHESTRATOR_DM_SIMPLE_COMPLEX_TIEBREAK", "1").strip().lower() in _OFF_VALUES:
+        return False
+    if str(difficulty_band or "").strip().lower() in ("medium", "hard"):
+        return True
+    text = str(prompt or "")
+    if len(_MATH_SPAN_RE.findall(text)) >= 2 or len(_LATEX_CMD_RE.findall(text)) >= 2:
+        return True
+    if _DERIVE_CUE_RE.search(text):
+        if any(m in text for m in ("$", "\\", "^", "=", ">=", "<=")) or _MCQ_RE.search(text):
+            return True
+    return False
+
+
 def run_pre_routing_gate(
     prompt: str,
     context: str = "",
     *,
     timeout_s: float | None = None,
     memrl_priors: dict[str, Any] | None = None,
+    difficulty_band: str = "",
 ) -> dict[str, Any]:
     """Bound the entire gate (tokenization, inference, optional elephant tie-break).
 
@@ -998,6 +1028,17 @@ def run_pre_routing_gate(
 
     snapshot_lock = threading.Lock()
     knowline_result: dict[str, Any] | None = None
+
+    def concise_upgrade(choice: str, tier: str) -> str:
+        if (
+            choice == "simple_worker"
+            and tier == "none"
+            and os.environ.get("ORCHESTRATOR_DM_COMPLEX_SIMPLE_CONCISE", "1").strip().lower()
+            not in _OFF_VALUES
+            and _needs_simple_worker_tiebreak(prompt, difficulty_band=difficulty_band)
+        ):
+            return "concise"
+        return tier
 
     def fallback_result(reason: str) -> dict[str, Any]:
         with snapshot_lock:
@@ -1134,6 +1175,7 @@ def run_pre_routing_gate(
                     }[choice]
                     if abstention == "unknown":
                         target = "architect_general"
+                    snap_tier = concise_upgrade(choice, thinking_tier) if routing_v2 else thinking_tier
                     with snapshot_lock:
                         knowline_result = {
                             **base,
@@ -1142,14 +1184,19 @@ def run_pre_routing_gate(
                             "total_orchestration_decisions": calls,
                             "decision_model_gate": {
                                 "role": target,
-                                "thinking_tier": thinking_tier,
+                                "thinking_tier": snap_tier,
                                 "catalogues": list(decisions),
                             },
                         }
+                complex_simple = (
+                    routing_v2
+                    and choice == "simple_worker"
+                    and _needs_simple_worker_tiebreak(prompt, difficulty_band=difficulty_band)
+                )
                 borderline_simple = (
                     routing_v2
                     and choice == "simple_worker"
-                    and (max_prob is None or 0.50 <= max_prob < tiebreak_conf)
+                    and ((max_prob is None or 0.50 <= max_prob < tiebreak_conf) or complex_simple)
                 )
                 if (
                     choice not in ("architect_consult", "uncertain")
@@ -1165,6 +1212,11 @@ def run_pre_routing_gate(
             }[choice]
             if abstention == "unknown":
                 target = "architect_general"
+            if routing_v2:
+                upgraded = concise_upgrade(choice, thinking_tier)
+                if upgraded != thinking_tier:
+                    thinking_tier = upgraded
+                    decisions[-1]["thinking_tier"] = thinking_tier
             result_queue.put(
                 {
                     **base,

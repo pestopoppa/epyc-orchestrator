@@ -821,7 +821,10 @@ def select_initial_route(
         def inspect_gate():
             gate_meta.update(
                 run_pre_routing_gate(
-                    request.prompt, request.context or "", memrl_priors=memrl_priors
+                    request.prompt,
+                    request.context or "",
+                    memrl_priors=memrl_priors,
+                    difficulty_band=str((heuristic_priors or {}).get("difficulty_band") or ""),
                 )
             )
             gate = gate_meta.get("decision_model_gate") or {}

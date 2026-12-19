@@ -150,7 +150,7 @@ def _needs_abstention_escalation(answer: str, prompt: str) -> bool:
         return False
     if re.match(r"^\s*\[Attempt\s+\d+:", answer, re.IGNORECASE):
         return True
-    if len(answer.strip()) > 450 or re.search(
+    if re.search(
         r"\b(?:say\s+['\"]?i\s+don'?t\s+know|respond\s+['\"]?i\s+don'?t\s+know|"
         r"if\s+(?:the\s+)?(?:context|passage|document|text)\s+does\s+not|"
         r"unanswerable|insufficient\s+information)\b",
@@ -158,15 +158,18 @@ def _needs_abstention_escalation(answer: str, prompt: str) -> bool:
         re.IGNORECASE,
     ):
         return False
-    return bool(
-        re.search(
-            r"\b(?:i\s+don'?t\s+know|i\s+do\s+not\s+know|"
-            r"i\s+need\s+to\s+(?:research|find|search)|"
-            r"don'?t\s+have\s+sufficient\s+confidence|not\s+confident\s+enough\s+to)\b",
-            answer,
-            re.IGNORECASE,
-        )
+    stripped = answer.strip()
+    match = re.search(
+        r"\b(?:i\s+don'?t\s+know|i\s+do\s+not\s+know|"
+        r"i\s+need\s+to\s+(?:research|find|search)|"
+        r"don'?t\s+have\s+sufficient\s+confidence|not\s+confident\s+enough\s+to|"
+        r"(?:don'?t|do\s+not)\s+have\s+(?:reliable|enough|sufficient)\s+information|"
+        r"cannot\s+(?:verify|confirm)|unable\s+to\s+(?:verify|confirm|determine)|"
+        r"lack\s+sufficient\s+(?:information|data|context))\b",
+        stripped,
+        re.IGNORECASE,
     )
+    return bool(match and (len(stripped) <= 450 or (len(stripped) <= 1000 and match.start() < 350)))
 
 
 _NO_TOOLS_REMINDER = (
@@ -433,9 +436,10 @@ def _execute_direct_with_budget(
     )
     gate_telemetry = None
     direct_called = False
+    primary_direct_meta: dict | None = None
 
     def direct_call(n_tokens: int, prompt_override: str | None = None) -> str:
-        nonlocal direct_called
+        nonlocal direct_called, primary_direct_meta
         direct_called = True
         if not is_ds41f:
             controls = nullcontext()
@@ -468,10 +472,10 @@ def _execute_direct_with_budget(
                 )
                 if queue_depth < max(1, env_int("ORCHESTRATOR_DS41F_QUEUE_CONCISE_DEPTH", 2)):
                     if "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT" not in os.environ:
-                        effort = max(1, min(100, env_int("ORCHESTRATOR_DS41F_DEEP_EFFORT", 30)))
+                        effort = max(1, min(100, env_int("ORCHESTRATOR_DS41F_DEEP_EFFORT", 25)))
                     budget = min(
                         max(256, n_tokens - 512),
-                        max(256, env_int("ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS", 2560)),
+                        max(256, env_int("ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS", 2048)),
                     )
             controls = thinking_controls_scope(
                 enable_thinking=True,
@@ -488,6 +492,10 @@ def _execute_direct_with_budget(
                 json_schema=request.output_schema,
                 n_probs=effective_n_probs,
             )
+        if hasattr(primitives, "get_last_inference_meta"):
+            _m = primitives.get_last_inference_meta() or {}
+            if _m.get("completion_probabilities"):
+                primary_direct_meta = _m
         if is_mcq and request.output_schema is None:
             options = sorted(set(re.findall(r"(?:^|\n)\s*\(?([A-J])\s*[).\]]", request.prompt)))
             output = _mcq_final(
@@ -697,9 +705,14 @@ def _execute_direct_with_budget(
     if gate_enabled and direct_called and answer and not answer.startswith("[ERROR"):
         try:
             meta = (
-                primitives.get_last_inference_meta() or {}
-                if hasattr(primitives, "get_last_inference_meta")
-                else {}
+                primary_direct_meta
+                if isinstance(primary_direct_meta, dict)
+                and primary_direct_meta.get("completion_probabilities")
+                else (
+                    primitives.get_last_inference_meta() or {}
+                    if hasattr(primitives, "get_last_inference_meta")
+                    else {}
+                )
             )
             summary = summarize_completion_probabilities(
                 meta.get("completion_probabilities"), answer_text=answer

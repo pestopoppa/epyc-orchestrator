@@ -745,6 +745,59 @@ def _is_unrendered_tool_final(answer: str, tool_outputs: Any, invoked_tools: Any
     return None
 
 
+def _salvage_on_repeated_nudges(ctx: Ctx, state: Any, artifacts: dict[str, Any]) -> str | None:
+    """Wave CH-4: one bounded no-tools call to emit the final answer from prior work. Fail-open."""
+    if os.environ.get("ORCHESTRATOR_REPL_NUDGE_SALVAGE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    try:
+        primitives = getattr(ctx.deps, "primitives", None)
+        if primitives is None or not callable(getattr(primitives, "llm_call", None)):
+            return None
+        get_deadline = getattr(primitives, "get_request_deadline_s", None)
+        if callable(get_deadline):
+            deadline = get_deadline()
+            if isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and (
+                deadline - time.perf_counter() < 15.0
+            ):
+                return None
+        last_output = str(getattr(state, "last_output", "") or "")[-3000:]
+        shown = {k: v for k, v in (artifacts or {}).items() if not str(k).startswith("_")}
+        art_text = repr(shown)[:3000] if shown else ""
+        if not last_output.strip() and not art_text:
+            return None
+        prompt = str(getattr(state, "prompt", "") or "")
+        context = str(getattr(state, "context", "") or "")
+        parts = [f"Task:\n{prompt}"]
+        if context and len(context) <= 2000:
+            parts.append(f"Context:\n{context}")
+        if last_output.strip():
+            parts.append(f"Your prior work (latest output):\n{last_output}")
+        if art_text:
+            parts.append(f"Artifacts produced:\n{art_text}")
+        parts.append(
+            "Using your prior work above, emit ONLY the final answer or the complete runnable "
+            "solution code. No REPL wrapper, no FINAL(...) boilerplate, no commentary."
+        )
+        from src.backends.repl_thinking_budget import thinking_controls_scope
+
+        with thinking_controls_scope(enable_thinking=False):
+            salvaged = primitives.llm_call(
+                "\n\n".join(parts),
+                role=str(state.current_role),
+                n_tokens=2048,
+                skip_suffix=True,
+            )
+        if not isinstance(salvaged, str):
+            return None
+        salvaged = salvaged.strip()
+        if not salvaged or salvaged.startswith(("[ERROR:", "[FAILED:")):
+            return None
+        return salvaged
+    except Exception:
+        log.warning("Wave CH-4 nudge salvage failed; falling back to END_FAIL", exc_info=True)
+        return None
+
+
 def decide_after_turn(
     ctx: Ctx,
     output: str,
@@ -933,6 +986,9 @@ def decide_after_turn(
                         f"Escalating after {max_nudges} repeated nudges",
                     )
                     return TurnTransition(action=TurnAction.ESCALATE, escalate_role=escalate_to)
+            salvaged = _salvage_on_repeated_nudges(ctx, state, artifacts)
+            if salvaged:
+                return TurnTransition(action=TurnAction.END_OK, answer=salvaged)
             msg = (
                 repeated_nudge_failure(state.current_role, nudge)
                 if repeated_nudge_failure is not None
