@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-19T05:35:15Z'
+compiled_at: '2026-12-19T12:33:43Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 2f8ff52b2f53eef339df25d237611098b031cfdb694d342b4ff87f5407044bf2
-    repo_commit: 055b4d28
+    sha256: e2a1fa88cda0385ad9ce1a9a0cecc18fffa0b327cfefbd5ccb456e87ec3c561d
+    repo_commit: 6e552926
   descriptors:
     path: orchestration/model_descriptors.yaml
     sha256: e430cd69f4cdb2a5d12c858e19301067d2f547da436582cd8e7cbc5bb1b0469d
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: 872412707cc10f9b70088c08357598f59ca8084cefcf40d639e8a034f881a844
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   stack_numa:
     path: scripts/server/stack_numa.py
     sha256: 86c952a6615fbe3831a57d93793fc381d324b1219042e3e624654d9ceb8fc720
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 39c58e7f21498a56f85f6bf6217e4285f5ab824455e883b2c6c82bba0a14a538
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   stack_topology:
     path: orchestration/stack_topology.yaml
     sha256: b9c6aa8a40bd588e1108cfce8ca2466b3c8bac00e0d1fde1fefbfc47197087f3
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
     sha256: 6c69aa4fedb5c90988f6099df91d2ae13647c3cf48048f7187e008f889958af6
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: 055b4d28
+    repo_commit: 6e552926
 roles:
   architect_critic:
     role: architect_critic
@@ -322,7 +322,7 @@ roles:
       binding: server_mode.direct
       ports:
       - 8074
-      slots: 1
+      slots: 2
       tier: hot
       default_launch: true
       effective_context_tokens: 262144
@@ -337,7 +337,7 @@ roles:
           mode: default
           alias: false
           cpu_shape_class: half
-          slots: 1
+          slots: 2
         primary_roles:
         - architect_general
         modes:
@@ -354,9 +354,9 @@ roles:
           kmp_blocktime: 10
           cache:
             context_tokens: 262144
-            slots: 1
+            slots: 2
             slots_by_port:
-              8074: 1
+              8074: 2
             ubatch: 2048
             kv_type_k: q8_0
             kv_type_v: q8_0
@@ -684,7 +684,7 @@ roles:
       binding: server_mode.model_role
       ports:
       - 8074
-      slots: 1
+      slots: 2
       tier: hot
       default_launch: false
       effective_context_tokens: null

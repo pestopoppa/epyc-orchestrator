@@ -524,6 +524,16 @@ def _role_config_for_backend(registry: Any | None, role: str):
     )
 
 
+def _is_local_queue_timeout(err_text: str) -> bool:
+    """True when the error is a local region-admission queue wait timeout."""
+    return (
+        "region admission deadline exceeded" in err_text
+        or "admission_queue_timeout" in err_text
+        or "queue admission timeout" in err_text
+        or ("cpu_region:" in err_text and "timeout" in err_text.lower())
+    )
+
+
 def _backend_manages_region_locks(backend: Any) -> bool:
     """True for backends that acquire cpu_region_lock internally."""
     return hasattr(backend, "_dispatch") and hasattr(backend, "_tap_dispatch_metadata")
@@ -1232,10 +1242,7 @@ class InferenceMixin:
             # Local region-admission queue wait is not an unreachable backend;
             # switching roles would only burn grace time with a mismatched prompt.
             _err_text = str(primary_error)
-            if (
-                "region admission deadline exceeded" in _err_text
-                or "admission_queue_timeout" in _err_text
-            ):
+            if _is_local_queue_timeout(_err_text):
                 raise
 
             from src.roles import get_fallback_roles

@@ -7858,7 +7858,7 @@ server_mode:
     no_mmap: true
     url: http://localhost:8074
     port: 8074
-    slots: 1
+    slots: 2
     cache_ram: 0  # Wave BP: DS41F cache-restore corruption (T1681..T1703)
     ctx_checkpoints: 0
     kv_unified: false
@@ -7869,7 +7869,7 @@ server_mode:
       kv_unified: false
       n_ctx: 262144
       slots_by_shape:
-        half: 1
+        half: 2
       kv_quant:
         k: q8_0
         v: q8_0

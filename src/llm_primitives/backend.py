@@ -36,7 +36,7 @@ def _certified_native_batch_width(
         role.strip()
         for role in os.environ.get(
             "ORCHESTRATOR_NATIVE_BATCH_SHARED_ROLES",
-            "frontdoor,worker_general,coder_escalation,architect_critic,ingest_long_context",
+            "frontdoor,worker_general,coder_escalation,architect_critic,architect_general,ingest_long_context",
         ).split(",")
         if role.strip()
     }
