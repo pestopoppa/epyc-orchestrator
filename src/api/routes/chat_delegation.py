@@ -58,6 +58,7 @@ from .chat_delegation_config import (
     PHASE_A_CPU_MIN_SECONDS,
     DelegationConfig,
     _architect_thinking_controls,
+    _live_architect_queue_depth,
     _delegation_config,
     _delegation_local,
     _delegation_specialist_turn_token_cap,
@@ -248,6 +249,8 @@ def _run_architect_decision(
     *,
     synthesis: bool = False,
     telemetry: dict | None = None,
+    thinking_tier: str = "",
+    state: "Any | None" = None,
 ) -> tuple:
     """Run architect's mini-REPL decision loop (Phase A).
 
@@ -385,21 +388,31 @@ def _run_architect_decision(
                 "timeout",
                 "DeadlineExhausted; timeout",
             )
-        n_tok = max(
-            (
-                _ds41f_think_tokens(architect_role, synthesis)
-                if _architect_thinking_controls(architect_role, 3072, synthesis=synthesis).get(
-                    "enable_thinking"
-                )
-                else (_delegation_synth_min_tokens() if synthesis else 1536)
+        q_depth = (
+            _live_architect_queue_depth(architect_role, state=state, primitives=primitives)
+            if architect_role in DS41F_ROLES else None
+        )
+        profile_controls = _architect_thinking_controls(
+            architect_role,
+            1_000_000_000,
+            synthesis=synthesis,
+            thinking_tier=thinking_tier,
+            queue_depth=q_depth,
+        )
+        if architect_role in DS41F_ROLES and profile_controls.get("enable_thinking"):
+            budget = int(profile_controls.get("reasoning_budget_tokens") or 0)
+            floor = max(2048, budget + 768) if synthesis else max(3072, budget + 1024)
+        else:
+            floor = (
+                (_delegation_synth_min_tokens() if synthesis else 1536)
+                if architect_role in DS41F_ROLES
+                else 1024
             )
-            if architect_role in DS41F_ROLES
-            else 1024,
-            (
-                _architect_decision_token_budget(architect_role)
-                if _aturn == 0
-                else _architect_compute_token_budget(architect_role)
-            ),
+        n_tok = max(
+            floor,
+            _architect_decision_token_budget(architect_role)
+            if _aturn == 0
+            else _architect_compute_token_budget(architect_role),
         )
         # Direct answers may still include verification after the first line.
         # Stop only on a newline-terminated investigation directive, never D|A.
@@ -409,7 +422,13 @@ def _run_architect_decision(
         # kill generation and keep whatever answer appeared between them.
         _think_reentry_re = re.compile(r"</think>.*<think>", re.DOTALL)
 
-        _think_controls = _architect_thinking_controls(architect_role, n_tok, synthesis=synthesis)
+        _think_controls = _architect_thinking_controls(
+            architect_role,
+            n_tok,
+            synthesis=synthesis,
+            thinking_tier=thinking_tier,
+            queue_depth=q_depth,
+        )
         ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
             _think_controls.get("enable_thinking")
         )
@@ -453,11 +472,12 @@ def _run_architect_decision(
         primitives._early_stop_check = _architect_early_stop
         try:
             with (
-                _delegation_deadline_context(primitives, deadline)
-                if isinstance(deadline, (int, float))
-                else nullcontext()
-            ), thinking_controls_scope(
-                **_architect_thinking_controls(architect_role, n_tok, synthesis=synthesis)
+                (
+                    _delegation_deadline_context(primitives, deadline)
+                    if isinstance(deadline, (int, float))
+                    else nullcontext()
+                ),
+                thinking_controls_scope(**_think_controls),
             ):
                 raw = primitives.llm_call(
                     full_prompt,
@@ -559,9 +579,11 @@ def _run_architect_decision(
             )
         else:
             arch_response = _extract_toon_decision(stripped)
-        if arch_response and arch_response.startswith("D|") and _architect_output_leak(
+        if (
             arch_response
-        ) in ("empty_direct", "architect_brief"):
+            and arch_response.startswith("D|")
+            and _architect_output_leak(arch_response) in ("empty_direct", "architect_brief")
+        ):
             arch_response = None  # WAVE-BS-1: never accept an empty/brief D| decision
         if arch_response:
             break
@@ -619,11 +641,7 @@ def _run_architect_decision(
                     if stripped and re.match(r"^[DI]\|", stripped)
                     else (f"D|{stripped}" if stripped else raw)
                 )
-                leak = (
-                    None
-                    if candidate.startswith("I|")
-                    else _architect_output_leak(candidate)
-                )
+                leak = None if candidate.startswith("I|") else _architect_output_leak(candidate)
                 if leak:
                     failed = _forced_answer_retry(leak)
                     if failed is None:
@@ -646,9 +664,7 @@ def _run_architect_decision(
         if not code.strip():
             # No code extracted, treat raw output as direct answer -- unless it
             # is a leak that must never be served (WAVE-BS-1).
-            leak = _architect_output_leak(stripped) or (
-                "empty_direct" if not stripped else None
-            )
+            leak = _architect_output_leak(stripped) or ("empty_direct" if not stripped else None)
             if leak:
                 failed = _forced_answer_retry(leak)
                 if failed is None:
@@ -1020,6 +1036,7 @@ class _DelegationRun:
     interaction: "Any"
     stats: dict
     tool_context: dict | None = None
+    thinking_tier: str = ""
     reports: list[str] = field(default_factory=list)
     full_reports: list[str] = field(default_factory=list)
     previous_brief_keys: set[str] = field(default_factory=set)
@@ -1779,6 +1796,7 @@ def _architect_delegated_answer(
     max_loops: int = 3,
     force_response_on_cap: bool = True,
     tool_context: dict | None = None,
+    thinking_tier: str = "",
 ) -> tuple[str, dict]:
     """Multi-loop architect delegation: architect decides, specialist investigates.
 
@@ -1885,6 +1903,7 @@ def _architect_delegated_answer(
         interaction=interaction,
         stats=stats,
         tool_context=tool_context,
+        thinking_tier=thinking_tier,
         reports=reports,
         previous_brief_keys=previous_brief_keys,
         delegate_history=delegate_history,
@@ -1947,15 +1966,11 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     request_deadline = primitives.get_request_deadline_s()
     if isinstance(request_deadline, (int, float)):
         try:
-            repair_tail_cfg = float(
-                os.environ.get("ORCHESTRATOR_DELEGATION_REPAIR_TAIL_S", "15.0")
-            )
+            repair_tail_cfg = float(os.environ.get("ORCHESTRATOR_DELEGATION_REPAIR_TAIL_S", "15.0"))
         except ValueError:
             repair_tail_cfg = 15.0
         repair_tail_s = (
-            max(0.0, repair_tail_cfg)
-            if (request_deadline - orchestration_started) > 60.0
-            else 0.0
+            max(0.0, repair_tail_cfg) if (request_deadline - orchestration_started) > 60.0 else 0.0
         )
         delegation_deadline_s = min(delegation_deadline_s, request_deadline - repair_tail_s)
     stats.setdefault("report_handles", [])
@@ -2044,6 +2059,8 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 tool_context=tool_context,
                 synthesis=loop > 0,
                 telemetry=_phase_a_tele,
+                thinking_tier=run.thinking_tier,
+                state=run.state,
             )
         if _phase_a_tele.get("phase_a_typed_decision"):
             stats.setdefault("phase_a_typed_decision", []).extend(
@@ -2534,8 +2551,11 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     else 1536,
                     n_tokens,
                 )
-            with _delegation_deadline_context(primitives, delegation_deadline_s), thinking_controls_scope(
-                **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
+            with (
+                _delegation_deadline_context(primitives, delegation_deadline_s),
+                thinking_controls_scope(
+                    **_architect_thinking_controls(architect_role, n_tokens, synthesis=True)
+                ),
             ):
                 answer = primitives.llm_call(
                     forced_prompt,

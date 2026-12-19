@@ -166,6 +166,10 @@ class RoutingResult:
     reasoning_budget: int | None = None
     # Optional policy output, clamped to the decode reserve already used for admission.
     generation_max_tokens: int | None = None
+    # Decision-model gate metadata (empty when the gate did not run).
+    dm_route_tier: str = ""
+    dm_complexity: str = ""
+    thinking_tier: str = ""
 
     @property
     def role(self) -> str:

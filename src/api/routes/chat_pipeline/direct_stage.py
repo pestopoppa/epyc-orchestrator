@@ -182,6 +182,24 @@ def _closed_book_effort() -> int:
         return 15
 
 
+def _frontdoor_hard_thinking_budget(routing: RoutingResult, *, n_tokens: int) -> int | None:
+    if (
+        os.getenv("ORCHESTRATOR_FRONTDOOR_HARD_THINKING", "1").strip().lower()
+        in ("0", "false", "no", "off")
+        or n_tokens < 768
+    ):
+        return None
+    tier = str(getattr(routing, "thinking_tier", "") or "").strip().lower()
+    dm_rt = str(getattr(routing, "dm_route_tier", "") or "").strip().lower()
+    dm_comp = str(getattr(routing, "dm_complexity", "") or "").strip().lower()
+    if tier not in ("concise", "deep") and not (dm_rt == "uncertain" and dm_comp == "hard"):
+        return None
+    budget = max(128, env_int("ORCHESTRATOR_FRONTDOOR_HARD_THINKING_BUDGET", 768))
+    if tier == "deep":
+        budget = max(budget, 1024)
+    return int(min(budget, max(128, n_tokens - 512)))
+
+
 def _concise_lookup_hint(prompt: str) -> str:
     """Return a one-line concise-answer hint for exact lookup/MCQ prompts, else ''."""
     import os
@@ -421,6 +439,12 @@ def _execute_direct_with_budget(
         direct_called = True
         if not is_ds41f:
             controls = nullcontext()
+            if str(initial_role) == "frontdoor":
+                _fd_budget = _frontdoor_hard_thinking_budget(routing, n_tokens=n_tokens)
+                if _fd_budget is not None:
+                    controls = thinking_controls_scope(
+                        enable_thinking=True, reasoning_budget_tokens=_fd_budget
+                    )
         elif _closed_book_fast:
             _eff = _closed_book_effort()
             controls = (
@@ -429,10 +453,30 @@ def _execute_direct_with_budget(
                 else thinking_controls_scope(enable_thinking=True, reasoning_effort=min(100, _eff))
             )
         else:
+            effort = ds41f_reasoning_effort(None)
+            budget = max(256, n_tokens - 512) if is_mcq else None
+            if (
+                not is_mcq
+                and str(getattr(routing, "thinking_tier", "") or "").strip().lower() == "deep"
+                and os.getenv("ORCHESTRATOR_DS41F_DYNAMIC_THINKING_POLICY", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            ):
+                from src.api.routes.chat_delegation_config import _live_architect_queue_depth
+
+                queue_depth = _live_architect_queue_depth(
+                    "architect_general", state=state, primitives=primitives
+                )
+                if queue_depth < max(1, env_int("ORCHESTRATOR_DS41F_QUEUE_CONCISE_DEPTH", 2)):
+                    if "ORCHESTRATOR_DS41F_ARCHITECT_EFFORT" not in os.environ:
+                        effort = max(1, min(100, env_int("ORCHESTRATOR_DS41F_DEEP_EFFORT", 30)))
+                    budget = min(
+                        max(256, n_tokens - 512),
+                        max(256, env_int("ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS", 2560)),
+                    )
             controls = thinking_controls_scope(
                 enable_thinking=True,
-                reasoning_effort=ds41f_reasoning_effort(None),
-                reasoning_budget_tokens=max(256, n_tokens - 512) if is_mcq else None,
+                reasoning_effort=effort,
+                reasoning_budget_tokens=budget,
             )
         with controls:
             output = primitives.llm_call(

@@ -764,6 +764,34 @@ _ROUTING_GATE_QUESTIONS_V2 = (
 )
 
 
+_THINKING_TIER_QUESTION = Question(
+    id="thinking_tier",
+    kind=QuestionKind.CHOICE,
+    text=(
+        "What reasoning depth does the request need before emitting the final answer?"
+    ),
+    options=("none", "concise", "deep"),
+    option_descriptions=(
+        "Direct lookup, formatting, or simple QA; no reasoning needed.",
+        "Moderate reasoning, multiple-choice analysis, or standard coding/debugging.",
+        "Hard multi-step mathematical/scientific derivation, proof, or complex "
+        "algorithmic design.",
+    ),
+)
+
+_THINKING_TIER_DEFAULTS = {
+    "simple_worker": "none",
+    "hard_code_math": "concise",
+    "architect_consult": "deep",
+    "uncertain": "concise",
+}
+
+
+def _dm_thinking_tier_enabled() -> bool:
+    raw = os.environ.get("ORCHESTRATOR_DM_THINKING_TIER", "1")
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _routing_gate_questions() -> tuple[Question, ...]:
     override = os.environ.get("ORCHESTRATOR_DECISION_MODEL_ROUTING_V2")
     if override in ("0", "1"):
@@ -991,6 +1019,8 @@ def run_pre_routing_gate(
 
             questions = _routing_gate_questions()
             routing_v2 = questions is _ROUTING_GATE_QUESTIONS_V2
+            if routing_v2 and _dm_thinking_tier_enabled():
+                questions = (*_ROUTING_GATE_QUESTIONS_V2, _THINKING_TIER_QUESTION)
             tiebreak_conf = _routing_gate_tiebreak_conf()
             json_kwargs = {}
             if routing_v2:
@@ -1045,7 +1075,10 @@ def run_pre_routing_gate(
                 if result.failures:
                     raise ValueError("native decision failure")
                 values = {d.question_id: d.value for d in result.decisions}
-                if len(result.decisions) != 1 or set(values) != {"route_tier"}:
+                if len(result.decisions) != len(values) or set(values) not in (
+                    {"route_tier"},
+                    {"route_tier", "thinking_tier"},
+                ):
                     raise ValueError("incomplete decision catalogue")
                 choice = values["route_tier"]
                 complexity = {
@@ -1056,7 +1089,12 @@ def run_pre_routing_gate(
                 }
                 if choice not in complexity:
                     raise ValueError("invalid decision label")
-                decision = result.decisions[0]
+                thinking_tier = values.get("thinking_tier")
+                if thinking_tier is None:
+                    thinking_tier = _THINKING_TIER_DEFAULTS[choice]
+                elif thinking_tier not in ("none", "concise", "deep"):
+                    raise ValueError("invalid thinking tier")
+                decision = next(d for d in result.decisions if d.question_id == "route_tier")
                 probabilities = getattr(decision, "probabilities", None)
                 numeric_probs = [
                     float(p)
@@ -1081,6 +1119,7 @@ def run_pre_routing_gate(
                     "role": profile.role,
                     "route_tier": choice,
                     "complexity": complexity[choice],
+                    "thinking_tier": thinking_tier,
                     "abstention": abstention,
                 }
                 if confidence is not None:
@@ -1101,7 +1140,11 @@ def run_pre_routing_gate(
                             "decision_model_used": True,
                             "decision_model_decisions": calls,
                             "total_orchestration_decisions": calls,
-                            "decision_model_gate": {"role": target, "catalogues": list(decisions)},
+                            "decision_model_gate": {
+                                "role": target,
+                                "thinking_tier": thinking_tier,
+                                "catalogues": list(decisions),
+                            },
                         }
                 borderline_simple = (
                     routing_v2
@@ -1128,7 +1171,11 @@ def run_pre_routing_gate(
                     "decision_model_used": True,
                     "decision_model_decisions": calls,
                     "total_orchestration_decisions": calls,
-                    "decision_model_gate": {"role": target, "catalogues": decisions},
+                    "decision_model_gate": {
+                        "role": target,
+                        "thinking_tier": thinking_tier,
+                        "catalogues": decisions,
+                    },
                 }
             )
         except Exception as exc:

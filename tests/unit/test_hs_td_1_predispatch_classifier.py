@@ -73,7 +73,7 @@ def test_routing_gate_choice_and_tiebreak(monkeypatch, first, second, expected, 
         "routing_decider_domain",
     ][:calls]
     catalogue = result["decision_model_gate"]["catalogues"][-1]
-    assert set(catalogue) == {"role", "route_tier", "complexity", "abstention", "confidence"}
+    assert set(catalogue) == {"role", "route_tier", "complexity", "thinking_tier", "abstention", "confidence"}
     assert catalogue["abstention"] == (
         "unknown" if second and (second[0] == "uncertain" or second[1] < 0.5) else "known"
     )

@@ -22,9 +22,83 @@ DS41F_SYNTHESIS_EFFORT = 20
 DS41F_INVESTIGATION_BUDGET_TOKENS = 2048
 DS41F_SYNTHESIS_BUDGET_TOKENS = 1280
 
+DS41F_CONCISE_EFFORT = 20
+DS41F_CONCISE_BUDGET_TOKENS = 1536
+DS41F_DEEP_EFFORT = 30
+DS41F_DEEP_BUDGET_TOKENS = 2560
+DS41F_QUEUE_CONCISE_DEPTH = 2
+
+
+def _live_architect_queue_depth(
+    role: str, *, state: object | None = None, primitives: object | None = None
+) -> int:
+    admission = getattr(state, "admission", None) if state is not None else None
+    urls = getattr(primitives, "server_urls", None) if primitives is not None else None
+    raw = urls.get(role, "") if isinstance(urls, dict) else ""
+    if admission is None or not isinstance(raw, str) or not raw:
+        return 0
+    try:
+        total = 0
+        for url in raw.split(","):
+            u = url.strip()
+            if not u:
+                continue
+            snap = admission.slot_capacity(u, role=role)
+            if snap is not None:
+                total += int(getattr(snap, "running", 0)) + int(getattr(snap, "queued", 0))
+        return total
+    except Exception:
+        return 0
+
+
+def resolve_ds41f_thinking_profile(
+    *, synthesis: bool = False, thinking_tier: str = "", queue_depth: int = 0
+) -> tuple[str, int, int]:
+    if os.environ.get("ORCHESTRATOR_DS41F_DYNAMIC_THINKING_POLICY", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return (
+            "static",
+            DS41F_SYNTHESIS_EFFORT if synthesis else DS41F_INVESTIGATION_EFFORT,
+            DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else DS41F_INVESTIGATION_BUDGET_TOKENS,
+        )
+    concise_eff = max(
+        1, min(100, _env_int("ORCHESTRATOR_DS41F_CONCISE_EFFORT", DS41F_CONCISE_EFFORT))
+    )
+    concise_bud = max(
+        256, _env_int("ORCHESTRATOR_DS41F_CONCISE_BUDGET_TOKENS", DS41F_CONCISE_BUDGET_TOKENS)
+    )
+    deep_eff = max(1, min(100, _env_int("ORCHESTRATOR_DS41F_DEEP_EFFORT", DS41F_DEEP_EFFORT)))
+    deep_bud = max(256, _env_int("ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS", DS41F_DEEP_BUDGET_TOKENS))
+    threshold = max(
+        1, _env_int("ORCHESTRATOR_DS41F_QUEUE_CONCISE_DEPTH", DS41F_QUEUE_CONCISE_DEPTH)
+    )
+    if synthesis:
+        return (
+            "concise",
+            concise_eff,
+            _env_int(
+                "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS",
+                DS41F_SYNTHESIS_BUDGET_TOKENS,
+            ),
+        )
+    if queue_depth >= threshold or thinking_tier in ("none", "concise"):
+        return ("concise", concise_eff, concise_bud)
+    if thinking_tier == "deep":
+        return ("deep", deep_eff, deep_bud)
+    return ("default", DS41F_INVESTIGATION_EFFORT, DS41F_INVESTIGATION_BUDGET_TOKENS)
+
 
 def _architect_thinking_controls(
-    role: str, max_tokens: int, *, synthesis: bool = False
+    role: str,
+    max_tokens: int,
+    *,
+    synthesis: bool = False,
+    thinking_tier: str = "",
+    queue_depth: int | None = None,
 ) -> dict[str, object]:
     """DS41F phase defaults, with request-local caller controls taking precedence."""
     from src.backends.repl_thinking_budget import DS41F_ROLES, current_thinking_controls
@@ -46,6 +120,10 @@ def _architect_thinking_controls(
     budget_default = (
         DS41F_SYNTHESIS_BUDGET_TOKENS if synthesis else DS41F_INVESTIGATION_BUDGET_TOKENS
     )
+    if thinking_tier or queue_depth is not None:
+        _, effort_default, budget_default = resolve_ds41f_thinking_profile(
+            synthesis=synthesis, thinking_tier=thinking_tier, queue_depth=queue_depth or 0
+        )
     controls = {
         "enable_thinking": os.environ.get("ORCHESTRATOR_DS41F_ARCHITECT_THINKING", "1")
         .strip()
@@ -319,11 +397,7 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-PHASE_A_BUDGET_FRACTION = _env_float(
-    "ORCHESTRATOR_ARCHITECT_PHASE_A_BUDGET_FRACTION", 0.85
-)
+PHASE_A_BUDGET_FRACTION = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_BUDGET_FRACTION", 0.85)
 # CPU architect roles queue behind the CPU region lock; floor the Phase-A budget
 # so a queued first turn is not killed while waiting for admission.
-PHASE_A_CPU_MIN_SECONDS = _env_float(
-    "ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 300.0
-)
+PHASE_A_CPU_MIN_SECONDS = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 300.0)

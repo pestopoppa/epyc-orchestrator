@@ -41,17 +41,11 @@ def _delegation_diagnostics(
         if isinstance(e, dict)
     )
     repeated_edges = {
-        f"{src}->{dst}": n
-        for (src, dst), n in edge_counts.items()
-        if src and dst and n > 1
+        f"{src}->{dst}": n for (src, dst), n in edge_counts.items() if src and dst and n > 1
     }
     role_counts = Counter(role_history)
     repeated_roles = {r: n for r, n in role_counts.items() if n > 1}
-    infer = [
-        (e.get("inference_meta") or {})
-        for e in delegation_events
-        if isinstance(e, dict)
-    ]
+    infer = [(e.get("inference_meta") or {}) for e in delegation_events if isinstance(e, dict)]
     infer = [m for m in infer if m]
     avg_prompt_ms = None
     avg_gen_ms = None
@@ -91,9 +85,7 @@ def _delegation_diagnostics(
     dcp_seed = delegation_stats.get("dcp_seed")
     dcp_seed = dcp_seed if isinstance(dcp_seed, dict) else {}
     diag["dcp_seed_status"] = str(
-        dcp_seed.get("dcp_seed_status")
-        or delegation_stats.get("dcp_seed_status")
-        or "disabled"
+        dcp_seed.get("dcp_seed_status") or delegation_stats.get("dcp_seed_status") or "disabled"
     )
     diag["dcp_seed_duration_ms"] = float(
         dcp_seed.get("dcp_seed_duration_ms", delegation_stats.get("dcp_seed_duration_ms", 0.0))
@@ -112,8 +104,7 @@ def _delegation_diagnostics(
         dcp_seed.get("dcp_seed_tokens", delegation_stats.get("dcp_seed_tokens", 0)) or 0
     )
     diag["dcp_seed_files_count"] = int(
-        dcp_seed.get("dcp_seed_files_count", delegation_stats.get("dcp_seed_files_count", 0))
-        or 0
+        dcp_seed.get("dcp_seed_files_count", delegation_stats.get("dcp_seed_files_count", 0)) or 0
     )
     diag["dcp_seed_discovery_calls"] = int(
         dcp_seed.get(
@@ -154,12 +145,11 @@ def _execute_delegated(
     is_architect = str(initial_role) == "architect_general"
     # allow_delegation can override the feature flag per-request
     delegation_allowed = (
-        request.allow_delegation if request.allow_delegation is not None
+        request.allow_delegation
+        if request.allow_delegation is not None
         else features().architect_delegation
     )
-    use_delegation = (
-        is_architect and delegation_allowed
-    ) or execution_mode == "delegated"
+    use_delegation = (is_architect and delegation_allowed) or execution_mode == "delegated"
 
     if not (use_delegation and request.real_mode):
         return None
@@ -186,6 +176,7 @@ def _execute_delegated(
             architect_role=str(initial_role) if is_architect else "architect_general",
             max_loops=3,
             force_response_on_cap=True,
+            thinking_tier=getattr(routing, "thinking_tier", ""),
             tool_context=tool_context_for(routing.task_ir.get("task_type")),
         )
         answer = answer.strip() if answer else ""

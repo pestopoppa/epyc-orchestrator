@@ -624,7 +624,13 @@ def _route_request(
         except Exception as e:  # never fail a chat request on SkillBank bookkeeping
             log.warning("register_task_skills failed: %s", e)
 
+    _dm_gate = (decision_model_telemetry or {}).get("decision_model_gate") or {}
+    _dm_cats = _dm_gate.get("catalogues") or []
+    _dm_cat = _dm_cats[-1] if _dm_cats and isinstance(_dm_cats[-1], dict) else {}
     result = RoutingResult(
+        dm_route_tier=str(_dm_cat.get("route_tier") or ""),
+        dm_complexity=str(_dm_cat.get("complexity") or ""),
+        thinking_tier=str(_dm_gate.get("thinking_tier") or _dm_cat.get("thinking_tier") or ""),
         task_id=task_id,
         task_ir=task_ir,
         use_mock=use_mock,
