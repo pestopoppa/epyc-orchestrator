@@ -1929,7 +1929,18 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
     delegation_deadline_s = orchestration_started + total_budget_s
     request_deadline = primitives.get_request_deadline_s()
     if isinstance(request_deadline, (int, float)):
-        delegation_deadline_s = min(delegation_deadline_s, request_deadline)
+        try:
+            repair_tail_cfg = float(
+                os.environ.get("ORCHESTRATOR_DELEGATION_REPAIR_TAIL_S", "15.0")
+            )
+        except ValueError:
+            repair_tail_cfg = 15.0
+        repair_tail_s = (
+            max(0.0, repair_tail_cfg)
+            if (request_deadline - orchestration_started) > 60.0
+            else 0.0
+        )
+        delegation_deadline_s = min(delegation_deadline_s, request_deadline - repair_tail_s)
     stats.setdefault("report_handles", [])
     params = inspect.signature(primitives.llm_call).parameters
     supports_system = "system_prompt" in params or any(

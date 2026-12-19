@@ -388,7 +388,12 @@ async def _execute_proactive(
     # Avoid double-entry: if architect was already selected by routing, let
     # _execute_delegated() handle it (sequential TOON delegation path)
     initial_role = routing.routing_decision[0] if routing.routing_decision else "frontdoor"
-    if str(initial_role) == "architect_general":
+    # coder_escalation is Decision-Model-routed; proactive decomposition hijacks
+    # it at ~3x tokens for lower accuracy. Explicit force_role still wins.
+    if (
+        str(initial_role) in ("architect_general", "coder_escalation")
+        and _force_role != "proactive_delegation"
+    ):
         return None
 
     log.info(

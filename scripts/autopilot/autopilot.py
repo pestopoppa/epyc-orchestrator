@@ -2483,7 +2483,9 @@ def _replace_blacklisted_w8_candidate_action(
     w8_replay_pressure_text: str,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Keep W8 candidate generation from burning a trial on a known bad action."""
-    if not _w8_replay_pressure_active(w8_replay_pressure_text):
+    if action.get("type") != "numeric_trial" and not _w8_replay_pressure_active(
+        w8_replay_pressure_text
+    ):
         return action, rationale
     blocked = check_blacklist(action, blacklist)
     if not blocked:

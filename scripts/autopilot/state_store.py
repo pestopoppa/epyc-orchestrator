@@ -620,7 +620,11 @@ def _blacklist_expires_at(entry: dict[str, Any]) -> datetime | None:
     explicit = _parse_blacklist_datetime(entry.get("expires_at"))
     if explicit is not None:
         return explicit
-    added = _parse_blacklist_datetime(entry.get("added"))
+    added = None
+    for key in ("added", "recorded_at", "timestamp", "added_at"):
+        added = _parse_blacklist_datetime(entry.get(key))
+        if added is not None:
+            break
     ttl_days = _blacklist_ttl_days(entry)
     if added is None or ttl_days is None:
         return None
