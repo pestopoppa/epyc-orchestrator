@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -983,6 +984,217 @@ _MCQ_LETTER_REPAIR_INSTRUCTION = (
 )
 
 
+
+# ── WAVE-BT-1 SITE #1: MCQ-misroute forced answer as a 1-token native enum ──
+# Option-label lines: "A)", "A.", "A]", "A:", "(A)" at line start.
+_MCQ_OPTION_LABEL_RE = re.compile(r"(?:^|\n)\s*\(?([A-J])\s*[).\]:]", re.MULTILINE)
+_FALSEY_ENV = ("0", "false", "off", "no")
+
+
+def _mcq_misroute_native_typed_enabled() -> bool:
+    """``ORCHESTRATOR_MCQ_MISROUTE_NATIVE_TYPED`` (default ON)."""
+    raw = os.environ.get("ORCHESTRATOR_MCQ_MISROUTE_NATIVE_TYPED", "1")
+    return raw.strip().lower() not in _FALSEY_ENV
+
+
+def _mcq_option_letters(question: str) -> list[str]:
+    """Valid option letters: always A-D, extended contiguously through E..J when labelled."""
+    found = set(_MCQ_OPTION_LABEL_RE.findall(question or ""))
+    letters = ["A", "B", "C", "D"]
+    for letter in "EFGHIJ":
+        if letter not in found:
+            break
+        letters.append(letter)
+    return letters
+
+
+def _mcq_letter_grammar(letters: list[str]) -> str:
+    """GBNF whose only strings are the option letters, e.g. ``root ::= "A" | "B"``."""
+    return "root ::= " + " | ".join(f'"{letter}"' for letter in letters)
+
+
+def _mcq_native_typed_letter(
+    question: str, primitives: "LLMPrimitives", architect_role: str
+) -> str | None:
+    """One grammar-constrained call (thinking OFF, ``n_tokens=4``); ``None`` when invalid."""
+    from src.chat_completions_roles import thinking_off
+
+    letters = _mcq_option_letters(question)
+    prompt = (
+        "This is a multiple-choice question. Answer with exactly one option letter "
+        f"({', '.join(letters)}).\n\nQuestion: {question[:2000]}\n\nAnswer:"
+    )
+    with thinking_off():
+        out = primitives.llm_call(
+            neutralise_control_tokens(prompt),  # CT-12.3c
+            role=architect_role,
+            skip_suffix=True,
+            n_tokens=4,
+            grammar=_mcq_letter_grammar(letters),
+            temperature=0.0,
+        )
+    letter = _strip_think(str(out or "")).strip()
+    return letter if letter in letters else None
+
+
+# ── WAVE-BT-1 SITE #2: Phase-A 2-phase think -> typed decision ──
+# Mode (ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE, default "shadow"):
+#   off     -- never fires; Phase-A is byte-identical to pre-BT.
+#   shadow  -- fires ONLY on a terminal miss: the forced-answer retry is
+#              exhausted and Phase-A would otherwise fail with
+#              unparseable_output. Clean parses and recoverable misses add
+#              zero calls / zero latency; telemetry records the trigger.
+#   enforce -- additionally fires on the FIRST miss (empty D|, think-only,
+#              DSML leak, brief leak, unexecuted code) in place of the
+#              free-form nudge, and on ambiguous turn-0 bare-text fallbacks.
+# The reasoning call itself (thinking budget, skip_suffix, early-stop hook)
+# is never altered; the typed call is a SEPARATE thinking-off call fed the
+# question plus the tail of that reasoning.
+PHASE_A_TYPED_DECISION_MODES = ("off", "shadow", "enforce")
+_PHASE_A_REASONING_TAIL_CHARS = 2000
+_PHASE_A_TYPED_N_TOKENS = 512
+_TYPED_TAG_RE = re.compile(r"</?\s*(?:answer|delegate|think)\b", re.I)
+
+
+def phase_a_typed_decision_mode() -> str:
+    raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow").strip().lower()
+    return raw if raw in PHASE_A_TYPED_DECISION_MODES else "shadow"
+
+
+def _phase_a_typed_schema() -> dict:
+    """``action`` enum plus the TD-21.4 repair-schema role/mode enums (live allow-lists)."""
+    props = _decision_repair_schema()["properties"]
+    return {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["direct", "delegate", "compute"]},
+            "answer": {"type": "string", "maxLength": 600},
+            "brief": {"type": "string", "maxLength": 1500},
+            "delegate_to": props["delegate_to"],
+            "delegate_mode": props["delegate_mode"],
+        },
+        "required": ["action", "answer", "brief", "delegate_to", "delegate_mode"],
+        "additionalProperties": False,
+    }
+
+
+def phase_a_reasoning_summary(raw: object, max_chars: int = _PHASE_A_REASONING_TAIL_CHARS) -> str:
+    """Tail of the architect's reasoning (orphan/closed/unclosed think, else visible text)."""
+    text = str(raw or "")
+    reasoning, _rest = _split_think(text)
+    if not reasoning:
+        match = re.search(r"<think>(.*?)(?:</think>|\Z)", text, re.S | re.I)
+        reasoning = match.group(1) if match else _strip_think(text)
+    if _has_dsml_markup(reasoning):
+        reasoning = _strip_dsml_markup(reasoning)
+    return reasoning.strip()[-max_chars:]
+
+
+def _coerce_typed_phase_a(out: object) -> dict | None:
+    """Validate a typed reply; any leak, protocol prefix, or bad shape -> ``None`` (fail-open)."""
+    text = _strip_think(str(out or "")).strip()
+    if not text or text.startswith("[ERROR:"):
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    action = obj.get("action")
+    answer = str(obj.get("answer") or "").strip()
+    brief = str(obj.get("brief") or "").strip()
+    if action == "direct":
+        if (
+            not _valid_direct_answer(answer)
+            or answer.startswith(("D|", "I|"))
+            or "[ERROR:" in answer.upper()
+            or _TYPED_TAG_RE.search(answer)
+            or _architect_output_leak(f"D|{answer}")
+        ):
+            return None
+        return {
+            "action": "direct",
+            "mode": "direct",
+            "answer": answer,
+            "brief": "",
+            "delegate_to": "",
+            "delegate_mode": "react",
+        }
+    if action == "delegate":
+        if not brief or _TYPED_TAG_RE.search(brief) or _has_dsml_markup(brief):
+            return None
+        roles = _valid_delegate_roles()
+        role = str(obj.get("delegate_to") or "") or "coder_escalation"
+        if role not in roles:
+            return None
+        mode = str(obj.get("delegate_mode") or "") or "react"
+        if mode not in ("react", "repl"):
+            return None
+        return {
+            "action": "delegate",
+            "mode": "investigate",
+            "answer": "",
+            "brief": brief,
+            "delegate_to": role,
+            "delegate_mode": mode,
+        }
+    if action == "compute":
+        return {"action": "compute"}
+    return None
+
+
+def emit_typed_phase_a_decision(
+    question: str,
+    reasoning: str,
+    *,
+    primitives: "LLMPrimitives",
+    architect_role: str,
+    n_tokens: int = _PHASE_A_TYPED_N_TOKENS,
+) -> dict | None:
+    """Phase 2 of think -> typed: a json_schema-constrained, thinking-off decision.
+
+    Returns a decision dict with an extra ``action`` key, or ``None`` when the
+    typed reply is invalid (callers then keep their legacy ladder). Raises on
+    transport errors; callers catch.
+    """
+    from src.chat_completions_roles import thinking_off
+
+    prompt = (
+        "Emit the final routing decision for the question as JSON, based on the "
+        "architect's reasoning below (do not re-solve from scratch).\n"
+        "action \"direct\": put only the concise final answer in `answer`.\n"
+        "action \"delegate\": put a concise self-contained task in `brief`, the "
+        "specialist in `delegate_to`, and the execution mode in `delegate_mode`.\n"
+        "action \"compute\": the reasoning still needs code execution to reach an answer.\n"
+        "Use empty strings for fields that do not apply.\n\n"
+        f"Question:\n{question[:4000]}\n\n"
+        f"Architect reasoning (tail):\n{reasoning}\n\nDecision JSON:"
+    )
+    with thinking_off():
+        out = primitives.llm_call(
+            neutralise_control_tokens(prompt),  # CT-12.3c
+            role=architect_role,
+            skip_suffix=True,
+            n_tokens=n_tokens,
+            json_schema=_phase_a_typed_schema(),
+            temperature=0.0,
+        )
+    return _coerce_typed_phase_a(out)
+
+
+def render_typed_phase_a_decision(decision: dict) -> str | None:
+    """Canonical native-tag form, read first by ``_parse_native_architect_decision``."""
+    if decision.get("action") == "direct":
+        return f"<answer>{decision['answer']}</answer>"
+    if decision.get("action") == "delegate":
+        return (
+            f'<delegate to="{decision["delegate_to"]}" mode="{decision["delegate_mode"]}">'
+            f"{decision['brief']}</delegate>"
+        )
+    return None
+
+
 def _apply_decision_guards(
     decision: dict,
     question: str,
@@ -1019,81 +1231,99 @@ def _apply_decision_guards(
                 f"Question: {question[:2000]}\n\n"
                 f"Answer with the letter only (A, B, C, or D).\n\nDecision:"
             )
-            try:
-                from src.chat_completions_roles import thinking_off
+            # WAVE-BT-1: 1-token grammar-constrained letter first; the legacy
+            # prose + repair ladder below stays as the fail-open fallback.
+            typed_letter = None
+            if _mcq_misroute_native_typed_enabled():
+                try:
+                    typed_letter = _mcq_native_typed_letter(question, primitives, architect_role)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("MCQ misroute native typed call failed: %s", exc)
+            if typed_letter:
+                decision = {
+                    "mode": "direct",
+                    "answer": typed_letter,
+                    "brief": "",
+                    "delegate_to": "",
+                    "delegate_mode": "react",
+                }
+                log.info("MCQ misroute recovered (native typed): D|%s", typed_letter)
+            else:
+                try:
+                    from src.chat_completions_roles import thinking_off
 
-                # RI-23: a 128-token letter answer — thinking OFF on the chat lane
-                # (no-op while thinking_roles_chat_lane is off).
-                with thinking_off():
-                    forced_raw = primitives.llm_call(
-                        neutralise_control_tokens(force_prompt),  # CT-12.3c
-                        role=architect_role,
-                        skip_suffix=True,
-                        n_tokens=128,
-                    )
-                forced_stripped = _strip_think(forced_raw).strip()
-                forced_decision = _extract_toon_decision(forced_stripped)
-                if forced_decision and forced_decision.startswith("D|"):
-                    decision = _parse_architect_decision(forced_decision)
-                    log.info("MCQ misroute recovered: architect answered D|%s", decision["answer"])
-                else:
-                    # Cheap fish first (unchanged): extract any single
-                    # letter A-D. Strip D|/I| prefix first to avoid matching
-                    # the protocol marker as an MCQ letter.
-                    _cleaned = re.sub(r"^[DI]\|", "", forced_stripped).strip()
-                    letter_match = re.search(r"\b([A-D])\b", _cleaned)
-                    if letter_match:
-                        decision = {
-                            "mode": "direct",
-                            "answer": letter_match.group(1),
-                            "brief": "",
-                            "delegate_to": "",
-                            "delegate_mode": "react",
-                        }
-                        log.info(
-                            "MCQ misroute recovered (letter extract): D|%s", decision["answer"]
+                    # RI-23: a 128-token letter answer — thinking OFF on the chat lane
+                    # (no-op while thinking_roles_chat_lane is off).
+                    with thinking_off():
+                        forced_raw = primitives.llm_call(
+                            neutralise_control_tokens(force_prompt),  # CT-12.3c
+                            role=architect_role,
+                            skip_suffix=True,
+                            n_tokens=128,
                         )
+                    forced_stripped = _strip_think(forced_raw).strip()
+                    forced_decision = _extract_toon_decision(forced_stripped)
+                    if forced_decision and forced_decision.startswith("D|"):
+                        decision = _parse_architect_decision(forced_decision)
+                        log.info("MCQ misroute recovered: architect answered D|%s", decision["answer"])
                     else:
-                        # TD-21.5: the fish missed -- one native-enum repair
-                        # turn on the SAME closed set (A-D), same
-                        # architect_role, instead of leaving the previous
-                        # mis-routed "investigate" decision silently in place
-                        # with no attempt at all.
-                        letter_result = parse_with_repair(
-                            forced_stripped,
-                            schema=_MCQ_LETTER_REPAIR_SCHEMA,
-                            complete=primitives_completer(primitives, architect_role),
-                            instruction=_MCQ_LETTER_REPAIR_INSTRUCTION,
-                            site="chat_delegation_decision.mcq_misroute_letter",
-                            # TD-21.34: the instruction already says "never guess a
-                            # letter the reply does not itself support" -- the
-                            # letter is an extracted fact (which letter the reply
-                            # gave), not a classification, so require_evidence
-                            # enforces the same contract the docstring promises.
-                            require_evidence=True,
-                        )
-                        if letter_result.status in ("parsed", "repaired"):
+                        # Cheap fish first (unchanged): extract any single
+                        # letter A-D. Strip D|/I| prefix first to avoid matching
+                        # the protocol marker as an MCQ letter.
+                        _cleaned = re.sub(r"^[DI]\|", "", forced_stripped).strip()
+                        letter_match = re.search(r"\b([A-D])\b", _cleaned)
+                        if letter_match:
                             decision = {
                                 "mode": "direct",
-                                "answer": letter_result.value["letter"],
+                                "answer": letter_match.group(1),
                                 "brief": "",
                                 "delegate_to": "",
                                 "delegate_mode": "react",
                             }
-                            log.info("MCQ misroute recovered (repair): D|%s", decision["answer"])
-                        else:
-                            # On a miss, keep the previous decision as-is.
-                            # It is already a schema-valid "investigate"
-                            # decision (not fabricated prose or a clamped
-                            # role) -- falling back to it is a safe no-op,
-                            # unlike TD-21.4's bare-text fallback.
-                            log.warning(
-                                "MCQ misroute letter repair failed (reason=%r); "
-                                "keeping prior decision",
-                                letter_result.reason,
+                            log.info(
+                                "MCQ misroute recovered (letter extract): D|%s", decision["answer"]
                             )
-            except Exception as exc:
-                log.warning("MCQ misroute re-prompt failed: %s", exc)
+                        else:
+                            # TD-21.5: the fish missed -- one native-enum repair
+                            # turn on the SAME closed set (A-D), same
+                            # architect_role, instead of leaving the previous
+                            # mis-routed "investigate" decision silently in place
+                            # with no attempt at all.
+                            letter_result = parse_with_repair(
+                                forced_stripped,
+                                schema=_MCQ_LETTER_REPAIR_SCHEMA,
+                                complete=primitives_completer(primitives, architect_role),
+                                instruction=_MCQ_LETTER_REPAIR_INSTRUCTION,
+                                site="chat_delegation_decision.mcq_misroute_letter",
+                                # TD-21.34: the instruction already says "never guess a
+                                # letter the reply does not itself support" -- the
+                                # letter is an extracted fact (which letter the reply
+                                # gave), not a classification, so require_evidence
+                                # enforces the same contract the docstring promises.
+                                require_evidence=True,
+                            )
+                            if letter_result.status in ("parsed", "repaired"):
+                                decision = {
+                                    "mode": "direct",
+                                    "answer": letter_result.value["letter"],
+                                    "brief": "",
+                                    "delegate_to": "",
+                                    "delegate_mode": "react",
+                                }
+                                log.info("MCQ misroute recovered (repair): D|%s", decision["answer"])
+                            else:
+                                # On a miss, keep the previous decision as-is.
+                                # It is already a schema-valid "investigate"
+                                # decision (not fabricated prose or a clamped
+                                # role) -- falling back to it is a safe no-op,
+                                # unlike TD-21.4's bare-text fallback.
+                                log.warning(
+                                    "MCQ misroute letter repair failed (reason=%r); "
+                                    "keeping prior decision",
+                                    letter_result.reason,
+                                )
+                except Exception as exc:
+                    log.warning("MCQ misroute re-prompt failed: %s", exc)
 
     # ── Short-answer delegation guard ──
     # If the architect wants to delegate but the brief is essentially a

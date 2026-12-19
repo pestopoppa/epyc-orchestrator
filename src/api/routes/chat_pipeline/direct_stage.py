@@ -58,6 +58,44 @@ _MCQ_RE = re.compile(
 )
 _MCQ_MAX_TOKENS = 2048
 
+
+def _mcq_final(primitives, prompt: str, output: str, role: str, options: list[str]) -> str:
+    """Resolve only the final letter after the unrestricted reasoning call."""
+    mode = os.getenv("ORCHESTRATOR_DIRECT_MCQ_TYPED_FINAL", "fallback").strip().lower()
+    if mode == "off" or len(options) < 2:
+        return output
+    reasoning, answer = split_orphan_think(output)
+    if "<think>" in answer:
+        start = answer.index("<think>") + len("<think>")
+        end = answer.find("</think>", start)
+        reasoning = answer[start:end] if end >= 0 else answer[start:]
+        answer = answer[end + len("</think>") :] if end >= 0 else ""
+    clean = re.fullmatch(r"(?:Answer:\s*)?\(?([A-J])\)?[.]?", answer.strip(), re.I)
+    letter = clean.group(1).upper() if clean else None
+    if letter in options and not (mode == "always" and reasoning.strip()):
+        return letter
+    if not reasoning and letter not in options:
+        reasoning = output
+    if mode == "always" and not reasoning.strip():
+        return output
+    grammar = "root ::= " + " | ".join(f'"{letter}"' for letter in options)
+    try:
+        with thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0):
+            final = primitives.llm_call(
+                f"{prompt}\n\n[Prior reasoning]\n{reasoning}\n[/Prior reasoning]\n"
+                "Return only the correct option letter.",
+                role=role,
+                n_tokens=4,
+                skip_suffix=True,
+                grammar=grammar,
+            ).strip()
+        if final in options:
+            return final
+    except Exception:
+        log.debug("Constrained MCQ final failed; retaining direct output", exc_info=True)
+    return output
+
+
 # Detect code-generation tasks to increase token budget and enforce code-only output.
 _CODE_TASK_RE = re.compile(
     r"(?:Write|Implement|Create|Build) (?:a |an? )?(?:Python|C\+\+|Java|program|solution|function)",
@@ -353,6 +391,15 @@ def _execute_direct_with_budget(
                 json_schema=request.output_schema,
                 n_probs=effective_n_probs,
             )
+        if is_mcq and request.output_schema is None:
+            options = sorted(set(re.findall(r"(?:^|\n)\s*\(?([A-J])\s*[).\]]", request.prompt)))
+            output = _mcq_final(
+                primitives,
+                prompt_override if prompt_override is not None else direct_prompt,
+                output,
+                str(initial_role),
+                options,
+            )
         return split_orphan_think(output)[1] if is_ds41f else output
 
     cascade_result = None
@@ -379,6 +426,7 @@ def _execute_direct_with_budget(
             enable_thinking,
             reasoning_budget_tokens,
             reasoning_effort=None,
+            json_schema=None,
         ):
             kwargs = {
                 "role": role,
@@ -386,6 +434,8 @@ def _execute_direct_with_budget(
                 "stop_sequences": stop_seqs,
                 "skip_suffix": True,
             }
+            if json_schema is not None:
+                kwargs["json_schema"] = json_schema
             for key, value in (
                 ("enable_thinking", enable_thinking),
                 ("reasoning_budget_tokens", reasoning_budget_tokens),

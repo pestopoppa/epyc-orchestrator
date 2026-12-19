@@ -155,6 +155,40 @@ INDEX_INPUT_WINDOW_SHARE = 0.5
 INDEX_CHARS_PER_TOKEN = 3
 
 
+COMPACTION_INDEX_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "index": {
+            "type": "array",
+            "maxItems": 40,
+            "items": {"type": "string", "maxLength": 300},
+        },
+    },
+    "required": ["index"],
+    "additionalProperties": False,
+}
+
+
+def _typed_index_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_TYPED_GRAPH_EXTRACTORS", "1") != "0"
+
+
+def _render_typed_index(raw: Any) -> Any:
+    """Render structured index JSON as bullet lines; pass plain text through."""
+    import json
+
+    if not isinstance(raw, str):
+        return raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if isinstance(data, dict) and isinstance(data.get("index"), list):
+        lines = [f"- {str(i).strip()}" for i in data["index"] if str(i).strip()]
+        return "\n".join(lines)
+    return raw
+
+
 def _cap_index_input(ctx: Any, text: str, prompt_chars: int = 0) -> str:
     """The NEWEST part of ``text`` that fits the index worker's window share
     (unknown window: the 32768-token fallback)."""
@@ -422,17 +456,33 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
             index_input = _cap_index_input(ctx, to_externalize, len(index_head))
             full_index_prompt = f"{index_head}{neutralise_control_tokens(index_input)}"  # CT-12.3c
             try:
-                if _use_inline_calls_in_tests():
-                    index = ctx.deps.primitives.llm_call(
-                        full_index_prompt,
-                        role=Role.WORKER_GENERAL.value,
+                typed = _typed_index_enabled()
+                prim = ctx.deps.primitives
+                kw: dict[str, Any] = {"role": Role.WORKER_GENERAL.value}
+                if typed:
+                    kw["json_schema"] = COMPACTION_INDEX_SCHEMA
+                    call_prompt = (
+                        full_index_prompt
+                        + '\n\nRespond with JSON: {"index": [<one bullet string per entry>]}.'
                     )
                 else:
-                    index = await asyncio.to_thread(
-                        ctx.deps.primitives.llm_call,
-                        full_index_prompt,
-                        role=Role.WORKER_GENERAL.value,
-                    )
+                    call_prompt = full_index_prompt
+                try:
+                    if _use_inline_calls_in_tests():
+                        index = prim.llm_call(call_prompt, **kw)
+                    else:
+                        index = await asyncio.to_thread(prim.llm_call, call_prompt, **kw)
+                except TypeError:
+                    if not typed:
+                        raise
+                    typed = False
+                    kw.pop("json_schema")
+                    if _use_inline_calls_in_tests():
+                        index = prim.llm_call(full_index_prompt, **kw)
+                    else:
+                        index = await asyncio.to_thread(prim.llm_call, full_index_prompt, **kw)
+                if typed:
+                    index = _render_typed_index(index)
             except Exception as exc:
                 log.warning("Compaction index generation failed, using fallback index: %s", exc)
                 index = None

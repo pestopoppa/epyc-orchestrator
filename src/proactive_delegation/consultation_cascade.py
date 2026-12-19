@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -22,6 +23,62 @@ DEFAULT_CASCADE_MIN_CHARS = 12000
 TIER3_REASONING_BUDGET_TOKENS = 1536
 
 
+SEED_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "constraints": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "eliminated": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "strategy": {"type": "string"},
+    },
+    "required": ["constraints", "eliminated", "strategy"],
+    "additionalProperties": False,
+}
+DISTILLATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "key_facts": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+        "summary": {"type": "string"},
+    },
+    "required": ["key_facts", "summary"],
+    "additionalProperties": False,
+}
+
+
+def _typed_frontdoor(llm_call_fn, prompt, schema, typed_prompt, **kwargs):
+    """Use a compact schema where supported, retaining legacy text on failure."""
+    if os.getenv("ORCHESTRATOR_CASCADE_TYPED_SCHEMA", "1").strip() == "0":
+        return llm_call_fn(prompt, **kwargs), None
+    try:
+        output = llm_call_fn(typed_prompt, json_schema=schema, **kwargs)
+    except Exception as exc:
+        if not isinstance(exc, TypeError) and not any(
+            word in str(exc).lower() for word in ("json_schema", "schema", "unsupported")
+        ):
+            raise
+        log.debug("Frontdoor schema rejected; using legacy text", exc_info=True)
+        return llm_call_fn(prompt, **kwargs), None
+    try:
+        data = json.loads(split_orphan_think(output)[1].strip())
+        if not isinstance(data, dict) or set(data) != set(schema["required"]):
+            raise ValueError("Invalid object fields")
+        for key, spec in schema["properties"].items():
+            value = data[key]
+            if spec["type"] == "string":
+                valid = isinstance(value, str)
+            else:
+                valid = (
+                    isinstance(value, list)
+                    and len(value) <= spec["maxItems"]
+                    and all(isinstance(item, str) for item in value)
+                )
+            if not valid:
+                raise ValueError("Invalid field type")
+        return output, data
+    except (ValueError, TypeError):
+        log.debug("Invalid frontdoor JSON; using legacy text", exc_info=True)
+        return output, None
+
+
 def prepend_initial_analysis(llm_call_fn, prompt: str) -> str:
     """Optionally seed an architect call; failed setup leaves the prompt intact."""
     if os.getenv("ORCHESTRATOR_ARCHITECT_FRONTDOOR_SEED", "0").strip().lower() not in {
@@ -31,16 +88,27 @@ def prepend_initial_analysis(llm_call_fn, prompt: str) -> str:
     }:
         return prompt
     try:
-        seed = llm_call_fn(
+        seed, data = _typed_frontdoor(
+            llm_call_fn,
             "Give terse initial analysis only, under these headings: Core constraints; "
             "Obvious eliminations / first steps; Candidate strategy. Do not solve fully.\n\n"
             + prompt,
+            SEED_SCHEMA,
+            "Return JSON with constraints (up to 4 strings), eliminated (up to 4 strings), "
+            "and strategy (string). Give terse initial analysis; do not solve fully.\n\n" + prompt,
             role="frontdoor",
             max_tokens=220,
             enable_thinking=False,
             reasoning_budget_tokens=0,
         )
-        seed = split_orphan_think(seed)[1].strip()
+        if data is not None:
+            seed = (
+                f"Constraints: {'; '.join(data['constraints'])}\n"
+                f"Eliminated: {'; '.join(data['eliminated'])}\n"
+                f"Strategy: {data['strategy']}"
+            )
+        else:
+            seed = split_orphan_think(seed)[1].strip()
     except Exception:
         log.debug("Frontdoor initial analysis failed", exc_info=True)
         return prompt
@@ -122,8 +190,13 @@ def run_tier2_first_consultation(
     raw_context, question = split_context_and_question(prompt)
     t1_start = time.perf_counter()
     try:
-        t1_out = llm_call_fn(
+        t1_out, data = _typed_frontdoor(
+            llm_call_fn,
             build_distillation_prompt(raw_context, question),
+            DISTILLATION_SCHEMA,
+            "Return JSON with key_facts (up to 6 strings) and summary (string). "
+            "Copy exact identifiers, flags, paths, and numbers verbatim.\n"
+            f"Context:\n{raw_context}\nQuestion:\n{question}",
             role="frontdoor",
             max_tokens=400,
             enable_thinking=False,
@@ -147,11 +220,15 @@ def run_tier2_first_consultation(
             time.perf_counter() - start,
         )
     t1_wall = time.perf_counter() - t1_start
+    if data is not None:
+        t1_out = json.dumps(
+            {"problem_statement": data["summary"] + "\nKey facts: " + "; ".join(data["key_facts"])}
+        )
     brief = parse_and_validate_brief(t1_out, raw_context, question, max_chars=max_brief_chars)
     rendered = brief.render_for_architect(max_chars=max_brief_chars)
     arch_prompt = (
         f"{rendered}\n\nAnswer the question concisely, preserving all exact identifiers, "
-        "flags, paths, and numbers verbatim."
+        f"flags, paths, and numbers verbatim.\n\n[Original Question]\n{question}"
     )
     t2_start = time.perf_counter()
     try:

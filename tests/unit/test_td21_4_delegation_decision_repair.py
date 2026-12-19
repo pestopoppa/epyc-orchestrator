@@ -274,6 +274,12 @@ class TestResolveArchitectDecisionFailurePath:
 
 
 class TestMcqMisrouteLetterRepair:
+    @pytest.fixture(autouse=True)
+    def _legacy_ladder_only(self, monkeypatch):
+        # WAVE-BT-1: these tests pin the legacy prose + repair ladder; the
+        # native 1-token typed call (default ON) is covered in test_waveBT.
+        monkeypatch.setenv("ORCHESTRATOR_MCQ_MISROUTE_NATIVE_TYPED", "0")
+
     MCQ_QUESTION = (
         "What is the capital of France?\n"
         "A) London\nB) Paris\nC) Berlin\nD) Madrid\n"

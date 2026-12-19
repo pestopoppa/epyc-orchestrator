@@ -80,6 +80,10 @@ from .chat_delegation_decision import (
     _parse_architect_decision,
     _parse_native_architect_decision,
     _strip_think,
+    emit_typed_phase_a_decision,
+    phase_a_reasoning_summary,
+    phase_a_typed_decision_mode,
+    render_typed_phase_a_decision,
     resolve_architect_decision,
 )
 from .chat_delegation_reports import (
@@ -265,8 +269,53 @@ def _run_architect_decision(
     _forced_nudges = 0
     _forced_retry_pending = False
 
+    # WAVE-BT-1: think -> typed decision (see PHASE_A_TYPED_DECISION_MODES for
+    # the exact trigger contract). Synthesis turns keep the legacy ladder: their
+    # decision depends on delegation reports the typed prompt does not carry.
+    _typed_mode = "off" if synthesis else phase_a_typed_decision_mode()
+    _phase_a_raw_full = ""
+
+    def _typed_phase_a(kind: str, trigger: str) -> str | None:
+        """Rendered canonical decision, or None (fail-open to the legacy path)."""
+        if _typed_mode == "off":
+            return None
+        typed = None
+        error = None
+        try:
+            typed = emit_typed_phase_a_decision(
+                question,
+                phase_a_reasoning_summary(_phase_a_raw_full),
+                primitives=primitives,
+                architect_role=architect_role,
+            )
+        except Exception as exc:  # noqa: BLE001 -- typed call is strictly fail-open
+            error = type(exc).__name__
+            log.warning("Phase-A typed decision failed (%s): %s", kind, exc)
+        rendered = render_typed_phase_a_decision(typed) if typed else None
+        if telemetry is not None:
+            telemetry.setdefault("phase_a_typed_decision", []).append(
+                {
+                    "mode": _typed_mode,
+                    "trigger": trigger,
+                    "kind": kind,
+                    "turn": _aturn,
+                    "action": (typed or {}).get("action"),
+                    "used": rendered is not None,
+                    **({"error": error} if error else {}),
+                }
+            )
+        return rendered
+
     def _forced_answer_retry(kind: str):
         nonlocal arch_last_output, _forced_nudges, _forced_retry_pending
+        if _typed_mode == "enforce" or (
+            _typed_mode == "shadow" and _forced_nudges >= _MAX_FORCED_ANSWER_NUDGES
+        ):
+            trigger = "enforce_miss" if _typed_mode == "enforce" else "terminal_miss"
+            rendered = _typed_phase_a(kind, trigger)
+            if rendered is not None:
+                log.info("Architect turn %d: %s output, typed decision (%s)", _aturn, kind, trigger)
+                return rendered, _aturn + 1, arch_repl._tool_invocations, None
         if _forced_nudges < _MAX_FORCED_ANSWER_NUDGES:
             _forced_nudges += 1
             _forced_retry_pending = True
@@ -419,6 +468,7 @@ def _run_architect_decision(
             )
         finally:
             primitives._early_stop_check = previous_early_stop
+        _phase_a_raw_full = raw  # WAVE-BT-1: full reasoning for the typed phase
 
         # Strip <think>...</think> tags (reasoning models), including
         # incomplete trailing blocks so mid-thought I|/D| aren't parsed.
@@ -561,6 +611,11 @@ def _run_architect_decision(
                     if failed is None:
                         continue
                     return failed
+                if _typed_mode == "enforce" and not candidate.startswith("I|"):
+                    # WAVE-BT-1: ambiguous bare-text fallback -> canonical typed decision.
+                    arch_response = _typed_phase_a("bare_text", "enforce_ambiguous")
+                    if arch_response is not None:
+                        break
                 arch_response = candidate
                 log.info(
                     "Architect turn 0: no TOON, treating raw output as D|answer (%d chars)",
@@ -1940,6 +1995,10 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 tool_context=tool_context,
                 synthesis=loop > 0,
                 telemetry=_phase_a_tele,
+            )
+        if _phase_a_tele.get("phase_a_typed_decision"):
+            stats.setdefault("phase_a_typed_decision", []).extend(
+                _phase_a_tele["phase_a_typed_decision"]
             )
         if _phase_a_tele:
             stats["python_executions"] = int(stats.get("python_executions", 0)) + int(

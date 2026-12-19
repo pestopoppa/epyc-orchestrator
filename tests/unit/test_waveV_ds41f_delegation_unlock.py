@@ -106,6 +106,7 @@ async def test_dispatch_respects_natural_and_explicit_modes(
 def test_direct_ds41f_controls_stops_budget_and_orphan(
     routing, state, monkeypatch, mcq, cap, retry
 ):
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_MCQ_TYPED_FINAL", "off")
     request = ChatRequest(
         prompt="Choose a value\nA) 42\nB) 41" if mcq else "Explain the evidence",
         real_mode=True,
@@ -212,6 +213,7 @@ def test_empty_ds41f_answer_does_not_restore_reasoning(prim):
 
 
 def test_other_direct_roles_keep_mcq_cap_and_stops(routing, state, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_MCQ_TYPED_FINAL", "off")
     monkeypatch.setattr(
         "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
         lambda *a, **k: False,

@@ -1068,6 +1068,63 @@ def parse_scratchpad_from_response(
     return summary, entries
 
 
+def _typed_graph_extractors_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_TYPED_GRAPH_EXTRACTORS", "1") != "0"
+
+
+SCRATCHPAD_EXTRACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "insights": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": sorted(SCRATCHPAD_CATEGORIES)},
+                    "insight": {"type": "string", "maxLength": 200},
+                },
+                "required": ["category", "insight"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["summary", "insights"],
+    "additionalProperties": False,
+}
+
+_SCRATCHPAD_JSON_SUFFIX = (
+    '\n\nRespond with a single JSON object: {"summary": <plain text summary>, '
+    '"insights": [{"category": <category>, "insight": <1-2 sentences>}]}.'
+)
+
+
+def parse_scratchpad_from_json(
+    raw: str, current_turn: int,
+) -> tuple[str, list[ScratchpadEntry]] | None:
+    """Parse structured extraction JSON; None if raw is not the typed shape."""
+    import json
+
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("insights"), list):
+        return None
+    entries: list[ScratchpadEntry] = []
+    for item in data["insights"]:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category", "")).strip().lower()
+        insight = str(item.get("insight", "")).strip()[:200]
+        if category in SCRATCHPAD_CATEGORIES and insight:
+            entries.append(ScratchpadEntry(
+                turn=current_turn, category=category, insight=insight,
+            ))
+    return str(data.get("summary", "")).strip(), entries
+
+
 def prune_scratchpad(
     entries: list[ScratchpadEntry],
     max_entries: int = MAX_SCRATCHPAD_ENTRIES,
@@ -1149,25 +1206,35 @@ async def summarize_session_with_worker(
         import asyncio
 
         worker_role = _session_summary_worker_role()
-        if inline:
-            raw = primitives.llm_call(
-                prompt,
-                role=worker_role,
-                n_tokens=n_tokens,
-            )
-        else:
-            raw = await asyncio.to_thread(
-                primitives.llm_call,
-                prompt,
-                role=worker_role,
-                n_tokens=n_tokens,
-            )
+        typed = extract_scratchpad and _typed_graph_extractors_enabled()
+        kwargs: dict[str, Any] = {"role": worker_role, "n_tokens": n_tokens}
+        call_prompt = prompt
+        if typed:
+            kwargs["json_schema"] = SCRATCHPAD_EXTRACTION_SCHEMA
+            call_prompt = prompt + _SCRATCHPAD_JSON_SUFFIX
+
+        async def _call(kw: dict[str, Any], pr: str) -> Any:
+            if inline:
+                return primitives.llm_call(pr, **kw)
+            return await asyncio.to_thread(primitives.llm_call, pr, **kw)
+
+        try:
+            raw = await _call(kwargs, call_prompt)
+        except TypeError:
+            if not typed:
+                raise
+            typed = False
+            raw = await _call({"role": worker_role, "n_tokens": n_tokens}, prompt)
 
         if raw and raw.strip() and not raw.lstrip().startswith("[ERROR"):
             if extract_scratchpad:
-                summary_text, entries = parse_scratchpad_from_response(
-                    raw, current_turn,
-                )
+                parsed = parse_scratchpad_from_json(raw, current_turn) if typed else None
+                if parsed is not None:
+                    summary_text, entries = parsed
+                else:
+                    summary_text, entries = parse_scratchpad_from_response(
+                        raw, current_turn,
+                    )
                 summary = (
                     f"[Session History — AI Summary]\n{summary_text}"
                     if summary_text
