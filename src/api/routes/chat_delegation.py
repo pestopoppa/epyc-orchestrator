@@ -1093,8 +1093,6 @@ def _is_coding_task(question: str) -> bool:
     return any(
         signal in question.lower()
         for signal in (
-            "codeforces",
-            "leetcode",
             "sample input",
             "input format",
             "output format",
@@ -1691,7 +1689,7 @@ def _delegation_compute_task(question: str) -> bool:
     """Allow CPU decode time and answer space for coding and computation."""
     return bool(
         re.search(
-            r"\b(?:code|coding|python|program|function|implement|algorithm|math|calculate|compute|solve|equation|probability|codeforces|leetcode|stdin|sample input|input format|output format)\b|\d\s*[-+*/^=]",
+            r"\b(?:code|coding|python|program|function|implement|algorithm|math|calculate|compute|solve|equation|probability|stdin|sample input|input format|output format)\b|\d\s*[-+*/^=]",
             question,
             re.IGNORECASE,
         )

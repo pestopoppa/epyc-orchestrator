@@ -1341,7 +1341,6 @@ def _apply_decision_guards(
                 "INPUT FORMAT",
                 "OUTPUT FORMAT",
                 "SAMPLE INPUT",
-                "Codeforces",
                 "Write a Python",
                 "def ",
                 "```python",
@@ -1376,7 +1375,7 @@ def _apply_decision_guards(
                 }
 
     # ── Coding task direct-answer guard ──
-    # If the question asks for code (CP, LeetCode, implementation tasks)
+    # If the question asks for code (algorithmic, function, or implementation tasks)
     # and the architect gives a short direct answer instead of delegating,
     # force delegation to coder.  The scorer expects runnable code, not a
     # numeric value like "4" or "-1".
@@ -1388,7 +1387,6 @@ def _apply_decision_guards(
             "SAMPLE OUTPUT",
             "reads from stdin",
             "writes to stdout",
-            "Codeforces",
             "Write a Python solution",
             "Write a Python function",
             "def ",
