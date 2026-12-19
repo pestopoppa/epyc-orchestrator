@@ -77,4 +77,4 @@ def test_nonempty_reject_reason(monkeypatch):
 
 def test_ds41f_outer_budget():
     role = next(iter(cd.DS41F_ROLES))
-    assert cd.PHASE_A_CPU_MIN_SECONDS + cd._min_synthesis_remaining_s(role) == 360
+    assert cd.PHASE_A_CPU_MIN_SECONDS + cd._min_synthesis_remaining_s(role) == 420

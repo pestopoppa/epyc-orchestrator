@@ -325,5 +325,5 @@ PHASE_A_BUDGET_FRACTION = _env_float(
 # CPU architect roles queue behind the CPU region lock; floor the Phase-A budget
 # so a queued first turn is not killed while waiting for admission.
 PHASE_A_CPU_MIN_SECONDS = _env_float(
-    "ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 240.0
+    "ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 300.0
 )

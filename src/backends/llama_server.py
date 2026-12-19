@@ -947,6 +947,9 @@ class LlamaServerBackend(ModelBackend):
         tokens_generated: int,
         elapsed: float,
         remaining_timeout: float,
+        prompt_tokens: int = 0,
+        prompt_eval_ms: float = 0.0,
+        generation_ms: float = 0.0,
     ) -> InferenceResult | None:
         """Try one thinking-off continuation; any failure preserves the original result."""
         if (
@@ -995,6 +998,11 @@ class LlamaServerBackend(ModelBackend):
             rescued_tokens = _server_count(usage.get("completion_tokens")) or 0
             total_tokens = tokens_generated + rescued_tokens
             total_elapsed = elapsed + time.perf_counter() - rescue_start
+            rescued_timings = data.get("timings") or {}
+            rescued_prompt_tokens = _server_count(usage.get("prompt_tokens")) or 0
+            total_prompt_ms = prompt_eval_ms + float(rescued_timings.get("prompt_ms") or 0.0)
+            total_gen_ms = generation_ms + float(rescued_timings.get("predicted_ms") or 0.0)
+            total_prompt_tokens = (prompt_tokens or 0) + rescued_prompt_tokens
             result = InferenceResult(
                 role=role_config.name,
                 output=rescued_text,
@@ -1007,10 +1015,22 @@ class LlamaServerBackend(ModelBackend):
                 failure_reason="",
                 completion_reason=data["choices"][0].get("finish_reason") or "stop",
                 reasoning_content=reasoning_text,
+                prompt_eval_ms=total_prompt_ms,
+                generation_ms=total_gen_ms,
+                predicted_per_second=(
+                    total_tokens / (total_gen_ms / 1000.0) if total_gen_ms > 0
+                    else (total_tokens / total_elapsed if total_elapsed > 0 else 0.0)
+                ),
+                prompt_tokens=total_prompt_tokens or None,
+                output_tokens_reported=total_tokens if total_tokens > 0 else None,
+                output_tokens_source=(
+                    "llama_server:/v1/chat/completions.usage.completion_tokens"
+                    if total_tokens > 0 else None
+                ),
             )
             logger.info(
-                "Thinking-exhausted same-role rescue succeeded for %s (rescued_chars=%d)",
-                role_config.name, len(rescued_text),
+                "Thinking-exhausted same-role rescue succeeded for %s (rescued_chars=%d, total_tokens=%d)",
+                role_config.name, len(rescued_text), total_tokens,
             )
             return result
         except Exception as exc:
@@ -1192,6 +1212,7 @@ class LlamaServerBackend(ModelBackend):
                 rescued = self._attempt_thinking_exhausted_rescue(
                     role_config, payload, reasoning_content or "", tokens_generated,
                     elapsed, _overall - (time.time() - start_time),
+                    prompt_tokens or 0, prompt_eval_ms, generation_ms,
                 )
                 if rescued is not None:
                     return rescued
@@ -2062,6 +2083,7 @@ class LlamaServerBackend(ModelBackend):
                 rescued = self._attempt_thinking_exhausted_rescue(
                     role_config, payload, "".join(reasoning_chunks), tokens_generated,
                     elapsed, _overall - (time.time() - start_time),
+                    prompt_tokens or 0, prompt_eval_ms, generation_ms,
                 )
                 if rescued is not None:
                     return rescued
