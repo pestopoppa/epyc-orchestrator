@@ -588,13 +588,18 @@ def _direct_native_batch_lock_spec(
         if (
             native_width > 1
             and _cross_role_mutex_enabled()
-            and str(workload_class or "") == "eval_batch"
-            and bool(str(batch_id or "").strip())
-            and (
-                str(placement_mode or "auto") != "mixed_role_split"
-                or lock_role == "eval_batch_frontdoor"
-            )
             and lock_idx == 0
+            and (
+                lock_role == "architect_general"
+                or (
+                    str(workload_class or "") == "eval_batch"
+                    and bool(str(batch_id or "").strip())
+                    and (
+                        str(placement_mode or "auto") != "mixed_role_split"
+                        or lock_role == "eval_batch_frontdoor"
+                    )
+                )
+            )
         ):
             return lock_role, lock_idx, native_width
     except Exception:
