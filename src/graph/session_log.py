@@ -1083,7 +1083,7 @@ SCRATCHPAD_EXTRACTION_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "category": {"type": "string", "enum": sorted(SCRATCHPAD_CATEGORIES)},
-                    "insight": {"type": "string", "maxLength": 200},
+                    "insight": {"type": "string"},
                 },
                 "required": ["category", "insight"],
                 "additionalProperties": False,

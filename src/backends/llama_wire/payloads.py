@@ -10,6 +10,21 @@ import httpx
 from src import spec_policy
 
 
+def sanitize_json_schema_for_llama_gbnf(schema: Any) -> Any:
+    """Copy of ``schema`` without large repetition bounds (llama-server GBNF 500s on them)."""
+    if isinstance(schema, dict):
+        out: dict[str, Any] = {}
+        for k, v in schema.items():
+            lim = 64 if k in ("maxLength", "minLength") else 16 if k in ("maxItems", "minItems") else None
+            if lim is not None and isinstance(v, (int, float)) and not isinstance(v, bool) and v > lim:
+                continue
+            out[k] = sanitize_json_schema_for_llama_gbnf(v)
+        return out
+    if isinstance(schema, list):
+        return [sanitize_json_schema_for_llama_gbnf(v) for v in schema]
+    return schema
+
+
 def strip_chat_template(prompt: str | None) -> str:
     """Strip defensive prior chat-template wrappers so /v1/chat/completions sees raw user text."""
     user_content = prompt or ""

@@ -36,6 +36,7 @@ from src.backends.llama_wire import (
     length_stop_is_context_limit,
     record_cache_stats,
     request_timeout,
+    sanitize_json_schema_for_llama_gbnf,
     stream_read_timeout_result,
 )
 from src.backends.native_tool_parse import NativeToolParseLoss, detect_loss
@@ -1686,7 +1687,7 @@ class LlamaServerBackend(ModelBackend):
         if request.json_schema:
             payload["response_format"] = {
                 "type": "json_schema",
-                "json_schema": {"name": "response", "schema": request.json_schema},
+                "json_schema": {"name": "response", "schema": sanitize_json_schema_for_llama_gbnf(request.json_schema)},
             }
         if request.grammar:
             reject_unsafe_grammar(request.grammar)
@@ -1724,7 +1725,7 @@ class LlamaServerBackend(ModelBackend):
 
         # Grammar-constrained generation (llama-server native support)
         if request.json_schema:
-            payload["json_schema"] = request.json_schema
+            payload["json_schema"] = sanitize_json_schema_for_llama_gbnf(request.json_schema)
         if request.grammar:
             reject_unsafe_grammar(request.grammar)
             payload["grammar"] = request.grammar

@@ -3,6 +3,7 @@
 from src.backends.llama_wire.payloads import (
     build_chat_payload,
     request_timeout,
+    sanitize_json_schema_for_llama_gbnf,
     strip_chat_template,
 )
 from src.backends.llama_wire.results import (
@@ -22,6 +23,7 @@ __all__ = [
     "length_stop_is_context_limit",
     "record_cache_stats",
     "request_timeout",
+    "sanitize_json_schema_for_llama_gbnf",
     "stream_read_timeout_result",
     "strip_chat_template",
 ]

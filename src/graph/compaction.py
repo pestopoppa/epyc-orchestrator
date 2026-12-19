@@ -160,8 +160,7 @@ COMPACTION_INDEX_SCHEMA: dict[str, Any] = {
     "properties": {
         "index": {
             "type": "array",
-            "maxItems": 40,
-            "items": {"type": "string", "maxLength": 300},
+            "items": {"type": "string"},
         },
     },
     "required": ["index"],

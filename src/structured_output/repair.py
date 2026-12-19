@@ -1104,7 +1104,9 @@ def primitives_completer(
         prompt = neutralise_control_tokens("\n\n".join(
             f"[{m.get('role', 'user')}]\n{m.get('content', '')}" for m in messages
         ))
-        with thinking_off():
+        from src.backends.repl_thinking_budget import thinking_controls_scope
+
+        with thinking_off(), thinking_controls_scope(enable_thinking=False):
             text = primitives.llm_call(
                 prompt,
                 role=role,

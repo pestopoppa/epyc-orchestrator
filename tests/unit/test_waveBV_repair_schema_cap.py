@@ -6,8 +6,9 @@ def test_schema_order_and_caps():
     keys = list(props)
     assert keys[-1] == "answer"
     assert keys.index("brief") < keys.index("answer")
-    assert props["brief"]["maxLength"] == 400
-    assert props["answer"]["maxLength"] == 3500
+    # Wave BY: maxLength triggers llama-server GBNF repetition-limit 500s; omit it.
+    assert "maxLength" not in props["brief"]
+    assert "maxLength" not in props["answer"]
 
 
 def test_cap_default_and_clamp(monkeypatch):
