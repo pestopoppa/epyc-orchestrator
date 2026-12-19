@@ -58,6 +58,24 @@ def prune_stale_era_rejections(state: dict[str, Any]) -> bool:
     return changed
 
 
+def prune_stale_code_ref_rejections(state: dict[str, Any], current_code_ref: str | None) -> bool:
+    """Drop rejections/invalid counts recorded under a different deployed code ref."""
+    ref = str(current_code_ref or "").strip()
+    if not ref:
+        return False
+    if state.get("invalid_signature_code_ref") == ref:
+        return False
+    cleared = bool(state.get("critic_rejected_signatures") or state.get("invalid_signature_counts"))
+    if state.get("critic_rejected_signatures"):
+        state["critic_rejected_signatures"] = {}
+    if state.get("invalid_signature_counts"):
+        state["invalid_signature_counts"] = {}
+    state["invalid_signature_code_ref"] = ref
+    if cleared:
+        log.warning("Code-ref prune: cleared critic rejections/invalid counts for code_ref=%s", ref)
+    return True
+
+
 def deterministic_block_substitute(
     memory_count: int | None,
     threshold: int,

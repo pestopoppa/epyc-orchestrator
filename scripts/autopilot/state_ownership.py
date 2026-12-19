@@ -100,6 +100,7 @@ DAEMON_OWNED_STATE_FIELDS: tuple[str, ...] = (
     "consecutive_failures",
     "consecutive_meta_actions",
     "consecutive_skip_actions",
+    "consecutive_planner_deterministic_blocks",
     "last_invalid_action",
     "last_invalid_reason",
     "last_invalid_status",
@@ -123,6 +124,9 @@ KNOWN_EXTERNAL_CONTROL_FIELDS: tuple[str, ...] = (
 #: ``_dispatch_deficiency`` value the skip-action circuit-breaker latches.
 SKIP_LOOP_DEFICIENCY = "skip_action_loop"
 
+#: ``_dispatch_deficiency`` / ``last_invalid_status`` value of the planner deterministic guard halt.
+PLANNER_DETERMINISTIC_GUARD_DEFICIENCY = "planner_deterministic_guard"
+
 #: Halt annotations written next to the latched counters. Not daemon-OWNED in the
 #: registry sense (the daemon pops rather than rewrites them), but they live in the
 #: same in-memory dict, so they are cleared together with the counters or not at all.
@@ -139,6 +143,12 @@ _SKIP_LATCH_CLEARED: dict[str, Any] = {
     "last_invalid_status": None,
 }
 _META_LATCH_CLEARED: dict[str, Any] = {"consecutive_meta_actions": 0}
+_PLANNER_DET_LATCH_CLEARED: dict[str, Any] = {
+    "consecutive_planner_deterministic_blocks": 0,
+    "last_invalid_action": None,
+    "last_invalid_reason": "",
+    "last_invalid_status": "",
+}
 
 #: Name of the AutoPilot singleton lock, resolved next to the state file exactly as
 #: ``autopilot.LOCK_PATH`` sits next to ``autopilot.STATE_PATH``.
@@ -495,6 +505,20 @@ def enforce_state_write(
 # already enforces — and must otherwise say it delegated, never claim success.
 
 
+def _planner_det_halted(state: dict[str, Any]) -> bool:
+    if state.get("_dispatch_deficiency") == PLANNER_DETERMINISTIC_GUARD_DEFICIENCY:
+        return True
+    try:
+        blocks = int(state.get("consecutive_planner_deterministic_blocks", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    return (
+        state.get("last_invalid_status") == PLANNER_DETERMINISTIC_GUARD_DEFICIENCY
+        and blocks > 0
+        and state.get("pause_owner") == "autopilot_halt"
+    )
+
+
 def halt_latch_updates(state: dict[str, Any]) -> dict[str, Any]:
     """Field values a resume must install to clear whatever halt latch is set.
 
@@ -506,6 +530,8 @@ def halt_latch_updates(state: dict[str, Any]) -> dict[str, Any]:
     updates: dict[str, Any] = {}
     if state.get("_dispatch_deficiency") == SKIP_LOOP_DEFICIENCY:
         updates.update(_SKIP_LATCH_CLEARED)
+    if _planner_det_halted(state):
+        updates.update(_PLANNER_DET_LATCH_CLEARED)
     updates.update(_META_LATCH_CLEARED)
     return updates
 

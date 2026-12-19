@@ -330,6 +330,16 @@ _action_signature = action_signature
 _config_fingerprint = config_fingerprint
 
 STATE_PATH = ORCH_ROOT / "orchestration" / "autopilot_state.json"
+
+
+def _read_deployed_code_ref() -> str | None:
+    """Deployed code ref from logs/deployed_code_ref.json; None if unreadable (fail-open)."""
+    try:
+        log_dir = Path(os.environ.get("ORCHESTRATOR_PATHS_LOG_DIR", str(ORCH_ROOT / "logs")))
+        value = json.loads((log_dir / "deployed_code_ref.json").read_text()).get("code_ref")
+        return str(value) if value else None
+    except (OSError, ValueError, AttributeError):
+        return None
 LOCK_PATH = ORCH_ROOT / "orchestration" / ".autopilot.lock"
 from state_store import BLACKLIST_PATH  # noqa: E402
 
@@ -11128,7 +11138,11 @@ def _run_loop_inner(
     # Defect #1/#3/#4: seed the eval_quality instrument-era fence on first startup after the
     # boundary opened (code-path migration, never a hand-edit of the human-owned registry).
     # Persist immediately so a crash before the first save cannot lose the fence.
-    if _migrate_eval_quality_era(state) | era_prune.prune_stale_era_rejections(state):
+    if (
+        _migrate_eval_quality_era(state)
+        | era_prune.prune_stale_era_rejections(state)
+        | era_prune.prune_stale_code_ref_rejections(state, _read_deployed_code_ref())
+    ):
         save_state(state, merge_control=True)
     # Fail-closed startup check (mirrors the speed axis): raise NOW if the quality fence is
     # half-declared (era present, exclude timestamp missing/invalid) rather than silently

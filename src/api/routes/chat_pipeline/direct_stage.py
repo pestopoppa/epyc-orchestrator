@@ -94,6 +94,22 @@ _CONCISE_HINT = (
 )
 
 
+def _is_raw_tool_call_leak(answer: str) -> bool:
+    """True when a direct-lane answer *starts* with raw tool-call markup."""
+    if not isinstance(answer, str) or not answer.strip() or answer.startswith("[ERROR"):
+        return False
+    stripped = answer.lstrip()
+    return stripped.startswith("<tool_call>") or (
+        stripped.startswith("<function=") and "<parameter=" in stripped
+    )
+
+
+_NO_TOOLS_REMINDER = (
+    "\n\nTools are unavailable in this mode. Answer directly in plain text "
+    "without <tool_call> or <function=...> markup."
+)
+
+
 def _closed_book_effort() -> int:
     try:
         return int(os.environ.get("ORCHESTRATOR_DS41F_CLOSED_BOOK_EFFORT", "15"))
@@ -304,7 +320,7 @@ def _execute_direct_with_budget(
     gate_telemetry = None
     direct_called = False
 
-    def direct_call(n_tokens: int) -> str:
+    def direct_call(n_tokens: int, prompt_override: str | None = None) -> str:
         nonlocal direct_called
         direct_called = True
         if not is_ds41f:
@@ -324,7 +340,7 @@ def _execute_direct_with_budget(
             )
         with controls:
             output = primitives.llm_call(
-                direct_prompt,
+                prompt_override if prompt_override is not None else direct_prompt,
                 role=str(initial_role),
                 n_tokens=n_tokens,
                 skip_suffix=True,
@@ -510,6 +526,23 @@ def _execute_direct_with_budget(
                         initial_role = target
         except Exception:
             log.debug("Uncertainty gate failed open", exc_info=True)
+
+    if _is_raw_tool_call_leak(answer):
+        log.warning(
+            "Direct lane raw tool_call leak on role=%s; retrying once without tool markup",
+            initial_role,
+        )
+        try:
+            retried = direct_call(default_tokens, direct_prompt + _NO_TOOLS_REMINDER)
+            if (
+                isinstance(retried, str)
+                and retried.strip()
+                and not retried.startswith("[ERROR")
+                and not _is_raw_tool_call_leak(retried)
+            ):
+                answer = retried
+        except Exception:
+            log.debug("Direct tool_call leak retry failed open", exc_info=True)
 
     # Defense-in-depth: truncate if model loops back to prompt
     if answer and not answer.startswith("[ERROR"):

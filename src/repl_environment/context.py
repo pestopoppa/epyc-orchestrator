@@ -7,6 +7,7 @@ tracked LLM calls, and tool/script invocation.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 from typing import Any
@@ -18,6 +19,23 @@ log = logging.getLogger(__name__)
 
 _MISSING = object()
 MAX_PROVISIONAL_ANSWERS = 64
+
+
+def _normalize_final_text(text: str) -> str:
+    """Repair known literal escapes and remove a valid Python language tag."""
+    text = text.replace("\x08oxed{", "\\boxed{").replace("\x0crac{", "\\frac{")
+    if "\n" in text:
+        first_line, rest = text.split("\n", 1)
+        if first_line.strip().lower() == "python" and rest.lstrip().startswith(
+            ("import ", "from ", "def ", "class ", "@", "#")
+        ):
+            try:
+                ast.parse(rest)
+            except (SyntaxError, ValueError, TypeError):
+                pass
+            else:
+                return rest
+    return text
 
 
 class _ContextMixin:
@@ -622,8 +640,8 @@ class _ContextMixin:
             else:
                 stripped = strip_tool_output_envelope(decoded)
                 if stripped != decoded:
-                    return stripped
-        return strip_tool_output_envelope(text)
+                    return _normalize_final_text(stripped)
+        return _normalize_final_text(strip_tool_output_envelope(text))
 
     def _invoke_tool(self, tool_name: str, **kwargs) -> Any:
         """Invoke a registered tool and capture request-local telemetry.
