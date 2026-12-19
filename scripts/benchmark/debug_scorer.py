@@ -1594,7 +1594,48 @@ def _score_substring(answer: str, expected: str, config: dict[str, Any]) -> bool
         needle = _strip_digit_separators(str(config.get("substring", "") or "")).strip()
     if not needle:
         return False
-    return _contains_text_unit(answer, needle, case_sensitive=case_sensitive)
+    if _contains_text_unit(answer, needle, case_sensitive=case_sensitive):
+        return True
+    if "\n" in needle and len(needle) >= 40:
+        # Truncated multi-line prefix may end mid-identifier.
+        if _contains_text_unit(
+            answer, needle, case_sensitive=case_sensitive, allow_right_partial=True
+        ):
+            return True
+        if len(needle) >= 60:
+            norm_needle = _normalize_multiline_code_ws(needle)
+            if len(norm_needle) >= 40 and _contains_text_unit(
+                _normalize_multiline_code_ws(answer),
+                norm_needle,
+                case_sensitive=case_sensitive,
+                allow_right_partial=True,
+            ):
+                return True
+    if any(ch in needle for ch in ("$", "\\", "^", "°")):
+        m_needle = _normalize_math_substring(needle)
+        if m_needle and _contains_text_unit(
+            _normalize_math_substring(answer), m_needle, case_sensitive=case_sensitive
+        ):
+            return True
+    return False
+
+
+def _normalize_multiline_code_ws(s: str) -> str:
+    return re.sub(r"\s*([()\[\]{},;:<>]=?)\s*", r"\1", re.sub(r"\s+", " ", s)).strip()
+
+
+def _normalize_math_substring(s: str) -> str:
+    """Normalize LaTeX delimiters/spacing and equivalent math symbols."""
+    s = s.replace("$$", "").replace("$", "")
+    s = re.sub(r"\\[()\[\]]", "", s)
+    s = re.sub(r"\\(?:left|right|displaystyle|textstyle)(?![A-Za-z])", "", s)
+    s = re.sub(r"\\[,;:!]", "", s)
+    s = re.sub(r"\\(?:geqslant|geq|ge)(?![A-Za-z])|≥", ">=", s)
+    s = re.sub(r"\\(?:leqslant|leq|le)(?![A-Za-z])|≤", "<=", s)
+    s = re.sub(r"\\(?:neq|ne)(?![A-Za-z])|≠", "!=", s)
+    s = re.sub(r"\^\s*\{\s*\\circ\s*\}|\^\s*\\circ\b|\\degree\b|\\circ\b", "°", s)
+    s = re.sub(r"\\(?:cdot|times)(?![A-Za-z])|×", "*", s)
+    return re.sub(r"\s*(?=[\\^_{}()\[\],=<>!+\-*/°])|(?<=[\\^_{}()\[\],=<>!+\-*/°])\s*", "", s).strip()
 
 
 def _score_f1(answer: str, expected: str, config: dict[str, Any]) -> bool:
@@ -2372,13 +2413,14 @@ def _contains_text_unit(
     needle: str,
     *,
     case_sensitive: bool = False,
+    allow_right_partial: bool = False,
 ) -> bool:
     flags = 0 if case_sensitive else re.IGNORECASE
     needle = needle.strip()
     if not needle:
         return False
     left = r"(?<!\w)" if needle[0].isalnum() else ""
-    right = r"(?!\w)" if needle[-1].isalnum() else ""
+    right = r"(?!\w)" if needle[-1].isalnum() and not allow_right_partial else ""
     return re.search(f"{left}{re.escape(needle)}{right}", haystack, flags) is not None
 
 
