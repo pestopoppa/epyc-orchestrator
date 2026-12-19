@@ -32,7 +32,31 @@ def _trim_block(text: str, max_chars: int) -> str:
         return ""
     if len(body) <= max_chars:
         return body
-    return body[:max_chars].rstrip() + "..."
+    # WAVE-BS-1: keep head AND tail -- final computed answers live at the end
+    # of specialist output and must survive trimming.
+    marker = "\n...[truncated]...\n"
+    if max_chars <= len(marker) + 8:
+        return body[:max_chars].rstrip() + "..."
+    room = max_chars - len(marker)
+    half = room // 2
+    tail = room - half
+    return body[:half].rstrip() + marker + body[-tail:].lstrip()
+
+
+# Verbatim tail of a specialist report carried alongside any summary so the
+# synthesis phase always sees the final computed answer.
+_REPORT_TAIL_CHARS = 800
+
+
+def _with_report_tail(summary: str, report: str) -> str:
+    text = (report or "").strip()
+    summary = (summary or "").strip()
+    if not text:
+        return summary
+    tail = text[-_REPORT_TAIL_CHARS:].strip()
+    if not tail or tail in summary:
+        return summary
+    return f"{summary}\n\nReport tail (verbatim):\n{tail}"
 
 
 def _store_report_handle(
@@ -274,7 +298,7 @@ def _maybe_summarize_specialist_report(
                     len(text),
                     len(summarized),
                 )
-            return summarized
+            return _with_report_tail(summarized, text)
     except Exception as exc:
         if cfg.trace_enabled:
             log.warning("Delegation summarize failed, keeping original report: %s", exc)

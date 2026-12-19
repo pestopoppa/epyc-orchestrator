@@ -125,8 +125,10 @@ def _should_escalate(
     state = ctx.state
 
     if _regeneration_cap_reached(ctx):
-        log.warning("Regeneration cap (%d failed turns) reached; refusing escalation",
-                    state.total_repl_failures)
+        log.warning(
+            "Regeneration cap (%d failed turns) reached; refusing escalation",
+            state.total_repl_failures,
+        )
         return False
 
     # harness_failure_ratio_guard: a task whose turns mostly fail in the REPL/tools is a harness
@@ -137,7 +139,9 @@ def _should_escalate(
         state.artifacts["harness_suspect"] = True
         log.warning(
             "Harness failure ratio %d/%d turns >= %.1f; marking harness_suspect, refusing escalation",
-            state.harness_repl_failures + state.harness_tool_failures, state.turns, HARNESS_FAILURE_RATIO,
+            state.harness_repl_failures + state.harness_tool_failures,
+            state.turns,
+            HARNESS_FAILURE_RATIO,
         )
         return False
 
@@ -316,7 +320,12 @@ def _check_coder_escalation_patch_pre_gate(ctx: Ctx) -> dict[str, Any] | None:
         return None
 
     from src.verification.patch_pre_gate import PreGateSignal, evaluate_patch_pre_gate
-    from src.verification.patch_verifier import FAIL, INCONCLUSIVE, PatchParseError, parse_unified_diff
+    from src.verification.patch_verifier import (
+        FAIL,
+        INCONCLUSIVE,
+        PatchParseError,
+        parse_unified_diff,
+    )
 
     artifacts = ctx.state.artifacts if isinstance(ctx.state.artifacts, dict) else {}
     base_tree = _resolve_patch_base_tree(ctx)
@@ -536,6 +545,22 @@ def _is_unrendered_tool_final(answer: str, tool_outputs: Any, invoked_tools: Any
         return "empty <answer></answer>"
     if re.match(r"""^CALL\(\s*["'][A-Za-z_][A-Za-z0-9_.:-]*["']""", a):
         return "raw CALL(...) text"
+    candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", a, flags=re.I).strip()
+    try:
+        parsed = json.loads(candidate)
+    except (ValueError, TypeError):
+        parsed = None
+    if isinstance(parsed, list) and parsed and all(isinstance(item, dict) for item in parsed):
+        search_keys = (
+            {"title", "url"},
+            {"title", "snippet"},
+            {"title", "link"},
+            {"url", "snippet"},
+        )
+        if all(any(keys <= item.keys() for keys in search_keys) for item in parsed):
+            return "raw tool output"
+    if isinstance(parsed, dict) and {"status", "tool", "results"} <= parsed.keys():
+        return "raw tool output"
     if len(a) <= 160:
         return None
     raws: list[Any] = list(tool_outputs or [])
@@ -627,10 +652,15 @@ def decide_after_turn(
         _ao_outcome = (
             ("retry_emitted" if _ao_active else "noop_bypassed")
             if _ao_fire
-            else "already_sent" if reason and _ao_sent
-            else "budget_exhausted" if reason else "passed"
+            else "already_sent"
+            if reason and _ao_sent
+            else "budget_exhausted"
+            if reason
+            else "passed"
         )
-        _ANCHOROPT_RAW_TOOL_GUARD.record(fired=_ao_fire, executed=_ao_fire and _ao_active, outcome=_ao_outcome)
+        _ANCHOROPT_RAW_TOOL_GUARD.record(
+            fired=_ao_fire, executed=_ao_fire and _ao_active, outcome=_ao_outcome
+        )
         state.artifacts["_anchoropt_raw_tool_guard"] = _ANCHOROPT_RAW_TOOL_GUARD.snapshot()
         if _ao_fire and _ao_active:
             state.artifacts["_raw_tool_final_nudge_sent"] = True
@@ -676,7 +706,11 @@ def decide_after_turn(
             log.info("Think-harder triggered at %s", state.current_role)
             return TurnTransition(action=TurnAction.THINK_HARDER)
 
-        if not terminal and escalate_to is not None and should_escalate(ctx, error_cat, escalate_to):
+        if (
+            not terminal
+            and escalate_to is not None
+            and should_escalate(ctx, error_cat, escalate_to)
+        ):
             if state.think_harder_attempted:
                 state.think_harder_succeeded = False
             n_failures = state.consecutive_failures

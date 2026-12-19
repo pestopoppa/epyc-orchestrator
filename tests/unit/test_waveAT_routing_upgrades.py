@@ -58,7 +58,8 @@ def test_normal_prompt_stays_frontdoor(route):
         "If you do not know the answer, say 'I don't know'. Who was it?",
     ],
 )
-def test_factual_promotion(route, prompt):
+def test_factual_promotion(route, prompt, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_FACTUAL_PROMOTE_ARCHITECT", "1")
     assert route(prompt)[:2] == (
         ["architect_general"],
         "decision_model_pre_routing:closed_book_factual",

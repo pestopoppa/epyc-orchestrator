@@ -1629,7 +1629,9 @@ class PromptForge:
         # MHS-12 must report UNSAFE even when removing forced routing also
         # triggers a generic REPLACE rejection below. Cache the static report;
         # every other existing validation keeps its original precedence.
-        report = screen_static_safety(mutated, original=original, strict=is_new_file)
+        report = screen_static_safety(
+            mutated, original=original, strict=is_new_file, file=target_file
+        )
         if any(
             violation.startswith(("eval_identity_added_read:", "force_role_handling_changed:"))
             for violation in report.violations

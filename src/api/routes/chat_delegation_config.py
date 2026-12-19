@@ -160,6 +160,9 @@ class DelegationConfig:
     report_handle_chars: int
     architect_decision_n_tokens_override: int
     architect_compute_n_tokens_override: int
+    # WAVE-BS-1: DS41F Phase-A (non-synthesis) turn cap; bounded so a single
+    # Phase-A decision cannot chain into multi-hundred-second hangs.
+    architect_phase_a_max_turns: int = 2
 
     @classmethod
     def from_env(cls) -> "DelegationConfig":
@@ -254,6 +257,9 @@ class DelegationConfig:
             architect_compute_n_tokens_override=_env_int(
                 "ORCHESTRATOR_DELEGATION_ARCHITECT_COMPUTE_N_TOKENS", -1
             ),
+            architect_phase_a_max_turns=max(
+                1, _env_int("ORCHESTRATOR_ARCHITECT_PHASE_A_MAX_TURNS", 2)
+            ),
         )
 
 
@@ -304,3 +310,7 @@ def _delegation_specialist_turn_token_cap(
     else:
         base = min(base, cfg.specialist_turn_n_tokens_default)
     return max(96, base)
+
+
+# WAVE-BS-1: Phase-A wall-clock share of the total delegation budget.
+PHASE_A_BUDGET_FRACTION = 0.55

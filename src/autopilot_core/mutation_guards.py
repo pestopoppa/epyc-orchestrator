@@ -564,6 +564,7 @@ def screen_static_safety(
     *,
     original: str = "",
     strict: bool = False,
+    file: str = "",
 ) -> StaticSafetyReport:
     """Screen a candidate mutation statically (MHS-2). Nothing is written or executed.
 
@@ -591,6 +592,8 @@ def screen_static_safety(
             grandfathered_calls = _collect_dotted_calls(original_tree)
 
     violations.extend(_eval_identity_violations(tree, original_tree))
+    if file and (overfit := routing_code_mutation_overfit_reason(file, original, mutated)):
+        violations.append(overfit)
 
     # 1. Module-level statements must not do work at import time.
     for node in ast.iter_child_nodes(tree):
@@ -978,7 +981,43 @@ CODE_MUTATION_ALLOWLIST = [
     "src/graph/escalation_helpers.py",  # Role cycle detection
     "src/tool_policy.py",  # Tool access control rules
     "src/api/routes/chat.py",  # Chat pipeline (cheap-first, routing, response)
+    "src/api/routes/chat_pipeline/routing_decision.py",  # Active routing decision layer
+    "src/typed_decisions/predispatch_classifier.py",  # Active pre-dispatch classifier
 ]
+
+#: Routing-layer files whose code mutations also pass the anti-overfitting guard.
+ROUTING_CODE_MUTATION_FILES: frozenset[str] = frozenset(
+    {
+        "src/api/routes/chat_pipeline/routing_decision.py",
+        "src/typed_decisions/predispatch_classifier.py",
+    }
+)
+
+
+#: Suite aliases that are also ordinary English/code words; too noisy to police in routing diffs.
+_GENERIC_SUITE_TERMS = frozenset({"math", "thinking", "coder"})
+
+
+def routing_code_mutation_overfit_reason(file: str, old_text: str, new_text: str) -> str | None:
+    """Refuse routing-file code mutations whose ADDED lines hardcode eval-suite identifiers.
+
+    Returns a reason string, or ``None`` when ``file`` is not a routing file or the added
+    lines are clean. Complements (never replaces) the AST/syntax/import guards.
+    """
+    norm = str(file).replace("\\", "/").lstrip("./")
+    if norm not in ROUTING_CODE_MUTATION_FILES:
+        return None
+    before = set(old_text.splitlines())
+    for line in new_text.splitlines():
+        if line in before:
+            continue
+        low = line.lower()
+        for term in _SUITE_TERM_TO_CANONICAL:
+            if term in _GENERIC_SUITE_TERMS:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", low):
+                return f"routing_code_overfit:{term} (hardcoded eval-suite identifier in {norm})"
+    return None
 
 
 _SUITE_ALIASES: dict[str, tuple[str, ...]] = {

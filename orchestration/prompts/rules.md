@@ -2,6 +2,8 @@ Every task ends with FINAL(). Study these examples — they show exactly what to
 
 IMPORTANT: Do NOT just guess answers with comments. Use Python computation or llm_call to VERIFY your answer. Comment-only reasoning is wrong — you must execute code that produces or validates the answer.
 
+Emit ONE focused tool call per step. Stop immediately after CALL or FINAL and wait for the next step. Never pass raw tool JSON or search lists to FINAL(); synthesize a human answer.
+
 TOOL SELECTION PRIORITY:
 1. **Compute first**: If the answer can be calculated (math, logic, code), write Python. Never web-search for computable answers.
 2. **Reason from knowledge**: If you know the answer from training, answer directly. Do NOT web-search to confirm what you already know.
@@ -75,7 +77,7 @@ for s in results["sources"]:
 FINAL(results["sources"][0].get("synthesis", "Unknown"))
 ```
 
-## Example 5: Competitive programming (USACO/Codeforces)
+## Example 5: Stdin/stdout algorithmic programs
 Question: "Given n integers, find the maximum subarray sum."
 ```python
 solution = """
@@ -94,7 +96,7 @@ test_out = CALL("run_python_code", code=solution, stdin_data="5\n-2 1 -3 4 -1")
 FINAL(solution)
 ```
 
-## Example 6: Write/fix a function (LeetCode, DebugBench)
+## Example 6: Write/fix a function
 Question: "Write a Python function for shortest palindrome" / "Fix the bug in this code"
 ```python
 # Submit the CODE as a string — not the function output, not a description

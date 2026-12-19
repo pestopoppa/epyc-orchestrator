@@ -165,6 +165,7 @@ import harness_layers
 import rejected_mutation_ledger
 import reproposal_rate
 from planner_coordinator import (
+    mutator_exploration_due,
     plan_with_providers,
     review_preseeded_seed,
     uncritiqued_dispatch_block_reason,
@@ -9863,6 +9864,54 @@ def _pareto_geometry_text(archive: ParetoArchive) -> str:
     return text
 
 
+def _mutator_exploration_cadence() -> int:
+    """``AUTOPILOT_MUTATOR_EXPLORATION_CADENCE`` (default 8; 0 or invalid-negative disables)."""
+    try:
+        return max(0, int(os.environ.get("AUTOPILOT_MUTATOR_EXPLORATION_CADENCE", "8")))
+    except ValueError:
+        return 8
+
+
+def _mutator_exploration_directive(
+    journal: Any, state: dict[str, Any], selectable_action_types: list[str] | None
+) -> str:
+    """Bounded exploration slot: after N trials with no prompt/GEPA mutator, direct one.
+
+    Advisory text only: the planner's pick still goes through the binding critic and every
+    dispatch guard. Silent (empty) on rollback, blocked/excluded mutators, or any error.
+    """
+    cadence = _mutator_exploration_cadence()
+    if cadence <= 0:
+        return ""
+    try:
+        selectable = [a for a in (selectable_action_types or []) if a in ("prompt_mutation", "gepa_optimize")]
+        if not selectable:
+            return ""
+        from src.autopilot_core import mutation_exclusions as _mx
+
+        excluded = _mx.load()
+        if excluded and _mx.excluded_reason("orchestration/prompts/frontdoor.md", excluded):
+            return ""
+        recent = [e.action_type for e in journal.recent(cadence)]
+        if not mutator_exploration_due(
+            recent,
+            cadence=cadence,
+            rollback_active=bool(
+                state.get("multitier_rollback_pending") or state.get("multitier_rollback_stalled")
+            ),
+        ):
+            return ""
+        return (
+            f"\n\n### MUTATOR EXPLORATION SLOT (mandatory this turn)\n"
+            f"The last {cadence} trials contained zero prompt_mutation / gepa_optimize. "
+            f"Choose one of {selectable} on a served prompt file this turn instead of another "
+            "numeric_trial, unless a forced validation or rollback action is due. The critic "
+            "still reviews it.\n"
+        )
+    except Exception:  # noqa: BLE001 - exploration nudge must never break planning
+        return ""
+
+
 def _build_controller_prompt(
     *,
     state: dict[str, Any],
@@ -10055,6 +10104,7 @@ def _build_controller_prompt(
             plot_paths="\n".join(f"  - {p}" for p in plot_paths) or "  (none yet)",
         )
         + peaf.peaf_prompt_addendum()
+        + _mutator_exploration_directive(journal, state, selectable_action_types)
     )
     return PlannerPrompt(
         text=prompt,

@@ -31,6 +31,7 @@ from src.api.routes.chat_pipeline.telemetry import (
 )
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
 from src.api.structured_logging import task_extra
+from src.env_parsing import env_int
 from src.llm_primitives import LLMPrimitives
 from src.routing.uncertainty_gate import (
     evaluate_uncertainty_voi,
@@ -49,7 +50,7 @@ from src.api.routes.chat_pipeline.stages import _quality_escalate
 log = logging.getLogger(__name__)
 
 # Give MCQs enough headroom for reasoning models (e.g. frontdoor on GPU at
-# 117 t/s); easy MCQs still stop early while hard GPQA/CoT MCQs are not
+# 117 t/s); easy MCQs still stop early while harder reasoning MCQs are not
 # truncated mid-derivation before emitting the final letter.
 _MCQ_RE = re.compile(
     r"(?:^|\n)\s*\(?[A-J]\s*[).\]]",
@@ -243,7 +244,11 @@ def _execute_direct_with_budget(
         default_tokens = max(default_tokens, _CODE_MAX_TOKENS)
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
-        default_tokens = max(default_tokens, 2048 if is_mcq else 4096)
+        default_tokens = (
+            max(512, env_int("ORCHESTRATOR_ARCHITECT_MCQ_MAX_TOKENS", 3072))
+            if is_mcq
+            else max(default_tokens, 4096)
+        )
     _closed_book_fast = is_ds41f and (
         getattr(routing, "routing_strategy", "") == "decision_model_pre_routing:closed_book_factual"
     )
@@ -299,7 +304,7 @@ def _execute_direct_with_budget(
     )
 
     # Merge default stop sequences with any request-level overrides
-    # (e.g. benchmark seeding passes "</answer>" to halt after answer tags).
+    # (e.g. callers pass "</answer>" to halt after answer tags).
     stop_seqs = [QWEN_STOP, "</answer>"]
     if request.stop_sequences:
         stop_seqs = list(dict.fromkeys(stop_seqs + request.stop_sequences))
@@ -330,13 +335,13 @@ def _execute_direct_with_budget(
             controls = (
                 thinking_controls_scope(enable_thinking=False)
                 if _eff <= 0
-                else thinking_controls_scope(
-                    enable_thinking=True, reasoning_effort=min(100, _eff)
-                )
+                else thinking_controls_scope(enable_thinking=True, reasoning_effort=min(100, _eff))
             )
         else:
             controls = thinking_controls_scope(
-                enable_thinking=True, reasoning_effort=ds41f_reasoning_effort(None)
+                enable_thinking=True,
+                reasoning_effort=ds41f_reasoning_effort(None),
+                reasoning_budget_tokens=max(256, n_tokens - 512) if is_mcq else None,
             )
         with controls:
             output = primitives.llm_call(
@@ -354,9 +359,51 @@ def _execute_direct_with_budget(
     try:
         from src.features import features
         from src.proactive_delegation.consultation_cascade import (
+            prepend_initial_analysis,
             run_tier2_first_consultation,
             should_use_consultation_cascade,
         )
+
+        import inspect
+
+        from src.backends.repl_thinking_budget import budget_scope
+
+        parameters = inspect.signature(primitives.llm_call).parameters
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+        def cascade_call(
+            prompt,
+            *,
+            role,
+            max_tokens,
+            enable_thinking,
+            reasoning_budget_tokens,
+            reasoning_effort=None,
+        ):
+            kwargs = {
+                "role": role,
+                "n_tokens": max_tokens,
+                "stop_sequences": stop_seqs,
+                "skip_suffix": True,
+            }
+            for key, value in (
+                ("enable_thinking", enable_thinking),
+                ("reasoning_budget_tokens", reasoning_budget_tokens),
+                ("reasoning_effort", reasoning_effort),
+            ):
+                if value is not None and (key in parameters or accepts_kwargs):
+                    kwargs[key] = value
+            # Wave O.1: the controls ride a flag-independent ContextVar to the wire, so a
+            # narrower llm_call signature (or repl_thinking_budget=0) no longer drops them.
+            with (
+                thinking_controls_scope(
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    reasoning_budget_tokens=reasoning_budget_tokens,
+                ),
+                budget_scope(reasoning_budget_tokens),
+            ):
+                return primitives.llm_call(prompt, **kwargs)
 
         if not _closed_book_fast and should_use_consultation_cascade(
             str(initial_role),
@@ -364,50 +411,21 @@ def _execute_direct_with_budget(
             real_mode=request.real_mode,
             escalation_compression=features().escalation_compression,
         ):
-            import inspect
-
-            from src.backends.repl_thinking_budget import budget_scope
-
-            parameters = inspect.signature(primitives.llm_call).parameters
-            accepts_kwargs = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            cascade_result = run_tier2_first_consultation(
+                cascade_call, direct_prompt, n_tokens=default_tokens
             )
-
-            def cascade_call(
-                prompt,
-                *,
-                role,
-                max_tokens,
-                enable_thinking,
-                reasoning_budget_tokens,
-                reasoning_effort=None,
-            ):
-                kwargs = {"role": role, "n_tokens": max_tokens}
-                for key, value in (
-                    ("enable_thinking", enable_thinking),
-                    ("reasoning_budget_tokens", reasoning_budget_tokens),
-                    ("reasoning_effort", reasoning_effort),
-                ):
-                    if value is not None and (key in parameters or accepts_kwargs):
-                        kwargs[key] = value
-                # Wave O.1: the controls ride a flag-independent ContextVar to the wire, so a
-                # narrower llm_call signature (or repl_thinking_budget=0) no longer drops them.
-                with (
-                    thinking_controls_scope(
-                        enable_thinking=enable_thinking,
-                        reasoning_effort=reasoning_effort,
-                        reasoning_budget_tokens=reasoning_budget_tokens,
-                    ),
-                    budget_scope(reasoning_budget_tokens),
-                ):
-                    return primitives.llm_call(prompt, **kwargs)
-
-            cascade_result = run_tier2_first_consultation(cascade_call, direct_prompt)
+            initial_role = cascade_result.resolved_by
             answer = cascade_result.answer
             if cascade_result.resolved_by == "architect_general":
                 # Wave O.1: never surface DS41F's leaked "reasoning</think>" prefix.
                 answer = split_orphan_think(answer)[1]
         else:
+            if (
+                str(initial_role) == "architect_general"
+                and not _closed_book_fast
+                and request.real_mode
+            ):
+                direct_prompt = prepend_initial_analysis(cascade_call, direct_prompt)
             answer = direct_call(default_tokens)
         answer = answer.strip()
     except Exception as e:
@@ -452,7 +470,7 @@ def _execute_direct_with_budget(
         try:
             retry_tokens = _cap_direct_tokens(
                 request,
-                (2048 if is_mcq else 4096) if is_ds41f else (mcq_tokens if is_mcq else 4096),
+                default_tokens if is_ds41f else (mcq_tokens if is_mcq else 4096),
             )
             answer = direct_call(retry_tokens)
             answer = answer.strip()
@@ -511,7 +529,8 @@ def _execute_direct_with_budget(
                 )
                 with upgrade_controls:
                     upgraded = primitives.llm_call(
-                        direct_prompt, role=target,
+                        direct_prompt,
+                        role=target,
                         n_tokens=1536 if target == "architect_general" else 768,
                         skip_suffix=True,
                     )
@@ -575,6 +594,10 @@ def _execute_direct_with_budget(
         task_id=routing.task_id,
     )
 
+    if cascade_result and cascade_result.resolved_by != str(initial_role):
+        cascade_result.resolved_by = str(initial_role)
+        cascade_result.role_history.append(str(initial_role))
+
     elapsed = time.perf_counter() - start_time
     state.increment_request(mock_mode=False, turns=1)
     answer_chars = len(answer or "")
@@ -587,7 +610,9 @@ def _execute_direct_with_budget(
             details=f"Direct answer mode ({initial_role}), {elapsed:.3f}s",
             completion_meta={
                 "producer_role": str(initial_role),
-                "delegation_lineage": [str(initial_role)],
+                "delegation_lineage": cascade_result.role_history
+                if cascade_result
+                else [str(initial_role)],
                 "final_answer_role": str(initial_role),
                 "answer_chars": answer_chars,
                 **llm_completion_meta(primitives),

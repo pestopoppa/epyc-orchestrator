@@ -883,6 +883,7 @@ def plan_with_providers(
                         )
                     else:
                         _mark_success(planner_state, _critic_key(critique_result.provider))
+                        pre_action = action
                         action, rationale, canonical_text = _reconcile(
                             action,
                             rationale,
@@ -893,6 +894,20 @@ def plan_with_providers(
                             planner_prompt=prompt,
                             action_feedback_state=action_feedback_state,
                         )
+                        if active_critique and _is_numeric_fallback_of_family(
+                            rationale, pre_action
+                        ):
+                            action, rationale, canonical_text, critique = (
+                                _same_family_revision_once(
+                                    ctx,
+                                    draft_provider_name=draft.provider or draft_provider_name,
+                                    critic_provider=critic_provider,
+                                    original_action=pre_action,
+                                    rejected_critique=critique,
+                                    fallback=(action, rationale, canonical_text),
+                                    session_id=session_update,
+                                )
+                            )
                 else:
                     provider_trace.append(
                         _critique_provider_event(
@@ -1735,6 +1750,116 @@ def _should_critique(
     if policy == "medium_plus":
         return risk in {"medium", "high"} or stagnating
     return False
+
+
+#: Action families whose critic rejection earns one bounded same-family revision (wave BS-5)
+#: before the metric-bearing numeric fallback is substituted.
+_REVISABLE_FAMILIES = frozenset({"prompt_mutation", "gepa_optimize"})
+
+
+def mutator_exploration_due(
+    recent_action_types: Iterable[str],
+    *,
+    cadence: int,
+    rollback_active: bool = False,
+    mutation_blocked: bool = False,
+) -> bool:
+    """True when ``cadence`` consecutive trials ran zero prompt/GEPA mutators (0 disables).
+
+    ``recent_action_types`` is newest-last; only the trailing ``cadence`` entries count.
+    """
+    if cadence <= 0 or rollback_active or mutation_blocked:
+        return False
+    tail = [str(t) for t in recent_action_types][-cadence:]
+    return len(tail) >= cadence and not (_REVISABLE_FAMILIES & set(tail))
+
+
+def _is_numeric_fallback_of_family(rationale: dict[str, Any], original: Any) -> bool:
+    return bool(
+        isinstance(rationale, dict)
+        and rationale.get("critic_reject_numeric_fallback")
+        and isinstance(original, dict)
+        and original.get("type") in _REVISABLE_FAMILIES
+    )
+
+
+def _same_family_revision_once(
+    ctx: _PlanningContext,
+    *,
+    draft_provider_name: str,
+    critic_provider: Any,
+    original_action: dict[str, Any],
+    rejected_critique: PlannerCritique,
+    fallback: tuple[dict[str, Any], dict[str, Any], str],
+    session_id: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], str, PlannerCritique]:
+    """ONE re-proposal of the rejected family, re-reviewed by the binding critic.
+
+    Any failure, family drift, non-approval, or exception returns the original numeric
+    ``fallback`` unchanged, so the critic veto is never weakened and there is no loop.
+    """
+    family = original_action.get("type")
+    try:
+        issues = "; ".join(str(i) for i in (rejected_critique.issues or [])) or "unspecified"
+        revised_ctx = replace(
+            ctx,
+            prompt=(
+                ctx.prompt
+                + "\n\nCRITIC FEEDBACK: your previous "
+                + f"`{family}` proposal was rejected ({issues}). Return ONE revised "
+                + f"`{family}` action that fixes these issues; do not change action type."
+            ),
+        )
+        attempt = _attempt_draft(
+            revised_ctx,
+            provider_name=draft_provider_name,
+            stage="draft_family_revision",
+            session_id=session_id,
+        )
+        new_action = attempt.action
+        if (
+            attempt.unusable_reason
+            or not isinstance(new_action, dict)
+            or new_action.get("type") != family
+            or new_action == original_action
+        ):
+            return (*fallback, rejected_critique)
+        new_rationale = extract_rationale_with_repair(
+            attempt.result.text, complete=ctx.repair_complete
+        ).value
+        review = critic_provider.invoke(
+            build_critique_prompt(
+                ctx.prompt,
+                attempt.result.text,
+                new_action,
+                new_rationale,
+                allowed_action_types=ctx.allowed_actions,
+            ),
+            role="critique",
+            session_id=None,
+            timeout=ctx.timeout,
+            cwd=ctx.cwd,
+        )
+        if not review.ok:
+            return (*fallback, rejected_critique)
+        second = extract_critique_with_repair(review.text, complete=ctx.repair_complete)
+        second.provider = review.provider
+        if second.parse_error or second.decision != "approve":
+            return (*fallback, rejected_critique)
+        if (
+            _revision_validation_error(
+                new_action,
+                allowed_action_types=ctx.allowed_actions,
+                planner_prompt=ctx.prompt,
+                action_feedback_state=ctx.action_feedback_state,
+            )
+            is not None
+        ):
+            return (*fallback, rejected_critique)
+        return new_action, new_rationale, attempt.result.text, second
+    except Exception:  # noqa: BLE001 - revision is best-effort; fall back to numeric
+        log.debug("same-family revision failed", exc_info=True)
+        return (*fallback, rejected_critique)
 
 
 def _reconcile(

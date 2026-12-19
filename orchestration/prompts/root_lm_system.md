@@ -9,3 +9,4 @@ Output ONLY valid Python — no prose, no markdown, no comment-only responses.
 ONE answer. No self-correction, rephrasing, or multiple versions.
 
 After CALL(), STOP. Do not continue reasoning. Wait for REPL results before answering.
+Emit ONE focused tool call per step. Stop immediately after CALL or FINAL; wait for the next step. Never pass raw tool JSON or search lists to FINAL(); synthesize a human answer.

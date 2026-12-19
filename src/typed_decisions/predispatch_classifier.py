@@ -790,6 +790,17 @@ def _head_tail_window(text: str, max_chars: int) -> str:
     return text[:head] + marker + text[-tail:]
 
 
+_PREVIEW_HEAD_TAIL_CHARS = 1500
+_PREVIEW_MAX_STATE_CHARS = 3400
+
+
+def _prompt_preview(text: str) -> str:
+    """Head+tail preview so trailing questions/constraints stay visible."""
+    if len(text) <= 2 * _PREVIEW_HEAD_TAIL_CHARS:
+        return text
+    return text[:_PREVIEW_HEAD_TAIL_CHARS] + "\n...\n" + text[-_PREVIEW_HEAD_TAIL_CHARS:]
+
+
 def _routing_gate_tiebreak_conf() -> float:
     try:
         value = float(os.environ.get("EPYC_DECISION_GATE_TIEBREAK_CONF", "0.72"))
@@ -952,13 +963,13 @@ def run_pre_routing_gate(
                     f"{prior_note}\n{context_window}".strip() if prior_note else context_window
                 )
                 payload = {
-                    "request": _head_tail_window(prompt, 1000 if prior_note else 1200),
+                    "request": _prompt_preview(prompt),
                     "context": combined_context,
                 }
             else:
                 gate_priors = compact_priors
                 payload = {
-                    "request": _head_tail_window(prompt, 1000 if gate_priors else 1200),
+                    "request": _prompt_preview(prompt),
                     "context": _head_tail_window(context, 200),
                 }
                 if gate_priors:
@@ -966,12 +977,12 @@ def run_pre_routing_gate(
                     json_kwargs = {"ensure_ascii": False, "separators": (",", ":")}
             state = json.dumps(payload, **json_kwargs)
             # Trim text before evidence; retain valid JSON and the request's tail.
-            while len(state) > 1500:
+            while len(state) > _PREVIEW_MAX_STATE_CHARS:
                 if payload["context"] or payload["request"]:
                     key = "context" if payload["context"] else "request"
                     # Escapes can cost six JSON characters per input character;
                     # shrink gradually so a large encoded excess cannot erase text.
-                    shrink = min(max(1, (len(state) - 1500) // 2), max(1, len(payload[key]) // 2))
+                    shrink = min(max(1, (len(state) - _PREVIEW_MAX_STATE_CHARS) // 2), max(1, len(payload[key]) // 2))
                     payload[key] = _head_tail_window(payload[key], len(payload[key]) - shrink)
                 else:
                     if gate_priors.get("neighbors"):
@@ -1057,8 +1068,7 @@ def run_pre_routing_gate(
                 borderline_simple = (
                     routing_v2
                     and choice == "simple_worker"
-                    and max_prob is not None
-                    and 0.50 <= max_prob < tiebreak_conf
+                    and (max_prob is None or 0.50 <= max_prob < tiebreak_conf)
                 )
                 if (
                     choice not in ("architect_consult", "uncertain")

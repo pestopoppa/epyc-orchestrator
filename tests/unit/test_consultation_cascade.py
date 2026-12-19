@@ -41,7 +41,7 @@ def test_escalation(answer):
     assert result.resolved_by == "architect_general"
     assert result.escalated_to_tier3
     assert result.role_history == ["frontdoor", "coder_escalation", "architect_general"]
-    assert calls[-1]["reasoning_budget_tokens"] == 160
+    assert calls[-1]["reasoning_budget_tokens"] == 2560
     assert calls[-1]["enable_thinking"] is True
 
 

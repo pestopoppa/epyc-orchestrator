@@ -140,7 +140,7 @@ def test_direct_ds41f_controls_stops_budget_and_orphan(
         assert controls["reasoning_effort"] == 20
         assert "\n\n\n" not in kwargs["stop_sequences"]
         assert "custom-stop" in kwargs["stop_sequences"]
-        floor = 2048 if mcq else 4096
+        floor = 3072 if mcq else 4096
         assert kwargs["n_tokens"] == (min(floor, cap) if cap is not None else floor)
     assert rtb.current_thinking_controls() == {}
 
@@ -203,10 +203,11 @@ def test_orphan_investigation_and_synthesis_end_to_end(prim, state, monkeypatch,
 def test_empty_ds41f_answer_does_not_restore_reasoning(prim):
     primitives, env = prim
     primitives.llm_call.return_value = "D|wrong reasoning</think>"
-    response, _, _, _ = delegation._run_architect_decision(
+    response, _, _, _, _ = delegation._run_architect_decision(
         "Verify", "Question", primitives, "architect_general", None
     )
-    assert response == ""
+    # WAVE-BS-1: empty post-think output retries, then fails Phase-A; never "".
+    assert response is None
     env.execute.assert_not_called()
 
 

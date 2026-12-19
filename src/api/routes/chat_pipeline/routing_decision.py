@@ -646,6 +646,66 @@ def _should_keep_long_doc_on_frontdoor(
     return True
 
 
+_PROOF_RE = re.compile(
+    r"\b(?:prove\s+that|show\s+that\s+for\s+(?:all|every|any)|"
+    r"find\s+all\s+(?:functions|pairs|triples|integers|positive\s+integers)\s+(?:such\s+that|\(?\w)|"
+    r"formal\s+proof|rigorous\s+proof|competition\s+math|mathematical\s+induction|prove\s+by\s+contradiction)",
+    re.IGNORECASE,
+)
+_COMBINATORIAL_RE = re.compile(
+    r"\b(?:how\s+many\s+(?:ways|permutations|arrangements|subsets|sequences)|"
+    r"number\s+of\s+(?:permutations|arrangements|subsets)|"
+    r"(?:modulo|mod)\s+10\^?\s*9|\bpigeonhole\b|\binclusion[- ]exclusion\b)",
+    re.IGNORECASE,
+)
+_ALGO_IO_RE = re.compile(
+    r"(?:\b(?:standard\s+input|stdin)\b.*\b(?:standard\s+output|stdout)\b|"
+    r"\binput\s+format\b.*\boutput\s+format\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALGO_LIMITS_RE = re.compile(
+    r"(?:\b(?:time|memory)\s+limit\b|\b(?:O\([^)]{1,20}\))|"
+    r"\b1\s*(?:<=|\u2264|\\le)\s*\w+\s*(?:<=|\u2264|\\le)\s*(?:10\^\d+|\d{5,}))",
+    re.IGNORECASE,
+)
+_TRACE_RE = re.compile(
+    r"\b(?:predict|determine|what\s+(?:is|will\s+be))\s+(?:the\s+)?(?:exact\s+)?"
+    r"(?:input|output)\b.{0,80}\b(?:function|program|code)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_DEDUCTION_RE = re.compile(
+    r"\b(?:logic\s+puzzle|each\s+of\s+the\s+(?:\w+\s+){0,3}(?:has|lives|owns)\b.*\bclues?\b|"
+    r"constraint[- ]satisfaction|who\s+owns\s+the\b|"
+    r"(?:five|six|seven|eight|\d+)\s+(?:people|houses|friends)\b.{0,200}\b(?:clues?|constraints?)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _full_request_semantic_floor(
+    prompt: str, context: str, live_roles: set[str] | frozenset[str]
+) -> tuple[str, str] | None:
+    """Task-semantic escalation floor evaluated on the FULL request text."""
+    if os.environ.get("ORCHESTRATOR_FULL_REQUEST_SEMANTIC_FLOOR", "1") == "0":
+        return None
+    text = f"{prompt or ''}\n{context or ''}"
+    code_centric = "```" in text or bool(_LONG_DOC_CODE_DEF_RE.search(text))
+    if "coder_escalation" in live_roles:
+        if (_ALGO_IO_RE.search(text) and _ALGO_LIMITS_RE.search(text)) or (
+            code_centric and _TRACE_RE.search(text)
+        ):
+            return "coder_escalation", "decision_model_pre_routing:semantic_algorithmic"
+    if "architect_general" in live_roles:
+        if _PROOF_RE.search(text) or (
+            _COMBINATORIAL_RE.search(text) and len(_COMBINATORIAL_RE.findall(text)) >= 2
+        ):
+            return "architect_general", "decision_model_pre_routing:semantic_proof"
+        if _DEDUCTION_RE.search(text):
+            if code_centric and "coder_escalation" in live_roles:
+                return "coder_escalation", "decision_model_pre_routing:semantic_deduction"
+            return "architect_general", "decision_model_pre_routing:semantic_deduction"
+    return None
+
+
 def _promote_frontdoor_specialist_route(
     prompt: str, context: str, live_roles: set[str] | frozenset[str]
 ) -> tuple[str, str] | None:
@@ -664,7 +724,12 @@ def _promote_frontdoor_specialist_route(
         )
     ):
         return "coder_escalation", "decision_model_pre_routing:debug_specialist"
-    if "architect_general" in live_roles:
+    floor = _full_request_semantic_floor(prompt, context, live_roles)
+    if floor:
+        return floor
+    if "architect_general" in live_roles and (
+        os.environ.get("ORCHESTRATOR_FACTUAL_PROMOTE_ARCHITECT", "0") == "1"
+    ):
         from src.classifiers.factual_risk import is_closed_book_niche_factual
 
         if is_closed_book_niche_factual(prompt, context):

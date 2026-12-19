@@ -1,4 +1,5 @@
 """Opt-in request-local thinking budget for REPL chat-lane turns."""
+
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -59,7 +60,9 @@ def effective_request_budget(request: Any, routing: Any = None) -> int | None:
     if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
         return explicit
     routed = getattr(routing, "reasoning_budget", None)
-    return routed if isinstance(routed, int) and not isinstance(routed, bool) and routed > 0 else None
+    return (
+        routed if isinstance(routed, int) and not isinstance(routed, bool) and routed > 0 else None
+    )
 
 
 def routed_budget_for_band(
@@ -102,12 +105,16 @@ def routing_budget_outputs(
         hard=getattr(config, "reasoning_budget_hard", None),
     )
     if isinstance(reasoning, int) and not isinstance(reasoning, bool) and reasoning > 0:
-        from src.api.routes.chat_pipeline.routing_decision import DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
+        from src.api.routes.chat_pipeline.routing_decision import (
+            DEFAULT_ROUTING_DECODE_RESERVE_TOKENS,
+        )
 
         request_cap = getattr(request, "max_tokens", None)
         admitted_cap = (
             int(request_cap)
-            if isinstance(request_cap, int) and not isinstance(request_cap, bool) and request_cap > 0
+            if isinstance(request_cap, int)
+            and not isinstance(request_cap, bool)
+            and request_cap > 0
             else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
         )
         reasoning = min(reasoning, admitted_cap)
@@ -160,7 +167,9 @@ def effective_generation_cap(request: Any, routing: Any = None) -> int | None:
     if getattr(request, "max_tokens", None) is not None:
         return None
     routed = getattr(routing, "generation_max_tokens", None)
-    return routed if isinstance(routed, int) and not isinstance(routed, bool) and routed > 0 else None
+    return (
+        routed if isinstance(routed, int) and not isinstance(routed, bool) and routed > 0 else None
+    )
 
 
 @contextmanager
@@ -210,7 +219,7 @@ DEFAULT_CAP_ENV = "ORCHESTRATOR_THINKING_DEFAULT_CAP_TOKENS"
 ARCHITECT_CAP_ENV = "ORCHESTRATOR_ARCHITECT_THINKING_CAP_TOKENS"
 DEFAULT_CAP_ENABLED_ENV = "ORCHESTRATOR_THINKING_DEFAULT_CAP_ENABLED"
 DEFAULT_ROLE_THINKING_CAP = 1536
-DEFAULT_ARCHITECT_THINKING_CAP = 1024
+DEFAULT_ARCHITECT_THINKING_CAP = 2048
 
 
 def _default_thinking_cap(role_name: str | None) -> int:
@@ -256,8 +265,9 @@ def clamp_payload_thinking_budget(payload: dict[str, Any], *, role_name: str | N
     cap = payload.get("max_tokens")
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         return
-    floor = answer_floor_tokens()
-    room = cap - floor
+    specialist = role_name in SPECIALIST_THINK_ROLES and headroom_enabled()
+    floor = max(answer_floor_tokens(), cap // 4) if specialist else answer_floor_tokens()
+    room = max(1, cap - floor) if specialist else cap - floor
     _inject_default_budget(payload, role_name, room)
     if not headroom_enabled():
         return
@@ -265,14 +275,31 @@ def clamp_payload_thinking_budget(payload: dict[str, Any], *, role_name: str | N
     # legacy thinking_budget_tokens (root cause of coder_escalation thinking_exhausted).
     for key in _BUDGET_KEYS:
         budget = payload.get(key)
-        if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
+        if isinstance(budget, bool) or not isinstance(budget, int):
+            continue
+        if (
+            specialist
+            and (payload.get("chat_template_kwargs") or {}).get("enable_thinking") is not False
+        ):
+            minimum = (
+                min(room, DS41F_MIN_THINKING_BUDGET)
+                if role_name.startswith("architect") and cap >= DS41F_GUARD_MIN_MAX_TOKENS
+                else 1
+            )
+            payload[key] = max(minimum, room if budget < 0 else min(budget, room))
+            continue
+        if budget <= 0:
             continue
         if room <= 0:
             import logging
 
             logging.getLogger(__name__).warning(
                 "thinking_budget_headroom: max_tokens=%d leaves no room above the %d-token answer "
-                "floor; %s=%d left unclamped", cap, floor, key, budget,
+                "floor; %s=%d left unclamped",
+                cap,
+                floor,
+                key,
+                budget,
             )
             continue
         if budget > room:
@@ -307,7 +334,10 @@ def fixed_cap_budget_scope(n_tokens: int) -> Iterator[None]:
 
 
 def is_thinking_exhausted(
-    output: str | None, reasoning_content: str | None, finish_reason: str | None, tool_calls: Any = None
+    output: str | None,
+    reasoning_content: str | None,
+    finish_reason: str | None,
+    tool_calls: Any = None,
 ) -> bool:
     """Empty content, non-empty reasoning, finish_reason=length: the cap was spent thinking."""
     if not headroom_enabled() or tool_calls:
@@ -320,10 +350,17 @@ def is_thinking_exhausted(
 
 
 # -- TOC-CMP-11: per-role enable_thinking / reasoning_budget_tokens defaults ---------------
-FAST_NO_THINK_ROLES = frozenset({
-    "frontdoor", "worker", "worker_summarize", "worker_general", "worker_explore",
-    "worker_math", "toolrunner",
-})
+FAST_NO_THINK_ROLES = frozenset(
+    {
+        "frontdoor",
+        "worker",
+        "worker_summarize",
+        "worker_general",
+        "worker_explore",
+        "worker_math",
+        "toolrunner",
+    }
+)
 SPECIALIST_THINK_ROLES = frozenset({"coder_escalation", "architect_critic", "architect_general"})
 SPECIALIST_ROLE_BUDGET = 16384
 MIN_REASONING_BUDGET = 64
@@ -342,7 +379,8 @@ def _caller_enable_thinking(request: Any) -> bool | None:
     sources = (
         getattr(request, "chat_template_kwargs", None),
         (getattr(request, "extra", None) or {}).get("chat_template_kwargs")
-        if isinstance(getattr(request, "extra", None), dict) else None,
+        if isinstance(getattr(request, "extra", None), dict)
+        else None,
     )
     for source in sources:
         if isinstance(source, dict) and isinstance(source.get("enable_thinking"), bool):
@@ -382,27 +420,32 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
     if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
         return
     existing = next(
-        (payload[k] for k in _BUDGET_KEYS
-         if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool)),
+        (
+            payload[k]
+            for k in _BUDGET_KEYS
+            if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool)
+        ),
         None,
     )
     ds41f_guard = (
         role.startswith("architect") and cap >= DS41F_GUARD_MIN_MAX_TOKENS and headroom_enabled()
     )
+    if headroom_enabled():
+        room = max(1, cap - max(answer_floor_tokens(), cap // 4))
+        minimum = min(room, DS41F_MIN_THINKING_BUDGET) if ds41f_guard else 1
+        for key in _BUDGET_KEYS:
+            value = payload.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                payload[key] = max(minimum, room if value < 0 else min(value, room))
+        if existing is None:
+            payload["reasoning_budget_tokens"] = max(minimum, min(SPECIALIST_ROLE_BUDGET, room))
+        elif "reasoning_budget_tokens" not in payload:
+            # The server consumes the canonical key, even when callers use an older alias.
+            payload["reasoning_budget_tokens"] = next(
+                payload[key] for key in _BUDGET_KEYS if key in payload
+            )
+        return
     if existing is not None and existing >= 0:
-        if ds41f_guard and existing < DS41F_MIN_THINKING_BUDGET and caller is None:
-            payload.pop("reasoning_budget", None)
-            payload["reasoning_budget_tokens"] = DS41F_MIN_THINKING_BUDGET
-        if headroom_enabled() and caller is None:
-            # Specialist roles keep guaranteed answer headroom even for inherited/role budgets
-            # (>= cap - max(floor, cap//4)); never below the DS41F floor for architects.
-            bounded = bounded_reasoning_budget(existing, cap, max(answer_floor_tokens(), cap // 4))
-            if ds41f_guard:
-                bounded = max(bounded, DS41F_MIN_THINKING_BUDGET)
-            if bounded < existing:
-                for k in _BUDGET_KEYS:
-                    if isinstance(payload.get(k), int) and not isinstance(payload.get(k), bool):
-                        payload[k] = bounded
         return
     headroom = max(answer_floor_tokens(), cap // 4)
     budget = bounded_reasoning_budget(
@@ -413,7 +456,12 @@ def apply_role_thinking_defaults(payload: dict[str, Any], role: str, request: An
     payload.pop("reasoning_budget", None)
     # llama-server v13.1 (server-common.cpp) reads reasoning_budget_tokens.
     payload["reasoning_budget_tokens"] = budget
-    if budget == 0 and not ds41f_guard and caller is None and ("enable_thinking" not in ctk or headroom_enabled()):
+    if (
+        budget == 0
+        and not ds41f_guard
+        and caller is None
+        and ("enable_thinking" not in ctk or headroom_enabled())
+    ):
         # No thinking headroom: disable thinking outright so custom jinja
         # templates (e.g. DS41F) don't burn max_tokens in reasoning_content.
         ctk["enable_thinking"] = False
@@ -514,4 +562,4 @@ def split_orphan_think(text: str | None) -> tuple[str, str]:
     opened = text.find("<think>")
     if 0 <= opened < close:
         return "", text
-    return text[:close].strip(), text[close + len("</think>"):].lstrip()
+    return text[:close].strip(), text[close + len("</think>") :].lstrip()

@@ -17,10 +17,10 @@ def test_no_role_no_env_is_noop():
     assert p == {"max_tokens": 3072}
 
 
-def test_architect_gets_1024():
+def test_architect_gets_2048():
     p = {"max_tokens": 3072}
     m.clamp_payload_thinking_budget(p, role_name="architect_general")
-    assert p["reasoning_budget_tokens"] == 1024
+    assert p["reasoning_budget_tokens"] == 2048
 
 
 def test_architect_env_and_ds41f_floor(monkeypatch):

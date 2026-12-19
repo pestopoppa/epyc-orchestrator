@@ -32,5 +32,5 @@ def test_tier3_fallback_params():
         return "ok"
 
     run_tier2_first_consultation(call, "p")
-    assert calls[-1]["max_tokens"] == 1024
+    assert calls[-1]["max_tokens"] == 3072
     assert calls[-1]["reasoning_effort"] == 20

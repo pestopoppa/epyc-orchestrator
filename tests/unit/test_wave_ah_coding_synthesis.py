@@ -191,7 +191,8 @@ def test_synthesis_mini_repl_turn_cap(runtime, role, synthesis):
     result = delegation._run_architect_decision(
         "Verify", "Question", prim, role, None, synthesis=synthesis
     )
-    expected = 1 if synthesis and role in delegation.DS41F_ROLES else 4
+    # WAVE-BS-1: DS41F Phase-A defaults to 2 turns.
+    expected = (1 if synthesis else 2) if role in delegation.DS41F_ROLES else 4
     assert result == ("D|42", expected, 0, None)
     assert prim.llm_call.call_count == repl.execute.call_count == expected
 

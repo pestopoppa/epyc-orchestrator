@@ -168,15 +168,18 @@ def _extract_toon_decision(text: str) -> str | None:
     if hybrid:
         return hybrid.group(1).strip()
 
-    # 2. Own line: D|... on its own line
+    # 2. Own line: D|... on its own line.  WAVE-BS-1: a bare/whitespace-only
+    # ``D|`` is a parse failure (caller repairs/retries), never an empty answer.
     if own_line:
         val = own_line.group(1).strip()
-        if val.lower() in _TEMPLATE_ECHOES:
+        if not val or val.lower() in _TEMPLATE_ECHOES:
             return None
         return "D|" + val
 
-    # 3. General D|: take text until period+space, newline, or next D|
-    general = re.search(r"D\|(.+?)(?:\.\s|\n|D\||$)", text)
+    # 3. General D|: line-anchored (WAVE-BS-1) so a mid-prose mention of
+    # ``D|`` cannot yield a sentence fragment; take text until period+space,
+    # newline, or next D|.
+    general = re.search(r"^\s*D\|(.+?)(?:\.\s|\n|D\||$)", text, re.M)
     if general:
         answer = general.group(1).strip().rstrip(".")
         if answer and answer.lower() not in _TEMPLATE_ECHOES:
@@ -197,6 +200,160 @@ def _extract_toon_decision(text: str) -> str | None:
             raw_val = "brief:" + raw_val
         return "I|" + raw_val
 
+    return None
+
+
+_EMPTY_DIRECT_RE = re.compile(r"\AD\|\s*\Z")
+_DSML_MARKUP_RE = re.compile(
+    r"<\s*[|｜]\s*DSML\s*[|｜]|<[|｜]tool[▁_ ]calls?[▁_ ](?:begin|end)[|｜]>"
+    r"|<[|｜]tool[▁_ ]sep[|｜]>",
+    re.I,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"<\s*[|｜]\s*DSML\s*[|｜]\s*invoke\b[^>]*?name\s*=\s*[\"']?([\w.\-]+)[^>]*>(.*?)"
+    r"(?:<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s*>|\Z)",
+    re.S | re.I,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\s*[|｜]\s*DSML\s*[|｜]\s*parameter\b[^>]*?name\s*=\s*[\"']?([\w.\-]+)[^>]*>(.*?)"
+    r"(?:<\s*/\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s*>|(?=<\s*[|｜]\s*DSML)|\Z)",
+    re.S | re.I,
+)
+_DSML_ANY_TAG_RE = re.compile(r"<\s*/?\s*[|｜][^>]*?[|｜][^>]*>")
+_DSML_CODE_PARAMS = frozenset({"code", "source", "python", "script", "program", "cmd", "command"})
+_BRIEF_LEAK_RES = (
+    re.compile(r"(?im)^\s*(?:D\|\s*)?I\|\s*brief\s*:"),
+    re.compile(r"(?i)D\|\s*answer\s+or\s+I\|\s*brief"),
+    re.compile(r"(?i)\bmake\s+your\s+decision\s*\(\s*D\|"),
+    re.compile(
+        r"(?i)(?:^|\||\n)\s*to\s*:\s*(?:coder|architect|worker|frontdoor|ingest|vision)_?\w*\b"
+    ),
+)
+
+
+def _is_empty_direct(text: object) -> bool:
+    """WAVE-BS-1: ``D|`` with no payload is a parse failure, not an answer."""
+    return isinstance(text, str) and bool(_EMPTY_DIRECT_RE.match(text.strip()))
+
+
+def _has_dsml_markup(text: object) -> bool:
+    return isinstance(text, str) and bool(_DSML_MARKUP_RE.search(text))
+
+
+def _extract_dsml_python(text: str) -> str:
+    """Return runnable Python from a leaked DSML python invoke block, else ``""``."""
+    import ast
+
+    for invoke in _DSML_INVOKE_RE.finditer(text or ""):
+        tool = invoke.group(1).lower()
+        for param in _DSML_PARAM_RE.finditer(invoke.group(2)):
+            name = param.group(1).lower()
+            if name not in _DSML_CODE_PARAMS and "python" not in tool:
+                continue
+            code = param.group(2).strip()
+            fence = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", code, re.S)
+            if fence:
+                code = fence.group(1).strip()
+            try:
+                body = ast.parse(code).body
+            except SyntaxError:
+                continue
+            if body:
+                return code
+    return ""
+
+
+def _strip_dsml_markup(text: str) -> str:
+    """Remove leaked DSML tool-call blocks and tags, keeping surrounding prose."""
+    out = _DSML_INVOKE_RE.sub("", text or "")
+    out = re.sub(
+        r"<[|｜]tool[▁_ ]calls?[▁_ ]begin[|｜]>.*?(?:<[|｜]tool[▁_ ]calls?[▁_ ]end[|｜]>|\Z)",
+        "",
+        out,
+        flags=re.S,
+    )
+    out = _DSML_ANY_TAG_RE.sub("", out)
+    return out.strip()
+
+
+def _looks_like_architect_brief(text: object) -> bool:
+    """WAVE-BS-1: architect delegation briefs / prompt echoes are never answers."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    body = text.strip()
+    if body.startswith("D|"):
+        body = body[2:].strip()
+    if any(rx.search(body) for rx in _BRIEF_LEAK_RES):
+        return True
+    return bool(re.match(r"(?i)brief\s*:", body))
+
+
+def _looks_like_unexecuted_code(text: object) -> bool:
+    """WAVE-BS-1: raw (unexecuted) Python or comment-only code is not an answer."""
+    import ast
+
+    if not isinstance(text, str) or not text.strip():
+        return False
+    body = text.strip()
+    if body.startswith("D|"):
+        body = body[2:].strip()
+    fences = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", body, re.S)
+    code = "\n".join(fences) if fences else body
+    lines = [ln for ln in code.splitlines() if ln.strip()]
+    if not lines:
+        return bool(fences)
+    if all(ln.strip().startswith("#") for ln in lines):
+        return True
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Import,
+                ast.ImportFrom,
+                ast.For,
+                ast.While,
+                ast.With,
+                ast.Try,
+            ),
+        ):
+            return True
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and any(
+            isinstance(sub, ast.Call) for sub in ast.walk(node)
+        ):
+            return True
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and (
+                len(tree.body) > 1
+                or (isinstance(node.value.func, ast.Name) and node.value.func.id == "print")
+            )
+        ):
+            return True
+    return False
+
+
+def _architect_output_leak(text: object) -> str | None:
+    """Classify output that must never be served verbatim as a final answer."""
+    if not isinstance(text, str):
+        return None
+    if _is_empty_direct(text):
+        return "empty_direct"
+    if _has_dsml_markup(text):
+        return "dsml_markup"
+    if re.search(r"<think>", text, re.I):
+        return "think_monologue"
+    if _looks_like_architect_brief(text):
+        return "architect_brief"
+    if _looks_like_unexecuted_code(text):
+        return "unexecuted_code"
     return None
 
 

@@ -11,7 +11,7 @@ For symbolic/numeric checks use sympy, mpmath, fractions, numpy, scipy, math, or
 
 Rules:
 - For factual/reasoning/multiple-choice: verify the reasoning and alternatives, then respond <answer>...</answer>.
-  This includes: science, MMLU, GPQA, HotPotQA.
+  This includes: domain knowledge, multi-hop factual synthesis, hard quantitative/logical reasoning.
   If you KNOW the answer with confidence, respond with <answer>actual answer</answer> directly.
   If the question asks for a specific fact, date, name, or niche trivia (and no external tool search is required), reason carefully from your own knowledge and respond <answer>concise exact fact</answer> rather than delegating to a smaller model.
 - For math or word problems requiring computation: compute in REPL first, then respond <answer>result</answer>, except for heavy tasks below.
@@ -31,6 +31,8 @@ Use the supplied context as an evidence bundle, not as a solution plan. For repo
 
 {context_section}
 Question: {question}
+
+Reason in terse fragments inside <think>: equations, bounds, contradictions only. Zero filler, zero restating the problem, zero self-doubt loops. Emit the exact final answer or one crisp tool/delegation call immediately. Keep equations, symbols, code, and final answer formats exact and complete.
 
 CRITICAL: For lightweight computation, emit Python first and wait for its result. Otherwise output the verified <answer> or <delegate> decision.
 

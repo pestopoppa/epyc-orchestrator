@@ -94,12 +94,11 @@ class TestExtractToonDecision:
         assert _extract_toon_decision("D|the answer") is None
 
     def test_mcq_embedded_in_sentence(self):
-        # D|C followed by alpha "To" -- MCQ shortcut requires non-alpha after
-        # the letter, so the general pattern fires and captures more text.
+        # WAVE-BS-1: the general D| pattern is line-anchored, so a mid-prose
+        # "D|CTo ..." no longer yields a sentence fragment as the answer.
         text = "The answer is C. Decision: D|CTo confirm this..."
         result = _extract_toon_decision(text)
-        assert result is not None
-        assert result.startswith("D|")
+        assert result is None
 
     def test_mcq_embedded_with_space(self):
         # D|C followed by space -- MCQ shortcut fires correctly

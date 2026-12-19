@@ -54,6 +54,7 @@ from src.repl_environment.child_lane import closes_lanes
 # REPLEnvironment}). The extracted helpers below are re-exported so any future
 # patches against e.g. chat_delegation._parse_architect_decision keep working.
 from .chat_delegation_config import (
+    PHASE_A_BUDGET_FRACTION,
     DelegationConfig,
     _architect_thinking_controls,
     _delegation_config,
@@ -66,6 +67,12 @@ from .chat_delegation_config import (
 )
 from .chat_delegation_decision import (
     _apply_decision_guards,
+    _architect_output_leak,
+    _extract_dsml_python,
+    _has_dsml_markup,
+    _is_empty_direct,
+    _looks_like_architect_brief,
+    _strip_dsml_markup,
     _architect_compute_token_budget,
     _architect_decision_token_budget,
     _classify_failure_reason,
@@ -86,6 +93,14 @@ from .chat_delegation_reports import (
 
 
 log = logging.getLogger(__name__)
+
+
+_MAX_FORCED_ANSWER_NUDGES = 1
+_FORCED_ANSWER_NUDGE = (
+    "Your previous output contained no usable decision (it was empty, unfinished "
+    "reasoning, raw tool markup, unexecuted code, or a delegation brief). Reply now "
+    "with ONE line only: D|<final answer> or I|brief:<task>|to:<role>. Be concise."
+)
 
 
 def _min_synthesis_remaining_s(architect_role: str) -> float:
@@ -238,13 +253,45 @@ def _run_architect_decision(
     arch_last_output = ""
     raw = ""
 
-    max_turns = 1 if synthesis and architect_role in DS41F_ROLES else 4
+    if architect_role in DS41F_ROLES:
+        # WAVE-BS-1: bounded DS41F Phase-A turn cap (env-overridable).
+        max_turns = 1 if synthesis else _delegation_config().architect_phase_a_max_turns
+    else:
+        max_turns = 4
     python_executions = 0
     _preamble_nudged = False
+    # WAVE-BS-1: one forced-answer retry (may exceed max_turns by one) instead
+    # of ever serving empty D|, DSML markup, briefs, think monologue or raw code.
+    _forced_nudges = 0
+    _forced_retry_pending = False
+
+    def _forced_answer_retry(kind: str):
+        nonlocal arch_last_output, _forced_nudges, _forced_retry_pending
+        if _forced_nudges < _MAX_FORCED_ANSWER_NUDGES:
+            _forced_nudges += 1
+            _forced_retry_pending = True
+            arch_last_output = _FORCED_ANSWER_NUDGE
+            log.info("Architect turn %d: %s output, forced-answer retry", _aturn, kind)
+            return None
+        log.warning("Architect turn %d: %s output after retry; failing Phase-A", _aturn, kind)
+        return (
+            None,
+            _aturn + 1,
+            arch_repl._tool_invocations,
+            "unparseable_output",
+            f"ArchitectOutputLeak; {kind}",
+        )
+
     _decision_started = time.perf_counter()
     if telemetry is not None:
         telemetry["python_executions"] = 0
-    for _aturn in range(max_turns):
+    for _aturn in range(max_turns + 1):
+        if _aturn >= max_turns and not _forced_retry_pending:
+            # Turn budget exhausted: return computed evidence, not Python source.
+            arch_response = f"D|{arch_last_output}"
+            _aturn = max_turns - 1  # report turns actually used
+            break
+        _forced_retry_pending = False
         if _aturn == 0:
             full_prompt = prompt_text
         elif delegation_untrusted_data_field():
@@ -376,6 +423,27 @@ def _run_architect_decision(
         # Strip <think>...</think> tags (reasoning models), including
         # incomplete trailing blocks so mid-thought I|/D| aren't parsed.
         stripped = _strip_think(raw).strip()
+        if not stripped and not str(raw or "").lstrip().startswith("[ERROR:"):
+            # WAVE-BS-1: empty output or all tokens inside an unclosed <think>.
+            failed = _forced_answer_retry("think_only" if str(raw or "").strip() else "empty")
+            if failed is None:
+                continue
+            return failed
+        if _has_dsml_markup(stripped) or _has_dsml_markup(raw):
+            # WAVE-BS-1: leaked DeepSeek tool-call markup -- run its Python or strip it.
+            dsml_src = stripped if _has_dsml_markup(stripped) else _strip_think(str(raw))
+            dsml_code = _extract_dsml_python(dsml_src)
+            cleaned = _strip_dsml_markup(dsml_src)
+            if dsml_code:
+                stripped = f"{cleaned}\n```python\n{dsml_code}\n```".strip()
+            elif cleaned and not _has_dsml_markup(cleaned):
+                stripped = cleaned
+            else:
+                failed = _forced_answer_retry("dsml_markup")
+                if failed is None:
+                    continue
+                return failed
+            raw = stripped
         if architect_role in DS41F_ROLES:
             # Raw-output fallbacks below must never reintroduce DS41F reasoning.
             raw = stripped
@@ -423,6 +491,10 @@ def _run_architect_decision(
             )
         else:
             arch_response = _extract_toon_decision(stripped)
+        if arch_response and arch_response.startswith("D|") and _architect_output_leak(
+            arch_response
+        ) in ("empty_direct", "architect_brief"):
+            arch_response = None  # WAVE-BS-1: never accept an empty/brief D| decision
         if arch_response:
             break
         # Valid Python fences must reach execution before JSON/prose rescue.
@@ -439,6 +511,12 @@ def _run_architect_decision(
             and (stripped.startswith("{") or stripped.startswith("```"))
             and len(stripped) > 5
         ):
+            leak = _architect_output_leak(stripped)
+            if leak:
+                failed = _forced_answer_retry(leak)
+                if failed is None:
+                    continue
+                return failed
             arch_response = stripped
             break
 
@@ -468,10 +546,22 @@ def _run_architect_decision(
                 # e.g. bare "D|\n<reasoning>"), pass it through directly
                 # so _parse_architect_decision's long-answer rescue can
                 # extract the MCQ letter from the reasoning body.
-                if stripped and re.match(r"^[DI]\|", stripped):
-                    arch_response = stripped
-                else:
-                    arch_response = f"D|{stripped}" if stripped else raw
+                candidate = (
+                    stripped
+                    if stripped and re.match(r"^[DI]\|", stripped)
+                    else (f"D|{stripped}" if stripped else raw)
+                )
+                leak = (
+                    None
+                    if candidate.startswith("I|")
+                    else _architect_output_leak(candidate)
+                )
+                if leak:
+                    failed = _forced_answer_retry(leak)
+                    if failed is None:
+                        continue
+                    return failed
+                arch_response = candidate
                 log.info(
                     "Architect turn 0: no TOON, treating raw output as D|answer (%d chars)",
                     len(stripped or raw),
@@ -481,16 +571,29 @@ def _run_architect_decision(
         # Fenced computation is reachable from turn zero.
         code = code or extract_code_from_response(stripped)
         if not code.strip():
-            # No code extracted, treat raw output as direct answer
+            # No code extracted, treat raw output as direct answer -- unless it
+            # is a leak that must never be served (WAVE-BS-1).
+            leak = _architect_output_leak(stripped) or (
+                "empty_direct" if not stripped else None
+            )
+            if leak:
+                failed = _forced_answer_retry(leak)
+                if failed is None:
+                    continue
+                return failed
             arch_response = raw
             break
         # Comment-only guard: architect is reasoning in comments, not computing
         if all(not ln.strip() or ln.strip().startswith("#") for ln in code.split("\n")):
-            log.info(
-                "Architect computation turn %d: comment-only, treating as direct answer", _aturn
-            )
-            arch_response = raw
-            break
+            prose = _extract_prose_answer(re.sub(r"```.*?```", "", stripped, flags=re.DOTALL))
+            if prose:
+                arch_response = f"D|{prose}"
+                break
+            log.info("Architect computation turn %d: comment-only, forcing an answer", _aturn)
+            failed = _forced_answer_retry("unexecuted_code")
+            if failed is None:
+                continue
+            return failed
         python_executions += 1
         if telemetry is not None:
             telemetry["python_executions"] = python_executions
@@ -501,7 +604,7 @@ def _run_architect_decision(
         arch_last_output = result.output or result.error or ""
         log.info(f"Architect computation turn {_aturn}: {len(arch_last_output)} chars output")
     else:
-        # Return computed evidence rather than Python source.
+        # Only reachable after the bonus forced-answer turn executed code.
         arch_response = f"D|{arch_last_output}"
 
     return arch_response, _aturn + 1, arch_repl._tool_invocations, None
@@ -1541,6 +1644,19 @@ def _delegation_compute_task(question: str) -> bool:
     )
 
 
+def _phase_a_deadline_scope(primitives: Any, deadline_s: float):
+    """WAVE-BS-1: bound Phase-A inference; tolerate primitives without request scoping."""
+    if not callable(getattr(primitives, "request_context", None)) or not callable(
+        getattr(primitives, "get_request_deadline_s", None)
+    ):
+        return nullcontext()
+    try:
+        return _delegation_deadline_context(primitives, deadline_s)
+    except Exception as exc:  # noqa: BLE001 - deadline scoping must never break Phase-A
+        log.debug("Phase-A deadline scope unavailable: %s", exc)
+        return nullcontext()
+
+
 def _delegation_deadline_context(primitives: "LLMPrimitives", deadline_s: float):
     """Preserve request metadata while tightening the inference deadline."""
     parent = primitives.get_request_deadline_s()
@@ -1808,16 +1924,23 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             )
 
         _phase_a_tele: dict = {}
-        decision_result = _run_architect_decision(
-            prompt_text,
-            question,
-            primitives,
-            architect_role,
-            tool_registry,
-            tool_context=tool_context,
-            synthesis=loop > 0,
-            telemetry=_phase_a_tele,
+        # WAVE-BS-1: a single Phase-A call may use at most a fixed share of the
+        # total delegation budget, so one turn cannot hang for minutes.
+        phase_a_deadline_s = min(
+            delegation_deadline_s,
+            time.perf_counter() + cfg.total_max_seconds * PHASE_A_BUDGET_FRACTION,
         )
+        with _phase_a_deadline_scope(primitives, phase_a_deadline_s):
+            decision_result = _run_architect_decision(
+                prompt_text,
+                question,
+                primitives,
+                architect_role,
+                tool_registry,
+                tool_context=tool_context,
+                synthesis=loop > 0,
+                telemetry=_phase_a_tele,
+            )
         if _phase_a_tele:
             stats["python_executions"] = int(stats.get("python_executions", 0)) + int(
                 _phase_a_tele.get("python_executions", 0)
@@ -1870,6 +1993,20 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             architect_role=architect_role,
         )
         decision_answer = str(decision.get("answer", "") or "").strip()
+        if decision["mode"] == "direct" and (
+            _is_empty_direct(f"D|{decision_answer}")
+            or _looks_like_architect_brief(decision_answer)
+            or _has_dsml_markup(decision_answer)
+        ):
+            # WAVE-BS-1: an architect brief / tool markup / empty payload is
+            # never a final answer -- surface as an error for the repair path.
+            log.warning(
+                "[architect-leak] direct answer is a brief/markup/empty (%d chars); erroring",
+                len(decision_answer),
+            )
+            decision = dict(decision)
+            decision["answer"] = "[ERROR: architect decision leaked a delegation brief or markup]"
+            decision_answer = decision["answer"]
         _handoff_body = arch_response.strip() if isinstance(arch_response, str) else ""
         if _handoff_body.startswith("D|"):
             _handoff_body = _handoff_body[2:].strip()
