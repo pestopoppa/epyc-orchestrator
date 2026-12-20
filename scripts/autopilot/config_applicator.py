@@ -241,6 +241,7 @@ ENV_PARAMS["delegation"]["ds41f_concise_budget_tokens"] = "ORCHESTRATOR_DS41F_CO
 ENV_PARAMS["delegation"]["ds41f_deep_effort"] = "ORCHESTRATOR_DS41F_DEEP_EFFORT"
 ENV_PARAMS["delegation"]["ds41f_deep_budget_tokens"] = "ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS"
 ENV_PARAMS["delegation"]["ds41f_queue_concise_depth"] = "ORCHESTRATOR_DS41F_QUEUE_CONCISE_DEPTH"
+ENV_PARAMS["delegation"]["synthesis_queue_offload_depth"] = "ORCHESTRATOR_DELEGATION_SYNTHESIS_QUEUE_OFFLOAD_DEPTH"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_synthesis_budget_tokens"] = "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS"
 ENV_PARAMS.setdefault("delegation", {})["specialist_turn_n_tokens_default"] = "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_max_unclosed_think_chars"] = "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS"

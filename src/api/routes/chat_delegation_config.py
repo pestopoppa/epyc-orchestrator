@@ -27,6 +27,7 @@ DS41F_CONCISE_BUDGET_TOKENS = 1536
 DS41F_DEEP_EFFORT = 25
 DS41F_DEEP_BUDGET_TOKENS = 2048
 DS41F_QUEUE_CONCISE_DEPTH = 2
+DS41F_SYNTHESIS_QUEUE_OFFLOAD_DEPTH = 2
 
 
 def _live_architect_queue_depth(
@@ -407,3 +408,12 @@ PHASE_A_BUDGET_FRACTION = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_BUDGET_FRAC
 # CPU architect roles queue behind the CPU region lock; floor the Phase-A budget
 # so a queued first turn is not killed while waiting for admission.
 PHASE_A_CPU_MIN_SECONDS = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 300.0)
+
+
+def synthesis_queue_offload_depth() -> int:
+    """Wave CI: queue depth at which loop>0 synthesis offloads to GPU (0 = disabled)."""
+    val = _env_int(
+        "ORCHESTRATOR_DELEGATION_SYNTHESIS_QUEUE_OFFLOAD_DEPTH",
+        DS41F_SYNTHESIS_QUEUE_OFFLOAD_DEPTH,
+    )
+    return 0 if val <= 0 else int(val)

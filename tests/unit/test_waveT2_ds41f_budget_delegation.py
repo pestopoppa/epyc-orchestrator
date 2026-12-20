@@ -119,6 +119,7 @@ def test_decision_controls_reach_call(primitives, synthesis, effort):
 
 @pytest.mark.parametrize("forced", [False, True])
 def test_delegation_selects_synthesis_controls(primitives, monkeypatch, forced):
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: {})
     cache = MagicMock()
     cache.get.return_value = None
     monkeypatch.setattr("src.delegation_cache.get_delegation_cache", lambda: cache)

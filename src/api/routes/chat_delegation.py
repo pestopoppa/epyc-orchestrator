@@ -59,6 +59,7 @@ from .chat_delegation_config import (
     DelegationConfig,
     _architect_thinking_controls,
     _live_architect_queue_depth,
+    synthesis_queue_offload_depth,
     _delegation_config,
     _delegation_local,
     _delegation_specialist_turn_token_cap,
@@ -146,14 +147,16 @@ def _ds41f_think_tokens(role: str, synthesis: bool) -> int:
     return max(3072, budget + 1024)
 
 
-def _gpu_fast_synthesis_available(architect_role: str, remaining_s: float) -> bool:
+def _gpu_fast_synthesis_available(
+    architect_role: str, remaining_s: float, *, min_remaining_s: float = 30.0
+) -> bool:
     """Wave CD: GPU architect_critic can synthesize when CPU DS41F lacks margin."""
     if architect_role not in DS41F_ROLES or architect_role == "architect_critic":
         return False
     flag = os.environ.get("ORCHESTRATOR_DELEGATION_FAST_SYNTHESIS_FALLBACK", "1")
     if flag.strip().lower() in ("0", "false", "no", "off"):
         return False
-    if remaining_s < 30.0:
+    if remaining_s < min_remaining_s:
         return False
     try:
         from src.registry.stack_priors_reader import live_stack_role_records
@@ -2014,6 +2017,24 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                     _min_synth_s,
                 )
                 stats["fast_synthesis_fallback"] = True
+                stats["fast_synthesis_reason"] = "margin_short"
+                synthesis_role = "architect_critic"
+            elif (
+                architect_role in DS41F_ROLES
+                and _latest_clean_report(full_reports) is not None
+                and (_offload_depth := synthesis_queue_offload_depth()) > 0
+                and _gpu_fast_synthesis_available(architect_role, _remaining_s)
+                and _live_architect_queue_depth(
+                    architect_role, state=run.state, primitives=primitives
+                )
+                >= _offload_depth
+            ):
+                log.info(
+                    "CPU DS41F queue congested (depth>=%d): GPU synthesis via architect_critic",
+                    _offload_depth,
+                )
+                stats["fast_synthesis_fallback"] = True
+                stats["fast_synthesis_reason"] = "queue_congested"
                 synthesis_role = "architect_critic"
             elif _remaining_s < _min_synth_s and _latest_clean_report(full_reports) is not None:
                 log.warning(
@@ -2100,6 +2121,57 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 phase_a_failure_detail,
             ) = decision_result
         run.total_tools += arch_tools
+
+        if (
+            arch_response is None
+            and loop > 0
+            and synthesis_role in DS41F_ROLES
+            and (
+                phase_a_failure_reason in ("deadline_exceeded", "timeout")
+                or "admission_queue_timeout" in str(phase_a_failure_detail)
+                or "timeout" in str(phase_a_failure_detail).lower()
+            )
+        ):
+            _rescue_remaining_s = delegation_deadline_s - time.perf_counter()
+            if _gpu_fast_synthesis_available(
+                architect_role, _rescue_remaining_s, min_remaining_s=15.0
+            ):
+                log.warning("Synthesis timeout on %s: rescuing via architect_critic", synthesis_role)
+                _rescue_prompt = build_architect_synthesis_prompt(
+                    question,
+                    reports[-1] if reports else "",
+                    loop,
+                    max_loops,
+                    **(
+                        {"separate_system": False}
+                        if "separate_system"
+                        in inspect.signature(build_architect_synthesis_prompt).parameters
+                        else {}
+                    ),
+                )
+                with _phase_a_deadline_scope(
+                    primitives, min(delegation_deadline_s, time.perf_counter() + 60.0)
+                ):
+                    _rescue = _run_architect_decision(
+                        _rescue_prompt,
+                        question,
+                        primitives,
+                        "architect_critic",
+                        tool_registry,
+                        tool_context=tool_context,
+                        synthesis=True,
+                        telemetry=_phase_a_tele,
+                        thinking_tier=run.thinking_tier,
+                        state=run.state,
+                    )
+                if _rescue and _rescue[0] is not None:
+                    arch_response, computation_turns, _r_tools = _rescue[0], _rescue[1], _rescue[2]
+                    run.total_tools += _r_tools
+                    synthesis_role = "architect_critic"
+                    stats["fast_synthesis_fallback"] = True
+                    stats["fast_synthesis_reason"] = "timeout_rescue"
+                    phase_a_failure_reason = None
+                    phase_a_failure_detail = ""
 
         if arch_response is None:
             # Early error return
