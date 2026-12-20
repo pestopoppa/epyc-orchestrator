@@ -245,6 +245,7 @@ ENV_PARAMS["delegation"]["synthesis_queue_offload_depth"] = "ORCHESTRATOR_DELEGA
 ENV_PARAMS.setdefault("dm", {})["lora_temperature"] = "ORCHESTRATOR_DM_LORA_TEMPERATURE"
 ENV_PARAMS.setdefault("dm", {})["post_frontdoor_threshold"] = "ORCHESTRATOR_DM_POST_FRONTDOOR_THRESHOLD"
 ENV_PARAMS.setdefault("dm", {})["post_specialist_threshold"] = "ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD"
+ENV_PARAMS.setdefault("dm", {})["post_frontdoor_arch_threshold"] = "ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_synthesis_budget_tokens"] = "ORCHESTRATOR_DS41F_ARCHITECT_SYNTHESIS_BUDGET_TOKENS"
 ENV_PARAMS.setdefault("delegation", {})["specialist_turn_n_tokens_default"] = "ORCHESTRATOR_DELEGATION_SPECIALIST_TURN_N_TOKENS_DEFAULT"
 ENV_PARAMS.setdefault("delegation", {})["ds41f_max_unclosed_think_chars"] = "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS"

@@ -243,3 +243,14 @@ def test_direct_none_falls_back(monkeypatch):
     monkeypatch.setattr(native, "PrefixCachedSidecar", lambda *a, **k: _fake_client())
     tg.evaluate_post_frontdoor_gate(**_gate_kw())
     assert run.called
+
+
+def test_post_frontdoor_arch_threshold(monkeypatch):
+    monkeypatch.delenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", raising=False)
+    assert tg.post_frontdoor_arch_threshold() == 0.85
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "0.1")
+    assert tg.post_frontdoor_arch_threshold() == 0.50
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "5")
+    assert tg.post_frontdoor_arch_threshold() == 0.99
+    monkeypatch.delenv("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", raising=False)
+    assert tg.post_specialist_threshold() == 0.78

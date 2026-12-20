@@ -9,6 +9,7 @@ CASES = [
     ("lora_temperature", 1.0, 4.0, "ORCHESTRATOR_DM_LORA_TEMPERATURE", 3.1),
     ("post_frontdoor_threshold", 0.40, 0.85, "ORCHESTRATOR_DM_POST_FRONTDOOR_THRESHOLD", 0.7),
     ("post_specialist_threshold", 0.45, 0.90, "ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", 0.75),
+    ("post_frontdoor_arch_threshold", 0.70, 0.95, "ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.9),
 ]
 
 

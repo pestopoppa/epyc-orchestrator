@@ -786,7 +786,7 @@ def _execute_direct_with_budget(
         and not request.force_role
     ):
 
-        def architect_depth():
+        def architect_total_busy() -> int:
             from src.runtime.cpu_region_lock import get_role_queue_depth
 
             admission = getattr(state, "admission", None)
@@ -799,14 +799,21 @@ def _execute_direct_with_budget(
                     for url in raw.split(",")
                 ]
                 if snapshots and all(snapshot is not None for snapshot in snapshots):
-                    depth = sum(snapshot.queued for snapshot in snapshots)
+                    depth = sum(
+                        int(getattr(snapshot, "active", 0) or 0) + int(snapshot.queued)
+                        for snapshot in snapshots
+                    )
             cross = get_role_queue_depth("architect_general")
-            cross_waiting = (
-                int(cross.get("waiting", 0))
-                if isinstance(cross, dict)
-                else int(cross or 0)
-            )
-            return max(depth, cross_waiting)
+            if isinstance(cross, dict):
+                cross_total = int(
+                    cross.get(
+                        "total",
+                        int(cross.get("active", 0)) + int(cross.get("waiting", 0)),
+                    )
+                )
+            else:
+                cross_total = int(cross or 0)
+            return max(depth, cross_total)
 
         dm_entry_role = str(initial_role)
         try:
@@ -838,14 +845,30 @@ def _execute_direct_with_budget(
                     gate_telemetry["dm_post_frontdoor"] = asdict(dm_pf)
                     routing.uncertainty_gate = gate_telemetry
                     if dm_pf.mode == "enforce" and dm_pf.should_escalate:
-                        depth = architect_depth()
+                        try:
+                            from src.typed_decisions.transition_gates import (
+                                post_frontdoor_arch_threshold,
+                            )
+
+                            arch_thresh = post_frontdoor_arch_threshold()
+                        except Exception:
+                            arch_thresh = 0.85
+                        p_esc = float(getattr(dm_pf, "p_escalate", 1.0))
+                        busy = architect_total_busy()
+                        long_prompt = len(request.prompt or "") > 3000
                         target = (
-                            "coder_escalation"
-                            if is_code_task or is_debug_task or depth >= 2
-                            else "architect_general"
+                            "architect_general"
+                            if (
+                                not is_code_task
+                                and not is_debug_task
+                                and not long_prompt
+                                and p_esc >= arch_thresh
+                                and busy < 2
+                            )
+                            else "coder_escalation"
                         )
                         gate_telemetry["dm_post_frontdoor"]["escalated_to"] = target
-                        gate_telemetry["dm_post_frontdoor"]["arch_waiting"] = depth
+                        gate_telemetry["dm_post_frontdoor"]["arch_busy"] = busy
                         controls = (
                             thinking_controls_scope(
                                 enable_thinking=True,
@@ -894,9 +917,9 @@ def _execute_direct_with_budget(
                     gate_telemetry["dm_post_specialist"] = asdict(dm_ps)
                     routing.uncertainty_gate = gate_telemetry
                     if dm_ps.mode == "enforce" and dm_ps.should_escalate:
-                        depth = architect_depth()
-                        gate_telemetry["dm_post_specialist"]["arch_waiting"] = depth
-                        if depth < 2:
+                        busy = architect_total_busy()
+                        gate_telemetry["dm_post_specialist"]["arch_busy"] = busy
+                        if busy < 2:
                             gate_telemetry["dm_post_specialist"]["escalated_to"] = (
                                 "architect_general"
                             )
