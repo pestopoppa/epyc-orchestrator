@@ -141,3 +141,59 @@ def test_gate_failure_open(monkeypatch, mock_llm_primitives, mock_app_state):
         )
     assert response.answer == "A valid response."
     assert mock_llm_primitives.llm_call.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("role", "pf_mode", "ps_mode", "lock_dict", "expected_target"),
+    [
+        ("frontdoor", "enforce", "off", {"active": 2, "waiting": 0, "total": 2}, "architect_general"),
+        ("frontdoor", "enforce", "off", {"active": 2, "waiting": 2, "total": 4}, "coder_escalation"),
+        ("coder_escalation", "off", "enforce", {"active": 1, "waiting": 0, "total": 1}, "architect_general"),
+        ("coder_escalation", "off", "enforce", {"active": 2, "waiting": 2, "total": 4}, None),
+    ],
+)
+def test_transition_gates_real_dict_queue_depth(
+    monkeypatch,
+    mock_llm_primitives,
+    mock_app_state,
+    role,
+    pf_mode,
+    ps_mode,
+    lock_dict,
+    expected_target,
+):
+    """Regression: cpu_region_lock.get_role_queue_depth returns dict[str, int], not int."""
+    gates = types.ModuleType("src.typed_decisions.transition_gates")
+    gates.post_frontdoor_gate_mode = lambda: pf_mode
+    gates.post_specialist_gate_mode = lambda: ps_mode
+    gates.evaluate_post_frontdoor_gate = lambda **kwargs: GateResult(pf_mode)
+    gates.evaluate_post_specialist_gate = lambda **kwargs: GateResult(ps_mode)
+    monkeypatch.setitem(sys.modules, gates.__name__, gates)
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda r: lock_dict)
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    mock_llm_primitives.llm_call.side_effect = lambda *a, **kw: "Upgraded answer."
+    routing = RoutingResult(
+        task_id="gate-dict",
+        task_ir={},
+        use_mock=False,
+        routing_decision=[role],
+        routing_strategy="deterministic",
+    )
+    with patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"):
+        response = _execute_direct(
+            ChatRequest(prompt="Prove a hard theorem", real_mode=True),
+            routing,
+            mock_llm_primitives,
+            mock_app_state,
+            time.perf_counter(),
+            role,
+        )
+    key = "dm_post_frontdoor" if role == "frontdoor" else "dm_post_specialist"
+    if expected_target is None:
+        assert mock_llm_primitives.llm_call.call_count == 1
+        assert routing.uncertainty_gate[key].get("escalation_applied") is None
+    else:
+        assert mock_llm_primitives.llm_call.call_count == 2
+        assert response.routed_to == expected_target
+        assert routing.uncertainty_gate[key]["escalated_to"] == expected_target
+        assert routing.uncertainty_gate[key]["escalation_applied"] is True

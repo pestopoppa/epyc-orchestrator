@@ -800,7 +800,13 @@ def _execute_direct_with_budget(
                 ]
                 if snapshots and all(snapshot is not None for snapshot in snapshots):
                     depth = sum(snapshot.queued for snapshot in snapshots)
-            return max(depth, get_role_queue_depth("architect_general"))
+            cross = get_role_queue_depth("architect_general")
+            cross_waiting = (
+                int(cross.get("waiting", 0))
+                if isinstance(cross, dict)
+                else int(cross or 0)
+            )
+            return max(depth, cross_waiting)
 
         dm_entry_role = str(initial_role)
         try:
@@ -838,8 +844,14 @@ def _execute_direct_with_budget(
                             if is_code_task or is_debug_task or depth >= 2
                             else "architect_general"
                         )
+                        gate_telemetry["dm_post_frontdoor"]["escalated_to"] = target
+                        gate_telemetry["dm_post_frontdoor"]["arch_waiting"] = depth
                         controls = (
-                            thinking_controls_scope(enable_thinking=True, reasoning_effort=15)
+                            thinking_controls_scope(
+                                enable_thinking=True,
+                                reasoning_effort=20,
+                                reasoning_budget_tokens=1536,
+                            )
                             if target == "architect_general"
                             else nullcontext()
                         )
@@ -847,7 +859,7 @@ def _execute_direct_with_budget(
                             upgraded = primitives.llm_call(
                                 direct_prompt,
                                 role=target,
-                                n_tokens=1536 if target == "architect_general" else 768,
+                                n_tokens=2560 if target == "architect_general" else 1536,
                                 skip_suffix=True,
                             )
                         if isinstance(upgraded, str):
@@ -858,8 +870,9 @@ def _execute_direct_with_budget(
                             ).strip()
                             if upgraded and not upgraded.startswith("[ERROR"):
                                 answer, initial_role = upgraded, target
+                                gate_telemetry["dm_post_frontdoor"]["escalation_applied"] = True
         except Exception:
-            log.debug("Post-frontdoor gate failed open", exc_info=True)
+            log.warning("Post-frontdoor gate failed open", exc_info=True)
 
         try:
             from src.typed_decisions.transition_gates import (
@@ -880,20 +893,33 @@ def _execute_direct_with_budget(
                         gate_telemetry = {}
                     gate_telemetry["dm_post_specialist"] = asdict(dm_ps)
                     routing.uncertainty_gate = gate_telemetry
-                    if dm_ps.mode == "enforce" and dm_ps.should_escalate and architect_depth() < 2:
-                        with thinking_controls_scope(enable_thinking=True, reasoning_effort=15):
-                            upgraded = primitives.llm_call(
-                                direct_prompt,
-                                role="architect_general",
-                                n_tokens=1536,
-                                skip_suffix=True,
+                    if dm_ps.mode == "enforce" and dm_ps.should_escalate:
+                        depth = architect_depth()
+                        gate_telemetry["dm_post_specialist"]["arch_waiting"] = depth
+                        if depth < 2:
+                            gate_telemetry["dm_post_specialist"]["escalated_to"] = (
+                                "architect_general"
                             )
-                        if isinstance(upgraded, str):
-                            upgraded = split_orphan_think(upgraded)[1].strip()
-                            if upgraded and not upgraded.startswith("[ERROR"):
-                                answer, initial_role = upgraded, "architect_general"
+                            with thinking_controls_scope(
+                                enable_thinking=True,
+                                reasoning_effort=20,
+                                reasoning_budget_tokens=1536,
+                            ):
+                                upgraded = primitives.llm_call(
+                                    direct_prompt,
+                                    role="architect_general",
+                                    n_tokens=2560,
+                                    skip_suffix=True,
+                                )
+                            if isinstance(upgraded, str):
+                                upgraded = split_orphan_think(upgraded)[1].strip()
+                                if upgraded and not upgraded.startswith("[ERROR"):
+                                    answer, initial_role = upgraded, "architect_general"
+                                    gate_telemetry["dm_post_specialist"][
+                                        "escalation_applied"
+                                    ] = True
         except Exception:
-            log.debug("Post-specialist gate failed open", exc_info=True)
+            log.warning("Post-specialist gate failed open", exc_info=True)
 
     if _is_raw_tool_call_leak(answer):
         log.warning(
