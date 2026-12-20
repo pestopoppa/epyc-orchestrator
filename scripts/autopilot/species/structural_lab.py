@@ -58,6 +58,48 @@ CHECKPOINT_FILES = {
 }
 
 
+def _inspect_leading_autopilot_commits(repo_root: Path) -> tuple[str, set[str]]:
+    """Walk up to 20 leading ``autopilot:`` prompt/config-only commits from HEAD.
+
+    Returns ``(human_base_sha, touched_relpaths)``. If HEAD is not such a commit
+    (or git fails) returns ``(cur_sha, set())`` (fail-closed).
+    """
+    def git(*args: str) -> str | None:
+        try:
+            r = subprocess.run(
+                ["git", "-C", str(repo_root), *args],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    head = (git("rev-parse", "HEAD") or "").strip()
+    if not head:
+        return "", set()
+    touched: set[str] = set()
+    base = head
+    for _ in range(20):
+        subj = git("log", "-1", "--format=%s", base)
+        files = git("show", "--no-renames", "--name-only", "--format=", base)
+        if subj is None or files is None or not subj.startswith("autopilot:"):
+            break
+        paths = [f for f in files.splitlines() if f.strip()]
+        if not paths or not all(
+            f.startswith("orchestration/prompts/") or f == "orchestration/classifier_config.yaml"
+            for f in paths
+        ):
+            break
+        parent = (git("rev-parse", f"{base}^") or "").strip()
+        if not parent:
+            break
+        touched.update(paths)
+        base = parent
+    if base == head:
+        return head, set()
+    return base, touched
+
+
 def _current_git_head_sha() -> str:
     """Return ORCH_ROOT's git HEAD sha, or "" (fail-open) if unavailable."""
     try:
@@ -283,6 +325,27 @@ class StructuralLab:
             bool(cur_sha) and (not cp_sha or cp_sha != cur_sha) and not allow_stale_git_files
         )
         skipped_git_files: list[str] = []
+        human_base_sha, autopilot_touched = (
+            _inspect_leading_autopilot_commits(ORCH_ROOT) if cur_sha else ("", set())
+        )
+        if stale_git_checkpoint and cp_sha and cp_sha == human_base_sha:
+            # Only dominated autopilot prompt/config commits sit above the checkpoint base.
+            stale_git_checkpoint = False
+        if stale_git_checkpoint and autopilot_touched:
+            for rel in sorted(autopilot_touched):
+                if rel != "orchestration/classifier_config.yaml" and not restore_prompts:
+                    continue
+                try:
+                    r = subprocess.run(
+                        ["git", "-C", str(ORCH_ROOT), "show", f"{human_base_sha}:{rel}"],
+                        capture_output=True, timeout=10,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if r.returncode != 0:
+                    continue
+                (ORCH_ROOT / rel).write_bytes(r.stdout)
+                restored.append(f"{rel}:reverted_autopilot_to_{human_base_sha[:8]}")
         if stale_git_checkpoint:
             log.warning(
                 "Checkpoint %s git_head_sha=%s != current HEAD %s; "
