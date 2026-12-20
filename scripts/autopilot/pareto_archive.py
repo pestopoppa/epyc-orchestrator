@@ -46,6 +46,7 @@ try:
         cohort_key,
         cohort_order,
         is_observational_entry,
+        is_rotating_tier,
         stamp_entry_cohort,
     )
 except ImportError:  # package-style import (scripts.autopilot.pareto_archive)
@@ -55,6 +56,7 @@ except ImportError:  # package-style import (scripts.autopilot.pareto_archive)
         cohort_key,
         cohort_order,
         is_observational_entry,
+        is_rotating_tier,
         stamp_entry_cohort,
     )
 
@@ -165,6 +167,8 @@ class ParetoArchive:
         )
 
     def _below_rotation_floor(self, entry: ParetoEntry) -> bool:
+        if not is_rotating_tier(entry.eval_tier):
+            return False
         floor = self._cohort_rotation_floor
         rotation = entry.core_rotation_index
         return floor is not None and rotation is not None and int(rotation) < floor

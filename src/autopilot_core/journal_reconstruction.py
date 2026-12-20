@@ -13,6 +13,7 @@ from src.autopilot_core.frontier_hygiene import (
     cohort_order,
     default_core_rotation_period,
     is_observational_entry,
+    is_rotating_tier,
     stamp_entry_cohort,
 )
 from src.autopilot_core.journal_fields import parse_ts, trial_id_of
@@ -624,6 +625,7 @@ def reconstruct_archive_from_journal_rows(
                 shaped["pareto_status"] = PARETO_STATUS_OBSERVATIONAL
             elif (
                 current_rotation_floor is not None
+                and is_rotating_tier(shaped.get("eval_tier"))
                 and rotation is not None
                 and int(rotation) < current_rotation_floor
             ):

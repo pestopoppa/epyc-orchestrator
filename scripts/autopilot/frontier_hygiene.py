@@ -28,6 +28,7 @@ from src.autopilot_core.frontier_hygiene import (  # noqa: F401  (re-exported)
     ANTI_MEM_SINCE_ENV,
     DEFAULT_ANTI_MEM_SINCE_TS,
     NON_FRONTIER_ACTIONS,
+    ROTATING_EVAL_TIERS,
     PARETO_STATUS_OBSERVATIONAL,
     PARETO_STATUS_PRIOR_COHORT,
     anti_mem_since_ts,
@@ -36,6 +37,7 @@ from src.autopilot_core.frontier_hygiene import (  # noqa: F401  (re-exported)
     default_core_rotation_period,
     entry_action_type,
     is_observational_entry,
+    is_rotating_tier,
     stamp_entry_cohort,
 )
 

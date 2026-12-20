@@ -103,9 +103,23 @@ def is_observational_entry(entry: Any) -> bool:
     return entry_action_type(entry) in NON_FRONTIER_ACTIONS
 
 
+ROTATING_EVAL_TIERS: frozenset[int] = frozenset({1})
+
+
+def is_rotating_tier(tier: Any) -> bool:
+    """Only T1 rotates its question sample; T2/T3 are fixed pools. Unknown tier -> legacy True."""
+    if tier is None:
+        return True
+    try:
+        return int(tier) in ROTATING_EVAL_TIERS
+    except (TypeError, ValueError):
+        return True
+
+
 def cohort_key(entry: Any) -> tuple[int | None, bool | None]:
+    rotating = is_rotating_tier(_get(entry, "eval_tier"))
     return (
-        _get(entry, "core_rotation_index"),
+        _get(entry, "core_rotation_index") if rotating else None,
         _get(entry, "eval_anti_memorization"),
     )
 
@@ -122,7 +136,11 @@ def stamp_entry_cohort(
     anti_mem_since: float | None,
 ) -> None:
     """Fill unset cohort fields from trial_id / timestamp. Explicit values are kept."""
-    if _get(entry, "core_rotation_index") is None and rotation_period:
+    if (
+        _get(entry, "core_rotation_index") is None
+        and rotation_period
+        and is_rotating_tier(_get(entry, "eval_tier"))
+    ):
         try:
             _set(entry, "core_rotation_index", max(0, int(_get(entry, "trial_id"))) // int(rotation_period))
         except (TypeError, ValueError):
