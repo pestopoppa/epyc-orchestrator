@@ -93,3 +93,27 @@ def test_escalation_precedes_salvage(monkeypatch):
                hooks={"_should_escalate": lambda *a, **k: True, "_log_escalation": Mock()})
     assert res.action == TurnAction.ESCALATE
     p.llm_call.assert_not_called()
+
+
+def test_salvage_fires_with_empty_output_via_code_and_tool_outputs(monkeypatch):
+    monkeypatch.delenv("ORCHESTRATOR_REPL_NUDGE_SALVAGE", raising=False)
+    p = _prims("final answer")
+    ctx = _ctx(p)
+    ctx.state.last_output = ""
+    ctx.state.last_code = "x = search('CODEMARK')"
+    ctx.deps.repl = Mock(artifacts={}, _tool_outputs=["TOOLMARK result"])
+    res = _run(ctx)
+    assert res.action == TurnAction.END_OK
+    sent = p.llm_call.call_args.args[0]
+    assert "CODEMARK" in sent and "TOOLMARK" in sent
+
+
+def test_salvage_fires_on_prompt_alone(monkeypatch):
+    monkeypatch.delenv("ORCHESTRATOR_REPL_NUDGE_SALVAGE", raising=False)
+    p = _prims("answer")
+    ctx = _ctx(p)
+    ctx.state.last_output = ""
+    ctx.state.last_code = ""
+    res = _run(ctx)
+    assert res.action == TurnAction.END_OK
+    assert "write solution" in p.llm_call.call_args.args[0]

@@ -761,19 +761,44 @@ def _salvage_on_repeated_nudges(ctx: Ctx, state: Any, artifacts: dict[str, Any])
             ):
                 return None
         last_output = str(getattr(state, "last_output", "") or "")[-3000:]
-        shown = {k: v for k, v in (artifacts or {}).items() if not str(k).startswith("_")}
+        last_code = str(getattr(state, "last_code", "") or "")[-3000:]
+        repl = getattr(ctx.deps, "repl", None)
+        shown: dict[str, Any] = {}
+        for src_arts in (getattr(state, "artifacts", None), getattr(repl, "artifacts", None), artifacts):
+            if isinstance(src_arts, dict):
+                shown.update({k: v for k, v in src_arts.items() if not str(k).startswith("_")})
         art_text = repr(shown)[:3000] if shown else ""
-        if not last_output.strip() and not art_text:
-            return None
+        tool_text = ""
+        tool_outs = getattr(repl, "_tool_outputs", None)
+        if isinstance(tool_outs, (list, tuple)) and tool_outs:
+            tool_text = "\n---\n".join(str(t) for t in tool_outs[-3:])[-2500:]
+        if not last_output.strip() and not last_code.strip():
+            turns = getattr(state, "history_turns", None)
+            if isinstance(turns, (list, tuple)) and turns:
+                tail = []
+                for t in turns[-2:]:
+                    if isinstance(t, dict):
+                        tail.append(str(t.get("output", "") or "") + str(t.get("code", "") or ""))
+                    else:
+                        tail.append(
+                            str(getattr(t, "output", "") or "") + str(getattr(t, "code", "") or "")
+                        )
+                last_output = "\n---\n".join(x for x in tail if x.strip())[-2000:]
         prompt = str(getattr(state, "prompt", "") or "")
+        if not (last_output.strip() or last_code.strip() or art_text or tool_text or prompt.strip()):
+            return None
         context = str(getattr(state, "context", "") or "")
         parts = [f"Task:\n{prompt}"]
         if context and len(context) <= 2000:
             parts.append(f"Context:\n{context}")
         if last_output.strip():
             parts.append(f"Your prior work (latest output):\n{last_output}")
+        if last_code.strip():
+            parts.append(f"Your prior code:\n{last_code}")
         if art_text:
             parts.append(f"Artifacts produced:\n{art_text}")
+        if tool_text:
+            parts.append(f"Tool outputs (unprinted):\n{tool_text}")
         parts.append(
             "Using your prior work above, emit ONLY the final answer or the complete runnable "
             "solution code. No REPL wrapper, no FINAL(...) boilerplate, no commentary."
