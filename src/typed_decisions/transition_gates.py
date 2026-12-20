@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import os
 import time
 from typing import Any
@@ -103,6 +104,75 @@ def _head_tail(text: str, limit: int) -> str:
     return text[:half] + " ... " + text[-half:]
 
 
+def _render_binary_native_prompt(state_json: str, question: Question) -> str:
+    """Exact native prompt (TD-29 keys A/B, ID_ONLY cue) for one binary question."""
+    from src.typed_decisions import native
+
+    class _Keyed(native._NativeQuestion):  # type: ignore[misc]
+        @property
+        def keys(self) -> tuple[str, ...]:  # type: ignore[override]
+            return ("A", "B")
+
+    item = _Keyed(question=question, candidates=())
+    prompt = native.build_native_prompt(state_json, [item], header=False)
+    return prompt + f"\n{question.id}: "
+
+
+def _query_direct_binary_logprobs(
+    url: str, prompt: str, timeout_s: float
+) -> tuple[float, float] | None:
+    """One /completion call; pre-sampler logprobs for answer keys A and B."""
+    try:
+        import httpx
+
+        payload = {
+            "prompt": prompt,
+            "n_predict": 1,
+            "temperature": 0.0,
+            "n_probs": 16,
+            "post_sampling_probs": False,
+            "cache_prompt": True,
+        }
+        resp = httpx.post(f"{url.rstrip('/')}/completion", json=payload, timeout=timeout_s)
+        resp.raise_for_status()
+        entries = resp.json()["completion_probabilities"][0]
+        tops = entries.get("top_logprobs")
+        if tops is None:
+            tops = entries.get("probs") or []
+        found: dict[str, float] = {}
+        allv: list[float] = []
+        for t in tops:
+            tok = str(t.get("token", "")).strip()
+            lp = t.get("logprob")
+            if lp is None:
+                prob = t.get("prob")
+                lp = math.log(prob) if prob and prob > 0 else None
+            if lp is None or not math.isfinite(float(lp)):
+                continue
+            lp = float(lp)
+            allv.append(lp)
+            if tok in ("A", "B"):
+                found[tok] = max(lp, found.get(tok, -math.inf))
+        if not found:
+            return None
+        floor = min(allv) - 2.0
+        return found.get("A", floor), found.get("B", floor)
+    except Exception:
+        return None
+
+
+def _softmax_binary_logprobs(
+    lp_safe: float, lp_esc: float, temperature: float
+) -> tuple[float, float]:
+    """(raw_p_esc at T=1, calibrated p_esc at T=temperature)."""
+
+    def _p(t: float) -> float:
+        d = (lp_esc - lp_safe) / t
+        return 1.0 / (1.0 + math.exp(-d)) if d > -700 else 0.0
+
+    return _p(1.0), _p(max(temperature, 1e-6))
+
+
 def _run_gate(
     *,
     edge: str,
@@ -123,6 +193,28 @@ def _run_gate(
     try:
         from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
         from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
+
+        q0 = questions[0]
+        if client is None and esc_label in q0.options:
+            prompt = _render_binary_native_prompt(state_json, q0)
+            lps = _query_direct_binary_logprobs(KNOWLINE4B_PROFILE.resolved_url(), prompt, timeout_s)
+            if lps is not None:
+                esc_i = q0.options.index(esc_label)
+                lp_esc, lp_safe = lps[esc_i], lps[1 - esc_i]
+                raw, p = _softmax_binary_logprobs(lp_safe, lp_esc, temperature)
+                esc = p >= threshold
+                return TransitionGateResult(
+                    edge=edge,
+                    mode=mode,
+                    decision=esc_label if esc else safe_label,
+                    should_escalate=esc,
+                    p_escalate=p,
+                    raw_p_escalate=raw,
+                    threshold=threshold,
+                    temperature=temperature,
+                    elapsed_ms=(time.monotonic() - started) * 1000.0,
+                    reason="threshold_met" if esc else "below_threshold",
+                )
 
         c = client or PrefixCachedSidecar(KNOWLINE4B_PROFILE.resolved_url(), timeout_s=timeout_s)
         result = run_typed_decisions_native(

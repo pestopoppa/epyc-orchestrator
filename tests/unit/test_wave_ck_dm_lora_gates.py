@@ -192,3 +192,54 @@ def test_fail_open(monkeypatch, fn, env, safe):
 def test_head_tail():
     assert tg._head_tail("abc", 10) == "abc"
     assert tg._head_tail("a" * 20, 10) == "aaaaa ... aaaaa"
+
+
+def test_render_binary_native_prompt():
+    q = tg.POST_FRONTDOOR_QUESTIONS[0]
+    p = tg._render_binary_native_prompt('{"a":1}', q)
+    assert "STATE:\n" in p and "QUESTION SEQUENCE:\n" in p
+    assert "A = accept | B = escalate" in p
+    assert p.endswith("\ndecision: ")
+
+
+def test_softmax_binary_logprobs():
+    raw, cal = tg._softmax_binary_logprobs(-5.297, -0.005, 2.60)
+    assert raw == pytest.approx(0.9950, abs=1e-3)
+    assert cal == pytest.approx(0.8845, abs=1e-3)
+
+
+def _gate_kw():
+    return dict(request_text="q", candidate_answer="a")
+
+
+@pytest.mark.parametrize("thr,esc", [("0.90", False), ("0.80", True)])
+def test_gate_direct_logprobs_threshold(monkeypatch, thr, esc):
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_GATE", "enforce")
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_THRESHOLD", thr)
+    monkeypatch.setenv("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.60")
+    monkeypatch.setattr(tg, "_query_direct_binary_logprobs", lambda *a, **k: (-5.297, -0.005))
+    r = tg.evaluate_post_frontdoor_gate(**_gate_kw())
+    assert r.should_escalate is esc
+    assert r.p_escalate == pytest.approx(0.8845, abs=1e-3)
+
+
+def test_direct_missing_class_floor(monkeypatch):
+    resp = Mock()
+    resp.json.return_value = {
+        "completion_probabilities": [
+            {"top_logprobs": [{"token": " A", "logprob": -0.1}, {"token": "x", "logprob": -7.0}]}
+        ]
+    }
+    import httpx
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: resp)
+    assert tg._query_direct_binary_logprobs("http://h", "p", 1.0) == (-0.1, -9.0)
+
+
+def test_direct_none_falls_back(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_GATE", "enforce")
+    monkeypatch.setattr(tg, "_query_direct_binary_logprobs", lambda *a, **k: None)
+    run = _patch_native(monkeypatch, {"escalate": 0.7, "accept": 0.3})
+    monkeypatch.setattr(native, "PrefixCachedSidecar", lambda *a, **k: _fake_client())
+    tg.evaluate_post_frontdoor_gate(**_gate_kw())
+    assert run.called
