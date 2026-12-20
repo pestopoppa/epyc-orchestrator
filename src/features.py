@@ -669,6 +669,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("gpu_np_budget_admission", False, False, "GPU_NP_BUDGET_ADMISSION", "TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget lookup surface enforcing VRAM cap, bandwidth-collapse ceiling, np_ceiling(budget), and MoE np=2 exclusion (default off)", env_on="1", env_off="0"),
     # T1.1 / T1.2 (autopilot-program.md:731-733): scaffold-then-nothink composite executor.
     # Default OFF in test and prod; runtime-toggleable via POST /config & runtime_flags.json.
+    # HARNESS-EXPLICIT-GIVEUP-TOOL-1: explicit give_up / structured-abstention REPL tool routing into escalation.
+    FeatureSpec("explicit_giveup_tool", False, False, "EXPLICIT_GIVEUP_TOOL", "HARNESS-EXPLICIT-GIVEUP-TOOL-1: expose explicit give_up structured-abstention tool that hands a typed artifact to architect_critic via escalation (default off)", env_on="1", env_off="0"),
     FeatureSpec("scaffold_then_nothink_composite", False, False, "SCAFFOLD_THEN_NOTHINK_COMPOSITE", "T1.1/T1.2: scaffold-then-nothink composite executor (scaffold reasoner -> control-token neutralisation -> nothink beneficiary with single combined monotonic wall-clock timing; default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
@@ -1320,6 +1322,7 @@ class Features:
     reasoning_level_routing_action: bool = False  # TD-34: first-class (model, effort) reasoning-level routing action space (default off)
     worker_task_brief: bool = False  # WORKER-TASK-BRIEF: typed task brief after stable prefix + bounded acceptance runner (default off)
     gpu_np_budget_admission: bool = False  # TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget surface (default off)
+    explicit_giveup_tool: bool = False  # HARNESS-EXPLICIT-GIVEUP-TOOL-1: explicit give_up tool (default off)
     scaffold_then_nothink_composite: bool = False  # T1.1/T1.2: scaffold-then-nothink composite executor (default off)
 
     # Debug/Development

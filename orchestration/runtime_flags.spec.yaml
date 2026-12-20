@@ -115,6 +115,7 @@ flags:
   eval_batch_serving: baseline
   exec_containment: baseline
   exec_write_flags: baseline
+  explicit_giveup_tool: baseline
   explicit_repl_max_tokens_contract: baseline
   final_schema_validation: baseline
   freehand_clamped_shell_timeout: baseline

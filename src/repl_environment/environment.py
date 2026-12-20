@@ -574,6 +574,11 @@ class REPLEnvironment(
         if getattr(_get_features(), "provisional_answer", False) is True:
             globals_dict["PROVISIONAL"] = self._provisional
 
+        from src.typed_decisions.give_up_schema import explicit_giveup_enabled
+
+        if explicit_giveup_enabled():
+            globals_dict["give_up"] = self._give_up
+
         # Add script registry functions if available
         if self.script_registry is not None:
             globals_dict["SCRIPT"] = self._invoke_script
@@ -1468,6 +1473,8 @@ class REPLEnvironment(
         }
         if "PROVISIONAL" in self._globals:
             tool_functions.add("PROVISIONAL")
+        if "give_up" in self._globals:
+            tool_functions.add("give_up")
 
         # Count tool function calls using AST, so comments/strings do not
         # trigger false positives.
@@ -1500,7 +1507,7 @@ class REPLEnvironment(
                 except Exception:
                     chainable_tools = set()
             chainable_tools.update(self._CHAINABLE_REPL_TOOLS)
-            blocked_routing_tools = {"delegate", "escalate"}
+            blocked_routing_tools = {"delegate", "escalate", "give_up"}
             non_chainable: set[str] = set()
             for name in non_read_only:
                 if name in blocked_routing_tools:

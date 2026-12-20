@@ -385,6 +385,38 @@ class _RoutingMixin:
         target_desc = target_role or "next-tier"
         return f"[ESCALATION REQUESTED -> {target_desc}]: {reason}"
 
+    def _give_up(
+        self,
+        reason: str,
+        partial_evidence: str = "",
+        attempted_steps: list[str] | None = None,
+        confidence: float = 0.0,
+    ) -> str:
+        """Explicit structured abstention routed to architect_critic (flag-gated)."""
+        import json
+
+        from src.repl_environment.give_up_tool import execute_give_up
+        from src.typed_decisions.give_up_schema import explicit_giveup_enabled
+
+        if not explicit_giveup_enabled():
+            return "[ERROR] give_up is disabled"
+
+        def _esc(*, reason: str, target_role: str, evidence: str) -> str:
+            return self._escalate(reason, target_role)
+
+        try:
+            out = execute_give_up(
+                reason,
+                partial_evidence,
+                attempted_steps=attempted_steps or (),
+                confidence=confidence,
+                artifacts=self.artifacts,
+                escalate_fn=_esc,
+            )
+        except ValueError as exc:
+            return f"[ERROR] {exc}"
+        return json.dumps(out)
+
     def _my_role(self) -> str:
         """Get information about the current model's role and capabilities.
 
