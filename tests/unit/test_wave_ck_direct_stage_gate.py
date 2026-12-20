@@ -1,0 +1,143 @@
+"""Direct transition gates and queue-aware upgrades."""
+
+import sys
+import time
+import types
+from dataclasses import dataclass
+from unittest.mock import patch
+
+import pytest
+
+from src.api.models import ChatRequest
+from src.api.routes.chat_pipeline.direct_stage import _execute_direct
+from src.api.routes.chat_utils import RoutingResult
+
+
+@dataclass
+class GateResult:
+    mode: str
+    should_escalate: bool = True
+
+
+@pytest.mark.parametrize(
+    ("role", "pf_mode", "ps_mode", "depth", "prompt", "expected"),
+    [
+        ("frontdoor", "off", "off", 0, "Hello", []),
+        ("frontdoor", "shadow", "off", 0, "Hello", []),
+        ("frontdoor", "enforce", "off", 0, "Hello", ["architect_general"]),
+        ("frontdoor", "enforce", "off", 2, "Hello", ["coder_escalation"]),
+        ("frontdoor", "enforce", "off", 0, "Write a Python function", ["coder_escalation"]),
+        ("coder_escalation", "off", "shadow", 0, "Hello", []),
+        ("coder_escalation", "off", "enforce", 0, "Hello", ["architect_general"]),
+        ("coder_escalation", "off", "enforce", 2, "Hello", []),
+    ],
+)
+def test_transition_gates(
+    monkeypatch,
+    mock_llm_primitives,
+    mock_app_state,
+    role,
+    pf_mode,
+    ps_mode,
+    depth,
+    prompt,
+    expected,
+):
+    gates = types.ModuleType("src.typed_decisions.transition_gates")
+    gates.post_frontdoor_gate_mode = lambda: pf_mode
+    gates.post_specialist_gate_mode = lambda: ps_mode
+    gates.evaluate_post_frontdoor_gate = lambda **kwargs: GateResult(pf_mode)
+    gates.evaluate_post_specialist_gate = lambda **kwargs: GateResult(ps_mode)
+    monkeypatch.setitem(sys.modules, gates.__name__, gates)
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: depth)
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    mock_llm_primitives.llm_call.side_effect = lambda *a, **kw: "A valid response."
+    routing = RoutingResult(
+        task_id="gate",
+        task_ir={},
+        use_mock=False,
+        routing_decision=[role],
+        routing_strategy="deterministic",
+    )
+    with (
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage.uncertainty_gate_mode", return_value="off"
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._should_formalize",
+            return_value=(False, None),
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._quality_escalate",
+            side_effect=lambda a, p, pr, r, **kw: (a, r),
+        ),
+        patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"),
+        patch(
+            "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
+            return_value=False,
+        ),
+    ):
+        _execute_direct(
+            ChatRequest(prompt=prompt, real_mode=True),
+            routing,
+            mock_llm_primitives,
+            mock_app_state,
+            time.perf_counter(),
+            role,
+        )
+    calls = mock_llm_primitives.llm_call.call_args_list
+    assert [call.kwargs["role"] for call in calls[1:]] == expected
+    if role == "frontdoor" and pf_mode != "off":
+        assert routing.uncertainty_gate["dm_post_frontdoor"]["mode"] == pf_mode
+    if role == "coder_escalation" and ps_mode != "off":
+        assert routing.uncertainty_gate["dm_post_specialist"]["mode"] == ps_mode
+
+
+def test_gate_failure_open(monkeypatch, mock_llm_primitives, mock_app_state):
+    gates = types.ModuleType("src.typed_decisions.transition_gates")
+    gates.post_frontdoor_gate_mode = lambda: "enforce"
+    gates.post_specialist_gate_mode = lambda: "off"
+
+    def fail(**kwargs):
+        raise RuntimeError("unavailable")
+
+    gates.evaluate_post_frontdoor_gate = fail
+    gates.evaluate_post_specialist_gate = fail
+    monkeypatch.setitem(sys.modules, gates.__name__, gates)
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    mock_llm_primitives.llm_call.return_value = "A valid response."
+    routing = RoutingResult(
+        task_id="gate",
+        task_ir={},
+        use_mock=False,
+        routing_decision=["frontdoor"],
+        routing_strategy="deterministic",
+    )
+    with (
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage.uncertainty_gate_mode", return_value="off"
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._should_formalize",
+            return_value=(False, None),
+        ),
+        patch(
+            "src.api.routes.chat_pipeline.direct_stage._quality_escalate",
+            side_effect=lambda a, p, pr, r, **kw: (a, r),
+        ),
+        patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"),
+        patch(
+            "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
+            return_value=False,
+        ),
+    ):
+        response = _execute_direct(
+            ChatRequest(prompt="Hello", real_mode=True),
+            routing,
+            mock_llm_primitives,
+            mock_app_state,
+            time.perf_counter(),
+            "frontdoor",
+        )
+    assert response.answer == "A valid response."
+    assert mock_llm_primitives.llm_call.call_count == 1

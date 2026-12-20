@@ -702,6 +702,8 @@ def _execute_direct_with_budget(
         except Exception:
             log.debug("Direct abstention escalation failed open", exc_info=True)
 
+    decision = None
+    summary = None
     if gate_enabled and direct_called and answer and not answer.startswith("[ERROR"):
         try:
             meta = (
@@ -775,6 +777,123 @@ def _execute_direct_with_budget(
                         initial_role = target
         except Exception:
             log.debug("Uncertainty gate failed open", exc_info=True)
+
+    if (
+        direct_called
+        and answer
+        and answer.strip()
+        and not answer.lstrip().startswith("[ERROR")
+        and not request.force_role
+    ):
+
+        def architect_depth():
+            from src.runtime.cpu_region_lock import get_role_queue_depth
+
+            admission = getattr(state, "admission", None)
+            urls = getattr(primitives, "server_urls", None) or {}
+            raw = urls.get("architect_general", "") if isinstance(urls, dict) else ""
+            depth = 0
+            if admission and isinstance(raw, str) and raw:
+                snapshots = [
+                    admission.slot_capacity(url.strip(), role="architect_general")
+                    for url in raw.split(",")
+                ]
+                if snapshots and all(snapshot is not None for snapshot in snapshots):
+                    depth = sum(snapshot.queued for snapshot in snapshots)
+            return max(depth, get_role_queue_depth("architect_general"))
+
+        dm_entry_role = str(initial_role)
+        try:
+            from src.typed_decisions.transition_gates import (
+                evaluate_post_frontdoor_gate,
+                post_frontdoor_gate_mode,
+            )
+
+            if (
+                dm_entry_role == "frontdoor"
+                and post_frontdoor_gate_mode() != "off"
+                and (decision is None or decision.action == "accept")
+            ):
+                dm_pf = evaluate_post_frontdoor_gate(
+                    request_text=request.prompt,
+                    candidate_answer=answer,
+                    uncertainty_score=decision.summary.get("uncertainty_score")
+                    if decision
+                    else None,
+                    mean_logprob=summary.mean_logprob if summary else None,
+                    min_logprob=summary.min_logprob if summary else None,
+                    tokens_generated=summary.token_count if summary else None,
+                    difficulty_band=getattr(routing, "difficulty_band", None),
+                    factual_risk_band=getattr(routing, "factual_risk_band", None),
+                )
+                if dm_pf is not None:
+                    if gate_telemetry is None:
+                        gate_telemetry = {}
+                    gate_telemetry["dm_post_frontdoor"] = asdict(dm_pf)
+                    routing.uncertainty_gate = gate_telemetry
+                    if dm_pf.mode == "enforce" and dm_pf.should_escalate:
+                        depth = architect_depth()
+                        target = (
+                            "coder_escalation"
+                            if is_code_task or is_debug_task or depth >= 2
+                            else "architect_general"
+                        )
+                        controls = (
+                            thinking_controls_scope(enable_thinking=True, reasoning_effort=15)
+                            if target == "architect_general"
+                            else nullcontext()
+                        )
+                        with controls:
+                            upgraded = primitives.llm_call(
+                                direct_prompt,
+                                role=target,
+                                n_tokens=1536 if target == "architect_general" else 768,
+                                skip_suffix=True,
+                            )
+                        if isinstance(upgraded, str):
+                            upgraded = (
+                                split_orphan_think(upgraded)[1]
+                                if target == "architect_general"
+                                else upgraded
+                            ).strip()
+                            if upgraded and not upgraded.startswith("[ERROR"):
+                                answer, initial_role = upgraded, target
+        except Exception:
+            log.debug("Post-frontdoor gate failed open", exc_info=True)
+
+        try:
+            from src.typed_decisions.transition_gates import (
+                evaluate_post_specialist_gate,
+                post_specialist_gate_mode,
+            )
+
+            if dm_entry_role == "coder_escalation" and post_specialist_gate_mode() != "off":
+                dm_ps = evaluate_post_specialist_gate(
+                    request_text=request.prompt,
+                    candidate_answer=answer,
+                    specialist="coder_escalation",
+                    difficulty_band=getattr(routing, "difficulty_band", None),
+                    factual_risk_band=getattr(routing, "factual_risk_band", None),
+                )
+                if dm_ps is not None:
+                    if gate_telemetry is None:
+                        gate_telemetry = {}
+                    gate_telemetry["dm_post_specialist"] = asdict(dm_ps)
+                    routing.uncertainty_gate = gate_telemetry
+                    if dm_ps.mode == "enforce" and dm_ps.should_escalate and architect_depth() < 2:
+                        with thinking_controls_scope(enable_thinking=True, reasoning_effort=15):
+                            upgraded = primitives.llm_call(
+                                direct_prompt,
+                                role="architect_general",
+                                n_tokens=1536,
+                                skip_suffix=True,
+                            )
+                        if isinstance(upgraded, str):
+                            upgraded = split_orphan_think(upgraded)[1].strip()
+                            if upgraded and not upgraded.startswith("[ERROR"):
+                                answer, initial_role = upgraded, "architect_general"
+        except Exception:
+            log.debug("Post-specialist gate failed open", exc_info=True)
 
     if _is_raw_tool_call_leak(answer):
         log.warning(

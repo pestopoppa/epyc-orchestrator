@@ -39,6 +39,9 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "delegation.ds41f_deep_budget_tokens": [ParamSpec("delegation.ds41f_deep_budget_tokens", 1536, 3584, "int")],  # Default 2560
     "delegation.ds41f_queue_concise_depth": [ParamSpec("delegation.ds41f_queue_concise_depth", 1, 5, "int")],  # Default 2
     "delegation.synthesis_queue_offload_depth": [ParamSpec("delegation.synthesis_queue_offload_depth", 1, 6, "int")],  # Default 2
+    "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.60
+    "dm.post_frontdoor_threshold": [ParamSpec("dm.post_frontdoor_threshold", 0.4, 0.85, "float")],  # Default 0.62
+    "dm.post_specialist_threshold": [ParamSpec("dm.post_specialist_threshold", 0.45, 0.9, "float")],  # Default 0.68
     "pandora_voi.cost_g": [ParamSpec("pandora_voi.cost_g", 0.005, 0.2, "float")],  # Default 0.025
     "pandora_voi.sigma_scale": [ParamSpec("pandora_voi.sigma_scale", 0.25, 2.0, "float")],  # Default 1.0
     "corvus.max_files": [ParamSpec("corvus.max_files", 4, 32, "int")],  # Default 12

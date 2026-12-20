@@ -792,6 +792,33 @@ def _dm_thinking_tier_enabled() -> bool:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _dm_lora_enabled() -> bool:
+    raw = os.environ.get("ORCHESTRATOR_DM_LORA_ENABLED", "0")
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dm_lora_temperature() -> float:
+    try:
+        t = float(os.environ.get("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.60"))
+    except ValueError:
+        t = 2.60
+    if not math.isfinite(t):
+        t = 2.60
+    return min(10.0, max(0.5, t))
+
+
+def calibrate_probs_temperature(probs: dict[str, float], temperature: float) -> dict[str, float]:
+    """Temperature-rescale log-probs and renormalize via softmax."""
+    if not probs:
+        return {}
+    t = temperature if temperature and temperature > 0 else 1.0
+    logits = {k: math.log(max(float(p), 1e-12)) / t for k, p in probs.items()}
+    m = max(logits.values())
+    exps = {k: math.exp(v - m) for k, v in logits.items()}
+    z = sum(exps.values())
+    return {k: v / z for k, v in exps.items()}
+
+
 def _routing_gate_questions() -> tuple[Question, ...]:
     override = os.environ.get("ORCHESTRATOR_DECISION_MODEL_ROUTING_V2")
     if override in ("0", "1"):
@@ -1112,6 +1139,11 @@ def run_pre_routing_gate(
                     questions=questions,
                     role=profile.role,
                     tokenize_fn=client.tokenize,
+                    **(
+                        {"header": False}
+                        if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled()
+                        else {}
+                    ),
                 )
                 if result.failures:
                     raise ValueError("native decision failure")
@@ -1165,6 +1197,18 @@ def run_pre_routing_gate(
                 }
                 if confidence is not None:
                     catalogue["confidence"] = confidence
+                if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled():
+                    tier_decision = next(
+                        (d for d in result.decisions if d.question_id == "thinking_tier"), None
+                    )
+                    tier_probs = getattr(tier_decision, "probabilities", None)
+                    if isinstance(tier_probs, Mapping) and tier_probs:
+                        temp = _dm_lora_temperature()
+                        catalogue["thinking_tier_probs_cal"] = calibrate_probs_temperature(
+                            {str(k): float(v) for k, v in tier_probs.items()}, temp
+                        )
+                        catalogue["dm_lora_enabled"] = True
+                        catalogue["dm_lora_temperature"] = temp
                 decisions.append(catalogue)
                 if calls == 1:
                     target = {

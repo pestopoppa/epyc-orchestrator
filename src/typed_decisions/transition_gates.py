@@ -1,0 +1,247 @@
+"""Native KnowLine 1-token transition gates (fail-open)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+import time
+from typing import Any
+
+from src.typed_decisions.predispatch_classifier import calibrate_probs_temperature
+from src.typed_decisions.types import Question, QuestionKind
+
+POST_FRONTDOOR_QUESTIONS: tuple[Question, ...] = (
+    Question(
+        id="decision",
+        kind=QuestionKind.CHOICE,
+        text=(
+            "Given the request, frontdoor candidate answer, and confidence signals, "
+            "should the answer be accepted or escalated to a stronger model?"
+        ),
+        options=("accept", "escalate"),
+        option_descriptions=(
+            "Candidate answer is correct and complete; return it directly.",
+            "Candidate answer is likely wrong, incomplete, or uncertain; escalate.",
+        ),
+    ),
+)
+
+POST_SPECIALIST_QUESTIONS: tuple[Question, ...] = (
+    Question(
+        id="decision",
+        kind=QuestionKind.CHOICE,
+        text=(
+            "Given the request and specialist candidate answer, should the answer "
+            "be finalized or sent back for reinvestigation?"
+        ),
+        options=("finalize", "reinvestigate"),
+        option_descriptions=(
+            "Specialist answer is correct and ready to finalize.",
+            "Specialist answer has errors or gaps and should be reinvestigated.",
+        ),
+    ),
+)
+
+_MODES = ("off", "shadow", "enforce")
+
+
+def _mode(name: str) -> str:
+    raw = os.environ.get(name, "off").strip().lower()
+    return raw if raw in _MODES else "off"
+
+
+def _float_env(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        v = float(os.environ.get(name, default))
+    except ValueError:
+        v = default
+    if v != v:
+        v = default
+    return min(hi, max(lo, v))
+
+
+def post_frontdoor_gate_mode() -> str:
+    return _mode("ORCHESTRATOR_DM_POST_FRONTDOOR_GATE")
+
+
+def post_specialist_gate_mode() -> str:
+    return _mode("ORCHESTRATOR_DM_POST_SPECIALIST_GATE")
+
+
+def post_frontdoor_threshold() -> float:
+    return _float_env("ORCHESTRATOR_DM_POST_FRONTDOOR_THRESHOLD", 0.62, 0.05, 0.99)
+
+
+def post_specialist_threshold() -> float:
+    return _float_env("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", 0.68, 0.05, 0.99)
+
+
+def dm_lora_temperature() -> float:
+    return _float_env("ORCHESTRATOR_DM_LORA_TEMPERATURE", 2.60, 0.5, 10.0)
+
+
+@dataclass
+class TransitionGateResult:
+    edge: str
+    mode: str
+    decision: str
+    should_escalate: bool
+    p_escalate: float
+    raw_p_escalate: float
+    threshold: float
+    temperature: float
+    elapsed_ms: float
+    reason: str
+    error: str | None = None
+
+
+def _head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return text[:half] + " ... " + text[-half:]
+
+
+def _run_gate(
+    *,
+    edge: str,
+    mode: str,
+    questions: tuple[Question, ...],
+    state: dict[str, Any],
+    esc_label: str,
+    safe_label: str,
+    threshold: float,
+    timeout_s: float,
+    client: Any,
+) -> TransitionGateResult:
+    started = time.monotonic()
+    temperature = dm_lora_temperature()
+    state_json = json.dumps(
+        {k: v for k, v in state.items() if v is not None}, sort_keys=True, separators=(",", ":")
+    )
+    try:
+        from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
+        from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
+
+        c = client or PrefixCachedSidecar(KNOWLINE4B_PROFILE.resolved_url(), timeout_s=timeout_s)
+        result = run_typed_decisions_native(
+            c,
+            state=state_json,
+            questions=questions,
+            role=KNOWLINE4B_PROFILE.role,
+            tokenize_fn=c.tokenize,
+            header=False,
+        )
+        if result.failures or not result.decisions:
+            raise ValueError("native decision failure")
+        probs = getattr(result.decisions[0], "probabilities", None) or {}
+        probs = {str(k): float(v) for k, v in probs.items()}
+        cal = calibrate_probs_temperature(probs, temperature)
+        p = cal.get(esc_label, 0.0)
+        raw = probs.get(esc_label, 0.0)
+        esc = p >= threshold
+        return TransitionGateResult(
+            edge=edge,
+            mode=mode,
+            decision=esc_label if esc else safe_label,
+            should_escalate=esc,
+            p_escalate=p,
+            raw_p_escalate=raw,
+            threshold=threshold,
+            temperature=temperature,
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            reason="threshold_met" if esc else "below_threshold",
+        )
+    except Exception as exc:  # fail-open
+        return TransitionGateResult(
+            edge=edge,
+            mode=mode,
+            decision=safe_label,
+            should_escalate=False,
+            p_escalate=0.0,
+            raw_p_escalate=0.0,
+            threshold=threshold,
+            temperature=temperature,
+            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            reason="error_fail_open",
+            error=str(exc),
+        )
+
+
+def evaluate_post_frontdoor_gate(
+    *,
+    request_text: str,
+    candidate_answer: str,
+    uncertainty_score: float | None = None,
+    mean_logprob: float | None = None,
+    min_logprob: float | None = None,
+    tokens_generated: int | None = None,
+    difficulty_band: str | None = None,
+    factual_risk_band: str | None = None,
+    active_requests: int | None = None,
+    timeout_s: float = 1.5,
+    client: Any = None,
+) -> TransitionGateResult | None:
+    mode = post_frontdoor_gate_mode()
+    if mode == "off":
+        return None
+    state = {
+        "request": _head_tail(request_text, 800),
+        "candidate_answer": _head_tail(candidate_answer, 400),
+        "answer_chars": len(candidate_answer),
+        "uncertainty_score": uncertainty_score,
+        "mean_logprob": mean_logprob,
+        "min_logprob": min_logprob,
+        "tokens_generated": tokens_generated,
+        "difficulty_band": difficulty_band,
+        "factual_risk_band": factual_risk_band,
+        "active_requests": active_requests,
+    }
+    return _run_gate(
+        edge="post_frontdoor",
+        mode=mode,
+        questions=POST_FRONTDOOR_QUESTIONS,
+        state=state,
+        esc_label="escalate",
+        safe_label="accept",
+        threshold=post_frontdoor_threshold(),
+        timeout_s=timeout_s,
+        client=client,
+    )
+
+
+def evaluate_post_specialist_gate(
+    *,
+    request_text: str,
+    candidate_answer: str,
+    specialist: str = "coder_escalation",
+    difficulty_band: str | None = None,
+    factual_risk_band: str | None = None,
+    active_requests: int | None = None,
+    timeout_s: float = 1.5,
+    client: Any = None,
+) -> TransitionGateResult | None:
+    mode = post_specialist_gate_mode()
+    if mode == "off":
+        return None
+    state = {
+        "request": _head_tail(request_text, 800),
+        "candidate_answer": _head_tail(candidate_answer, 400),
+        "answer_chars": len(candidate_answer),
+        "specialist": specialist,
+        "difficulty_band": difficulty_band,
+        "factual_risk_band": factual_risk_band,
+        "active_requests": active_requests,
+    }
+    return _run_gate(
+        edge="post_specialist",
+        mode=mode,
+        questions=POST_SPECIALIST_QUESTIONS,
+        state=state,
+        esc_label="reinvestigate",
+        safe_label="finalize",
+        threshold=post_specialist_threshold(),
+        timeout_s=timeout_s,
+        client=client,
+    )
