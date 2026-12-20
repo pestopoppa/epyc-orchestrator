@@ -247,7 +247,7 @@ def test_direct_none_falls_back(monkeypatch):
 
 def test_post_frontdoor_arch_threshold(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", raising=False)
-    assert tg.post_frontdoor_arch_threshold() == 0.85
+    assert tg.post_frontdoor_arch_threshold() == 0.92
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "0.1")
     assert tg.post_frontdoor_arch_threshold() == 0.50
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "5")

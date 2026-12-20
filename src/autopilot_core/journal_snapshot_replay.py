@@ -203,7 +203,72 @@ def _current_archive_from_diagnostic(
     return copy.deepcopy(archive) if isinstance(archive, dict) else None
 
 
+def _extract_row_rotation_index(row: dict[str, Any]) -> int | None:
+    """Authoritative rotation index: top-level field, else ``eval_details``."""
+    val = row.get("core_rotation_index")
+    if val is None:
+        details = row.get("eval_details")
+        val = details.get("core_rotation_index") if isinstance(details, dict) else None
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_row_anti_mem(row: dict[str, Any]) -> bool | None:
+    val = row.get("eval_anti_memorization")
+    if val is None:
+        details = row.get("eval_details")
+        val = details.get("eval_anti_memorization") if isinstance(details, dict) else None
+    return None if val is None else bool(val)
+
+
+def heal_archive_cohort_from_rows(
+    archive: dict[str, Any] | None, rows: Iterable[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Overwrite entry cohort fields with the journal row's authoritative values."""
+    if not isinstance(archive, dict):
+        return archive
+    by_tid: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        tid = _trial_id_from_row(row)
+        if tid is not None:
+            by_tid[tid] = row
+    for entry in archive.get("all_entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            row = by_tid.get(int(entry.get("trial_id")))
+        except (TypeError, ValueError):
+            continue
+        if row is None:
+            continue
+        rot = _extract_row_rotation_index(row)
+        if rot is not None:
+            entry["core_rotation_index"] = rot
+        anti = _extract_row_anti_mem(row)
+        if anti is not None:
+            entry["eval_anti_memorization"] = anti
+    return archive
+
+
 def archive_payload_from_verified_snapshot(
+    rows: Iterable[dict[str, Any]],
+    ledger_events: Iterable[dict[str, Any]],
+    *,
+    prefix_verification_cache: dict[Any, str] | None = None,
+) -> dict[str, Any] | None:
+    """Verified snapshot archive whose cohort stamps self-heal from journal rows."""
+    rows_list = list(rows)
+    payload = _archive_payload_from_verified_snapshot(
+        rows_list, ledger_events, prefix_verification_cache=prefix_verification_cache
+    )
+    return heal_archive_cohort_from_rows(payload, rows_list)
+
+
+def _archive_payload_from_verified_snapshot(
     rows: Iterable[dict[str, Any]],
     ledger_events: Iterable[dict[str, Any]],
     *,
@@ -327,7 +392,13 @@ def _shaped_row_for_archive(
     objectives = objectives_from_journal_row(row, objective_policy=objective_policy)
     if objectives is None:
         return None
+    cohort: dict[str, Any] = {}
+    if (rot := _extract_row_rotation_index(row)) is not None:
+        cohort["core_rotation_index"] = rot
+    if (anti := _extract_row_anti_mem(row)) is not None:
+        cohort["eval_anti_memorization"] = anti
     return {
+        **cohort,
         "trial_id": trial_id,
         "objectives": list(objectives),
         "git_tag": row.get("git_tag", ""),

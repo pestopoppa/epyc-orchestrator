@@ -79,7 +79,7 @@ def post_specialist_threshold() -> float:
 
 
 def post_frontdoor_arch_threshold() -> float:
-    return _float_env("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.85, 0.50, 0.99)
+    return _float_env("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.92, 0.50, 0.99)
 
 
 def dm_lora_temperature() -> float:

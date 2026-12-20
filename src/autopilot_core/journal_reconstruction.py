@@ -538,11 +538,22 @@ def reconstruct_archive_from_journal_rows(
         for name in (_EXCLUSION_BUG, _EXCLUSION_BEFORE_TS, _EXCLUSION_CAP, _EXCLUSION_UNMEASURED)
     }
     journal_max_trial_id: int | None = None
+    journal_max_rotation: int | None = None
 
     for row in selected_rows:
         row_tid = _trial_id_from_row(row)
         if row_tid is not None and (journal_max_trial_id is None or row_tid > journal_max_trial_id):
             journal_max_trial_id = row_tid
+        raw_rot = row.get("core_rotation_index")
+        if raw_rot is None and isinstance(row.get("eval_details"), dict):
+            raw_rot = row["eval_details"].get("core_rotation_index")
+        if raw_rot is not None and not isinstance(raw_rot, bool):
+            try:
+                rot_int = int(raw_rot)
+                if journal_max_rotation is None or rot_int > journal_max_rotation:
+                    journal_max_rotation = rot_int
+            except (TypeError, ValueError):
+                pass
 
         exclusion, trial_id, shaped = _shape_journal_row(
             row,
@@ -562,6 +573,13 @@ def reconstruct_archive_from_journal_rows(
         if shaped["eval_tier"] < MIN_FRONTIER_EVAL_TIER:
             t0_audit.append(shaped)
             continue
+        eval_details = row.get("eval_details")
+        for field in ("core_rotation_index", "eval_anti_memorization"):
+            val = row.get(field)
+            if val is None and isinstance(eval_details, dict):
+                val = eval_details.get(field)
+            if val is not None:
+                shaped[field] = val
         if apply_frontier_hygiene:
             snapshot = row.get("config_snapshot")
             shaped["config_snapshot"] = (
@@ -569,13 +587,6 @@ def reconstruct_archive_from_journal_rows(
                 if isinstance(snapshot, dict) and snapshot.get("type")
                 else None
             )
-            eval_details = row.get("eval_details")
-            for field in ("core_rotation_index", "eval_anti_memorization"):
-                val = row.get(field)
-                if val is None and isinstance(eval_details, dict):
-                    val = eval_details.get(field)
-                if val is not None:
-                    shaped[field] = val
         # Trusted within-noise rows AND stamped clean representatives (decision (c)).
         if row_is_representative_member(row):
             key = (shaped["eval_tier"], representative_cluster_key(row))
@@ -599,8 +610,11 @@ def reconstruct_archive_from_journal_rows(
     hygiene: dict[str, Any] = {"enabled": False}
     if apply_frontier_hygiene:
         period = int(rotation_period) if rotation_period else default_core_rotation_period()
-        if current_rotation_floor is None and journal_max_trial_id is not None:
-            current_rotation_floor = max(0, journal_max_trial_id) // period
+        if current_rotation_floor is None:
+            if journal_max_rotation is not None:
+                current_rotation_floor = journal_max_rotation
+            elif journal_max_trial_id is not None:
+                current_rotation_floor = max(0, journal_max_trial_id) // period
         eligible: dict[int, list[tuple[int, dict[str, Any]]]] = {}
         for trial_id, shaped in processed:
             all_entries.append(shaped)

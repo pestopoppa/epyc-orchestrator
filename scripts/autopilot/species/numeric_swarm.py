@@ -42,7 +42,7 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.60
     "dm.post_frontdoor_threshold": [ParamSpec("dm.post_frontdoor_threshold", 0.4, 0.85, "float")],  # Default 0.62
     "dm.post_specialist_threshold": [ParamSpec("dm.post_specialist_threshold", 0.45, 0.9, "float")],  # Default 0.78
-    "dm.post_frontdoor_arch_threshold": [ParamSpec("dm.post_frontdoor_arch_threshold", 0.70, 0.95, "float")],  # Default 0.85
+    "dm.post_frontdoor_arch_threshold": [ParamSpec("dm.post_frontdoor_arch_threshold", 0.70, 0.95, "float")],  # Default 0.92
     "pandora_voi.cost_g": [ParamSpec("pandora_voi.cost_g", 0.005, 0.2, "float")],  # Default 0.025
     "pandora_voi.sigma_scale": [ParamSpec("pandora_voi.sigma_scale", 0.25, 2.0, "float")],  # Default 1.0
     "corvus.max_files": [ParamSpec("corvus.max_files", 4, 32, "int")],  # Default 12

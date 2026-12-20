@@ -1446,6 +1446,9 @@ def pareto_archive_from_journal_rows(
     )
     if archive_payload is None:
         return None
+    from src.autopilot_core.journal_snapshot_replay import heal_archive_cohort_from_rows
+
+    heal_archive_cohort_from_rows(archive_payload, rows)
     return ParetoArchive.from_archive_payload(
         archive_payload,
         state_path=state_path,

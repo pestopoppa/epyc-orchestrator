@@ -852,15 +852,25 @@ def _execute_direct_with_budget(
 
                             arch_thresh = post_frontdoor_arch_threshold()
                         except Exception:
-                            arch_thresh = 0.85
+                            arch_thresh = 0.92
                         p_esc = float(getattr(dm_pf, "p_escalate", 1.0))
                         busy = architect_total_busy()
                         long_prompt = len(request.prompt or "") > 3000
+                        _prompt_lc = (request.prompt or "").lower()
+                        is_code_trace = any(
+                            cue in _prompt_lc
+                            for cue in ("def ", "class ", "return ", "```", "function ", "output of")
+                        )
+                        high_factual_risk = (
+                            str(getattr(routing, "factual_risk_band", "") or "").lower() == "high"
+                        )
                         target = (
                             "architect_general"
                             if (
                                 not is_code_task
                                 and not is_debug_task
+                                and not is_code_trace
+                                and not high_factual_risk
                                 and not long_prompt
                                 and p_esc >= arch_thresh
                                 and busy < 2

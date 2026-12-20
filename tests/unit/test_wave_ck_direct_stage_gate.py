@@ -203,21 +203,24 @@ def test_transition_gates_real_dict_queue_depth(
 
 
 @pytest.mark.parametrize(
-    ("p_esc", "busy", "prompt", "expected"),
+    ("p_esc", "busy", "prompt", "factual_risk", "expected"),
     [
-        (0.90, 1, "Hello", "architect_general"),
-        (0.72, 0, "Hello", "coder_escalation"),
-        (0.92, 0, "Hello " * 600, "coder_escalation"),
-        (0.92, {"active": 2, "waiting": 0, "total": 2}, "Hello", "coder_escalation"),
+        (0.95, 1, "Hello", "low", "architect_general"),
+        (0.96, 0, "Hello", "high", "coder_escalation"),
+        (0.96, 0, "What is the output of def f(x): return x + 1?", "low", "coder_escalation"),
+        (0.90, 0, "Hello", "low", "coder_escalation"),
+        (0.72, 0, "Hello", "low", "coder_escalation"),
+        (0.92, 0, "Hello " * 600, "low", "coder_escalation"),
+        (0.92, {"active": 2, "waiting": 0, "total": 2}, "Hello", "low", "coder_escalation"),
     ],
 )
 def test_two_tier_ladder(
-    monkeypatch, mock_llm_primitives, mock_app_state, p_esc, busy, prompt, expected
+    monkeypatch, mock_llm_primitives, mock_app_state, p_esc, busy, prompt, factual_risk, expected
 ):
     gates = types.ModuleType("src.typed_decisions.transition_gates")
     gates.post_frontdoor_gate_mode = lambda: "enforce"
     gates.post_specialist_gate_mode = lambda: "off"
-    gates.post_frontdoor_arch_threshold = lambda: 0.85
+    gates.post_frontdoor_arch_threshold = lambda: 0.92
     gates.evaluate_post_frontdoor_gate = lambda **kw: GateResult("enforce", p_escalate=p_esc)
     gates.evaluate_post_specialist_gate = lambda **kw: GateResult("off")
     monkeypatch.setitem(sys.modules, gates.__name__, gates)
@@ -226,6 +229,7 @@ def test_two_tier_ladder(
     mock_llm_primitives.llm_call.side_effect = lambda *a, **kw: "Upgraded answer."
     routing = RoutingResult(
         task_id="ladder",
+        factual_risk_band=factual_risk,
         task_ir={},
         use_mock=False,
         routing_decision=["frontdoor"],
@@ -242,4 +246,7 @@ def test_two_tier_ladder(
         )
     tel = routing.uncertainty_gate["dm_post_frontdoor"]
     assert tel["escalated_to"] == expected
+    assert mock_llm_primitives.llm_call.call_args.kwargs["n_tokens"] == (
+        2560 if expected == "architect_general" else 1536
+    )
     assert "arch_busy" in tel
