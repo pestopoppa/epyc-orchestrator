@@ -158,3 +158,29 @@ def test_semantic_compress(ready):
     assert w.semantic_compress_tool_output(P(call="[ERROR: x]"), text) is None
     assert w.semantic_compress_tool_output(P(call="short"), "x" * 100) is None
     assert w.semantic_compress_tool_output(P(raises=True), text) is None
+
+
+def test_worker_fast_device_resolves_as_gpu_from_launch_manifest():
+    from src.scheduling.device_model import DeviceClass, resolve_role_device
+
+    rd = resolve_role_device("worker_fast")
+    assert rd.device_class is DeviceClass.GPU
+    assert rd.device == "ROCm0"
+    assert rd.source == "launch_manifest"
+
+
+def test_worker_fast_helpers_bound_oversized_prompts(monkeypatch):
+    from types import SimpleNamespace
+    from src.api.routes import worker_fast_routing as wfr
+
+    seen: list[str] = []
+    monkeypatch.setattr(wfr, "is_fast_worker_feature_ready", lambda _name: True)
+    prims = SimpleNamespace(llm_call=lambda prompt, **kw: seen.append(prompt) or "ok")
+
+    wfr.compress_case_brief_for_escalation(prims, "Q" * 30000, "A" * 30000)
+    wfr.rescue_truncated_format(prims, "Q" * 30000, "R" * 40000)
+    wfr.semantic_compress_tool_output(prims, "T" * 50000, "pytest")
+    assert len(seen) == 3
+    assert len(seen[0]) < 11000
+    assert len(seen[1]) < 15000
+    assert len(seen[2]) < 17000

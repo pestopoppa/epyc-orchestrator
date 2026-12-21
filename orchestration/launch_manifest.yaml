@@ -303,6 +303,7 @@ role_launch_meta:
     worker_type: fast
     no_numa: true
     port: 8102
+    device: ROCm0
   # P-BENCH-3/A7: explicit-only batch-serving lane for EvalTower traffic.
   # launcher_only keeps this warm process out of lean-registry and descriptor
   # compile inputs; it is not a distinct model-routing role.

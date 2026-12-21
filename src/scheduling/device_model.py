@@ -389,6 +389,21 @@ def resolve_role_device(
             accounting_key=key,
         )
 
+    # Explicit fallback for no_numa warm roles (e.g. worker_fast) whose GPU
+    # device is declared in orchestration/launch_manifest.yaml role_launch_meta.
+    manifest_token = _launch_manifest_device(role)
+    if manifest_token is not None:
+        manifest_class = classify_device_token(manifest_token)
+        if manifest_class is not None:
+            return RoleDevice(
+                role=role,
+                device_class=manifest_class,
+                device=manifest_token if manifest_class is DeviceClass.GPU else None,
+                source="launch_manifest",
+                corroborated=False,
+                accounting_key=key,
+            )
+
     raise DeviceResolutionError(
         f"role {role!r}: no device declaration in stack_priors "
         f"(roles.{role}.serving.launch.runtime.flags.device) and no NUMA_CONFIG "
@@ -671,3 +686,28 @@ def vram_fit(
 def clear_caches() -> None:
     """Drop memoized artifact reads (tests that rewrite artifacts in place)."""
     _load_cached.cache_clear()
+
+
+@functools.lru_cache(maxsize=1)
+def _load_launch_manifest_devices() -> dict[str, str]:
+    try:
+        import yaml as _yaml
+
+        path = Path(__file__).resolve().parents[2] / "orchestration" / "launch_manifest.yaml"
+        if not path.is_file():
+            return {}
+        data = _yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        out: dict[str, str] = {}
+        for rname, meta in (data.get("role_launch_meta") or {}).items():
+            if isinstance(meta, Mapping):
+                dev = meta.get("device")
+                if isinstance(dev, str) and dev.strip():
+                    out[str(rname)] = dev.strip()
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _launch_manifest_device(role: str) -> str | None:
+    """Return explicit device token from launch_manifest role_launch_meta, if declared."""
+    return _load_launch_manifest_devices().get(role)

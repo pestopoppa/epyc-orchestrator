@@ -210,7 +210,7 @@ def compress_case_brief_for_escalation(
         f"Distill a tight case brief of a failed attempt by role '{from_role}'. "
         "Output three short sections: tried, failure_or_doubt, preserved_facts "
         "(exact values, names, paths to keep).\n\n"
-        f"Question:\n{question}\n\nFailed attempt:\n{failed_answer}\n\nBrief:"
+        f"Question:\n{question[:4000]}\n\nFailed attempt:\n{failed_answer[:6000]}\n\nBrief:"
     )
     return _fast_call(primitives, prompt, max_tokens)
 
@@ -228,7 +228,7 @@ def rescue_truncated_format(
     prompt = (
         "Extract the final answer (or JSON / code) verbatim from the raw output below. "
         "Do NOT add new reasoning or content. Output only the extracted answer.\n\n"
-        f"Question:\n{question}\n\nRaw output:\n{raw_output}\n\nExtracted answer:"
+        f"Question:\n{question[:2000]}\n\nRaw output:\n{raw_output[-12000:]}\n\nExtracted answer:"
     )
     return _fast_call(primitives, prompt, max_tokens)
 
@@ -246,7 +246,7 @@ def semantic_compress_tool_output(
     prompt = (
         f"Compress this tool output (command: {command or 'unknown'}) in under {max_tokens} "
         "tokens. Preserve EXACTLY all error lines, file paths, line numbers, exit codes and "
-        "SHAs. Drop redundancy.\n\n" + text + "\n\nCompressed:"
+        "SHAs. Drop redundancy.\n\n" + text[:16000] + "\n\nCompressed:"
     )
     out = _fast_call(primitives, prompt, max_tokens)
     return out if out and len(out) < len(text) else None
