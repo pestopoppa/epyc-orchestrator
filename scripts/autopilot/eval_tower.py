@@ -167,13 +167,26 @@ ORCHESTRATOR_URL = "http://localhost:8000"
 EVAL_T1_SPEC_N = 100
 EVAL_T2_SPEC_N = 500
 EVAL_T3_SPEC_N = 160
+EVAL_T4_SPEC_N = 180
 EVAL_SPEC_SEED = 42
+
+
+def _import_t4_eval():
+    """Import sibling t4_eval whether eval_tower is loaded as package or flat script."""
+    try:
+        from scripts.autopilot import t4_eval as _mod
+
+        return _mod
+    except ImportError:
+        import t4_eval as _mod
+
+        return _mod
 PROMOTION_EVAL_MIN_N = 200
 PROMOTION_EVAL_MAX_N = 500
 PROMOTION_EVAL_DEFAULT_N = 500
 PROMOTION_EVAL_SUITE_HEALTH_GLOB = "item_analytics*.json"
 PROMOTION_EVAL_SUITE_HEALTH_MAX_AGE_DAYS = 14.0
-_EXPECTED_FREE_SCORERS = {"programmatic"}
+_EXPECTED_FREE_SCORERS = {"programmatic", "t4_oracle"}
 _CORE_METADATA_KEY = "__core_metadata__"
 _SPEED_ANALYTICS_MIN_TOKENS = 128
 _REQUIRED_EVAL_QUESTION_FIELDS = ("prompt", "expected", "suite")
@@ -5709,12 +5722,23 @@ class EvalTower:
                         ),
                         _resolve_family_input(_llm_judge_verifier_identity(scoring_config)),
                     )
-                verdict, scoring_error = score_answer_or_error(
-                    answer=answer,
-                    expected=expected,
-                    scoring_method=scoring_method,
-                    scoring_config=scoring_config,
-                )
+                if scoring_method == "t4_oracle":
+                    try:
+                        t4_eval = _import_t4_eval()
+                        _t4res = t4_eval.score_t4_answer(
+                            scoring_config["t4_task"], answer
+                        )
+                        verdict, scoring_error = bool(_t4res["passed"]), None
+                    except Exception as _t4exc:  # noqa: BLE001
+                        verdict = None
+                        scoring_error = f"t4_oracle_error: {type(_t4exc).__name__}: {_t4exc}"
+                else:
+                    verdict, scoring_error = score_answer_or_error(
+                        answer=answer,
+                        expected=expected,
+                        scoring_method=scoring_method,
+                        scoring_config=scoring_config,
+                    )
                 if scoring_error is not None:
                     # Generation completed successfully.  Preserve its answer,
                     # token accounting, route, and timing as durable evidence;
@@ -8432,6 +8456,56 @@ class EvalTower:
             },
         )
 
+    def eval_t4(
+        self,
+        n: int = EVAL_T4_SPEC_N,
+        seed: int = EVAL_SPEC_SEED,
+        *,
+        split: str = "all",
+        dataset_path: Path | str | None = None,
+        exclude_qids: set[str] | None = None,
+        trial_id: int | None = None,
+    ) -> EvalResult:
+        """Tier 4: live-work (t4.live_work.v1) oracle-scored eval."""
+        t4_eval = _import_t4_eval()
+
+        policy: dict[str, Any] = {
+            "version": "t4-live-work-v1",
+            "split": split,
+            "requested_n": int(n),
+            "seed": int(seed),
+        }
+        try:
+            questions, meta = t4_eval.load_t4_questions(
+                dataset_path, split=split, n=n, seed=seed, exclude_qids=exclude_qids
+            )
+        except (OSError, ValueError) as exc:
+            log.error("T4 eval failed closed: %s", exc)
+            policy["error"] = str(exc)
+            return _unmeasured_result(
+                4, "t4_no_dataset_or_questions", details={"t4_policy": policy}
+            )
+        if not questions:
+            policy["error"] = "no T4 questions after split/exclusion"
+            return _unmeasured_result(
+                4, "t4_no_dataset_or_questions", details={"t4_policy": policy}
+            )
+        questions = _annotate_partition(questions, "core")
+        with httpx.Client(timeout=self.timeout) as client:
+            results = self._eval_batch(
+                questions, client, log_every=30, label=f"T4:{split}"
+            )
+        result = self._aggregate(results, tier=4)
+        summary = t4_eval.summarize_t4_results(results, questions)
+        result.details["t4_policy"] = {
+            **policy,
+            "dataset_sha256": meta["dataset_sha256"],
+            "actual_n": len(questions),
+            "per_archetype": summary["per_archetype"],
+            "split_breakdown": summary["split_breakdown"],
+        }
+        return result
+
     # ── verifier-mode entrypoints (EV-4 / EV-11, additive 2026-07-17) ────────
     # BUILD-evalbatch-verifier-mode. These are new ENTRYPOINTS, not new
     # generation engines: they draw a suite, then reuse the existing _eval_batch
@@ -9004,6 +9078,8 @@ class EvalTower:
         promotion_eval: bool = False,
         exclude_qids: set[str] | None = None,
         baseline_outcomes: Mapping[str, bool] | None = None,
+        t4_split: str = "all",
+        t4_n: int | None = None,
     ) -> EvalResult:
         """Run the production eval spec for a tier.
 
@@ -9041,6 +9117,14 @@ class EvalTower:
                 n=EVAL_T3_SPEC_N,
                 seed=EVAL_SPEC_SEED,
                 exclude_qids=exclude_qids,
+            )
+        elif tier == 4:
+            return self.eval_t4(
+                n=t4_n or EVAL_T4_SPEC_N,
+                seed=EVAL_SPEC_SEED,
+                split=t4_split,
+                exclude_qids=exclude_qids,
+                trial_id=trial_id,
             )
         else:
             raise ValueError(f"Unknown eval tier: {tier}")

@@ -113,7 +113,7 @@ _HARNESS_LAYERS = {
     "flag",
 }
 _SLOT_SCORERS = {"expected_attention", "knorm"}
-DEEP_EVAL_TIERS = (0, 1, 2, 3)
+DEEP_EVAL_TIERS = (0, 1, 2, 3, 4)
 
 
 def _layer_key_enabled() -> bool:
@@ -265,7 +265,7 @@ _ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
         "allowed": {"type", "keep_seen", "keep_skills"},
     },
     "deep_eval": {
-        "allowed": {"type", "tier"},
+        "allowed": {"type", "tier", "split", "n"},
         "required": {"tier"},
         "enums": {"tier": set(DEEP_EVAL_TIERS)},
     },

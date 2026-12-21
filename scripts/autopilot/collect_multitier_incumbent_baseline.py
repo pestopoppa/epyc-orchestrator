@@ -356,12 +356,14 @@ def _run_tier(tower: EvalTower, tier: int) -> Any:
         return tower.eval_t1(n=EVAL_T1_SPEC_N, seed=EVAL_SPEC_SEED)
     if tier == 2:
         return tower.eval_t2(n=EVAL_T2_SPEC_N, seed=EVAL_SPEC_SEED)
+    if tier == 4:
+        return tower.eval_t4(seed=EVAL_SPEC_SEED)
     return tower.eval_t3(n=EVAL_T3_SPEC_N, seed=EVAL_SPEC_SEED)
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", type=int, choices=(1, 2, 3), required=True)
+    parser.add_argument("--tier", type=int, choices=(1, 2, 3, 4), required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight", action="store_true")
     return parser

@@ -14177,6 +14177,8 @@ def calibrate_baseline(
             result = tower.eval_t2(n=n or 500, seed=seed)
         elif tier == 3:
             result = tower.eval_t3(n=n or 160, seed=seed)
+        elif tier == 4:
+            result = tower.eval_t4(n=n or 180, seed=seed)
         else:
             raise ValueError(f"Unknown eval tier: {tier}")
         _apply_calibrated_baseline_result(baseline, result)

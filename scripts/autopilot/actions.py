@@ -3178,6 +3178,9 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
                 "seeder",
             )
     eval_kwargs: dict[str, Any] = {"tier": tier}
+    if int(tier or 0) == 4:
+        eval_kwargs["t4_split"] = action.get("split", "all")
+        eval_kwargs["t4_n"] = action.get("n")
     if replay_detail is not None and not isinstance(multitier_marker, dict):
         eval_kwargs.update(
             {
