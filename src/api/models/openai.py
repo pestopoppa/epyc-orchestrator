@@ -269,6 +269,35 @@ class OpenAIChatRequest(BaseModel):
         "v1_client_session_guard flag). Neither mode escalates unless the v1_escalation flag "
         "is on (see x_escalation).",
     )
+    # UFH-CDOPD-MODE-AND-VERBOSITY-SLIDER-1: two independent operator controls.
+    x_lora_mode: float | None = Field(
+        default=None,
+        description="CD-OPD mode toggle for the LoRA-loaded backend (:8070). "
+        "'conversational' (or 0.0) = base model, 'specialist' (or 1.0) = terse specialist. "
+        "Forwarded as llama-server's native \"lora\": [{\"id\": 0, \"scale\": 0.0|1.0}] "
+        "only to LoRA backends; intermediate scales (e.g. 0.5) are rejected (422). "
+        "Omitted = backend default (unchanged).",
+    )
+    x_verbosity: Literal["terse", "balanced", "detailed"] | None = Field(
+        default=None,
+        description="Verbosity slider independent of x_lora_mode: a response-style + "
+        "output-budget hint ('terse' | 'balanced' | 'detailed'). Omitted = unchanged prompt.",
+    )
+
+    @field_validator("x_lora_mode", mode="before")
+    @classmethod
+    def _validate_lora_mode(cls, value):
+        from src.ufh_controls import normalize_lora_mode
+
+        return normalize_lora_mode(value)
+
+    @field_validator("x_verbosity", mode="before")
+    @classmethod
+    def _validate_verbosity(cls, value):
+        from src.ufh_controls import normalize_verbosity
+
+        return normalize_verbosity(value)
+
     # TE-1 (UFH-13) — per-request escalation switch, read only with flag v1_escalation.
     x_escalation: Literal[
         "auto", "off", "architect_general", "force_architect_general"

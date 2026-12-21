@@ -1781,6 +1781,10 @@ class LlamaServerBackend(ModelBackend):
 
         # Q38-T10: per-request speculation cap; no-op unless set (request field or context).
         spec_policy.apply_to_payload(payload, getattr(request, "speculative_n_max", None))
+        # UFH-CDOPD: per-request LoRA mode (0.0|1.0) only for LoRA backends (:8070); else no-op.
+        from src.ufh_controls import apply_lora_to_payload
+
+        apply_lora_to_payload(payload, self.config.base_url)
 
         return payload
 

@@ -196,6 +196,31 @@ class ChatRequest(BaseModel):
         "Used by comparative seeding to test specialist quality.",
     )
 
+    # UFH-CDOPD-MODE-AND-VERBOSITY-SLIDER-1 (same semantics as /v1 x_lora_mode/x_verbosity).
+    x_lora_mode: float | None = Field(
+        default=None,
+        description="CD-OPD mode: 'conversational' (0.0) | 'specialist' (1.0); forwarded as "
+        "llama-server's native lora scale to LoRA backends only. Intermediate scales rejected.",
+    )
+    x_verbosity: Literal["terse", "balanced", "detailed"] | None = Field(
+        default=None,
+        description="Verbosity slider (response-style hint), independent of x_lora_mode.",
+    )
+
+    @field_validator("x_lora_mode", mode="before")
+    @classmethod
+    def _validate_lora_mode(cls, value):
+        from src.ufh_controls import normalize_lora_mode
+
+        return normalize_lora_mode(value)
+
+    @field_validator("x_verbosity", mode="before")
+    @classmethod
+    def _validate_verbosity(cls, value):
+        from src.ufh_controls import normalize_verbosity
+
+        return normalize_verbosity(value)
+
     @field_validator("prompt", "context")
     @classmethod
     def _neutralise_control_tokens(cls, value: str) -> str:

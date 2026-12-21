@@ -146,6 +146,10 @@ def build_chat_payload(
         payload["stop"] = request.stop_sequences
     apply_schema(payload, request)
     spec_policy.apply_to_payload(payload, getattr(request, "speculative_n_max", None))
+    # UFH-CDOPD: per-request LoRA mode (0.0|1.0) only for LoRA backends (:8070); else no-op.
+    from src.ufh_controls import apply_lora_to_payload
+
+    apply_lora_to_payload(payload, base_url)
 
     ctk = chat_template_kwargs_fn(role_config, request)
     if ctk:

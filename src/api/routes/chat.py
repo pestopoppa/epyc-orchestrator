@@ -216,6 +216,27 @@ def _note_unfenced_eval_request(request: ChatRequest) -> None:
         )
 
 
+def _apply_ufh_controls(request: ChatRequest) -> ChatRequest:
+    """UFH-CDOPD: bind the mode (backend lora scale) and apply the verbosity hint.
+
+    No-op (same object) when neither x_lora_mode nor x_verbosity is set.
+    """
+    from src.ufh_controls import UFHControls, apply_verbosity_to_prompt, bind_controls
+
+    controls = UFHControls(
+        lora_scale=getattr(request, "x_lora_mode", None),
+        verbosity=getattr(request, "x_verbosity", None),
+    )
+    if not controls.active:
+        return request
+    bind_controls(controls)
+    if controls.verbosity is None:
+        return request
+    return request.model_copy(
+        update={"prompt": apply_verbosity_to_prompt(request.prompt, controls.verbosity)}
+    )
+
+
 def _request_with_source_header(request: ChatRequest, http_request: Request | None) -> ChatRequest:
     """Accept an explicit source header when the request has no body label."""
     if http_request is None:
@@ -254,7 +275,7 @@ async def chat(
     - Cache statistics in response
     - Full orchestration loop with Root LM (Phase 8)
     """
-    request = _request_with_source_header(request, http_request)
+    request = _apply_ufh_controls(_request_with_source_header(request, http_request))
     from src.runtime.live_telemetry import emit_lifecycle_transition
 
     if not request.request_id:
@@ -1490,7 +1511,7 @@ async def chat_stream(
     Note: Uses sse-starlette when available (via feature flag), otherwise
     falls back to manual SSE formatting for backward compatibility.
     """
-    request = _request_with_source_header(request, http_request)
+    request = _apply_ufh_controls(_request_with_source_header(request, http_request))
     if not request.request_id:
         request.request_id = f"api-{uuid.uuid4().hex[:12]}"
     # INF-78 review fix F2: neither streaming path below installs a task scope or a

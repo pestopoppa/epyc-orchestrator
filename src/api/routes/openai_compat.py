@@ -80,6 +80,12 @@ from src.roles import Role
 from src.scheduling.contention_gate import ContentionDenied
 from src.security.control_tokens import neutralise_control_tokens
 from src.tool_policy import tool_context_for
+from src.ufh_controls import (
+    UFHControls,
+    apply_verbosity_to_messages,
+    apply_verbosity_to_prompt,
+)
+from src.ufh_controls import bind_controls as bind_ufh_controls
 
 logger = logging.getLogger(__name__)
 
@@ -1189,6 +1195,15 @@ def _last_call_reasoning(primitives: Any) -> str | None:
         return None
     reasoning = meta.get("reasoning_content")
     return reasoning if isinstance(reasoning, str) and reasoning.strip() else None
+
+
+def _ufh_controls(request: Any) -> UFHControls | None:
+    """UFH-CDOPD mode/verbosity controls for this request, or None when neither is set."""
+    controls = UFHControls(
+        lora_scale=getattr(request, "x_lora_mode", None),
+        verbosity=getattr(request, "x_verbosity", None),
+    )
+    return controls if controls.active else None
 
 
 def _sampling_kwargs(request: OpenAIChatRequest) -> dict[str, Any]:
@@ -3479,6 +3494,15 @@ async def openai_chat_completions(
         client_mode=client_mode,
         client_messages=client_messages,
     )
+
+    # UFH-CDOPD: bind mode (backend lora scale) for this request's backend calls and apply
+    # the independent verbosity hint after routing, so role resolution sees the raw prompt.
+    ufh_controls = _ufh_controls(request)
+    if ufh_controls is not None:
+        bind_ufh_controls(ufh_controls)
+        prompt = apply_verbosity_to_prompt(prompt, ufh_controls.verbosity)
+        if client_mode:
+            client_messages = apply_verbosity_to_messages(client_messages, ufh_controls.verbosity)
 
     common_kwargs: dict[str, Any] = {
         "request": request,
