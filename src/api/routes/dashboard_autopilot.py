@@ -20,7 +20,16 @@ from scripts.autopilot.state_lock import (
 )
 from scripts.autopilot.state_ownership import clear_halt_latch, halt_latch_message
 from src.autopilot_core.frontier_hygiene import anti_mem_since_ts, default_core_rotation_period
-from src.autopilot_core.tier_specs import DEFAULT_FRONTIER_TIER, LEGACY_OBJECTIVE_POLICY
+from src.autopilot_core.journal_reconstruction import (
+    _reference_point_for_policy,
+    objectives_from_journal_row,
+)
+from src.autopilot_core.pareto_math import hypervolume
+from src.autopilot_core.tier_specs import (
+    DEFAULT_FRONTIER_TIER,
+    LEGACY_OBJECTIVE_POLICY,
+    RATE_4D_OBJECTIVE_POLICY,
+)
 
 
 def apply_autopilot_control_action(dash_mod: Any,
@@ -407,6 +416,93 @@ def build_autopilot_progress_payload(dash_mod: Any) -> dict[str, Any]:
     return _stamp(out, "autopilot_progress", errors=degraded_errors)
 
 
+_T4_BASELINE_ENV = "ORCHESTRATOR_T4_SEALED_BASELINE_PATH"
+_T4_BASELINE_DIRS = (
+    "/mnt/raid0/llm/views/epyc-root-main/artifacts/operator",
+    "/mnt/raid0/llm/epyc-root/artifacts/operator",
+)
+
+
+def _t4_baseline_path() -> Path | None:
+    raw = (os.environ.get(_T4_BASELINE_ENV) or "").strip()
+    if raw:
+        return None if raw.lower() in {"off", "none"} else Path(raw)
+    found: list[Path] = []
+    for d in _T4_BASELINE_DIRS:
+        try:
+            found.extend(Path(d).glob("t4*_baseline_*.json"))
+        except OSError:
+            continue
+    try:
+        return max(found, key=lambda f: f.stat().st_mtime) if found else None
+    except OSError:
+        return None
+
+
+def _load_t4_sealed_baseline(objective_policy: str = RATE_4D_OBJECTIVE_POLICY) -> dict[str, Any] | None:
+    """Read-only, fail-open view of the sealed T4 baseline artifact (never enters frontiers).
+
+    Hypervolume uses the journal-reconstruction objective builder and reference point for
+    ``objective_policy``, so it is comparable with ``hv_history_by_tier``.
+    """
+    try:
+        path = _t4_baseline_path()
+        if path is None:
+            return None
+        doc = json.loads(path.read_text())
+        res = doc["result"]
+        det = res.get("details") or {}
+        meta = doc.get("meta") or {}
+        n_q = res.get("n_questions") or det.get("n_questions")
+        wall = det.get("eval_wall_s") or res.get("eval_wall_s")
+        row = {
+            "tier": 4,
+            "quality": res["quality"],
+            "speed": res["speed"],
+            "cost": res.get("cost"),
+            "reliability": res["reliability"],
+            "n_questions": n_q,
+            "eval_wall_s": wall,
+        }
+        objs = objectives_from_journal_row(row, objective_policy=objective_policy)
+        hv = None
+        if objs is not None:
+            hv = hypervolume([objs], ref=_reference_point_for_policy(objective_policy))
+        ts = meta.get("ts_end")
+        pol = det.get("t4_policy") or {}
+        sb = pol.get("split_breakdown") or {}
+        dev, hold = sb.get("dev") or {}, sb.get("holdout") or {}
+        return {
+            "label": "T4-v1.1 sealed baseline",
+            "tier": 4,
+            "quality": res.get("quality"),
+            "pass_rate": (
+                det["correct"] / det["total"]
+                if det.get("correct") is not None and det.get("total")
+                else None
+            ),
+            "task_rate_qph": det.get("task_rate_qph"),
+            "scored_task_rate_qph": det.get("scored_task_rate_qph"),
+            "goodput_qph": det.get("goodput_qph"),
+            "speed": res.get("speed"),
+            "reliability": res.get("reliability"),
+            "auroc": res.get("auroc"),
+            "n_questions": n_q,
+            "eval_wall_s": wall,
+            "dev_pass_rate": dev.get("pass_rate"),
+            "holdout_pass_rate": hold.get("pass_rate"),
+            "dev_n": dev.get("n"),
+            "holdout_n": hold.get("n"),
+            "hypervolume": hv,
+            "dataset_version": pol.get("version"),
+            "code_sha": meta.get("code_ref"),
+            "timestamp": ts,
+            "artifact_path": str(path),
+        }
+    except Exception:
+        return None
+
+
 async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: str = "current") -> JSONResponse:
     """Return the autopilot's Pareto archive for visualization.
 
@@ -633,6 +729,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                     "frontier": [],
                     "dominated": [],
                     "hypervolume_history": [],
+                    "t4_sealed_baseline": _load_t4_sealed_baseline(active_objective_policy),
                 },
                 "pareto",
             )
@@ -882,6 +979,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 "t0_audit": t0_audit_shaped,
                 "hypervolume_history": hv_shaped,
                 "hv_history_by_tier": hv_history_by_tier_raw,
+                "t4_sealed_baseline": _load_t4_sealed_baseline(active_objective_policy),
                 "totals": {
                     "frontier_size": len(frontier),
                     "all_entries": len(all_raw),

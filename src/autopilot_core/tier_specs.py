@@ -682,6 +682,8 @@ TIER_SPECS: dict[int, TierSpec] = {
     1: TierSpec(1, "T1 (50q gate)"),
     2: TierSpec(2, "T2 (480q comprehensive)"),
     3: TierSpec(3, "T3 (expert/hard workflow eval)"),
+    # T4 live-work eval: fixed pool (non-rotating), same 4D rate-vector contract as T2/T3.
+    4: TierSpec(4, "T4"),
 }
 
 
