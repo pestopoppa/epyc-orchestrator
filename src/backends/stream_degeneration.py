@@ -41,8 +41,17 @@ class DegenerationGuard:
             self.predicted_n = max(self.predicted_n, p1)
             for p0, d0, a0 in reversed(self.marks[:-1]):
                 if p1 - p0 >= MTP_WINDOW:
-                    if d1 - d0 > 0 and (a1 - a0) / (d1 - d0) < MTP_MIN:
-                        return REASON_ACCEPTANCE, f"mtp-acceptance {(a1 - a0) / (d1 - d0):.2f} over {p1 - p0} tokens"
+                    dp, dd, da = p1 - p0, d1 - d0, a1 - a0
+                    # Each verification pass produces 1 target token + accepted draft tokens,
+                    # so rounds = dp - da. Block drafters (e.g. DFlash2 draft-max=16) sit at
+                    # ~0.18-0.22 per-draft-token while accepting ~3.0 tokens/round (healthy!).
+                    # Require BOTH per-draft-token rate AND accepted-per-round < MTP_MIN.
+                    rounds = max(1, dp - da)
+                    if dd > 0 and (da / dd) < MTP_MIN and (da / rounds) < MTP_MIN:
+                        return (
+                            REASON_ACCEPTANCE,
+                            f"mtp-acceptance {da / dd:.2f} (accl {da / rounds:.2f}) over {dp} tokens",
+                        )
                     break
         if len(self.text) >= MIN_CHARS:
             ratio = repeat_ratio(self.text[-REPEAT_WINDOW:])

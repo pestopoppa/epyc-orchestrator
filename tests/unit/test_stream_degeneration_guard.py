@@ -250,3 +250,35 @@ def test_flag_default_off_and_registered():
     from src.features import Features
 
     assert Features().stream_degeneration_guard is False
+
+
+def test_acceptance_dflash_block16_healthy_at_0_18_never_aborts():
+    """DFlash2 draft-max=16 at 0.18 per-draft-tok accepts ~2.7 tok/round — healthy, must NOT abort."""
+    g = sd.DegenerationGuard()
+    pred = draft = acc = 0
+    for step in range(1, 300):
+        # 15 drafted per round; alternate 2 and 3 accepted -> ~2.71 accepted/round, ~0.1807 da/dd < 0.20
+        a_step = 3 if (step % 7) not in (0, 3) else 2
+        pred += 1 + a_step
+        draft += 15
+        acc += a_step
+        assert g.feed("", _t(pred, draft, acc)) is None
+    assert pred >= 1000
+    assert acc / draft < sd.MTP_MIN
+
+
+def test_acceptance_dflash_block16_truly_degenerate_still_aborts():
+    """DFlash2 block-16 with near-zero acceptance (<0.20 tok/round) must still abort."""
+    g = sd.DegenerationGuard()
+    pred = draft = acc = 0
+    out = None
+    for step in range(1, 700):
+        a_step = 1 if (step % 10) == 0 else 0  # 0.10 tok/round, 0.0067 da/dd
+        pred += 1 + a_step
+        draft += 15
+        acc += a_step
+        out = g.feed("", _t(pred, draft, acc))
+        if out:
+            break
+    assert out is not None and out[0] == "acceptance"
+    assert "accl" in out[1]
