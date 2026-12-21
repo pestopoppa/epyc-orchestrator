@@ -247,10 +247,19 @@ def test_direct_none_falls_back(monkeypatch):
 
 def test_post_frontdoor_arch_threshold(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", raising=False)
-    assert tg.post_frontdoor_arch_threshold() == 0.92
+    assert tg.post_frontdoor_arch_threshold() == 0.99
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "0.1")
     assert tg.post_frontdoor_arch_threshold() == 0.50
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", "5")
     assert tg.post_frontdoor_arch_threshold() == 0.99
     monkeypatch.delenv("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", raising=False)
     assert tg.post_specialist_threshold() == 0.78
+
+
+def test_post_specialist_max_busy(monkeypatch):
+    key = "ORCHESTRATOR_DM_POST_SPECIALIST_MAX_BUSY"
+    monkeypatch.delenv(key, raising=False)
+    assert tg.post_specialist_max_busy() == 3
+    for value, expected in [("0", 1), ("9", 5), ("invalid", 3)]:
+        monkeypatch.setenv(key, value)
+        assert tg.post_specialist_max_busy() == expected

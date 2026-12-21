@@ -79,7 +79,15 @@ def post_specialist_threshold() -> float:
 
 
 def post_frontdoor_arch_threshold() -> float:
-    return _float_env("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.92, 0.50, 0.99)
+    return _float_env("ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.99, 0.50, 0.99)
+
+
+def post_specialist_max_busy() -> int:
+    try:
+        value = int(os.environ.get("ORCHESTRATOR_DM_POST_SPECIALIST_MAX_BUSY", "3"))
+    except ValueError:
+        value = 3
+    return min(5, max(1, value))
 
 
 def dm_lora_temperature() -> float:

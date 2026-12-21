@@ -852,7 +852,7 @@ def _execute_direct_with_budget(
 
                             arch_thresh = post_frontdoor_arch_threshold()
                         except Exception:
-                            arch_thresh = 0.92
+                            arch_thresh = 0.99
                         p_esc = float(getattr(dm_pf, "p_escalate", 1.0))
                         busy = architect_total_busy()
                         long_prompt = len(request.prompt or "") > 3000
@@ -927,9 +927,18 @@ def _execute_direct_with_budget(
                     gate_telemetry["dm_post_specialist"] = asdict(dm_ps)
                     routing.uncertainty_gate = gate_telemetry
                     if dm_ps.mode == "enforce" and dm_ps.should_escalate:
+                        try:
+                            from src.typed_decisions.transition_gates import post_specialist_max_busy
+
+                            max_busy = post_specialist_max_busy()
+                        except Exception:
+                            max_busy = 3
+                        p_ps = float(getattr(dm_ps, "p_escalate", 0.0))
+                        effective_cap = max_busy + (1 if p_ps >= 0.88 else 0)
                         busy = architect_total_busy()
                         gate_telemetry["dm_post_specialist"]["arch_busy"] = busy
-                        if busy < 2:
+                        gate_telemetry["dm_post_specialist"]["arch_busy_cap"] = effective_cap
+                        if busy < effective_cap:
                             gate_telemetry["dm_post_specialist"]["escalated_to"] = (
                                 "architect_general"
                             )

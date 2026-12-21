@@ -30,7 +30,7 @@ class GateResult:
         ("frontdoor", "enforce", "off", 0, "Write a Python function", ["coder_escalation"]),
         ("coder_escalation", "off", "shadow", 0, "Hello", []),
         ("coder_escalation", "off", "enforce", 0, "Hello", ["architect_general"]),
-        ("coder_escalation", "off", "enforce", 2, "Hello", []),
+        ("coder_escalation", "off", "enforce", 2, "Hello", ["architect_general"]),
     ],
 )
 def test_transition_gates(
@@ -151,7 +151,7 @@ def test_gate_failure_open(monkeypatch, mock_llm_primitives, mock_app_state):
         ("frontdoor", "enforce", "off", {"active": 1, "waiting": 0, "total": 1}, "architect_general"),
         ("frontdoor", "enforce", "off", {"active": 2, "waiting": 2, "total": 4}, "coder_escalation"),
         ("coder_escalation", "off", "enforce", {"active": 1, "waiting": 0, "total": 1}, "architect_general"),
-        ("coder_escalation", "off", "enforce", {"active": 2, "waiting": 0, "total": 2}, None),
+        ("coder_escalation", "off", "enforce", {"active": 2, "waiting": 0, "total": 2}, "architect_general"),
         ("coder_escalation", "off", "enforce", {"active": 2, "waiting": 2, "total": 4}, None),
     ],
 )
@@ -250,3 +250,28 @@ def test_two_tier_ladder(
         2560 if expected == "architect_general" else 1536
     )
     assert "arch_busy" in tel
+
+
+@pytest.mark.parametrize(("busy", "probability", "cap", "allowed"), [
+    (2, 0.87, 3, True), (3, 0.88, 4, True),
+    (3, 0.87, 3, False), (4, 0.88, 4, False),
+])
+def test_specialist_busy_cap(monkeypatch, mock_llm_primitives, mock_app_state, busy, probability, cap, allowed):
+    gates = types.ModuleType("src.typed_decisions.transition_gates")
+    gates.post_frontdoor_gate_mode = lambda: "off"
+    gates.evaluate_post_frontdoor_gate = lambda **kw: None
+    gates.post_specialist_gate_mode = lambda: "enforce"
+    gates.post_specialist_max_busy = lambda: 3
+    gates.evaluate_post_specialist_gate = lambda **kw: GateResult("enforce", p_escalate=probability)
+    monkeypatch.setitem(sys.modules, gates.__name__, gates)
+    monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: busy)
+    monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    mock_llm_primitives.llm_call.return_value = "Valid response."
+    routing = RoutingResult(task_id="cap", task_ir={}, use_mock=False,
+                            routing_decision=["coder_escalation"], routing_strategy="deterministic")
+    with patch("src.api.routes.chat_pipeline.direct_stage.score_completed_task"):
+        _execute_direct(ChatRequest(prompt="Hello", real_mode=True), routing, mock_llm_primitives,
+                        mock_app_state, time.perf_counter(), "coder_escalation")
+    telemetry = routing.uncertainty_gate["dm_post_specialist"]
+    assert telemetry["arch_busy_cap"] == cap
+    assert bool(telemetry.get("escalation_applied")) is allowed

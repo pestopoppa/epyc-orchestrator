@@ -9,7 +9,7 @@ CASES = [
     ("lora_temperature", 1.0, 4.0, "ORCHESTRATOR_DM_LORA_TEMPERATURE", 3.1),
     ("post_frontdoor_threshold", 0.40, 0.85, "ORCHESTRATOR_DM_POST_FRONTDOOR_THRESHOLD", 0.7),
     ("post_specialist_threshold", 0.45, 0.90, "ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", 0.75),
-    ("post_frontdoor_arch_threshold", 0.70, 0.95, "ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.92),
+    ("post_frontdoor_arch_threshold", 0.70, 0.99, "ORCHESTRATOR_DM_POST_FRONTDOOR_ARCH_THRESHOLD", 0.99),
 ]
 
 
@@ -60,3 +60,13 @@ def test_dm_apply_and_restore(monkeypatch, original, key, low, high, env, value)
     assert float(live[env]) == value
     assert applicator.restore_reversible_param_preimage(preimage)["status"] == "ok"
     assert live == ({} if original is None else {env: original})
+
+
+def test_post_specialist_max_busy_surface():
+    spec = SURFACES["dm.post_specialist_max_busy"][0]
+    assert (spec.name, spec.low, spec.high, spec.param_type) == (
+        "dm.post_specialist_max_busy", 1, 4, "int"
+    )
+    assert applicator.ENV_PARAMS["dm"]["post_specialist_max_busy"] == (
+        "ORCHESTRATOR_DM_POST_SPECIALIST_MAX_BUSY"
+    )
