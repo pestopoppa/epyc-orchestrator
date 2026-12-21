@@ -14,6 +14,8 @@ from src.delegation_reports import store_report
 from src.roles import Role
 from src.security.control_tokens import neutralise_control_tokens
 
+from .worker_fast_routing import llm_call_with_fast_worker_fallback
+
 from .chat_delegation_config import (
     DelegationConfig,
     _delegation_config,
@@ -288,9 +290,10 @@ def _maybe_summarize_specialist_report(
         from src.chat_completions_roles import thinking_off
 
         with thinking_off(), thinking_controls_scope(enable_thinking=False):
-            summarized = primitives.llm_call(
+            summarized = llm_call_with_fast_worker_fallback(
+                primitives,
                 neutralise_control_tokens(prompt),  # CT-12.3c: specialist report is untrusted
-                role="worker_summarize",
+                fallback_role="worker_summarize",
                 skip_suffix=True,
                 n_tokens=cfg.summarize_n_tokens,
             )

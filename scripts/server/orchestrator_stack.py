@@ -1153,9 +1153,18 @@ def _build_embedding_command(port: int) -> list[str]:
 
 
 def _build_worker_fast_command(port: int, model_path: str) -> list[str]:
-    """Fast worker: 1.5B model, 4 slots for parallel burst capacity."""
-    return [
-        str(LLAMA_SERVER),
+    """Fast worker: LFM2.5-1.2B (SSM-hybrid) GPU-offloaded, 8 slots (Wave CL).
+
+    Uses ``ORCHESTRATOR_WORKER_FAST_BINARY`` or production GPU ``llama-server``
+    when present (falling back to ``LLAMA_SERVER``).
+    ``ORCHESTRATOR_WORKER_FAST_DEVICE`` pins ``--device <dev>``; CPU threads default to 4.
+    """
+    gpu_bin = Path("/mnt/raid0/llm/kernels/production/gpu/llama-server")
+    binary = os.environ.get("ORCHESTRATOR_WORKER_FAST_BINARY", "").strip()
+    if not binary:
+        binary = str(gpu_bin) if gpu_bin.exists() else str(LLAMA_SERVER)
+    cmd = [
+        binary,
         "-m",
         model_path,
         "--host",
@@ -1163,16 +1172,21 @@ def _build_worker_fast_command(port: int, model_path: str) -> list[str]:
         "--port",
         str(port),
         "-np",
-        # Master has no server_mode row for worker_fast, so this is the manifest's
-        # declared worker_pool_fast fallback (4) rather than a literal here.
         str(resolve_slots("worker_fast", "worker_pool", worker_type="fast").slots),
         "-c",
-        str(LAUNCH_CONTEXT_TOKENS["worker_fast"]),  # 4K per slot
+        str(LAUNCH_CONTEXT_TOKENS["worker_fast"]),
         "-t",
-        "16",  # 16 threads for small model
-        "--flash-attn",
+        "4",
+        "-ngl",
+        "99",
+        "-fa",
         "on",
+        "--no-mmap",
     ]
+    device = os.environ.get("ORCHESTRATOR_WORKER_FAST_DEVICE", "").strip()
+    if device:
+        cmd += ["--device", device]
+    return cmd
 
 
 def _build_worker_general_command(

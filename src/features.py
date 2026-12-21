@@ -227,6 +227,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("direct_concise_lookup", True, True, "DIRECT_CONCISE_LOOKUP", "Concise exact-value and MCQ final-line formatting hint in direct mode"),
     FeatureSpec("decision_model_routing_v2", False, False, "DECISION_MODEL_ROUTING_V2", "Domain-grounded decision-model routing with borderline frontdoor second opinions"),
     FeatureSpec("tool_output_compression", False, False, "TOOL_OUTPUT_COMPRESSION", "Compress verbose output"),
+    FeatureSpec("worker_fast_routing", False, False, "WORKER_FAST_ROUTING", "Route mechanical summarization/compaction to fast worker :8102 when healthy"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
     FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
     # Output spill
@@ -1094,6 +1095,7 @@ class Features:
     session_keyed_fold_cache: bool = False  # ORCH-FOLD-CACHE-1: session-keyed prefix-preserving fold cache (default off)
     user_modeling: bool = False  # B1: Cross-session user preference modeling
     session_token_budget: bool = False  # B5: Per-session token budget with compact/stop signals
+    worker_fast_routing: bool = False  # Wave CL: mechanical summarization -> worker_fast :8102 when healthy
 
     # Claude Code Local Integration (CC Local)
     claude_code_mcp_chat: bool = False  # MCP tools for delegating chat to running orchestrator

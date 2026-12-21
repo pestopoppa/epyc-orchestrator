@@ -95,10 +95,28 @@ def _summarization_worker_role(
     stack_priors_path: Path = DEFAULT_STACK_PRIORS,
 ) -> str:
     """Select the live stack worker role for chunk digests."""
+    from src.api.routes.worker_fast_routing import resolve_fast_worker_role
+
+    if resolve_fast_worker_role("") == "worker_fast":
+        return "worker_fast"
     live_roles = set(live_stack_role_records(stack_priors_path))
     if not live_roles:
         return _DEGRADED_SUMMARIZATION_WORKER_ROLE
 
+    for role in _SUMMARIZATION_WORKER_ROLE_PREFERENCE:
+        if role in live_roles:
+            return role
+    return _DEGRADED_SUMMARIZATION_WORKER_ROLE
+
+
+def _summarization_worker_role_non_fast(
+    stack_priors_path: Path = DEFAULT_STACK_PRIORS,
+) -> str:
+    """Live non-fast worker role (existing preference order)."""
+    try:
+        live_roles = set(live_stack_role_records(stack_priors_path))
+    except Exception:  # noqa: BLE001
+        return _DEGRADED_SUMMARIZATION_WORKER_ROLE
     for role in _SUMMARIZATION_WORKER_ROLE_PREFERENCE:
         if role in live_roles:
             return role
@@ -232,10 +250,32 @@ async def _run_two_stage_summarization(
     synthesis_role = str(TWO_STAGE_CONFIG["stage1_role"])
     stats["synthesis_role"] = synthesis_role
 
+    if worker_role == "worker_fast":
+        # Wave CL: fail-open — any fast-worker failure falls back to a live non-fast role.
+        fast_ok = False
+        try:
+            fast_digests = await asyncio.to_thread(
+                primitives.llm_batch, worker_prompts, role=worker_role, n_tokens=500
+            )
+            fast_ok = not any(
+                isinstance(d, str) and d.lstrip().startswith("[ERROR:") for d in fast_digests
+            )
+        except Exception as exc:
+            log.info("worker_fast batch failed; falling back: %s", exc)
+        if not fast_ok:
+            from src.api.routes.worker_fast_routing import mark_worker_fast_unhealthy
+
+            mark_worker_fast_unhealthy()
+            worker_role = _summarization_worker_role_non_fast(stack_priors_path) or synthesis_role
+            stats["worker_role"] = worker_role
+            stats["worker_fast_fallback"] = True
     try:
-        digests = await asyncio.to_thread(
-            primitives.llm_batch, worker_prompts, role=worker_role, n_tokens=500
-        )
+        if worker_role == "worker_fast":
+            digests = fast_digests
+        else:
+            digests = await asyncio.to_thread(
+                primitives.llm_batch, worker_prompts, role=worker_role, n_tokens=500
+            )
     except Exception as exc:
         log.warning(
             "llm_batch failed for role=%s, falling back to sequential: %s", worker_role, exc

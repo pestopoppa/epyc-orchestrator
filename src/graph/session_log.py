@@ -1156,7 +1156,17 @@ def _session_summary_worker_role() -> str:
     2026-05-06 worker-pool deprecation), so calls fail with a connection error
     instead of summarizing. Mirrors chat_summarization's stack-priors
     selection (same preference order, same degraded default).
+
+    Wave CL: ``worker_fast`` is used only when ``worker_fast_routing`` is ON
+    and :8102 is healthy (fail-open to the order below otherwise).
     """
+    try:
+        from src.api.routes.worker_fast_routing import resolve_fast_worker_role
+
+        if resolve_fast_worker_role("") == "worker_fast":
+            return "worker_fast"
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from src.registry.stack_priors import (
             DEFAULT_OUTPUT as _PRIORS_PATH,
