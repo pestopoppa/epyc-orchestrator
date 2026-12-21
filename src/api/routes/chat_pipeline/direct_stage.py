@@ -60,9 +60,12 @@ _MCQ_RE = re.compile(
 _MCQ_MAX_TOKENS = 2048
 
 
-
 def _enrich_escalation_prompt_with_brief(
-    primitives, prompt, failed_answer, from_role, telemetry=None,
+    primitives,
+    prompt,
+    failed_answer,
+    from_role,
+    telemetry=None,
 ):
     """Append a compact prior-attempt brief to an escalated prompt (fail-open)."""
     try:
@@ -76,7 +79,10 @@ def _enrich_escalation_prompt_with_brief(
         if not is_fast_worker_feature_ready("worker_fast_escalation_brief"):
             return prompt
         brief = compress_case_brief_for_escalation(
-            primitives, prompt, failed_answer, from_role=from_role,
+            primitives,
+            prompt,
+            failed_answer,
+            from_role=from_role,
         )
         if not isinstance(brief, str) or not brief.strip() or brief.lstrip().startswith("[ERROR"):
             return prompt
@@ -786,21 +792,34 @@ def _execute_direct_with_budget(
                 upgrade_controls = (
                     thinking_controls_scope(enable_thinking=True, reasoning_effort=15)
                     if target == "architect_general"
-                    else nullcontext()
+                    else thinking_controls_scope(enable_thinking=True, reasoning_budget_tokens=1536)
                 )
                 with upgrade_controls:
                     upgraded = primitives.llm_call(
                         direct_prompt,
                         role=target,
-                        n_tokens=1536 if target == "architect_general" else 768,
+                        n_tokens=1536
+                        if target == "architect_general"
+                        else _cap_direct_tokens(request, max(default_tokens, 3072)),
                         skip_suffix=True,
                     )
-                if isinstance(upgraded, str):
-                    upgraded = (
-                        split_orphan_think(upgraded)[1].strip()
-                        if target == "architect_general"
-                        else upgraded.strip()
-                    )
+                getter = getattr(primitives, "get_last_inference_meta", None)
+                upgrade_meta = (
+                    getter()
+                    if callable(getter)
+                    else getattr(primitives, "_last_inference_meta", None)
+                )
+                keep_primary = (
+                    isinstance(upgrade_meta, dict)
+                    and upgrade_meta.get("completion_reason") == "length"
+                    and isinstance(answer, str)
+                    and bool(answer.strip())
+                    and not answer.lstrip().startswith("[ERROR")
+                )
+                if keep_primary:
+                    gate_telemetry["escalation_truncated_kept_primary"] = True
+                elif isinstance(upgraded, str):
+                    upgraded = split_orphan_think(upgraded)[1].strip()
                     if upgraded and not upgraded.startswith("[ERROR:"):
                         answer = upgraded
                         initial_role = target
@@ -888,7 +907,14 @@ def _execute_direct_with_budget(
                         _prompt_lc = (request.prompt or "").lower()
                         is_code_trace = any(
                             cue in _prompt_lc
-                            for cue in ("def ", "class ", "return ", "```", "function ", "output of")
+                            for cue in (
+                                "def ",
+                                "class ",
+                                "return ",
+                                "```",
+                                "function ",
+                                "output of",
+                            )
                         )
                         high_factual_risk = (
                             str(getattr(routing, "factual_risk_band", "") or "").lower() == "high"
@@ -915,21 +941,38 @@ def _execute_direct_with_budget(
                                 reasoning_budget_tokens=1536,
                             )
                             if target == "architect_general"
-                            else nullcontext()
+                            else thinking_controls_scope(
+                                enable_thinking=True, reasoning_budget_tokens=1536
+                            )
                         )
                         with controls:
                             upgraded = primitives.llm_call(
                                 direct_prompt,
                                 role=target,
-                                n_tokens=2560 if target == "architect_general" else 1536,
+                                n_tokens=2560
+                                if target == "architect_general"
+                                else _cap_direct_tokens(request, max(default_tokens, 3584)),
                                 skip_suffix=True,
                             )
-                        if isinstance(upgraded, str):
-                            upgraded = (
-                                split_orphan_think(upgraded)[1]
-                                if target == "architect_general"
-                                else upgraded
-                            ).strip()
+                        getter = getattr(primitives, "get_last_inference_meta", None)
+                        upgrade_meta = (
+                            getter()
+                            if callable(getter)
+                            else getattr(primitives, "_last_inference_meta", None)
+                        )
+                        keep_primary = (
+                            isinstance(upgrade_meta, dict)
+                            and upgrade_meta.get("completion_reason") == "length"
+                            and isinstance(answer, str)
+                            and bool(answer.strip())
+                            and not answer.lstrip().startswith("[ERROR")
+                        )
+                        if keep_primary:
+                            gate_telemetry["dm_post_frontdoor"][
+                                "escalation_truncated_kept_primary"
+                            ] = True
+                        elif isinstance(upgraded, str):
+                            upgraded = split_orphan_think(upgraded)[1].strip()
                             if upgraded and not upgraded.startswith("[ERROR"):
                                 answer, initial_role = upgraded, target
                                 gate_telemetry["dm_post_frontdoor"]["escalation_applied"] = True
@@ -957,7 +1000,9 @@ def _execute_direct_with_budget(
                     routing.uncertainty_gate = gate_telemetry
                     if dm_ps.mode == "enforce" and dm_ps.should_escalate:
                         try:
-                            from src.typed_decisions.transition_gates import post_specialist_max_busy
+                            from src.typed_decisions.transition_gates import (
+                                post_specialist_max_busy,
+                            )
 
                             max_busy = post_specialist_max_busy()
                         except Exception:
@@ -972,7 +1017,10 @@ def _execute_direct_with_budget(
                                 "architect_general"
                             )
                             _esc_prompt = _enrich_escalation_prompt_with_brief(
-                                primitives, direct_prompt, answer, "coder_escalation",
+                                primitives,
+                                direct_prompt,
+                                answer,
+                                "coder_escalation",
                                 telemetry=gate_telemetry["dm_post_specialist"],
                             )
                             with thinking_controls_scope(
@@ -990,9 +1038,9 @@ def _execute_direct_with_budget(
                                 upgraded = split_orphan_think(upgraded)[1].strip()
                                 if upgraded and not upgraded.startswith("[ERROR"):
                                     answer, initial_role = upgraded, "architect_general"
-                                    gate_telemetry["dm_post_specialist"][
-                                        "escalation_applied"
-                                    ] = True
+                                    gate_telemetry["dm_post_specialist"]["escalation_applied"] = (
+                                        True
+                                    )
         except Exception:
             log.warning("Post-specialist gate failed open", exc_info=True)
 

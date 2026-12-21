@@ -667,7 +667,14 @@ class _Child:
                     "FINAL() received a %s object, not a string. Pass the source code as a string: "
                     "FINAL('''def foo(): ...''')" % type(x).__name__
                 )
-            return x if type(x) is str else str(x)
+            if type(x) is str:
+                return x
+            if isinstance(x, (dict, list)):
+                try:
+                    return json.dumps(x, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    return str(x)
+            return str(x)
 
         return self._call("FINAL", [to_str(a) for a in args], {k: to_str(v) for k, v in kwargs.items()})
 

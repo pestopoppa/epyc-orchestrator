@@ -196,8 +196,8 @@ def _retry(prims, raw="y" * 500):
 
 
 def test_format_rescue_real(real):
-    out, calls = _retry(_prims("clean answer"))
-    assert out == ("clean answer", {"worker_fast_format_rescue": True}) and not calls and not real
+    out, calls = _retry(_prims("FINAL('clean answer')"))
+    assert out == ("FINAL('clean answer')", {"worker_fast_format_rescue": True}) and not calls and not real
 
 
 @pytest.mark.parametrize("reply", [RuntimeError("down"), "[ERROR: down]"])

@@ -221,16 +221,23 @@ def rescue_truncated_format(
     raw_output: str,
     *,
     min_chars: int = 400,
-    max_tokens: int = 384,
+    max_tokens: int = 1024,
 ) -> str | None:
-    if len(raw_output) < min_chars or not is_fast_worker_feature_ready("worker_fast_format_rescue"):
+    if not min_chars <= len(raw_output) <= 12000 or not is_fast_worker_feature_ready(
+        "worker_fast_format_rescue"
+    ):
         return None
     prompt = (
         "Extract the final answer (or JSON / code) verbatim from the raw output below. "
         "Do NOT add new reasoning or content. Output only the extracted answer.\n\n"
-        f"Question:\n{question[:2000]}\n\nRaw output:\n{raw_output[-12000:]}\n\nExtracted answer:"
+        f"Question:\n{question[:2000]}\n\nRaw output:\n{raw_output}\n\nExtracted answer:"
     )
-    return _fast_call(primitives, prompt, max_tokens)
+    result = _fast_call(primitives, prompt, max_tokens)
+    getter = getattr(primitives, "get_last_inference_meta", None)
+    meta = getter() if callable(getter) else getattr(primitives, "_last_inference_meta", None)
+    if isinstance(meta, dict) and meta.get("completion_reason") == "length":
+        return None
+    return result
 
 
 def semantic_compress_tool_output(

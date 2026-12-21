@@ -1373,7 +1373,10 @@ async def _think_truncation_retry(
             if is_fast_worker_feature_ready("worker_fast_format_rescue"):
                 rescued = rescue_truncated_format(deps.primitives, prompt, raw_output)
                 if isinstance(rescued, str) and rescued.strip() and not rescued.lstrip().startswith("[ERROR"):
-                    return rescued, {"worker_fast_format_rescue": True}
+                    from src.prompt_builders import auto_wrap_final, extract_code_from_response
+
+                    if not _is_comment_only(auto_wrap_final(extract_code_from_response(rescued))):
+                        return rescued, {"worker_fast_format_rescue": True}
         except Exception:
             log.debug("worker_fast format rescue failed open", exc_info=True)
 
