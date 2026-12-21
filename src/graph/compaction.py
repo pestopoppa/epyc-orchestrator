@@ -457,7 +457,12 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
             try:
                 typed = _typed_index_enabled()
                 prim = ctx.deps.primitives
-                kw: dict[str, Any] = {"role": Role.WORKER_GENERAL.value}
+                from functools import partial
+
+                from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
+
+                call = partial(llm_call_with_fast_worker_fallback, prim)
+                kw: dict[str, Any] = {"fallback_role": Role.WORKER_GENERAL.value}
                 if typed:
                     kw["json_schema"] = COMPACTION_INDEX_SCHEMA
                     call_prompt = (
@@ -468,18 +473,18 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
                     call_prompt = full_index_prompt
                 try:
                     if _use_inline_calls_in_tests():
-                        index = prim.llm_call(call_prompt, **kw)
+                        index = call(call_prompt, **kw)
                     else:
-                        index = await asyncio.to_thread(prim.llm_call, call_prompt, **kw)
+                        index = await asyncio.to_thread(call, call_prompt, **kw)
                 except TypeError:
                     if not typed:
                         raise
                     typed = False
                     kw.pop("json_schema")
                     if _use_inline_calls_in_tests():
-                        index = prim.llm_call(full_index_prompt, **kw)
+                        index = call(full_index_prompt, **kw)
                     else:
-                        index = await asyncio.to_thread(prim.llm_call, full_index_prompt, **kw)
+                        index = await asyncio.to_thread(call, full_index_prompt, **kw)
                 if typed:
                     index = _render_typed_index(index)
             except Exception as exc:

@@ -1104,7 +1104,16 @@ def _phase_a_typed_fast_role(architect_role: str) -> str | None:
     """Cheap role for typed extraction (None = stay on the architect role)."""
     from src.backends.repl_thinking_budget import DS41F_ROLES
 
-    raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_FAST_ROLE", "frontdoor").strip()
+    env_raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_FAST_ROLE")
+    raw = (env_raw if env_raw is not None else "frontdoor").strip()
+    if env_raw is None and architect_role in DS41F_ROLES:
+        try:
+            from src.api.routes.worker_fast_routing import is_fast_worker_feature_ready
+
+            if is_fast_worker_feature_ready("worker_fast_routing"):
+                raw = "worker_fast"
+        except Exception:  # fail-open: keep default
+            pass
     if raw.lower() in ("", "off", "none") or architect_role not in DS41F_ROLES:
         return None
     return raw if raw != architect_role else None
@@ -1233,13 +1242,32 @@ def emit_typed_phase_a_decision(
 
     fast_role = _phase_a_typed_fast_role(architect_role)
     urls = getattr(primitives, "server_urls", None)
-    if fast_role and isinstance(urls, dict) and fast_role in urls:
+    candidates = [fast_role] if fast_role else []
+    if fast_role == "worker_fast" and "frontdoor" != architect_role:
+        candidates.append("frontdoor")
+    for cand in candidates:
+        if not (isinstance(urls, dict) and cand in urls):
+            continue
         try:
-            result = _coerce_typed_phase_a(_call(fast_role))
+            raw_reply = _call(cand)
+            if isinstance(raw_reply, str) and raw_reply.lstrip().startswith("[ERROR"):
+                if cand == "worker_fast":
+                    from src.api.routes.worker_fast_routing import mark_worker_fast_unhealthy
+
+                    mark_worker_fast_unhealthy()
+                continue
+            result = _coerce_typed_phase_a(raw_reply)
             if result is not None:
                 return result
-        except Exception as exc:  # fail-open to architect role
-            log.debug("typed fast-role %s failed: %s", fast_role, exc)
+        except Exception as exc:  # fail-open to next role / architect role
+            log.debug("typed fast-role %s failed: %s", cand, exc)
+            if cand == "worker_fast":
+                try:
+                    from src.api.routes.worker_fast_routing import mark_worker_fast_unhealthy
+
+                    mark_worker_fast_unhealthy()
+                except Exception:
+                    pass
     return _coerce_typed_phase_a(_call(architect_role))
 
 

@@ -536,11 +536,16 @@ def make_llm_summarizer(
             from src.security.control_token_neutraliser import apply_boundary_neutraliser
 
             transcript = apply_boundary_neutraliser(transcript, boundary="conversation_history")
-            text = primitives.llm_call(
+            prompt = (
                 "Summarize this earlier conversation history concisely, preserving "
-                "decisions, facts and open tasks:\n" + transcript,
-                role=role,
+                "decisions, facts and open tasks:\n" + transcript
             )
+            if role in ("worker", "worker_general", "worker_summarize"):
+                from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
+
+                text = llm_call_with_fast_worker_fallback(primitives, prompt, fallback_role=role)
+            else:
+                text = primitives.llm_call(prompt, role=role)
             if isinstance(text, str) and text.strip():
                 return "[folded history]\n" + text.strip()
         except Exception as exc:

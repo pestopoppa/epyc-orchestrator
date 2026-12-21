@@ -133,7 +133,7 @@ def test_worker_fast_command(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_WORKER_FAST_DEVICE", raising=False)
     cmd = os_._build_worker_fast_command(8102, "/mnt/raid0/llm/models/LFM2.5-1.2B-Instruct-Q8_0.gguf")
     assert "LFM2.5-1.2B-Instruct-Q8_0.gguf" in cmd[2]
-    for tok in ("-ngl", "99", "--no-mmap", "-np", "8", "65536"):
+    for tok in ("-ngl", "99", "--no-mmap", "-np", "16", "131072", "-ctk", "q8_0", "-ctv", "q8_0"):
         assert tok in cmd
     assert "--device" not in cmd
     monkeypatch.setenv("ORCHESTRATOR_WORKER_FAST_DEVICE", "CUDA0")

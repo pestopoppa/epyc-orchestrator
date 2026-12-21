@@ -60,6 +60,35 @@ _MCQ_RE = re.compile(
 _MCQ_MAX_TOKENS = 2048
 
 
+
+def _enrich_escalation_prompt_with_brief(
+    primitives, prompt, failed_answer, from_role, telemetry=None,
+):
+    """Append a compact prior-attempt brief to an escalated prompt (fail-open)."""
+    try:
+        if not isinstance(failed_answer, str) or len(failed_answer) < 1200:
+            return prompt
+        from src.api.routes.worker_fast_routing import (
+            compress_case_brief_for_escalation,
+            is_fast_worker_feature_ready,
+        )
+
+        if not is_fast_worker_feature_ready("worker_fast_escalation_brief"):
+            return prompt
+        brief = compress_case_brief_for_escalation(
+            primitives, prompt, failed_answer, from_role=from_role,
+        )
+        if not isinstance(brief, str) or not brief.strip() or brief.lstrip().startswith("[ERROR"):
+            return prompt
+        if isinstance(telemetry, dict):
+            telemetry["escalation_brief_applied"] = True
+        return (
+            f"{prompt}\n\n[Prior attempt summary \u2014 do not repeat failed path]\n{brief.strip()}"
+        )
+    except Exception:
+        return prompt
+
+
 def _mcq_final(primitives, prompt: str, output: str, role: str, options: list[str]) -> str:
     """Resolve only the final letter after the unrestricted reasoning call."""
     mode = os.getenv("ORCHESTRATOR_DIRECT_MCQ_TYPED_FINAL", "fallback").strip().lower()
@@ -942,13 +971,17 @@ def _execute_direct_with_budget(
                             gate_telemetry["dm_post_specialist"]["escalated_to"] = (
                                 "architect_general"
                             )
+                            _esc_prompt = _enrich_escalation_prompt_with_brief(
+                                primitives, direct_prompt, answer, "coder_escalation",
+                                telemetry=gate_telemetry["dm_post_specialist"],
+                            )
                             with thinking_controls_scope(
                                 enable_thinking=True,
                                 reasoning_effort=20,
                                 reasoning_budget_tokens=1536,
                             ):
                                 upgraded = primitives.llm_call(
-                                    direct_prompt,
+                                    _esc_prompt,
                                     role="architect_general",
                                     n_tokens=2560,
                                     skip_suffix=True,

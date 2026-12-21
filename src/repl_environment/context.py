@@ -170,11 +170,18 @@ class _ContextMixin:
 
         # Dispatch to workers in batch
         try:
-            summaries = self.llm_primitives.llm_batch(
-                prompts,
-                role=role,
-                n_tokens=512,
-            )
+            helper = None
+            if role in ("worker", "worker_general", "worker_summarize"):
+                from src.api.routes import worker_fast_routing as routing
+
+                helper = getattr(routing, "llm_batch_with_fast_worker_fallback", None)
+            if helper is None:
+                summaries = self.llm_primitives.llm_batch(prompts, role=role, n_tokens=512)
+            else:
+                summaries = helper(
+                    self.llm_primitives, prompts, fallback_role=role,
+                    feature_name="worker_fast_repl_batch", n_tokens=512,
+                )
         except Exception as e:
             # This previously swallowed the exception with no logging at all
             # (not even a fallback to sequential calls, unlike

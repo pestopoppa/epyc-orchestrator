@@ -1242,10 +1242,12 @@ class REPLEnvironment(
                         "pass/fail counts if present. Max 10 lines."
                     )
 
-                summary = self.llm_primitives.llm_call(
-                    prompt=prompt,
+                from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
+
+                summary = llm_call_with_fast_worker_fallback(
+                    self.llm_primitives, prompt=prompt,
                     context_slice=neutralise_control_tokens(ctx),  # CT-12.3c: program output
-                    role="worker",
+                    fallback_role="worker",
                     n_tokens=512,
                     skip_suffix=True,
                 )

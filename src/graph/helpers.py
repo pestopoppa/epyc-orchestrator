@@ -1358,9 +1358,24 @@ def _think_truncation_retry_eligible(raw_llm_output: str, code: str, meta: dict[
 
 async def _think_truncation_retry(
     deps: Any, state: Any, role: Any, prompt: str, llm_kwargs: dict[str, Any],
+    raw_output: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
     """Wave AZ-2: one flag-independent thinking-off retry. Returns (output, meta) or None on failure."""
     from src.backends.repl_thinking_budget import thinking_controls_scope
+
+    if len(raw_output or "") >= 400:
+        try:
+            from src.api.routes.worker_fast_routing import (
+                is_fast_worker_feature_ready,
+                rescue_truncated_format,
+            )
+
+            if is_fast_worker_feature_ready("worker_fast_format_rescue"):
+                rescued = rescue_truncated_format(deps.primitives, prompt, raw_output)
+                if isinstance(rescued, str) and rescued.strip() and not rescued.lstrip().startswith("[ERROR"):
+                    return rescued, {"worker_fast_format_rescue": True}
+        except Exception:
+            log.debug("worker_fast format rescue failed open", exc_info=True)
 
     try:
         with thinking_controls_scope(enable_thinking=False):
@@ -1932,10 +1947,19 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
             _error_for_prompt = ""
         if _get_features().tool_output_compression:
             try:
-                from src.tool_output.compress import compress_tool_output as _compress
+                from src.tool_output.compress import (
+                    compress_tool_output as _compress,
+                    compress_tool_output_semantic as _compress_sem,
+                )
                 import time as _time
                 _t_compress = _time.perf_counter()
-                _output_for_prompt = _compress(state.last_output, state.last_code)
+                _prims = getattr(deps, "primitives", None)
+                if _prims is not None:
+                    _output_for_prompt = _compress_sem(
+                        state.last_output, state.last_code, primitives=_prims,
+                    ).text
+                else:
+                    _output_for_prompt = _compress(state.last_output, state.last_code)
                 _error_for_prompt = _compress(state.last_error, state.last_code)
                 _trajectory_note_compressor(state, _time.perf_counter() - _t_compress)
                 _out_orig = len(state.last_output)
@@ -2591,7 +2615,7 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         raw_llm_output, code, _turn_call_meta,
     ):
         _reasoning_retry_attempted = True
-        _tt = await _think_truncation_retry(deps, state, role, prompt, llm_kwargs)
+        _tt = await _think_truncation_retry(deps, state, role, prompt, llm_kwargs, raw_llm_output)
         if _tt is not None:
             raw_llm_output, _turn_call_meta = _tt
             code = raw_llm_output

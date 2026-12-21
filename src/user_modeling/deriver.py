@@ -108,7 +108,13 @@ def derive_preferences(
     if llm_call is not None:
         prompt = _DERIVE_PROMPT.format(transcript=transcript[:8000])
         try:
-            raw_output = llm_call(prompt, role="worker_general")
+            from types import SimpleNamespace
+
+            from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
+
+            raw_output = llm_call_with_fast_worker_fallback(
+                SimpleNamespace(llm_call=llm_call), prompt, fallback_role="worker_general"
+            )
         except Exception as exc:
             logger.warning("Deriver LLM call failed: %s", exc)
             return DeriverResult(facts_extracted=[], facts_added=0, facts_rejected=0)

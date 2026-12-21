@@ -1182,6 +1182,10 @@ def _build_worker_fast_command(port: int, model_path: str) -> list[str]:
         "-fa",
         "on",
         "--no-mmap",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
     ]
     device = os.environ.get("ORCHESTRATOR_WORKER_FAST_DEVICE", "").strip()
     if device:

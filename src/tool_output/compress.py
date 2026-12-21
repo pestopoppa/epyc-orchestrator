@@ -187,6 +187,41 @@ def compress_tool_output_with_metadata(text: str, command: str) -> CompressionRe
     )
 
 
+def compress_tool_output_semantic(
+    text: str,
+    command: str = "",
+    *,
+    primitives=None,
+    min_chars: int = 3000,
+    max_tokens: int = 320,
+) -> CompressionResult:
+    """Regex compression first; optional fast-worker semantic upgrade (fail-open)."""
+    res = compress_tool_output_with_metadata(text, command)
+    if primitives is None or len(res.text) < min_chars:
+        return res
+    try:
+        from src.api.routes.worker_fast_routing import (
+            is_fast_worker_feature_ready,
+            semantic_compress_tool_output,
+        )
+
+        if not is_fast_worker_feature_ready("worker_fast_tool_compress"):
+            return res
+        out = semantic_compress_tool_output(
+            primitives, res.text, command, min_chars=min_chars, max_tokens=max_tokens,
+        )
+        if not isinstance(out, str) or not out.strip() or len(out) >= len(res.text):
+            return res
+        return CompressionResult(
+            text=out,
+            strategy=f"{res.strategy}+semantic",
+            original_chars=res.original_chars,
+            compressed_chars=len(out),
+        )
+    except Exception:
+        return res
+
+
 def _content_hash(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8", errors="surrogatepass")).hexdigest()
 

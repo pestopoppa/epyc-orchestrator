@@ -556,7 +556,7 @@ launch_shape:
   fallback_slots:
     default: 2                 # generic llama-server role, no master row
     worker_pool: 1             # MTP fuses draft+target; -np 2 asserts on ik PR #1744
-    worker_pool_fast: 8        # Wave CL: LFM2.5-1.2B SSM-hybrid burst worker — 8 parallel slots
+    worker_pool_fast: 16        # Wave CL: LFM2.5-1.2B SSM-hybrid burst worker — 8 parallel slots
     vision: 1                  # was 2, and that literal is the phase-2 exhibit:
                                # it shadowed `server_mode.worker_vision.slots: 1`
                                # and launched a serial-admitted role with -np 2
@@ -583,7 +583,7 @@ launch_shape:
   # 1.5B burst pool with no server_mode entry; if it ever gets one, delete the
   # row here rather than reconciling the two.
   context_tokens:
-    worker_fast: 65536   # Wave CL: LFM2.5 -np 8 -c 65536
+    worker_fast: 131072  # Wave CM: LFM2.5 -np 16 -c 131072 (8K/slot)
     # The eval-batch lane's OWN context, declared for the same
     # reason its `-np 2` is declared in fallback_slots rather than inherited:
     # the lane borrows frontdoor's MODEL and runtime priors but not its serving

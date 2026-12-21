@@ -65,6 +65,8 @@ HOT_SWAP_FEATURES = {
     "try_cheap_first", "long_context", "web_search", "web_research",
     "cascading_tool_policy", "factual_risk",
     "worker_fast_routing", "tool_output_compression",  # Wave CL
+    "worker_fast_repl_batch", "worker_fast_escalation_brief",  # Wave CM
+    "worker_fast_format_rescue", "worker_fast_tool_compress",  # Wave CM
     "repl_child_lane",  # D-RI-CONTAIN-T2: contained REPL child lane (zero-restart opt-in)
     # Tier 3 promotions 2026-05-20: opt-in via StructuralLab's flag-mutation
     # pool. All three were previously default-off and required hand-rolled

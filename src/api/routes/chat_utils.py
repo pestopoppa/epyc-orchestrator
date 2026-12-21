@@ -479,9 +479,11 @@ def _formalize_output(
     """
     formalizer_prompt = build_formalizer_prompt(answer, prompt, format_spec)
     try:
-        result = primitives.llm_call(
-            formalizer_prompt,
-            role="worker_general",
+        from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
+
+        result = llm_call_with_fast_worker_fallback(
+            primitives, formalizer_prompt,
+            fallback_role="worker_general",
             n_tokens=2000,
             skip_suffix=True,
         )

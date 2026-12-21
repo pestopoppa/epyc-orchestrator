@@ -415,9 +415,21 @@ class _CombinedOpsMixin:
         # how this call already builds one shared schema over the whole
         # prompt list; a caller needing per-prompt schemas would need one
         # llm_batch call per schema, or llm_call per prompt).
-        raw_results = self.llm_primitives.llm_batch(
-            [neutralise_control_tokens(q) for q in query_prompts], role=role, persona=persona, json_schema=schema,
-        )
+        batch_prompts = [neutralise_control_tokens(q) for q in query_prompts]
+        helper = None
+        if role in ("worker", "worker_general", "worker_summarize"):
+            from src.api.routes import worker_fast_routing as routing
+
+            helper = getattr(routing, "llm_batch_with_fast_worker_fallback", None)
+        if helper is None:
+            raw_results = self.llm_primitives.llm_batch(
+                batch_prompts, role=role, persona=persona, json_schema=schema,
+            )
+        else:
+            raw_results = helper(
+                self.llm_primitives, batch_prompts, fallback_role=role,
+                feature_name="worker_fast_repl_batch", persona=persona, json_schema=schema,
+            )
         result_entries = []
         retry_count = 0
         validation_failures = 0
