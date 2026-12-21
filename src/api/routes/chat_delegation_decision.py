@@ -1096,8 +1096,18 @@ _TYPED_TAG_RE = re.compile(r"</?\s*(?:answer|delegate|think)\b", re.I)
 
 
 def phase_a_typed_decision_mode() -> str:
-    raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow").strip().lower()
-    return raw if raw in PHASE_A_TYPED_DECISION_MODES else "shadow"
+    raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "enforce").strip().lower()
+    return raw if raw in PHASE_A_TYPED_DECISION_MODES else "enforce"
+
+
+def _phase_a_typed_fast_role(architect_role: str) -> str | None:
+    """Cheap role for typed extraction (None = stay on the architect role)."""
+    from src.backends.repl_thinking_budget import DS41F_ROLES
+
+    raw = os.environ.get("ORCHESTRATOR_PHASE_A_TYPED_FAST_ROLE", "frontdoor").strip()
+    if raw.lower() in ("", "off", "none") or architect_role not in DS41F_ROLES:
+        return None
+    return raw if raw != architect_role else None
 
 
 def _phase_a_typed_schema() -> dict:
@@ -1210,16 +1220,27 @@ def emit_typed_phase_a_decision(
         f"Question:\n{question[:4000]}\n\n"
         f"Architect reasoning (tail):\n{reasoning}\n\nDecision JSON:"
     )
-    with thinking_off():
-        out = primitives.llm_call(
-            neutralise_control_tokens(prompt),  # CT-12.3c
-            role=architect_role,
-            skip_suffix=True,
-            n_tokens=_repair_max_tokens() if n_tokens is None else n_tokens,
-            json_schema=_phase_a_typed_schema(),
-            temperature=0.0,
-        )
-    return _coerce_typed_phase_a(out)
+    def _call(role: str):
+        with thinking_off():
+            return primitives.llm_call(
+                neutralise_control_tokens(prompt),  # CT-12.3c
+                role=role,
+                skip_suffix=True,
+                n_tokens=_PHASE_A_TYPED_N_TOKENS if n_tokens is None else n_tokens,
+                json_schema=_phase_a_typed_schema(),
+                temperature=0.0,
+            )
+
+    fast_role = _phase_a_typed_fast_role(architect_role)
+    urls = getattr(primitives, "server_urls", None)
+    if fast_role and isinstance(urls, dict) and fast_role in urls:
+        try:
+            result = _coerce_typed_phase_a(_call(fast_role))
+            if result is not None:
+                return result
+        except Exception as exc:  # fail-open to architect role
+            log.debug("typed fast-role %s failed: %s", fast_role, exc)
+    return _coerce_typed_phase_a(_call(architect_role))
 
 
 def render_typed_phase_a_decision(decision: dict) -> str | None:

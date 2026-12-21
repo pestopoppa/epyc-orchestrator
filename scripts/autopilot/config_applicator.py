@@ -229,6 +229,7 @@ ENV_PARAMS["delegation"] = {
 }
 
 # Wave AI-1 env-backed tuning surfaces.
+ENV_PARAMS.setdefault("repl", {})["coder_turn_token_cap"] = "ORCHESTRATOR_CODER_REPL_TURN_TOKEN_CAP"
 ENV_PARAMS.setdefault("pandora_voi", {})["cost_g"] = "ORCHESTRATOR_PANDORA_VOI_COST_G"
 ENV_PARAMS["pandora_voi"]["sigma_scale"] = "ORCHESTRATOR_PANDORA_VOI_SIGMA_SCALE"
 ENV_PARAMS.setdefault("corvus", {})["max_files"] = "ORCHESTRATOR_CORVUS_MAX_FILES"

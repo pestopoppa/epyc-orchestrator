@@ -46,6 +46,14 @@ def _frontdoor_repl_non_tool_token_cap() -> int:
     return max(64, _env_int("ORCHESTRATOR_FRONTDOOR_REPL_NON_TOOL_N_TOKENS", 768))
 
 
+def _coder_repl_turn_token_cap() -> int:
+    """Bounded per-turn token cap for coder_escalation in REPL graph mode."""
+    raw = _env_int("ORCHESTRATOR_CODER_REPL_TURN_TOKEN_CAP", 2560)
+    if raw <= 0:
+        return 0
+    return min(6144, max(512, raw))
+
+
 def _check_reasoning_length_alarm(
     raw_output: str, difficulty_band: str, completion_tokens: int
 ) -> bool:

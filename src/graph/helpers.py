@@ -61,6 +61,7 @@ from src.graph.budgets import (  # noqa: F401
     _budget_pressure_warnings,
     _check_budget_exceeded,
     _check_reasoning_length_alarm,
+    _coder_repl_turn_token_cap,
     _frontdoor_repl_non_tool_token_cap,
     _frontdoor_turn_token_cap,
     _repl_turn_token_cap,
@@ -2115,6 +2116,11 @@ async def _execute_turn(ctx: Ctx, role: Role | str) -> tuple[str, str | None, bo
         frontdoor_cap = _frontdoor_turn_token_cap()
         if frontdoor_cap > 0:
             llm_kwargs["n_tokens"] = frontdoor_cap
+
+    if str(role) == str(Role.CODER_ESCALATION) and "n_tokens" not in llm_kwargs:
+        coder_cap = _coder_repl_turn_token_cap()
+        if coder_cap > 0:
+            llm_kwargs["n_tokens"] = coder_cap
 
     # Compress prompt on escalation to reduce architect prefill time (WS3B)
     prompt = _maybe_compress_for_escalation(prompt, state)

@@ -13,7 +13,7 @@ from scripts.autopilot.species.numeric_swarm import SURFACES
         ("delegation.ds41f_concise_effort", 10, 35, "ORCHESTRATOR_DS41F_CONCISE_EFFORT"),
         ("delegation.ds41f_concise_budget_tokens", 768, 2560, "ORCHESTRATOR_DS41F_CONCISE_BUDGET_TOKENS"),
         ("delegation.ds41f_deep_effort", 20, 60, "ORCHESTRATOR_DS41F_DEEP_EFFORT"),
-        ("delegation.ds41f_deep_budget_tokens", 1536, 3584, "ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS"),
+        ("delegation.ds41f_deep_budget_tokens", 1024, 3584, "ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS"),
         ("delegation.ds41f_queue_concise_depth", 1, 5, "ORCHESTRATOR_DS41F_QUEUE_CONCISE_DEPTH"),
     ],
 )

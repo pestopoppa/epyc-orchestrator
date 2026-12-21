@@ -98,11 +98,11 @@ def _run(prim, tele=None):
 
 def test_mode_parsing(monkeypatch):
     monkeypatch.delenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", raising=False)
-    assert decision.phase_a_typed_decision_mode() == "shadow"
+    assert decision.phase_a_typed_decision_mode() == "enforce"
     monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "ENFORCE")
     assert decision.phase_a_typed_decision_mode() == "enforce"
     monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "bogus")
-    assert decision.phase_a_typed_decision_mode() == "shadow"
+    assert decision.phase_a_typed_decision_mode() == "enforce"
 
 
 def test_schema_reuses_repair_enums():
@@ -136,7 +136,7 @@ def test_reasoning_summary_tails_think():
 
 
 def test_shadow_clean_parse_adds_no_call(runtime, monkeypatch):
-    monkeypatch.delenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow")
     runtime.llm_call.return_value = "<think>ok</think>D|42"
     tele: dict = {}
     assert _run(runtime, tele)[0] == "D|42"
@@ -144,14 +144,14 @@ def test_shadow_clean_parse_adds_no_call(runtime, monkeypatch):
 
 
 def test_shadow_recoverable_miss_keeps_nudge(runtime, monkeypatch):
-    monkeypatch.delenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow")
     runtime.llm_call.side_effect = ["D|", "D|7"]
     assert _run(runtime)[0] == "D|7"
     assert runtime.llm_call.call_count == 2
 
 
 def test_shadow_terminal_miss_uses_typed(runtime, monkeypatch):
-    monkeypatch.delenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow")
     runtime.llm_call.side_effect = ["D|", "<think>so it is 12", _typed(answer="12")]
     tele: dict = {}
     response, _turns, _tools, reason = _run(runtime, tele)
@@ -172,7 +172,7 @@ def test_shadow_terminal_miss_uses_typed(runtime, monkeypatch):
 
 
 def test_shadow_terminal_miss_invalid_typed_fails_open(runtime, monkeypatch):
-    monkeypatch.delenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_PHASE_A_TYPED_DECISION_MODE", "shadow")
     runtime.llm_call.side_effect = ["D|", "D|", "garbage"]
     response, *_rest, reason, _detail = _run(runtime)
     assert response is None and reason == "unparseable_output"

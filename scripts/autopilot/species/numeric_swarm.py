@@ -32,11 +32,12 @@ class ParamSpec:
 # ── Parameter surfaces ───────────────────────────────────────────
 
 SURFACES: dict[str, list[ParamSpec]] = {
+    "repl.coder_turn_token_cap": [ParamSpec("repl.coder_turn_token_cap", 1024, 4096, "int")],  # Default 2560
     "thinking.frontdoor_hard_budget": [ParamSpec("thinking.frontdoor_hard_budget", 256, 1536, "int")],  # Default 768
     "delegation.ds41f_concise_effort": [ParamSpec("delegation.ds41f_concise_effort", 10, 35, "int")],  # Default 20
-    "delegation.ds41f_concise_budget_tokens": [ParamSpec("delegation.ds41f_concise_budget_tokens", 768, 2560, "int")],  # Default 1536
+    "delegation.ds41f_concise_budget_tokens": [ParamSpec("delegation.ds41f_concise_budget_tokens", 768, 2560, "int")],  # Default 1024
     "delegation.ds41f_deep_effort": [ParamSpec("delegation.ds41f_deep_effort", 20, 60, "int")],  # Default 30
-    "delegation.ds41f_deep_budget_tokens": [ParamSpec("delegation.ds41f_deep_budget_tokens", 1536, 3584, "int")],  # Default 2560
+    "delegation.ds41f_deep_budget_tokens": [ParamSpec("delegation.ds41f_deep_budget_tokens", 1024, 3584, "int")],  # Default 1792
     "delegation.ds41f_queue_concise_depth": [ParamSpec("delegation.ds41f_queue_concise_depth", 1, 5, "int")],  # Default 2
     "delegation.synthesis_queue_offload_depth": [ParamSpec("delegation.synthesis_queue_offload_depth", 1, 6, "int")],  # Default 2
     "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.12
