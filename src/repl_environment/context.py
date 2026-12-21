@@ -634,11 +634,17 @@ class _ContextMixin:
 
         answer = self._unwrap_tool_result(answer)
         if isinstance(answer, dict) and isinstance(answer.get("output"), str):
-            # Clean status-bearing machine envelopes before str() escapes newlines.
+            # Clean status-bearing machine envelopes before serializing.
             output = strip_tool_output_envelope(answer["output"])
             if output != answer["output"]:
                 answer = {**answer, "output": output}
-        text = str(answer)
+        if isinstance(answer, (dict, list)):
+            try:
+                text = json.dumps(answer, ensure_ascii=False)
+            except (TypeError, ValueError):
+                text = str(answer)
+        else:
+            text = str(answer)
         if text.startswith('"') and text.endswith('"'):
             try:
                 decoded = json.loads(text)
