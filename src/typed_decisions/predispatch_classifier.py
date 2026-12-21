@@ -799,11 +799,11 @@ def _dm_lora_enabled() -> bool:
 
 def _dm_lora_temperature() -> float:
     try:
-        t = float(os.environ.get("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.60"))
+        t = float(os.environ.get("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.12"))
     except ValueError:
-        t = 2.60
+        t = 2.12
     if not math.isfinite(t):
-        t = 2.60
+        t = 2.12
     return min(10.0, max(0.5, t))
 
 

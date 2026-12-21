@@ -3283,7 +3283,38 @@ def _strict_baseline_quality(baseline: Any, tier: int) -> float | None:
         return baseline.quality_for_tier(tier)
 
 
-def _multitier_required_baselines_ready(state: Mapping[str, Any]) -> tuple[bool, str]:
+def _multitier_baseline_instrument_drift(
+    state: Mapping[str, Any], ledger: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    if ledger is None:
+        try:
+            from eval_tower import _read_instrument_ledger
+
+            ledger = _read_instrument_ledger()
+        except Exception:
+            ledger = {}
+    if not isinstance(ledger, Mapping):
+        ledger = {}
+    drifts = []
+    for tier in REQUIRED_VALIDATION_TIERS:
+        baseline = _multitier_baseline_for(state, tier)
+        if baseline is None:
+            continue
+        core_id = str(baseline.get("core_id") or "").strip()
+        bundle_sha = str(baseline.get("dataset_content_sha256") or "").strip()
+        entry = ledger.get(core_id)
+        if core_id and bundle_sha and isinstance(entry, Mapping):
+            live_sha = str(entry.get("dataset_content_sha256") or "").strip()
+            if live_sha and live_sha != bundle_sha:
+                drifts.append(
+                    {"tier": int(tier), "core_id": core_id, "bundle_sha": bundle_sha, "live_sha": live_sha}
+                )
+    return drifts
+
+
+def _multitier_required_baselines_ready(
+    state: Mapping[str, Any], *, ledger: Mapping[str, Any] | None = None
+) -> tuple[bool, str]:
     missing = [
         tier for tier in REQUIRED_VALIDATION_TIERS if _multitier_baseline_for(state, tier) is None
     ]
@@ -3291,6 +3322,18 @@ def _multitier_required_baselines_ready(state: Mapping[str, Any]) -> tuple[bool,
         return False, "missing matched incumbent baseline(s): " + ", ".join(
             f"T{tier}" for tier in missing
         )
+    drifts = _multitier_baseline_instrument_drift(state, ledger=ledger)
+    action = "run scripts/autopilot/ratify_multitier_from_journal.py"
+    if drifts:
+        if isinstance(state, dict):
+            state["multitier_instrument_drift_alarm"] = {"drifts": drifts, "action": action}
+        details = ", ".join(
+            f"T{d['tier']} {d['core_id']} {d['bundle_sha'][:12]} vs {d['live_sha'][:12]}"
+            for d in drifts
+        )
+        return False, f"instrument drift: {details}; {action}"
+    if isinstance(state, dict):
+        state.pop("multitier_instrument_drift_alarm", None)
     return True, "ready"
 
 
@@ -11177,6 +11220,8 @@ def _run_loop_inner(
     if multitier_enabled:
         policy_state = state.get("multitier_promotion_policy")
         ready, reason = _multitier_required_baselines_ready(state)
+        if not ready and "instrument drift" in reason:
+            log.error("Multi-tier promotion blocked: %s", reason)
         if (
             not isinstance(policy_state, dict)
             or policy_state.get("enabled") is not True

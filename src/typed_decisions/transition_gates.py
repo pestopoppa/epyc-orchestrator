@@ -91,7 +91,7 @@ def post_specialist_max_busy() -> int:
 
 
 def dm_lora_temperature() -> float:
-    return _float_env("ORCHESTRATOR_DM_LORA_TEMPERATURE", 2.60, 0.5, 10.0)
+    return _float_env("ORCHESTRATOR_DM_LORA_TEMPERATURE", 2.12, 0.5, 10.0)
 
 
 @dataclass

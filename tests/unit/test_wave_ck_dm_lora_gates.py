@@ -58,7 +58,8 @@ def test_env_helpers(monkeypatch):
     assert gate._dm_lora_enabled() is False
     monkeypatch.setenv("ORCHESTRATOR_DM_LORA_ENABLED", "On")
     assert gate._dm_lora_enabled() is True
-    assert gate._dm_lora_temperature() == 2.60
+    assert gate._dm_lora_temperature() == 2.12
+    assert tg.dm_lora_temperature() == 2.12
     monkeypatch.setenv("ORCHESTRATOR_DM_LORA_TEMPERATURE", "99")
     assert gate._dm_lora_temperature() == 10.0
     monkeypatch.setenv("ORCHESTRATOR_DM_LORA_TEMPERATURE", "0.1")
@@ -98,7 +99,7 @@ def test_classifier_header_only_knowline(monkeypatch, enabled):
     if enabled == "1":
         assert first["header"] is False
         assert cat["dm_lora_enabled"] is True
-        assert cat["dm_lora_temperature"] == 2.60
+        assert cat["dm_lora_temperature"] == 2.12
         assert math.isclose(sum(cat["thinking_tier_probs_cal"].values()), 1.0)
         assert cat["thinking_tier_probs_cal"]["none"] < 0.9
     else:

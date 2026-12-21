@@ -39,7 +39,7 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "delegation.ds41f_deep_budget_tokens": [ParamSpec("delegation.ds41f_deep_budget_tokens", 1536, 3584, "int")],  # Default 2560
     "delegation.ds41f_queue_concise_depth": [ParamSpec("delegation.ds41f_queue_concise_depth", 1, 5, "int")],  # Default 2
     "delegation.synthesis_queue_offload_depth": [ParamSpec("delegation.synthesis_queue_offload_depth", 1, 6, "int")],  # Default 2
-    "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.60
+    "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.12
     "dm.post_frontdoor_threshold": [ParamSpec("dm.post_frontdoor_threshold", 0.4, 0.85, "float")],  # Default 0.62
     "dm.post_specialist_threshold": [ParamSpec("dm.post_specialist_threshold", 0.45, 0.9, "float")],  # Default 0.78
     "dm.post_specialist_max_busy": [ParamSpec("dm.post_specialist_max_busy", 1, 4, "int")],  # Default 3
