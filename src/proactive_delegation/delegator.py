@@ -803,6 +803,9 @@ class ProactiveDelegator:
         inputs = step.get("inputs", [])
         outputs = step.get("outputs", [])
 
+        full_prompt = str(task_ir.get("full_prompt") or "")
+        context_preview = str(task_ir.get("context_preview") or "")
+
         prompt_parts = [
             f"# Task: {action}",
             "",
@@ -810,6 +813,22 @@ class ProactiveDelegator:
             objective,
             "",
         ]
+        if full_prompt and len(full_prompt) > len(objective):
+            prompt_parts.extend(
+                [
+                    "## Full Request",
+                    full_prompt[:24000],
+                    "",
+                ]
+            )
+        if context_preview and context_preview not in full_prompt:
+            prompt_parts.extend(
+                [
+                    "## Context",
+                    context_preview[:24000],
+                    "",
+                ]
+            )
 
         if inputs:
             prompt_parts.extend(

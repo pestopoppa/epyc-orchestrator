@@ -636,3 +636,26 @@ class TestArchitectReviewServiceHelpers:
         parsed = service._parse_review_response(response)
 
         assert parsed["d"] == "approve"
+
+
+def test_build_specialist_prompt_preserves_full_prompt_and_context():
+    """Regression: truncated TaskIR objective must not drop embedded diffs or context."""
+    from src.proactive_delegation.delegator import ProactiveDelegator
+
+    delegator = ProactiveDelegator.__new__(ProactiveDelegator)
+    diff_payload = "Review this patch:\n```diff\n--- a/src/foo.py\n+++ b/src/foo.py\n-x = 1\n+x = 2\n```"
+    task_ir = {
+        "objective": diff_payload[:20],
+        "full_prompt": diff_payload,
+        "context_preview": "extra_file_context_token_xyz",
+    }
+    prompt = delegator._build_specialist_prompt(task_ir, {"action": "Review patch for regressions"})
+    assert "--- a/src/foo.py" in prompt
+    assert "extra_file_context_token_xyz" in prompt
+
+    # Short/legacy TaskIR without full_prompt remains unchanged
+    legacy = delegator._build_specialist_prompt(
+        {"objective": "short obj"}, {"action": "Do step"}
+    )
+    assert "## Full Request" not in legacy
+    assert "## Context" not in legacy

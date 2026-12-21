@@ -447,6 +447,10 @@ async def _execute_proactive(
         "plan": {"steps": steps},
         "context_preview": request.context or "",
     })
+    # Preserve untruncated prompt/context for specialist subtasks so diffs/files are never dropped.
+    task_ir["full_prompt"] = request.prompt
+    if request.context:
+        task_ir["context_preview"] = request.context
 
     from src.proactive_delegation import ProactiveDelegator
 
