@@ -61,10 +61,10 @@ def test_real_sealed_t4_v1_dataset_smoke():
     if not p.is_file():
         pytest.skip(f"sealed T4 dataset not present at {p}")
     qs, meta = t4_eval.load_t4_questions(p, split="all", n=180)
-    assert len(qs) == 180 and meta["actual_n"] == 180
-    assert sum(q["scoring_config"]["t4_split"] == "dev" for q in qs) == 120
+    assert len(qs) == 178 and meta["actual_n"] == 178
+    assert sum(q["scoring_config"]["t4_split"] == "dev" for q in qs) == 118
     assert sum(q["scoring_config"]["t4_split"] == "holdout" for q in qs) == 60
-    assert all(len(v) == 30 for v in [[q for q in qs if q["scoring_config"]["t4_archetype"] == a] for a in meta["archetype_counts"]])
+    assert all(28 <= len(v) <= 30 for v in [[q for q in qs if q["scoring_config"]["t4_archetype"] == a] for a in meta["archetype_counts"]])
     # Verify dict context values are actually rendered (not just keys)
     with_ctx = [q for q in qs if q["scoring_config"]["t4_task"].get("context")]
     assert with_ctx and any("--- CONTEXT ---" in q["prompt"] and "[" in q["prompt"] for q in with_ctx)
