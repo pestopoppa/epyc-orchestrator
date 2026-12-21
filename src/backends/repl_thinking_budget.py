@@ -513,20 +513,38 @@ def current_thinking_controls() -> dict[str, Any]:
     return dict(_THINKING_CONTROLS.get() or {})
 
 
-def non_ds41f_reasoning_effort(value: Any) -> str:
-    """Coerce any effort to a value the non-DS41F template accepts: low/medium/xhigh."""
+QWEN4_EFFORT_ROLES = frozenset({
+    "frontdoor",
+    "ingest_long_context",
+    "worker",
+    "worker_general",
+    "worker_summarize",
+    "worker_explore",
+    "worker_math",
+    "toolrunner",
+})
+
+
+def non_ds41f_reasoning_effort(value: Any, *, role: str | None = None) -> str:
+    """Coerce any effort to a template-valid value (:8083 low/medium/xhigh; :8070 Qwen4 low/high/xhigh)."""
+    qwen4 = str(role or "") in QWEN4_EFFORT_ROLES
+    mid = "high" if qwen4 else "medium"
     if isinstance(value, bool) or value is None:
         return "low"
     text = str(value).strip().lower()
-    if text in ("low", "medium", "xhigh"):
+    if text in ("low", "xhigh"):
         return text
-    if text in ("high", "max"):
+    if text == "medium":
+        return mid
+    if text == "high":
+        return "high" if qwen4 else "xhigh"
+    if text == "max":
         return "xhigh"
     try:
         num = float(text)
     except ValueError:
         return "low"
-    return "low" if num <= 33 else "medium" if num <= 66 else "xhigh"
+    return "low" if num <= 33 else mid if num <= 66 else "xhigh"
 
 
 def ds41f_reasoning_effort(value: Any) -> str | int:
@@ -561,9 +579,9 @@ def apply_thinking_controls(payload: dict[str, Any], role: str | None) -> None:
             payload["reasoning_effort"] = ds41f_reasoning_effort(payload["reasoning_effort"])
     else:
         if "reasoning_effort" in ctk:
-            ctk["reasoning_effort"] = non_ds41f_reasoning_effort(ctk["reasoning_effort"])
+            ctk["reasoning_effort"] = non_ds41f_reasoning_effort(ctk["reasoning_effort"], role=role)
         if "reasoning_effort" in payload:
-            payload["reasoning_effort"] = non_ds41f_reasoning_effort(payload["reasoning_effort"])
+            payload["reasoning_effort"] = non_ds41f_reasoning_effort(payload["reasoning_effort"], role=role)
     if ctk or "chat_template_kwargs" in payload:
         payload["chat_template_kwargs"] = ctk
 
