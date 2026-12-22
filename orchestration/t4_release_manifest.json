@@ -1,0 +1,14 @@
+{
+  "files": {
+    "t4_v1.1.jsonl": {
+      "bytes": 5001384,
+      "sha256": "c49a56ca81b60007b3ff0b4ed1d54681bae4d39bbd07d1905718a6553d46e0ac"
+    },
+    "t4_v1.2.jsonl": {
+      "bytes": 4831785,
+      "sha256": "9166aa3abf7d10d2fc6049cf9b2958d3b0035b148bff8f3af65706a9024fd3f6"
+    }
+  },
+  "manifest_sha256": "b3e5856556ad185ca5e38f04569f0f61ed0987ee195eab55b4672e56f6879fb5",
+  "release": "t4.live_work.v1"
+}

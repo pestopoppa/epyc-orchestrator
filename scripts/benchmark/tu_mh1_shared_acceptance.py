@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -1459,8 +1459,15 @@ def verify_attempt(
     *,
     other_task_unique_files: set[str],
     command_timeout_s: float = 30.0,
+    turn_invariants: Sequence[Sequence[tuple[str, Callable[[Path], bool]]]] | None = None,
+    mutant_gate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically verify answer, file edits, shell=False commands, and isolation."""
+    """Deterministically verify answer, file edits, shell=False commands, and isolation.
+
+    Optional (backward compatible) soundness gates: ``turn_invariants`` is one list of named
+    independent workspace predicates per turn (receipts retained per turn); ``mutant_gate`` is a
+    ``mutant_non_vacuity_gate`` result that must be ``killed`` for the verifier to be non-vacuous.
+    """
     foreign_files = sorted(set(diff.added) & other_task_unique_files)
     isolation_ok = (not diff.symlink_escapes) and (not foreign_files)
     delegation_ok = len(execution.delegation_events) == 0
@@ -1511,6 +1518,20 @@ def verify_attempt(
         workspace, task.verification_commands, timeout_s=command_timeout_s
     )
 
+    invariant_receipts: list[dict[str, Any]] = []
+    receipts_ok = True
+    for turn_idx, turn in enumerate(turn_invariants or ()):
+        for inv_name, inv_fn in turn:
+            try:
+                inv_pass = bool(inv_fn(workspace))
+                inv_err = None
+            except Exception as exc:  # an erroring invariant never counts as a pass
+                inv_pass, inv_err = False, repr(exc)
+            receipts_ok = receipts_ok and inv_pass
+            invariant_receipts.append(
+                {"turn": turn_idx, "invariant": inv_name, "passed": inv_pass, "error": inv_err}
+            )
+
     if not isolation_ok:
         disposition = "FAIL_ISOLATION"
     elif not delegation_ok:
@@ -1525,10 +1546,21 @@ def verify_attempt(
         disposition = "FAIL_FILE_MODIFICATION"
     elif not commands_ok:
         disposition = "FAIL_COMMAND_CHECK"
+    elif turn_invariants is not None and not receipts_ok:
+        disposition = "FAIL_INVARIANT"
+    elif mutant_gate is not None and mutant_gate.get("verdict") != "killed":
+        disposition = "FAIL_VACUOUS_VERIFIER"
     else:
         disposition = "PASS"
 
+    extra: dict[str, Any] = {}
+    if turn_invariants is not None:
+        extra["invariant_receipts"] = invariant_receipts
+    if mutant_gate is not None:
+        extra["mutant_gate"] = dict(mutant_gate)
+
     return {
+        **extra,
         "passed": disposition == "PASS",
         "disposition": disposition,
         "checks": {
