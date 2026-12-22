@@ -428,7 +428,7 @@ def _stack_prior_role_tiers(
 _DEGRADED_PROCESS_TIERS: dict[str, str] = {
     "architect_general": "tier_1",
     "thinking_exploration": "tier_1",
-    "architect_critic": "tier_2",
+    "architect_critic": "tier_1",
     "coder_general": "tier_2",
     "frontdoor": "tier_2",
     "worker_vision": "tier_3",
@@ -481,6 +481,10 @@ def _degraded_role_tier(role_name: str) -> str | None:
     ``architect_critic`` tier_1 -> tier_2 (now the 27.05 GB MI210 27B :8083). The
     coder_escalation / ingest_long_context aliases resolve through the registry to
     their host (architect_critic) and stay tier_2.
+
+    2026-12-22: ``architect_critic`` tier_2 -> tier_1 — its :8083 host (also
+    serving the coder_escalation / ingest_long_context aliases) was promoted to a
+    tier_1 model (Q38FN); live stack priors score it tier_1.
 
     2026-09-26: the hand table still held worker_general, worker_math and
     toolrunner at tier_3 after the operator-signed 2026-09-22 cutover

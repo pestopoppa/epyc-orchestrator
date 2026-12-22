@@ -515,7 +515,13 @@ class TestDelegationTokenCaps:
             )
 
         kwargs = primitives.llm_call.call_args.kwargs
-        assert kwargs.get("n_tokens") == 224
+        from src.api.routes.chat_delegation_config import _delegation_specialist_turn_token_cap
+
+        # Default (non-code, non-math, non-summary) turn cap comes from config (1024).
+        assert kwargs.get("n_tokens") == _delegation_specialist_turn_token_cap(
+            "repl", "q", "b", "coder_escalation"
+        )
+        assert kwargs.get("n_tokens") == 1024
 
     def test_forced_synthesis_has_token_cap(self):
         from src.api.routes.chat_delegation import _architect_delegated_answer
@@ -541,10 +547,15 @@ class TestDelegationTokenCaps:
             force_response_on_cap=True,
         )
         assert answer
-        assert primitives.llm_call.call_args_list[-1].kwargs.get("n_tokens") == 3072
+        # Forced synthesis is capped at the compute-task minimum / DS41F-aware budget
+        # (production default: 2048 for this non-thinking architect), never unbounded.
+        assert primitives.llm_call.call_args_list[-1].kwargs.get("n_tokens") == 2048
 
-    def test_timeout_break_skips_forced_synthesis_call(self):
+    def test_timeout_break_skips_forced_synthesis_call(self, monkeypatch):
         from src.api.routes.chat_delegation import _architect_delegated_answer
+
+        # Skipping synthesis on timeout is opt-in (default "0") in production.
+        monkeypatch.setenv("ORCHESTRATOR_DELEGATION_SKIP_SYNTHESIS_ON_TIMEOUT", "1")
 
         primitives = MagicMock()
         primitives._backends = {"test": True}
@@ -814,7 +825,7 @@ class RateLimiter:
         assert "[REPORT_HANDLE id=" not in answer
 
     def test_approved_non_rescued_long_report_returns_full_report(self, monkeypatch, tmp_path):
-        """C5/DCP-13: D|Approved hands the user the full report, not handle+summary text."""
+        """D|Approved is rejected (unverified_approval) and forces synthesis; the full report stays recorded."""
         from src.api.routes.chat_delegation import _architect_delegated_answer
 
         monkeypatch.setenv("ORCHESTRATOR_DELEGATION_REPORT_DIR", str(tmp_path))
@@ -858,7 +869,13 @@ class RateLimiter:
                 force_response_on_cap=True,
             )
 
-        assert answer == full_report
+        # An approval placeholder is no longer a verified answer: the loop breaks
+        # with unverified_approval and forces an architect synthesis instead.
+        assert stats.get("break_reason") == "unverified_approval"
+        assert answer == "compact summary"
+        assert answer.lower() != "approved"
+        # Last llm_call is the forced architect synthesis (earlier one summarises the report).
+        assert primitives.llm_call.call_args_list[-1].kwargs.get("skip_suffix") is True
         assert "[REPORT_HANDLE" not in answer
         assert stats["specialist_output"] == full_report
         assert stats["report_handles"]
@@ -980,7 +997,9 @@ class RateLimiter:
                 force_response_on_cap=True,
             )
 
-        assert answer == full_report
+        # D|Approved -> unverified_approval -> forced synthesis answer (not the report).
+        assert stats.get("break_reason") == "unverified_approval"
+        assert answer == "summary"
         assert stats["delegation_cache_misses"] == 1
         assert stats.get("delegation_cache_hits", 0) == 0
         assert stats["specialist_output"] == full_report
@@ -1093,8 +1112,10 @@ class TestArchitectPromptBuilders:
             loop_num=1,
             max_loops=3,
         )
-        assert "I|brief" in prompt
-        assert "1" in prompt and "3" in prompt
+        # Re-delegation now uses the native <delegate> XML form (Wave AY).
+        assert '<delegate to="coder_escalation">' in prompt
+        assert "I|brief" not in prompt
+        assert "loop 1/3" in prompt
 
     def test_synthesis_prompt_does_not_advertise_fetch_report(self):
         """C4/DCP-13: the synthesis decision breaks on turn 0, so fetch_report is unreachable."""

@@ -244,8 +244,9 @@ class TestRoleAdjustment:
         for role in _live_roles_by_tier().get("tier_1", []):
             assert _degraded_role_tier(role) == "tier_1", role
 
-    def test_coder_is_tier_2(self):
-        assert _role_adjustment("coder_escalation") == pytest.approx(0.824178)
+    def test_coder_is_tier_1(self):
+        # :8083 host promoted to a tier_1 model (Q38FN), 2026-12-22.
+        assert _role_adjustment("coder_escalation") == pytest.approx(0.727978)
 
     def test_worker_is_tier_3(self):
         """The weakest live tier gets no risk discount (factor exactly 1.0).
@@ -331,10 +332,10 @@ roles:
             for role in roles:
                 assert _role_adjustment(role, config) == expected, (role, tier)
 
-        # coder_escalation stayed tier_2 across the cutover — explicit coverage
+        # coder_escalation rides the tier_1 :8083 host — explicit coverage
         # that the override, not the default table, produced the value.
-        assert _role_adjustment("coder_escalation", config) == 0.7
-        assert _role_adjustment("coder_escalation") != 0.7
+        assert _role_adjustment("coder_escalation", config) == 0.5
+        assert _role_adjustment("coder_escalation") != 0.5
 
 
 # ---------------------------------------------------------------------------
