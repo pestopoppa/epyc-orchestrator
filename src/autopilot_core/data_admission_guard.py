@@ -20,7 +20,18 @@ _NESTED_KEYS = ("metadata", "dataset_metadata", "provenance")
 _POOL_KEYS = ("pool", "config", "subset", "source_pool", "dataset_pool")
 _TRUE = {"true", "1", "yes"}
 _FALSE = {"false", "0", "no"}
-_SPDX_INVALID = {"unknown", "none", "n/a", "unspecified"}
+# Fail-closed SPDX allowlist (lowercase). Anything else (NOASSERTION, NONE,
+# LicenseRef-*, WITH-exceptions, unknown ids) is rejected.
+SPDX_ALLOWLIST = frozenset(
+    {"apache-2.0", "mit", "bsd-3-clause", "bsd-2-clause", "isc", "cc0-1.0", "cc-by-4.0"}
+)
+_EVIDENCE_KEYS = ("license_evidence", "license_metadata")
+EVIDENCE_EXACT = "exact-release"
+EVIDENCE_HEAD = "upstream-head"
+_SCOPE_ALIASES = {
+    "exact-release": EVIDENCE_EXACT, "exact_release": EVIDENCE_EXACT,
+    "upstream-head": EVIDENCE_HEAD, "upstream_head": EVIDENCE_HEAD, "head": EVIDENCE_HEAD,
+}
 _PROVENANCE_KEYS = (
     "pool",
     "source_pool",
@@ -60,6 +71,51 @@ def _norm(value: Any) -> str:
     return str(value).strip().lower() if value is not None else ""
 
 
+def spdx_allowlisted(expr: Any) -> bool:
+    """True only if every term of the (possibly compound) SPDX expression is allowlisted."""
+    text = _norm(expr)
+    if not text:
+        return False
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    if depth != 0:
+        return False
+    tokens = text.replace("(", " ").replace(")", " ").split()
+    if not tokens or len(tokens) % 2 == 0 or "with" in tokens:
+        return False
+    return all(
+        tokens[i] in SPDX_ALLOWLIST for i in range(0, len(tokens), 2)
+    ) and all(tokens[i] in ("and", "or") for i in range(1, len(tokens), 2))
+
+
+def _check_evidence(scope: Mapping[str, Any], add: Any, required: bool) -> bool:
+    """Validate artifact-bound release-scoped license evidence. Returns True if valid."""
+    ev = next((scope[k] for k in _EVIDENCE_KEYS if isinstance(scope.get(k), Mapping)), None)
+    if ev is None:
+        return not required
+    kind = _SCOPE_ALIASES.get(_norm(ev.get("evidenceScope", ev.get("evidence_scope"))))
+    if kind is None:
+        add("license_evidence_scope_invalid")
+        return False
+    if kind == EVIDENCE_HEAD:
+        add("license_evidence_upstream_head_review_required")
+        return False
+    if not (_norm(ev.get("release")) and _norm(ev.get("artifact_digest", ev.get("artifactDigest")))):
+        add("license_evidence_not_artifact_bound")
+        return False
+    lic = ev.get("license_spdx", ev.get("license"))
+    if lic is not None and not spdx_allowlisted(lic):
+        add("license_evidence_not_allowlisted")
+        return False
+    return True
+
+
 def _row_id(row: Mapping[str, Any]) -> str | None:
     for scope in _scopes(row):
         for key in ("id", "row_id", "task_id", "qid", "trial_id"):
@@ -70,7 +126,7 @@ def _row_id(row: Mapping[str, Any]) -> str | None:
 
 
 def check_training_row_admission(
-    row: Mapping[str, Any], *, require_spdx: bool = True
+    row: Mapping[str, Any], *, require_spdx: bool = True, require_release_evidence: bool = False
 ) -> DataAdmissionVerdict:
     reasons: list[str] = []
     scopes = _scopes(row)
@@ -80,6 +136,8 @@ def check_training_row_admission(
             reasons.append(reason)
 
     spdx_ok = False
+    spdx_bad = False
+    evidence_ok = False
     for scope in scopes:
         for key in _POOL_KEYS:
             if _norm(scope.get(key)) in BLOCKED_POOLS:
@@ -90,11 +148,23 @@ def check_training_row_admission(
             add("quarantine_only")
         if _norm(scope.get("training_admissible")) in _FALSE:
             add("training_admissible_false")
-        spdx = _norm(scope.get("source_license_spdx"))
-        if spdx and spdx not in _SPDX_INVALID:
-            spdx_ok = True
-    if require_spdx and not spdx_ok:
+        raw = scope.get("source_license_spdx")
+        if _norm(raw):
+            if spdx_allowlisted(raw):
+                spdx_ok = True
+            else:
+                spdx_bad = True
+        if _check_evidence(scope, add, require_release_evidence):
+            if any(isinstance(scope.get(k), Mapping) for k in _EVIDENCE_KEYS):
+                evidence_ok = True
+    if require_release_evidence and not evidence_ok and not any(
+        r.startswith("license_evidence") for r in reasons
+    ):
+        add("license_evidence_missing")
+    if require_spdx and (spdx_bad or not spdx_ok):
         add("missing_source_license_spdx")
+        if spdx_bad:
+            add("license_not_allowlisted")
     return DataAdmissionVerdict(admitted=not reasons, reasons=tuple(reasons), row_id=_row_id(row))
 
 
@@ -110,12 +180,15 @@ def has_external_dataset_provenance(row: Mapping[str, Any]) -> bool:
 
 
 def filter_admissible_training_rows(
-    rows: Iterable[Mapping[str, Any]], *, require_spdx: bool = True
+    rows: Iterable[Mapping[str, Any]], *, require_spdx: bool = True,
+    require_release_evidence: bool = False,
 ) -> tuple[list[dict[str, Any]], list[DataAdmissionVerdict]]:
     admitted: list[dict[str, Any]] = []
     rejected: list[DataAdmissionVerdict] = []
     for row in rows:
-        verdict = check_training_row_admission(row, require_spdx=require_spdx)
+        verdict = check_training_row_admission(
+            row, require_spdx=require_spdx, require_release_evidence=require_release_evidence
+        )
         if verdict.admitted:
             admitted.append(dict(row))
         else:
