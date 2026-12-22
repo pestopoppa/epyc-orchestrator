@@ -111,6 +111,28 @@ _FORCED_ANSWER_NUDGE = (
 )
 
 
+_ATURN_CRITIC_WRAP_TRAILER = (
+    "The Python computation above already succeeded. Do NOT write another Python code "
+    "block and do NOT re-derive from scratch. Immediately output the final verified "
+    "answer wrapped in <answer>...</answer> (or <delegate to=\"...\">...</delegate> "
+    "only if a required step is genuinely missing)."
+)
+
+
+def _is_valid_aturn_critic_decision(raw: str) -> bool:
+    """True if offloaded critic output contains a usable decision form."""
+    if not isinstance(raw, str):
+        return False
+    text = _strip_think(raw).strip()
+    if not text or text.startswith("[ERROR"):
+        return False
+    if re.search(r"<answer>\s*\S.*?</answer>", text, re.S | re.I):
+        return True
+    if re.search(r"<delegate\b[^>]*>\s*\S.*?</delegate>", text, re.S | re.I):
+        return True
+    return bool(re.search(r"^\s*(?:D\|\S|I\|[^\n]+)", text, re.M))
+
+
 def _min_synthesis_remaining_s(architect_role: str) -> float:
     """Wave AW-3: minimum remaining deadline needed to start an architect synthesis turn."""
     raw = os.environ.get("ORCHESTRATOR_DELEGATION_MIN_SYNTHESIS_REMAINING_S")
@@ -458,6 +480,10 @@ def _run_architect_decision(
                     if role in DS41F_ROLES
                     else 1024
                 )
+                if role == "architect_critic" and role != architect_role:
+                    _fl = max(1024, _env_int("ORCHESTRATOR_ATURN_CRITIC_MAX_TOKENS", 1536))
+                elif role == "architect_critic":
+                    _fl = _env_int("ORCHESTRATOR_ARCHITECT_CRITIC_MIN_TOKENS", 2560)
             _nt = max(
                 _fl,
                 _architect_decision_token_budget(role)
@@ -471,6 +497,27 @@ def _run_architect_decision(
                 thinking_tier=thinking_tier,
                 queue_depth=_qd,
             )
+            if (
+                role == "architect_critic"
+                and role != architect_role
+                and role not in DS41F_ROLES
+            ):
+                _nt = _fl
+                _tc = {
+                    **_tc,
+                    "enable_thinking": True,
+                    "reasoning_budget_tokens": _env_int(
+                        "ORCHESTRATOR_ATURN_CRITIC_THINK_BUDGET", 384
+                    ),
+                }
+            elif role == "architect_critic" and role not in DS41F_ROLES:
+                _tc = {
+                    **_tc,
+                    "enable_thinking": True,
+                    "reasoning_budget_tokens": _env_int(
+                        "ORCHESTRATOR_ARCHITECT_CRITIC_THINK_BUDGET", 1024
+                    ),
+                }
             return _qd, _nt, _tc
 
         q_depth, n_tok, _think_controls = _controls_for(call_role)
@@ -544,9 +591,13 @@ def _run_architect_decision(
                 _sys_kw = {"system_prompt": system_prompt} if system_prompt is not None else {}
                 raw = None
                 if call_role != architect_role:
+                    _decision_trailer = "Now make your decision (D|answer or I|brief:...|to:role):"
+                    offload_prompt = (
+                        full_prompt.rpartition(_decision_trailer)[0] or full_prompt + "\n\n"
+                    ) + _ATURN_CRITIC_WRAP_TRAILER
                     try:
                         raw = primitives.llm_call(
-                            full_prompt,
+                            offload_prompt,
                             role=call_role,
                             skip_suffix=True,
                             n_tokens=n_tok,
@@ -555,10 +606,14 @@ def _run_architect_decision(
                     except (InferenceError, ConnectionError, TimeoutError, OSError) as _oe:
                         log.warning("aturn critic offload failed (%s); falling back", _oe)
                         raw = None
-                    if not isinstance(raw, str) or not raw.strip() or raw.lstrip().startswith(
-                        "[ERROR"
-                    ):
-                        log.warning("aturn critic offload empty/error; retrying on %s", architect_role)
+                    if not isinstance(raw, str) or not _is_valid_aturn_critic_decision(raw):
+                        log.warning(
+                            "aturn critic offload returned non-decision/truncated output; "
+                            "retrying on %s",
+                            architect_role,
+                        )
+                        if isinstance(telemetry, dict):
+                            telemetry["aturn_critic_offload_fallback"] = True
                         call_role = architect_role
                         q_depth, n_tok, _think_controls = _controls_for(architect_role)
                         ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
