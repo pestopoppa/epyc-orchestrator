@@ -21,7 +21,7 @@ def default_dataset_path() -> Path:
     return Path(
         os.environ.get(
             "ORCHESTRATOR_T4_DATASET",
-            "/mnt/raid0/llm/data/eval/t4_live_work_v1/t4_v1.1.jsonl",
+            "/mnt/raid0/llm/data/eval/t4_live_work_v1/t4_v1.2.jsonl",
         )
     )
 
