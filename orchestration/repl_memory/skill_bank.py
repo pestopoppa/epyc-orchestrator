@@ -69,6 +69,15 @@ def skill_embedding_text(
 
 
 SKILL_TYPES = ("general", "routing", "escalation", "failure_lesson", "tool_use", "decomposition")
+# SWM-lite: "executable" is accepted only when ORCHESTRATOR_SWM_LITE_EXECUTABLE_SKILLS=1.
+_EXECUTABLE_TYPE = "executable"
+
+
+def allowed_skill_types() -> tuple:
+    """SKILL_TYPES, plus 'executable' when the SWM-lite flag is on (default OFF)."""
+    from .swm_lite import executable_skills_enabled
+
+    return SKILL_TYPES + (_EXECUTABLE_TYPE,) if executable_skills_enabled() else SKILL_TYPES
 
 # Limits
 MAX_SKILLS = 500
@@ -144,9 +153,9 @@ class Skill:
         return self.reward_sum / self.reward_count if self.reward_count > 0 else None
 
     def __post_init__(self):
-        if self.skill_type not in SKILL_TYPES:
+        if self.skill_type not in allowed_skill_types():
             raise ValueError(
-                f"Invalid skill_type '{self.skill_type}', must be one of {SKILL_TYPES}"
+                f"Invalid skill_type '{self.skill_type}', must be one of {allowed_skill_types()}"
             )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -357,9 +366,11 @@ class SkillBank:
         ).fetchone()[0]
         pattern = r"CHECK\s*\(\s*skill_type\s+IN\s*\([^)]*\)\s*\)"
         match = re.search(pattern, schema, re.IGNORECASE)
-        if not match or all(f"'{kind}'" in match.group() for kind in SKILL_TYPES):
+        if not match or all(
+            f"'{kind}'" in match.group() for kind in allowed_skill_types()
+        ):
             return
-        types = ", ".join(f"'{kind}'" for kind in SKILL_TYPES)
+        types = ", ".join(f"'{kind}'" for kind in allowed_skill_types())
         schema = schema[:match.start()] + f"CHECK(skill_type IN ({types}))" + schema[match.end():]
         schema = re.sub(r"^(CREATE\s+TABLE\s+)(?:IF\s+NOT\s+EXISTS\s+)?(?:\"skills\"|skills)",
                         r"\1skills_type_migration", schema, count=1, flags=re.IGNORECASE)
@@ -465,6 +476,15 @@ class SkillBank:
 
             logger.debug("Stored skill %s: %s", skill.id, skill.title)
             return skill.id
+
+    def run_executable_hook(self, skill_id: str, hook: str, *args: Any) -> Any:
+        """Run pre()/post() of an executable skill in the restricted sandbox (flag-gated)."""
+        from .swm_lite import SandboxError, run_skill_hook
+
+        skill = self.get_by_id(skill_id)
+        if skill is None or skill.skill_type != _EXECUTABLE_TYPE:
+            raise SandboxError(f"{skill_id} is not an executable skill")
+        return run_skill_hook(skill.principle, hook, *args)
 
     def get_by_id(self, skill_id: str) -> Optional[Skill]:
         """Get a skill by ID."""

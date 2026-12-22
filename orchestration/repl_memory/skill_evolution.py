@@ -17,9 +17,10 @@ Based on: SkillRL (Xia et al., arXiv:2602.08234, Feb 2026)
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .skill_bank import Skill, SkillBank
 
@@ -71,6 +72,107 @@ class EvolutionReport:
         }
 
 
+COMPRESSIVE_ENV = "ORCHESTRATOR_SWM_LITE_COMPRESSIVE_EVOLUTION"
+CONFIRM_THRESHOLD = 2
+
+
+def compressive_enabled() -> bool:
+    return os.environ.get(COMPRESSIVE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass
+class RuleEntry:
+    """One consolidated rule with supersession lineage."""
+
+    key: str
+    text: str
+    effective_from: int
+    superseded_by: Optional[str] = None
+    entry_id: str = ""
+
+
+class CompressiveRuleStore:
+    """Byte-budgeted per-key consolidation (replaces append-only prose).
+
+    ``update(key, text, step)`` supersedes the live entry for ``key`` (links
+    ``superseded_by``; new entry ``effective_from=step``) instead of appending.
+    Superseded entries are dropped oldest-first when the byte budget is exceeded
+    (live entries are compacted last). Episodes tagged against a superseded rule
+    are flagged via ``flag_fn`` after ``CONFIRM_THRESHOLD`` confirming observations.
+    """
+
+    def __init__(
+        self,
+        byte_budget: int = 4096,
+        flag_fn: Optional[Callable[[str, str], None]] = None,
+        confirm_threshold: int = CONFIRM_THRESHOLD,
+    ):
+        self.byte_budget = byte_budget
+        self.flag_fn = flag_fn
+        self.confirm_threshold = confirm_threshold
+        self.entries: List[RuleEntry] = []
+        self._seq = 0
+        self._pending: Dict[str, int] = {}  # old entry_id -> confirming observations
+        self._episodes: Dict[str, List[str]] = {}  # entry_id -> episode ids
+        self.flagged: List[tuple] = []  # (episode_id, superseded_entry_id)
+
+    def live(self, key: str) -> Optional[RuleEntry]:
+        for e in reversed(self.entries):
+            if e.key == key and e.superseded_by is None:
+                return e
+        return None
+
+    def tag_episode(self, entry_id: str, episode_id: str) -> None:
+        self._episodes.setdefault(entry_id, []).append(episode_id)
+
+    def update(self, key: str, text: str, step: int) -> RuleEntry:
+        """Record an observed rule; a changed text supersedes the live entry."""
+        cur = self.live(key)
+        if cur is not None and cur.text == text:
+            return cur
+        self._seq += 1
+        new = RuleEntry(key, text, step, None, f"r{self._seq}")
+        if cur is not None:
+            cur.superseded_by = new.entry_id
+            self._pending[cur.entry_id] = 1  # the change itself is observation #1
+        self.entries.append(new)
+        self._compact()
+        return new
+
+    def confirm(self, superseded_id: str) -> bool:
+        """Add a confirming observation; flags tagged episodes at the threshold."""
+        if superseded_id not in self._pending:
+            return False
+        self._pending[superseded_id] += 1
+        if self._pending[superseded_id] != self.confirm_threshold:
+            return False
+        for ep in self._episodes.get(superseded_id, []):
+            self.flagged.append((ep, superseded_id))
+            if self.flag_fn:
+                self.flag_fn(ep, superseded_id)
+        return True
+
+    def size_bytes(self) -> int:
+        return sum(len(e.text.encode("utf-8")) for e in self.entries)
+
+    def _compact(self) -> None:
+        while self.size_bytes() > self.byte_budget:
+            victim = next((e for e in self.entries if e.superseded_by is not None), None)
+            if victim is None:
+                # only live entries left: truncate the oldest
+                oldest = self.entries[0]
+                over = self.size_bytes() - self.byte_budget
+                raw = oldest.text.encode("utf-8")
+                keep = max(0, len(raw) - over)
+                oldest.text = raw[:keep].decode("utf-8", "ignore")
+                if keep == 0 and len(self.entries) > 1:
+                    self.entries.pop(0)
+                if keep == 0 and len(self.entries) == 1:
+                    break
+                continue
+            self.entries.remove(victim)
+
+
 class EvolutionMonitor:
     """
     Monitors and evolves skill effectiveness over time.
@@ -98,6 +200,27 @@ class EvolutionMonitor:
     ):
         self.skill_bank = skill_bank
         self.config = config or EvolutionConfig()
+        self.rule_store: Optional[CompressiveRuleStore] = None
+
+    def consolidate(
+        self,
+        observations: Iterable[tuple],
+        byte_budget: int = 4096,
+        flag_fn: Optional[Callable[[str, str], None]] = None,
+        force: bool = False,
+    ) -> Optional[CompressiveRuleStore]:
+        """Compressive consolidation of (key, text, step) observations.
+
+        Default OFF (flag ORCHESTRATOR_SWM_LITE_COMPRESSIVE_EVOLUTION or force=True);
+        returns None when disabled so callers keep the legacy path.
+        """
+        if not (force or compressive_enabled()):
+            return None
+        if self.rule_store is None:
+            self.rule_store = CompressiveRuleStore(byte_budget, flag_fn)
+        for key, text, step in observations:
+            self.rule_store.update(key, text, step)
+        return self.rule_store
 
     def run_evolution_cycle(
         self,
@@ -208,7 +331,6 @@ class EvolutionMonitor:
 
     def get_evolution_summary(self) -> Dict[str, Any]:
         """Get current skill population health metrics."""
-        stats = self.skill_bank.get_stats()
         skills = self.skill_bank.get_skills(deprecated=False, limit=500)
 
         if not skills:

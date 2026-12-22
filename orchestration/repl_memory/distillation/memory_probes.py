@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -51,6 +50,49 @@ def source_composition(labels: Iterable[str | None]) -> dict:
     c = Counter(classify_source(x) for x in labels)
     n = sum(c.values())
     return {"n": n, "counts": dict(c), "interactive_label_available": False}
+
+
+def split_copyable_vs_induced(items: list[dict], episodes: list[str]) -> dict:
+    """Copyable: answer string appears verbatim in a prior episode; induced: must be inferred.
+
+    items: dicts with ``id`` and ``answer``. Report-only.
+    """
+    hay = "\n".join(episodes).lower()
+    copyable, induced = [], []
+    for it in items:
+        a = str(it.get("answer", "")).strip().lower()
+        (copyable if a and a in hay else induced).append(it["id"])
+    return {"copyable": copyable, "induced": induced, "n_copyable": len(copyable), "n_induced": len(induced)}
+
+
+def counterfactual_heldout_split(
+    items: list[dict], holdout_frac: float = 0.3, seed: int = 0
+) -> dict:
+    """Deterministic held-out split; each item needs ``id`` and ``counterfactual`` (bool).
+
+    Held-out is stratified so counterfactual items appear on both sides when possible.
+    """
+    import random
+
+    rng = random.Random(seed)
+    out: dict = {"train": [], "heldout": []}
+    for flag in (True, False):
+        group = sorted((i for i in items if bool(i.get("counterfactual")) == flag), key=lambda i: str(i["id"]))
+        rng.shuffle(group)
+        k = int(round(len(group) * holdout_frac))
+        out["heldout"] += [i["id"] for i in group[:k]]
+        out["train"] += [i["id"] for i in group[k:]]
+    return out
+
+
+def counterfactual_probe_scores(results: dict[str, float], split: dict) -> dict:
+    """Mean score on held-out vs train ids; ``gap`` = train - heldout (memorisation signal)."""
+    def _m(ids):
+        v = [results[i] for i in ids if i in results]
+        return sum(v) / len(v) if v else None
+
+    tr, ho = _m(split["train"]), _m(split["heldout"])
+    return {"train": tr, "heldout": ho, "gap": None if tr is None or ho is None else tr - ho}
 
 
 def _ro(path: Path) -> sqlite3.Connection:
