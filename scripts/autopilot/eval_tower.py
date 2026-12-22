@@ -181,6 +181,8 @@ def _import_t4_eval():
         import t4_eval as _mod
 
         return _mod
+
+
 PROMOTION_EVAL_MIN_N = 200
 PROMOTION_EVAL_MAX_N = 500
 PROMOTION_EVAL_DEFAULT_N = 500
@@ -1884,6 +1886,8 @@ def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
         item["partial"] = True
     if r.degraded:
         item["degraded"] = True
+    if r.transient_infra_retried:
+        item["transient_infra_retried"] = True
     if r.exogenous_recovered:
         item["exogenous_recovered"] = True
     if r.exogenous_unrecovered:
@@ -3539,6 +3543,7 @@ class QuestionResult:
     #   (e.g. a watchdog or manual llama-server invocation). Surfaced for
     #   audit but does not by itself flag the trial as corrupted.
     # retry_count: 0 (clean / real failure) or 1 (one resilient retry).
+    transient_infra_retried: bool = False
     exogenous_recovered: bool = False
     exogenous_unrecovered: bool = False
     external_restart: bool = False
@@ -3635,9 +3640,8 @@ def _merge_question_sidecar_statuses(
     if any(p.get("completed_n") is None for p in parts):
         merged["completed_n"] = None
     missing_chunk_status = len(parts) < len(statuses)
-    merged["archive_complete"] = (
-        not missing_chunk_status
-        and all(bool(p.get("archive_complete")) for p in parts)
+    merged["archive_complete"] = not missing_chunk_status and all(
+        bool(p.get("archive_complete")) for p in parts
     )
     if missing_chunk_status:
         merged["archive_status"] = "incomplete"
@@ -3715,6 +3719,114 @@ class _GenOutcome:
     scoring_config: dict[str, Any] = field(default_factory=dict)
     eval_partition: str = "core"
     retrieval_compaction: dict[str, Any] = field(default_factory=dict)
+
+
+def _transient_infra_max_retries() -> int:
+    try:
+        return max(0, int(os.environ.get("AUTOPILOT_TRANSIENT_INFRA_MAX_RETRIES", "1")))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _transient_infra_max_batch_retries(n_questions: int) -> int:
+    if n_questions <= 0 or _transient_infra_max_retries() == 0:
+        return 0
+    try:
+        frac = float(os.environ.get("AUTOPILOT_TRANSIENT_INFRA_MAX_BATCH_FRACTION", "0.10"))
+        return max(3, int(n_questions * frac))
+    except (ValueError, OverflowError):
+        return max(3, int(n_questions * 0.10))
+
+
+def _transient_infra_retry_reason(outcome: _GenOutcome | QuestionResult) -> str | None:
+    result = outcome.final_result if isinstance(outcome, _GenOutcome) else outcome
+    resp = outcome.resp if isinstance(outcome, _GenOutcome) else {}
+    resp = resp if isinstance(resp, dict) else {}
+    meta = resp.get("_meta") or {}
+    meta = meta if isinstance(meta, dict) else {}
+    if any(
+        (
+            getattr(result, "exogenous_recovered", False),
+            getattr(result, "exogenous_unrecovered", False),
+            meta.get("exogenous_recovered"),
+            meta.get("exogenous_unrecovered"),
+            resp.get("exogenous_recovered"),
+            resp.get("exogenous_unrecovered"),
+        )
+    ):
+        return None
+    error = getattr(result, "error", None) if result is not None else outcome.error
+    disposition = getattr(result, "disposition", "")
+    infra_reason = getattr(result, "infra_reason", "")
+    tokens = getattr(result, "tokens_generated", 0) if result is not None else outcome.tokens
+    failure = resp.get("failure_reason") or resp.get("failure_provenance")
+    if not error and disposition != DISPOSITION_INFRA_FAILED and not infra_reason and not failure:
+        return None
+    if tokens > 0 and disposition != DISPOSITION_INFRA_FAILED and not infra_reason and not failure:
+        return None
+    text = " ".join(
+        str(x).lower()
+        for x in (
+            error,
+            infra_reason,
+            getattr(result, "failure_provenance", None),
+            resp.get("failure_reason"),
+            resp.get("failure_provenance"),
+            resp.get("status_code"),
+        )
+        if x is not None
+    )
+    if any(
+        x in text
+        for x in (
+            "candidate_crash",
+            "forced_role_fallback",
+            "eval_orphan_contamination",
+            "eval_no_progress_timeout",
+            "eval_backend_drain_unproven",
+            "client_transport_timeout",
+            "read_timeout",
+            "readtimeout",
+        )
+    ):
+        return None
+    try:
+        status_code = int(resp.get("status_code")) if resp.get("status_code") is not None else None
+    except (TypeError, ValueError):
+        status_code = None
+    if status_code in {400, 401, 403, 404, 422} or re.search(
+        r"\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:_code)?\s*[=:]\s*)(?:400|401|403|404|422)\b",
+        text,
+    ):
+        return None
+    if "admission_queue_timeout" in text:
+        return "admission_queue_timeout"
+    if ("deadlineexhausted" in text and re.search(r"phase\s*=\s*a\b", text)) or any(
+        x in text for x in ("inference lock timeout", "region lock timeout", "lock_timeout")
+    ):
+        return "phase_a_deadline"
+    if status_code in {502, 503, 504}:
+        return f"http_{status_code}"
+    for code in ("502", "503", "504"):
+        if re.search(
+            rf"\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:_code)?\s*[=:]\s*){code}\b",
+            text,
+        ):
+            return f"http_{code}"
+    for phrase, tag in (
+        ("bad gateway", "http_502"),
+        ("service unavailable", "http_503"),
+        ("gateway timeout", "http_504"),
+        ("connect_timeout", "connect_error"),
+        ("connecttimeout", "connect_error"),
+        ("connecterror", "connect_error"),
+        ("connect_error", "connect_error"),
+        ("connection reset", "connect_error"),
+        ("remoteprotocolerror", "connect_error"),
+    ):
+        if phrase in text:
+            return tag
+    return None
 
 
 # EV-6 / EV-6b: Cross-family verification constraint.
@@ -5725,9 +5837,7 @@ class EvalTower:
                 if scoring_method == "t4_oracle":
                     try:
                         t4_eval = _import_t4_eval()
-                        _t4res = t4_eval.score_t4_answer(
-                            scoring_config["t4_task"], answer
-                        )
+                        _t4res = t4_eval.score_t4_answer(scoring_config["t4_task"], answer)
                         verdict, scoring_error = bool(_t4res["passed"]), None
                     except Exception as _t4exc:  # noqa: BLE001
                         verdict = None
@@ -6060,6 +6170,40 @@ class EvalTower:
             result.infra_reason = EVAL_ORPHAN_CONTAMINATION
             results[idx] = result
 
+        max_retries = _transient_infra_max_retries()
+        max_batch_retries = _transient_infra_max_batch_retries(n)
+        transient_retries_by_idx: dict[int, int] = {}
+        prior_elapsed_by_idx: dict[int, float] = {}
+        transient_retries_total = 0
+
+        def account_retries(idx: int, result: QuestionResult) -> None:
+            retries = transient_retries_by_idx.get(idx, 0)
+            if retries:
+                result.retry_count += retries
+                result.transient_infra_retried = True
+                result.elapsed_s += prior_elapsed_by_idx.get(idx, 0.0)
+
+        def schedule_retry(idx: int, outcome: _GenOutcome | QuestionResult, elapsed: float) -> bool:
+            nonlocal transient_retries_total
+            reason = _transient_infra_retry_reason(outcome)
+            used = transient_retries_by_idx.get(idx, 0)
+            if not reason or used >= max_retries or transient_retries_total >= max_batch_retries:
+                return False
+            transient_retries_by_idx[idx] = used + 1
+            transient_retries_total += 1
+            prior_elapsed_by_idx[idx] = prior_elapsed_by_idx.get(idx, 0.0) + elapsed
+            log.info(
+                "%s transient_infra_retry qid=%s reason=%s attempt=%d/%d batch_retries=%d/%d",
+                label,
+                dispatch_questions[idx].get("id", idx),
+                reason,
+                used + 1,
+                max_retries,
+                transient_retries_total,
+                max_batch_retries,
+            )
+            return True
+
         if workers <= 1:
             ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"eval-{label}-serial")
             serial_backend_drain_reports: list[dict[str, Any]] = []
@@ -6071,7 +6215,18 @@ class EvalTower:
                 )
                 no_progress_timeout_s = _eval_no_progress_timeout_s(batch_request_timeout_s)
                 drain_timeout_s = _eval_orphan_drain_timeout_s(batch_request_timeout_s)
-                for i, q in enumerate(dispatch_questions):
+                serial_pending = deque(range(n))
+                serial_deferred: set[int] = set()
+                serial_done = 0
+                while serial_pending:
+                    i = serial_pending.popleft()
+                    q = dispatch_questions[i]
+                    if (
+                        i in serial_deferred
+                        and wall_budget_s > 0
+                        and time.time() - batch_start >= wall_budget_s
+                    ):
+                        continue
                     fut = ex.submit(self._eval_question, q, client)
                     completed, not_done = wait(
                         {fut},
@@ -6108,8 +6263,12 @@ class EvalTower:
                             if still_running:
                                 mark_abandoned(i, results[i], drain_timeout_s=drain_timeout_s)
                         results[i].eval_concurrency = workers
+                        serial_deferred.discard(i)
+                        account_retries(i, results[i])
                         append_question_result(i, results[i])
                         for j in range(i + 1, n):
+                            if results[j] is not None:
+                                continue
                             results[j] = self._failed_question_result(
                                 questions[j],
                                 elapsed_s=time.time() - batch_start,
@@ -6157,11 +6316,27 @@ class EvalTower:
                                 results[i].infra_reason or EVAL_BACKEND_DRAIN_UNPROVEN
                             )
                     results[i].eval_concurrency = workers
+                    if (
+                        (
+                            not serial_backend_drain_reports
+                            or serial_backend_drain_reports[-1].get("success")
+                        )
+                        and (wall_budget_s <= 0 or time.time() - batch_start < wall_budget_s)
+                        and schedule_retry(i, results[i], results[i].elapsed_s)
+                    ):
+                        serial_deferred.add(i)
+                        serial_pending.append(i)
+                        continue
+                    serial_deferred.discard(i)
+                    account_retries(i, results[i])
                     append_question_result(i, results[i])
+                    serial_done += 1
                     if serial_backend_drain_reports and not serial_backend_drain_reports[-1].get(
                         "success"
                     ):
                         for j in range(i + 1, n):
+                            if results[j] is not None:
+                                continue
                             results[j] = self._failed_question_result(
                                 questions[j],
                                 elapsed_s=time.time() - batch_start,
@@ -6174,20 +6349,20 @@ class EvalTower:
                     correct_so_far = sum(1 for r in results if r and r.correct)
                     self._emit_progress(
                         label=label,
-                        completed_questions=i + 1,
+                        completed_questions=serial_done,
                         total_questions=n,
                         correct_questions=correct_so_far,
                         concurrency=workers,
                     )
-                    if log_every and (i + 1) % log_every == 0:
+                    if log_every and serial_done % log_every == 0:
                         log.info(
                             "%s progress: %d/%d (%.0f%% correct)",
                             label,
-                            i + 1,
+                            serial_done,
                             n,
-                            100 * correct_so_far / (i + 1),
+                            100 * correct_so_far / serial_done,
                         )
-                    if wall_budget_s > 0 and elapsed >= wall_budget_s and (i + 1) < n:
+                    if wall_budget_s > 0 and elapsed >= wall_budget_s and serial_done < n:
                         log.error(
                             "%s serial eval exceeded wall budget %.1fs after %d/%d "
                             "question(s); failing remaining question(s) closed",
@@ -6197,6 +6372,8 @@ class EvalTower:
                             n,
                         )
                         for j in range(i + 1, n):
+                            if results[j] is not None:
+                                continue
                             results[j] = self._failed_question_result(
                                 questions[j],
                                 elapsed_s=time.time() - batch_start,
@@ -6208,6 +6385,12 @@ class EvalTower:
                             results[j].eval_concurrency = workers
                             append_question_result(j, results[j])
                         break
+                for idx in serial_deferred:
+                    if results[idx] is not None:
+                        transient_retries_by_idx[idx] -= 1
+                        prior_elapsed_by_idx[idx] -= results[idx].elapsed_s
+                        account_retries(idx, results[idx])
+                        append_question_result(idx, results[idx])
                 batch_wall_s = time.time() - batch_start
                 out = [r for r in results if r is not None]
                 for r in out:
@@ -6363,6 +6546,7 @@ class EvalTower:
         ) -> None:
             nonlocal done
             result.eval_concurrency = workers
+            account_retries(idx, result)
             results[idx] = result
             append_question_result(
                 idx, result, generated_at_s=generated_at_s, scored_at_s=time.time()
@@ -6512,6 +6696,14 @@ class EvalTower:
                                 ),
                                 generated_at_s=gen_ended,
                             )
+                            continue
+                        attempt_elapsed = (
+                            outcome.final_result.elapsed_s
+                            if outcome.final_result is not None
+                            else outcome.elapsed
+                        )
+                        if schedule_retry(idx, outcome, attempt_elapsed):
+                            pending_gen.append((idx, dispatch_questions[idx]))
                             continue
                         failure_provenance = (
                             outcome.resp.get("failure_provenance")
@@ -7293,6 +7485,16 @@ class EvalTower:
                 "partition_counts": partition_counts,
                 "partition_total_counts": partition_total_counts,
                 "partition_suite_quality": partition_suite_quality,
+                "transient_infra_retried_n": sum(
+                    1 for r in results if getattr(r, "transient_infra_retried", False)
+                ),
+                "transient_infra_recovered_n": sum(
+                    1
+                    for r in results
+                    if getattr(r, "transient_infra_retried", False)
+                    and _disposition_of(r) != DISPOSITION_INFRA_FAILED
+                    and not r.error
+                ),
                 "errors": sum(1 for r in results if r.error),
                 "eval_contaminated_by_abandoned_requests": eval_contaminated,
                 "eval_orphan_contamination_count": orphan_contamination_count,
@@ -8492,9 +8694,7 @@ class EvalTower:
             )
         questions = _annotate_partition(questions, "core")
         with httpx.Client(timeout=self.timeout) as client:
-            results = self._eval_batch(
-                questions, client, log_every=30, label=f"T4:{split}"
-            )
+            results = self._eval_batch(questions, client, log_every=30, label=f"T4:{split}")
         result = self._aggregate(results, tier=4)
         summary = t4_eval.summarize_t4_results(results, questions)
         result.details["t4_policy"] = {
@@ -9163,10 +9363,13 @@ class EvalTower:
         if roles is None:
             return {"used": False, "reason": "untargeted_action"}
         plan = plan_selective_replay(
-            questions, baseline_rows, roles,
+            questions,
+            baseline_rows,
+            roles,
             baseline_fingerprint=baseline_fingerprint,
             candidate_fingerprint=candidate_fingerprint,
-            canary_n=canary_n, seed=seed,
+            canary_n=canary_n,
+            seed=seed,
         )
         if not plan["eligible"]:
             return {"used": False, "reason": plan["reason"], "plan": plan}
@@ -9177,9 +9380,14 @@ class EvalTower:
         if merged["canary_ok"]:
             return {"used": True, "canary_ok": True, "rows": merged["merged"], "plan": plan}
         extra = list(run_subset(list(merged["rerun_qids"])))
-        return {"used": True, "canary_ok": False, "fell_back_to_full": True,
-                "rows": replayed + extra, "plan": plan,
-                "diverged_qids": merged["diverged_qids"]}
+        return {
+            "used": True,
+            "canary_ok": False,
+            "fell_back_to_full": True,
+            "rows": replayed + extra,
+            "plan": plan,
+            "diverged_qids": merged["diverged_qids"],
+        }
 
     # ── trace capture ──────────────────────────────────────────
 
