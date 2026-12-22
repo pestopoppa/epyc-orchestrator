@@ -624,6 +624,11 @@ def pandora_route(f: dict[str, float], inspect, meta: dict) -> str:
 _LONG_DOC_CODE_DEF_RE = re.compile(
     r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|#include\s*[<\"])"
 )
+_CODE_WRITING_OR_FIXING_RE = re.compile(
+    r"\b(?:implement|write\s+a\s+(?:script|function|class|program|algorithm)|"
+    r"fix\s+(?:only\s+)?the\s+bug|debug\s+the\s+following|provide\s+the\s+corrected\s+code)\b",
+    re.IGNORECASE,
+)
 
 
 def _should_keep_long_doc_on_frontdoor(
@@ -734,6 +739,40 @@ def _promote_frontdoor_specialist_route(
 
         if is_closed_book_niche_factual(prompt, context):
             return "architect_general", "decision_model_pre_routing:closed_book_factual"
+    return None
+
+
+def _refine_architect_pre_route(
+    prompt: str, context: str, gate_meta: dict, live_roles: set[str] | frozenset[str]
+) -> tuple[str, str] | None:
+    """Send eligible architect requests to the GPU specialist and tag factual recall."""
+    from src.classifiers.factual_risk import is_closed_book_niche_factual
+
+    text = f"{prompt}\n{context}"
+    if _PROOF_RE.search(text):
+        return None
+    gpu_first = (
+        "coder_escalation" in live_roles
+        and os.environ.get("ORCHESTRATOR_ARCHITECT_GPU_FIRST", "1") != "0"
+    )
+    if gpu_first:
+        floor = _full_request_semantic_floor(prompt, context, live_roles)
+        if floor and floor[0] == "coder_escalation":
+            return floor
+        if (
+            "```" in text
+            or _LONG_DOC_CODE_DEF_RE.search(text)
+            or _CODE_WRITING_OR_FIXING_RE.search(text)
+        ):
+            return "coder_escalation", "decision_model_pre_routing:architect_to_coder_gpu_first"
+
+    if is_closed_book_niche_factual(prompt, context):
+        return "architect_general", "decision_model_pre_routing:closed_book_factual"
+    if gpu_first:
+        catalogues = (gate_meta.get("decision_model_gate") or {}).get("catalogues") or []
+        last_cat = catalogues[-1] if catalogues else {}
+        if last_cat.get("route_tier") == "uncertain" or last_cat.get("abstention") == "unknown":
+            return "coder_escalation", "decision_model_pre_routing:uncertain_gpu_first"
     return None
 
 
@@ -871,7 +910,7 @@ def select_initial_route(
         if gate_meta["decision_model_used"]:
             target_role = gate_meta["decision_model_gate"]["role"]
             routing_strategy = "decision_model_pre_routing"
-            if target_role in ("frontdoor", "coder_escalation"):
+            if target_role in ("frontdoor", "coder_escalation", "architect_general"):
                 try:
                     from src.registry.stack_priors import live_stack_role_ids
 
@@ -890,6 +929,12 @@ def select_initial_route(
                 )
                 if promotion:
                     target_role, routing_strategy = promotion
+            elif target_role == "architect_general":
+                refinement = _refine_architect_pre_route(
+                    request.prompt, request.context or "", gate_meta, live_roles
+                )
+                if refinement:
+                    target_role, routing_strategy = refinement
             return (
                 [target_role],
                 routing_strategy,

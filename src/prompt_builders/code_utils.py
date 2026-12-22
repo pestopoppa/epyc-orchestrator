@@ -230,6 +230,34 @@ def _render_call_code(calls: list[tuple[str, dict] | _RejectedToolCall]) -> str:
     return "\n".join(lines)
 
 
+_TOOL_CALL_META_KEYS = (
+    "name",
+    "tool_name",
+    "type",
+    "id",
+    "call_id",
+    "arguments",
+    "parameters",
+)
+
+_BARE_TOOL_JSON_RE = re.compile(
+    r'^\s*[\[{]\s*\{?\s*"(?:tool_name"\s*:|name"\s*:\s*"[^"]*"\s*,\s*"(?:arguments|parameters)"\s*:)'
+)
+_TAGGED_TOOL_CALL_LINE_RE = re.compile(r"(?:^|\n)\s*<tool_call>\s*[\[{]")
+
+
+def is_raw_tool_call_leak(text: str) -> bool:
+    """True when text contains raw tool-call markup (XML or bare JSON)."""
+    if not isinstance(text, str) or not text.strip() or text.startswith("[ERROR"):
+        return False
+    stripped = text.lstrip()
+    if stripped.startswith("<tool_call>") or _TAGGED_TOOL_CALL_LINE_RE.search(stripped):
+        return True
+    if stripped.startswith("<function=") and "<parameter=" in stripped:
+        return True
+    return bool(_BARE_TOOL_JSON_RE.match(stripped))
+
+
 def _deduplicate_tool_calls(
     items: list[dict],
 ) -> list[tuple[str, dict] | _RejectedToolCall]:
@@ -248,10 +276,15 @@ def _deduplicate_tool_calls(
         func = item.get("function") or item
         if not isinstance(func, dict):
             continue
-        name = func.get("name")
+        name = func.get("name") or func.get("tool_name")
         if not isinstance(name, str) or not name:
             continue
-        raw_args = func.get("arguments", {})
+        if "arguments" in func:
+            raw_args = func.get("arguments", {})
+        elif func.get("parameters") is not None:
+            raw_args = func.get("parameters")
+        else:
+            raw_args = {k: v for k, v in func.items() if k not in _TOOL_CALL_META_KEYS}
         if isinstance(raw_args, str):
             if not raw_args.strip():
                 args = {}  # an empty arguments string is a no-argument call

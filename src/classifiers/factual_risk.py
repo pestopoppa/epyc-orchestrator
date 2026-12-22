@@ -30,15 +30,63 @@ from typing import Any
 from src.roles import Role
 
 
+_SHORT_FACTUAL_QUESTION_RE = re.compile(
+    r"^(?:who\s+(?:played|portrayed|directed|wrote|authored|composed|discovered|"
+    r"invented|founded|won|received)\s+\S|"
+    r"in\s+which\s+(?:country|city|state|province|region|continent)\s+(?:is|are|was|were)\s+\S|"
+    r"(?:on|in)\s+(?:which|what)\s+(?:month(?:\s+and\s+year)?|date|season|episode|chapter|"
+    r"issue|volume|album|film|movie|book|novel)\b|"
+    r"during\s+which\s+(?:years?|decade|century|era|period|term|reign)\b|"
+    r"what\s+(?:was|is)\s+the\s+(?:full|middle|birth|maiden|original|official)\s+name\s+of\s+\S|"
+    r"(?:what|which)\s+(?:is|was)\s+the\s+(?:(?:first|second|third|fourth|fifth|sixth|seventh|"
+    r"eighth|ninth|tenth|\d+(?:st|nd|rd|th)|final|last|opening|closing)\s+)?"
+    r"(?:track|song|single|episode|chapter|album|capital|currency|motto|anthem)\s+(?:on|of|in|by)\s+\S|"
+    r"which\s+(?:river|team|country|city|person|actor|author|artist|university)\s+"
+    r"(?:flows|runs|won|hosted|played|wrote|directed|published|founded|received)\s+\S|"
+    r"when\s+(?:did|was|were)\s+.+\b(?:born|died|open|opened|founded|fall|signed|released)\b)",
+    re.IGNORECASE,
+)
+
+
 def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
     """Identify short, unaided requests for particularly specific facts."""
-    if len((context or "").strip()) >= 200 or len(prompt) > 1000 or "```" in prompt:
+    context = (context or "").strip()
+    if len(context) >= 200 or len(prompt) > 1000 or "```" in prompt or "```" in context:
+        return False
+    prompt = prompt.strip()
+    if prompt.count("?") > 1:
         return False
     if len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", prompt)) >= 2:
         return False
     if re.search(
         r"\b(?:web search|search the web|search online|look up online|read the file|"
         r"run the|grep|calculate|compute)\b|\b(?:TOOL|CALL)\(",
+        prompt,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(
+        r"\b(?:python|javascript|typescript|java|rust|golang|sql|regex|algorithms?|"
+        r"function|program|implement|write\s+a\s+(?:script|function|class|program)|"
+        r"debug|refactor|compile|source\s+code|corrected\s+code|fix\s+(?:only\s+)?the\s+bug)\b"
+        r"|\bc\+\+(?!\w)"
+        r"|\b(?:solve|prove|evaluate|simplify|factor|integral|derivative|matrix|"
+        r"polynomial|equation|probability|find\s+the\s+value\s+of|how\s+many\s+ways|"
+        r"theorems?|lemmas?|corollary|corollaries|eigenvalues?|hamiltonian|lagrangian|"
+        r"pendulum|entropy|enthalpy|gibbs|molarity|velocity|acceleration|circuits?|voltage|"
+        r"resistors?|capacitors?|quantum|relativity|asymptotic|big[- ]o|recurrences?|"
+        r"combinatorics|expected\s+value|variance|standard\s+deviation|hypothesis\s+test|"
+        r"differential\s+equation|fourier|laplace|taylor\s+series|time\s+complexity|"
+        r"finite\s+automata|turing\s+machines?|chemical\s+formula|stoichiometry)\b"
+        r"|\\(?:frac|sum|int|sqrt)\b"
+        r"|\b(?:explain|describe|compare|contrast|summarize|outline|list\s+\d+|"
+        r"give\s+(?:me\s+)?examples|why\s+(?:does|do|is|are|did|would|was|were)|"
+        r"how\s+(?:does|do|did|to|can|would|should)|pros\s+and\s+cons|"
+        r"differences?\s+between|advantages\s+of|versus|more\s+than|less\s+than|"
+        r"plan\s+a|what\s+steps|workflow|what\s+happened|"
+        r"verify\s+or\s+refute|design\s+a|draft\s+a|propose\s+a|step[- ]by[- ]step|"
+        r"logic\s+puzzle|deduce|infer|derive)\b"
+        r"|\band\s+(?:who|what|which|where|when|why|how|then)\b",
         prompt,
         re.IGNORECASE,
     ):
@@ -56,21 +104,7 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
         re.IGNORECASE | re.DOTALL,
     ):
         return True
-    if len(prompt.strip()) > 420 or re.search(
-        r"\b(?:python|javascript|typescript|java|c\+\+|rust|golang|sql|regex|algorithm|"
-        r"function|program|implement|write\s+a\s+(?:script|function|class|program)|"
-        r"debug|refactor|compile)\b"
-        r"|\b(?:solve|prove|evaluate|simplify|factor|integral|derivative|matrix|"
-        r"polynomial|equation|probability|find\s+the\s+value\s+of|how\s+many\s+ways)\b"
-        r"|\\(?:frac|sum|int|sqrt)\b"
-        r"|\b(?:explain|describe|compare|contrast|summarize|outline|list\s+\d+|"
-        r"give\s+(?:me\s+)?examples|why\s+(?:does|do|is|are|did|would)|"
-        r"how\s+(?:does|do|to|can|would|should)|pros\s+and\s+cons|"
-        r"difference\s+between|advantages\s+of|plan\s+a|what\s+steps|workflow|"
-        r"verify\s+or\s+refute|design\s+a|draft\s+a|propose\s+a|how\s+would\s+you)\b",
-        prompt,
-        re.IGNORECASE,
-    ):
+    if len(prompt) > 420:
         return False
 
     year = re.search(r"\b(?:1[4-9]\d{2}|20[0-2]\d)\b", prompt)
@@ -88,7 +122,13 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
     )
     if specific:
         return True
-    if len(prompt.strip()) < 55 and not year:
+    if (
+        len(prompt) <= 260
+        and not re.search(r"[.!?]\s+\S|\n", prompt)
+        and _SHORT_FACTUAL_QUESTION_RE.match(prompt)
+    ):
+        return True
+    if len(prompt) < 55 and not year:
         return False
     return bool(
         (year and "?" in prompt and re.search(r"\b(?:who|what|which|where|when)\b", prompt, re.I))

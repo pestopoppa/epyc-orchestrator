@@ -40,6 +40,7 @@ from src.constants import (
 from src.delegation_reports import store_report
 from src.env_parsing import env_int as _env_int
 from src.exceptions import InferenceError
+from src.prompt_builders.code_utils import is_raw_tool_call_leak
 from src.prompt_builders.untrusted_data import (
     append_untrusted_data_field,
     delegation_untrusted_data_field,
@@ -126,6 +127,7 @@ def _latest_clean_report(full_reports: list[str]) -> str | None:
         if (
             isinstance(r, str)
             and r.strip()
+            and not is_raw_tool_call_leak(r)
             and not r.startswith(("[ERROR:", "[Delegation timeout"))
         ):
             return r
@@ -1461,12 +1463,19 @@ def _run_specialist_loop(
             # Dedup guard: if coder generates identical code twice in a
             # row, inject an error to break the loop instead of wasting
             # another turn on the same silent execution.
+            _raw_leak = (
+                is_raw_tool_call_leak(raw_deleg_output)
+                and "CALL(" not in code
+                and "FINAL(" not in code
+            )
             _code_hash = hashlib.sha256(code.encode()).hexdigest()
             if _code_hash == _prev_code_hash:
                 # Identical code won't produce a different result — stop looping.
                 # Return the raw output as a rescued report instead of burning
                 # another LLM call that will likely repeat the same code again.
                 repl_turn_errors.append({"turn": _turn, "error": "dedup_identical_code"})
+                if _raw_leak:
+                    break
                 report = (raw_deleg_output or deleg_last_output or "").strip()
                 if report:
                     report_rescued = True
@@ -1477,6 +1486,13 @@ def _run_specialist_loop(
                     )
                 break
             _prev_code_hash = _code_hash
+            if _raw_leak:
+                repl_turn_errors.append({"turn": _turn, "error": "raw_tool_call_leak"})
+                deleg_last_error = (
+                    "Do NOT emit <tool_call> or <function=...> markup. Write Python "
+                    "directly (using CALL(...) for tools) and call FINAL(answer)."
+                )
+                continue
             # Prose report rescue: specialist answered in prose without
             # code or FINAL().  In delegation, the specialist's prose IS
             # the investigation report — return it to the architect for
@@ -2560,6 +2576,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         # return it directly to avoid an expensive architect synthesis hop.
         if (
             report_rescued
+            and not is_raw_tool_call_leak(final_report)
             and (not _is_coding_task(question) or _has_solution_code(final_report))
             and not _specialist_output_incomplete(final_report, specialist_infer_meta)
         ):
@@ -2578,6 +2595,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
             stats.get("break_reason") in {"role_repetition", "max_loops", "specialist_timeout"}
             and _is_coding_task(question)
             and full_reports
+            and not is_raw_tool_call_leak(full_reports[-1])
             and _has_solution_code(full_reports[-1])
             and not _specialist_output_incomplete(full_reports[-1], specialist_infer_meta)
         ):

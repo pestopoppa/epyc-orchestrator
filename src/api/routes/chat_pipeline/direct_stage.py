@@ -33,6 +33,7 @@ from src.api.services.memrl import failure_disposition_meta, score_completed_tas
 from src.api.structured_logging import task_extra
 from src.env_parsing import env_int
 from src.llm_primitives import LLMPrimitives
+from src.prompt_builders.code_utils import is_raw_tool_call_leak
 from src.roles import Role
 from src.routing.uncertainty_gate import (
     evaluate_uncertainty_voi,
@@ -171,12 +172,19 @@ _CONCISE_HINT = (
 
 def _is_raw_tool_call_leak(answer: str) -> bool:
     """True when a direct-lane answer *starts* with raw tool-call markup."""
-    if not isinstance(answer, str) or not answer.strip() or answer.startswith("[ERROR"):
+    return is_raw_tool_call_leak(answer)
+
+
+def _is_closed_book_factual_request(request, routing) -> bool:
+    """True for closed-book factual routing or niche-factual prompts (fail-open)."""
+    if str(getattr(routing, "routing_strategy", "") or "").endswith(":closed_book_factual"):
+        return True
+    try:
+        from src.classifiers.factual_risk import is_closed_book_niche_factual
+
+        return bool(is_closed_book_niche_factual(request.prompt or "", request.context or ""))
+    except Exception:
         return False
-    stripped = answer.lstrip()
-    return stripped.startswith("<tool_call>") or (
-        stripped.startswith("<function=") and "<parameter=" in stripped
-    )
 
 
 def _needs_abstention_escalation(answer: str, prompt: str) -> bool:
@@ -394,18 +402,13 @@ def _execute_direct_with_budget(
         default_tokens = (
             max(512, env_int("ORCHESTRATOR_ARCHITECT_MCQ_MAX_TOKENS", 3072))
             if is_mcq
-            else max(default_tokens, 4096)
+            else max(512, env_int("ORCHESTRATOR_ARCHITECT_DIRECT_MAX_TOKENS", 3072))
         )
     _closed_book_fast = is_ds41f and (
         getattr(routing, "routing_strategy", "") == "decision_model_pre_routing:closed_book_factual"
     )
     if _closed_book_fast:
-        try:
-            default_tokens = max(
-                512, int(os.environ.get("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", "1536"))
-            )
-        except ValueError:
-            default_tokens = 1536
+        default_tokens = max(256, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", 768))
     default_tokens = _cap_direct_tokens(request, default_tokens)
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
@@ -473,7 +476,10 @@ def _execute_direct_with_budget(
     direct_called = False
     primary_direct_meta: dict | None = None
 
+    tokens_before_direct: int | None = None
+
     def direct_call(n_tokens: int, prompt_override: str | None = None) -> str:
+        nonlocal tokens_before_direct
         nonlocal direct_called, primary_direct_meta
         direct_called = True
         if not is_ds41f:
@@ -517,6 +523,8 @@ def _execute_direct_with_budget(
                 reasoning_effort=effort,
                 reasoning_budget_tokens=budget,
             )
+        if tokens_before_direct is None:
+            tokens_before_direct = int(getattr(primitives, "total_tokens_generated", 0) or 0)
         with controls:
             output = primitives.llm_call(
                 prompt_override if prompt_override is not None else direct_prompt,
@@ -934,11 +942,20 @@ def _execute_direct_with_budget(
                         )
                         gate_telemetry["dm_post_frontdoor"]["escalated_to"] = target
                         gate_telemetry["dm_post_frontdoor"]["arch_busy"] = busy
+                        _cb_fast = target == "architect_general" and (
+                            _is_closed_book_factual_request(request, routing)
+                        )
+                        if _cb_fast:
+                            gate_telemetry["dm_post_frontdoor"]["closed_book_fast"] = True
                         controls = (
                             thinking_controls_scope(
                                 enable_thinking=True,
-                                reasoning_effort=20,
-                                reasoning_budget_tokens=1536,
+                                reasoning_effort=_closed_book_effort() if _cb_fast else 20,
+                                reasoning_budget_tokens=(
+                                    max(128, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_THINK_BUDGET", 384))
+                                    if _cb_fast
+                                    else 1536
+                                ),
                             )
                             if target == "architect_general"
                             else thinking_controls_scope(
@@ -949,7 +966,14 @@ def _execute_direct_with_budget(
                             upgraded = primitives.llm_call(
                                 direct_prompt,
                                 role=target,
-                                n_tokens=2560
+                                n_tokens=(
+                                    _cap_direct_tokens(
+                                        request,
+                                        max(256, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", 768)),
+                                    )
+                                    if _cb_fast
+                                    else 2560
+                                )
                                 if target == "architect_general"
                                 else _cap_direct_tokens(request, max(default_tokens, 3584)),
                                 skip_suffix=True,
@@ -1013,34 +1037,101 @@ def _execute_direct_with_budget(
                         gate_telemetry["dm_post_specialist"]["arch_busy"] = busy
                         gate_telemetry["dm_post_specialist"]["arch_busy_cap"] = effective_cap
                         if busy < effective_cap:
-                            gate_telemetry["dm_post_specialist"]["escalated_to"] = (
-                                "architect_general"
+                            _ps_tel = gate_telemetry["dm_post_specialist"]
+                            _cb = _is_closed_book_factual_request(request, routing)
+                            _tok_after = int(getattr(primitives, "total_tokens_generated", 0) or 0)
+                            prior_specialist_tokens = max(
+                                int(summary.token_count or 0) if summary else 0,
+                                max(0, _tok_after - (tokens_before_direct or 0)),
                             )
-                            _esc_prompt = _enrich_escalation_prompt_with_brief(
-                                primitives,
-                                direct_prompt,
-                                answer,
-                                "coder_escalation",
-                                telemetry=gate_telemetry["dm_post_specialist"],
-                            )
-                            with thinking_controls_scope(
-                                enable_thinking=True,
-                                reasoning_effort=20,
-                                reasoning_budget_tokens=1536,
-                            ):
-                                upgraded = primitives.llm_call(
-                                    _esc_prompt,
-                                    role="architect_general",
-                                    n_tokens=2560,
-                                    skip_suffix=True,
+                            high_tok_cutoff = env_int("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_CUTOFF", 2200)
+                            try:
+                                high_tok_p_min = float(
+                                    os.environ.get("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_P_MIN", "0.82")
                                 )
-                            if isinstance(upgraded, str):
-                                upgraded = split_orphan_think(upgraded)[1].strip()
-                                if upgraded and not upgraded.startswith("[ERROR"):
-                                    answer, initial_role = upgraded, "architect_general"
-                                    gate_telemetry["dm_post_specialist"]["escalation_applied"] = (
-                                        True
+                            except ValueError:
+                                high_tok_p_min = 0.82
+                            _have_ans = (
+                                isinstance(answer, str)
+                                and bool(answer.strip())
+                                and not answer.lstrip().startswith("[ERROR")
+                            )
+                            _high = (
+                                not _cb and prior_specialist_tokens >= high_tok_cutoff and _have_ans
+                            )
+                            if _high and p_ps < high_tok_p_min:
+                                _ps_tel["skipped_reason"] = "high_prior_spend_low_p"
+                                _ps_tel["prior_specialist_tokens"] = prior_specialist_tokens
+                            else:
+                                _ps_tel["escalated_to"] = "architect_general"
+                                if _cb:
+                                    _ps_tel["closed_book_fast"] = True
+                                    _esc_prompt = direct_prompt
+                                    _eff = _closed_book_effort()
+                                    _bud = max(
+                                        128, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_THINK_BUDGET", 384)
                                     )
+                                    _ntok = _cap_direct_tokens(
+                                        request,
+                                        max(256, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", 768)),
+                                    )
+                                else:
+                                    _esc_prompt = _enrich_escalation_prompt_with_brief(
+                                        primitives,
+                                        direct_prompt,
+                                        answer,
+                                        "coder_escalation",
+                                        telemetry=_ps_tel,
+                                    )
+                                    if _high:
+                                        _ps_tel["prior_specialist_tokens"] = prior_specialist_tokens
+                                        _eff = 15
+                                        _bud = max(
+                                            256,
+                                            env_int("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_THINK_BUDGET", 896),
+                                        )
+                                        _ntok = _cap_direct_tokens(
+                                            request,
+                                            max(512, env_int("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_MAX_TOKENS", 1536)),
+                                        )
+                                    else:
+                                        _eff = 20
+                                        _bud = max(
+                                            256, env_int("ORCHESTRATOR_DM_POST_SPEC_THINK_BUDGET", 1152)
+                                        )
+                                        _ntok = _cap_direct_tokens(
+                                            request,
+                                            max(512, env_int("ORCHESTRATOR_DM_POST_SPEC_MAX_TOKENS", 2048)),
+                                        )
+                                with thinking_controls_scope(
+                                    enable_thinking=True,
+                                    reasoning_effort=_eff,
+                                    reasoning_budget_tokens=_bud,
+                                ):
+                                    upgraded = primitives.llm_call(
+                                        _esc_prompt,
+                                        role="architect_general",
+                                        n_tokens=_ntok,
+                                        skip_suffix=True,
+                                    )
+                                getter = getattr(primitives, "get_last_inference_meta", None)
+                                upgrade_meta = (
+                                    getter()
+                                    if callable(getter)
+                                    else getattr(primitives, "_last_inference_meta", None)
+                                )
+                                keep_primary = (
+                                    isinstance(upgrade_meta, dict)
+                                    and upgrade_meta.get("completion_reason") == "length"
+                                    and _have_ans
+                                )
+                                if keep_primary:
+                                    _ps_tel["escalation_truncated_kept_primary"] = True
+                                elif isinstance(upgraded, str):
+                                    upgraded = split_orphan_think(upgraded)[1].strip()
+                                    if upgraded and not upgraded.startswith("[ERROR"):
+                                        answer, initial_role = upgraded, "architect_general"
+                                        _ps_tel["escalation_applied"] = True
         except Exception:
             log.warning("Post-specialist gate failed open", exc_info=True)
 

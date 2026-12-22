@@ -3095,6 +3095,7 @@ def start_orchestrator(
     # under concurrency=4 CPU architect bursts (clamped by shorter caller request_deadline).
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "450")
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "450")
+    env.setdefault("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.12")
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
     # enable the L3 textrow table extraction. Both flags default OFF in code

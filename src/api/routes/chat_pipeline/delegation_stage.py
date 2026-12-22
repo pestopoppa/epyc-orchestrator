@@ -263,6 +263,11 @@ def _execute_delegated(
 
     success = not answer.startswith("[ERROR")
     if success:
+        from src.prompt_builders.code_utils import is_raw_tool_call_leak
+
+        if is_raw_tool_call_leak(answer):
+            log.warning("Delegated answer is a raw tool_call leak; falling back to direct lane")
+            return None
         answer = _truncate_looped_answer(answer, request.prompt)
         # TR-4.4: verifier ACCEPT short-circuit annotation (default-OFF; no-op otherwise).
         _role_comp = getattr(routing, "role_model_composition", None)
