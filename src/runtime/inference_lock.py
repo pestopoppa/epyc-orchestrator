@@ -110,7 +110,7 @@ def __getattr__(name: str) -> object:
 def _lock_timeout_s(shared: bool) -> float:
     # Defaults keep legacy behavior (blocking) from turning into hard failures
     # too aggressively, while still preventing truly unbounded hangs.
-    default_timeout = 180.0
+    default_timeout = 450.0
     key_specific = (
         "ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S"
         if shared

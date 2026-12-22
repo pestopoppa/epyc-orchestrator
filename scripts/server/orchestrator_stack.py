@@ -3091,8 +3091,10 @@ def start_orchestrator(
     # 60-105s during reasoning-heavy spec-decode bursts. 180s rides out typical
     # spec-decode + multi-token-generation while still surfacing true deadlocks
     # within ~3 min. Tune via env override if your workload changes.
-    env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "180")
-    env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "180")
+    # Wave CQ.2 (2026-12-22): align with cpu_region_lock (450s) & Phase-A floor (480s)
+    # under concurrency=4 CPU architect bursts (clamped by shorter caller request_deadline).
+    env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "450")
+    env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "450")
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
     # enable the L3 textrow table extraction. Both flags default OFF in code

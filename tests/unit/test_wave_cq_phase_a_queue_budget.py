@@ -37,3 +37,18 @@ def test_600s_caller_allows_full_phase_a():
 
 def test_short_caller_still_clamps():
     assert _clamp(180.0) <= 165.0
+def test_inference_lock_and_stack_defaults_aligned_to_450(monkeypatch):
+    from pathlib import Path
+    from src.runtime import inference_lock
+
+    for k in (
+        "ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S",
+        "ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S",
+        "ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert inference_lock._lock_timeout_s(shared=False) == 450.0
+    assert inference_lock._lock_timeout_s(shared=True) == 450.0
+    stack_src = Path("scripts/server/orchestrator_stack.py").read_text()
+    assert 'env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "450")' in stack_src
+    assert 'env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "450")' in stack_src
