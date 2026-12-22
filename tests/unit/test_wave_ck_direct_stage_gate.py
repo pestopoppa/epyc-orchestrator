@@ -52,6 +52,7 @@ def test_transition_gates(
     monkeypatch.setitem(sys.modules, gates.__name__, gates)
     monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: depth)
     monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_SPEC_NON_CB_MAX_BUSY", "4")
     mock_llm_primitives.llm_call.side_effect = lambda *a, **kw: "A valid response."
     routing = RoutingResult(
         task_id="gate",
@@ -174,6 +175,7 @@ def test_transition_gates_real_dict_queue_depth(
     monkeypatch.setitem(sys.modules, gates.__name__, gates)
     monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda r: lock_dict)
     monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_SPEC_NON_CB_MAX_BUSY", "4")
     mock_llm_primitives.llm_call.side_effect = lambda *a, **kw: "Upgraded answer."
     routing = RoutingResult(
         task_id="gate-dict",
@@ -265,6 +267,7 @@ def test_specialist_busy_cap(monkeypatch, mock_llm_primitives, mock_app_state, b
     monkeypatch.setitem(sys.modules, gates.__name__, gates)
     monkeypatch.setattr("src.runtime.cpu_region_lock.get_role_queue_depth", lambda role: busy)
     monkeypatch.setenv("ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "0")
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_SPEC_NON_CB_MAX_BUSY", "4")
     mock_llm_primitives.llm_call.return_value = "Valid response."
     routing = RoutingResult(task_id="cap", task_ir={}, use_mock=False,
                             routing_decision=["coder_escalation"], routing_strategy="deterministic")

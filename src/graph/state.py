@@ -111,6 +111,7 @@ class TaskState:
     harness_tool_failures: int = 0  # harness_failure_ratio_guard: error-free REPL turns whose tool call returned an error
     consecutive_nudges: int = 0
     escalation_count: int = 0
+    escalated_architect_start_turn: int | None = field(default=None, kw_only=True)
     role_history: list[str] = field(default_factory=list)
     escalation_prompt: str = ""
     last_error: str = ""

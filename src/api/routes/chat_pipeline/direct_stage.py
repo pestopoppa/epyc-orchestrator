@@ -1034,11 +1034,16 @@ def _execute_direct_with_budget(
                         p_ps = float(getattr(dm_ps, "p_escalate", 0.0))
                         effective_cap = max_busy + (1 if p_ps >= 0.88 else 0)
                         busy = architect_total_busy()
+                        _cb = _is_closed_book_factual_request(request, routing)
+                        if not _cb:
+                            effective_cap = min(
+                                effective_cap,
+                                max(0, env_int("ORCHESTRATOR_DM_POST_SPEC_NON_CB_MAX_BUSY", 2)),
+                            )
                         gate_telemetry["dm_post_specialist"]["arch_busy"] = busy
                         gate_telemetry["dm_post_specialist"]["arch_busy_cap"] = effective_cap
                         if busy < effective_cap:
                             _ps_tel = gate_telemetry["dm_post_specialist"]
-                            _cb = _is_closed_book_factual_request(request, routing)
                             _tok_after = int(getattr(primitives, "total_tokens_generated", 0) or 0)
                             prior_specialist_tokens = max(
                                 int(summary.token_count or 0) if summary else 0,
@@ -1047,10 +1052,10 @@ def _execute_direct_with_budget(
                             high_tok_cutoff = env_int("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_CUTOFF", 2200)
                             try:
                                 high_tok_p_min = float(
-                                    os.environ.get("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_P_MIN", "0.82")
+                                    os.environ.get("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_P_MIN", "1.01")
                                 )
                             except ValueError:
-                                high_tok_p_min = 0.82
+                                high_tok_p_min = 1.01
                             _have_ans = (
                                 isinstance(answer, str)
                                 and bool(answer.strip())

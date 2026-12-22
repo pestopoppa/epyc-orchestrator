@@ -847,7 +847,9 @@ class RateLimiter:
         ])
 
         def _decision(prompt_text, *_a, **_kw):
-            arch_prompts.append(prompt_text)
+            arch_prompts.append(
+                "\n".join(prompt_text) if isinstance(prompt_text, tuple) else prompt_text
+            )
             return next(decisions)
 
         with patch(
@@ -915,7 +917,9 @@ class RateLimiter:
         ])
 
         def _decision(prompt_text, *_a, **_kw):
-            arch_prompts.append(prompt_text)
+            arch_prompts.append(
+                "\n".join(prompt_text) if isinstance(prompt_text, tuple) else prompt_text
+            )
             return next(decisions)
 
         with patch(
@@ -971,7 +975,9 @@ class RateLimiter:
         ])
 
         def _decision(prompt_text, *_a, **_kw):
-            arch_prompts.append(prompt_text)
+            arch_prompts.append(
+                "\n".join(prompt_text) if isinstance(prompt_text, tuple) else prompt_text
+            )
             return next(decisions)
 
         def _get_cache_entry(*_args, **_kwargs):

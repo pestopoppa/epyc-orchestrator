@@ -168,6 +168,33 @@ def _gpu_fast_synthesis_available(
         return False
 
 
+_ATURN_ERROR_TOKENS = (
+    "Traceback (most recent call last)",
+    "[ERROR",
+    "SyntaxError:",
+    "NameError:",
+    "TypeError:",
+    "ValueError:",
+    "RuntimeError:",
+    "Execution error",
+)
+
+
+def _should_offload_aturn_to_critic(
+    architect_role: str, aturn: int, last_output: str, remaining_s: float
+) -> bool:
+    """Format a clean computation result on GPU architect_critic, not CPU DS41F."""
+    if aturn <= 0 or architect_role not in DS41F_ROLES:
+        return False
+    if os.environ.get("ORCHESTRATOR_ARCHITECT_ATURN_CRITIC_OFFLOAD", "1") == "0":
+        return False
+    if not isinstance(last_output, str) or not last_output.strip():
+        return False
+    if any(tok in last_output for tok in _ATURN_ERROR_TOKENS):
+        return False
+    return _gpu_fast_synthesis_available(architect_role, remaining_s)
+
+
 def _truncated_proof_handoff_enabled() -> bool:
     return os.environ.get("ORCHESTRATOR_ARCHITECT_TRUNCATED_HANDOFF", "1").strip().lower() not in (
         "0",
@@ -366,6 +393,7 @@ def _run_architect_decision(
             arch_response = f"D|{arch_last_output}"
             _aturn = max_turns - 1  # report turns actually used
             break
+        _forced_retry_pending_at_turn_start = _forced_retry_pending
         _forced_retry_pending = False
         if _aturn == 0:
             full_prompt = prompt_text
@@ -393,33 +421,59 @@ def _run_architect_decision(
                 "timeout",
                 "DeadlineExhausted; timeout",
             )
-        q_depth = (
-            _live_architect_queue_depth(architect_role, state=state, primitives=primitives)
-            if architect_role in DS41F_ROLES
-            else None
+        _was_forced = _forced_retry_pending_at_turn_start
+        _remaining_s = (
+            (deadline - time.perf_counter()) if isinstance(deadline, (int, float)) else 600.0
         )
-        profile_controls = _architect_thinking_controls(
-            architect_role,
-            1_000_000_000,
-            synthesis=synthesis,
-            thinking_tier=thinking_tier,
-            queue_depth=q_depth,
-        )
-        if architect_role in DS41F_ROLES and profile_controls.get("enable_thinking"):
-            budget = int(profile_controls.get("reasoning_budget_tokens") or 0)
-            floor = max(2048, budget + 768) if synthesis else max(2560, budget + 1024)
-        else:
-            floor = (
-                (_delegation_synth_min_tokens() if synthesis else 1536)
-                if architect_role in DS41F_ROLES
-                else 1024
+        call_role = architect_role
+        if not _was_forced and _should_offload_aturn_to_critic(
+            architect_role, _aturn, arch_last_output, _remaining_s
+        ):
+            call_role = "architect_critic"
+            if isinstance(telemetry, dict):
+                telemetry["aturn_critic_offload"] = True
+                telemetry["aturn_critic_offload_turns"] = (
+                    int(telemetry.get("aturn_critic_offload_turns", 0)) + 1
+                )
+
+        def _controls_for(role: str, _aturn: int = _aturn) -> tuple:
+            _qd = (
+                _live_architect_queue_depth(role, state=state, primitives=primitives)
+                if role in DS41F_ROLES
+                else None
             )
-        n_tok = max(
-            floor,
-            _architect_decision_token_budget(architect_role)
-            if _aturn == 0
-            else _architect_compute_token_budget(architect_role),
-        )
+            _pc = _architect_thinking_controls(
+                role,
+                1_000_000_000,
+                synthesis=synthesis,
+                thinking_tier=thinking_tier,
+                queue_depth=_qd,
+            )
+            if role in DS41F_ROLES and _pc.get("enable_thinking"):
+                _b = int(_pc.get("reasoning_budget_tokens") or 0)
+                _fl = max(2048, _b + 768) if synthesis else max(2560, _b + 1024)
+            else:
+                _fl = (
+                    (_delegation_synth_min_tokens() if synthesis else 1536)
+                    if role in DS41F_ROLES
+                    else 1024
+                )
+            _nt = max(
+                _fl,
+                _architect_decision_token_budget(role)
+                if _aturn == 0
+                else _architect_compute_token_budget(role),
+            )
+            _tc = _architect_thinking_controls(
+                role,
+                _nt,
+                synthesis=synthesis,
+                thinking_tier=thinking_tier,
+                queue_depth=_qd,
+            )
+            return _qd, _nt, _tc
+
+        q_depth, n_tok, _think_controls = _controls_for(call_role)
         # Direct answers may still include verification after the first line.
         # Stop only on a newline-terminated investigation directive, never D|A.
         _toon_re = re.compile(r"^I\|[^\n]+\|to:\w+[^\n]*\n", re.MULTILINE)
@@ -428,14 +482,7 @@ def _run_architect_decision(
         # kill generation and keep whatever answer appeared between them.
         _think_reentry_re = re.compile(r"</think>.*<think>", re.DOTALL)
 
-        _think_controls = _architect_thinking_controls(
-            architect_role,
-            n_tok,
-            synthesis=synthesis,
-            thinking_tier=thinking_tier,
-            queue_depth=q_depth,
-        )
-        if isinstance(telemetry, dict) and architect_role in DS41F_ROLES:
+        if isinstance(telemetry, dict) and call_role in DS41F_ROLES:
             telemetry["ds41f_thinking_profile"] = {
                 "thinking_tier": thinking_tier,
                 "queue_depth": q_depth,
@@ -444,7 +491,7 @@ def _run_architect_decision(
                 "n_tok": n_tok,
                 "synthesis": synthesis,
             }
-        ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
+        ds41f_thinking_on = call_role in DS41F_ROLES and bool(
             _think_controls.get("enable_thinking")
         )
         max_unclosed_think_chars = _env_int(
@@ -494,13 +541,46 @@ def _run_architect_decision(
                 ),
                 thinking_controls_scope(**_think_controls),
             ):
-                raw = primitives.llm_call(
-                    full_prompt,
-                    role=architect_role,
-                    skip_suffix=True,
-                    n_tokens=n_tok,
-                    **({"system_prompt": system_prompt} if system_prompt is not None else {}),
-                )
+                _sys_kw = {"system_prompt": system_prompt} if system_prompt is not None else {}
+                raw = None
+                if call_role != architect_role:
+                    try:
+                        raw = primitives.llm_call(
+                            full_prompt,
+                            role=call_role,
+                            skip_suffix=True,
+                            n_tokens=n_tok,
+                            **_sys_kw,
+                        )
+                    except (InferenceError, ConnectionError, TimeoutError, OSError) as _oe:
+                        log.warning("aturn critic offload failed (%s); falling back", _oe)
+                        raw = None
+                    if not isinstance(raw, str) or not raw.strip() or raw.lstrip().startswith(
+                        "[ERROR"
+                    ):
+                        log.warning("aturn critic offload empty/error; retrying on %s", architect_role)
+                        call_role = architect_role
+                        q_depth, n_tok, _think_controls = _controls_for(architect_role)
+                        ds41f_thinking_on = architect_role in DS41F_ROLES and bool(
+                            _think_controls.get("enable_thinking")
+                        )
+                        max_unclosed_think_chars = _env_int(
+                            "ORCHESTRATOR_DS41F_MAX_UNCLOSED_THINK_CHARS",
+                            max(
+                                2048,
+                                int(_think_controls.get("reasoning_budget_tokens") or 1024) * 3,
+                            ),
+                        )
+                        raw = None
+                if raw is None:
+                    with thinking_controls_scope(**_think_controls):
+                        raw = primitives.llm_call(
+                            full_prompt,
+                            role=architect_role,
+                            skip_suffix=True,
+                            n_tokens=n_tok,
+                            **_sys_kw,
+                        )
         except (InferenceError, ConnectionError, TimeoutError, OSError) as e:
             log.warning(f"Architect call failed (turn {_aturn}): {e}")
             return (

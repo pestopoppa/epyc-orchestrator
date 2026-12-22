@@ -20,6 +20,7 @@ from typing import Any, Union
 
 from pydantic_graph import BaseNode, End
 
+from src.env_parsing import env_int
 from src.features import features as _get_features
 from src.roles import Role
 
@@ -206,18 +207,20 @@ def _pg_hooks(*, use_escalation_role_helper: bool = False) -> dict[str, Any]:
     return hooks
 
 
-def _check_pg_pre_turn_limits(ctx: Ctx, label: str) -> End[TaskResult] | None:
+def _end_at_turn_limit(ctx: Ctx, label: str, reason: str) -> End[TaskResult]:
     state = ctx.state
-    if state.turns >= state.max_turns:
-        rescued = (
-            None
-            if _should_skip_last_output_rescue_at_max_turns(state)
-            else _rescue_from_last_output(state.last_output)
-        )
+    if not _should_skip_last_output_rescue_at_max_turns(state):
+        rescued = _rescue_from_last_output(state.last_output)
         if rescued:
             log.info("Max-turns rescue (%s): %r", label, rescued[:100])
             return _make_end_result(ctx, rescued, True)
-        return _make_end_result(ctx, f"[Max turns ({state.max_turns}) reached]", False)
+    return _make_end_result(ctx, reason, False)
+
+
+def _check_pg_pre_turn_limits(ctx: Ctx, label: str) -> End[TaskResult] | None:
+    state = ctx.state
+    if state.turns >= state.max_turns:
+        return _end_at_turn_limit(ctx, label, f"[Max turns ({state.max_turns}) reached]")
 
     budget_reason = _check_budget_exceeded(ctx)
     if budget_reason:
@@ -432,6 +435,16 @@ class ArchitectNode(BaseNode[TaskState, TaskDeps, TaskResult]):
     async def run(
         self, ctx: Ctx
     ) -> Union["ArchitectNode", End[TaskResult]]:
+        state = ctx.state
+        if state.escalation_count > 0 and ctx.deps.repl is not None:
+            max_turns = env_int("ORCHESTRATOR_REPL_ESCALATED_ARCH_MAX_TURNS", 1)
+            if max_turns > 0:
+                if state.escalated_architect_start_turn is None:
+                    state.escalated_architect_start_turn = state.turns
+                if state.turns - state.escalated_architect_start_turn >= max_turns:
+                    return _end_at_turn_limit(
+                        ctx, "architect", f"[Max turns ({max_turns}) reached for escalated architect]"
+                    )
         if _get_features().langgraph_architect:
             return await _run_via_langgraph(ctx, "architect")
         limited = _check_pg_pre_turn_limits(ctx, "architect")

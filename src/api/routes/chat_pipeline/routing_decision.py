@@ -625,7 +625,8 @@ _LONG_DOC_CODE_DEF_RE = re.compile(
     r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|#include\s*[<\"])"
 )
 _CODE_WRITING_OR_FIXING_RE = re.compile(
-    r"\b(?:implement|write\s+a\s+(?:script|function|class|program|algorithm)|"
+    r"\b(?:implement|write\s+a\s+(?:\w+\s+)?(?:script|function|class|program|algorithm|solution)|"
+    r"reads?\s+from\s+(?:standard\s+input|stdin)|"
     r"fix\s+(?:only\s+)?the\s+bug|debug\s+the\s+following|provide\s+the\s+corrected\s+code)\b",
     re.IGNORECASE,
 )
@@ -669,8 +670,8 @@ _ALGO_IO_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _ALGO_LIMITS_RE = re.compile(
-    r"(?:\b(?:time|memory)\s+limit\b|\b(?:O\([^)]{1,20}\))|"
-    r"\b1\s*(?:<=|\u2264|\\le)\s*\w+\s*(?:<=|\u2264|\\le)\s*(?:10\^\d+|\d{5,}))",
+    r"(?:\b(?:time|memory)\s+limits?\b|\b(?:O\([^)]{1,20}\))|"
+    r"\b\d+\s*(?:<=|\u2264|\\le)\s*\w+\s*(?:<=|\u2264|\\le)\s*(?:10\^\d+|\d{5,}))",
     re.IGNORECASE,
 )
 _TRACE_RE = re.compile(
@@ -686,6 +687,10 @@ _DEDUCTION_RE = re.compile(
 )
 
 
+def _has_algorithmic_io_and_limits(text: str) -> bool:
+    return bool(_ALGO_IO_RE.search(text) and _ALGO_LIMITS_RE.search(text))
+
+
 def _full_request_semantic_floor(
     prompt: str, context: str, live_roles: set[str] | frozenset[str]
 ) -> tuple[str, str] | None:
@@ -695,7 +700,7 @@ def _full_request_semantic_floor(
     text = f"{prompt or ''}\n{context or ''}"
     code_centric = "```" in text or bool(_LONG_DOC_CODE_DEF_RE.search(text))
     if "coder_escalation" in live_roles:
-        if (_ALGO_IO_RE.search(text) and _ALGO_LIMITS_RE.search(text)) or (
+        if _has_algorithmic_io_and_limits(text) or (
             code_centric and _TRACE_RE.search(text)
         ):
             return "coder_escalation", "decision_model_pre_routing:semantic_algorithmic"
@@ -745,7 +750,7 @@ def _promote_frontdoor_specialist_route(
 def _refine_architect_pre_route(
     prompt: str, context: str, gate_meta: dict, live_roles: set[str] | frozenset[str]
 ) -> tuple[str, str] | None:
-    """Send eligible architect requests to the GPU specialist and tag factual recall."""
+    """Refine the architect route based on task intent and context length."""
     from src.classifiers.factual_risk import is_closed_book_niche_factual
 
     text = f"{prompt}\n{context}"
@@ -759,12 +764,19 @@ def _refine_architect_pre_route(
         floor = _full_request_semantic_floor(prompt, context, live_roles)
         if floor and floor[0] == "coder_escalation":
             return floor
-        if (
-            "```" in text
-            or _LONG_DOC_CODE_DEF_RE.search(text)
-            or _CODE_WRITING_OR_FIXING_RE.search(text)
-        ):
-            return "coder_escalation", "decision_model_pre_routing:architect_to_coder_gpu_first"
+    code_request = (
+        "```" in text
+        or _LONG_DOC_CODE_DEF_RE.search(text)
+        or _CODE_WRITING_OR_FIXING_RE.search(text)
+    )
+    if gpu_first and code_request:
+        return "coder_escalation", "decision_model_pre_routing:architect_to_coder_gpu_first"
+    if (
+        not code_request
+        and _should_keep_long_doc_on_frontdoor(prompt, context, live_roles)
+        and not _has_algorithmic_io_and_limits(text)
+    ):
+        return "frontdoor", "decision_model_pre_routing:long_doc_frontdoor"
 
     if is_closed_book_niche_factual(prompt, context):
         return "architect_general", "decision_model_pre_routing:closed_book_factual"

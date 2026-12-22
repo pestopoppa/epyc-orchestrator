@@ -126,6 +126,7 @@ def test_post_specialist_high_spend_low_p_skips(monkeypatch, mock_llm_primitives
 
 
 def test_post_specialist_high_spend_high_p_tight(monkeypatch, mock_llm_primitives):
+    monkeypatch.setenv("ORCHESTRATOR_DM_POST_SPEC_HIGH_TOK_P_MIN", "0.82")
     calls, tel = _run_ps(monkeypatch, mock_llm_primitives, 0.9, spend=3000)
     assert len(calls) == 2 and calls[1]["role"] == "architect_general"
     assert calls[1]["n_tokens"] == 1536
