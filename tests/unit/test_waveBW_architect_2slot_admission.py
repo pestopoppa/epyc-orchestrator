@@ -51,7 +51,7 @@ def test_lock_timeout_default_240(monkeypatch):
     from src.runtime.cpu_region_lock import _default_timeout_s
 
     monkeypatch.delenv("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S", raising=False)
-    assert _default_timeout_s() == 240.0
+    assert _default_timeout_s() == 450.0
 
 
 @pytest.mark.parametrize(

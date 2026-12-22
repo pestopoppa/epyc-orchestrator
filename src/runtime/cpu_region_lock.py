@@ -94,7 +94,7 @@ def _lock_log_every_s() -> float:
 
 
 def _default_timeout_s() -> float:
-    return _env_float("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S", 240.0)
+    return _env_float("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S", 450.0)
 
 
 def region_lock_path(role: str, region: str) -> Path:
@@ -985,7 +985,7 @@ def cpu_region_lock(
             Iteration order is sorted internally; callers can pass any
             iterable.
         timeout_s: Per-acquire timeout in seconds. None → use the env
-            default (`ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S` or 240).
+            default (`ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_S` or 450).
             0 or negative disables timeout (blocks indefinitely).
         deadline_s: Absolute deadline as `time.perf_counter()` value.
             Both `timeout_s` and `deadline_s` may be supplied; whichever

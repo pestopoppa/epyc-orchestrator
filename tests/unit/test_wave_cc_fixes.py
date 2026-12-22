@@ -38,5 +38,5 @@ def test_rescue_defaults_stay_compatible(role_config):
 
 
 def test_phase_a_floor_and_outer_budget():
-    assert dcfg.PHASE_A_CPU_MIN_SECONDS == 300.0
-    assert cd.PHASE_A_CPU_MIN_SECONDS + cd._min_synthesis_remaining_s("architect_general") == 420
+    assert dcfg.PHASE_A_CPU_MIN_SECONDS == 480.0
+    assert cd.PHASE_A_CPU_MIN_SECONDS + cd._min_synthesis_remaining_s("architect_general") == 600

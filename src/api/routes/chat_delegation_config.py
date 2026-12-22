@@ -407,7 +407,7 @@ def _env_float(name: str, default: float) -> float:
 PHASE_A_BUDGET_FRACTION = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_BUDGET_FRACTION", 0.85)
 # CPU architect roles queue behind the CPU region lock; floor the Phase-A budget
 # so a queued first turn is not killed while waiting for admission.
-PHASE_A_CPU_MIN_SECONDS = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 300.0)
+PHASE_A_CPU_MIN_SECONDS = _env_float("ORCHESTRATOR_ARCHITECT_PHASE_A_MIN_SECONDS", 480.0)
 
 
 def synthesis_queue_offload_depth() -> int:
