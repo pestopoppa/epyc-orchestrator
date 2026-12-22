@@ -600,7 +600,7 @@ class ProactiveDelegator:
         ``review_enabled=False`` (RD-10b complexity gate) runs the specialist
         once and accepts the output without per-subtask review — the single
         final-aggregate review in ``delegate()`` covers it. ``reminder`` (RD-9)
-        is prepended to the prompt when non-empty. The defaults
+        is appended to the prompt when non-empty. The defaults
         (``review_enabled=True``, ``reminder=""``) reproduce the original
         review loop byte-for-byte.
         """
@@ -625,10 +625,10 @@ class ProactiveDelegator:
                 ROLE_MAPPING.get(actor, Role.WORKER_GENERAL.value),
             )
 
-        # Build prompt for specialist (RD-9 reminder prepended when present).
+        # Keep task/rules stable; changing reminders belong after the shared prefix.
         prompt = self._build_specialist_prompt(task_ir, step)
         if reminder:
-            prompt = f"{reminder}\n\n{prompt}"
+            prompt = f"{prompt}\n\n{reminder}"
 
         # RD-10b: gated out of per-subtask review → single AS-TOOL call, accepted.
         if not review_enabled:

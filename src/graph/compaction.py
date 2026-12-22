@@ -439,15 +439,7 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
             register(str(ctx_file_path), state.task_id)
         state.context_file_paths.append(str(ctx_file_path))
 
-        # UFH14-B1: TaskState.context is NEVER rendered into a turn prompt (the
-        # prompt is rebuilt from TaskState.prompt + REPL state + last output, see
-        # graph/helpers._execute_turn and repl_executor's TaskState construction),
-        # so an LLM-written index of it reaches no model. It used to cost one
-        # worker_general call per compaction, with the whole unbounded
-        # ``to_externalize`` as input (overflowing / rerouting / timing out on
-        # long inputs). The index is now deterministic unless
-        # ``session_compaction_llm_index`` is on (for a future renderer), and then
-        # its input is capped to the worker's per-request window.
+        # Deterministic indexing is the default; optional model input is bounded.
         index = None
         if _get_features().session_compaction_llm_index is True:
             index_head = f"{_resolve_compaction_prompt()}\n\n---\n\n"
@@ -537,6 +529,21 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
         state.context = defang_authority_markers(state.context)
         if authority:
             state.context = f"{authority}\n\n{state.context}"
+
+        # The turn renderer consumes prompt, not context. Replace the exact previous
+        # context when embedded; otherwise attach the compact recovery block once.
+        # Do not mutate REPL globals: externalized source remains available there.
+        if isinstance(state.prompt, str):
+            from src.prompt_builders.untrusted_data import wrap_untrusted_data_field
+
+            compact_data = wrap_untrusted_data_field("compacted context", state.context)
+            previous = wrap_untrusted_data_field("compacted context", old_context)
+            if previous in state.prompt:
+                state.prompt = state.prompt.replace(previous, compact_data, 1)
+            elif old_context in state.prompt:
+                state.prompt = state.prompt.replace(old_context, compact_data, 1)
+            else:
+                state.prompt += "\n\n" + compact_data
 
         state.compaction_count += 1
         state.last_compaction_turn = state.turns

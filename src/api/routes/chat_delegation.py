@@ -990,11 +990,9 @@ def _maybe_dcp_seed_context(
                 seed_tokens=seed_tokens,
                 seed_files_count=seed_files_count,
             )
-            return (
-                f"{base_ctx}\n\n[DCP pre-assembled context]\n{combined_seed}".strip()
-                if base_ctx
-                else combined_seed
-            )
+            from .esc_control_packet import bound_seed
+
+            return bound_seed(base_ctx, combined_seed, budget, conservative_char_estimator)
 
         _emit_dcp_seed_telemetry(
             seed_telemetry_out,
@@ -1234,9 +1232,13 @@ def _run_specialist_loop(
     specialist_time_budget_s = (
         min(_specialist_cap, float(time_budget_s)) if time_budget_s is not None else _specialist_cap
     )
-    q_for_specialist = _trim_block(question, cfg.specialist_question_chars)
-    brief_for_specialist = _trim_block(brief, cfg.specialist_brief_chars)
-    ctx_for_specialist = _trim_block(context, cfg.specialist_context_chars)
+    from .esc_control_packet import arm1_enabled, recipient_token_counter
+
+    packet_on = arm1_enabled()
+    packet_counter = recipient_token_counter(primitives, delegate_to) if packet_on else None
+    q_for_specialist = question if packet_on else _trim_block(question, cfg.specialist_question_chars)
+    brief_for_specialist = brief if packet_on else _trim_block(brief, cfg.specialist_brief_chars)
+    ctx_for_specialist = context if packet_on else _trim_block(context, cfg.specialist_context_chars)
     specialist_started = time.perf_counter()
     deleg_repl: Any = None
     _dcp_prior_telemetry: dict[str, Any] = {}
@@ -1336,6 +1338,9 @@ def _run_specialist_loop(
                     last_output=deleg_last_output,
                     last_error=deleg_last_error,
                     is_coding=_is_coding,
+                    ctx_for_specialist=ctx_for_specialist,
+                    corpus_ctx=corpus_ctx,
+                    count_tokens=packet_counter,
                     separate_system=(
                         delegate_to == "coder_escalation"
                         and _is_coding

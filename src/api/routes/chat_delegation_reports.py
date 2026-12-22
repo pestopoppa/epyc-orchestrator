@@ -160,10 +160,16 @@ def _build_compact_specialist_prompt(
     *,
     is_coding: bool = False,
     separate_system: bool = False,
+    ctx_for_specialist: str = "",
+    corpus_ctx: str = "",
+    count_tokens=None,
 ) -> str | tuple[str, str]:
     """Compact specialist prompt for delegated mode to reduce prefill cost."""
     from src.features import features as _features
 
+    from .esc_control_packet import arm1_enabled
+
+    packet_on = arm1_enabled()
     fence_on = bool(_features().delegation_scope_fence)
     delegate_role = _normalize_delegate_role(delegate_to)
     # Load role-specific instructions if available (hot-swap)
@@ -181,7 +187,7 @@ def _build_compact_specialist_prompt(
         pass
     fence_block = ""
     if fence_on:
-        if turn > 0:
+        if turn > 0 and not packet_on:
             role_instructions = _ROLE_CONTINUATION_REMINDER + "\n\n"
         fence_block = _render_scope_fence(scope_fence or _parse_inline_scope(brief))
 
@@ -225,6 +231,48 @@ def _build_compact_specialist_prompt(
     from src.prompt_builders.untrusted_data import (
         append_untrusted_data_field,
         delegation_untrusted_data_field,
+    )
+
+    if packet_on:
+        from .esc_control_packet import EditSpan, Track, build_packet, digest, visible_edit_spans
+
+        if not callable(count_tokens):
+            raise ValueError("Arm 1 requires a recipient tokenizer")
+        # These are switch-visible context blocks, not inferred file contents.
+        # A caller must retrieve any missing file/signature evidence through the REPL.
+        edit_spans, missing_spans = visible_edit_spans(
+            "\n".join((question, brief, ctx_for_specialist, corpus_ctx))
+        )
+        spans = edit_spans + tuple(
+            EditSpan(label, 1, text, digest(text))
+            for label, text in (("REPL context", ctx_for_specialist), ("corpus context", corpus_ctx))
+            if text
+        )
+        packet = build_packet(
+            rules=f"{preamble}{role_instructions}{output_instruction}",
+            task=question,
+            snapshot=digest(
+                ctx_for_specialist + "\0" + corpus_ctx + "\0"
+                + "\n".join(f"{span.path}:{span.start}:{span.sha256}" for span in spans)
+            ),
+            spans=spans,
+            tracks=(Track(brief, "unverified", last_error or "no test result supplied", last_error),),
+            pointers=(brief, last_error),
+            count_tokens=count_tokens,
+            latest_error=last_error,
+            next_action=brief + ("\nLatest output:\n" + last_output if last_output else ""),
+            missing=missing_spans + (
+                "Caller/test contracts not supplied must be retrieved through tools.",
+            ),
+        )
+        prompt = packet.text
+        if fence_block:
+            prompt += "\n" + fence_block
+        return (system, prompt) if system is not None else prompt
+
+    # Keep available evidence visible in compact mode, including separate-system calls.
+    prompt = append_untrusted_data_field(
+        prompt, [("specialist context", ctx_for_specialist), ("corpus context", corpus_ctx)]
     )
 
     if delegation_untrusted_data_field():
