@@ -269,7 +269,43 @@ def preexec_gate(
     return GateDecision(False, f"pre-exec gate blocked {tool_name}: {', '.join(cats)}", tuple(cats))
 
 
+def args_digest(tool_name: str, args: Mapping[str, Any] | None) -> str:
+    """SHA-256 over canonical JSON (sorted keys, no whitespace) of tool name + args."""
+    import hashlib
+    import json
+
+    blob = json.dumps([tool_name, args or {}], sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def preexec_gate_bound(
+    tool_name: str,
+    args: Mapping[str, Any] | None,
+    *,
+    approved_digest: str | None = None,
+    enabled: bool | None = None,
+    **kwargs: Any,
+) -> GateDecision:
+    """preexec_gate plus approval binding to the exact canonical args digest.
+
+    Default OFF (env ORCHESTRATOR_PREEXEC_ARG_BINDING=1): behaves exactly like preexec_gate.
+    """
+    import os
+
+    on = (os.environ.get("ORCHESTRATOR_PREEXEC_ARG_BINDING") == "1") if enabled is None else enabled
+    base = preexec_gate(tool_name, args, **kwargs)
+    if not on or approved_digest is None:
+        return base
+    if args_digest(tool_name, args) != approved_digest:
+        return GateDecision(False, f"pre-exec gate blocked {tool_name}: args_digest_mismatch",
+                            ("args_digest_mismatch",))
+    return _GATE_ALLOW
+
+
 __all__ = [
+    "args_digest",
+    "preexec_gate_bound",
     "CanaryVerdict",
     "GateDecision",
     "HIERARCHY_PREAMBLE",
@@ -278,3 +314,28 @@ __all__ = [
     "strip_tool_output_envelope",
     "wrap_tool_output",
 ]
+
+
+# ---------------------------------------------------------------------------
+# OpenShell policy-delta reachability review
+# ---------------------------------------------------------------------------
+def _pol_set(policy: Mapping[str, Any] | None, key: str) -> set[str]:
+    v = (policy or {}).get(key) or []
+    return {str(x) for x in ([v] if isinstance(v, str) else v)}
+
+
+def review_policy_delta_reachability(
+    old_policy: Mapping[str, Any] | None, new_policy: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Flag policy diffs that widen reachability: new network hosts / wildcards,
+    new host filesystem roots, or removed deny rules. Returns
+    ``{"requires_review": bool, "findings": [str, ...]}``."""
+    findings: list[str] = []
+    for h in sorted(_pol_set(new_policy, "network_hosts") - _pol_set(old_policy, "network_hosts")):
+        kind = "wildcard network host" if "*" in h else "new network host"
+        findings.append(f"{kind} added: {h}")
+    for p in sorted(_pol_set(new_policy, "filesystem_roots") - _pol_set(old_policy, "filesystem_roots")):
+        findings.append(f"new host filesystem root reachable: {p}")
+    for d in sorted(_pol_set(old_policy, "deny") - _pol_set(new_policy, "deny")):
+        findings.append(f"deny rule relaxed: {d}")
+    return {"requires_review": bool(findings), "findings": findings}

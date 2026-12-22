@@ -1356,3 +1356,11 @@ def execute_structured_in_lane(env: Any, code: str, start_time: float, tool_call
         return ExecutionResult(output=observation, is_final=False, elapsed_seconds=elapsed)
     finally:
         env._finalize_active_chain_meta()
+
+
+def leaked_non_stdio_fds(pid: int) -> list[int]:
+    """FDs >2 open in ``pid`` (Linux /proc). Regression probe for close_fds/CLOEXEC."""
+    try:
+        return sorted(int(n) for n in os.listdir(f"/proc/{pid}/fd") if int(n) > 2)
+    except (OSError, ValueError):
+        return []

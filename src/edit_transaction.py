@@ -518,6 +518,8 @@ def run_edit_transaction(
     stage_retained: bool = False,
     staging_root: Path | str | None = None,
     fail_on_taint: bool = False,
+    evidence_requirements: Sequence[dict[str, Any]] | None = None,
+    evidence_observations: dict[str, str | bytes] | None = None,
 ) -> tuple[EditResult, str]:
     """End-to-end: assemble -> one-shot prompt -> single model call -> parse -> transactional apply.
     `llm_call` is any prompt->text callable (orchestrator primitives, or a direct chat client).
@@ -552,6 +554,14 @@ def run_edit_transaction(
             "staging_root": staging_root,
             "fail_on_taint": fail_on_taint,
         }
+    if evidence_requirements is not None and evidence_gate_enabled():
+        ev_ok, ev_problems = check_completion_evidence(
+            evidence_requirements, evidence_observations or {}, enabled=True
+        )
+        if not ev_ok:  # fail-closed before any model call or write
+            return EditResult(
+                ok=False, error="EvidenceGateError: " + "; ".join(ev_problems)
+            ), ""
     try:
         files_ctx = assemble_context(root, target_files)
     except EditScopeError as e:
@@ -2740,3 +2750,39 @@ def _apply_edit_transaction_shepherd(
         commit_verdict=verdict,
         summary=f"confined edit transaction applied: {len(canon_writes)} write(s), {len(canon_deletes)} delete(s)",
     )
+
+
+# ---------------------------------------------------------------------------
+# NOCA evidence-cited completion gate (default OFF: ORCHESTRATOR_EDIT_EVIDENCE_GATE=1)
+# ---------------------------------------------------------------------------
+def evidence_gate_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_EDIT_EVIDENCE_GATE") == "1"
+
+
+def observation_hash(observation: str | bytes) -> str:
+    data = observation.encode("utf-8") if isinstance(observation, str) else observation
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_completion_evidence(
+    requirements: Sequence[dict[str, Any]],
+    observations: dict[str, str | bytes],
+    *,
+    enabled: bool | None = None,
+) -> tuple[bool, list[str]]:
+    """Each requirement ``{"id", "obs_id", "sha256"}`` must cite a recorded observation
+    whose recomputed hash matches. Disabled => always (True, []). Enabled with no
+    requirements fails closed."""
+    on = evidence_gate_enabled() if enabled is None else enabled
+    if not on:
+        return True, []
+    if not requirements:
+        return False, ["no evidence-cited requirements"]
+    problems: list[str] = []
+    for req in requirements:
+        rid, oid = str(req.get("id", "?")), req.get("obs_id")
+        if oid not in observations:
+            problems.append(f"{rid}: observation {oid!r} not recorded")
+        elif observation_hash(observations[oid]) != req.get("sha256"):
+            problems.append(f"{rid}: observation hash mismatch")
+    return (not problems), problems

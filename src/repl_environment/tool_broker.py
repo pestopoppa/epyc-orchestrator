@@ -155,3 +155,47 @@ def error_record(exc: BaseException) -> dict[str, Any]:
     mro = [c.__name__ for c in type(exc).__mro__
            if getattr(builtins, c.__name__, None) is c and issubclass(c, Exception)]
     return {"type": type(exc).__name__, "msg": str(exc), "args": eargs, "mro": mro}
+
+
+# ---------------------------------------------------------------------------
+# Endpoint-scoped credential placeholders + revocation generations (default OFF)
+# ---------------------------------------------------------------------------
+import os as _os
+
+
+def scoped_placeholders_enabled() -> bool:
+    return _os.environ.get("ORCHESTRATOR_BROKER_SCOPED_PLACEHOLDERS") == "1"
+
+
+class PlaceholderScopeError(PermissionError):
+    pass
+
+
+class PlaceholderTable:
+    """Sandbox sees only ``{{cred:name}}``; host resolves it iff endpoint is allowed and
+    the placeholder's generation is current. ``revoke`` bumps the generation."""
+
+    def __init__(self, *, enabled: bool | None = None) -> None:
+        self.enabled = scoped_placeholders_enabled() if enabled is None else enabled
+        self._secrets: dict[str, tuple[str, frozenset[str]]] = {}
+        self._gen = 0
+
+    def register(self, name: str, secret: str, endpoints: Any) -> tuple[str, int]:
+        self._secrets[name] = (secret, frozenset(endpoints))
+        return f"{{{{cred:{name}}}}}", self._gen
+
+    def revoke(self) -> int:
+        self._gen += 1
+        return self._gen
+
+    def resolve(self, name: str, endpoint: str, generation: int) -> str:
+        if name not in self._secrets:
+            raise PlaceholderScopeError(f"unknown placeholder {name!r}")
+        secret, allowed = self._secrets[name]
+        if not self.enabled:
+            return secret
+        if generation != self._gen:
+            raise PlaceholderScopeError("placeholder revoked (stale generation)")
+        if endpoint not in allowed:
+            raise PlaceholderScopeError(f"endpoint {endpoint!r} not allowed for {name!r}")
+        return secret
