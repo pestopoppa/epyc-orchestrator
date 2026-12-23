@@ -8,14 +8,20 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import stat
 import subprocess
 import threading
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from urllib.parse import urlparse
+
+from src.reviewer.t3code_evidence_boundary import AuditRecord, authorize_action
 
 
 class ProbeRefused(ValueError):
@@ -126,8 +132,13 @@ class FakeUpstream:
             self._thread.join(timeout=2)
 
 
-def send_probe_request(url: str, body: dict, *, session_id: str) -> dict:
+def send_probe_request(url: str, body: dict, *, session_id: str,
+                       audit_persist: Callable[[AuditRecord], None] | None = None,
+                       server_approval: str = "pending") -> dict:
     validate_upstream(url)
+    authorize_dispatch(session_id, {"op": "probe_request", "url": url}, audit_persist,
+                       server_approval=server_approval)
+    body = {**body, "x_tool_mode": "client", "x_memory": "off", "x_session_id": session_id}
     headers = {"Content-Type": "application/json", "x_tool_mode": "client", "x_memory": "off",
                "x_session_id": session_id, "x_compaction_opt_out": "explicit"}
     request = Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
@@ -137,3 +148,79 @@ def send_probe_request(url: str, body: dict, *, session_id: str) -> dict:
     except HTTPError as exc:
         return {"status": exc.code, "body": json.loads(exc.read()), "cancelled": False}
 
+
+# ---- fail-closed evidence wire -------------------------------------------------------------
+
+def authorize_dispatch(session_id: str, action: dict, persist: Callable[[AuditRecord], None] | None,
+                       *, server_approval: str = "pending") -> str:
+    """Persist an intent record then a verdict; raise before any side effect on failure/deny."""
+    if persist is None:
+        raise ProbeRefused("audit sink required: refusing to dispatch without evidence persistence")
+    intent_id = f"intent-{uuid.uuid4().hex[:12]}"
+    try:
+        persist(AuditRecord.artifact(session_id, f"{intent_id}-intent", name="probe_intent",
+                                     content=json.dumps(action, sort_keys=True, default=str).encode()))
+        allowed = authorize_action(session_id=session_id, intent_id=intent_id,
+                                   event_id=f"{intent_id}-verdict", action=action,
+                                   server_approval=server_approval, persist=persist)  # type: ignore[arg-type]
+    except Exception as exc:
+        raise ProbeRefused(f"audit persistence/authorization failed closed: {exc}") from exc
+    if not allowed:
+        raise ProbeRefused("action denied by evidence boundary")
+    return intent_id
+
+
+# ---- CLI hardening -------------------------------------------------------------------------
+
+_FORBIDDEN_TOKENS = ("--lan", "0.0.0.0", "full-access")
+
+
+def harden_cli_args(args: list[str]) -> list[str]:
+    for arg in args:
+        low = str(arg).lower()
+        if any(tok in low for tok in _FORBIDDEN_TOKENS):
+            raise ProbeRefused(f"refused CLI argument {arg!r}: LAN/0.0.0.0/full-access are forbidden")
+    return list(args) if "--no-connect" in args else [*args, "--no-connect"]
+
+
+def isolated_t3code_home(base: Path) -> Path:
+    """Per-run T3CODE_HOME with 0700 enforced and asserted on userdata/secrets dirs."""
+    home = base.resolve()
+    for sub in ("", "userdata", "secrets"):
+        d = home / sub if sub else home
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(0o700)
+        if stat.S_IMODE(d.stat().st_mode) != 0o700:
+            raise ProbeRefused(f"{d} is not mode 0700")
+    return home
+
+
+def auth_metadata() -> dict[str, str | int]:
+    return {"app_plane": "dpop", "cli_plane": "cli_bearer", "link_expiry_days": 30}
+
+
+def cgroup_scope_prefix(unit: str, *, memory_high: str = "2G", memory_max: str = "3G") -> list[str]:
+    """Transient user scope (never a .slice, never OOMPolicy=) bounding memory via cgroup v2."""
+    if unit.endswith(".slice"):
+        raise ProbeRefused("transient scope required, not a slice")
+    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
+            "-p", f"MemoryHigh={memory_high}", "-p", f"MemoryMax={memory_max}", "--"]
+
+
+def spawn_cli(args: list[str], *, home: Path, upstream_url: str, session_id: str,
+              audit_persist: Callable[[AuditRecord], None] | None, use_cgroup: bool = True,
+              memory_high: str = "2G", memory_max: str = "3G", server_approval: str = "pending",
+              **run_kwargs) -> dict:
+    """Authorize (fail-closed), then run the CLI with DEVNULL stdin inside a bounded scope."""
+    safe = harden_cli_args(args)
+    t3home = isolated_t3code_home(home / "t3code")
+    env = {**isolated_environment(home, upstream_url, session_id=session_id), "T3CODE_HOME": str(t3home)}
+    cmd = safe
+    if use_cgroup:
+        cmd = [*cgroup_scope_prefix(f"t3probe-{uuid.uuid4().hex[:8]}", memory_high=memory_high,
+                                    memory_max=memory_max), *safe]
+    authorize_dispatch(session_id, {"op": "spawn_cli", "argv": cmd}, audit_persist,
+                       server_approval=server_approval)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env, capture_output=True, **run_kwargs)
+    return {"argv": cmd, "argv_str": shlex.join(cmd), "returncode": proc.returncode,
+            "auth": auth_metadata(), "t3code_home": str(t3home)}

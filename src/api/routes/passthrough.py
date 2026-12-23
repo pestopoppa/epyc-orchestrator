@@ -203,7 +203,18 @@ def _allowed_roles() -> set[str] | None:
     return {r.strip() for r in raw.split(",") if r.strip()}
 
 
+def _has_proxy_headers(http_request: Request) -> bool:
+    for key in http_request.headers.keys():
+        low = key.lower()
+        if low in ("x-forwarded-for", "forwarded", "x-real-ip") or low.startswith("tailscale-"):
+            return True
+    return False
+
+
 def _require_local(http_request: Request) -> str:
+    if _has_proxy_headers(http_request):
+        logger.warning("Rejected passthrough request carrying proxy/forwarded headers")
+        raise HTTPException(status_code=403, detail="Passthrough is only allowed from localhost")
     client_ip = http_request.client.host if http_request.client else "unknown"
     if client_ip not in LOCAL_HOSTS:
         logger.warning("Rejected passthrough request from non-localhost: %s", client_ip)

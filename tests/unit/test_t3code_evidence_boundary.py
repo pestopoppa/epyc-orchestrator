@@ -117,3 +117,12 @@ def test_authenticated_approval_requires_persisted_verdict():
         record.payload = b"altered"
     with pytest.raises(ValueError, match="immutable bytes"):
         AuditRecord("session", "bad", "tool_stdout", bytearray(b"mutable"))
+
+
+def test_authorize_action_persist_failure_propagates():
+    def boom(_r):
+        raise OSError("sink down")
+
+    with pytest.raises(OSError):
+        authorize_action(session_id="s", intent_id="i", event_id="e", action={"op": "x"},
+                         server_approval="pending", persist=boom)
