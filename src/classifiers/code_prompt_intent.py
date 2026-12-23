@@ -81,6 +81,17 @@ _CHANGE_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _DIFF_INPUT_RE = re.compile(r"(?m)^--- [^\r\n]+\r?\n\+\+\+ [^\r\n]+\r?\n@@ -\d")
+_AUDIT_CODE_ARTIFACT_RE = re.compile(r"\b(?:src|tests|scripts)/[\w.-]", re.IGNORECASE)
+_AUDIT_CODE_SUBJECT_RE = re.compile(
+    r"\b(?:code|callers|call[- ]?sites?|functions?|symbols?|modules?|test\s+suite|"
+    r"repo(?:sitory)?|codebase|imports?)\b",
+    re.IGNORECASE,
+)
+_AUDIT_CODE_CONTEXT_RE = re.compile(
+    r"\b(?:source\s+code|repository\s+callers|function\s+signatures?|"
+    r"module\s+imports?|test\s+suite)\b",
+    re.IGNORECASE,
+)
 _NUMBERED_LINE_EXCERPT_RE = re.compile(r"(?:^|\n|\\n|\"\s*)\s*1:\s+\S")
 
 _PROOF_RE = re.compile(
@@ -172,10 +183,12 @@ _MATH_SYNTAX_RE = re.compile(
 )
 _CONTEXT_DIVIDER_RE = re.compile(r"\n---\s*CONTEXT\s*---\n", re.IGNORECASE)
 _READ_ONLY_ANALYSIS_RE = re.compile(
-    r"\b(?:inspect(?:ing)?|analy[sz](?:e|ing)|diagnos(?:e|ing)|debug(?:ging)?|"
+    r"\b(?:(?:inspect(?:ing)?|analy[sz](?:e|ing)|diagnos(?:e|ing)|debug(?:ging)?|"
     r"triag(?:e|ing)|review(?:ing)?|summari[sz](?:e|ing)|interpret(?:ing)?|explain(?:ing)?|"
-    r"identify(?:ing)?|classify(?:ing)?|compar(?:e|ing)|find|determine|what|which|why|based\s+on|given)\b"
-    r".{0,180}?\b(?:logs?|stdout|stderr|error\s+outputs?|failure\s+modes?|"
+    r"identify(?:ing)?|classify(?:ing)?|compar(?:e|ing)|find|determine)\b.{0,180}?|"
+    r"(?:based\s+on|given)\s+(?:the\s+|these\s+|this\s+)?|"
+    r"(?:what|which|why)\b.{0,180}?\b(?:these|this|the\s+following|the\s+attached|the\s+provided)\s+)"
+    r"\b(?:logs?(?!\s*(?:\(|base\b|of\s+\d))|stdout|stderr|error\s+outputs?|failure\s+modes?|"
     r"exit\s+(?:codes?|status)|timestamps?|status\s+records?|incident\s+(?:reports?|timelines?)|"
     r"stack\s+traces?|diffs?|patch(?:es)?|commits?|PRs?|pull\s+requests?)\b|"
     r"\b(?:scope|plan|prioriti[sz]e|partition|split|dispatch|assign|schedule|"
@@ -245,14 +258,34 @@ def _is_strict_budget_compaction_prompt(prompt: str) -> bool:
     return _strict_compaction_limit(prompt) is not None
 
 
-def _is_code_impact_audit_prompt(prompt: str) -> bool:
-    directive = _FENCED_BLOCK_RE.sub("\n", prompt)
+def _is_code_impact_audit_prompt(prompt: str, context: str = "") -> bool:
+    raw_directive = _FENCED_BLOCK_RE.sub("\n", _directive_without_context(prompt))
+    directive = (
+        f"{raw_directive[:1500]}\n{raw_directive[-1500:]}"
+        if len(raw_directive) > 3000
+        else raw_directive
+    )
+    evidence_text = f"{directive}\n{context[:2500]}"
+    text = f"{prompt}\n{context}"
+    diff_input = _DIFF_INPUT_RE.search(text)
     return bool(
         _AUDIT_ACTION_RE.search(directive)
         and _AUDIT_TARGET_RE.search(directive)
-        and (_CHANGE_CONTEXT_RE.search(directive) or _DIFF_INPUT_RE.search(prompt))
-        and not _has_affirmative_match(_PATCH_REQUEST_RE, directive)
+        and (_CHANGE_CONTEXT_RE.search(directive) or diff_input)
+        and not _PATCH_REQUEST_RE.search(directive)
         and not _is_strict_budget_compaction_prompt(prompt)
+        and (
+            diff_input
+            or _SOURCE_PATH_RE.search(evidence_text)
+            or _AUDIT_CODE_ARTIFACT_RE.search(evidence_text)
+            or _AUDIT_CODE_SUBJECT_RE.search(directive)
+            or _AUDIT_CODE_CONTEXT_RE.search(evidence_text)
+            or _SOURCE_SYNTAX_RE.search(evidence_text)
+            or any(
+                block["info"].strip().lower().partition(" ")[0] in _CODE_FENCE_TAGS
+                for block in _FENCED_BLOCK_RE.finditer(text)
+            )
+        )
     )
 
 
@@ -267,7 +300,7 @@ def _directive_without_context(prompt: str) -> str:
 
 def _has_coder_specialist_intent(prompt: str, context: str) -> bool:
     """Protect requested code changes, execution reasoning, and technical problems."""
-    if _is_inline_patch_prompt(prompt, context) or _is_code_impact_audit_prompt(prompt):
+    if _is_inline_patch_prompt(prompt, context) or _is_code_impact_audit_prompt(prompt, context):
         return True
 
     directive = _directive_without_context(prompt)
@@ -293,6 +326,14 @@ def _has_coder_specialist_intent(prompt: str, context: str) -> bool:
         or _STEM_REASONING_RE.search(directive)
         or _MATH_SYNTAX_RE.search(directive)
         or (_SCIENTIFIC_TOPIC_RE.search(directive) and len(_CHOICE_RE.findall(directive)) >= 2)
+    )
+
+
+def _is_read_only_analysis_prompt(prompt: str, context: str) -> bool:
+    return (
+        os.environ.get("ORCHESTRATOR_FRONTDOOR_OVER_CODER_GUARD", "1") != "0"
+        and not _has_coder_specialist_intent(prompt, context)
+        and bool(_READ_ONLY_ANALYSIS_RE.search(_directive_without_context(prompt)))
     )
 
 

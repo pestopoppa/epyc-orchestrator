@@ -37,6 +37,7 @@ from src.classifiers.code_prompt_intent import (
     INLINE_PATCH_ROLES,
     _is_code_impact_audit_prompt,
     _is_inline_patch_prompt,
+    _is_read_only_analysis_prompt,
     _strict_compaction_limit,
 )
 from src.env_parsing import env_int
@@ -388,7 +389,7 @@ def _execute_direct_with_budget(
         request.prompt, request.context
     )
     compaction_limit = _strict_compaction_limit(request.prompt)
-    code_impact_audit = _is_code_impact_audit_prompt(request.prompt)
+    code_impact_audit = _is_code_impact_audit_prompt(request.prompt, request.context or "")
     generic_followups = not (inline_patch or compaction_limit)
     is_mcq = generic_followups and not code_impact_audit and bool(_MCQ_RE.search(request.prompt))
     mcq_tokens = _MCQ_MAX_TOKENS
@@ -501,8 +502,15 @@ def _execute_direct_with_budget(
         stop_seqs = [stop for stop in stop_seqs if stop != "\n\n\n"]
 
     strictly_pinned = routing.routing_strategy in ("bounded_direct_tool", "strict_budget_compaction")
-    keep_off_coder = strictly_pinned or routing.routing_strategy.endswith(
-        (":long_doc_frontdoor", ":frontdoor_non_code_demotion")
+    keep_off_coder = (
+        strictly_pinned
+        or routing.routing_strategy.endswith(
+            (":long_doc_frontdoor", ":frontdoor_non_code_demotion")
+        )
+        or (
+            str(initial_role) == "frontdoor"
+            and _is_read_only_analysis_prompt(request.prompt, request.context or "")
+        )
     )
     gate_mode = uncertainty_gate_mode()
     gate_enabled = (

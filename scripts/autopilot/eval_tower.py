@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -3624,16 +3625,18 @@ class QuestionResult:
 
 
 class _EvalBatchResults(list[QuestionResult]):
-    """List-compatible batch output with its separate sidecar write status."""
+    """List-compatible batch output with sidecar and early-abort metadata."""
 
     def __init__(
         self,
         results: Sequence[QuestionResult],
         *,
         sidecar_persistence: dict[str, Any],
+        early_abort_k: int | None = None,
     ) -> None:
         super().__init__(results)
         self.sidecar_persistence = sidecar_persistence
+        self.early_abort_k = early_abort_k
 
 
 def _question_sidecar_status(results: Sequence[QuestionResult]) -> dict[str, Any] | None:
@@ -6052,6 +6055,26 @@ class EvalTower:
         concurrency=1, behavior matches the legacy serial loop.
         """
         n = len(questions)
+        startup_abort_k = _env_int("AUTOPILOT_EVAL_STARTUP_ABORT_K", 10)
+        startup_failures_remaining = startup_abort_k if 0 < startup_abort_k < n else 0
+        early_abort_k = None
+
+        def observe_startup_result(result: QuestionResult) -> None:
+            nonlocal startup_failures_remaining, early_abort_k
+            if not startup_failures_remaining:
+                return
+            if not result.error:
+                startup_failures_remaining = 0
+                return
+            startup_failures_remaining -= 1
+            if startup_failures_remaining == 0:
+                early_abort_k = startup_abort_k
+                log.warning(
+                    "%s aborting eval batch: first %d completed questions all had infra errors",
+                    label or "eval",
+                    startup_abort_k,
+                )
+
         sidecar_status = _new_question_sidecar_status(n)
         if n == 0:
             sidecar_status["completed_n"] = 0
@@ -6368,6 +6391,9 @@ class EvalTower:
                     account_retries(i, results[i])
                     append_question_result(i, results[i])
                     serial_done += 1
+                    observe_startup_result(results[i])
+                    if early_abort_k is not None:
+                        break
                     if serial_backend_drain_reports and not serial_backend_drain_reports[-1].get(
                         "success"
                     ):
@@ -6423,6 +6449,9 @@ class EvalTower:
                             append_question_result(j, results[j])
                         break
                 for idx in serial_deferred:
+                    if early_abort_k is not None:
+                        results[idx] = None
+                        continue
                     if results[idx] is not None:
                         transient_retries_by_idx[idx] -= 1
                         prior_elapsed_by_idx[idx] -= results[idx].elapsed_s
@@ -6438,7 +6467,9 @@ class EvalTower:
                     ]
                 append_complete_marker(len(out), batch_wall_s)
                 finalize_sidecar_status(len(out))
-                return _EvalBatchResults(out, sidecar_persistence=sidecar_status)
+                return _EvalBatchResults(
+                    out, sidecar_persistence=sidecar_status, early_abort_k=early_abort_k
+                )
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
                 if writer is not None:
@@ -6468,6 +6499,7 @@ class EvalTower:
         score_future_to_idx: dict[Future, int] = {}
         model_score_futures: set[Future] = set()
         deferred_model_scores: deque[tuple[int, _GenOutcome]] = deque()
+        completed_futures: SimpleQueue[Future] = SimpleQueue()
         gen_ended_at: dict[int, float] = {}
         lane_active: dict[str, int] = {key: 0 for key in lane_capacities}
         lane_cohort: dict[str, str] = {}
@@ -6529,7 +6561,9 @@ class EvalTower:
                         continue
                     lane_active[lane_key] += lane_units
                     lane_cohort[lane_key] = lane.cohort
-                    gen_future_to_idx[gen_ex.submit(self._generate_question, gq, client)] = idx
+                    gen_fut = gen_ex.submit(self._generate_question, gq, client)
+                    gen_future_to_idx[gen_fut] = idx
+                    gen_fut.add_done_callback(completed_futures.put)
                     admitted = True
                     break
                 if not admitted:
@@ -6578,6 +6612,7 @@ class EvalTower:
                 )
                 score_future_to_idx[score_fut] = idx
                 model_score_futures.add(score_fut)
+                score_fut.add_done_callback(completed_futures.put)
 
         def finalize_scored(
             idx: int, result: QuestionResult, *, generated_at_s: float | None
@@ -6590,6 +6625,7 @@ class EvalTower:
                 idx, result, generated_at_s=generated_at_s, scored_at_s=time.time()
             )
             done += 1
+            observe_startup_result(result)
             correct_so_far = sum(1 for r in results if r and r.correct)
             self._emit_progress(
                 label=label,
@@ -6616,7 +6652,9 @@ class EvalTower:
                 )
 
         try:
-            while pending_gen or gen_future_to_idx or score_future_to_idx or deferred_model_scores:
+            while early_abort_k is None and (
+                pending_gen or gen_future_to_idx or score_future_to_idx or deferred_model_scores
+            ):
                 admit_generation()
                 admit_deferred_model_scoring()
                 pending = set(gen_future_to_idx) | set(score_future_to_idx)
@@ -6626,12 +6664,11 @@ class EvalTower:
                     # not saturated, and saturation implies live score futures).
                     # Break defensively rather than spin.
                     break
-                completed, _ = wait(
-                    pending,
-                    timeout=no_progress_timeout_s,
-                    return_when=FIRST_COMPLETED,
-                )
-                if not completed:
+                # Observe results in completion-notification order, even when
+                # several futures finish before the coordinator wakes up.
+                try:
+                    completed = [completed_futures.get(timeout=no_progress_timeout_s)]
+                except Empty:
                     # No generation OR scoring future advanced within the window
                     # (covers a hung scorer just like a hung generation).
                     elapsed = time.time() - batch_start
@@ -6710,7 +6747,11 @@ class EvalTower:
                     model_score_futures.clear()
                     break
 
+                while not completed_futures.empty():
+                    completed.append(completed_futures.get_nowait())
                 for fut in completed:
+                    if early_abort_k is not None:
+                        break
                     if fut in gen_future_to_idx:
                         idx = gen_future_to_idx.pop(fut)
                         lane_key = question_lanes[idx].key
@@ -6768,6 +6809,7 @@ class EvalTower:
                                 client,
                             )
                             score_future_to_idx[score_fut] = idx
+                            score_fut.add_done_callback(completed_futures.put)
                     else:
                         idx = score_future_to_idx.pop(fut)
                         model_score_futures.discard(fut)
@@ -6796,16 +6838,17 @@ class EvalTower:
             if pre_model_drain_attempted or generation_client_timeout_seen:
                 certify_backend_drain("pre_batch_finalize")
 
-            for i, q in enumerate(questions):
-                if results[i] is None:
-                    results[i] = self._failed_question_result(
-                        q,
-                        elapsed_s=time.time() - batch_start,
-                        error="eval_cancelled_after_no_progress_timeout",
-                    )
-                    results[i].eval_concurrency = workers
-                    append_question_result(i, results[i])
-            if log_every and done % log_every:
+            if early_abort_k is None:
+                for i, q in enumerate(questions):
+                    if results[i] is None:
+                        results[i] = self._failed_question_result(
+                            q,
+                            elapsed_s=time.time() - batch_start,
+                            error="eval_cancelled_after_no_progress_timeout",
+                        )
+                        results[i].eval_concurrency = workers
+                        append_question_result(i, results[i])
+            if early_abort_k is None and log_every and done % log_every:
                 correct_so_far = sum(1 for r in results if r and r.correct)
                 log.info(
                     "%s progress: %d/%d (%.0f%% correct, concurrency=%d)",
@@ -6830,7 +6873,9 @@ class EvalTower:
                 r.eval_backend_drain_reports = [dict(item) for item in backend_drain_reports]
             append_complete_marker(len(out), batch_wall_s)
             finalize_sidecar_status(len(out))
-            return _EvalBatchResults(out, sidecar_persistence=sidecar_status)
+            return _EvalBatchResults(
+                out, sidecar_persistence=sidecar_status, early_abort_k=early_abort_k
+            )
         finally:
             if writer is not None:
                 writer.close()
@@ -7632,6 +7677,13 @@ class EvalTower:
         sidecar_status = _question_sidecar_status(results)
         if sidecar_status is not None:
             result.details["question_sidecar_persistence"] = sidecar_status
+        early_abort_k = getattr(results, "early_abort_k", None)
+        if early_abort_k is not None:
+            result.details.update(
+                infra_aborted=True,
+                early_abort_reason="startup_outage_first_k_infra_failed",
+                early_abort_k=early_abort_k,
+            )
         return result
 
     def _aggregate_decision_partitions(
@@ -7667,6 +7719,9 @@ class EvalTower:
             )
 
         result.question_results = full_result.question_results
+        for key in ("infra_aborted", "early_abort_reason", "early_abort_k"):
+            if key in full_result.details:
+                result.details[key] = full_result.details[key]
         if isinstance(result.details, dict):
             # Parse-failure / judge-parse counters are batch-wide telemetry.
             result.details["parse_failure_scope"] = "full_batch"
@@ -8555,7 +8610,14 @@ class EvalTower:
                     )
                     results = list(head_results) + list(tail_results)
                     if merged_sidecar is not None:
-                        results = _EvalBatchResults(results, sidecar_persistence=merged_sidecar)
+                        results = _EvalBatchResults(
+                            results,
+                            sidecar_persistence=merged_sidecar,
+                            early_abort_k=(
+                                getattr(head_results, "early_abort_k", None)
+                                or getattr(tail_results, "early_abort_k", None)
+                            ),
+                        )
                     questions = head + rest
             else:
                 results = self._eval_batch(questions, client, log_every=50, label="T2")
