@@ -32,6 +32,13 @@ from src.api.routes.chat_pipeline.telemetry import (
 )
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
 from src.api.structured_logging import task_extra
+from src.classifiers.code_prompt_intent import (
+    CODE_IMPACT_AUDIT_HINT,
+    INLINE_PATCH_ROLES,
+    _is_code_impact_audit_prompt,
+    _is_inline_patch_prompt,
+    _strict_compaction_limit,
+)
 from src.env_parsing import env_int
 from src.llm_primitives import LLMPrimitives
 from src.prompt_builders.code_utils import is_raw_tool_call_leak
@@ -377,13 +384,21 @@ def _execute_direct_with_budget(
 
     # Cap token budget for MCQs to prevent self-doubt loops where the
     # model states the correct answer then second-guesses into a wrong one.
-    is_mcq = bool(_MCQ_RE.search(request.prompt))
+    inline_patch = str(initial_role) in INLINE_PATCH_ROLES and _is_inline_patch_prompt(
+        request.prompt, request.context
+    )
+    compaction_limit = _strict_compaction_limit(request.prompt)
+    code_impact_audit = _is_code_impact_audit_prompt(request.prompt)
+    generic_followups = not (inline_patch or compaction_limit)
+    is_mcq = generic_followups and not code_impact_audit and bool(_MCQ_RE.search(request.prompt))
     mcq_tokens = _MCQ_MAX_TOKENS
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
     is_ds41f = str(initial_role) in DS41F_ROLES
     is_debug_task = bool(_DEBUG_TASK_RE.search(request.prompt))
 
-    if is_mcq:
+    if inline_patch:
+        default_tokens = max(1, env_int("ORCHESTRATOR_DIRECT_PATCH_MAX_TOKENS", 6144))
+    elif is_mcq:
         default_tokens = mcq_tokens
     elif is_code_task:
         default_tokens = _CODE_MAX_TOKENS
@@ -396,7 +411,7 @@ def _execute_direct_with_budget(
             default_tokens = max(512, int(get_config().chat.direct_default_max_tokens))
         except (ImportError, AttributeError, TypeError, ValueError):
             default_tokens = 4096
-    if is_debug_task and not is_mcq:
+    if is_debug_task and generic_followups and not is_mcq:
         default_tokens = max(default_tokens, _CODE_MAX_TOKENS)
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
@@ -414,7 +429,9 @@ def _execute_direct_with_budget(
 
     # Code tasks: prepend code-only instruction to prevent prose rambling
     if (
-        is_code_task
+        generic_followups
+        and not code_impact_audit
+        and is_code_task
         and not is_debug_task
         and not is_mcq
         and not _NON_PYTHON_LANG_RE.search(request.prompt)
@@ -424,7 +441,28 @@ def _execute_direct_with_budget(
             "Start directly with imports or function definitions.\n\n" + direct_prompt
         )
 
-    _hint = _concise_lookup_hint(request.prompt)
+    if inline_patch:
+        _hint = (
+            "Emit the unified diff directly from the provided context in a ```diff block. "
+            "Do not narrate tool inspection steps."
+        )
+    elif compaction_limit:
+        limit, unit = compaction_limit
+        length_hint = (
+            f"Keep the entire answer under {3 * limit} characters (about three characters per token)."
+            if unit == "token"
+            else f"Keep the entire answer within {limit} words and use as few characters as possible."
+        )
+        _hint = (
+            "Use plain text lines only, with no Markdown headers, fences, or filler prose. "
+            "Preserve file paths verbatim without abbreviating them with ..., and preserve hashes, "
+            'numbers, and exact exit-status phrases such as "exited with code N" verbatim. '
+            + length_hint
+        )
+    elif code_impact_audit:
+        _hint = CODE_IMPACT_AUDIT_HINT
+    else:
+        _hint = _concise_lookup_hint(request.prompt)
     if _hint:
         direct_prompt = f"{direct_prompt}\n\n{_hint}"
 
@@ -464,7 +502,8 @@ def _execute_direct_with_budget(
 
     gate_mode = uncertainty_gate_mode()
     gate_enabled = (
-        gate_mode in ("shadow", "enforce")
+        generic_followups
+        and gate_mode in ("shadow", "enforce")
         and str(initial_role) == "frontdoor"
         and (request.n_probs is None or request.n_probs >= 2)
         and len(request.prompt or "") <= 4000
@@ -483,7 +522,14 @@ def _execute_direct_with_budget(
         nonlocal tokens_before_direct
         nonlocal direct_called, primary_direct_meta
         direct_called = True
-        if not is_ds41f:
+        if inline_patch:
+            budget = min(2560, n_tokens * 5 // 12)
+            controls = thinking_controls_scope(
+                enable_thinking=None if budget else False, reasoning_budget_tokens=budget
+            )
+        elif compaction_limit:
+            controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
+        elif not is_ds41f:
             controls = nullcontext()
             if str(initial_role) == "frontdoor":
                 _fd_budget = _frontdoor_hard_thinking_budget(routing, n_tokens=n_tokens)
@@ -552,6 +598,7 @@ def _execute_direct_with_budget(
         return split_orphan_think(output)[1] if is_ds41f else output
 
     cascade_result = None
+    patch_retried = False
     try:
         from src.features import features
         from src.proactive_delegation.consultation_cascade import (
@@ -605,7 +652,8 @@ def _execute_direct_with_budget(
                 return primitives.llm_call(prompt, **kwargs)
 
         if (
-            get_strict_solo_role() is None
+            generic_followups
+            and get_strict_solo_role() is None
             and not _closed_book_fast
             and should_use_consultation_cascade(
                 str(initial_role),
@@ -630,7 +678,7 @@ def _execute_direct_with_budget(
             ):
                 direct_prompt = prepend_initial_analysis(cascade_call, direct_prompt)
             answer = direct_call(default_tokens)
-        answer = answer.strip()
+        answer = answer.strip("\r\n") if inline_patch else answer.strip()
     except Exception as e:
         err_text = str(e).lower()
         if "lock timeout" in err_text or "cancelled" in err_text or "deadline exceeded" in err_text:
@@ -673,14 +721,40 @@ def _execute_direct_with_budget(
         try:
             retry_tokens = _cap_direct_tokens(
                 request,
-                default_tokens if is_ds41f else (mcq_tokens if is_mcq else 4096),
+                default_tokens if inline_patch or is_ds41f else (mcq_tokens if is_mcq else 4096),
             )
             answer = direct_call(retry_tokens)
-            answer = answer.strip()
+            answer = answer.strip("\r\n") if inline_patch else answer.strip()
         except Exception as e2:
             answer = f"[ERROR: Direct LLM call failed after retry: {e2}]"
+    else:
+        if inline_patch and get_strict_solo_role() is None and not answer.lstrip().startswith("[ERROR"):
+            from src.graph.answer_resolution import _looks_like_plan_narration
 
-    if direct_called and os.getenv(
+            try:
+                meta = primitives.get_last_inference_meta() or {}
+                if (
+                    ("--- " not in answer and _looks_like_plan_narration(answer))
+                    or (
+                        meta.get("completion_reason") == "length"
+                        and not ("--- " in answer and "+++ " in answer)
+                    )
+                ):
+                    patch_retried = True
+                    retried = direct_call(
+                        default_tokens,
+                        direct_prompt + "\n\nTools are unavailable; output ONLY the unified diff "
+                        "patch based on the provided context.",
+                    ).strip("\r\n")
+                    if retried.strip() and not retried.lstrip().startswith("[ERROR"):
+                        answer = retried
+            except Exception:
+                log.debug("Direct inline patch retry failed open", exc_info=True)
+
+    can_continue = generic_followups or (
+        inline_patch and not patch_retried and "--- " in answer and "+++ " in answer
+    )
+    if can_continue and direct_called and os.getenv(
         "ORCHESTRATOR_DIRECT_LENGTH_CONTINUATION", "1"
     ).strip().lower() not in ("0", "false"):
         try:
@@ -715,7 +789,8 @@ def _execute_direct_with_budget(
             log.debug("Direct length continuation failed open", exc_info=True)
 
     if (
-        direct_called
+        generic_followups
+        and direct_called
         and str(initial_role) == "frontdoor"
         and not request.force_role
         and os.getenv("ORCHESTRATOR_DIRECT_ABSTENTION_ESCALATE", "1").strip().lower()
@@ -844,7 +919,8 @@ def _execute_direct_with_budget(
             log.debug("Uncertainty gate failed open", exc_info=True)
 
     if (
-        direct_called
+        generic_followups
+        and direct_called
         and answer
         and answer.strip()
         and not answer.lstrip().startswith("[ERROR")
@@ -1149,7 +1225,7 @@ def _execute_direct_with_budget(
         except Exception:
             log.warning("Post-specialist gate failed open", exc_info=True)
 
-    if _is_raw_tool_call_leak(answer):
+    if generic_followups and _is_raw_tool_call_leak(answer):
         log.warning(
             "Direct lane raw tool_call leak on role=%s; retrying once without tool markup",
             initial_role,
@@ -1180,7 +1256,7 @@ def _execute_direct_with_budget(
     # strip_gemma4_channel_markers() — the helper is still in chat_utils.
 
     # Output formalizer: enforce format constraints
-    if answer and not answer.startswith("[ERROR") and not request.force_role:
+    if generic_followups and answer and not answer.startswith("[ERROR") and not request.force_role:
         should_fmt, fmt_spec = _should_formalize(request.prompt)
         if should_fmt:
             answer = _formalize_output(answer, request.prompt, fmt_spec, primitives)
@@ -1191,7 +1267,7 @@ def _execute_direct_with_budget(
         direct_prompt,
         primitives,
         initial_role,
-        allow_escalation=not bool(request.force_role),
+        allow_escalation=generic_followups and not bool(request.force_role),
         request_id=request.request_id or routing.task_id,
         progress_logger=getattr(state, "progress_logger", None),
         task_id=routing.task_id,

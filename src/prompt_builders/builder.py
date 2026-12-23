@@ -314,6 +314,14 @@ class PromptBuilder:
         # Codemode fix 2: with turn memory on, the previous turns (code + output/error, ~4000-char previews)
         # replace the separate Last Output / Last Error text, which they already contain.
         from src.prompt_builders.turn_memory import render_turn_memory, turn_memory_n
+        from src.classifiers.code_prompt_intent import (
+            CODE_IMPACT_AUDIT_HINT,
+            _is_code_impact_audit_prompt,
+        )
+
+        instruction = "Answer or write code. End with FINAL().\n\n"
+        if turn == 0 and _is_code_impact_audit_prompt(original_prompt):
+            instruction = f"{CODE_IMPACT_AUDIT_HINT}\n{instruction}"
 
         _corvus_active = False
         if corvus_registry is not None:
@@ -360,7 +368,7 @@ class PromptBuilder:
             rules=self._resolve_rules(role),
             state=state if _counter_tail else f"Turn {turn + 1}\n{state}",
             task=original_prompt,
-            instruction="Answer or write code. End with FINAL().\n\n",
+            instruction=instruction,
             turn_tail=f"Turn {turn + 1}" if _counter_tail else "",
         )
 

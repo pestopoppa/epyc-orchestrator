@@ -44,6 +44,7 @@ from src.api.dependencies import dep_app_state
 from src.api.models import ChatRequest, ChatResponse, RewardRequest
 from src.api.state import AppState
 from src.backends.prompt_layout import normalize_source, source_scope, source_stream
+from src.classifiers.code_prompt_intent import INLINE_PATCH_ROLES, _is_inline_patch_prompt
 from src.config import get_config
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.repl_environment import knowledge_fence
@@ -1201,9 +1202,9 @@ async def _handle_chat(
                     and _ans.strip()
                     and not _ans.lstrip().startswith("[ERROR:")
                 ):
-                    from src.graph.helpers import normalize_format_prefix
+                    from src.graph.helpers import normalize_format_prefix, normalize_unified_diff
 
-                    resp.answer = normalize_format_prefix(_ans, request.prompt)
+                    resp.answer = normalize_format_prefix(normalize_unified_diff(_ans), request.prompt)
             except Exception:  # fail-open
                 pass
             if scout_holder.get("report") is not None:
@@ -1363,6 +1364,11 @@ async def _handle_chat(
                 initial_role = Role.FRONTDOOR
         elif forced_mode:
             execution_mode = forced_mode
+        elif (
+            str(get_strict_solo_role() or initial_role) in INLINE_PATCH_ROLES
+            and _is_inline_patch_prompt(mode_prompt, request.context)
+        ):
+            execution_mode = "direct"
         else:
             execution_mode = await asyncio.to_thread(
                 _select_mode,

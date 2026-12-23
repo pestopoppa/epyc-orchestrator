@@ -149,10 +149,101 @@ def normalize_format_prefix(answer: str, prompt: str) -> str:
     return pfx + body
 
 
+_DIFF_HUNK_RE = re.compile(
+    r"@@ -(?P<old>\d+)(?:,(?P<old_count>\d+))? "
+    r"\+(?P<new>\d+)(?:,(?P<new_count>\d+))? @@(?P<tail>.*)"
+)
+_DIFF_FENCE_RE = re.compile(r"( {0,3})(`{3,}|~{3,})(.*)")
+_NO_NEWLINE_MARKER = r"\ No newline at end of file"
+
+
+def normalize_unified_diff(answer: str) -> str:
+    """Repair unified-diff fences and hunk counts while preserving surrounding text."""
+    if not isinstance(answer, str) or not all(mark in answer for mark in ("--- ", "+++ ", "@@ ")):
+        return answer
+
+    lines = answer.splitlines(keepends=True)
+    content = [line.rstrip("\r\n") for line in lines]
+    hunks = {i: match for i, line in enumerate(content) if (match := _DIFF_HUNK_RE.fullmatch(line))}
+    file_starts = {
+        i
+        for i in range(len(lines) - 2)
+        if content[i].startswith("--- ") and content[i + 1].startswith("+++ ") and i + 2 in hunks
+    }
+    if not file_starts:
+        return answer
+
+    endings = [line[len(body) :] for line, body in zip(lines, content)]
+
+    def replace_line(index: int, replacement: str) -> None:
+        lines[index] = replacement + endings[index]
+
+    fence: tuple[int, str, str] | None = None
+    in_diff = False
+    i = 0
+    while i < len(lines):
+        line = content[i]
+        if marker := _DIFF_FENCE_RE.fullmatch(line):
+            indent, delimiter, info = marker.groups()
+            if fence is None:
+                fence = i, indent, delimiter
+                in_diff = False
+            elif delimiter.startswith(fence[2]) and not info.strip():
+                fence = None
+                in_diff = False
+        if i in file_starts:
+            in_diff = True
+            if fence is not None:
+                opening, indent, delimiter = fence
+                if content[opening][len(indent + delimiter) :] != "diff":
+                    replace_line(opening, f"{indent}{delimiter}diff")
+            i += 2
+        if not in_diff or i not in hunks:
+            if line:
+                in_diff = False
+            i += 1
+            continue
+
+        hunk_index = i
+        hunk = hunks[i]
+        old_count = new_count = 0
+        pending_blanks: list[int] = []
+        i += 1
+        while i < len(lines) and i not in file_starts:
+            line = content[i]
+            if not line:
+                pending_blanks.append(i)
+            elif line == _NO_NEWLINE_MARKER:
+                pass
+            elif (
+                fence is not None
+                and line.startswith(fence[1] + fence[2])
+                and not line[len(fence[1]) :].strip(fence[2][0] + " \t")
+            ):
+                break
+            elif line.startswith((" ", "-", "+")):
+                for blank in pending_blanks:
+                    replace_line(blank, " ")
+                old_count += len(pending_blanks) + int(line[0] != "+")
+                new_count += len(pending_blanks) + int(line[0] != "-")
+                pending_blanks.clear()
+            else:
+                break
+            i += 1
+
+        if (old_count, new_count) != (int(hunk["old_count"] or 1), int(hunk["new_count"] or 1)):
+            replace_line(
+                hunk_index,
+                f"@@ -{hunk['old']},{old_count} +{hunk['new']},{new_count} @@{hunk['tail']}",
+            )
+    return "".join(lines)
+
+
 def _make_end_result(ctx: Ctx, answer: str, success: bool):
     """Wrap decision_gates._make_end_result with explicit-format-prefix preservation."""
     if success:
         try:
+            answer = normalize_unified_diff(answer)
             answer = normalize_format_prefix(answer, getattr(ctx.state, "prompt", "") or "")
         except Exception:
             pass

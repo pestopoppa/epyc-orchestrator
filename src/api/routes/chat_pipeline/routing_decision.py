@@ -23,6 +23,11 @@ from src.backends.context_limits import (
     context_overflow_roles,
     get_context_limit_resolver,
 )
+from src.classifiers.code_prompt_intent import (
+    _has_diff_or_dense_source_paths,
+    _is_code_impact_audit_prompt,
+    _is_strict_budget_compaction_prompt,
+)
 from src.features import features
 from src.flag_env import episodic_source_label_on
 from src.roles import Role
@@ -644,10 +649,15 @@ def _should_keep_long_doc_on_frontdoor(
         threshold = int(os.environ.get("ORCHESTRATOR_LONG_DOC_MIN_CHARS", "12000"))
     except ValueError:
         threshold = 12000
-    text = (prompt or "") + (context or "")
+    text = f"{prompt or ''}\n{context or ''}"
     if len(text) < threshold:
         return False
-    if "```" in text or _LONG_DOC_CODE_DEF_RE.search(text):
+    if (
+        "```" in text
+        or _LONG_DOC_CODE_DEF_RE.search(text)
+        or _is_code_impact_audit_prompt(prompt)
+        or _has_diff_or_dense_source_paths(text)
+    ):
         return False
     return True
 
@@ -722,6 +732,8 @@ def _promote_frontdoor_specialist_route(
     """Promote narrowly identified tasks only to available specialists."""
     if os.environ.get("ORCHESTRATOR_WAVE_AT_SPECIALIST_PROMOTION", "1") == "0":
         return None
+    if "coder_escalation" in live_roles and _is_code_impact_audit_prompt(prompt):
+        return "coder_escalation", "decision_model_pre_routing:code_impact_audit"
     if (
         "coder_escalation" in live_roles
         and "```" in prompt
@@ -852,6 +864,32 @@ def select_initial_route(
             except Exception:
                 log.debug("SkillBank lookup skipped on bounded_direct_tool", exc_info=True)
         return ["frontdoor"], "bounded_direct_tool", skill_context, skill_ids
+    if _is_strict_budget_compaction_prompt(request.prompt):
+        return ["frontdoor"], "strict_budget_compaction", skill_context, skill_ids
+
+    def finish_route(
+        roles: list, strategy: str, *, fence_vision: bool = True
+    ) -> tuple[list, str, str, list[str]]:
+        if fence_vision:
+            roles, strategy = _fence_text_off_vision_roles(roles, strategy)
+        if roles and str(roles[0]) == "frontdoor" and _is_code_impact_audit_prompt(request.prompt):
+            from src.registry.stack_priors import live_stack_role_ids
+
+            try:
+                live_roles = set(live_stack_role_ids())
+            except Exception:
+                log.debug("Live roles unavailable for code-impact audit routing", exc_info=True)
+            else:
+                # Only the audit promotion applies to fallback routes.
+                if "coder_escalation" not in live_roles:
+                    return roles, strategy, skill_context, skill_ids
+                promotion = _promote_frontdoor_specialist_route(
+                    request.prompt, request.context or "", live_roles
+                )
+                if promotion:
+                    roles, strategy = [promotion[0]], f"{strategy}:code_impact_audit"
+        return roles, strategy, skill_context, skill_ids
+
     cached_memrl_route = None
     if features().decision_model_pre_routing or pandora_enabled():
         from src.typed_decisions.predispatch_classifier import run_pre_routing_gate
@@ -915,7 +953,7 @@ def select_initial_route(
             chosen = pandora_route(f_scores, inspect_gate, gate_meta)
             if decision_model_telemetry is not None:
                 decision_model_telemetry.update(gate_meta)
-            return [chosen], "pandora_voi", skill_context, skill_ids
+            return finish_route([chosen], "pandora_voi", fence_vision=False)
         inspect_gate()
         if decision_model_telemetry is not None:
             decision_model_telemetry.update(gate_meta)
@@ -961,27 +999,18 @@ def select_initial_route(
     # falls through to the rules classifier below (default True = byte-identical to before).
     if cached_memrl_route is not None:
         routing_decision, routing_strategy, skill_context, skill_ids = cached_memrl_route
-        routing_decision, routing_strategy = _fence_text_off_vision_roles(
-            routing_decision, routing_strategy
-        )
-        return routing_decision, routing_strategy, skill_context, skill_ids
+        return finish_route(routing_decision, routing_strategy)
     if state.hybrid_router and request.real_mode and episodic_lookups_enabled(request):
         if hasattr(state.hybrid_router, "route_with_skills") and features().skillbank:
             routing_decision, routing_strategy, skill_context, skill_ids = (
                 state.hybrid_router.route_with_skills(task_ir)
             )
-            routing_decision, routing_strategy = _fence_text_off_vision_roles(
-                routing_decision, routing_strategy
-            )
-            return routing_decision, routing_strategy, skill_context, skill_ids
+            return finish_route(routing_decision, routing_strategy)
         routing_decision, routing_strategy = state.hybrid_router.route(
             task_ir,
             priors=heuristic_priors,
         )
-        routing_decision, routing_strategy = _fence_text_off_vision_roles(
-            routing_decision, routing_strategy
-        )
-        return routing_decision, routing_strategy, skill_context, skill_ids
+        return finish_route(routing_decision, routing_strategy)
 
     classifier_kwargs: dict[str, Any] = {
         "has_image": bool(request.image_path or request.image_base64),
@@ -996,10 +1025,7 @@ def select_initial_route(
         request.context or "",
         **classifier_kwargs,
     )
-    routing_decision, routing_strategy = _fence_text_off_vision_roles(
-        [classified_role], routing_strategy
-    )
-    return routing_decision, routing_strategy, skill_context, skill_ids
+    return finish_route([classified_role], routing_strategy)
 
 
 def apply_failure_veto(

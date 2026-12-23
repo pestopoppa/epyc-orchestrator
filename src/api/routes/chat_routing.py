@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any
 
+from src.classifiers.code_prompt_intent import _is_strict_budget_compaction_prompt
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.registry.stack_priors import live_stack_role_records
 from src.runtime import routing_stage_timing
@@ -114,12 +115,12 @@ def detect_tool_requirement(prompt: str) -> tuple[bool, str | None]:
 def _should_use_direct(prompt: str, context: str | None) -> bool:
     """Heuristic: should this prompt bypass REPL and use direct mode?
 
-    Conservative — only short-circuits obvious simple questions:
+    Short-circuits self-contained compaction and obvious simple questions:
     - MCQ with choices in prompt (< 2000 chars)
     - Short factual questions (< 300 chars, starts with question word)
 
-    Always returns False for coding tasks, long contexts, or multi-step
-    indicators, letting MemRL/REPL handle those.
+    Other coding tasks, long contexts, and multi-step indicators fall through
+    to MemRL/REPL.
 
     Args:
         prompt: The user's prompt.
@@ -128,6 +129,9 @@ def _should_use_direct(prompt: str, context: str | None) -> bool:
     Returns:
         True if direct mode is appropriate.
     """
+    if _is_strict_budget_compaction_prompt(prompt):
+        return True
+
     prompt_len = len(prompt)
     context_len = len(context) if context else 0
 
