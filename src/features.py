@@ -228,6 +228,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("decision_model_routing_v2", False, False, "DECISION_MODEL_ROUTING_V2", "Domain-grounded decision-model routing with borderline frontdoor second opinions"),
     FeatureSpec("tool_output_compression", False, False, "TOOL_OUTPUT_COMPRESSION", "Compress verbose output"),
     FeatureSpec("worker_fast_routing", False, False, "WORKER_FAST_ROUTING", "Route mechanical summarization/compaction to fast worker :8102 when healthy"),
+    FeatureSpec("worker_fast_tier0_verify", True, True, "WORKER_FAST_TIER0_VERIFY", "Accept fast worker direct answers only after structural verification"),
     FeatureSpec("worker_fast_repl_batch", False, False, "WORKER_FAST_REPL_BATCH", "Wave CM: 16-way parallel REPL batch/rerank on worker_fast"),
     FeatureSpec("worker_fast_escalation_brief", False, False, "WORKER_FAST_ESCALATION_BRIEF", "Wave CM: worker_fast distills case brief for escalation"),
     FeatureSpec("worker_fast_format_rescue", False, False, "WORKER_FAST_FORMAT_RESCUE", "Wave CM: worker_fast extracts answer from truncated/malformed output"),
@@ -1100,6 +1101,7 @@ class Features:
     user_modeling: bool = False  # B1: Cross-session user preference modeling
     session_token_budget: bool = False  # B5: Per-session token budget with compact/stop signals
     worker_fast_routing: bool = False  # Wave CL: mechanical summarization -> worker_fast :8102 when healthy
+    worker_fast_tier0_verify: bool = True
     worker_fast_repl_batch: bool = False  # Wave CM
     worker_fast_escalation_brief: bool = False  # Wave CM
     worker_fast_format_rescue: bool = False  # Wave CM

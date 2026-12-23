@@ -609,6 +609,41 @@ def _execute_direct_with_budget(
             )
         return split_orphan_think(output)[1] if is_ds41f else output
 
+    if (
+        str(initial_role) == "frontdoor"
+        and get_strict_solo_role() is None
+        and not (is_code_task or is_debug_task or is_mcq or code_impact_audit)
+    ):
+        from src.api.routes.worker_fast_tier0 import try_worker_fast_tier0
+
+        verified = try_worker_fast_tier0(
+            request, primitives, routing.routing_strategy, max_tokens=default_tokens
+        )
+        if verified is not None:
+            return ChatResponse(
+                answer=verified["answer"],
+                turns=1,
+                tokens_used=primitives.total_tokens_generated,
+                elapsed_seconds=time.perf_counter() - start_time,
+                mock_mode=False,
+                real_mode=True,
+                routed_to=verified["role"],
+                role_history=[verified["role"]],
+                routing_strategy=verified["routing_strategy"],
+                mode="direct",
+                tokens_generated=primitives.total_tokens_generated,
+                tools_used=0,
+                prompt_eval_ms=primitives.total_prompt_eval_ms,
+                generation_ms=primitives.total_generation_ms,
+                predicted_tps=primitives._last_predicted_tps,
+                completion_probabilities=(
+                    llm_completion_probabilities(primitives) if request.n_probs else []
+                ),
+                http_overhead_ms=primitives.total_http_overhead_ms,
+                **wave_ai_telemetry(routing),
+                **finish_reason_fields(primitives),
+            )
+
     cascade_result = None
     patch_retried = False
     try:
