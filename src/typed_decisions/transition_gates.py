@@ -44,6 +44,19 @@ POST_SPECIALIST_QUESTIONS: tuple[Question, ...] = (
     ),
 )
 
+FAST_WORKER_GATE_QUESTIONS: tuple[Question, ...] = (
+    Question(
+        id="decision",
+        kind=QuestionKind.CHOICE,
+        text="Should this request be routed to worker_fast?",
+        options=("yes", "no"),
+        option_descriptions=(
+            "Use worker_fast for this request.",
+            "Continue through the standard routing path.",
+        ),
+    ),
+)
+
 _MODES = ("off", "shadow", "enforce")
 
 
@@ -57,7 +70,7 @@ def _float_env(name: str, default: float, lo: float, hi: float) -> float:
         v = float(os.environ.get(name, default))
     except ValueError:
         v = default
-    if v != v:
+    if not math.isfinite(v):
         v = default
     return min(hi, max(lo, v))
 
@@ -68,6 +81,22 @@ def post_frontdoor_gate_mode() -> str:
 
 def post_specialist_gate_mode() -> str:
     return _mode("ORCHESTRATOR_DM_POST_SPECIALIST_GATE")
+
+
+def fast_worker_gate_mode() -> str:
+    return _mode("ORCHESTRATOR_DM_FAST_WORKER_GATE")
+
+
+def fast_worker_gate_threshold() -> float:
+    return _float_env("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", 0.85, 0.05, 0.99)
+
+
+def fast_worker_gate_max_chars() -> int:
+    try:
+        value = int(os.environ.get("ORCHESTRATOR_DM_FAST_WORKER_MAX_CHARS", "12000"))
+    except ValueError:
+        value = 12000
+    return min(32768, max(512, value))
 
 
 def post_frontdoor_threshold() -> float:
@@ -92,6 +121,22 @@ def post_specialist_max_busy() -> int:
 
 def dm_lora_temperature() -> float:
     return _float_env("ORCHESTRATOR_DM_LORA_TEMPERATURE", 2.12, 0.5, 10.0)
+
+
+def post_frontdoor_temperature() -> float:
+    return _float_env(
+        "ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0
+    )
+
+
+def post_specialist_temperature() -> float:
+    return _float_env(
+        "ORCHESTRATOR_DM_POST_SPECIALIST_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0
+    )
+
+
+def fast_worker_gate_temperature() -> float:
+    return _float_env("ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0)
 
 
 @dataclass
@@ -133,7 +178,14 @@ def _render_binary_native_prompt(state_json: str, question: Question) -> str:
 def _query_direct_binary_logprobs(
     url: str, prompt: str, timeout_s: float
 ) -> tuple[float, float] | None:
-    """One /completion call; pre-sampler logprobs for answer keys A and B."""
+    scores = _query_direct_key_logprobs(url, prompt, timeout_s, ("A", "B"))
+    return (scores[0], scores[1]) if scores is not None else None
+
+
+def _query_direct_key_logprobs(
+    url: str, prompt: str, timeout_s: float, keys: tuple[str, ...]
+) -> tuple[float, ...] | None:
+    """One /completion call for pre-sampler logprobs in candidate key order."""
     try:
         import httpx
 
@@ -163,12 +215,12 @@ def _query_direct_binary_logprobs(
                 continue
             lp = float(lp)
             allv.append(lp)
-            if tok in ("A", "B"):
+            if tok in keys:
                 found[tok] = max(lp, found.get(tok, -math.inf))
         if not found:
             return None
         floor = min(allv) - 2.0
-        return found.get("A", floor), found.get("B", floor)
+        return tuple(found.get(key, floor) for key in keys)
     except Exception:
         return None
 
@@ -196,9 +248,11 @@ def _run_gate(
     threshold: float,
     timeout_s: float,
     client: Any,
+    temperature: float | None = None,
 ) -> TransitionGateResult:
     started = time.monotonic()
-    temperature = dm_lora_temperature()
+    if temperature is None:
+        temperature = dm_lora_temperature()
     state_json = json.dumps(
         {k: v for k, v in state.items() if v is not None}, sort_keys=True, separators=(",", ":")
     )
@@ -209,7 +263,9 @@ def _run_gate(
         q0 = questions[0]
         if client is None and esc_label in q0.options:
             prompt = _render_binary_native_prompt(state_json, q0)
-            lps = _query_direct_binary_logprobs(KNOWLINE4B_PROFILE.resolved_url(), prompt, timeout_s)
+            lps = _query_direct_binary_logprobs(
+                KNOWLINE4B_PROFILE.resolved_url(), prompt, timeout_s
+            )
             if lps is not None:
                 esc_i = q0.options.index(esc_label)
                 lp_esc, lp_safe = lps[esc_i], lps[1 - esc_i]
@@ -310,6 +366,7 @@ def evaluate_post_frontdoor_gate(
         esc_label="escalate",
         safe_label="accept",
         threshold=post_frontdoor_threshold(),
+        temperature=post_frontdoor_temperature(),
         timeout_s=timeout_s,
         client=client,
     )
@@ -346,6 +403,35 @@ def evaluate_post_specialist_gate(
         esc_label="reinvestigate",
         safe_label="finalize",
         threshold=post_specialist_threshold(),
+        temperature=post_specialist_temperature(),
+        timeout_s=timeout_s,
+        client=client,
+    )
+
+
+def evaluate_fast_worker_gate(
+    *,
+    request_text: str,
+    context_text: str = "",
+    timeout_s: float = 1.5,
+    client: Any = None,
+) -> TransitionGateResult | None:
+    mode = fast_worker_gate_mode()
+    if mode == "off":
+        return None
+    state = {
+        "request": _head_tail(request_text, 800),
+        "context": _head_tail(context_text or "", 200),
+    }
+    return _run_gate(
+        edge="fast_worker_gate",
+        mode=mode,
+        questions=FAST_WORKER_GATE_QUESTIONS,
+        state=state,
+        esc_label="yes",
+        safe_label="no",
+        threshold=fast_worker_gate_threshold(),
+        temperature=fast_worker_gate_temperature(),
         timeout_s=timeout_s,
         client=client,
     )

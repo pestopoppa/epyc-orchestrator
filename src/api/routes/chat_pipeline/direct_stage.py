@@ -609,16 +609,82 @@ def _execute_direct_with_budget(
             )
         return split_orphan_think(output)[1] if is_ds41f else output
 
-    if (
-        str(initial_role) == "frontdoor"
-        and get_strict_solo_role() is None
-        and not (is_code_task or is_debug_task or is_mcq or code_impact_audit)
-    ):
-        from src.api.routes.worker_fast_tier0 import try_worker_fast_tier0
-
-        verified = try_worker_fast_tier0(
-            request, primitives, routing.routing_strategy, max_tokens=default_tokens
+    if str(initial_role) == "frontdoor" and get_strict_solo_role() is None:
+        from src.api.routes.worker_fast_tier0 import (
+            _TRANSPORT_ERRORS,
+            _UNSUPPORTED_FIELDS,
+            try_worker_fast_tier0,
         )
+        from src.api.routes.worker_fast_routing import is_fast_worker_feature_ready
+        from src.typed_decisions.transition_gates import (
+            evaluate_fast_worker_gate,
+            fast_worker_gate_max_chars,
+            fast_worker_gate_mode,
+        )
+
+        verified = None
+        dm_worker_attempted = False
+        has_unsupported = any(
+            getattr(request, name, None) for name in _UNSUPPORTED_FIELDS if name != "context"
+        )
+        total_input_chars = len(request.prompt) + len(request.context or "")
+        if (
+            fast_worker_gate_mode() != "off"
+            and not has_unsupported
+            and total_input_chars <= fast_worker_gate_max_chars()
+        ):
+            try:
+                dm_fw = evaluate_fast_worker_gate(
+                    request_text=request.prompt, context_text=request.context or ""
+                )
+                if dm_fw is not None:
+                    gate_telemetry = getattr(routing, "uncertainty_gate", None)
+                    if gate_telemetry is None:
+                        gate_telemetry = {}
+                    gate_telemetry["dm_fast_worker_gate"] = asdict(dm_fw)
+                    routing.uncertainty_gate = gate_telemetry
+                    if (
+                        dm_fw.mode == "enforce"
+                        and dm_fw.should_escalate
+                        and is_fast_worker_feature_ready("worker_fast_routing")
+                        and not (is_code_task or is_debug_task or code_impact_audit)
+                    ):
+                        dm_worker_attempted = True
+                        fw_prompt = (
+                            f"{request.context}\n\n{request.prompt}"
+                            if request.context
+                            else request.prompt
+                        )
+                        sink = getattr(primitives, "chunk_sink", None)
+                        with sink(None) if callable(sink) else nullcontext():
+                            draft = primitives.llm_call(
+                                fw_prompt,
+                                role="worker_fast",
+                                n_tokens=min(default_tokens, 2048),
+                            )
+                        read_meta = getattr(primitives, "get_last_inference_meta", None)
+                        meta = read_meta() if callable(read_meta) else None
+                        meta = meta if isinstance(meta, dict) else {}
+                        if (
+                            isinstance(draft, str)
+                            and draft.strip()
+                            and not draft.lstrip().startswith("[ERROR")
+                            and meta.get("completion_reason") not in _TRANSPORT_ERRORS
+                            and meta.get("role", "worker_fast") == "worker_fast"
+                            and not meta.get("usage_censored")
+                        ):
+                            verified = {
+                                "answer": draft,
+                                "role": "worker_fast",
+                                "routing_strategy": f"{routing.routing_strategy}:dm_fast_worker_gate",
+                            }
+            except Exception:
+                log.debug("DM fast worker gate failed open", exc_info=True)
+
+        if not (dm_worker_attempted or is_code_task or is_debug_task or is_mcq or code_impact_audit):
+            verified = try_worker_fast_tier0(
+                request, primitives, routing.routing_strategy, max_tokens=default_tokens
+            )
         if verified is not None:
             return ChatResponse(
                 answer=verified["answer"],
@@ -913,7 +979,7 @@ def _execute_direct_with_budget(
                 queue_depth_arch=queue_depth("architect_general", 2),
                 is_code_task=is_code_task or is_debug_task,
             )
-            gate_telemetry = asdict(decision)
+            gate_telemetry = {**(gate_telemetry or {}), **asdict(decision)}
             routing.uncertainty_gate = gate_telemetry
             if decision.action != "accept":
                 log.info(

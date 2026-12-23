@@ -807,6 +807,25 @@ def _dm_lora_temperature() -> float:
     return min(10.0, max(0.5, t))
 
 
+def _dm_lora_edge_temperature(name: str) -> float:
+    fallback = _dm_lora_temperature()
+    try:
+        temperature = float(os.environ.get(name, fallback))
+    except ValueError:
+        return fallback
+    if not math.isfinite(temperature):
+        return fallback
+    return min(10.0, max(0.25, temperature))
+
+
+def _dm_lora_route_tier_temperature() -> float:
+    return _dm_lora_edge_temperature("ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE")
+
+
+def _dm_lora_thinking_tier_temperature() -> float:
+    return _dm_lora_edge_temperature("ORCHESTRATOR_DM_THINKING_TIER_TEMPERATURE")
+
+
 def calibrate_probs_temperature(probs: dict[str, float], temperature: float) -> dict[str, float]:
     """Temperature-rescale log-probs and renormalize via softmax."""
     if not probs:
@@ -1198,17 +1217,24 @@ def run_pre_routing_gate(
                 if confidence is not None:
                     catalogue["confidence"] = confidence
                 if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled():
+                    catalogue["dm_lora_enabled"] = True
+                    catalogue["dm_lora_temperature"] = _dm_lora_temperature()
+                    if isinstance(probabilities, Mapping) and probabilities:
+                        route_temp = _dm_lora_route_tier_temperature()
+                        catalogue["route_tier_probs_cal"] = calibrate_probs_temperature(
+                            {str(k): float(v) for k, v in probabilities.items()}, route_temp
+                        )
+                        catalogue["dm_lora_route_temperature"] = route_temp
                     tier_decision = next(
                         (d for d in result.decisions if d.question_id == "thinking_tier"), None
                     )
                     tier_probs = getattr(tier_decision, "probabilities", None)
                     if isinstance(tier_probs, Mapping) and tier_probs:
-                        temp = _dm_lora_temperature()
+                        temp = _dm_lora_thinking_tier_temperature()
                         catalogue["thinking_tier_probs_cal"] = calibrate_probs_temperature(
                             {str(k): float(v) for k, v in tier_probs.items()}, temp
                         )
-                        catalogue["dm_lora_enabled"] = True
-                        catalogue["dm_lora_temperature"] = temp
+                        catalogue["dm_lora_thinking_temperature"] = temp
                 decisions.append(catalogue)
                 if calls == 1:
                     target = {
