@@ -16,6 +16,7 @@ import logging
 import time
 from pathlib import Path
 
+from src.solo_isolation import get_strict_solo_role
 from src.api.models import ChatRequest, ChatResponse
 from src.api.routes.chat_pipeline.telemetry import (
     llm_completion_meta,
@@ -69,7 +70,7 @@ async def _execute_vision(
     Only returns ChatResponse on unrecoverable errors.
     """
     has_vision_input = request.image_path or request.image_base64 or request.files
-    if not (request.real_mode and has_vision_input):
+    if not (request.real_mode and has_vision_input) or get_strict_solo_role() is not None:
         return None
 
     from src.services.document_preprocessor import (

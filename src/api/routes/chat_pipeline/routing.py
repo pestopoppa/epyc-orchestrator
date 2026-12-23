@@ -12,6 +12,7 @@ from typing import Callable
 
 from fastapi import HTTPException
 
+from src.solo_isolation import get_strict_solo_role, is_strict_solo_forced
 from src.api.models import ChatRequest
 from src.api.services.episodic_switch import episodic_lookups_enabled
 from src.api.services.memrl import ensure_memrl_initialized
@@ -225,7 +226,12 @@ def _server_urls_with_eval_batch_frontdoor(
     cached/reused, while eval-batch rewrites create a fresh primitive map so an
     opt-in batch endpoint cannot leak into interactive traffic.
     """
-    if request.server_urls or not request.real_mode:
+    if (
+        get_strict_solo_role() is not None
+        or is_strict_solo_forced(request)
+        or request.server_urls
+        or not request.real_mode
+    ):
         return server_urls, False
     if request.workload_class != "eval_batch":
         return server_urls, False
@@ -551,6 +557,10 @@ def _route_request(
     with routing_stage_timing.timed("trinity"):
         _assigned_role = classify_trinity_role(request, routing_decision, task_id)
 
+    if solo_role := get_strict_solo_role():
+        routing_decision = [solo_role]
+        routing_strategy = "forced"
+        _assigned_role = solo_role
     _role_model_composition = _compose_role_model_metadata(
         request, routing_decision, _assigned_role
     )
@@ -700,7 +710,9 @@ async def _route_request_async(
 def _preprocess(request: ChatRequest, state, routing: RoutingResult) -> None:
     """Apply input formalization if enabled. Mutates request.context and routing."""
     if (
-        features().input_formalizer
+        get_strict_solo_role() is None
+        and not is_strict_solo_forced(request)
+        and features().input_formalizer
         and request.real_mode
         and not routing.use_mock
         and routing.routing_strategy not in ("mock",)
@@ -858,6 +870,9 @@ def _plan_review_gate(
     state,
 ) -> list | None:
     """Run architect plan review if applicable. Returns modified routing_decision or None."""
+    if get_strict_solo_role() is not None or is_strict_solo_forced(request):
+        return None
+
     # TD-5: observability-only typed-decision shadow next to the incumbent
     # route. `_route_request` decides the route before request-scoped
     # primitives exist, so this gate is the first point on BOTH pipeline paths

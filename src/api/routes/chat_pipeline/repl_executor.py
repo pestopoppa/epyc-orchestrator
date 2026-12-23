@@ -22,6 +22,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 
+from src.solo_isolation import get_strict_solo_role, is_strict_solo_forced
 from src.api.models import ChatRequest, ChatResponse
 from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
@@ -727,7 +728,7 @@ async def _run_graph_with_schema_validation(
     except Exception:
         pass
 
-    if getattr(request, "force_role", None) and getattr(request, "allow_delegation", None) is False:
+    if is_strict_solo_forced(request):
         graph_config.max_escalations = 0
 
     from src.features import features as _get_features
@@ -1337,11 +1338,12 @@ async def _execute_repl_body(
         dc1_pre_exploration_count,
     ) = _restore_session_globals(request, routing, repl, state, session_lease)
 
-    two_stage_resp = await _maybe_two_stage(
-        request, routing, primitives, state, start_time, initial_role, context_bundle
-    )
-    if two_stage_resp is not None:
-        return two_stage_resp
+    if get_strict_solo_role() is None and not is_strict_solo_forced(request):
+        two_stage_resp = await _maybe_two_stage(
+            request, routing, primitives, state, start_time, initial_role, context_bundle
+        )
+        if two_stage_resp is not None:
+            return two_stage_resp
 
     context_chars = len(combined_context)
     use_long_context_exploration = (

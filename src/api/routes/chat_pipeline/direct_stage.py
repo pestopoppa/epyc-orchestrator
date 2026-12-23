@@ -14,6 +14,7 @@ import time
 from dataclasses import asdict
 from contextlib import nullcontext
 
+from src.solo_isolation import get_strict_solo_role
 from src.api.models import ChatRequest, ChatResponse
 from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
@@ -603,11 +604,15 @@ def _execute_direct_with_budget(
             ):
                 return primitives.llm_call(prompt, **kwargs)
 
-        if not _closed_book_fast and should_use_consultation_cascade(
-            str(initial_role),
-            direct_prompt,
-            real_mode=request.real_mode,
-            escalation_compression=features().escalation_compression,
+        if (
+            get_strict_solo_role() is None
+            and not _closed_book_fast
+            and should_use_consultation_cascade(
+                str(initial_role),
+                direct_prompt,
+                real_mode=request.real_mode,
+                escalation_compression=features().escalation_compression,
+            )
         ):
             cascade_result = run_tier2_first_consultation(
                 cascade_call, direct_prompt, n_tokens=default_tokens
@@ -791,7 +796,11 @@ def _execute_direct_with_budget(
                 log.info(
                     "Uncertainty gate %s: %s (%s)", gate_mode, decision.action, decision.reason
                 )
-            if gate_mode == "enforce" and decision.action != "accept":
+            if (
+                get_strict_solo_role() is None
+                and gate_mode == "enforce"
+                and decision.action != "accept"
+            ):
                 target = (
                     "coder_escalation"
                     if decision.action == "escalate_gpu1"

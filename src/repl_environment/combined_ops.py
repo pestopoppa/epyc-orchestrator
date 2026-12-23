@@ -15,6 +15,7 @@ import json
 import logging
 from typing import Any
 
+from src.solo_isolation import get_strict_solo_role
 from src.env_parsing import env_bool
 from src.repl_environment.schema_prompt import (
     render_schema_preamble as _render_child_schema_preamble,
@@ -417,6 +418,7 @@ class _CombinedOpsMixin:
         # llm_batch call per schema, or llm_call per prompt).
         batch_prompts = [neutralise_control_tokens(q) for q in query_prompts]
         helper = None
+        role = get_strict_solo_role() or role
         if role in ("worker", "worker_general", "worker_summarize"):
             from src.api.routes import worker_fast_routing as routing
 

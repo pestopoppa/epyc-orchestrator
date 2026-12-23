@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from src.solo_isolation import get_strict_solo_role
 from src.config import get_config as _get_config
 from src.exceptions import ArchiveExtractionError
 from src.prompt_builders import (
@@ -328,24 +329,25 @@ async def _handle_vision_request(
 
     # ── Always-on OCR pre-processing (~1s, deterministic, port 9001) ─────
     ocr_text = ""
-    try:
-        from src.services.document_client import get_document_client
+    if get_strict_solo_role() is None:
+        try:
+            from src.services.document_client import get_document_client
 
-        client = get_document_client()
-        ocr_result = await client.ocr_image(
-            image=image_b64,
-            output_format="text",
-        )
-        ocr_text = ocr_result.text.strip() if ocr_result.text else ""
-        if ocr_text:
-            logger.info(f"OCR pre-processing extracted {len(ocr_text)} chars for VL")
-    except Exception as e:
-        logger.warning(f"OCR pre-processing failed (continuing without): {e}")
-        ocr_text = ""
+            client = get_document_client()
+            ocr_result = await client.ocr_image(
+                image=image_b64,
+                output_format="text",
+            )
+            ocr_text = ocr_result.text.strip() if ocr_result.text else ""
+            if ocr_text:
+                logger.info(f"OCR pre-processing extracted {len(ocr_text)} chars for VL")
+        except Exception as e:
+            logger.warning(f"OCR pre-processing failed (continuing without): {e}")
+            ocr_text = ""
 
     # ── Structured analysis for document/diagram prompts ───────────────
     structured_context = ""
-    if _needs_structured_analysis(request.prompt):
+    if get_strict_solo_role() is None and _needs_structured_analysis(request.prompt):
         try:
             from src.vision.pipeline import VisionPipeline
             import io
@@ -471,7 +473,7 @@ async def _handle_vision_request(
     # A server-only deployment has no permitted CLI/legacy fallback. The
     # legacy endpoint can otherwise spend another connect timeout probing the
     # same unavailable server before refusing the request.
-    if server_only:
+    if server_only or get_strict_solo_role() is not None:
         raise RuntimeError(f"All vision paths failed. Last error: {last_error}")
 
     # All VL servers failed — try legacy vision pipeline as last resort
@@ -558,6 +560,8 @@ async def _execute_vision_tool(
     args_str = tool_match.group(2)
 
     if tool_name == "ocr_extract":
+        if get_strict_solo_role() is not None:
+            return "[Solo mode: external OCR disabled]"
         # Route to LightOnOCR on port 9001
         import httpx
 

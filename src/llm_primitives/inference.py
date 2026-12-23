@@ -12,6 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
+from src.solo_isolation import get_strict_solo_role
 from src.backends import serving_calls
 from src.exceptions import (
     AdmissionDenied,
@@ -944,6 +945,7 @@ class InferenceMixin:
         # queue wait followed by connection-refused. llm_call turns the raise into
         # the in-band ``[ERROR: role_parked: ...]`` sentinel (a /chat infra failure,
         # 503 via _annotate_error). Not parked = one cached stat.
+        role = get_strict_solo_role() or role
         self._refuse_if_role_parked(role)
 
         # Cross-role contention gate (Phase B of cross-role-bw-aware-routing).
@@ -1205,6 +1207,9 @@ class InferenceMixin:
                 # A second generation after visible partial output would splice
                 # two answers into one client stream. Preserve the typed failure.
                 raise
+            solo = get_strict_solo_role() is not None
+            if solo and overflow.kind != ContextOverflowError.POOL_EXHAUSTED:
+                raise
             # MUST precede `except RuntimeError` (ContextOverflowError is one):
             # same-tier model fallback is the wrong remedy for a request that
             # does not fit, and it would mask the typed error.
@@ -1217,7 +1222,7 @@ class InferenceMixin:
             # Only reroute to roles this primitives instance can actually call.
             reroute_candidates = [
                 r
-                for r in context_overflow_roles()
+                for r in (() if solo else context_overflow_roles())
                 if r in backends or getattr(self, "model_server", None) is not None
             ]
             result = recover_context_overflow(
@@ -1242,7 +1247,7 @@ class InferenceMixin:
             if streamed_chunks:
                 raise
             # Model fallback: try same-tier alternatives on infrastructure failure
-            if not _get_features().model_fallback:
+            if get_strict_solo_role() is not None or not _get_features().model_fallback:
                 raise
             # Local region-admission queue wait is not an unreachable backend;
             # switching roles would only burn grace time with a mismatched prompt.
@@ -1353,6 +1358,9 @@ class InferenceMixin:
         Raises ``ContextOverflowError(..., source="prefix_len_router")`` when
         known slot limits prove NO candidate can fit (preventing HTTP 400).
         """
+        if get_strict_solo_role() is not None:
+            return role
+
         from src.backends.prefix_len_router import (
             SlotCandidate,
             extract_request_prompt_text,

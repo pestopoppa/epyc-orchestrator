@@ -25,6 +25,7 @@ from .tokens import TokensMixin
 from .teleport import TeleportDecision, TeleportInputs, TeleportPolicy, decide_teleport
 from .types import CallLogEntry, LLMResult
 from .usage import NATIVE_OUTPUT_SOURCES, UsageLedger, token_count
+from src.solo_isolation import get_strict_solo_role
 from src.exceptions import AdmissionDenied, AdmissionDeniedText, RoleParkedError
 from src.roles import Role
 from src.workload_model import infer_workload_class
@@ -1106,6 +1107,7 @@ class LLMPrimitives(
         Raises:
             RecursionError: If max recursion depth exceeded.
         """
+        role = get_strict_solo_role() or role
         depth = self._recursion_depth_ctx.get()
         if depth >= self.config.max_recursion_depth:
             raise RecursionError(
@@ -1238,6 +1240,7 @@ class LLMPrimitives(
         ``output_cap`` truncation of ``_llm_call_impl`` is not applied here;
         ``n_tokens`` (the request's ``max_tokens``) bounds the output.
         """
+        role = get_strict_solo_role() or role
         if self.mock_mode:
             raise RuntimeError("client tool mode requires a real backend (mock_mode is on)")
         if n_tokens is None and self.registry:
@@ -1549,6 +1552,7 @@ class LLMPrimitives(
         """
         start_time = time.perf_counter()
         self.total_batch_calls += 1
+        role = get_strict_solo_role() or role
 
         # Apply persona prefix to all prompts if specified
         if persona:
@@ -1648,6 +1652,7 @@ class LLMPrimitives(
         """
         start_time = time.perf_counter()
         self.total_batch_calls += 1
+        role = get_strict_solo_role() or role
 
         # Apply persona prefix to all prompts if specified
         if persona:

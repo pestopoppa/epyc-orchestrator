@@ -12,6 +12,7 @@ import json
 import logging
 from typing import Any
 
+from src.solo_isolation import get_strict_solo_role
 from src.repl_environment.types import FinalSignal
 from src.security.control_tokens import neutralise_control_tokens, neutralise_llm_args
 
@@ -171,6 +172,7 @@ class _ContextMixin:
         # Dispatch to workers in batch
         try:
             helper = None
+            role = get_strict_solo_role() or role
             if role in ("worker", "worker_general", "worker_summarize"):
                 from src.api.routes import worker_fast_routing as routing
 
@@ -593,6 +595,11 @@ class _ContextMixin:
         self._exploration_calls += 1
         # CT-12.3c: REPL code builds sub-LM prompts from untrusted REPL data.
         args, kwargs = neutralise_llm_args(args, kwargs)
+        if role := get_strict_solo_role():
+            if len(args) > 2:
+                args = (*args[:2], role, *args[3:])
+            else:
+                kwargs["role"] = role
         result = self.llm_primitives.llm_call(*args, **kwargs)
         self._exploration_log.add_event("llm_call", {"args": args, "kwargs": kwargs}, result)
         return result
@@ -605,6 +612,11 @@ class _ContextMixin:
         """
         self._exploration_calls += 1
         args, kwargs = neutralise_llm_args(args, kwargs)  # CT-12.3c
+        if role := get_strict_solo_role():
+            if len(args) > 1:
+                args = (args[0], role, *args[2:])
+            else:
+                kwargs["role"] = role
         result = self.llm_primitives.llm_batch(*args, **kwargs)
         self._exploration_log.add_event("llm_batch", {"args": args, "kwargs": kwargs}, result)
         return result

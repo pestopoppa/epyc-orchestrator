@@ -8,6 +8,8 @@ import time
 import urllib.request
 from typing import Any
 
+from src.solo_isolation import get_strict_solo_role
+
 log = logging.getLogger(__name__)
 
 FAST_ROLE = "worker_fast"
@@ -56,6 +58,8 @@ def is_worker_fast_healthy(
 
 
 def resolve_fast_worker_role(fallback_role: str = "worker_summarize") -> str:
+    if get_strict_solo_role() is not None:
+        return fallback_role
     try:
         from src.features import features
 
@@ -73,6 +77,8 @@ def is_fast_worker_error_response(text: object) -> bool:
 def llm_call_with_fast_worker_fallback(
     primitives: Any, prompt: str, *, fallback_role: str = "worker_summarize", **kwargs: Any
 ) -> Any:
+    if solo_role := get_strict_solo_role():
+        return primitives.llm_call(prompt, role=solo_role, **kwargs)
     role = resolve_fast_worker_role(fallback_role)
     if role == FAST_ROLE:
         try:
@@ -94,6 +100,8 @@ def llm_call_with_fast_worker_fallback(
 
 
 def is_fast_worker_feature_ready(feature_name: str = "worker_fast_routing") -> bool:
+    if get_strict_solo_role() is not None:
+        return False
     try:
         from src.features import features
 
@@ -114,6 +122,8 @@ def llm_batch_with_fast_worker_fallback(
     feature_name: str = "worker_fast_repl_batch",
     **kwargs: Any,
 ) -> list[str]:
+    if solo_role := get_strict_solo_role():
+        return primitives.llm_batch(prompts, role=solo_role, **kwargs)
     if is_fast_worker_feature_ready(feature_name):
         try:
             out = primitives.llm_batch(prompts, role=FAST_ROLE, **kwargs)

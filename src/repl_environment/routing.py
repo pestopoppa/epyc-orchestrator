@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 
+from src.solo_isolation import get_strict_solo_role
 from src.constants import TASK_IR_OBJECTIVE_LEN
 from src.delegation_reports import load_report
 from src.repl_environment.schema_prompt import (
@@ -349,6 +350,8 @@ class _RoutingMixin:
         Returns:
             Acknowledgment message.
         """
+        if get_strict_solo_role() is not None:
+            return "[Solo mode: escalation disabled]"
         self.artifacts["_escalation_requested"] = True
         self.artifacts["_escalation_reason"] = reason
         if target_role:
@@ -698,6 +701,9 @@ class _RoutingMixin:
             )
         """
         self._exploration_calls += 1
+
+        if get_strict_solo_role() is not None:
+            return "[Solo mode: delegation disabled]"
 
         # Resolve role aliases (e.g., "researcher_agent" -> "worker_general")
         target_role = self._resolve_role_alias(to)

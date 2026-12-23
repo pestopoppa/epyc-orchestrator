@@ -1759,6 +1759,9 @@ def _routing_strategy_details(resp: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(meta, Mapping):
             val = meta.get("routing_strategy") or meta.get("strategy")
     details = {"routing_strategy": str(val)} if val else {}
+    history = resp.get("role_history")
+    if isinstance(history, (list, tuple)) and history:
+        details["role_history"] = list(history)
     meta = resp.get("routing_meta")
     meta = meta if isinstance(meta, Mapping) else {}
     skills = resp.get("skills_retrieved")
@@ -7819,6 +7822,9 @@ class EvalTower:
         *,
         surrogate_verifier: Any | None = None,
         surrogate_verifier_model: str | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
+        rotation_index: int | None = None,
     ) -> EvalResult:
         """Tier 1: 100 stratified questions from benchmark pool, ~5min."""
         configured_core_id = os.environ.get("AUTOPILOT_T1_CORE_ID", "").strip()
@@ -7934,11 +7940,14 @@ class EvalTower:
             # The rotation index is part of the core_id too, so each block is its own
             # instrument in the drift ledger — otherwise every rotation would be reported
             # as corruption of an unchanged core_id.
-            rotation = (
-                int(observation["rotation_index"])
-                if isinstance(observation, dict)
-                else core_rotation_index(resolved_trial_id)
-            )
+            if isinstance(observation, dict):
+                rotation = int(observation["rotation_index"])
+            else:
+                rotation = (
+                    core_rotation_index(resolved_trial_id)
+                    if rotation_index is None
+                    else rotation_index
+                )
             effective_seed = rotated_core_seed(seed, rotation)
             rng = random.Random(effective_seed)
             bsv2_excluded = set(getattr(self, "bsv2_exclude_qids", None) or ())
@@ -8038,13 +8047,21 @@ class EvalTower:
         questions = _filter_unavailable_vision_questions(questions)
         if not questions:
             return _unmeasured_result(1, "t1_no_available_questions")
+        if force_role:
+            questions = [
+                self._with_forced_role(q, force_role, allow_delegation=allow_delegation)
+                for q in questions
+            ]
         with httpx.Client(timeout=self.timeout) as client:
             results = self._eval_batch(questions, client, log_every=10, label="T1")
 
         # AP-ALFWORLD-SUITE (default off): a small rotating ALFWorld slice rides on the journaled eval. Flag off, or a
         # diagnostic observation, returns (None, {}) and nothing below changes: no rows, no core_id suffix, no details key.
         alfworld_run, alfworld_note = self._alfworld_slice_for_t1(
-            seed=seed, trial_id=resolved_trial_id, diagnostic=isinstance(observation, dict)
+            seed=seed,
+            trial_id=resolved_trial_id,
+            diagnostic=isinstance(observation, dict)
+            or (bool(force_role) and allow_delegation is False),
         )
         if alfworld_run is not None:
             results.extend(_alfworld_question_results(alfworld_run))
@@ -8240,8 +8257,13 @@ class EvalTower:
         surrogate_verifier: Any | None = None,
         surrogate_verifier_model: str | None = None,
         baseline_outcomes: Mapping[str, bool] | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
     ) -> EvalResult:
         """Tier 2 with an opt-in whole-call owned-process drain boundary."""
+        forced_kwargs = (
+            {"force_role": force_role, "allow_delegation": allow_delegation} if force_role else {}
+        )
         try:
             return self._eval_t2_impl(
                 n=n,
@@ -8254,6 +8276,7 @@ class EvalTower:
                 surrogate_verifier=surrogate_verifier,
                 surrogate_verifier_model=surrogate_verifier_model,
                 baseline_outcomes=baseline_outcomes,
+                **forced_kwargs,
             )
         finally:
             finalize = getattr(process_verifier, "finalize", None)
@@ -8273,6 +8296,8 @@ class EvalTower:
         surrogate_verifier: Any | None = None,
         surrogate_verifier_model: str | None = None,
         baseline_outcomes: Mapping[str, bool] | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
     ) -> EvalResult:
         """Tier 2: 500+ full benchmark, ~30min."""
         pool = self._load_pool()
@@ -8423,6 +8448,11 @@ class EvalTower:
         questions = _filter_unavailable_vision_questions(questions)
         if not questions:
             return _unmeasured_result(2, "t2_no_available_questions")
+        if force_role:
+            questions = [
+                self._with_forced_role(q, force_role, allow_delegation=allow_delegation)
+                for q in questions
+            ]
         futility_meta: dict[str, Any] | None = None
         early_stop_details: dict[str, Any] | None = None
         core_qs = [q for q in questions if q.get("eval_partition", "core") == "core"]
@@ -8590,6 +8620,8 @@ class EvalTower:
         seed: int = EVAL_SPEC_SEED,
         *,
         exclude_qids: set[str] | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
     ) -> EvalResult:
         """Tier 3: expert/hard workflow eval from pool rows explicitly labeled tier=3."""
         pool = self._load_pool()
@@ -8628,6 +8660,11 @@ class EvalTower:
             )
 
         questions = _annotate_partition(questions, "core")
+        if force_role:
+            questions = [
+                self._with_forced_role(q, force_role, allow_delegation=allow_delegation)
+                for q in questions
+            ]
 
         with httpx.Client(timeout=self.timeout) as client:
             results = self._eval_batch(questions, client, log_every=50, label="T3")
@@ -8667,6 +8704,8 @@ class EvalTower:
         dataset_path: Path | str | None = None,
         exclude_qids: set[str] | None = None,
         trial_id: int | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
     ) -> EvalResult:
         """Tier 4: live-work (t4.live_work.v1) oracle-scored eval."""
         t4_eval = _import_t4_eval()
@@ -8693,6 +8732,11 @@ class EvalTower:
                 4, "t4_no_dataset_or_questions", details={"t4_policy": policy}
             )
         questions = _annotate_partition(questions, "core")
+        if force_role:
+            questions = [
+                self._with_forced_role(q, force_role, allow_delegation=allow_delegation)
+                for q in questions
+            ]
         with httpx.Client(timeout=self.timeout) as client:
             results = self._eval_batch(questions, client, log_every=30, label=f"T4:{split}")
         result = self._aggregate(results, tier=4)
@@ -8700,6 +8744,7 @@ class EvalTower:
         result.details["t4_policy"] = {
             **policy,
             "dataset_sha256": meta["dataset_sha256"],
+            "dataset_path": meta.get("dataset_path"),
             "actual_n": len(questions),
             "per_archetype": summary["per_archetype"],
             "split_breakdown": summary["split_breakdown"],
@@ -8741,9 +8786,13 @@ class EvalTower:
         return deduped
 
     @staticmethod
-    def _with_forced_role(q: dict[str, Any], role: str) -> dict[str, Any]:
+    def _with_forced_role(
+        q: dict[str, Any], role: str, allow_delegation: bool | None = None
+    ) -> dict[str, Any]:
         forced = dict(q)
         forced["force_role"] = str(role)
+        if allow_delegation is not None:
+            forced["allow_delegation"] = bool(allow_delegation)
         return forced
 
     def _load_dataset_adapter(self, suite: str):
@@ -9280,6 +9329,9 @@ class EvalTower:
         baseline_outcomes: Mapping[str, bool] | None = None,
         t4_split: str = "all",
         t4_n: int | None = None,
+        force_role: str | None = None,
+        allow_delegation: bool | None = None,
+        t1_rotation_index: int | None = None,
     ) -> EvalResult:
         """Run the production eval spec for a tier.
 
@@ -9288,20 +9340,27 @@ class EvalTower:
         choose their own question quantum. Calibration utilities that need an
         explicit sample size call ``eval_t1``/``eval_t2`` directly.
         """
+        forced_kwargs = (
+            {"force_role": force_role, "allow_delegation": allow_delegation} if force_role else {}
+        )
         if tier == 0:
             return self.eval_t0()
         elif tier == 1:
+            if t1_rotation_index is not None:
+                forced_kwargs["rotation_index"] = t1_rotation_index
             if trial_id is None:
-                return self.eval_t1(n=EVAL_T1_SPEC_N, seed=EVAL_SPEC_SEED)
+                return self.eval_t1(n=EVAL_T1_SPEC_N, seed=EVAL_SPEC_SEED, **forced_kwargs)
             return self.eval_t1(
                 n=EVAL_T1_SPEC_N,
                 seed=EVAL_SPEC_SEED,
                 trial_id=trial_id,
+                **forced_kwargs,
             )
         elif tier == 2:
             extra: dict[str, Any] = (
                 {"baseline_outcomes": baseline_outcomes} if baseline_outcomes else {}
             )
+            extra.update(forced_kwargs)
             if promotion_eval or trial_id is not None or exclude_qids:
                 return self.eval_t2(
                     n=EVAL_T2_SPEC_N,
@@ -9317,6 +9376,7 @@ class EvalTower:
                 n=EVAL_T3_SPEC_N,
                 seed=EVAL_SPEC_SEED,
                 exclude_qids=exclude_qids,
+                **forced_kwargs,
             )
         elif tier == 4:
             return self.eval_t4(
@@ -9325,6 +9385,7 @@ class EvalTower:
                 split=t4_split,
                 exclude_qids=exclude_qids,
                 trial_id=trial_id,
+                **forced_kwargs,
             )
         else:
             raise ValueError(f"Unknown eval tier: {tier}")

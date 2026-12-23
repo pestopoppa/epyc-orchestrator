@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping
 
 from pydantic_graph import End, GraphRunContext
 
+from src.solo_isolation import get_strict_solo_role
 from src.autopilot_core.anchoropt_boundary_guard import RAW_TOOL_GUARD as _ANCHOROPT_RAW_TOOL_GUARD
 from src.autopilot_core.anchoropt_boundary_guard import guard_mode as _anchoropt_guard_mode
 from src.escalation import ErrorCategory
@@ -857,7 +858,7 @@ def decide_after_turn(
     build_think_harder_config = h.get("_build_think_harder_config", _build_think_harder_config)
     should_escalate = h.get("_should_escalate", _should_escalate)
     should_retry = h.get("_should_retry", _should_retry)
-    if shadow_knowline_enabled():
+    if get_strict_solo_role() is None and shadow_knowline_enabled():
         should_escalate = _shadow_wrap(should_escalate, "escalate")
         should_retry = _shadow_wrap(should_retry, "retry")
     add_evidence = h.get("_add_evidence", _add_evidence)

@@ -27,6 +27,12 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
+from src.solo_isolation import (
+    get_strict_solo_role,
+    is_strict_solo_forced,
+    strict_solo_scope,
+    strict_solo_stream,
+)
 from src.api_runtime_mode import get_mode
 
 log = logging.getLogger(__name__)
@@ -257,6 +263,14 @@ def _request_with_source_header(request: ChatRequest, http_request: Request | No
     return request.model_copy(update=update) if update else request
 
 
+def _request_solo_role(request: ChatRequest) -> str | None:
+    if is_strict_solo_forced(request):
+        from src.api.routes.chat_pipeline.routing_decision import normalize_ingress_role
+
+        return str(normalize_ingress_role(request.force_role))
+    return None
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
@@ -276,6 +290,7 @@ async def chat(
     - Full orchestration loop with Root LM (Phase 8)
     """
     request = _apply_ufh_controls(_request_with_source_header(request, http_request))
+    solo_role = _request_solo_role(request)
     from src.runtime.live_telemetry import emit_lifecycle_transition
 
     if not request.request_id:
@@ -352,9 +367,12 @@ async def chat(
             request_id=request.request_id or "",
             budget_s=request.timeout_s,
         )
-        with (prompt_dir_override(prompt_dir),
-              speculative_n_max_override(request.speculative_n_max),
-              source_scope(request.x_request_source)):
+        with (
+            prompt_dir_override(prompt_dir),
+            speculative_n_max_override(request.speculative_n_max),
+            source_scope(request.x_request_source),
+            strict_solo_scope(solo_role),
+        ):
             response = await _handle_chat(request, state, cancel_event=cancel_event)
         response.contention_gate = gate_observation.snapshot()
         if fence_carrier is not None:
@@ -369,7 +387,7 @@ async def chat(
             run_turn_self_check_async,
         )
 
-        if per_turn_self_check_enabled():
+        if solo_role is None and per_turn_self_check_enabled():
             sc = await run_turn_self_check_async(
                 SelfCheckInput(
                     prompt=request.prompt,
@@ -1067,7 +1085,7 @@ async def _handle_chat(
     start_time = time.perf_counter()
 
     # Stage 0: zero-cost local resolution for deterministic prompts.
-    if features().script_interception:
+    if get_strict_solo_role() is None and features().script_interception:
         interception = try_intercept(request.prompt)
         if interception.matched:
             elapsed = time.perf_counter() - start_time
@@ -1318,7 +1336,12 @@ async def _handle_chat(
         # unless the request enables them — the default path never enters this branch.
         # OAB-17 F15: mode selection judges the CALLER's prompt, not the scout block.
         mode_prompt = request.prompt
-        if request.scouts is not None and request.scouts.enabled and request.real_mode:
+        if (
+            get_strict_solo_role() is None
+            and request.scouts is not None
+            and request.scouts.enabled
+            and request.real_mode
+        ):
             request = await _run_scout_stage(
                 request, primitives, initial_role, cancel_event, request_deadline_s,
                 scout_holder,
@@ -1348,6 +1371,8 @@ async def _handle_chat(
                 state,
                 episodic_lookups=episodic_lookups_enabled(request),
             )
+
+        initial_role = get_strict_solo_role() or initial_role
 
         # INF-78 scoped exception (operator 2026-09-25): the architect may run REPL only
         # for task-scoped requests. Unscoped architect REPL keeps today's behaviour (the
@@ -1536,11 +1561,18 @@ async def chat_stream(
         raise HTTPException(
             status_code=422, detail="context_bundle not supported on /chat/stream"
         )
+    solo_role = _request_solo_role(request)
+    if solo_role is not None:
+        request = request.model_copy(update={"role": solo_role})
+
     # Unified streaming path — reuses pipeline stages from _handle_chat()
     if features().unified_streaming:
         from src.api.routes.chat_pipeline.stream_adapter import generate_stream
 
-        return create_sse_response(source_stream(generate_stream(request, state), request.x_request_source))
+        stream = generate_stream(request, state)
+        if solo_role is not None:
+            stream = strict_solo_stream(stream, solo_role)
+        return create_sse_response(source_stream(stream, request.x_request_source))
 
     # Legacy inline streaming path (preserved until unified_streaming is validated)
     # Generate task ID for MemRL tracking (outside generator for closure)
@@ -1585,7 +1617,7 @@ async def chat_stream(
                 start_time,
                 task_id=task_id,
                 include_completion_meta=False,
-                score_with_request_flags=False,
+                score_with_request_flags=solo_role is not None,
             ):
                 yield event
             return
@@ -1618,7 +1650,8 @@ async def chat_stream(
                     details=str(e),
                     completion_meta=failure_disposition_meta(error=e) or None,
                 )
-                score_completed_task(state, task_id)
+                if solo_role is None:
+                    score_completed_task(state, task_id)
             yield error_event(str(e))
             yield done_event()
             return
@@ -1661,7 +1694,7 @@ async def chat_stream(
                 task_id_override=task_id,
                 tool_context_override=tool_context_for(task_type_for_role(request.role)),
                 fixed_cap_tokens=None,
-                score_with_request_flags=False,
+                score_with_request_flags=solo_role is not None,
                 record_state_escalation=True,
                 build_root_lm_prompt_fn=build_root_lm_prompt,
                 build_corpus_context_fn=build_corpus_context,
@@ -1669,4 +1702,7 @@ async def chat_stream(
                 yield event
 
         # Use SSE utilities for response (handles sse-starlette vs manual fallback)
-    return create_sse_response(source_stream(generate(), request.x_request_source))
+    stream = generate()
+    if solo_role is not None:
+        stream = strict_solo_stream(stream, solo_role)
+    return create_sse_response(source_stream(stream, request.x_request_source))

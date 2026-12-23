@@ -15,6 +15,7 @@ import logging
 import time
 from typing import AsyncGenerator
 
+from src.solo_isolation import get_strict_solo_role
 from src.api.models import ChatRequest
 from src.api.routes.chat_pipeline.verify_monitor import monitor_stream
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
@@ -226,7 +227,7 @@ async def _stream_repl(
     result = None
     prev_tool_count = 0
 
-    current_role = request.role or Role.FRONTDOOR
+    current_role = get_strict_solo_role() or request.role or Role.FRONTDOOR
     consecutive_failures = 0
     role_history = [current_role]
     escalation_prompt = ""
@@ -343,7 +344,7 @@ async def _stream_repl(
         prev_tool_count = len(inv_log)
 
         # Model-initiated routing
-        if repl.artifacts.get("_escalation_requested"):
+        if get_strict_solo_role() is None and repl.artifacts.get("_escalation_requested"):
             target = repl.artifacts.pop("_escalation_target", None)
             reason = repl.artifacts.pop("_escalation_reason", "Model requested")
             repl.artifacts.pop("_escalation_requested", None)
@@ -477,7 +478,11 @@ async def _stream_repl(
                         root_prompt, cot_prefix, at_tail=features().per_query_material_at_tail
                     )
                 log.info("Think-harder in stream: %s", decision.reason)
-            elif decision.should_escalate and decision.target_role:
+            elif (
+                get_strict_solo_role() is None
+                and decision.should_escalate
+                and decision.target_role
+            ):
                 current_role = str(decision.target_role)
                 role_history.append(current_role)
                 consecutive_failures = 0
