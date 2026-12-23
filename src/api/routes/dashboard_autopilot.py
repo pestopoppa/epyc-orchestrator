@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -424,13 +426,17 @@ _T4_BASELINE_DIRS = (
 
 
 def _t4_baseline_paths() -> list[Path]:
-    raw = (os.environ.get(_T4_BASELINE_ENV) or "").strip()
+    return _baseline_paths(_T4_BASELINE_ENV, "t4*_baseline_*.json")
+
+
+def _baseline_paths(env: str, pattern: str) -> list[Path]:
+    raw = (os.environ.get(env) or "").strip()
     if raw:
         return [] if raw.lower() in {"off", "none"} else [Path(raw)]
     found: list[tuple[int, Path]] = []
     for directory in _T4_BASELINE_DIRS:
         try:
-            candidates = list(Path(directory).glob("t4*_baseline_*.json"))
+            candidates = list(Path(directory).glob(pattern))
         except OSError:
             continue
         for path in candidates:
@@ -517,6 +523,130 @@ def _load_t4_sealed_baseline(objective_policy: str = RATE_4D_OBJECTIVE_POLICY) -
             return _read_t4_sealed_baseline(path, objective_policy)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
+    return None
+
+
+def _logit_shift_quality(q_anchor: float, delta_logit: float) -> float:
+    p = max(0.01, min(0.99, q_anchor / 3.0))
+    logit = math.log(p / (1.0 - p))
+    p_new = 1.0 / (1.0 + math.exp(-(logit + delta_logit)))
+    return round(3.0 * p_new, 3)
+
+
+def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
+    quality, rate = row.get("quality"), row.get("task_rate_qph")
+    if (
+        type(quality) not in (int, float)
+        or not 0 < quality <= 3
+        or type(rate) not in (int, float)
+        or not 0 < rate <= sys.float_info.max
+        or not math.isfinite(rate * 2.51)
+    ):
+        return []
+
+    refs = []
+    for model_id, label, role, color, deltas, ratio, deployment in (
+        (
+            "ds41f",
+            "DS41F",
+            "architect (:8074)",
+            "#f87171",
+            (0.67, 0.67, 0.67, 0.58),
+            0.036,
+            "deployed 2-slot CPU vs 4-slot GPU",
+        ),
+        (
+            "q38fn",
+            "Q38FN",
+            "specialist (:8083)",
+            "#2dd4bf",
+            (0.20, 0.20, 0.65, -0.13),
+            0.22,
+            "deployed 4-slot throughput",
+        ),
+        (
+            "lfm25",
+            "LFM2.5-1.2B",
+            "fast worker (:8102)",
+            "#fb923c",
+            (-1.15, -1.15, -1.80, -2.10),
+            2.51,
+            "matched 4x eval concurrency",
+        ),
+    ):
+        delta = deltas[int(tier) - 1]
+        refs.append(
+            {
+                "id": model_id,
+                "label": label,
+                "role": role,
+                "color": color,
+                "qDy": -4,
+                "measured": False,
+                "expandX": model_id != "lfm25",
+                "q": _logit_shift_quality(quality, delta),
+                "qph": round(rate * ratio, 1),
+                "basis": (
+                    f"anchored to measured Qwen4-35B ({delta:+.2f} logit public-card delta); "
+                    f"speed {ratio}x ({deployment})"
+                ),
+            }
+        )
+    refs.insert(
+        2,
+        {
+            "id": "qwen4",
+            "label": "Qwen4-35B",
+            "role": "worker (:8070)",
+            "color": "#facc15",
+            "qDy": 10,
+            "measured": True,
+            "expandX": True,
+            "q": round(quality, 3),
+            "qph": round(rate, 1),
+            "n_questions": row.get("n_questions"),
+            "leak_count": row.get("leak_count"),
+            "pass_rate": row.get("pass_rate"),
+            "basis": "measured solo frontdoor (allow_delegation=False, 4x eval concurrency)",
+        },
+    )
+    return refs
+
+
+def _load_solo_model_refs() -> dict[str, Any] | None:
+    """Find the newest readable solo receipt with at least one measured tier."""
+    for path in _baseline_paths(
+        "ORCHESTRATOR_SOLO_MODEL_REFS_PATH", "qwen4_solo_t1_t4_baseline_*.json"
+    ):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        meta, tiers = doc.get("meta"), doc.get("tiers")
+        if not isinstance(meta, dict) or not isinstance(tiers, dict):
+            continue
+        by_tier = {}
+        for tier in ("1", "2", "3", "4"):
+            row = tiers.get(tier)
+            if isinstance(row, dict) and (refs := _solo_tier_refs(tier, row)):
+                by_tier[tier] = refs
+        if by_tier:
+            result = {
+                "source": "measured_anchor",
+                "anchor_id": "qwen4",
+                "artifact_path": str(path),
+                "code_sha": meta.get("code_sha"),
+                "timestamp": meta.get("ts_end"),
+                "by_tier": by_tier,
+                "default_tier": "2" if "2" in by_tier else next(iter(by_tier)),
+            }
+            try:
+                json.dumps(result, allow_nan=False)
+            except (ValueError, RecursionError):
+                continue
+            return result
     return None
 
 
@@ -617,6 +747,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
     # B5-01: the read and the replays run off the event loop (this router shares the API
     # app with chat; a full replay is seconds of CPU).
     journal_rows = await asyncio.to_thread(_read_autopilot_journal_rows)
+    journal_row_count = len(journal_rows or [])
     state_archive_present = isinstance(data.get("pareto_archive"), dict) and bool(
         data.get("pareto_archive")
     )
@@ -747,6 +878,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                     "dominated": [],
                     "hypervolume_history": [],
                     "t4_sealed_baseline": _load_t4_sealed_baseline(active_objective_policy),
+                    "solo_model_refs": _load_solo_model_refs(),
                 },
                 "pareto",
             )
@@ -756,7 +888,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
     if source == "state_archive":
         legacy_state_archive_warning = {
             "state_archive_present": state_archive_present,
-            "journal_rows_available": len(journal_rows),
+            "journal_rows_available": journal_row_count,
             "detail": (
                 "dashboard fell back to autopilot_state.json:pareto_archive; "
                 "treat this as a legacy state-cache view and run strict archive "
@@ -968,7 +1100,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 "legacy_state_archive_warning": legacy_state_archive_warning,
                 "archive_authority": {
                     "source": source,
-                    "journal_rows_available": len(journal_rows),
+                    "journal_rows_available": journal_row_count,
                     "state_archive_present": state_archive_present,
                     "state_error": state_error,
                     "using_legacy_state_archive": source == "state_archive",
@@ -997,6 +1129,7 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 "hypervolume_history": hv_shaped,
                 "hv_history_by_tier": hv_history_by_tier_raw,
                 "t4_sealed_baseline": _load_t4_sealed_baseline(active_objective_policy),
+                "solo_model_refs": _load_solo_model_refs(),
                 "totals": {
                     "frontier_size": len(frontier),
                     "all_entries": len(all_raw),
