@@ -613,6 +613,58 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
     return refs
 
 
+def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
+    for path in _baseline_paths(
+        "ORCHESTRATOR_LFM25_SOLO_REFS_PATH", "lfm25_solo_t1_t4_baseline_*.json"
+    ):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        meta, tiers = doc.get("meta"), doc.get("tiers")
+        if not isinstance(meta, dict) or not isinstance(tiers, dict):
+            continue
+
+        updates = []
+        for tier, refs in result["by_tier"].items():
+            row = tiers.get(tier)
+            if not isinstance(row, dict):
+                continue
+            quality, rate = row.get("quality"), row.get("task_rate_qph")
+            if (
+                type(quality) not in (int, float)
+                or not 0 < quality <= 3
+                or type(rate) not in (int, float)
+                or not 0 < rate <= sys.float_info.max
+            ):
+                continue
+            ref = next(ref for ref in refs if ref["id"] == "lfm25")
+            update = {
+                "measured": True,
+                "expandX": False,
+                "q": round(quality, 3),
+                "qph": round(rate, 1),
+                "n_questions": row.get("n_questions"),
+                "leak_count": row.get("leak_count"),
+                "pass_rate": row.get("pass_rate"),
+                "basis": "measured solo worker_fast (:8102, allow_delegation=False, 4x eval concurrency)",
+            }
+            updates.append((ref, update))
+        if not updates:
+            continue
+        metadata = {"lfm25_artifact_path": str(path), "lfm25_code_sha": meta.get("code_sha")}
+        try:
+            json.dumps([metadata, [update for _, update in updates]], allow_nan=False)
+        except (ValueError, RecursionError):
+            continue
+        for ref, update in updates:
+            ref.update(update)
+        result.update(metadata)
+        return
+
+
 def _load_solo_model_refs() -> dict[str, Any] | None:
     """Find the newest readable solo receipt with at least one measured tier."""
     for path in _baseline_paths(
@@ -646,6 +698,7 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
                 json.dumps(result, allow_nan=False)
             except (ValueError, RecursionError):
                 continue
+            _overlay_lfm25_solo_refs(result)
             return result
     return None
 

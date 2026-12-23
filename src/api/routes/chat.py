@@ -28,8 +28,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
 from src.solo_isolation import (
+    STRICT_SOLO_LITERAL_ROLES,
     get_strict_solo_role,
     is_strict_solo_forced,
+    resolve_strict_solo_role,
     strict_solo_scope,
     strict_solo_stream,
 )
@@ -266,9 +268,7 @@ def _request_with_source_header(request: ChatRequest, http_request: Request | No
 
 def _request_solo_role(request: ChatRequest) -> str | None:
     if is_strict_solo_forced(request):
-        from src.api.routes.chat_pipeline.routing_decision import normalize_ingress_role
-
-        return str(normalize_ingress_role(request.force_role))
+        return resolve_strict_solo_role(request.force_role)
     return None
 
 
@@ -1684,6 +1684,8 @@ async def chat_stream(
             from src.backends.repl_thinking_budget import assess_request_budgets
 
             current_role = request.role or Role.FRONTDOOR
+            if solo_role in STRICT_SOLO_LITERAL_ROLES:
+                current_role = solo_role
             _legacy_reasoning_budget, _legacy_generation_cap = assess_request_budgets(
                 request, str(current_role), task_id, get_config().chat
             )

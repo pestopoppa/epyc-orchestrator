@@ -12,7 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
-from src.solo_isolation import get_strict_solo_role
+from src.solo_isolation import STRICT_SOLO_LITERAL_ROLES, get_strict_solo_role
 from src.backends import serving_calls
 from src.exceptions import (
     AdmissionDenied,
@@ -996,7 +996,7 @@ class InferenceMixin:
             and shape_aware_contention_enabled()
             and (_backend_manages_region_locks(backend) or direct_native_lock is not None)
         )
-        if not defer_to_dispatch:
+        if not defer_to_dispatch and get_strict_solo_role() not in STRICT_SOLO_LITERAL_ROLES:
             gate = get_gate()
             decision = gate.admit(role, traffic_class, max_wait_ms)
             # BRIDGE RESIDUAL 1 — observational only, after the verdict.
@@ -1084,6 +1084,7 @@ class InferenceMixin:
         cache_key = None
         if (
             cache is not None
+            and get_strict_solo_role() not in STRICT_SOLO_LITERAL_ROLES
             and _get_features().content_cache
             and disable_repetition_guard is not True
             and stop_sequences is None
@@ -1801,7 +1802,9 @@ class InferenceMixin:
             # without appearing in /proc/locks or the contention gate snapshot.
             _per_region_on = _per_region_locks_enabled()
             direct_region_metadata: dict[str, Any] = {}
-            if backend_url and _per_region_on and not _backend_manages_region_locks(backend):
+            if get_strict_solo_role() in STRICT_SOLO_LITERAL_ROLES:
+                lock_ctx = contextlib.nullcontext()
+            elif backend_url and _per_region_on and not _backend_manages_region_locks(backend):
                 from src.runtime.cpu_region_lock import cpu_region_lock_for_instance
                 from src.runtime.instance_topology import topology_instance_for_port
 

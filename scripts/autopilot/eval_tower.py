@@ -2747,6 +2747,7 @@ def _wait_for_eval_quiescence(
     api_url: str,
     batch_id: str,
     timeout_s: float,
+    extra_backend_urls: Sequence[str] = (),
     http_get: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
@@ -2761,6 +2762,7 @@ def _wait_for_eval_quiescence(
             api_url=api_url,
             batch_id=batch_id,
             timeout_s=timeout_s,
+            extra_backend_urls=extra_backend_urls,
             http_get=get,
             clock=_resolve_poll_clock(clock),
             sleep=_resolve_poll_sleep(sleep),
@@ -2772,6 +2774,7 @@ def _wait_for_eval_quiescence_impl(
     api_url: str,
     batch_id: str,
     timeout_s: float,
+    extra_backend_urls: Sequence[str] = (),
     http_get: Callable[..., Any],
     clock: Callable[[], float],
     sleep: Callable[[float], None],
@@ -2799,13 +2802,23 @@ def _wait_for_eval_quiescence_impl(
         }
     remaining_s = max(0.0, float(timeout_s) - (clock() - started))
     slots = _wait_for_eval_backend_drain(
-        timeout_s=remaining_s, http_get=http_get, clock=clock, sleep=sleep
+        timeout_s=remaining_s,
+        http_get=http_get,
+        clock=clock,
+        sleep=sleep,
+        urls=sorted(set(_configured_eval_backend_urls()).union(extra_backend_urls))
+        if extra_backend_urls
+        else None,
     )
     report = dict(slots)
     report["api_lifecycle"] = lifecycle
     report["waited_s"] = round(clock() - started, 3)
     if report.get("success"):
-        report["reason"] = "stable_api_and_backend_idle"
+        active_by_url = report.get("last_active") or {}
+        if any(url.rstrip("/") not in active_by_url for url in extra_backend_urls):
+            report.update(success=False, reason="isolated_backend_drain_unproven")
+        else:
+            report["reason"] = "stable_api_and_backend_idle"
     return report
 
 
@@ -2820,8 +2833,13 @@ def _eval_resource_lane(
         "AUTOPILOT_EVAL_BOTTLENECK_ROLE", "frontdoor"
     )
     mode = dict(mode) if mode is not None else _eval_server_mode()
+    isolated_fast_worker = (
+        role == "worker_fast"
+        and str(question.get("force_role") or "").strip() == role
+        and question.get("allow_delegation", False) is False
+    )
     cfg = mode.get(role)
-    if cfg is None:
+    if cfg is None and not isolated_fast_worker:
         for candidate in mode.values():
             shared = candidate.get("shared_with") or []
             if candidate.get("model_role") == role or role in shared:
@@ -2837,6 +2855,12 @@ def _eval_resource_lane(
             url = str(configured).split(",", 1)[0].removeprefix("full:")
         except Exception:
             url = ""
+    if isolated_fast_worker:
+        lane_key = url or "http://localhost:8102"
+        capacity = max(
+            1, min(8, int(os.environ.get("AUTOPILOT_WORKER_FAST_EVAL_CONCURRENCY", "4") or 4))
+        )
+        return _EvalResourceLane(lane_key, role, capacity, 1, "worker-fast-isolated", role)
     lane_key = url or f"role:{role}"
     lane_cohort = role
 
@@ -5929,6 +5953,11 @@ class EvalTower:
             else ""
         )
         fence_state, touched_paths, fence_denied_count = _eval_fence_from_response(resp)
+        reported_route = resp.get("routed_to")
+        if not (
+            q.get("force_role") == "worker_fast" and q.get("allow_delegation") is False
+        ):
+            reported_route = reported_route or resp.get("model") or provenance_role
         return QuestionResult(
             question_id=outcome.question_id,
             suite=outcome.suite,
@@ -5943,7 +5972,7 @@ class EvalTower:
             failure_provenance=failure_provenance,
             tokens_generated=outcome.tokens,
             elapsed_s=outcome.elapsed,
-            route_used=str(resp.get("routed_to") or resp.get("model") or provenance_role),
+            route_used=str(reported_route or ""),
             details=_routing_strategy_details(resp),
             cost_tier=_response_cost_tier(resp),
             scoring_method=scoring_method,
@@ -6033,6 +6062,10 @@ class EvalTower:
             _eval_question_timeout_s(str(q.get("prompt", "")), self.timeout) for q in questions
         )
         question_lanes, lane_capacities = _eval_resource_lanes(questions)
+        worker_fast_urls = sorted(
+            {lane.key for lane in question_lanes if lane.device == "worker-fast-isolated"}
+        )
+        drain_kwargs = {"extra_backend_urls": worker_fast_urls} if worker_fast_urls else {}
         workers = min(n, sum(lane_capacities.values()))
         raw_worker_override = os.environ.get("AUTOPILOT_EVAL_CONCURRENCY")
         if raw_worker_override is not None:
@@ -6300,6 +6333,7 @@ class EvalTower:
                                 api_url=self.url,
                                 batch_id=eval_batch_id,
                                 timeout_s=_eval_backend_drain_timeout_s(batch_request_timeout_s),
+                                **drain_kwargs,
                             ),
                         }
                         serial_backend_drain_reports.append(report)
@@ -6446,6 +6480,7 @@ class EvalTower:
                 api_url=self.url,
                 batch_id=eval_batch_id,
                 timeout_s=_eval_backend_drain_timeout_s(batch_request_timeout_s),
+                **drain_kwargs,
             )
             stamped = {"phase": phase, **report}
             backend_drain_reports.append(stamped)

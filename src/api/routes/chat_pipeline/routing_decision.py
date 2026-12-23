@@ -37,6 +37,7 @@ from src.classifiers.code_prompt_intent import (
 from src.features import features
 from src.flag_env import episodic_source_label_on
 from src.roles import Role
+from src.solo_isolation import STRICT_SOLO_LITERAL_ROLES, get_strict_solo_role, is_strict_solo_forced
 from src.runtime import routing_stage_timing
 
 log = logging.getLogger(__name__)
@@ -178,8 +179,13 @@ def fence_nonserving_route(routing_decision: list, routing_strategy: str) -> tup
         live_roles = {Role.FRONTDOOR.value}
 
     canonical: list[str] = []
+    solo_role = get_strict_solo_role()
     for raw_role in routing_decision:
-        role = Role.from_string(str(raw_role).strip())
+        literal = str(raw_role).strip()
+        if solo_role in STRICT_SOLO_LITERAL_ROLES and literal == solo_role:
+            canonical.append(literal)
+            continue
+        role = Role.from_string(literal)
         if role is None or role.value not in live_roles:
             log.error(
                 "Non-serving route fenced: strategy=%s route=%s → frontdoor",
@@ -788,6 +794,10 @@ def select_initial_route(
     """Select initial route before risk veto and telemetry enrichment."""
     skill_context = ""
     skill_ids: list[str] = []
+    if is_strict_solo_forced(request):
+        literal = str(request.force_role).strip()
+        if literal in STRICT_SOLO_LITERAL_ROLES:
+            return [literal], "forced", skill_context, skill_ids
     if use_mock:
         role = normalize_ingress_role(request.role) if request.role else Role.FRONTDOOR
         return [role], "mock", skill_context, skill_ids

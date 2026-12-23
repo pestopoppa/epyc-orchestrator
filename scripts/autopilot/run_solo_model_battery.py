@@ -25,6 +25,7 @@ from journal_shards import JOURNAL_PATH, load_journal_rows  # noqa: E402
 from t4_eval import VALID_T4_SPLITS  # noqa: E402
 
 from src.api.routes.chat_pipeline.routing_decision import normalize_ingress_role  # noqa: E402
+from src.solo_isolation import STRICT_SOLO_LITERAL_ROLES, resolve_strict_solo_role  # noqa: E402
 
 
 def _git(*args: str) -> str:
@@ -53,7 +54,7 @@ def _latest_t1_cohort() -> tuple[int, int]:
 
 def route_leaks(rows: list[dict[str, Any]], role: str) -> dict[str, Any]:
     """Count final routes and questions whose reported roles crossed the pin."""
-    expected = str(normalize_ingress_role(role))
+    expected = resolve_strict_solo_role(role)
     counts: Counter[str] = Counter()
     leaked_qids = []
     for row in rows:
@@ -63,11 +64,17 @@ def route_leaks(rows: list[dict[str, Any]], role: str) -> dict[str, Any]:
             history = [history]
         final_role = route or (history[-1] if history else None)
         counts[str(final_role) if final_role else "unknown"] += 1
-        if any(
-            str(normalize_ingress_role(touched)) != expected
-            for touched in [route, *history]
-            if touched
-        ):
+        if expected in STRICT_SOLO_LITERAL_ROLES:
+            leaked = (
+                route != expected or not history or any(touched != expected for touched in history)
+            )
+        else:
+            leaked = any(
+                str(normalize_ingress_role(touched)) != expected
+                for touched in [route, *history]
+                if touched
+            )
+        if leaked:
             leaked_qids.append(row.get("qid") or row.get("question_id"))
     return {
         "route_counts": dict(sorted(counts.items())),
@@ -114,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     role = args.role.strip()
     if not role:
         parser.error("--role must be nonempty")
-    role = str(normalize_ingress_role(role))
+    role = resolve_strict_solo_role(role)
 
     trial_id = args.t1_trial_id
     rotation = core_rotation_index(trial_id)

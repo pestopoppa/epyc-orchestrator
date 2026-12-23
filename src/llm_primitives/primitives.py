@@ -25,7 +25,7 @@ from .tokens import TokensMixin
 from .teleport import TeleportDecision, TeleportInputs, TeleportPolicy, decide_teleport
 from .types import CallLogEntry, LLMResult
 from .usage import NATIVE_OUTPUT_SOURCES, UsageLedger, token_count
-from src.solo_isolation import get_strict_solo_role
+from src.solo_isolation import STRICT_SOLO_LITERAL_ROLES, get_strict_solo_role
 from src.exceptions import AdmissionDenied, AdmissionDeniedText, RoleParkedError
 from src.roles import Role
 from src.workload_model import infer_workload_class
@@ -945,7 +945,10 @@ class LLMPrimitives(
 
     def _resolve_depth_override_role(self, role: str) -> str:
         """Resolve role override for nested llm_call depth when feature is enabled."""
-        if not self._depth_model_overrides_enabled:
+        if (
+            get_strict_solo_role() in STRICT_SOLO_LITERAL_ROLES
+            or not self._depth_model_overrides_enabled
+        ):
             return role
         # llm_call increments _recursion_depth before dispatch.
         # depth=0 means the caller level (no override).
@@ -1029,6 +1032,13 @@ class LLMPrimitives(
     @contextlib.contextmanager
     def _acquire_role(self, role: str):
         """Acquire per-role concurrency gate."""
+        if role in STRICT_SOLO_LITERAL_ROLES and role == get_strict_solo_role():
+            # The isolated server has four slots. Keep its limiter independent
+            # of the ordinary warm-worker policy and its semaphores.
+            sem = self._role_semaphores.setdefault(f"strict_solo:{role}", threading.Semaphore(4))
+            with sem:
+                yield
+            return
         limit = self._get_role_limit(role)
         if limit <= 1:
             sem = self._role_semaphores.setdefault(role, threading.Semaphore(1))
