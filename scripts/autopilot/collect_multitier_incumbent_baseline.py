@@ -92,7 +92,7 @@ SOURCE_PATHS = (
     REPO_ROOT / "orchestration/derived/stack_priors.yaml",
     REPO_ROOT / "orchestration/instrument_eras.yaml",
 )
-EXPECTED_N = {1: EVAL_T1_SPEC_N, 2: EVAL_T2_SPEC_N, 3: EVAL_T3_SPEC_N}
+EXPECTED_N = {1: EVAL_T1_SPEC_N, 2: EVAL_T2_SPEC_N, 3: EVAL_T3_SPEC_N, 4: 179}
 
 
 def _sha_bytes(raw: bytes) -> str:

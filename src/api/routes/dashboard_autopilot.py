@@ -423,20 +423,87 @@ _T4_BASELINE_DIRS = (
 )
 
 
-def _t4_baseline_path() -> Path | None:
+def _t4_baseline_paths() -> list[Path]:
     raw = (os.environ.get(_T4_BASELINE_ENV) or "").strip()
     if raw:
-        return None if raw.lower() in {"off", "none"} else Path(raw)
-    found: list[Path] = []
-    for d in _T4_BASELINE_DIRS:
+        return [] if raw.lower() in {"off", "none"} else [Path(raw)]
+    found: list[tuple[int, Path]] = []
+    for directory in _T4_BASELINE_DIRS:
         try:
-            found.extend(Path(d).glob("t4*_baseline_*.json"))
+            candidates = list(Path(directory).glob("t4*_baseline_*.json"))
         except OSError:
             continue
-    try:
-        return max(found, key=lambda f: f.stat().st_mtime) if found else None
-    except OSError:
-        return None
+        for path in candidates:
+            try:
+                found.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                continue
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def _t4_baseline_label(dataset_path: str | None, artifact_path: Path) -> str:
+    for name in (Path(dataset_path).stem if dataset_path else "", artifact_path.stem):
+        # A compact version uses its first digit as the major version.
+        match = re.match(r"([a-z]+[0-9]+)[_-]?v([0-9]+?)\.?([0-9]+)(?:_|$)", name, re.I)
+        if match:
+            tier, major, minor = match.groups()
+            return f"{tier.upper()}-v{major}.{minor} sealed baseline"
+    return "T4 sealed baseline"
+
+
+def _read_t4_sealed_baseline(path: Path, objective_policy: str) -> dict[str, Any]:
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    res = doc["result"]
+    det = res.get("details") or {}
+    meta = doc.get("meta") or {}
+    n_q = res.get("n_questions")
+    if n_q is None:
+        n_q = det.get("n_questions", det.get("total"))
+    wall = det.get("eval_wall_s") or res.get("eval_wall_s")
+    row = {
+        "tier": 4,
+        "quality": res["quality"],
+        "speed": res["speed"],
+        "cost": res.get("cost"),
+        "reliability": res["reliability"],
+        "n_questions": n_q,
+        "eval_wall_s": wall,
+    }
+    objs = objectives_from_journal_row(row, objective_policy=objective_policy)
+    hv = None
+    if objs is not None:
+        hv = hypervolume([objs], ref=_reference_point_for_policy(objective_policy))
+    ts = meta.get("ts_end")
+    pol = det.get("t4_policy") or {}
+    sb = pol.get("split_breakdown") or {}
+    dev, hold = sb.get("dev") or {}, sb.get("holdout") or {}
+    return {
+        "label": _t4_baseline_label(meta.get("dataset_path"), path),
+        "tier": 4,
+        "quality": res.get("quality"),
+        "pass_rate": (
+            det["correct"] / det["total"]
+            if det.get("correct") is not None and det.get("total")
+            else None
+        ),
+        "task_rate_qph": det.get("task_rate_qph"),
+        "scored_task_rate_qph": det.get("scored_task_rate_qph"),
+        "goodput_qph": det.get("goodput_qph"),
+        "speed": res.get("speed"),
+        "reliability": res.get("reliability"),
+        "auroc": res.get("auroc"),
+        "n_questions": n_q,
+        "eval_wall_s": wall,
+        "dev_pass_rate": dev.get("pass_rate"),
+        "holdout_pass_rate": hold.get("pass_rate"),
+        "dev_n": dev.get("n"),
+        "holdout_n": hold.get("n"),
+        "hypervolume": hv,
+        "dataset_version": pol.get("version"),
+        "code_sha": meta.get("code_ref"),
+        "timestamp": ts,
+        "artifact_path": str(path),
+    }
 
 
 def _load_t4_sealed_baseline(objective_policy: str = RATE_4D_OBJECTIVE_POLICY) -> dict[str, Any] | None:
@@ -445,62 +512,12 @@ def _load_t4_sealed_baseline(objective_policy: str = RATE_4D_OBJECTIVE_POLICY) -
     Hypervolume uses the journal-reconstruction objective builder and reference point for
     ``objective_policy``, so it is comparable with ``hv_history_by_tier``.
     """
-    try:
-        path = _t4_baseline_path()
-        if path is None:
-            return None
-        doc = json.loads(path.read_text())
-        res = doc["result"]
-        det = res.get("details") or {}
-        meta = doc.get("meta") or {}
-        n_q = res.get("n_questions") or det.get("n_questions")
-        wall = det.get("eval_wall_s") or res.get("eval_wall_s")
-        row = {
-            "tier": 4,
-            "quality": res["quality"],
-            "speed": res["speed"],
-            "cost": res.get("cost"),
-            "reliability": res["reliability"],
-            "n_questions": n_q,
-            "eval_wall_s": wall,
-        }
-        objs = objectives_from_journal_row(row, objective_policy=objective_policy)
-        hv = None
-        if objs is not None:
-            hv = hypervolume([objs], ref=_reference_point_for_policy(objective_policy))
-        ts = meta.get("ts_end")
-        pol = det.get("t4_policy") or {}
-        sb = pol.get("split_breakdown") or {}
-        dev, hold = sb.get("dev") or {}, sb.get("holdout") or {}
-        return {
-            "label": "T4-v1.1 sealed baseline",
-            "tier": 4,
-            "quality": res.get("quality"),
-            "pass_rate": (
-                det["correct"] / det["total"]
-                if det.get("correct") is not None and det.get("total")
-                else None
-            ),
-            "task_rate_qph": det.get("task_rate_qph"),
-            "scored_task_rate_qph": det.get("scored_task_rate_qph"),
-            "goodput_qph": det.get("goodput_qph"),
-            "speed": res.get("speed"),
-            "reliability": res.get("reliability"),
-            "auroc": res.get("auroc"),
-            "n_questions": n_q,
-            "eval_wall_s": wall,
-            "dev_pass_rate": dev.get("pass_rate"),
-            "holdout_pass_rate": hold.get("pass_rate"),
-            "dev_n": dev.get("n"),
-            "holdout_n": hold.get("n"),
-            "hypervolume": hv,
-            "dataset_version": pol.get("version"),
-            "code_sha": meta.get("code_ref"),
-            "timestamp": ts,
-            "artifact_path": str(path),
-        }
-    except Exception:
-        return None
+    for path in _t4_baseline_paths():
+        try:
+            return _read_t4_sealed_baseline(path, objective_policy)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
 
 
 async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: str = "current") -> JSONResponse:

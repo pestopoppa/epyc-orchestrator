@@ -14,6 +14,9 @@ from typing import Any
 
 VALID_T4_SPLITS = ("all", "dev", "holdout")
 DEFAULT_RESEARCH_ROOT = "/mnt/raid0/llm/epyc-inference-research"
+RESEARCH_VIEW_ROOT = "/mnt/raid0/llm/views/epyc-inference-research-main"
+_ORACLE_PATH = Path("scripts/benchmark/t4_live_work/oracles.py")
+_RELEASE_MANIFEST = Path(__file__).resolve().parents[2] / "orchestration/t4_release_manifest.json"
 _EVALUATE_TASK_FN: Any = None
 
 
@@ -70,6 +73,7 @@ def load_t4_questions(
     n: int = 180,
     seed: int = 42,
     exclude_qids: set[str] | None = None,
+    strict_manifest: bool = False,
 ) -> tuple[list[dict], dict]:
     if split not in VALID_T4_SPLITS:
         raise ValueError(f"invalid T4 split {split!r}; expected one of {VALID_T4_SPLITS}")
@@ -77,6 +81,20 @@ def load_t4_questions(
     if not path.is_file():
         raise FileNotFoundError(f"T4 dataset not found: {path}")
     raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        releases = json.loads(_RELEASE_MANIFEST.read_text(encoding="utf-8"))["files"]
+        if not isinstance(releases, dict):
+            raise TypeError("files must be an object")
+        names = {path.name, path.resolve().name} & releases.keys()
+        for name in sorted(names):
+            entry = releases[name]
+            if entry["bytes"] != len(raw) or entry["sha256"] != digest:
+                raise RuntimeError(f"T4 release manifest mismatch for {path} ({name})")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Could not verify T4 release manifest: {_RELEASE_MANIFEST}") from exc
+    if strict_manifest and not names:
+        raise RuntimeError(f"T4 dataset is absent from the release manifest: {path}")
     tasks = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
     splits = assign_t4_split(tasks)
     excl = set(exclude_qids or ())
@@ -125,7 +143,7 @@ def load_t4_questions(
         )
     meta = {
         "dataset_path": str(path),
-        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+        "dataset_sha256": digest,
         "split": split,
         "available_n": available,
         "actual_n": len(questions),
@@ -135,10 +153,19 @@ def load_t4_questions(
     return questions, meta
 
 
+def _research_root() -> str:
+    override = os.environ.get("ORCHESTRATOR_T4_RESEARCH_ROOT")
+    if override is not None:
+        return override
+    if (Path(RESEARCH_VIEW_ROOT) / _ORACLE_PATH).is_file():
+        return RESEARCH_VIEW_ROOT
+    return DEFAULT_RESEARCH_ROOT
+
+
 def _get_evaluate_task():
     if _EVALUATE_TASK_FN is not None:
         return _EVALUATE_TASK_FN
-    root = os.environ.get("ORCHESTRATOR_T4_RESEARCH_ROOT", DEFAULT_RESEARCH_ROOT)
+    root = _research_root()
     if root and root not in sys.path:
         sys.path.insert(0, root)
     try:

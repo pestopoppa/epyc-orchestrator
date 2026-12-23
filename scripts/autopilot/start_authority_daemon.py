@@ -44,8 +44,10 @@ DEFAULT_REPO_READINESS_DIRS = (
     Path("/workspace/repos/epyc-root/data/repo_readiness"),
 )
 REPO_READINESS_PICKUP_GLOB = "repo_readiness_autopilot_pickup_*.json"
+T4_RESEARCH_ROOT_ENV = "ORCHESTRATOR_T4_RESEARCH_ROOT"
 
 AUTHORITY_ENV: dict[str, str] = {
+    T4_RESEARCH_ROOT_ENV: "/mnt/raid0/llm/views/epyc-inference-research-main",
     # 2026-08-04 OPERATOR UNBLOCK — the sequential gate is UNREACHABLE, so leaving it
     # armed means AutoPilot cannot ratchet a baseline at all. Measured over the whole
     # journal (1,362 seq rows, 396 sequenced trials):
@@ -231,7 +233,11 @@ def authority_env(
 ) -> dict[str, str]:
     """Return an environment with required Fable authority keys enforced."""
     env = dict(os.environ if base is None else base)
-    env.update(AUTHORITY_ENV)
+    for key, value in AUTHORITY_ENV.items():
+        if key == T4_RESEARCH_ROOT_ENV:
+            env.setdefault(key, value)
+        else:
+            env[key] = value
     for key, value in LOCAL_PLANNER_DEFAULT_ENV.items():
         env.setdefault(key, value)
     env = apply_roster(env, planner_roster)

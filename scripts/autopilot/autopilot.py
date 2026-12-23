@@ -1263,13 +1263,15 @@ def _build_higher_tier_planner_pressure(
     archive: ParetoArchive | None,
     gate: SafetyGate | None,
     *,
-    tiers: tuple[int, ...] = (2, 3),
+    tiers: tuple[int, ...] | None = None,
     w8_candidate_generation_active: bool = False,
 ) -> str:
     """Summarize non-default eval tiers for planner pressure without cross-tier scoring."""
     if archive is None:
         return "(unavailable: Pareto archive did not load)"
 
+    if tiers is None:
+        tiers = HIGHER_TIER_PROBE_TIERS
     lines = [
         "Use higher-tier evidence as optimization pressure, not as cross-tier scores:",
         "- T2/T3 are broader and harder slices of the real task pool; T3 includes expert/hard workflow tasks.",
@@ -1294,6 +1296,8 @@ def _build_higher_tier_planner_pressure(
                 "- When W8 replay evidence is not asking for a specific promotion eval, prefer deep_eval tier 3 if T3 coverage/frontier is thin.",
             ]
         )
+        if 4 in tiers:
+            lines.append('- Use deep_eval tier 4 with "split": "dev" for Tier-4 probes.')
     baseline = getattr(gate, "baseline", None) if gate is not None else None
     plateau_parts: list[str] = []
     for tier in (DEFAULT_FRONTIER_TIER, 2):
@@ -4841,7 +4845,7 @@ def _maybe_force_higher_tier_probe(
     outcome_progress_pressure_text: str = "",
     tiers: tuple[int, ...] = HIGHER_TIER_PROBE_TIERS,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Bound T1-only exploitation by forcing occasional T2/T3 eval probes.
+    """Bound T1-only exploitation by forcing occasional higher-tier eval probes.
 
     The default frontier and promotion logic remain T1-scoped. This guard only
     prevents higher-tier evidence from going stale while the planner repeatedly
@@ -4895,7 +4899,7 @@ def _maybe_force_higher_tier_probe(
             return action, rationale
 
     stats = _higher_tier_trial_stats(journal, tiers=tiers)
-    candidates: list[tuple[tuple[int, int, int, int, int], int, str]] = []
+    candidates: list[tuple[tuple[int, int, int, int, int], dict[str, Any], str]] = []
     for tier in tiers:
         count = int(stats.get(tier, {}).get("count") or 0)
         last_trial_id = stats.get(tier, {}).get("last_trial_id")
@@ -4911,6 +4915,8 @@ def _maybe_force_higher_tier_probe(
         if not (deficit or stale or no_frontier):
             continue
         forced = {"type": "deep_eval", "tier": tier}
+        if tier == 4:
+            forced["split"] = "dev"
         blocked = check_blacklist(forced, blacklist or [])
         if blocked:
             continue
@@ -4926,13 +4932,13 @@ def _maybe_force_higher_tier_probe(
             gap,
             -tier,
         )
-        candidates.append((score, tier, reason))
+        candidates.append((score, forced, reason))
 
     if not candidates:
         return action, rationale
 
-    _score, tier, reason = max(candidates, key=lambda item: item[0])
-    forced = {"type": "deep_eval", "tier": tier}
+    _score, forced, reason = max(candidates, key=lambda item: item[0])
+    tier = forced["tier"]
     state["higher_tier_probe_guard"] = {
         "last_forced_trial_id": trial_counter,
         "last_forced_tier": tier,
@@ -12069,6 +12075,8 @@ def _run_loop_inner(
             break
 
         # ── 3. Act ───────────────────────────────────────────────
+        if action.get("type") == "deep_eval" and action.get("tier") in (4, "4"):
+            action = {**action, "split": "dev"}
         # B2: Check failure blacklist before dispatch
         pre_dispatch_skip: SkipOutcome | None = critic_fallback_skip or critic_repeat_skip
         if rejected := rejection_guard.rejection_reason(state, action):
