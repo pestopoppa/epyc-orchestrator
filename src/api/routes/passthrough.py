@@ -101,6 +101,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from src.api.dependencies import dep_app_state
 from src.api.state import AppState
+from src.api.streaming_bridge import ByteBoundedChannel, ByteBudgetExceeded
 from src.backends import serving_calls
 from src.backends.grammar_guard import reject_unsafe_grammar
 from src.exceptions import ContextOverflowError
@@ -1088,6 +1089,36 @@ def write_serving_record(call: _Call, error: BaseException | None) -> None:
 # ── routes ───────────────────────────────────────────────────────────────────
 
 
+STREAM_BUFFER_BYTES = 1 << 20
+STREAM_TOTAL_BYTES_CAP = 1 << 32
+
+
+def staged_refusal_shutdown(sock: socket.socket, *, drain_cap: int = 8 << 20,
+                            drain_timeout_s: float = 2.0) -> int:
+    """Half-close, drain a bounded amount of unread upload, then close.
+
+    Closing with unread request bytes makes the kernel send RST, which can destroy
+    an already-sent 413 before the client reads it. Returns bytes drained.
+    """
+    drained = 0
+    deadline = time.monotonic() + drain_timeout_s
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+    try:
+        while drained < drain_cap and (left := deadline - time.monotonic()) > 0:
+            sock.settimeout(left)
+            data = sock.recv(min(65536, drain_cap - drained))
+            if not data:
+                break
+            drained += len(data)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            sock.close()
+    return drained
+
+
 async def _passthrough(endpoint: str, role: str, http_request: Request, state: AppState):
     if not _enabled():
         raise HTTPException(status_code=404, detail="passthrough is disabled")
@@ -1160,10 +1191,15 @@ async def _passthrough(endpoint: str, role: str, http_request: Request, state: A
         raise
 
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue()
+    queue = ByteBoundedChannel(
+        loop, call.cancel, max_buffered=STREAM_BUFFER_BYTES, max_total=STREAM_TOTAL_BYTES_CAP,
+    )
 
     def emit(kind: str, payload: Any) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
+        try:
+            queue.put(kind, payload, len(payload) if kind == "data" else 0)
+        except ByteBudgetExceeded as exc:
+            queue.put("end", exc)
 
     worker = threading.Thread(
         target=run_upstream, args=(call, state, emit),
@@ -1205,8 +1241,13 @@ async def _passthrough(endpoint: str, role: str, http_request: Request, state: A
                 if kind == "data":
                     yield payload
                 else:  # "end": upstream finished (or failed mid-stream)
+                    if isinstance(payload, BaseException) and not call.client_disconnected:
+                        # Never present a failed upstream as a clean EOF: abort the
+                        # response so the client sees an incomplete body.
+                        raise payload
                     return
         finally:
+            queue.close()
             # Client gone or stream over: stop the worker reading upstream.
             if worker.is_alive():
                 call.cancel.set()

@@ -355,3 +355,181 @@ def cot_legibility(text: str, dictionary: Iterable[str] | None = None) -> dict[s
         "hedge_per_100_words": (100.0 * hedges / n) if n else 0.0,
         "n_words": float(len(words)),
     }
+
+
+# --------------------------------------------------------------------------- HTTP/SSE transport mutants
+# EVAL-TRANSPORT-MUTANT-GATES-1: typed fault injections against a model-free reference
+# transport, killed by exact semantic assertions (never by import/setup errors).
+
+TRANSPORT_REFERENCE_SOURCE = '''\
+import threading
+
+
+def send_keep_readable(sock, data):
+    """Send ``data``; on a socket error return the bytes that did go out (still readable)."""
+    sent = 0
+    try:
+        while sent < len(data):
+            sent += sock.send(data[sent:])
+    except OSError:
+        pass
+    return data[:sent]
+
+
+def encode_stream(deltas):
+    frames = [("data: %s\\n\\n" % d).encode() for d in deltas]
+    frames.append(b"data: [DONE]\\n\\n")
+    return b"".join(frames)
+
+
+def finish_end_event(payload):
+    """Terminal end-event: an exception payload must surface, never look like clean EOF."""
+    if isinstance(payload, BaseException):
+        raise payload
+    return "eof"
+
+
+class Pool:
+    def __init__(self):
+        self.held = 0
+
+    def acquire(self):
+        self.held += 1
+
+    def release(self):
+        self.held -= 1
+
+
+def run_stream(pool, chunks, cancel):
+    pool.acquire()
+    out = []
+    try:
+        for c in chunks:
+            if cancel.is_set():
+                break
+            out.append(c)
+    finally:
+        pool.release()
+    return out
+
+
+def refuse_413(limit, length):
+    if length > limit:
+        return 413, "request_too_large"
+    return 200, "ok"
+
+
+def read_with_timeout(chunks, budget):
+    if len(chunks) < budget:
+        raise TimeoutError("partial read")
+    return b"".join(chunks)
+'''
+
+TRANSPORT_REFERENCE_TESTS = '''\
+import threading
+
+import pytest
+
+import transport_ref as t
+
+
+class _Flaky:
+    def __init__(self, ok):
+        self.ok = ok
+
+    def send(self, b):
+        if self.ok <= 0:
+            raise OSError("broken pipe")
+        n = min(self.ok, len(b))
+        self.ok -= n
+        return n
+
+
+def test_send_error_keeps_readable_reply_bytes():
+    got = t.send_keep_readable(_Flaky(5), b"0123456789")
+    assert got == b"01234", "readable reply bytes discarded on send error"
+
+
+def test_final_sse_frame_not_truncated():
+    body = t.encode_stream(["a", "b"])
+    assert body.endswith(b"data: [DONE]\\n\\n"), "final SSE frame truncated"
+
+
+def test_end_event_exception_surfaces():
+    try:
+        t.finish_end_event(RuntimeError("upstream died"))
+    except RuntimeError:
+        raised = True
+    else:
+        raised = False
+    assert raised, "end-event exception swallowed as clean EOF"
+    assert t.finish_end_event(None) == "eof"
+
+
+def test_cancel_releases_upstream_reservation():
+    pool = t.Pool()
+    ev = threading.Event()
+    ev.set()
+    t.run_stream(pool, [b"x"] * 3, ev)
+    assert pool.held == 0, "upstream reservation leaked on client cancel"
+
+
+def test_control_healthy_completion():
+    pool = t.Pool()
+    assert t.run_stream(pool, [b"x", b"y"], threading.Event()) == [b"x", b"y"]
+    assert pool.held == 0
+
+
+def test_control_typed_413_refusal():
+    assert t.refuse_413(10, 11) == (413, "request_too_large")
+    assert t.refuse_413(10, 10)[0] == 200
+
+
+def test_control_partial_read_timeout():
+    with pytest.raises(TimeoutError):
+        t.read_with_timeout([b"a"], 2)
+    assert t.read_with_timeout([b"a", b"b"], 2) == b"ab"
+'''
+
+# name -> (text to replace, replacement, exact assertion text that must appear in the failure)
+TRANSPORT_MUTANTS: dict[str, tuple[str, str, str]] = {
+    "discard_reply_on_send_error": (
+        "    except OSError:\n        pass\n    return data[:sent]",
+        "    except OSError:\n        return b\"\"\n    return data[:sent]",
+        "readable reply bytes discarded on send error",
+    ),
+    "truncate_final_sse_frame": (
+        'frames.append(b"data: [DONE]\\n\\n")',
+        'frames.append(b"data: [DONE]")',
+        "final SSE frame truncated",
+    ),
+    "suppress_end_event_exception": (
+        "    if isinstance(payload, BaseException):\n        raise payload\n",
+        "    if isinstance(payload, BaseException):\n        return \"eof\"\n",
+        "end-event exception swallowed as clean EOF",
+    ),
+    "leak_reservation_on_cancel": (
+        "    finally:\n        pool.release()",
+        "    finally:\n        pass",
+        "upstream reservation leaked on client cancel",
+    ),
+}
+
+
+def build_transport_workspace(root: Path) -> Path:
+    """Write the reference transport + its semantic tests into ``root`` (created)."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "transport_ref.py").write_text(TRANSPORT_REFERENCE_SOURCE)
+    (root / "test_transport_ref.py").write_text(TRANSPORT_REFERENCE_TESTS)
+    return root
+
+
+def transport_mutant_gate(workspace: Path, name: str, **kw: Any) -> dict[str, Any]:
+    """Run one typed transport mutant through ``mutant_non_vacuity_gate``."""
+    old, new, expected = TRANSPORT_MUTANTS[name]
+    if old not in TRANSPORT_REFERENCE_SOURCE:
+        raise KeyError(f"mutation anchor missing for {name}")
+    return mutant_non_vacuity_gate(
+        workspace, "transport_ref.py", TRANSPORT_REFERENCE_SOURCE.replace(old, new, 1),
+        expected_assertion=expected, **kw,
+    )

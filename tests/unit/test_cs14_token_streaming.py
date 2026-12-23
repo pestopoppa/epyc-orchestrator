@@ -1302,3 +1302,35 @@ def test_async_queue_bridge_direct_on_loop_delivery_without_deadlock(monkeypatch
         assert got_voice == [("chunk", "X"), ("chunk", "Y"), ("result", "XY")]
 
     asyncio.run(scenario())
+
+
+def test_compositional_sse_boundaries_replay_through_byte_bounded_channel():
+    """Chat + voice SSE frames split at arbitrary byte boundaries reassemble exactly."""
+    from src.api.streaming_bridge import ByteBoundedChannel
+
+    frames = [b'data: {"c":"a"}\n\n', b'event: voice\ndata: {"c":"b"}\n\n', b"data: [DONE]\n\n"]
+    wire = b"".join(frames)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        ch = ByteBoundedChannel(loop, threading.Event(), max_buffered=7)
+
+        def prod():
+            for i in range(0, len(wire), 5):
+                piece = wire[i:i + 5]
+                ch.put("data", piece, len(piece), poll_s=0.01)
+            ch.put("end", None)
+
+        t = threading.Thread(target=prod)
+        t.start()
+        got = b""
+        while True:
+            kind, payload = await ch.get()
+            if kind == "end":
+                break
+            got += payload
+        t.join()
+        return got
+
+    got = asyncio.run(go())
+    assert got == wire and got.endswith(b"data: [DONE]\n\n")
