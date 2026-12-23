@@ -36,6 +36,7 @@ def route(monkeypatch):
     )
     monkeypatch.delenv("ORCHESTRATOR_LONG_DOC_FRONTDOOR_GUARD", raising=False)
     monkeypatch.delenv("ORCHESTRATOR_LONG_DOC_MIN_CHARS", raising=False)
+    monkeypatch.delenv("ORCHESTRATOR_FRONTDOOR_OVER_CODER_GUARD", raising=False)
 
     def select(prompt, context=""):
         request = ChatRequest(prompt=prompt, context=context)
@@ -59,12 +60,19 @@ def test_long_doc_with_code_stays_coder(route, marker):
     assert out[1] == "decision_model_pre_routing"
 
 
-def test_short_prose_stays_coder(route):
-    out = route("Answer the question.", PROSE * 10)
-    assert out[0] == ["coder_escalation"]
+def test_short_prose_uses_non_code_demotion(route):
+    assert route("Answer the question.", PROSE * 10)[:2] == (
+        ["frontdoor"],
+        "decision_model_pre_routing:frontdoor_non_code_demotion",
+    )
 
 
-def test_guard_disabled_by_env(route, monkeypatch):
+def test_prose_guards_can_be_disabled_independently(route, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_FRONTDOOR_OVER_CODER_GUARD", "0")
+    assert route("Q", LONG)[:2] == (
+        ["frontdoor"],
+        "decision_model_pre_routing:long_doc_frontdoor",
+    )
     monkeypatch.setenv("ORCHESTRATOR_LONG_DOC_FRONTDOOR_GUARD", "0")
     assert route("Q", LONG)[0] == ["coder_escalation"]
 

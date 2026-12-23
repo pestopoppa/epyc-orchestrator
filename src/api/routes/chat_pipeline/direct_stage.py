@@ -500,6 +500,10 @@ def _execute_direct_with_budget(
     if is_ds41f:
         stop_seqs = [stop for stop in stop_seqs if stop != "\n\n\n"]
 
+    strictly_pinned = routing.routing_strategy in ("bounded_direct_tool", "strict_budget_compaction")
+    keep_off_coder = strictly_pinned or routing.routing_strategy.endswith(
+        (":long_doc_frontdoor", ":frontdoor_non_code_demotion")
+    )
     gate_mode = uncertainty_gate_mode()
     gate_enabled = (
         generic_followups
@@ -792,6 +796,7 @@ def _execute_direct_with_budget(
         generic_followups
         and direct_called
         and str(initial_role) == "frontdoor"
+        and not strictly_pinned
         and not request.force_role
         and os.getenv("ORCHESTRATOR_DIRECT_ABSTENTION_ESCALATE", "1").strip().lower()
         not in ("0", "false")
@@ -875,6 +880,8 @@ def _execute_direct_with_budget(
                 get_strict_solo_role() is None
                 and gate_mode == "enforce"
                 and decision.action != "accept"
+                and not strictly_pinned
+                and not (keep_off_coder and decision.action == "escalate_gpu1")
             ):
                 target = (
                     "coder_escalation"
@@ -985,7 +992,8 @@ def _execute_direct_with_budget(
                         gate_telemetry = {}
                     gate_telemetry["dm_post_frontdoor"] = asdict(dm_pf)
                     routing.uncertainty_gate = gate_telemetry
-                    if dm_pf.mode == "enforce" and dm_pf.should_escalate:
+                    target = None
+                    if not strictly_pinned and dm_pf.mode == "enforce" and dm_pf.should_escalate:
                         try:
                             from src.typed_decisions.transition_gates import (
                                 post_frontdoor_arch_threshold,
@@ -1025,6 +1033,7 @@ def _execute_direct_with_budget(
                             )
                             else "coder_escalation"
                         )
+                    if target and (target == "architect_general" or not keep_off_coder):
                         gate_telemetry["dm_post_frontdoor"]["escalated_to"] = target
                         gate_telemetry["dm_post_frontdoor"]["arch_busy"] = busy
                         _cb_fast = target == "architect_general" and (

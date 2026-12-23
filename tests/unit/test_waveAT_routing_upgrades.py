@@ -41,7 +41,8 @@ def route(monkeypatch):
 
 
 @pytest.mark.parametrize("language", ["cpp", "python"])
-def test_debug_promotion(route, language):
+def test_debug_promotion(route, language, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DEBUG_SPECIALIST_PROMOTION", "1")
     result = route(f"Find and fix the bug:\n```{language}\nx = 1\n```")
     assert result == (["coder_escalation"], "decision_model_pre_routing:debug_specialist", "", [])
 
@@ -90,10 +91,12 @@ def test_exclusions(route, prompt, context):
 )
 def test_disabled(route, monkeypatch, prompt):
     monkeypatch.setenv("ORCHESTRATOR_WAVE_AT_SPECIALIST_PROMOTION", "0")
+    monkeypatch.setenv("ORCHESTRATOR_DEBUG_SPECIALIST_PROMOTION", "1")
     assert route(prompt)[:2] == (["frontdoor"], "decision_model_pre_routing")
 
 
 def test_live_role_fence_and_forced_route(route, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DEBUG_SPECIALIST_PROMOTION", "1")
     monkeypatch.setattr("src.registry.stack_priors.live_stack_role_ids", lambda: {"frontdoor"})
     prompt = "Find and fix the bug: ```python\nx = 1\n```"
     assert route(prompt)[0] == ["frontdoor"]

@@ -24,9 +24,15 @@ from src.backends.context_limits import (
     get_context_limit_resolver,
 )
 from src.classifiers.code_prompt_intent import (
+    _COMBINATORIAL_RE,
+    _PROOF_RE,
+    _TRACE_RE,
+    _has_algorithmic_io_and_limits,
+    _has_coder_specialist_intent,
     _has_diff_or_dense_source_paths,
     _is_code_impact_audit_prompt,
     _is_strict_budget_compaction_prompt,
+    _should_keep_on_frontdoor_over_coder,
 )
 from src.features import features
 from src.flag_env import episodic_source_label_on
@@ -662,43 +668,12 @@ def _should_keep_long_doc_on_frontdoor(
     return True
 
 
-_PROOF_RE = re.compile(
-    r"\b(?:prove\s+that|show\s+that\s+for\s+(?:all|every|any)|"
-    r"find\s+all\s+(?:functions|pairs|triples|integers|positive\s+integers)\s+(?:such\s+that|\(?\w)|"
-    r"formal\s+proof|rigorous\s+proof|competition\s+math|mathematical\s+induction|prove\s+by\s+contradiction)",
-    re.IGNORECASE,
-)
-_COMBINATORIAL_RE = re.compile(
-    r"\b(?:how\s+many\s+(?:ways|permutations|arrangements|subsets|sequences)|"
-    r"number\s+of\s+(?:permutations|arrangements|subsets)|"
-    r"(?:modulo|mod)\s+10\^?\s*9|\bpigeonhole\b|\binclusion[- ]exclusion\b)",
-    re.IGNORECASE,
-)
-_ALGO_IO_RE = re.compile(
-    r"(?:\b(?:standard\s+input|stdin)\b.*\b(?:standard\s+output|stdout)\b|"
-    r"\binput\s+format\b.*\boutput\s+format\b)",
-    re.IGNORECASE | re.DOTALL,
-)
-_ALGO_LIMITS_RE = re.compile(
-    r"(?:\b(?:time|memory)\s+limits?\b|\b(?:O\([^)]{1,20}\))|"
-    r"\b\d+\s*(?:<=|\u2264|\\le)\s*\w+\s*(?:<=|\u2264|\\le)\s*(?:10\^\d+|\d{5,}))",
-    re.IGNORECASE,
-)
-_TRACE_RE = re.compile(
-    r"\b(?:predict|determine|what\s+(?:is|will\s+be))\s+(?:the\s+)?(?:exact\s+)?"
-    r"(?:input|output)\b.{0,80}\b(?:function|program|code)\b",
-    re.IGNORECASE | re.DOTALL,
-)
 _DEDUCTION_RE = re.compile(
     r"\b(?:logic\s+puzzle|each\s+of\s+the\s+(?:\w+\s+){0,3}(?:has|lives|owns)\b.*\bclues?\b|"
     r"constraint[- ]satisfaction|who\s+owns\s+the\b|"
     r"(?:five|six|seven|eight|\d+)\s+(?:people|houses|friends)\b.{0,200}\b(?:clues?|constraints?)\b)",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def _has_algorithmic_io_and_limits(text: str) -> bool:
-    return bool(_ALGO_IO_RE.search(text) and _ALGO_LIMITS_RE.search(text))
 
 
 def _full_request_semantic_floor(
@@ -736,6 +711,7 @@ def _promote_frontdoor_specialist_route(
         return "coder_escalation", "decision_model_pre_routing:code_impact_audit"
     if (
         "coder_escalation" in live_roles
+        and os.environ.get("ORCHESTRATOR_DEBUG_SPECIALIST_PROMOTION", "0") == "1"
         and "```" in prompt
         and re.search(
             r"\b(?:bug\s+fixing|find\s+and\s+fix\s+the\s+bug|fix\s+(?:only\s+)?the\s+bug|"
@@ -968,11 +944,17 @@ def select_initial_route(
                 except Exception as exc:
                     log.warning("live_stack_role_ids() failed: %s", exc)
                     live_roles = set()
-            if target_role == "coder_escalation" and _should_keep_long_doc_on_frontdoor(
-                request.prompt, request.context or "", live_roles
-            ):
-                target_role = "frontdoor"
-                routing_strategy = "decision_model_pre_routing:long_doc_frontdoor"
+            if target_role == "coder_escalation" and "frontdoor" in live_roles:
+                context = request.context or ""
+                if (
+                    _should_keep_long_doc_on_frontdoor(request.prompt, context, live_roles)
+                    and not _has_coder_specialist_intent(request.prompt, context)
+                ):
+                    target_role = "frontdoor"
+                    routing_strategy = "decision_model_pre_routing:long_doc_frontdoor"
+                elif _should_keep_on_frontdoor_over_coder(request.prompt, context):
+                    target_role = "frontdoor"
+                    routing_strategy = "decision_model_pre_routing:frontdoor_non_code_demotion"
             elif target_role == "frontdoor":
                 promotion = _promote_frontdoor_specialist_route(
                     request.prompt, request.context or "", live_roles
