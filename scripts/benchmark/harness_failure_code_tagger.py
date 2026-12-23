@@ -8,6 +8,7 @@ prescriptive-scaffold fixes. Emits aggregate counts only (no raw text).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import re
@@ -336,7 +337,105 @@ def iter_items(paths: list[str], max_trials: int, missing: list[str]) -> Iterabl
                 yield normalize_trajectory(r)
 
 
-def build_receipt(paths: list[str], max_trials: int = 5) -> dict[str, Any]:
+VALIDATOR_VERSION = "epyc.trial_artifact.v1"
+ARTIFACT_FIELDS = {"score": "scores", "meter": "measurements", "trajectory": "events"}
+
+
+def _artifact_cell(trial_id: str | int, kind: str, spec: dict, root: Path) -> dict:
+    """Validate pinned JSON/JSONL envelopes with trial_id, records and complete."""
+    cell = {
+        "path": spec.get("path"),
+        "sha256": None,
+        "size_bytes": None,
+        "expected_sha256": spec.get("sha256"),
+        "expected_size_bytes": spec.get("size_bytes"),
+        "validator_version": VALIDATOR_VERSION,
+        "records": 0,
+    }
+    if cell["path"] is None:
+        return dict(cell, status="missing")
+    try:
+        payload = (root / cell["path"]).read_bytes()
+    except FileNotFoundError:
+        return dict(cell, status="missing")
+    except OSError:
+        return dict(cell, status="unreadable")
+
+    cell.update(sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload))
+    if spec.get("sha256") is not None and cell["sha256"] != spec["sha256"]:
+        return dict(cell, status="hash_mismatch")
+    if spec.get("size_bytes") is not None and len(payload) != spec["size_bytes"]:
+        return dict(cell, status="size_mismatch")
+    if not payload.strip():
+        return dict(cell, status="empty")
+
+    try:
+        rows = [json.loads(payload)]
+    except ValueError:
+        rows = [line for line in payload.splitlines() if line.strip()]
+    completed = False
+    for index, row in enumerate(rows):
+        if isinstance(row, bytes):
+            try:
+                row = json.loads(row)
+            except ValueError:
+                if index == len(rows) - 1 and not completed and not payload.endswith(b"\n"):
+                    break
+                return dict(cell, status="partial")
+        if not isinstance(row, dict) or type(row.get("trial_id")) not in (str, int):
+            return dict(cell, status="partial")
+        if type(row["trial_id"]) is not type(trial_id) or row["trial_id"] != trial_id:
+            return dict(cell, status="identity_mismatch")
+        records = row.get(ARTIFACT_FIELDS[kind])
+        if (
+            completed
+            or not isinstance(row.get("complete"), bool)
+            or not isinstance(records, list)
+            or any(not isinstance(record, dict) or not record for record in records)
+        ):
+            return dict(cell, status="partial")
+        cell["records"] += len(records)
+        completed = row["complete"]
+
+    if not cell["records"]:
+        return dict(cell, status="partial")
+    if spec.get("sha256") is None or spec.get("size_bytes") is None:
+        return dict(cell, status="unverified")
+    return dict(cell, status="complete" if completed else "recoverable")
+
+
+def artifact_completeness(trials: Iterable[dict], *, root: Path) -> list[dict]:
+    """Manifest rows declare trial_id and artifacts keyed by score/meter/trajectory.
+
+    Each artifact descriptor pins path, sha256 and size_bytes. Its envelopes
+    contain trial_id, a kind-specific list of records, and a complete marker.
+    A verified prefix is recoverable evidence, with completion still unknown.
+    """
+    matrix = []
+    seen = set()
+    for trial in trials:
+        trial_id = trial["trial_id"]
+        if type(trial_id) not in (str, int) or trial_id == "" or trial_id in seen:
+            raise ValueError(f"invalid or duplicate trial_id: {trial_id!r}")
+        seen.add(trial_id)
+        artifacts = trial.get("artifacts", {})
+        matrix.append({
+            "trial_id": trial_id,
+            **{
+                kind: _artifact_cell(trial_id, kind, artifacts.get(kind, {}), root)
+                for kind in ARTIFACT_FIELDS
+            },
+        })
+    return matrix
+
+
+def build_receipt(
+    paths: list[str],
+    max_trials: int = 5,
+    *,
+    trial_artifacts: Iterable[dict] = (),
+    artifact_root: Path = Path("."),
+) -> dict[str, Any]:
     missing: list[str] = []
     total = 0
     tagged = 0
@@ -356,6 +455,7 @@ def build_receipt(paths: list[str], max_trials: int = 5) -> dict[str, Any]:
         "schema": SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "inputs": {"paths": paths, "missing": missing, "max_trials": max_trials},
+        "artifact_completeness": artifact_completeness(trial_artifacts, root=artifact_root),
         "total_items_scanned": total,
         "failure_items_tagged": tagged,
         "failure_code_counts": {c: {"count": n, "share_pct": round(100 * n / tot_tags, 2)} for c, n in ranked},
@@ -375,9 +475,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", action="append", default=[], help="journal or trajectory JSONL (repeatable)")
     ap.add_argument("--max-trials", type=int, default=5)
+    ap.add_argument("--artifact-manifest", type=Path, help="JSON array of expected trials")
     ap.add_argument("--output", required=True)
     a = ap.parse_args(argv)
-    rec = build_receipt(a.input, a.max_trials)
+    manifest = a.artifact_manifest
+    rec = build_receipt(
+        a.input, a.max_trials,
+        trial_artifacts=json.loads(manifest.read_bytes()) if manifest else (),
+        artifact_root=manifest.parent if manifest else Path("."),
+    )
     out = Path(a.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rec, indent=2) + "\n")
