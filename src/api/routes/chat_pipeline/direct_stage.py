@@ -570,6 +570,15 @@ def _execute_direct_with_budget(
                         max(256, n_tokens - 512),
                         max(256, env_int("ORCHESTRATOR_DS41F_DEEP_BUDGET_TOKENS", 2048)),
                     )
+            from src.routing.effort_controller import (
+                resolve_effort_profile as _res_profile,
+                scale_reasoning_effort as _scale_eff,
+            )
+
+            if effort is not None:
+                effort = _scale_eff(
+                    effort, _res_profile(getattr(request, "routing_effort", None)).ds41f_effort_scale
+                )
             controls = thinking_controls_scope(
                 enable_thinking=True,
                 reasoning_effort=effort,
@@ -1088,6 +1097,7 @@ def _execute_direct_with_budget(
                     tokens_generated=summary.token_count if summary else None,
                     difficulty_band=getattr(routing, "difficulty_band", None),
                     factual_risk_band=getattr(routing, "factual_risk_band", None),
+                    routing_effort=getattr(request, "routing_effort", None),
                 )
                 if dm_pf is not None:
                     if gate_telemetry is None:
@@ -1101,7 +1111,17 @@ def _execute_direct_with_budget(
                                 post_frontdoor_arch_threshold,
                             )
 
-                            arch_thresh = post_frontdoor_arch_threshold()
+                            from src.routing.effort_controller import (
+                                apply_threshold_delta as _apply_delta,
+                                resolve_effort_profile as _res_profile,
+                            )
+
+                            arch_thresh = _apply_delta(
+                                post_frontdoor_arch_threshold(),
+                                _res_profile(
+                                    getattr(request, "routing_effort", None)
+                                ).post_frontdoor_arch_threshold_delta,
+                            )
                         except Exception:
                             arch_thresh = 0.99
                         p_esc = float(getattr(dm_pf, "p_escalate", 1.0))
@@ -1212,6 +1232,7 @@ def _execute_direct_with_budget(
                     specialist="coder_escalation",
                     difficulty_band=getattr(routing, "difficulty_band", None),
                     factual_risk_band=getattr(routing, "factual_risk_band", None),
+                    routing_effort=getattr(request, "routing_effort", None),
                 )
                 if dm_ps is not None:
                     if gate_telemetry is None:

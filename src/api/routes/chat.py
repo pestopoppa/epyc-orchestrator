@@ -1428,8 +1428,14 @@ async def _handle_chat(
         if _architect_direct_fast and execution_mode != "direct":
             # Wave AU-1/AY-3: closed-book factual and short non-code MCQs -> 1-call DS41F direct.
             execution_mode = "direct"
+        from src.routing.effort_controller import resolve_effort_profile as _res_effort
+
+        _arch_deleg_ok = _res_effort(getattr(request, "routing_effort", None)).allow_architect_delegation
+        if not _arch_deleg_ok and forced_mode is None and str(initial_role) == "architect_general":
+            execution_mode = "direct"
         if execution_mode == "delegated" or (
             str(initial_role) == "architect_general"
+            and _arch_deleg_ok
             and not _architect_direct_fast
             and forced_mode is None
             and request.real_mode

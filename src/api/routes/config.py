@@ -331,6 +331,22 @@ async def update_config(
         raise HTTPException(status_code=422, detail="Specify ttl_s or expires_at, not both")
     if (ttl_supplied and ttl_s is None) or (expiry_supplied and expires_at is None):
         raise HTTPException(status_code=422, detail="ttl_s and expires_at must have values")
+    from src.routing.effort_controller import (
+        VALID_ROUTING_EFFORTS,
+        resolve_routing_effort,
+        set_runtime_routing_effort,
+    )
+
+    effort_supplied = "routing_effort" in body
+    effort_val = body.pop("routing_effort", None)
+    if effort_supplied and effort_val is not None:
+        if not isinstance(effort_val, str) or (
+            effort_val.strip() and effort_val.strip().lower() not in VALID_ROUTING_EFFORTS
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=f"routing_effort must be one of {list(VALID_ROUTING_EFFORTS)} or null",
+            )
     current_summary = current.summary()
     overrides = {k: bool(v) for k, v in body.items() if k in current_summary}
     if overrides:
@@ -346,10 +362,13 @@ async def update_config(
     new = Features(**{**current_summary, **overrides})
     set_features(new)
     publish_config_attestation(new)
+    if effort_supplied:
+        set_runtime_routing_effort(effort_val)
     return {
         "status": "ok",
         "features": new.summary(),
         "sources": feature_sources(),
+        "routing_effort": resolve_routing_effort(),
     }
 
 

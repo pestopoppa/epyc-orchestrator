@@ -708,7 +708,10 @@ def _full_request_semantic_floor(
 
 
 def _promote_frontdoor_specialist_route(
-    prompt: str, context: str, live_roles: set[str] | frozenset[str]
+    prompt: str,
+    context: str,
+    live_roles: set[str] | frozenset[str],
+    allow_architect: bool = True,
 ) -> tuple[str, str] | None:
     """Promote narrowly identified tasks only to available specialists."""
     if os.environ.get("ORCHESTRATOR_WAVE_AT_SPECIALIST_PROMOTION", "1") == "0":
@@ -729,15 +732,30 @@ def _promote_frontdoor_specialist_route(
     ):
         return "coder_escalation", "decision_model_pre_routing:debug_specialist"
     floor = _full_request_semantic_floor(prompt, context, live_roles)
-    if floor:
+    if floor and (allow_architect or floor[0] != "architect_general"):
         return floor
-    if "architect_general" in live_roles and (
+    if allow_architect and "architect_general" in live_roles and (
         os.environ.get("ORCHESTRATOR_FACTUAL_PROMOTE_ARCHITECT", "0") == "1"
     ):
         from src.classifiers.factual_risk import is_closed_book_niche_factual
 
         if is_closed_book_niche_factual(prompt, context):
             return "architect_general", "decision_model_pre_routing:closed_book_factual"
+    return None
+
+
+def _architect_consult_prob(gate_meta: dict) -> float | None:
+    """Extract p(architect_consult), preferring calibrated tier probability across catalogues."""
+    cats = [
+        cat
+        for cat in reversed((gate_meta.get("decision_model_gate") or {}).get("catalogues", []) or [])
+        if isinstance(cat, dict)
+    ]
+    for key in ("route_tier_probs_cal", "probabilities"):
+        for cat in cats:
+            probs = cat.get(key)
+            if isinstance(probs, dict) and probs.get("architect_consult") is not None:
+                return float(probs["architect_consult"])
     return None
 
 
@@ -943,6 +961,12 @@ def select_initial_route(
         inspect_gate()
         if decision_model_telemetry is not None:
             decision_model_telemetry.update(gate_meta)
+        from src.routing.effort_controller import resolve_effort_profile
+
+        effort_profile = resolve_effort_profile(getattr(request, "routing_effort", None))
+        gate_meta["routing_effort"] = effort_profile.name
+        if decision_model_telemetry is not None:
+            decision_model_telemetry["routing_effort"] = effort_profile.name
         if gate_meta["decision_model_used"]:
             target_role = gate_meta["decision_model_gate"]["role"]
             routing_strategy = "decision_model_pre_routing"
@@ -967,7 +991,10 @@ def select_initial_route(
                     routing_strategy = "decision_model_pre_routing:frontdoor_non_code_demotion"
             elif target_role == "frontdoor":
                 promotion = _promote_frontdoor_specialist_route(
-                    request.prompt, request.context or "", live_roles
+                    request.prompt,
+                    request.context or "",
+                    live_roles,
+                    effort_profile.allow_architect_pre_route,
                 )
                 if promotion:
                     target_role, routing_strategy = promotion
@@ -977,6 +1004,23 @@ def select_initial_route(
                 )
                 if refinement:
                     target_role, routing_strategy = refinement
+            if target_role == "architect_general":
+                p_arch = _architect_consult_prob(gate_meta)
+                if not effort_profile.allow_architect_pre_route or (
+                    effort_profile.architect_pre_route_min_prob > 0.0
+                    and p_arch is not None
+                    and float(p_arch) < effort_profile.architect_pre_route_min_prob
+                ):
+                    demoted = None
+                    if "coder_escalation" in live_roles and _has_coder_specialist_intent(
+                        request.prompt, request.context or ""
+                    ):
+                        demoted = "coder_escalation"
+                    elif "frontdoor" in live_roles:
+                        demoted = "frontdoor"
+                    if demoted:
+                        target_role = demoted
+                        routing_strategy = f"{routing_strategy}:effort_{effort_profile.name}_demoted"
             return (
                 [target_role],
                 routing_strategy,

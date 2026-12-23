@@ -1,0 +1,196 @@
+"""Wave DK: unified routing effort controller."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from src.api.dependencies import dep_features
+from src.api.models.requests import ChatRequest
+from src.api.routes.chat_pipeline import routing_decision as rd
+from src.api.routes.config import router
+from src.features import Features
+from src.routing import effort_controller as ec
+from src.typed_decisions import transition_gates as tg
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.delenv("ORCHESTRATOR_ROUTING_EFFORT", raising=False)
+    ec.set_runtime_routing_effort(None)
+    yield
+    ec.set_runtime_routing_effort(None)
+
+
+def test_precedence_and_invalid(monkeypatch):
+    assert ec.resolve_routing_effort() == "quality"
+    monkeypatch.setenv("ORCHESTRATOR_ROUTING_EFFORT", "balanced")
+    assert ec.resolve_routing_effort() == "balanced"
+    ec.set_runtime_routing_effort(" FAST ")
+    assert ec.resolve_routing_effort() == "fast"
+    assert ec.resolve_routing_effort("max") == "max"
+    assert ec.resolve_routing_effort("bogus") == "fast"
+    with pytest.raises(ValueError):
+        ec.set_runtime_routing_effort("bogus")
+    assert ec.set_runtime_routing_effort("") is None
+    monkeypatch.setenv("ORCHESTRATOR_ROUTING_EFFORT", "junk")
+    assert ec.resolve_routing_effort() == "quality"
+
+
+def test_profiles():
+    f, b, q, m = (ec.resolve_effort_profile(x) for x in ec.VALID_ROUTING_EFFORTS)
+    assert not f.allow_architect_pre_route and not f.allow_architect_delegation
+    assert b.architect_pre_route_min_prob == 0.55 and not b.allow_architect_delegation
+    assert (q.post_frontdoor_threshold_delta, q.ds41f_effort_scale) == (0.0, 1.0)
+    assert q.allow_architect_delegation and q.architect_pre_route_min_prob == 0.0
+    assert m.post_frontdoor_arch_threshold_delta == -0.14
+    assert ChatRequest(prompt="x", routing_effort="fast").routing_effort == "fast"
+
+
+def test_scale_reasoning_effort():
+    assert ec.scale_reasoning_effort(20, 1.0) == 20
+    assert ec.scale_reasoning_effort(20, 0.75) == 15
+    assert ec.scale_reasoning_effort(20, 0.50) == 10
+    assert ec.scale_reasoning_effort(20, 1.25) == 25
+    assert ec.scale_reasoning_effort(4, 0.5) == 5
+
+
+def _app():
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[dep_features] = lambda: Features(memrl=False)
+
+    class MW:
+        def __init__(self, a):
+            self.a = a
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope["client"] = ("127.0.0.1", 0)
+            await self.a(scope, receive, send)
+
+    return MW(app)
+
+
+def test_post_config_routing_effort():
+    with patch("src.api.routes.config.set_features"):
+        c = TestClient(_app())
+        r = c.post("/config", json={"routing_effort": "balanced"})
+        assert r.status_code == 200 and r.json()["routing_effort"] == "balanced"
+        assert c.post("/config", json={"routing_effort": "nope"}).status_code == 422
+        assert ec.get_runtime_routing_effort() == "balanced"
+        r = c.post("/config", json={"routing_effort": None})
+        assert r.json()["routing_effort"] == "quality"
+
+
+def _threshold(fn, effort, base_attr, **kw):
+    seen = {}
+
+    def fake(**k):
+        seen.update(k)
+        return None
+
+    with (
+        patch.object(tg, "_run_gate", fake),
+        patch.object(tg, "post_frontdoor_gate_mode", return_value="shadow"),
+        patch.object(tg, "post_specialist_gate_mode", return_value="shadow"),
+    ):
+        fn(request_text="q", candidate_answer="a", routing_effort=effort, **kw)
+    return seen["threshold"]
+
+
+@pytest.mark.parametrize(
+    "effort,pf,ps",
+    [("quality", 0.62, 0.78), ("balanced", 0.78, 0.88), ("fast", 0.90, 0.98), ("max", 0.55, 0.70)],
+)
+def test_gate_thresholds(effort, pf, ps, monkeypatch):
+    monkeypatch.setattr(tg, "post_frontdoor_threshold", lambda: 0.62)
+    monkeypatch.setattr(tg, "post_specialist_threshold", lambda: 0.78)
+    assert _threshold(tg.evaluate_post_frontdoor_gate, effort, "") == pytest.approx(pf)
+    assert _threshold(tg.evaluate_post_specialist_gate, effort, "") == pytest.approx(ps)
+
+
+def _meta(p):
+    return {"decision_model_gate": {"catalogues": [{"probabilities": {"architect_consult": p}}]}}
+
+
+def test_architect_prob_extraction_and_promotion_block():
+    assert rd._architect_consult_prob(_meta(0.4)) == 0.4
+    cal = {
+        "decision_model_gate": {
+            "catalogues": [
+                {"probabilities": {"architect_consult": 0.4}},
+                {"route_tier_probs_cal": {"architect_consult": 0.9}},
+            ]
+        }
+    }
+    assert rd._architect_consult_prob(cal) == 0.9
+    assert rd._architect_consult_prob({}) is None
+    with patch.object(rd, "_full_request_semantic_floor", return_value=("architect_general", "floor")):
+        live = {"frontdoor", "architect_general"}
+        assert rd._promote_frontdoor_specialist_route("p", "", live) == ("architect_general", "floor")
+        assert rd._promote_frontdoor_specialist_route("p", "", live, False) is None
+
+
+@pytest.mark.parametrize(
+    "effort,p_arch,prompt,expected_role,expect_demoted",
+    [
+        ("quality", 0.40, "Explain the stability criterion.", "architect_general", False),
+        ("balanced", 0.40, "Explain the stability criterion.", "frontdoor", True),
+        ("balanced", 0.40, "Implement a binary search tree in Python.", "coder_escalation", True),
+        ("balanced", 0.70, "Explain the stability criterion.", "architect_general", False),
+        ("fast", 0.95, "Explain the stability criterion.", "frontdoor", True),
+        ("max", 0.30, "Explain the stability criterion.", "architect_general", False),
+    ],
+)
+def test_select_initial_route_effort_demotion_e2e(
+    effort, p_arch, prompt, expected_role, expect_demoted, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from src.api.models.requests import ChatRequest
+
+    fake_meta = {
+        "decision_model_used": True,
+        "decision_model_elapsed_ms": 12.0,
+        "decision_model_gate": {
+            "role": "architect_general",
+            "catalogues": [{"route_tier_probs_cal": {"architect_consult": p_arch}}],
+        },
+    }
+    monkeypatch.setattr(
+        rd, "features", lambda: SimpleNamespace(decision_model_pre_routing=True)
+    )
+    monkeypatch.setattr(rd, "pandora_enabled", lambda: False)
+    monkeypatch.setattr(
+        "src.typed_decisions.predispatch_classifier.run_pre_routing_gate",
+        lambda *args, **kwargs: fake_meta,
+    )
+    monkeypatch.setattr(
+        "src.registry.stack_priors.live_stack_role_ids",
+        lambda: ["frontdoor", "coder_escalation", "architect_general"],
+    )
+    monkeypatch.setattr(rd, "_refine_architect_pre_route", lambda *args, **kwargs: None)
+    telemetry = {}
+    req = ChatRequest(prompt=prompt, real_mode=False, routing_effort=effort)
+    state = SimpleNamespace(hybrid_router=None)
+    roles, strategy, _, _ = rd.select_initial_route(
+        req, state, {}, False, {}, decision_model_telemetry=telemetry
+    )
+    assert roles == [expected_role]
+    assert telemetry["routing_effort"] == effort
+    assert (f":effort_{effort}_demoted" in strategy) is expect_demoted
+
+
+def test_delegation_gate_wiring():
+    assert not ec.resolve_effort_profile("balanced").allow_architect_delegation
+    assert ec.resolve_effort_profile("quality").allow_architect_delegation
+    import inspect
+
+    from src.api.routes import chat
+
+    src = inspect.getsource(chat)
+    assert "_arch_deleg_ok" in src and "forced_mode is None" in src

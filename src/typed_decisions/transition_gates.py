@@ -342,7 +342,11 @@ def evaluate_post_frontdoor_gate(
     active_requests: int | None = None,
     timeout_s: float = 1.5,
     client: Any = None,
+    routing_effort: str | None = None,
 ) -> TransitionGateResult | None:
+    from src.routing.effort_controller import apply_threshold_delta, resolve_effort_profile
+
+    profile = resolve_effort_profile(routing_effort)
     mode = post_frontdoor_gate_mode()
     if mode == "off":
         return None
@@ -365,7 +369,9 @@ def evaluate_post_frontdoor_gate(
         state=state,
         esc_label="escalate",
         safe_label="accept",
-        threshold=post_frontdoor_threshold(),
+        threshold=apply_threshold_delta(
+            post_frontdoor_threshold(), profile.post_frontdoor_threshold_delta
+        ),
         temperature=post_frontdoor_temperature(),
         timeout_s=timeout_s,
         client=client,
@@ -382,7 +388,11 @@ def evaluate_post_specialist_gate(
     active_requests: int | None = None,
     timeout_s: float = 1.5,
     client: Any = None,
+    routing_effort: str | None = None,
 ) -> TransitionGateResult | None:
+    from src.routing.effort_controller import apply_threshold_delta, resolve_effort_profile
+
+    profile = resolve_effort_profile(routing_effort)
     mode = post_specialist_gate_mode()
     if mode == "off":
         return None
@@ -402,7 +412,9 @@ def evaluate_post_specialist_gate(
         state=state,
         esc_label="reinvestigate",
         safe_label="finalize",
-        threshold=post_specialist_threshold(),
+        threshold=apply_threshold_delta(
+            post_specialist_threshold(), profile.post_specialist_threshold_delta
+        ),
         temperature=post_specialist_temperature(),
         timeout_s=timeout_s,
         client=client,
