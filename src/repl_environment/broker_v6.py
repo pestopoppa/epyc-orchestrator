@@ -1062,6 +1062,7 @@ class BrokerV6RunResult:
     taint_events: list[dict[str, Any]]
     broker_audit: list[dict[str, Any]]
     policy_provenance: dict[str, Any]
+    raw_output: tuple[bytes, bytes] | None = None
 
 
 def _write_spec(spec: dict[str, Any]) -> str:
@@ -1089,6 +1090,7 @@ def run_contained(
     extra_ro: Iterable[str] = (),
     initial_tainted: bool = False,
     taint_reason: str = "",
+    capture_raw: bool = False,
 ) -> BrokerV6RunResult:
     """Launch ``argv`` under the live broker-v6 kernel floor, cgroup v2 scope, and SCM_RIGHTS broker."""
     if policy.execution_refused:
@@ -1151,9 +1153,9 @@ def run_contained(
     wrapped = [sys.executable, "-c", shim_source(), spec_path, "--", *argv]
     pass_fds = (sync_r, broker.child_fd)
 
-    proc: subprocess.Popen[str] | None = None
-    stdout = ""
-    stderr = ""
+    proc: subprocess.Popen | None = None
+    stdout = b"" if capture_raw else ""
+    stderr = b"" if capture_raw else ""
     timed_out = False
     returncode = -1
     reaped_count = 0
@@ -1165,7 +1167,7 @@ def run_contained(
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=not capture_raw,
             cwd=cwd,
             env=child_env_map,
             pass_fds=pass_fds,
@@ -1194,7 +1196,7 @@ def run_contained(
             sync_w = -1
 
         deadline = time.monotonic() + timeout
-        pending_input = stdin_data
+        pending_input = stdin_data.encode() if capture_raw and stdin_data is not None else stdin_data
         while True:
             try:
                 stdout, stderr = proc.communicate(
@@ -1218,8 +1220,10 @@ def run_contained(
                 stdout, stderr = proc.communicate(timeout=0.1)
             except subprocess.TimeoutExpired as exc:
                 # Detached descendants can retain pipes outside the process group.
-                stdout = (exc.output or b"").decode(proc.stdout.encoding, proc.stdout.errors)
-                stderr = (exc.stderr or b"").decode(proc.stderr.encoding, proc.stderr.errors)
+                stdout, stderr = exc.output or b"", exc.stderr or b""
+                if not capture_raw:
+                    stdout = stdout.decode(proc.stdout.encoding, proc.stdout.errors)
+                    stderr = stderr.decode(proc.stderr.encoding, proc.stderr.errors)
                 proc.stdout.close()
                 proc.stderr.close()
                 proc.wait()
@@ -1247,6 +1251,10 @@ def run_contained(
             cg.destroy()
         broker.close()
 
+    raw_output = None
+    if capture_raw:
+        raw_output = (stdout, stderr)
+        stdout, stderr = (stream.decode("utf-8", errors="replace") for stream in raw_output)
     return BrokerV6RunResult(
         returncode=returncode,
         stdout=stdout,
@@ -1259,6 +1267,7 @@ def run_contained(
         taint_events=taint_ledger.events(),
         broker_audit=broker.audit_log(),
         policy_provenance=dict(policy.policy_provenance),
+        raw_output=raw_output,
     )
 
 

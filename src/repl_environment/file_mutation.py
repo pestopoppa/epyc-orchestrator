@@ -108,6 +108,7 @@ class _FileMutationMixin:
         import os
         from datetime import datetime
         from pathlib import Path as P
+        from src.repl_environment.edit_receipts import describe_edit
 
         try:
             # INF-78 OAB-1: a task_root-scoped request writes ONLY inside its task_root and only
@@ -155,11 +156,23 @@ class _FileMutationMixin:
                     path = resolve_task_path(path)
 
             # Create backup if file exists and backup requested
+            previous = None
+            previous_unreadable = False
             if backup and os.path.exists(path):
                 backup_path = f"{path}.bak.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                with open(path, "r", encoding="utf-8") as src:
+                with open(path, "r", encoding="utf-8", newline="") as src:
                     with open(backup_path, "w", encoding="utf-8") as dst:
-                        dst.write(src.read())
+                        previous = src.read()
+                        dst.write(previous.replace("\r\n", "\n").replace("\r", "\n"))
+            elif os.path.exists(path):
+                previous_unreadable = True
+                if P(path).is_file():
+                    try:
+                        with open(path, encoding="utf-8", newline="") as src:
+                            previous = src.read()
+                        previous_unreadable = False
+                    except (OSError, UnicodeError):
+                        pass
 
             # Ensure parent directory exists
             P(path).parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +184,11 @@ class _FileMutationMixin:
             self._exploration_log.add_event(
                 "file_write_safe", {"path": path, "size": len(content)}, "success"
             )
-            return f"Wrote {len(content)} bytes to {path}"
+            receipt = (
+                f"{path!r}: previous contents unavailable"
+                if previous_unreadable else describe_edit(path, previous, content)
+            )
+            return f"Wrote {len(content.encode('utf-8'))} bytes to {path}\n{receipt}"
 
         except Exception as e:
             logger.debug("file_write_safe failed", exc_info=True)

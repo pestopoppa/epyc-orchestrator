@@ -196,7 +196,7 @@ async def _execute_edit(
         get_finish_reason=_edit_finish_reason,
     )
     answer = (
-        edit_res.summary + (": " + ", ".join(edit_res.written) if edit_res.written else "")
+        edit_res.summary + ("\n" + edit_res.change_summary if edit_res.change_summary else "")
         if edit_res.ok
         else f"[edit-transaction failed] {edit_res.error}"
     ) + (f"  (rejected unsafe paths: {edit_res.rejected})" if edit_res.rejected else "")

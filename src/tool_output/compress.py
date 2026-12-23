@@ -53,18 +53,19 @@ class BoundedOutput:
 
 
 def bound_tool_output(
-    text: str, max_chars: int, *, spill_dir: str | Path | None = None
+    text: str, max_chars: int, *, spill_dir: str | Path | None = None,
+    encoding_errors: str = "surrogatepass",
 ) -> BoundedOutput:
     """Keep the tail within a total character budget, including the spill pointer.
 
-    Oversized output is saved verbatim as UTF-8 (surrogatepass), mode 0600,
+    Oversized output is saved as UTF-8 with the given error handler, mode 0600,
     flushed and fsynced before returning. Files persist until the caller removes
     them. Small output creates no file. An impossibly small budget or a failed
     spill raises instead of silently losing output. Byte counts exclude metadata.
     """
     if max_chars < 0:
         raise ValueError("max_chars must be nonnegative")
-    raw = text.encode("utf-8", errors="surrogatepass")
+    raw = text.encode("utf-8", errors=encoding_errors)
     if len(text) <= max_chars:
         return BoundedOutput(text, None, len(raw), len(raw))
 
@@ -81,7 +82,7 @@ def bound_tool_output(
             if room < 1:
                 raise ValueError("max_chars cannot fit the spill pointer and a tail character")
             tail = text[-room:]
-            retained = len(tail.encode("utf-8", errors="surrogatepass"))
+            retained = len(tail.encode("utf-8", errors=encoding_errors))
             marker = prefix + counts.format(retained=retained, omitted=len(raw) - retained)
             spill.write(raw)
             spill.flush()

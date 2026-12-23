@@ -300,6 +300,7 @@ class EditResult:
     staged: list[str] = field(default_factory=list)
     proposal: RetainedProposal | None = None
     commit_verdict: CommitGateVerdict | None = None
+    change_summary: str = ""
 
 
 Verifier = Callable[[Path], bool | tuple[bool, str] | None]
@@ -422,11 +423,18 @@ def apply_edit_transaction(
         rollback()
         return EditResult(ok=False, rejected=rejected, error=f"{type(e).__name__}: {e}")
 
+    from src.repl_environment.edit_receipts import describe_edits
+
+    deleted_paths = set(plan_del)
     return EditResult(
         ok=True,
         written=[str(p.relative_to(root.resolve())) for p in plan_write],
         deleted=[str(p.relative_to(root.resolve())) for p in plan_del],
         rejected=rejected,
+        change_summary=describe_edits(
+            (str(p.relative_to(root.resolve())), old, None if p in deleted_paths else plan_write[p])
+            for p, (_, old) in snapshot.items()
+        ),
         summary=f"edit transaction applied: {len(plan_write)} write(s), {len(plan_del)} delete(s)",
     )
 
@@ -2742,12 +2750,19 @@ def _apply_edit_transaction_shepherd(
             error=f"{type(exc).__name__}: {exc}",
         )
 
+    from src.repl_environment.edit_receipts import describe_edits
+
+    deleted_paths = set(canon_deletes)
     return EditResult(
         ok=True,
         written=sorted(canon_writes),
         deleted=sorted(canon_deletes),
         rejected=rejected,
         commit_verdict=verdict,
+        change_summary=describe_edits(
+            (rel, old, None if rel in deleted_paths else canon_writes[rel])
+            for rel, (_, old, _) in snapshot.items()
+        ),
         summary=f"confined edit transaction applied: {len(canon_writes)} write(s), {len(canon_deletes)} delete(s)",
     )
 

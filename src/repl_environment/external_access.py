@@ -6,16 +6,70 @@ Network access (web_fetch) and sandboxed shell execution (run_shell).
 from __future__ import annotations
 
 import logging
-import subprocess
 import shlex
-from src.repl_environment.tool_pin import popen_kwargs as _tool_pin_kwargs
+import subprocess
 
 from src.config import _registry_timeout
+from src.repl_environment.tool_pin import popen_kwargs as _tool_pin_kwargs
 
 logger = logging.getLogger(__name__)
 
 # Default shell command timeout from registry
 _SHELL_TIMEOUT = int(_registry_timeout("repl", "shell_command", 30))
+_SHELL_OUTPUT_CHARS = 8000
+
+
+def _collapse_progress(stream: bytes) -> bytes:
+    """Keep the final frame on each physical line, recognizing CRLF as a newline."""
+    if b"\r" not in stream:
+        return stream
+    return b"\n".join(line.rstrip(b"\r").rsplit(b"\r", 1)[-1] for line in stream.split(b"\n"))
+
+
+def _shell_output(repl, stdout: bytes, stderr: bytes, *, status: str = "") -> str:
+    """Render a bounded preview and register an intact spill for oversized output."""
+    from src.repl_environment.codemode_guards import truncate_middle_output
+    from src.tool_output.compress import bound_tool_output
+
+    separator = b"\n[STDERR]\n" if stderr else b""
+    preview = (_collapse_progress(stdout) + separator + _collapse_progress(stderr)).decode(
+        "utf-8", errors="replace"
+    )
+    full_output = (stdout + separator + stderr).decode("utf-8", errors="surrogateescape")
+    if len(full_output) <= _SHELL_OUTPUT_CHARS - len(status):
+        return status + preview
+
+    try:
+        from src.repl_environment.history_search import recovery_pointer
+        from src.repl_environment.knowledge_fence import check_path
+
+        spill_dir = repl._session_artifact_dir
+        spill_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        bounded = bound_tool_output(
+            full_output, _SHELL_OUTPUT_CHARS - len(status), spill_dir=spill_dir,
+            encoding_errors="surrogateescape",
+        )
+        path = bounded.spill_path
+        if path is None:
+            raise OSError("no spill was created")
+        # A session owns only the exact registered file, including for a scoped request.
+        pointer = recovery_pointer(str(path), 0, bounded.original_bytes)
+        note = f"[full output: {pointer}]\n"
+        if (
+            len(note) + len(status) >= _SHELL_OUTPUT_CHARS
+            or check_path(str(path)) is not None
+            or not repl._register_session_artifact(str(path), repl.task_id)
+        ):
+            path.unlink(missing_ok=True)
+            raise OSError("session artifact registration failed")
+    except (OSError, ValueError):
+        logger.debug("run_shell output spill failed", exc_info=True)
+        note = "[ERROR: Full shell output spill failed]\n"
+
+    bounded_preview, _ = truncate_middle_output(
+        preview, max_chars=_SHELL_OUTPUT_CHARS - len(status) - len(note)
+    )
+    return status + note + bounded_preview
 
 
 def _get_project_root() -> str:
@@ -337,6 +391,7 @@ class _ExternalAccessMixin:
                             cwd=str(_shell_cwd),
                             env=shell_env,
                             timeout=timeout,
+                            capture_raw=True,
                         )
                     except (broker_v6.BrokerV6Unavailable, broker_v6.BrokerV6PolicyRefused) as exc:
                         reason = broker_v6.describe_refusal(exc)
@@ -345,7 +400,8 @@ class _ExternalAccessMixin:
                         aud["refusal"] = reason
                         return f"[ERROR: {reason}]"
                     if _b6_res.timed_out:
-                        raise subprocess.TimeoutExpired(shell_argv, timeout)
+                        stdout, stderr = _b6_res.raw_output
+                        raise subprocess.TimeoutExpired(shell_argv, timeout, stdout, stderr)
                     _b6_note = broker_v6.shim_failure_note(_b6_res.returncode, _b6_res.stderr)
                     if _b6_note is not None:
                         reason = broker_v6.describe_refusal(_b6_note)
@@ -355,13 +411,12 @@ class _ExternalAccessMixin:
                         aud["refusal"] = reason
                         return f"[ERROR: {reason}]"
                     result = subprocess.CompletedProcess(
-                        shell_argv, _b6_res.returncode, _b6_res.stdout, _b6_res.stderr
+                        shell_argv, _b6_res.returncode, *_b6_res.raw_output
                     )
                 else:
                     result = subprocess.run(
                         shell_argv,
                         capture_output=True,
-                        text=True,
                         timeout=timeout,
                         cwd=_shell_cwd,  # task-root under A/B, else project root
                         env=shell_env,
@@ -375,7 +430,9 @@ class _ExternalAccessMixin:
 
             aud["exit"] = result.returncode
             _shim_note = (
-                exec_sandbox.shim_failure_note(result.returncode, result.stderr) if _policy is not None else None
+                exec_sandbox.shim_failure_note(
+                    result.returncode, result.stderr.decode("utf-8", errors="replace")
+                ) if _policy is not None else None
             )
             if _shim_note is not None:  # the kernel layer could not be applied: visible refusal
                 reason = exec_sandbox.describe_refusal(_shim_note)
@@ -383,13 +440,7 @@ class _ExternalAccessMixin:
                 aud["outcome"] = "refused"
                 aud["refusal"] = reason
                 return f"[ERROR: {reason}]"
-            output = result.stdout
-            if result.stderr:
-                output += "\n[STDERR]\n" + result.stderr
-
-            # Cap output
-            if len(output) > 8000:
-                output = output[:8000] + "\n[... truncated at 8000 chars]"
+            output = _shell_output(self, result.stdout, result.stderr)
 
             self._exploration_log.add_event("run_shell", {"cmd": cmd}, output)
             if self._exploration_log.supersede_log is not None and self._exploration_log.supersede_log:
@@ -398,9 +449,12 @@ class _ExternalAccessMixin:
                     self._exploration_log.supersede_log[-1]["is_error"] = True
             return output
 
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             aud["outcome"] = "timeout"
-            return f"[ERROR: Command timed out after {timeout}s]"
+            status = f"[ERROR: Command timed out after {timeout}s]"
+            if not (exc.stdout or exc.stderr):
+                return status
+            return _shell_output(self, exc.stdout or b"", exc.stderr or b"", status=f"{status}\n")
         except Exception as e:
             aud["outcome"] = "error"
             logger.debug("run_shell failed", exc_info=True)
