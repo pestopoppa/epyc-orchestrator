@@ -57,3 +57,25 @@ def test_quarantine_still_enforced_with_valid_license():
 def test_require_helper_raises():
     with pytest.raises(g.DataAdmissionError):
         g.require_admissible_training_rows([{"source_license_spdx": "NOASSERTION"}], require_spdx_always=True)
+
+
+# --- MITNC-1.0 relicense regression: first-party rows stay green, external LicenseRef-* stays closed ---
+
+def test_first_party_rows_without_external_provenance_admitted():
+    rows = [{"id": "fp1", "prompt": "p", "completion": "c"}, {"id": "fp2", "messages": []}]
+    assert not any(g.has_external_dataset_provenance(r) for r in rows)
+    assert g.require_admissible_training_rows(rows) == rows
+
+
+def test_external_licenseref_rows_fail_closed_via_require_helper():
+    row = {"id": "ext", "pool": "external", "source_license_spdx": "LicenseRef-MITNC-1.0"}
+    assert g.has_external_dataset_provenance(row)
+    with pytest.raises(g.DataAdmissionError):
+        g.require_admissible_training_rows([row])
+    admitted, rejected = g.filter_admissible_training_rows([row])
+    assert not admitted and "license_not_allowlisted" in rejected[0].reasons
+
+
+def test_first_party_row_with_licenseref_stamp_still_rejected_when_spdx_required():
+    v = g.check_training_row_admission({"id": "fp", "source_license_spdx": "LicenseRef-MITNC-1.0"})
+    assert not v.admitted and "license_not_allowlisted" in v.reasons

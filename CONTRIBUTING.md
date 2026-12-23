@@ -56,4 +56,4 @@ Tests run in mock mode by default — no model servers required.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the MIT License.
+By contributing, you agree that your contributions are licensed to the project and its recipients under the MITNC-1.0 license (`LicenseRef-MITNC-1.0`, see [LICENSE](LICENSE)), including its Section 2 (No Claude Exclusion) flow-down. Do not submit third-party code unless its license is compatible and recorded in `THIRD_PARTY_NOTICES.md`; third-party material keeps its own terms.
