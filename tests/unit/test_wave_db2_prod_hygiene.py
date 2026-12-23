@@ -207,7 +207,7 @@ def test_compaction_routes_to_frontdoor_and_direct(direct, route):
     assert "plain text lines only" in text
     assert "file paths verbatim" in text
     assert "hashes" in text and '"exited with code N" verbatim' in text
-    assert "under 180 characters" in text
+    assert "at most 150 characters" in text
     assert controls == {"enable_thinking": False, "reasoning_budget_tokens": 0}
 
 

@@ -406,12 +406,14 @@ class AggregationService:
 
     def _aggregate_concatenate(self, results: list[SubtaskResult]) -> str:
         """Simple concatenation with section headers."""
-        sections = []
-        for result in results:
-            if (result.success or getattr(result, "partial", False)) and result.output:
-                header = f"## {result.subtask_id} ({result.role})"
-                sections.append(f"{header}\n\n{result.output}")
-        return "\n\n---\n\n".join(sections)
+        usable = [r for r in results if (r.success or getattr(r, "partial", False)) and r.output]
+        if not usable:
+            return ""
+        if len(usable) == 1:
+            return usable[0].output
+        return "\n\n---\n\n".join(
+            f"## {r.subtask_id} ({r.role})\n\n{r.output}" for r in usable
+        )
 
     def _aggregate_merge_code(self, results: list[SubtaskResult]) -> str:
         """Merge code outputs, handling imports and dependencies."""

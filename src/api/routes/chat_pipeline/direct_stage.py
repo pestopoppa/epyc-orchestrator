@@ -40,6 +40,7 @@ from src.classifiers.code_prompt_intent import (
     _is_read_only_analysis_prompt,
     _strict_compaction_limit,
 )
+from src.classifiers.compaction_entities import format_compaction_hint
 from src.env_parsing import env_int
 from src.llm_primitives import LLMPrimitives
 from src.prompt_builders.code_utils import is_raw_tool_call_leak
@@ -449,16 +450,8 @@ def _execute_direct_with_budget(
         )
     elif compaction_limit:
         limit, unit = compaction_limit
-        length_hint = (
-            f"Keep the entire answer under {3 * limit} characters (about three characters per token)."
-            if unit == "token"
-            else f"Keep the entire answer within {limit} words and use as few characters as possible."
-        )
-        _hint = (
-            "Use plain text lines only, with no Markdown headers, fences, or filler prose. "
-            "Preserve file paths verbatim without abbreviating them with ..., and preserve hashes, "
-            'numbers, and exact exit-status phrases such as "exited with code N" verbatim. '
-            + length_hint
+        _hint = format_compaction_hint(
+            limit, unit, f"{request.prompt}\n{request.context or ''}"
         )
     elif code_impact_audit:
         _hint = CODE_IMPACT_AUDIT_HINT
