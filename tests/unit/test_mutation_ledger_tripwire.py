@@ -75,7 +75,7 @@ def test_the_ap53_rejected_ledger_is_not_a_bsv3_reference() -> None:
     assert not [ln for ln in _production_references() if "rejected_mutation_ledger" in ln]
 
 
-def test_the_docstring_still_claims_an_integration_that_does_not_exist() -> None:
+def test_the_docstring_no_longer_claims_an_integration_that_does_not_exist() -> None:
     """FAILS when the claim and reality stop contradicting each other. Read the branches.
 
     * If the CLAIM is gone: someone softened the docstring. Good — confirm they did not
@@ -88,7 +88,9 @@ def test_the_docstring_still_claims_an_integration_that_does_not_exist() -> None
     claim_present = _CLAIM in src
     refs = _production_references()
 
-    assert claim_present and not refs, (
+    # W-26 (2026-12-24): the docstring was corrected to say NOT WIRED. The claim must stay
+    # gone while there are no production references; if refs appear, wire-check them.
+    assert (not claim_present) and not refs and "NOT WIRED" in src, (
         f"The docstring claim and the code no longer contradict.\n"
         f"  claim still present : {claim_present}\n"
         f"  production refs     : {refs or 'none'}\n\n"

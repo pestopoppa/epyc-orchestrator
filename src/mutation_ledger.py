@@ -6,8 +6,14 @@ produce a *semantically* inconsistent harness ("syntactically mergeable, behavio
 inconsistent"). This module records accepted mutations and flags potential conflicts for review
 rather than blind-composing them.
 
-Pure (no autopilot/disk imports); the autopilot accept-path constructs MutationRecords and
-consults the ledger before composing a new mutation onto the live config.
+STATUS (verified 2026-12-24, W-26 audit): NOT WIRED. No production code under `src/`,
+`scripts/` or `orchestration/` imports this module; only `tests/unit/test_mutation_ledger.py`
+(behaviour) and the tripwire/audit tests reference it. The autopilot accept-path does NOT
+construct MutationRecords or consult the ledger, so conflict-aware acceptance (BSV-3) is not
+in effect. (`scripts/autopilot/rejected_mutation_ledger.py` is a different, wired ledger.)
+See `docs/runtime/w26_zero_importer_audit.md`.
+
+Pure (no autopilot/disk imports): intended API for a future accept-path integration.
 """
 
 from __future__ import annotations

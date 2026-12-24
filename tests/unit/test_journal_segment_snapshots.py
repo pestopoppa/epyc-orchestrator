@@ -377,3 +377,83 @@ def test_full_2000_trial_rollover_cached_replay_and_prefix_invalidation(tmp_path
     append_archive_snapshot(journal, replacement, actor="unit")
     assert verify_snapshot_chain(journal.ledger_events())["status"] == "ok"
     assert build_snapshot_replay_diagnostic(_rows(journal), journal.ledger_events()).bounded_replay_readiness == "current"
+
+
+def test_bounded_startup_snapshot_tail_fold_vs_full_replay(tmp_path, monkeypatch, capsys):
+    """W3: with a verified prefix, startup folds O(tail) rows, not O(N); result is identical."""
+    import time
+
+    import src.autopilot_core.journal_snapshot_replay as replay
+
+    total = 2500
+    journal = ExperimentJournal(journal_dir=tmp_path)
+    for trial_id in range(1, total + 1):
+        journal.record(_entry(trial_id, 1.0 + trial_id / 10000, 40.0 + trial_id % 13))
+    journal = ExperimentJournal(journal_dir=tmp_path)
+    events = journal.ledger_events()
+    # 1,000-trial rollover: segments close at 999/1999; snapshot chain intact.
+    assert [e["through_trial_id"] for e in journal.journal_snapshot_events()] == [999, 1999]
+    assert verify_snapshot_chain(events)["status"] == "ok"
+
+    rows = _rows(journal)
+    expected = _full_fold(rows)
+    folded = []
+    original = replay.reconstruct_archive_from_journal_rows
+
+    def spy(rs, *args, **kwargs):
+        folded.append(sum("trial_id" in r for r in rs))
+        return original(rs, *args, **kwargs)
+
+    monkeypatch.setattr(replay, "reconstruct_archive_from_journal_rows", spy)
+    cache: dict = {}
+    assert _canon(archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache)) == _canon(expected)
+    folded.clear()
+    # Deterministic bound: warm startup folds only trials after the latest snapshot (2000..2500).
+    assert _canon(archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache)) == _canon(expected)
+    tail_rows = folded[-1]
+    assert tail_rows == total - 2000 + 1 < total // 4
+
+    def best(fn, n=7):
+        out = []
+        for _ in range(n):
+            t = time.perf_counter()
+            fn()
+            out.append(time.perf_counter() - t)
+        return min(out)
+
+    # Time only the fold stage (the O(rows) work the snapshot is meant to bound): the spy
+    # accumulates reconstruct time; the surrounding row scan/hash cadence is linear but cheap.
+    fold_s: list[float] = []
+
+    def timed(rs, *args, **kwargs):
+        t = time.perf_counter()
+        try:
+            return original(rs, *args, **kwargs)
+        finally:
+            fold_s.append(time.perf_counter() - t)
+
+    monkeypatch.setattr(replay, "reconstruct_archive_from_journal_rows", timed)
+    t_full = best(lambda: _full_fold(rows))  # full fold goes through the module-level import, unspied
+    full_fold = best(lambda: original(rows, None, current_run_only=False))
+    t_whole = best(lambda: archive_payload_from_verified_snapshot(rows, events, prefix_verification_cache=cache))
+    t_fold_tail = min(fold_s)
+    with capsys.disabled():
+        print(f"\n[W3 bench] N={total} tail_rows={tail_rows} full_replay={full_fold*1e3:.1f}ms "
+              f"tail_fold_stage={t_fold_tail*1e3:.2f}ms (fold speedup={full_fold / t_fold_tail:.1f}x) "
+              f"warm_end_to_end={t_whole*1e3:.1f}ms (end_to_end ratio={full_fold / t_whole:.2f}x) "
+              f"[t_full_helper={t_full*1e3:.1f}ms]")
+    # Fold stage scales with tail (500 rows) not N (2500): demand a conservative >=2x.
+    assert t_fold_tail * 2 < full_fold
+
+
+def test_scope_mismatch_fails_closed_on_scoped_replay(tmp_path):
+    """A snapshot folded without the live exclusion scope must not be consumed."""
+    import autopilot
+
+    match = autopilot._snapshot_scope_matches
+    snap = {"exclusions": {}}
+    assert not match(snap, exclude_before_ts=EPOCH, deinflate_before_ts=None, deinflate_factor=1.0)
+    assert not match({"exclusions": {"exclude_before_ts": EPOCH + 1}}, exclude_before_ts=EPOCH,
+                     deinflate_before_ts=None, deinflate_factor=1.0)
+    assert match({"exclusions": {"exclude_before_ts": EPOCH}}, exclude_before_ts=EPOCH,
+                 deinflate_before_ts=None, deinflate_factor=1.0)
