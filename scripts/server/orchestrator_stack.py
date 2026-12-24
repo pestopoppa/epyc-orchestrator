@@ -97,6 +97,7 @@ from scripts.server.stack_env import (
     strip_ambient_ggml,
 )
 from scripts.server.stack_health import wait_for_health as _wait_for_health
+from scripts.server import launch_phase_receipt as _hsf1
 from scripts.server.launch_argv import (  # noqa: F401 - re-exported launcher API
     GPU_LOG_VERBOSITY_LEVEL,
     ServerStartConfig,
@@ -2166,6 +2167,18 @@ def thinkprm_owned_t2_verifier(
     return OwnedT2Verifier(generation_proc, config=config, receipt_path=receipt_path)
 
 
+def _hsf1_receipt(role, model_path, port, cmd, proc, t_spawn, ok, reason, env) -> None:
+    """HSF-1: GPU-only launch-phase receipt; never raises."""
+    try:
+        if _is_gpu_role_launch(cmd):
+            _hsf1.record_gpu_launch(
+                role=role, model_path=str(model_path), port=port, argv=cmd, pid=proc.pid,
+                t_spawn_monotonic=t_spawn, ready_ok=ok, failure_reason=reason, env=env,
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _rotate_log_before_launch(log_file: Path) -> None:
     """Archive a non-empty prior server log before reopening it (W-32, fail-open)."""
     try:
@@ -2431,6 +2444,7 @@ def start_server(
             _launch = _log_banner.write_launch_banner(
                 log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
             )
+            _t_spawn = time.monotonic()
             proc = subprocess.Popen(
                 spawn_prefix + cmd,
                 stdout=log,
@@ -2443,7 +2457,10 @@ def start_server(
         print(f"    PID: {proc.pid}")
         print("    Waiting for health...")
 
-        if wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300)):
+        _healthy = wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300))
+        _hsf1_receipt(source_role, model_path, port, cmd, proc, _t_spawn, _healthy,
+                      None if _healthy else "health_timeout", env)
+        if _healthy:
             if not _post_health_affinity_gate(
                 proc.pid, spawn_prefix, f"gpu shadow lane :{port}", log_file
             ):
@@ -2809,6 +2826,7 @@ def start_server(
         _launch = _log_banner.write_launch_banner(
             log, port=port, roles=roles, argv=spawn_prefix + cmd, env=env, binary=cmd[0]
         )
+        _t_spawn = time.monotonic()
         proc = subprocess.Popen(
             spawn_prefix + cmd,
             stdout=log,
@@ -2822,7 +2840,11 @@ def start_server(
 
     # Wait for health
     print("    Waiting for health...")
-    if wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300)):
+    _healthy = wait_for_health(port, timeout=max(_HEALTH_SERVER_STARTUP, 300))
+    _hsf1_receipt(primary_role, DEV_MODEL_PATH if dev_mode else role_config.model.full_path,
+                  port, cmd, proc, _t_spawn, _healthy,
+                  None if _healthy else "health_timeout", env)
+    if _healthy:
         if not _post_health_affinity_gate(
             proc.pid, spawn_prefix, f"llama-server :{port}", log_file
         ):
