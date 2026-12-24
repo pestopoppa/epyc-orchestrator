@@ -337,7 +337,7 @@ def test_operator_probe_queue_fifo_sanitize_and_identity(tmp_path):
     assert a == {"type": "deep_eval", "tier": 4, "split": "dev", "routing_effort": "quality"}
     assert rat["operator_probe_queue"] is True
     b, _ = pop({}, queue_path=p)
-    assert b == {"type": "deep_eval", "tier": 3, "routing_effort": "balanced", "description": "d"}
+    assert b == {"type": "deep_eval", "tier": 3, "routing_effort": "balanced"}
     c, _ = pop({}, queue_path=p)
     assert json.loads(p.read_text()) == []
     assert pop({}, queue_path=p) is None

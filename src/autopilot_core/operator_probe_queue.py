@@ -47,8 +47,6 @@ def _sanitize(entry: Any) -> dict[str, Any] | None:
         if eff not in VALID_ROUTING_EFFORTS:
             return None
         action["routing_effort"] = eff
-    if isinstance(entry.get("description"), str):
-        action["description"] = entry["description"]
     return action
 
 

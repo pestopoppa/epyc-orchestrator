@@ -994,9 +994,12 @@ def _execute_direct_with_budget(
                 and not strictly_pinned
                 and not (keep_off_coder and decision.action == "escalate_gpu1")
             ):
+                from src.routing.effort_controller import architect_escalation_allowed
+
                 target = (
                     "coder_escalation"
                     if decision.action == "escalate_gpu1"
+                    or not architect_escalation_allowed(getattr(request, "routing_effort", None))
                     else "architect_general"
                 )
                 upgrade_controls = (
@@ -1106,6 +1109,8 @@ def _execute_direct_with_budget(
                     routing.uncertainty_gate = gate_telemetry
                     target = None
                     if not strictly_pinned and dm_pf.mode == "enforce" and dm_pf.should_escalate:
+                        from src.routing.effort_controller import architect_escalation_allowed
+
                         try:
                             from src.typed_decisions.transition_gates import (
                                 post_frontdoor_arch_threshold,
@@ -1152,6 +1157,9 @@ def _execute_direct_with_budget(
                                 and not long_prompt
                                 and p_esc >= arch_thresh
                                 and busy < 2
+                                and architect_escalation_allowed(
+                                    getattr(request, "routing_effort", None)
+                                )
                             )
                             else "coder_escalation"
                         )
@@ -1259,7 +1267,15 @@ def _execute_direct_with_budget(
                             )
                         gate_telemetry["dm_post_specialist"]["arch_busy"] = busy
                         gate_telemetry["dm_post_specialist"]["arch_busy_cap"] = effective_cap
-                        if busy < effective_cap:
+                        from src.routing.effort_controller import (
+                            architect_escalation_allowed as _arch_ok,
+                        )
+
+                        if not _arch_ok(getattr(request, "routing_effort", None)):
+                            gate_telemetry["dm_post_specialist"]["skipped_reason"] = (
+                                "fast_no_architect"
+                            )
+                        elif busy < effective_cap:
                             _ps_tel = gate_telemetry["dm_post_specialist"]
                             _tok_after = int(getattr(primitives, "total_tokens_generated", 0) or 0)
                             prior_specialist_tokens = max(

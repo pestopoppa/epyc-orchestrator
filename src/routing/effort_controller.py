@@ -31,6 +31,11 @@ _PROFILES = {
     "max": EffortProfile("max", True, 0.0, True, -0.07, -0.14, -0.08, 1.25),
 }
 
+def architect_escalation_allowed(routing_effort: str | None) -> bool:
+    """False under strict ``fast``: no architect calls at any gate."""
+    return resolve_effort_profile(routing_effort).allow_architect_pre_route
+
+
 _LOCK = threading.Lock()
 _RUNTIME_EFFORT: str | None = None
 
