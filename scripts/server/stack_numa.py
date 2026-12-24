@@ -717,7 +717,7 @@ _assert_instance_invariants()
 
 
 def resolve_numa_config_from_cards(role: str, model_id: str | None = None) -> dict:
-    """Opt in to model placement metadata; legacy role wiring remains separate."""
+    """Model placement metadata from the role's capability card."""
     from src.config.model_capability_cards import resolve_role_capability
 
     card = resolve_role_capability(role, model_id)
@@ -727,6 +727,31 @@ def resolve_numa_config_from_cards(role: str, model_id: str | None = None) -> di
         "numa_splitting_potential": card.numa_splitting_potential,
         "per_shape_np_optima": dict(card.per_shape_np_optima),
     }
+
+
+def resolve_role_numa(role: str, model_id: str | None = None, cards=None) -> dict:
+    """Capability-card lookup first; legacy NUMA_CONFIG wiring is the fallback.
+
+    ``wiring`` is always the untouched NUMA_CONFIG entry (None if absent), so
+    launch/pinning output cannot drift; ``capability`` is the card metadata, or
+    None when the role has no card reference or the cards fail to load.
+    A role->model swap changes only ``capability``, never ``wiring``.
+    """
+    capability = None
+    try:
+        if cards is None:
+            capability = resolve_numa_config_from_cards(role, model_id)
+        else:
+            card = cards.resolve_role_capability(role, model_id)
+            capability = {
+                "model_id": card.model_id,
+                "optimal_solo_shape": card.optimal_solo_shape,
+                "numa_splitting_potential": card.numa_splitting_potential,
+                "per_shape_np_optima": dict(card.per_shape_np_optima),
+            }
+    except (KeyError, OSError, ValueError):
+        capability = None
+    return {"wiring": NUMA_CONFIG.get(role), "capability": capability}
 
 
 def gpu_device_for_role(role: str) -> int | None:

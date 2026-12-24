@@ -5,7 +5,11 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from scripts.server.stack_numa import NUMA_CONFIG, resolve_numa_config_from_cards
+from scripts.server.stack_numa import (
+    NUMA_CONFIG,
+    resolve_numa_config_from_cards,
+    resolve_role_numa,
+)
 from src.config.model_capability_cards import (
     CapabilityCards,
     contention_pair_key,
@@ -19,24 +23,31 @@ def cards():
 
 
 def test_active_lineup_and_role_references(cards):
-    assert cards.resolve_role_capability("frontdoor").model_id == "Qwen3.6-35B-A3B"
-    assert cards.resolve_role_capability("architect_critic").model_id == "Qwen3.8-27B"
-    assert cards.resolve_role_capability("architect_general").model_id == "Qwen3.8-Flash-Next"
+    expected = {
+        "frontdoor": "Qwen4-35B-A3B",
+        "coder_escalation": "Qwen3.8-Flash-Next",
+        "architect_general": "DeepSeek-V4.1-Flash",
+        "worker_fast": "LFM2.5-1.2B-Instruct",
+        "worker_explore": "Qwen4-35B-A3B",
+        "embedder": "embeddinggemma-2-BF16",
+    }
+    for role, model_id in expected.items():
+        assert cards.resolve_role_capability(role).model_id == model_id
     assert cards.resolve_role_capability("worker_vision").model_id == "Qwen3-VL-30B-A3B-Instruct"
 
 
 @pytest.mark.parametrize("role", ["frontdoor", "worker"])
 def test_swap_changes_only_reference(cards, role):
     before = cards.model_dump()
-    swapped = cards.simulate_role_swap(role, "Qwen4-35B-A3B")
+    swapped = cards.simulate_role_swap(role, "Qwen3.6-35B-A3B")
     after = swapped.model_dump()
-    before["role_references"][role] = "Qwen4-35B-A3B"
+    before["role_references"][role] = "Qwen3.6-35B-A3B"
     assert after == before
-    assert swapped.resolve_role_capability(role) == cards.models["Qwen4-35B-A3B"]
-    assert cards.resolve_role_capability(role, "Qwen4-35B-A3B") == swapped.resolve_role_capability(
+    assert swapped.resolve_role_capability(role) == cards.models["Qwen3.6-35B-A3B"]
+    assert cards.resolve_role_capability(role, "Qwen3.6-35B-A3B") == swapped.resolve_role_capability(
         role
     )
-    assert cards.resolve_role_capability(role).model_id == "Qwen3.6-35B-A3B"
+    assert cards.resolve_role_capability(role).model_id == "Qwen4-35B-A3B"
 
 
 def test_invalid_references_and_fields(cards):
@@ -92,8 +103,27 @@ def test_measurement_roundtrip_and_validation(cards):
 def test_opt_in_preserves_legacy_numa(cards):
     before = deepcopy(NUMA_CONFIG)
     resolved = resolve_numa_config_from_cards("frontdoor")
-    assert resolved["optimal_solo_shape"] == cards.models["Qwen3.6-35B-A3B"].optimal_solo_shape
-    assert (
-        resolve_numa_config_from_cards("frontdoor", "Qwen4-35B-A3B")["optimal_solo_shape"] is None
-    )
+    assert resolved["optimal_solo_shape"] == cards.models["Qwen4-35B-A3B"].optimal_solo_shape
+    swapped = resolve_numa_config_from_cards("frontdoor", "Qwen3.6-35B-A3B")
+    assert swapped["optimal_solo_shape"] == "NUMA_FULL"
     assert NUMA_CONFIG == before
+
+
+def test_role_swap_needs_no_recipe_edit(cards):
+    """Swapping the card reference changes capability only; wiring is untouched."""
+    for role in NUMA_CONFIG:
+        base = resolve_role_numa(role, cards=cards)
+        assert base["wiring"] is NUMA_CONFIG[role]
+    base = resolve_role_numa("frontdoor", cards=cards)
+    swapped = resolve_role_numa(
+        "frontdoor", cards=cards.simulate_role_swap("frontdoor", "Qwen3.6-35B-A3B")
+    )
+    assert swapped["wiring"] == base["wiring"] == NUMA_CONFIG["frontdoor"]
+    assert swapped["capability"]["model_id"] == "Qwen3.6-35B-A3B"
+    assert base["capability"]["model_id"] == "Qwen4-35B-A3B"
+
+
+def test_fallback_when_role_has_no_card():
+    out = resolve_role_numa("no_such_role")
+    assert out == {"wiring": None, "capability": None}
+    assert resolve_role_numa("eval_batch_frontdoor")["wiring"] is NUMA_CONFIG["eval_batch_frontdoor"]

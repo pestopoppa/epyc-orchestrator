@@ -30,14 +30,14 @@ models:
     partial_offload_curve: null
   Qwen3.8-Flash-Next:
     model_id: Qwen3.8-Flash-Next
-    quant: UD-IQ4_XS
+    quant: EXL3-3.05bpw  # registry roles.coder_escalation/architect_critic
     family: Qwen3.8
     arch_type: qwen4exp
     optimal_solo_shape: NUMA_FULL
     numa_splitting_potential: null
     per_shape_np_optima: {full: 1}
     ctx_kv_config: {ctx_size: 262144, kv_cache_type: {k: f16, v: f16}, cache_ram_policy: "32768 MiB"}
-    spec_dec_recipe: {method: draft-mtp, n_max: 4, p_min: 0.5, accept_rates: null}
+    spec_dec_recipe: {method: draft-dflash, n_max: 7, p_min: null, accept_rates: null}
     platform_top_specs: {cpu: "qwen38-flash-next-cpu-mtp"}
     policy_quirks: [no_mmap, GGML_FA_SPLIT_KV=0]
     swap_cost_hot_s: null
@@ -58,7 +58,7 @@ models:
     partial_offload_curve: null
   Qwen4-35B-A3B:
     model_id: Qwen4-35B-A3B
-    quant: Q8_0
+    quant: Q4_K_M  # model_registry.yaml roles.frontdoor.model.quant
     device: MI210#0 (NUMA 1)
     sampler: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0}
     sampler_source: "HARNESS-QWEN4-SAMPLER-AB-1, EIR@f431f4287"
@@ -70,7 +70,7 @@ models:
     # MI210 Window 2/3 measurements. Values are slot counts; rates are in policy_quirks.
     per_shape_np_optima: {mi210_np4: 4, mi210_np8: 8}
     ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
-    spec_dec_recipe: {method: draft-mtp, n_max: null, p_min: null, accept_rates: null}
+    spec_dec_recipe: {method: draft-mtp, n_max: 4, p_min: 0.0, accept_rates: null}
     platform_top_specs: {}
     policy_quirks:
       - "mi210_np4: ~60 t/s/slot; 30001 tok in ~483s, inside the 600s wall clock"
@@ -81,30 +81,60 @@ models:
     partial_offload_curve: null
   DeepSeek-V4.1-Flash:
     model_id: DeepSeek-V4.1-Flash
-    quant: null
+    quant: AD-MXFP4  # registry roles.architect_general.model.quant
     family: DeepSeek
     arch_type: moe
     device: EPYC 9655 96T
     optimal_solo_shape: null
     numa_splitting_potential: null
     per_shape_np_optima: {}
-    ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
-    spec_dec_recipe: {method: null, n_max: null, p_min: null, accept_rates: null}
+    ctx_kv_config: {ctx_size: null, kv_cache_type: {k: q8_0, v: q8_0}, cache_ram_policy: null}
+    spec_dec_recipe: {method: baseline, n_max: null, p_min: null, accept_rates: null}
     platform_top_specs: {cpu: "EPYC 9655 96T"}
     policy_quirks: ["LLAMA_DSV41_SPARSE=1", "fallback: Qwen3.8-Flash-Next"]
     swap_cost_hot_s: null
     partial_offload_curve: null
+  LFM2.5-1.2B-Instruct:
+    model_id: LFM2.5-1.2B-Instruct
+    quant: Q8_0  # launch_manifest.yaml models.fast filename
+    family: LFM2.5
+    arch_type: ssm_hybrid
+    optimal_solo_shape: null
+    numa_splitting_potential: null
+    per_shape_np_optima: {}
+    ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
+    spec_dec_recipe: {method: null, n_max: null, p_min: null, accept_rates: null}
+    platform_top_specs: {}
+    policy_quirks: ["unmeasured: no throughput in registry; launch_manifest worker_pool_fast=16"]
+    swap_cost_hot_s: null
+    partial_offload_curve: null
+  embeddinggemma-2-BF16:
+    model_id: embeddinggemma-2-BF16
+    quant: BF16
+    family: embeddinggemma
+    arch_type: embedding
+    optimal_solo_shape: null
+    numa_splitting_potential: null
+    per_shape_np_optima: {}
+    ctx_kv_config: {ctx_size: null, kv_cache_type: null, cache_ram_policy: null}
+    spec_dec_recipe: {method: null, n_max: null, p_min: null, accept_rates: null}
+    platform_top_specs: {}
+    policy_quirks: ["unmeasured: registry repl_memory.embedding dim=256 threads=2"]
+    swap_cost_hot_s: null
+    partial_offload_curve: null
 role_references:
-  frontdoor: Qwen3.6-35B-A3B
-  worker: Qwen3.6-35B-A3B
-  worker_general: Qwen3.6-35B-A3B
-  worker_summarize: Qwen3.6-35B-A3B
-  worker_explore: Qwen3.6-35B-A3B
-  worker_math: Qwen3.6-35B-A3B
-  toolrunner: Qwen3.6-35B-A3B
-  architect_critic: Qwen3.8-27B
-  coder_escalation: Qwen3.8-27B
-  ingest_long_context: Qwen3.8-27B
-  architect_general: Qwen3.8-Flash-Next
+  frontdoor: Qwen4-35B-A3B
+  worker: Qwen4-35B-A3B
+  worker_general: Qwen4-35B-A3B
+  worker_summarize: Qwen4-35B-A3B
+  worker_explore: Qwen4-35B-A3B
+  worker_math: Qwen4-35B-A3B
+  toolrunner: Qwen4-35B-A3B
+  ingest_long_context: Qwen4-35B-A3B
+  architect_critic: Qwen3.8-Flash-Next
+  coder_escalation: Qwen3.8-Flash-Next
+  architect_general: DeepSeek-V4.1-Flash
+  worker_fast: LFM2.5-1.2B-Instruct
+  embedder: embeddinggemma-2-BF16
   worker_vision: Qwen3-VL-30B-A3B-Instruct
   vision_escalation: Qwen3-VL-30B-A3B-Instruct
