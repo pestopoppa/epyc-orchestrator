@@ -10,6 +10,8 @@ import time
 import urllib.parse
 import urllib.request
 
+from src.tools.web.trajectory_capture import CAPTURE_PATH_ENV, capture_search, searxng_result
+
 logger = logging.getLogger(__name__)
 
 
@@ -198,24 +200,33 @@ def _search_searxng(query: str, max_results: int = 10) -> list[dict]:
         return []
     base_url = os.environ.get("SEARXNG_URL", "http://localhost:8888").rstrip("/")
     params = urllib.parse.urlencode({"q": query, "format": "json"})
+    capture_path = os.environ.get(CAPTURE_PATH_ENV)
+    captured_results = []
     try:
         response = http_get(f"{base_url}/search?{params}", headers={"Accept": "application/json"}, timeout=10)
         if response.get("error") or response.get("status_code") != 200:
             logger.debug("SearXNG unavailable: %s", response.get("error", response.get("status_code")))
             return []
         data = json.loads(response["body"])
+        items = [
+            item for item in data.get("results", [])[:max_results] if item.get("title") and item.get("url")
+        ]
         results = [
             {"title": item.get("title", ""), "url": item.get("url", ""),
              "snippet": item.get("content", ""), "source": "searxng"}
-            for item in data.get("results", [])[:max_results]
-            if item.get("title") and item.get("url")
+            for item in items
         ]
+        if capture_path:
+            captured_results = [searxng_result(item) for item in items]
         if not results:
             logger.debug("SearXNG returned no results for: %s", query)
         return results
     except (OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
         logger.debug("SearXNG search failed: %s", exc)
         return []
+    finally:
+        if capture_path:
+            capture_search(capture_path, query, captured_results)
 
 
 def web_search(query: str, max_results: int = 10, region: str = "wt-wt") -> list[dict]:

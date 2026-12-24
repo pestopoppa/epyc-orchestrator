@@ -21,10 +21,10 @@ from urllib.parse import quote, quote_plus, urlencode
 import threading
 import time
 import urllib.request
-import urllib.error
 
 from src.tool_registry import Tool, ToolCategory, ToolRegistry
 from src.tools.base import safe_execute
+from src.tools.web.trajectory_capture import CAPTURE_PATH_ENV, capture_search, searxng_result
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +180,7 @@ def _search_duckduckgo(
 def _search_searxng(
     query: str,
     max_results: int = 5,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Search via self-hosted SearXNG JSON API.
 
     Returns structured results with multi-engine provenance. Requires
@@ -200,37 +200,35 @@ def _search_searxng(
         "Accept": "application/json",
     })
 
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, Exception) as e:
-        raise Exception(f"SearXNG request failed: {e}")
-
-    # SX-4: Log unresponsive engines for telemetry
-    unresponsive = data.get("unresponsive_engines", [])
-    if unresponsive:
-        engine_names = [entry[0] if isinstance(entry, list) else str(entry)
-                        for entry in unresponsive]
-        logger.info(
-            "searxng unresponsive_engines: %s (query=%r)",
-            ", ".join(engine_names), query,
-        )
-
+    capture_path = os.environ.get(CAPTURE_PATH_ENV)
     results = []
-    for r in data.get("results", [])[:max_results]:
-        results.append({
-            "title": r.get("title", ""),
-            "url": r.get("url", ""),
-            "snippet": r.get("content", ""),
-            "score": r.get("score", 0),
-            "engines": r.get("engines", []),
-        })
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            raise Exception(f"SearXNG request failed: {e}")
 
-    logger.debug(
-        "SearXNG search: results=%d, unresponsive=%d, query=%r",
-        len(results), len(unresponsive), query,
-    )
-    return results
+        # SX-4: Log unresponsive engines for telemetry
+        unresponsive = data.get("unresponsive_engines", [])
+        if unresponsive:
+            engine_names = [
+                entry[0] if isinstance(entry, list) else str(entry) for entry in unresponsive
+            ]
+            logger.info(
+                "searxng unresponsive_engines: %s (query=%r)",
+                ", ".join(engine_names), query,
+            )
+
+        results = [searxng_result(item) for item in data.get("results", [])[:max_results]]
+        logger.debug(
+            "SearXNG search: results=%d, unresponsive=%d, query=%r",
+            len(results), len(unresponsive), query,
+        )
+        return results
+    finally:
+        if capture_path:
+            capture_search(capture_path, query, results)
 
 
 def _search_wikipedia_api(query: str, max_results: int = 5) -> list[dict[str, str]]:
