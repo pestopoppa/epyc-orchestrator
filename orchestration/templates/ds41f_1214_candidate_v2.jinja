@@ -1,0 +1,266 @@
+{#- Opt-in DeepSeek-V4.1-Flash-1214 candidate for llama.cpp (--jinja).
+    Based on deepseek-v41-flash-epyc-v2.jinja. Covers system / user / assistant / tool, tool definitions, tool calls + results,
+    thinking mode, numeric reasoning effort, mid-conversation system, latest_reminder, tasks, image placeholders.
+    kwargs: enable_thinking (bool, default false = "chat"), reasoning_effort ("low"|"high"|"max"|int 1-100, default "high",
+    only rendered in thinking mode), preserve_thinking (bool, default false). Optional alias: thinking_mode = "chat"|"thinking".
+    Tools: message-level `tools` (as encoding.py) or the top-level `tools` variable, which attaches to the last system
+    message of the leading system block (synthesising an empty system message if there is none).
+    add_generation_prompt is honoured on the final entry (suppressed when undefined or false, matching llama.cpp
+    common/chat.cpp:958 so generation_prompt diffs to '<｜Assistant｜><think>'/'</think>' for reasoning_budget and PEG
+    parsing. Set it to true when comparing against encoding.py).
+    Not supported: response_format, namespaced tools, multi-image vision data (image blocks render the placeholder only),
+    string tool-call arguments that the server did not parse (rendered as a single "arguments" string parameter). -#}
+{%- macro blocks_text(c) -%}
+  {%- if c is string -%}
+    {{- c -}}
+  {%- elif c is none or c is undefined -%}
+    {{- '' -}}
+  {%- else -%}
+    {%- set bt = namespace(parts=[]) -%}
+    {%- for b in c -%}
+      {%- if b is string -%}
+        {%- set bt.parts = bt.parts + [b] -%}
+      {%- elif b.type == 'text' -%}
+        {%- set bt.parts = bt.parts + [b.text or ''] -%}
+      {%- elif b.type == 'image' or b.type == 'image_url' -%}
+        {%- set bt.parts = bt.parts + ['<｜deepseek_image｜>'] -%}
+      {%- else -%}
+        {%- set bt.parts = bt.parts + ['[Unsupported ' ~ b.type ~ ']'] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{- bt.parts | join('\n\n') -}}
+  {%- endif -%}
+{%- endmacro -%}
+
+{#- Reorder only tool-result slots within each merged user entry. The arrival
+    index breaks rank ties, including unknown IDs (encoder default rank 0). -#}
+{%- macro user_text(parts) -%}
+  {%- set results = namespace(ranked=[], index=0, rendered=[]) -%}
+  {%- for part in parts -%}
+    {%- if part.rank >= 0 -%}
+      {%- set key = part.rank * (parts | length) + loop.index0 -%}
+      {%- set results.ranked = results.ranked + [{'key': key, 'text': part.text}] -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set ordered = results.ranked | sort(attribute='key') -%}
+  {%- for part in parts -%}
+    {%- if part.rank >= 0 -%}
+      {%- set results.rendered = results.rendered + [ordered[results.index].text] -%}
+      {%- set results.index = results.index + 1 -%}
+    {%- else -%}
+      {%- set results.rendered = results.rendered + [part.text] -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{- results.rendered | join('\n\n') -}}
+{%- endmacro -%}
+
+{#- ---- mode and reasoning effort ---- -#}
+{%- set cfg = namespace(thinking=false, budget=75) -%}
+{%- if enable_thinking is defined and enable_thinking -%}
+  {%- set cfg.thinking = true -%}
+{%- endif -%}
+{%- if thinking_mode is defined and thinking_mode == 'thinking' -%}
+  {%- set cfg.thinking = true -%}
+{%- endif -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+  {%- if reasoning_effort is string -%}
+    {%- if reasoning_effort == 'low' -%}
+      {%- set cfg.budget = 50 -%}
+    {%- elif reasoning_effort == 'high' -%}
+      {%- set cfg.budget = 75 -%}
+    {%- elif reasoning_effort == 'max' -%}
+      {%- set cfg.budget = 100 -%}
+    {%- else -%}
+      {{- raise_exception('Invalid reasoning effort for deepseek_v41: ' ~ reasoning_effort ~ ', should be int within [1,100] or low/high/max') -}}
+    {%- endif -%}
+  {%- elif reasoning_effort is integer and reasoning_effort >= 1 and reasoning_effort <= 100 -%}
+    {%- set cfg.budget = reasoning_effort -%}
+  {%- else -%}
+    {{- raise_exception('Invalid reasoning effort for deepseek_v41: ' ~ reasoning_effort ~ ', should be int within [1,100] or low/high/max') -}}
+  {%- endif -%}
+{%- endif -%}
+
+{#- ---- pass 1: merge tool results / consecutive user messages into user entries (merge_tool_messages) ---- -#}
+{%- set ns = namespace(entries=[], open=false, u_parts=[], u_has=false, u_task='', calls=[]) -%}
+{%- for m in messages -%}
+  {%- set role = 'system' if m.role == 'developer' else m.role -%}
+  {%- set is_tool = (role == 'tool') -%}
+  {%- set is_user = (role == 'user') -%}
+  {%- set can_merge = ns.open and (is_tool or (is_user and ns.u_task == '')) -%}
+  {%- if ns.open and not can_merge -%}
+    {%- set ns.entries = ns.entries + [{'role': 'user', 'text': user_text(ns.u_parts), 'has': ns.u_has, 'task': ns.u_task, 'tools': [], 'tcs': [], 'rc': '', 'woe': false}] -%}
+    {%- set ns.open = false -%}
+  {%- endif -%}
+  {%- if is_tool -%}
+    {%- set piece = '<tool_result>' ~ blocks_text(m.content) ~ '</tool_result>' -%}
+    {%- set result_id = m.tool_call_id | default('', true) -%}
+    {%- set result = namespace(rank=0) -%}
+    {%- for call in ns.calls -%}
+      {%- set call_id = (call.id | default('', true)) or (call.function.id | default('', true)) -%}
+      {%- if call_id and call_id == result_id -%}
+        {%- set result.rank = loop.index0 -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if not ns.open -%}
+      {%- set ns.open = true -%}
+      {%- set ns.u_parts = [] -%}
+      {%- set ns.u_has = false -%}
+      {%- set ns.u_task = '' -%}
+    {%- endif -%}
+    {%- set ns.u_parts = ns.u_parts + [{'rank': result.rank, 'text': piece}] -%}
+  {%- elif is_user -%}
+    {%- set has = namespace(v=false, n=0) -%}
+    {%- if m.content is string -%}
+      {%- set has.v = true -%}
+      {%- set has.n = 1 -%}
+    {%- elif m.content is not none and m.content is defined -%}
+      {%- set has.n = m.content | length -%}
+      {%- for b in m.content -%}
+        {%- if b is string or b.type == 'text' or b.type == 'image' or b.type == 'image_url' -%}
+          {%- set has.v = true -%}
+        {%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {%- if not ns.open -%}
+      {%- set ns.open = true -%}
+      {%- set ns.u_parts = [] -%}
+      {%- set ns.u_has = false -%}
+      {%- set ns.u_task = m.task or '' -%}
+    {%- endif -%}
+    {%- if has.n > 0 -%}
+      {%- set ns.u_parts = ns.u_parts + [{'rank': -1, 'text': blocks_text(m.content)}] -%}
+      {%- set ns.u_has = ns.u_has or has.v -%}
+    {%- endif -%}
+  {%- else -%}
+    {%- if role == 'assistant' and m.tool_calls -%}
+      {%- set ns.calls = m.tool_calls -%}
+    {%- endif -%}
+    {%- if role not in ['system', 'assistant', 'latest_reminder'] -%}
+      {{- raise_exception('Unknown role: ' ~ role) -}}
+    {%- endif -%}
+    {%- set ns.entries = ns.entries + [{'role': role, 'text': blocks_text(m.content), 'has': false, 'task': m.task or '', 'tools': m.tools or [], 'tcs': m.tool_calls or [], 'rc': m.reasoning_content or '', 'woe': m.wo_eos or false}] -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- if ns.open -%}
+  {%- set ns.entries = ns.entries + [{'role': 'user', 'text': user_text(ns.u_parts), 'has': ns.u_has, 'task': ns.u_task, 'tools': [], 'tcs': [], 'rc': '', 'woe': false}] -%}
+{%- endif -%}
+
+{#- ---- top-level tools: attach to the last system message of the leading system block ---- -#}
+{%- set tl = namespace(msg_tools=false, lead=true, target=-1) -%}
+{%- for e in ns.entries -%}
+  {%- if e.tools -%}
+    {%- set tl.msg_tools = true -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- set has_top_tools = (tools is defined and tools is not none and tools | length > 0) -%}
+{%- if has_top_tools and not tl.msg_tools -%}
+  {%- for e in ns.entries -%}
+    {%- if tl.lead -%}
+      {%- if e.role == 'system' -%}
+        {%- set tl.target = loop.index0 -%}
+      {%- elif e.role != 'latest_reminder' -%}
+        {%- set tl.lead = false -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if tl.target < 0 -%}
+    {%- set ns.entries = [{'role': 'system', 'text': '', 'has': false, 'task': '', 'tools': [], 'tcs': [], 'rc': '', 'woe': false}] + ns.entries -%}
+    {%- set tl.target = 0 -%}
+  {%- endif -%}
+{%- endif -%}
+{%- set drop_thinking = not (tl.msg_tools or has_top_tools or (preserve_thinking | default(false))) -%}
+
+{#- ---- last user index (find_last_user_index, tool-result-only user entries are skipped) ---- -#}
+{%- set lu = namespace(i=-1) -%}
+{%- for e in ns.entries -%}
+  {%- if (e.role == 'user' and e.has) or (e.role == 'system' and loop.index0 > 0) -%}
+    {%- set lu.i = loop.index0 -%}
+  {%- endif -%}
+{%- endfor -%}
+
+{#- ---- pass 2: render ---- -#}
+{%- set o = namespace(s='<｜begin▁of▁sentence｜>') -%}
+{%- set n_ent = ns.entries | length -%}
+{%- for e in ns.entries -%}
+  {%- set idx = loop.index0 -%}
+  {%- set eff_prompt = ('Reasoning Effort: ' ~ cfg.budget ~ ' (range 1-100, the higher the value, the more thorough the reasoning)\n\n') if (idx == 0 and cfg.thinking) else '' -%}
+  {%- set p = namespace(s='') -%}
+  {%- if idx == 0 and (eff_prompt != '' or e.role == 'system') -%}
+    {%- set p.s = '<｜System｜>' -%}
+  {%- endif -%}
+  {%- set p.s = p.s ~ eff_prompt -%}
+  {%- set e_tools = e.tools -%}
+  {%- if tl.target == idx and has_top_tools -%}
+    {%- set e_tools = tools -%}
+  {%- endif -%}
+  {%- if e.role == 'system' -%}
+    {%- if idx > 0 -%}
+      {%- set p.s = p.s ~ '<｜System｜>' -%}
+    {%- endif -%}
+    {%- set p.s = p.s ~ e.text -%}
+    {%- if e_tools -%}
+      {%- set sch = namespace(l=[]) -%}
+      {%- for t in e_tools -%}
+        {%- set sch.l = sch.l + [t.function | tojson] -%}
+      {%- endfor -%}
+      {%- set p.s = p.s ~ '\n\n' ~ '## Tools\n\nYou have access to a set of tools to help answer the user\'s question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="$TOOL_NAME">\n<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name="$TOOL_NAME2">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n' ~ (sch.l | join('\n')) ~ '\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n' -%}
+    {%- endif -%}
+  {%- elif e.role == 'user' -%}
+    {%- set p.s = p.s ~ '<｜User｜>' ~ e.text -%}
+  {%- elif e.role == 'latest_reminder' -%}
+    {%- set p.s = p.s ~ '<｜latest_reminder｜>' ~ e.text -%}
+  {%- else -%}
+    {#- assistant -#}
+    {%- set tc_content = '' -%}
+    {%- if e.tcs -%}
+      {%- set inv = namespace(l=[]) -%}
+      {%- for tc in e.tcs -%}
+        {%- set prm = namespace(l=[]) -%}
+        {%- set a = tc.function.arguments -%}
+        {%- if a is mapping -%}
+          {%- for k, v in a.items() -%}
+            {%- set prm.l = prm.l + ['<｜DSML｜ parameter name="' ~ k ~ '" string="' ~ ('true' if v is string else 'false') ~ '">' ~ (v if v is string else (v | tojson)) ~ '</｜DSML｜ parameter>'] -%}
+          {%- endfor -%}
+        {%- else -%}
+          {%- set prm.l = ['<｜DSML｜ parameter name="arguments" string="true">' ~ a ~ '</｜DSML｜ parameter>'] -%}
+        {%- endif -%}
+        {%- set inv.l = inv.l + ['<｜DSML｜ invoke name="' ~ tc.function.name ~ '">\n' ~ (prm.l | join('\n')) ~ '\n</｜DSML｜ invoke>'] -%}
+      {%- endfor -%}
+      {%- set tc_content = '\n\n<｜DSML｜ calls>\n' ~ (inv.l | join('\n')) ~ '\n</｜DSML｜ calls>' -%}
+    {%- endif -%}
+    {%- set prev_task = (idx > 0 and ns.entries[idx - 1].task != '') -%}
+    {%- set th = '' -%}
+    {%- if cfg.thinking and not prev_task -%}
+      {%- if (not drop_thinking) or idx > lu.i -%}
+        {%- set th = e.rc ~ '</think>' -%}
+      {%- endif -%}
+    {%- endif -%}
+    {%- set p.s = p.s ~ th ~ e.text ~ tc_content ~ ('' if e.woe else '<｜end▁of▁sentence｜>') -%}
+  {%- endif -%}
+  {#- transition tokens -#}
+  {%- set next_role = ns.entries[idx + 1].role if (idx + 1 < n_ent) else '' -%}
+  {%- if idx + 1 < n_ent and next_role != 'assistant' and next_role != 'latest_reminder' -%}
+    {#- no transition -#}
+  {%- elif idx + 1 == n_ent and (add_generation_prompt is not defined or not add_generation_prompt) -%}
+    {#- no transition -#}
+  {%- elif e.task != '' -%}
+    {%- if e.task not in ['action', 'query', 'authority', 'domain', 'title', 'read_url'] -%}
+      {{- raise_exception('Invalid task: ' ~ e.task) -}}
+    {%- endif -%}
+    {%- set task_tok = '<｜' ~ e.task ~ '｜>' -%}
+    {%- if e.task != 'action' -%}
+      {%- set p.s = p.s ~ task_tok -%}
+    {%- else -%}
+      {%- set p.s = p.s ~ '<｜Assistant｜>' ~ ('<think>' if cfg.thinking else '</think>') ~ task_tok -%}
+    {%- endif -%}
+  {%- elif e.role == 'user' or (e.role == 'system' and idx > 0) -%}
+    {%- set p.s = p.s ~ '<｜Assistant｜>' -%}
+    {%- if cfg.thinking and (not drop_thinking or idx >= lu.i) -%}
+      {%- set p.s = p.s ~ '<think>' -%}
+    {%- else -%}
+      {%- set p.s = p.s ~ '</think>' -%}
+    {%- endif -%}
+  {%- endif -%}
+  {%- set o.s = o.s ~ p.s -%}
+{%- endfor -%}
+{{- o.s -}}
