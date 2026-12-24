@@ -21,6 +21,7 @@ import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from src.solo_isolation import get_strict_solo_role, is_strict_solo_forced
 from src.api.models import ChatRequest, ChatResponse
@@ -53,6 +54,9 @@ from src.api.routes.chat_utils import (
     _strip_tool_outputs,
 )
 from src.api.structured_logging import task_extra
+
+if TYPE_CHECKING:
+    from src.repl_environment.resume_telemetry import ResumeTelemetryTracker
 
 log = logging.getLogger(__name__)
 
@@ -550,8 +554,7 @@ def _restore_session_globals(
             session_persistence["restore_error"] = "session_lease_unavailable"
             session_persistence["save_error"] = "session_lease_unavailable"
 
-    dc1_pre_checkpoint: Checkpoint | None = None
-    dc1_pre_exploration_count: int = 0
+    resume_telemetry = None
     if session_id and session_store and not lease_blocked:
         from src.features import features as _episode_features
 
@@ -566,10 +569,14 @@ def _restore_session_globals(
                 reconciliation = repl.restore(restore_payload) or {}
                 session_persistence["restore_success"] = True
                 if getattr(_episode_features(), "dc1_resume_preamble_telemetry", False):
-                    dc1_pre_checkpoint = checkpoint
-                    dc1_pre_exploration_count = len(
-                        getattr(getattr(repl, "_exploration_log", None), "events", []) or []
-                    )
+                    try:
+                        from src.repl_environment.resume_telemetry import ResumeTelemetryTracker
+
+                        resume_telemetry = ResumeTelemetryTracker.start(
+                            checkpoint, repl, session_store
+                        )
+                    except Exception:
+                        log.debug("Resume telemetry setup failed", exc_info=True)
                 session_persistence["restored_globals"] = len(
                     reconciliation.get("restored", [])
                 )
@@ -602,8 +609,7 @@ def _restore_session_globals(
         session_store,
         session_persistence,
         lease_blocked,
-        dc1_pre_checkpoint,
-        dc1_pre_exploration_count,
+        resume_telemetry,
     )
 
 
@@ -917,47 +923,14 @@ def _save_session_checkpoint(
     turns: int,
     task_id: str,
     session_persistence: dict[str, object],
-    dc1_pre_checkpoint: Checkpoint | None,
-    dc1_pre_exploration_count: int,
+    resume_telemetry: ResumeTelemetryTracker | None,
 ) -> None:
     """Persist D-c1 post-resume attribution and session checkpoint when eligible."""
-    from src.features import features as _get_features
-
-    if (
-        dc1_pre_checkpoint is not None
-        and session_id
-        and getattr(_get_features(), "dc1_resume_preamble_telemetry", False)
-    ):
+    if resume_telemetry is not None:
         try:
-            from src.session.dc1_resume_telemetry import (
-                build_prose_preamble_for_checkpoint,
-                record_post_resume_attribution,
-                split_post_resume_code_log,
-            )
-
-            current_code_log = repl.get_code_log() if hasattr(repl, "get_code_log") else []
-            post_code_log = split_post_resume_code_log(
-                dc1_pre_checkpoint.code_log, current_code_log
-            )
-            all_events = list(
-                getattr(getattr(repl, "_exploration_log", None), "events", []) or []
-            )
-            post_events = all_events[dc1_pre_exploration_count:]
-            prose_preamble = build_prose_preamble_for_checkpoint(
-                session_store, session_id, dc1_pre_checkpoint
-            )
-            record_post_resume_attribution(
-                session_id=session_id,
-                prose_preamble=prose_preamble,
-                pre_code_log=dc1_pre_checkpoint.code_log,
-                post_code_log=post_code_log,
-                pre_code_log_metrics=dc1_pre_checkpoint.code_log_metrics,
-                post_exploration_events=post_events,
-                checkpoint_id=dc1_pre_checkpoint.id,
-                task_id=task_id,
-            )
+            resume_telemetry.record(repl, task_id)
         except Exception:
-            log.debug("D-c1 post-resume attribution telemetry failed", exc_info=True)
+            log.debug("Post-resume attribution telemetry failed", exc_info=True)
 
     if (
         session_id
@@ -1043,8 +1016,7 @@ def _assemble_repl_response(
     session_lease: HeldSessionLease | None,
     lease_blocked: bool,
     session_persistence: dict[str, object],
-    dc1_pre_checkpoint: Checkpoint | None,
-    dc1_pre_exploration_count: int,
+    resume_telemetry: ResumeTelemetryTracker | None,
 ) -> ChatResponse:
     """Phase 5: rescue empty answers, log telemetry, save checkpoint, and build ChatResponse."""
     task_id = routing.task_id
@@ -1195,8 +1167,7 @@ def _assemble_repl_response(
         turns=turns,
         task_id=task_id,
         session_persistence=session_persistence,
-        dc1_pre_checkpoint=dc1_pre_checkpoint,
-        dc1_pre_exploration_count=dc1_pre_exploration_count,
+        resume_telemetry=resume_telemetry,
     )
 
     web_research_results = []
@@ -1334,8 +1305,7 @@ async def _execute_repl_body(
         session_store,
         session_persistence,
         lease_blocked,
-        dc1_pre_checkpoint,
-        dc1_pre_exploration_count,
+        resume_telemetry,
     ) = _restore_session_globals(request, routing, repl, state, session_lease)
 
     if get_strict_solo_role() is None and not is_strict_solo_forced(request):
@@ -1409,6 +1379,5 @@ async def _execute_repl_body(
         session_lease=session_lease,
         lease_blocked=lease_blocked,
         session_persistence=session_persistence,
-        dc1_pre_checkpoint=dc1_pre_checkpoint,
-        dc1_pre_exploration_count=dc1_pre_exploration_count,
+        resume_telemetry=resume_telemetry,
     )
