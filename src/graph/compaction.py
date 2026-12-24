@@ -7,6 +7,10 @@ import logging
 import os
 import re
 import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +21,193 @@ from src.graph.state import TaskState
 from src.graph.turn.blocking import use_inline_calls_in_tests as _use_inline_calls_in_tests
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ToolResultSpan:
+    """Half-open offsets in the exact rendered token stream of an older tool result."""
+
+    start: int
+    end: int
+    placeholder_tokens: tuple[int, ...]
+    recovery_ref: str
+    previously_recovered: bool = False
+
+
+@dataclass(frozen=True)
+class RefetchPricing:
+    """Predict reuse on intact traces, then calibrate on masked traces."""
+
+    reuse_task_ids: frozenset[str]
+    masked_task_ids: frozenset[str]
+    predict_reuse: Callable[[ToolResultSpan], float]
+    calibrate_masked: Callable[[float, bool], tuple[float, float]]
+
+    def __post_init__(self) -> None:
+        if (
+            not self.reuse_task_ids
+            or not self.masked_task_ids
+            or self.reuse_task_ids & self.masked_task_ids
+        ):
+            raise ValueError("Reuse fitting and masked calibration require disjoint task sets")
+
+    def net_savings(
+        self, span: ToolResultSpan, *, task_id: str, remaining_requests: float, context_tokens: int
+    ) -> float:
+        if not task_id or task_id in self.reuse_task_ids or task_id in self.masked_task_ids:
+            raise ValueError("Pricing requires a task held out from both stages")
+        if not (isfinite(remaining_requests) and remaining_requests >= 0 and context_tokens >= 0):
+            raise ValueError("Invalid pricing horizon or context charge")
+        reuse_probability = self.predict_reuse(span)
+        if not 0 <= reuse_probability <= 1:
+            raise ValueError("Invalid intact-trace reuse probability")
+        probability, delay = self.calibrate_masked(reuse_probability, span.previously_recovered)
+        if not (0 <= probability <= 1 and isfinite(delay) and delay >= 0):
+            raise ValueError("Invalid masked-trace probability or re-fetch delay")
+        size = span.end - span.start
+        return (size - len(span.placeholder_tokens)) * remaining_requests - probability * (
+            context_tokens + size * max(0, remaining_requests - delay)
+        )
+
+
+def _token_digest(tokens: Sequence[int]) -> str:
+    """SHA-256 of concatenated unsigned 32-bit big-endian token IDs."""
+    digest = sha256()
+    for token in tokens:
+        digest.update(token.to_bytes(4, "big"))
+    return digest.hexdigest()
+
+
+def _apply_token_edits(
+    source_tokens: Sequence[int], edits: Sequence[ToolResultSpan]
+) -> tuple[int, ...]:
+    result: list[int] = []
+    cursor = 0
+    for edit in edits:
+        result.extend(source_tokens[cursor : edit.start])
+        result.extend(edit.placeholder_tokens)
+        cursor = edit.end
+    result.extend(source_tokens[cursor:])
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class CompactionPlanAck:
+    source_revision: str
+    applied: bool
+    compacted_length: int
+    compacted_digest: str
+
+
+@dataclass(frozen=True)
+class PendingCompactionPlan:
+    source_revision: str
+    source_length: int
+    source_digest: str
+    edits: tuple[ToolResultSpan, ...]
+    cache_unit_tokens: int
+    first_edited_cache_unit: int
+    compacted_length: int
+    compacted_digest: str
+
+    def can_apply(self, reusable_prefix_tokens: int) -> bool:
+        """Check the current prefix immediately before the engine's first allocation."""
+        return 0 <= reusable_prefix_tokens <= self.first_edited_cache_unit * self.cache_unit_tokens
+
+    def history_for_allocation(
+        self, source_tokens: Sequence[int], *, source_revision: str, reusable_prefix_tokens: int
+    ) -> tuple[int, ...] | None:
+        """Return the candidate prompt for a replay engine's allocation-time check."""
+        if not self.can_apply(reusable_prefix_tokens):
+            return None
+        return self._reconstruct(source_tokens, source_revision)
+
+    def acknowledged_history(
+        self, source_tokens: Sequence[int], *, source_revision: str, ack: CompactionPlanAck
+    ) -> tuple[int, ...] | None:
+        """Reconstruct history for a caller to adopt atomically against its current revision."""
+        if (
+            ack.applied is not True
+            or ack.source_revision != source_revision
+            or ack.compacted_length != self.compacted_length
+            or ack.compacted_digest != self.compacted_digest
+        ):
+            return None
+        return self._reconstruct(source_tokens, source_revision)
+
+    def _reconstruct(
+        self, source_tokens: Sequence[int], source_revision: str
+    ) -> tuple[int, ...] | None:
+        if source_revision != self.source_revision:
+            return None
+        source = tuple(source_tokens)
+        if len(source) != self.source_length or _token_digest(source) != self.source_digest:
+            return None
+        compacted = _apply_token_edits(source, self.edits)
+        if (
+            len(compacted) != self.compacted_length
+            or _token_digest(compacted) != self.compacted_digest
+        ):
+            return None
+        return compacted
+
+
+def stage_compaction_plan(
+    source_tokens: Sequence[int],
+    candidates: Sequence[ToolResultSpan],
+    *,
+    source_revision: str,
+    task_id: str,
+    cache_unit_tokens: int,
+    remaining_requests: float,
+    pricing: RefetchPricing,
+    enabled: bool = False,
+) -> PendingCompactionPlan | None:
+    """Stage older tool results with caller-verified recovery references for offline replay.
+
+    Callers supply model-specific cache geometry and candidate spans from structured history.
+    The newly arrived result stays in the source prompt, outside the candidates.
+    """
+    if not enabled:
+        return None
+    if not source_revision or cache_unit_tokens <= 0:
+        raise ValueError("Staging requires a history revision and positive cache-unit size")
+    source = tuple(source_tokens)
+    edits = []
+    previous_end = 0
+    for span in sorted(candidates, key=lambda span: span.start):
+        if not previous_end <= span.start < span.end <= len(source):
+            raise ValueError("Tool-result spans must be in bounds and disjoint")
+        previous_end = span.end
+        if (
+            not span.recovery_ref.strip()
+            or not 0 < len(span.placeholder_tokens) < span.end - span.start
+        ):
+            continue
+        if (
+            pricing.net_savings(
+                span,
+                task_id=task_id,
+                remaining_requests=remaining_requests,
+                context_tokens=len(source),
+            )
+            > 0
+        ):
+            edits.append(span)
+    if not edits:
+        return None
+
+    compacted = _apply_token_edits(source, edits)
+    return PendingCompactionPlan(
+        source_revision=source_revision,
+        source_length=len(source),
+        source_digest=_token_digest(source),
+        edits=tuple(edits),
+        cache_unit_tokens=cache_unit_tokens,
+        first_edited_cache_unit=edits[0].start // cache_unit_tokens,
+        compacted_length=len(compacted),
+        compacted_digest=_token_digest(compacted),
+    )
 
 
 def _resolve_compaction_prompt() -> str:

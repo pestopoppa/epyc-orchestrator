@@ -25,12 +25,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.graph.compaction import PendingCompactionPlan
 
 log = logging.getLogger(__name__)
 
 SCHEMA = "epyc.orchestrator.compaction_quality.v1"
 SUMMARY_SCHEMA = "epyc.orchestrator.compaction_telemetry_summary.v1"
+PENDING_PLAN_SCHEMA = "epyc.orchestrator.pending_compaction_plan.v1"
 TELEMETRY_LOG_ENV = "ORCHESTRATOR_COMPACTION_TELEMETRY_LOG"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +49,22 @@ _FACTUAL_PATTERNS = (
     re.compile(r"\b[A-Z][A-Z0-9]{1,}(?:-[A-Za-z0-9]+)+\b"),
     re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b"),
 )
+
+
+def build_pending_compaction_record(plan: PendingCompactionPlan) -> dict[str, Any]:
+    """Describe a staged rewrite and expected acknowledgement for offline replay."""
+    return {
+        "schema": PENDING_PLAN_SCHEMA,
+        "event": "staged",
+        "source_revision": plan.source_revision,
+        "source_length": plan.source_length,
+        "source_digest": plan.source_digest,
+        "edited_token_ranges": [[span.start, span.end] for span in plan.edits],
+        "cache_unit_tokens": plan.cache_unit_tokens,
+        "first_edited_cache_unit": plan.first_edited_cache_unit,
+        "compacted_length": plan.compacted_length,
+        "compacted_digest": plan.compacted_digest,
+    }
 
 
 @dataclass(frozen=True)
