@@ -289,3 +289,56 @@ def test_stamp_deep_eval_routing_effort(monkeypatch, override, env_eff, expected
     assert "routing_effort" not in action
     explicit = {**action, "routing_effort": "balanced"}
     assert _stamp_deep_eval_routing_effort(explicit) is explicit
+
+
+def _q(tmp_path, entries):
+    import json
+
+    p = tmp_path / "q.json"
+    p.write_text(json.dumps(entries))
+    return p
+
+
+def test_operator_probe_queue_absent_and_empty(tmp_path):
+    from src.autopilot_core.operator_probe_queue import pop_operator_probe_action as pop
+
+    assert pop({}, queue_path=tmp_path / "missing.json") is None
+    assert pop({}, queue_path=_q(tmp_path, [])) is None
+
+
+def test_operator_probe_queue_blocked_does_not_pop(tmp_path):
+    import json
+
+    from src.autopilot_core.operator_probe_queue import pop_operator_probe_action as pop
+
+    p = _q(tmp_path, [{"type": "deep_eval", "tier": 1}])
+    assert pop({}, pending_multitier={"status": "pending"}, queue_path=p) is None
+    assert pop({"multitier_rollback_pending": True}, queue_path=p) is None
+    assert len(json.loads(p.read_text())) == 1
+
+
+def test_operator_probe_queue_fifo_sanitize_and_identity(tmp_path):
+    import json
+
+    from src.autopilot_core.operator_probe_queue import pop_operator_probe_action as pop
+
+    p = _q(
+        tmp_path,
+        [
+            {"type": "seed_batch", "tier": 1},
+            {"type": "deep_eval", "tier": True},
+            {"type": "deep_eval", "tier": 2, "routing_effort": "turbo"},
+            {"type": "deep_eval", "tier": 4, "split": "holdout", "routing_effort": " Quality ", "x": 1},
+            {"type": "deep_eval", "tier": 3, "routing_effort": "balanced", "description": "d"},
+            {"type": "deep_eval", "tier": 3, "routing_effort": "fast"},
+        ],
+    )
+    a, rat = pop({}, queue_path=p)
+    assert a == {"type": "deep_eval", "tier": 4, "split": "dev", "routing_effort": "quality"}
+    assert rat["operator_probe_queue"] is True
+    b, _ = pop({}, queue_path=p)
+    assert b == {"type": "deep_eval", "tier": 3, "routing_effort": "balanced", "description": "d"}
+    c, _ = pop({}, queue_path=p)
+    assert json.loads(p.read_text()) == []
+    assert pop({}, queue_path=p) is None
+    assert len({action_config_identity(x) for x in (a, b, c)}) == 3

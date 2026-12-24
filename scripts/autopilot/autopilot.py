@@ -9646,6 +9646,14 @@ def _select_preplanner_forced(
             "source_trial_id": multitier_context.get("source_trial_id"),
         }
     if selection.action is None:
+        from src.autopilot_core.operator_probe_queue import pop_operator_probe_action
+
+        popped = pop_operator_probe_action(
+            state, pending_multitier=state.get(MULTITIER_PENDING_STATE_KEY)
+        )
+        if popped is not None:
+            selection.action, selection.rationale = popped
+    if selection.action is None:
         (
             selection.action,
             selection.rationale,
