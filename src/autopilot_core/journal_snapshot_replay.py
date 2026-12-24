@@ -187,7 +187,8 @@ def archive_payload_from_current_snapshot(
     still return ``None`` so callers keep using full replay until a tail-fold
     consumer exists.
     """
-    return _current_archive_from_diagnostic(build_snapshot_replay_diagnostic(rows, ledger_events))
+    diagnostic = build_snapshot_replay_diagnostic(rows, ledger_events, _copy_latest_event=False)
+    return _current_archive_from_diagnostic(diagnostic)
 
 
 def _current_archive_from_diagnostic(
@@ -291,7 +292,10 @@ def _archive_payload_from_verified_snapshot(
     ]
     # B5-M1: one diagnostic (one prefix replay) serves both the current and the tail path.
     diagnostic = build_snapshot_replay_diagnostic(
-        rows_list, ledger_events_list, prefix_verification_cache=prefix_verification_cache
+        rows_list,
+        ledger_events_list,
+        prefix_verification_cache=prefix_verification_cache,
+        _copy_latest_event=False,
     )
     if diagnostic.bounded_replay_readiness == "current":
         return _current_archive_from_diagnostic(diagnostic)
@@ -449,9 +453,9 @@ def _load_representative_replay_clusters(
         clusters[(tier, fingerprint)] = {
             "tier": tier,
             "fingerprint": fingerprint,
-            "objs": copy.deepcopy(objs),
+            "objs": objs.copy(),
             "last_tid": last_tid,
-            "shaped": copy.deepcopy(shaped),
+            "shaped": shaped,
         }
     return clusters
 
@@ -522,7 +526,7 @@ def _fold_representative_tail_into_snapshot(
         return None
 
     prefix_entries = [
-        copy.deepcopy(entry)
+        entry
         for entry in snapshot_archive.get("all_entries") or []
         if not _entry_matches_representative_cluster(entry, changed_clusters)
     ]
@@ -565,7 +569,7 @@ def _entry_matches_representative_cluster(
 
 
 def _representative_entry_from_cluster(cluster: dict[str, Any]) -> dict[str, Any]:
-    representative = copy.deepcopy(cluster["shaped"])
+    representative = cluster["shaped"].copy()
     representative["objectives"] = list(median_objectives(cluster["objs"]))
     representative["config_fingerprint"] = str(cluster["fingerprint"])
     representative["n_reproductions"] = len(cluster["objs"])
@@ -692,28 +696,6 @@ def _merge_supersession_meta(
     }
 
 
-# Keys every snapshot rebuild / tail fold recomputes from the fold itself.
-_FOLD_OWNED_ARCHIVE_KEYS = frozenset({
-    "all_entries",
-    "t0_audit",
-    "frontiers_by_tier",
-    "hv_history_by_tier",
-    "frontier",
-    "hypervolume_history",
-})
-
-
-def _copy_archive_except(archive: dict[str, Any], skip: frozenset[str]) -> dict[str, Any]:
-    """Deep copy of ``archive`` with ``skip`` keys left as ``None`` placeholders.
-
-    The placeholders preserve key order; callers must overwrite every skipped key.
-    """
-    return {
-        key: (None if key in skip else copy.deepcopy(value))
-        for key, value in archive.items()
-    }
-
-
 def _rebuild_archive_from_entries(
     snapshot_archive: dict[str, Any],
     entries: list[dict[str, Any]],
@@ -722,7 +704,7 @@ def _rebuild_archive_from_entries(
     policy = str(snapshot_archive.get("objective_policy") or LEGACY_OBJECTIVE_POLICY)
     ref = _reference_point_for_archive_policy(policy)
     sorted_entries = sorted(
-        (copy.deepcopy(entry) for entry in entries),
+        (entry.copy() for entry in entries),
         key=lambda entry: int(entry.get("trial_id") or 0),
     )
     frontiers_by_tier: dict[int, list[dict[str, Any]]] = {}
@@ -738,21 +720,17 @@ def _rebuild_archive_from_entries(
         )
 
     canonical_tier = int(snapshot_archive.get("canonical_tier") or DEFAULT_FRONTIER_TIER)
-    # B5-11: deep-copy only the keys that survive; the fold-owned keys are replaced
-    # below (placeholders keep the snapshot's key order).
-    rebuilt = _copy_archive_except(snapshot_archive, _FOLD_OWNED_ARCHIVE_KEYS)
+    rebuilt = snapshot_archive.copy()
     rebuilt["all_entries"] = sorted_entries
-    rebuilt["t0_audit"] = copy.deepcopy(t0_audit)
+    rebuilt["t0_audit"] = t0_audit.copy()
     rebuilt["frontiers_by_tier"] = {
         str(tier): frontier for tier, frontier in sorted(frontiers_by_tier.items())
     }
     rebuilt["hv_history_by_tier"] = {
         str(tier): history for tier, history in sorted(hv_history_by_tier.items())
     }
-    rebuilt["frontier"] = copy.deepcopy(frontiers_by_tier.get(canonical_tier, []))
-    rebuilt["hypervolume_history"] = copy.deepcopy(
-        hv_history_by_tier.get(canonical_tier, [])
-    )
+    rebuilt["frontier"] = [entry.copy() for entry in frontiers_by_tier.get(canonical_tier, [])]
+    rebuilt["hypervolume_history"] = hv_history_by_tier.get(canonical_tier, []).copy()
     return rebuilt
 
 
@@ -762,27 +740,26 @@ def _fold_tail_archive_into_snapshot(
 ) -> dict[str, Any] | None:
     policy = str(snapshot_archive.get("objective_policy") or LEGACY_OBJECTIVE_POLICY)
     ref = _reference_point_for_archive_policy(policy)
-    tail_entries = copy.deepcopy(tail_archive.get("all_entries") or [])
-    if not all(isinstance(entry, dict) for entry in tail_entries):
-        return None
-    # B5-11: one deep copy per snapshot value. The fold-owned keys used to be copied
-    # twice (whole-archive deepcopy, then again per key below).
-    merged = _copy_archive_except(snapshot_archive, _FOLD_OWNED_ARCHIVE_KEYS)
+    merged = snapshot_archive.copy()
 
     frontiers_by_tier = {
-        str(tier): copy.deepcopy(frontier)
+        str(tier): frontier.copy()
         for tier, frontier in (snapshot_archive.get("frontiers_by_tier") or {}).items()
         if isinstance(frontier, list)
     }
     hv_history_by_tier = {
-        str(tier): copy.deepcopy(history)
+        str(tier): history.copy()
         for tier, history in (snapshot_archive.get("hv_history_by_tier") or {}).items()
         if isinstance(history, list)
     }
 
-    all_entries = copy.deepcopy(snapshot_archive.get("all_entries") or [])
-    all_entries.extend(tail_entries)
-    for entry in tail_entries:
+    # Cohort healing writes top-level fields on all_entries. Nested entry values
+    # and existing hypervolume points are read-only during replay.
+    all_entries = [entry.copy() for entry in snapshot_archive.get("all_entries") or []]
+    for tail_entry in tail_archive.get("all_entries") or []:
+        if not isinstance(tail_entry, dict):
+            return None
+        entry = tail_entry.copy()
         try:
             tier = int(entry.get("eval_tier", DEFAULT_FRONTIER_TIER))
             trial_id = int(entry.get("trial_id"))
@@ -790,6 +767,7 @@ def _fold_tail_archive_into_snapshot(
             return None
         if not isinstance(entry.get("objectives"), list):
             return None
+        all_entries.append(entry)
         fold_frontier_entry(frontiers_by_tier, hv_history_by_tier, str(tier), trial_id, entry, ref)
 
     canonical_key = str(merged.get("canonical_tier") or DEFAULT_FRONTIER_TIER)
@@ -799,13 +777,12 @@ def _fold_tail_archive_into_snapshot(
     merged["hv_history_by_tier"] = {
         key: hv_history_by_tier[key] for key in sorted(hv_history_by_tier, key=int)
     }
-    merged["frontier"] = copy.deepcopy(frontiers_by_tier.get(canonical_key, []))
-    merged["hypervolume_history"] = copy.deepcopy(
-        hv_history_by_tier.get(canonical_key, [])
-    )
+    merged["frontier"] = [entry.copy() for entry in frontiers_by_tier.get(canonical_key, [])]
+    merged["hypervolume_history"] = hv_history_by_tier.get(canonical_key, []).copy()
     merged["all_entries"] = all_entries
-    merged["t0_audit"] = copy.deepcopy(snapshot_archive.get("t0_audit") or [])
-    merged["t0_audit"].extend(copy.deepcopy(tail_archive.get("t0_audit") or []))
+    merged["t0_audit"] = (snapshot_archive.get("t0_audit") or []) + (
+        tail_archive.get("t0_audit") or []
+    )
     merged["journal_max_trial_id"] = _max_trial_id(
         merged.get("journal_max_trial_id"),
         tail_archive.get("journal_max_trial_id"),
@@ -820,38 +797,6 @@ def _fold_tail_archive_into_snapshot(
         tail_archive.get("supersessions") or {},
     )
     return merged
-
-
-def _journal_trial_stats(
-    rows: list[dict[str, Any]], through_trial_id: int,
-) -> tuple[int, int | None, int | None]:
-    tail_trial_count = 0
-    tail_max_trial_id: int | None = None
-    journal_max_trial_id: int | None = None
-    for row in rows:
-        trial_id = _trial_id_from_row(row)
-        if trial_id is None:
-            continue
-        if journal_max_trial_id is None or trial_id > journal_max_trial_id:
-            journal_max_trial_id = trial_id
-        if trial_id > through_trial_id:
-            tail_trial_count += 1
-            if tail_max_trial_id is None or trial_id > tail_max_trial_id:
-                tail_max_trial_id = trial_id
-    return tail_trial_count, tail_max_trial_id, journal_max_trial_id
-
-
-def _rows_for_prefix_replay(
-    rows: list[dict[str, Any]], through_trial_id: int,
-) -> list[dict[str, Any]]:
-    prefix_rows: list[dict[str, Any]] = []
-    for row in rows:
-        trial_id = _trial_id_from_row(row)
-        if trial_id is None:
-            prefix_rows.append(row)
-        elif trial_id <= through_trial_id:
-            prefix_rows.append(row)
-    return prefix_rows
 
 
 def snapshot_fold_scope(snapshot_archive: dict[str, Any]) -> dict[str, Any]:
@@ -928,14 +873,13 @@ def verify_snapshot_chain(ledger_events: Iterable[dict[str, Any]]) -> dict[str, 
 def _prefix_verification_key(
     recorded_hash: str,
     scope: dict[str, Any],
-    prefix_trial_rows: list[dict[str, Any]],
+    prefix_trial_ids: list[int],
     prefix_ledger_events: list[dict[str, Any]],
 ) -> tuple[Any, ...]:
     """Identity of one prefix comparison. Sound only for an append-only journal held in
     one process (ExperimentJournal appends entries after their last field write and
     corrects through new supersession events): the prefix can then change only by gaining
     rows or ledger events. A snapshot event enters the digest by its recorded hash."""
-    tids = [_trial_id_from_row(row) for row in prefix_trial_rows]
     digest = hashlib.sha256()
     for event in prefix_ledger_events:
         if event.get("type") == JOURNAL_SNAPSHOT_EVENT_TYPE:
@@ -946,9 +890,9 @@ def _prefix_verification_key(
     return (
         recorded_hash,
         tuple(sorted(scope.items())),
-        len(tids),
-        min(tids, default=None),
-        max(tids, default=None),
+        len(prefix_trial_ids),
+        min(prefix_trial_ids, default=None),
+        max(prefix_trial_ids, default=None),
         digest.hexdigest(),
     )
 
@@ -958,6 +902,7 @@ def build_snapshot_replay_diagnostic(
     ledger_events: Iterable[dict[str, Any]],
     *,
     prefix_verification_cache: dict[Any, str] | None = None,
+    _copy_latest_event: bool = True,
 ) -> JournalSnapshotReplayDiagnostic:
     """Check whether the latest snapshot can act as a bounded replay prefix.
 
@@ -978,8 +923,9 @@ def build_snapshot_replay_diagnostic(
     if not snapshot_indices:
         return JournalSnapshotReplayDiagnostic(status="no_events")
 
-    latest_snapshot_index, latest_event_raw = snapshot_indices[-1]
-    latest_event = copy.deepcopy(latest_event_raw)
+    latest_snapshot_index, latest_event = snapshot_indices[-1]
+    if _copy_latest_event:
+        latest_event = copy.deepcopy(latest_event)
     try:
         through_trial_id = int(latest_event["through_trial_id"])
     except (KeyError, TypeError, ValueError):
@@ -999,8 +945,22 @@ def build_snapshot_replay_diagnostic(
             warnings=["latest snapshot event has no usable snapshot payload"],
         )
 
-    rows_list = list(rows)
-    tail_count, tail_max, journal_max = _journal_trial_stats(rows_list, through_trial_id)
+    prefix_trial_rows = []
+    prefix_trial_ids = []
+    tail_count = 0
+    journal_max = None
+    for row in rows:
+        trial_id = _trial_id_from_row(row)
+        if trial_id is None:
+            continue
+        if journal_max is None or trial_id > journal_max:
+            journal_max = trial_id
+        if trial_id <= through_trial_id:
+            prefix_trial_rows.append(row)
+            prefix_trial_ids.append(trial_id)
+        else:
+            tail_count += 1
+    tail_max = journal_max if tail_count else None
     warnings: list[str] = []
     if journal_max is not None and through_trial_id > journal_max:
         warnings.append(
@@ -1043,15 +1003,10 @@ def build_snapshot_replay_diagnostic(
         # prefix (those are real prefix drift). A post-snapshot event that only
         # touches tail trials belongs to the tail fold; counting it here reported
         # false prefix drift for every tail supersession (W3).
-        prefix_trial_rows = [
-            row
-            for row in _rows_for_prefix_replay(rows_list, through_trial_id)
-            if _trial_id_from_row(row) is not None
-        ]
         prefix_ledger_events = all_ledger_events[:latest_snapshot_index] + post_snapshot_prefix_events
         scope = snapshot_fold_scope(snapshot_archive)
         key = (
-            _prefix_verification_key(recorded_hash, scope, prefix_trial_rows, prefix_ledger_events)
+            _prefix_verification_key(recorded_hash, scope, prefix_trial_ids, prefix_ledger_events)
             if prefix_verification_cache is not None
             else None
         )
