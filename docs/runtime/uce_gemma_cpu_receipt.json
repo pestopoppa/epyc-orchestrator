@@ -1,0 +1,107 @@
+{
+ "active": {
+  "distinct_concepts_active": 1348,
+  "doc_rate": 1.0,
+  "mean_active_per_doc": 10.01,
+  "skill_doc_rate": 1.0
+ },
+ "box": "MEM-UCE-GEMMA-CPU-CONTRACT-AND-INDEX-1",
+ "checks": {
+  "active_rate_nonzero": true,
+  "beats_lexical_nmi": false,
+  "beats_lexical_recall": false,
+  "latency": true,
+  "near_dense_recall": false,
+  "persistence": true,
+  "rss": true,
+  "zero_vram": true
+ },
+ "contract": {
+  "dim": 768,
+  "l2_norm": 1.0,
+  "ok": true,
+  "violations": [],
+  "warnings": [
+   "registry pooling 'cls' drifts from served 'mean'"
+  ]
+ },
+ "corpus": {
+  "episodic_split_a": 100,
+  "episodic_split_b": 100,
+  "read_only": "mode=ro&immutable=1",
+  "skills": 48
+ },
+ "cpu": {
+  "HIP_VISIBLE_DEVICES": "-1",
+  "vram_mib": 0
+ },
+ "failed": [
+  "beats_lexical_recall",
+  "beats_lexical_nmi",
+  "near_dense_recall"
+ ],
+ "head": {
+  "activation": "sigmoid",
+  "dtype": "F32",
+  "file": "encoder.safetensors",
+  "load_s": 0.13,
+  "tensors": {
+   "bias": [
+    62311
+   ],
+   "weight": [
+    62311,
+    768
+   ]
+  },
+  "threshold": 0.92278,
+  "top_k": 128
+ },
+ "latency_ms": {
+  "cold": 6.963280960917473,
+  "warm_calls": 40,
+  "warm_p95": 6.140356056857853
+ },
+ "persistence": {
+  "concepts_a": 119,
+  "concepts_b": 131,
+  "matched": 119,
+  "mean_matched_cos": 0.8161570429801941,
+  "persistence": 1.0,
+  "same_index_shared": 42
+ },
+ "prompt_drift_cosine": {
+  "mean": 0.9156528949737549,
+  "min": 0.8994169235229492,
+  "n": 10
+ },
+ "rss_mib": {
+  "after": 386.9,
+  "before_load": 112.7,
+  "peak": 505.1
+ },
+ "sibling_cosine": {
+  "co_active": 0.09687737981590816,
+  "n_groups": 99,
+  "random_baseline": 0.014518653327944497
+ },
+ "skillbank_comparison": {
+  "active_doc_rate": 1.0,
+  "dense": {
+   "nmi": 0.38544587016514065,
+   "recall_at_k": 0.3888888888888889
+  },
+  "k": 3,
+  "n": 48,
+  "n_labels": 6,
+  "sparse_concept": {
+   "nmi": 0.21123702939158934,
+   "recall_at_k": 0.2638888888888889
+  },
+  "tfidf_lexical": {
+   "nmi": 0.3435019542633367,
+   "recall_at_k": 0.375
+  }
+ },
+ "verdict": "DROP"
+}
