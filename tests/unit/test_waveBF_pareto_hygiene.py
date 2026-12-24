@@ -50,15 +50,16 @@ def test_hygiene_demotes_observational_and_prior_cohort():
         _row(31, 0.95),                           # prior cohort (rotation 1 < 2)
         _row(45, 0.5),                            # active
         _row(50, 0.6, action="numeric_trial"),    # active, dominates 45
-        _row(52, 0.8, tier=3, action="deep_eval"),  # standalone deep_eval -> no T3 frontier
+        _row(52, 0.8, tier=1, action="deep_eval"),  # rotating-tier deep_eval -> observational
     ]
     arch = _reconstruct(
         rows, objective_policy=LEGACY_OBJECTIVE_POLICY, apply_frontier_hygiene=True,
         rotation_period=20, anti_mem_since=0.0,
     )
     assert [e["trial_id"] for e in arch["frontiers_by_tier"]["1"]] == [50]
-    assert arch["frontiers_by_tier"]["3"] == []
-    assert arch["hv_history_by_tier"]["3"] == []
+    assert arch["frontiers_by_tier"]["1"] and 52 not in {
+        e["trial_id"] for e in arch["frontiers_by_tier"]["1"]
+    }
     assert {t for t, _ in arch["hv_history_by_tier"]["1"]} == {45, 50}
     assert len(arch["all_entries"]) == 5
     status = {e["trial_id"]: e["pareto_status"] for e in arch["all_entries"]}

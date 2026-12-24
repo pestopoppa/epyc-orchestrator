@@ -98,12 +98,37 @@ def entry_action_type(entry: Any) -> str:
     return ""
 
 
-def is_observational_entry(entry: Any) -> bool:
-    """Passive/non-replayable actions never enter or dominate the frontier."""
-    return entry_action_type(entry) in NON_FRONTIER_ACTIONS
-
-
 ROTATING_EVAL_TIERS: frozenset[int] = frozenset({1})
+# deep_eval is a replayable fixed-pool measurement on T2/T3/T4 (frontier-eligible there).
+FIXED_POOL_DEEP_EVAL_ACTIONS: frozenset[str] = frozenset({"deep_eval"})
+
+
+def is_fixed_pool_tier(tier: Any) -> bool:
+    """Known non-rotating tier >= 2 (T2/T3/T4). Unknown/0/1 -> False."""
+    if tier is None:
+        return False
+    try:
+        return int(tier) >= 2 and int(tier) not in ROTATING_EVAL_TIERS
+    except (TypeError, ValueError):
+        return False
+
+
+def is_observational_entry(entry: Any) -> bool:
+    """Passive/non-replayable actions never enter or dominate the frontier.
+
+    ``deep_eval`` on fixed-pool tiers (T2/T3/T4) is a comparable measurement, so it is
+    frontier-eligible there; on rotating/unknown tiers it stays observational (Wave Q.1).
+    Always re-derived from action+tier, never from a stored ``pareto_status``.
+    """
+    action = entry_action_type(entry)
+    if action not in NON_FRONTIER_ACTIONS:
+        return False
+    tier = _get(entry, "eval_tier")
+    if tier is None:
+        tier = _get(entry, "tier")
+    if action in FIXED_POOL_DEEP_EVAL_ACTIONS and is_fixed_pool_tier(tier):
+        return False
+    return True
 
 
 def is_rotating_tier(tier: Any) -> bool:

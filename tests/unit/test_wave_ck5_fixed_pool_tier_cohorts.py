@@ -67,7 +67,7 @@ def test_t2_anti_mem_split_and_observational(tmp_path):
     a = _archive(tmp_path, [
         _entry(1, 2, 86, 3.0, am=False),
         _entry(2, 2, 86, 2.0, am=True),
-        _entry(3, 3, 86, 9.0, snap={"type": "deep_eval"}),
+        _entry(3, 1, 86, 9.0, snap={"type": "deep_eval"}),
     ])
     prune_stale_frontier_entries(a, current_rotation=88)
     assert {e.trial_id for e in a.frontier(tier=2)} == {2}
