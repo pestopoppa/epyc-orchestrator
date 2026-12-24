@@ -277,11 +277,11 @@ def ports_for_roles(roles: list[str] | None, *, live_only: bool = False) -> list
     if not roles:
         return None
     try:
-        from scripts.server.stack_numa import NUMA_CONFIG
+        from scripts.server.stack_numa import resolve_role_numa
 
         ports: list[int] = []
         for role in roles:
-            cfg = NUMA_CONFIG.get(role)
+            cfg = resolve_role_numa(role)["wiring"]
             if not cfg:
                 continue
             for inst in cfg.get("instances", []):

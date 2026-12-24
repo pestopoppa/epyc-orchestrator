@@ -722,7 +722,7 @@ def main() -> int:
         return 2
 
     sys.path.insert(0, str(ORCH))
-    from scripts.server.stack_numa import NUMA_CONFIG
+    from scripts.server.stack_numa import NUMA_CONFIG, resolve_role_numa
 
     roles = args.roles or list(NUMA_CONFIG.keys())
     entries: list[dict] = []
@@ -730,7 +730,7 @@ def main() -> int:
     memory_required_entries = 0
     memory_mismatches = 0
     for role in roles:
-        cfg = NUMA_CONFIG.get(role)
+        cfg = resolve_role_numa(role)["wiring"]
         if not cfg:
             continue
         for idx, inst in enumerate(cfg["instances"]):

@@ -105,7 +105,7 @@ def resolve(port: int, n: int) -> dict:
     env = build_launch_env(ROLE, {})
     stack._apply_runtime_requirements_env(env, binary_override=binary, ld_paths=ld_paths,
                                           preserve=stack._role_env_overrides(ROLE))
-    evict = stack.pre_evict_gib_for_role(stack.NUMA_CONFIG.get(ROLE))
+    evict = stack.pre_evict_gib_for_role(stack_numa.resolve_role_numa(ROLE)["wiring"])
     slot_dir = str(PRIVATE_DIR / "kv_slots")
     return {"role": ROLE, "instance": INSTANCE, "registry_argv": argv,
             "argv": retarget(argv, port, slot_dir), "numa_prefix": prefix, "env": env,

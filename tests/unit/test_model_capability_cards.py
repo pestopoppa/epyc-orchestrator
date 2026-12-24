@@ -127,3 +127,33 @@ def test_fallback_when_role_has_no_card():
     out = resolve_role_numa("no_such_role")
     assert out == {"wiring": None, "capability": None}
     assert resolve_role_numa("eval_batch_frontdoor")["wiring"] is NUMA_CONFIG["eval_batch_frontdoor"]
+
+
+# KVU-24: per-role NUMA_CONFIG readers were migrated onto resolve_role_numa().
+# Remaining files are documented exclusions: they need the WHOLE map (topology
+# fingerprints, port enumeration, cross-role validation) or are hot launch paths
+# whose tests monkeypatch the module-level NUMA_CONFIG name.
+_NUMA_CONFIG_WHOLE_MAP_ALLOWLIST = {
+    "affinity_preflight.py", "autokernel_enrollment.py", "contention_matrix.py",
+    "dynamic_stack_evidence_packet.py", "gpu_shadow_lane_preflight.py",
+    "gpu_shadow_lane_stage0.py", "launch_affinity.py", "orchestrator_stack.py",
+    "placement_feasibility.py", "preflight_gate.py", "realized_fleet.py",
+    "stack_manifest.py",
+}
+
+
+def test_no_unmigrated_per_role_numa_config_readers_in_scripts_server():
+    import re
+    from pathlib import Path
+
+    server = Path(__file__).resolve().parents[2] / "scripts" / "server"
+    per_role = re.compile(r"\bNUMA_CONFIG\s*\.get\(\s*(?:role|primary)\b|\bNUMA_CONFIG\[\s*(?:role|primary)\b")
+    offenders = []
+    for path in server.glob("**/*.py"):
+        if path.name == "stack_numa.py" or path.name in _NUMA_CONFIG_WHOLE_MAP_ALLOWLIST:
+            continue
+        if "NUMA_CONFIG" in re.sub(r"#.*|\"\"\"[\s\S]*?\"\"\"", "", path.read_text()):
+            offenders.append(path.name)
+    assert not offenders, f"unmigrated NUMA_CONFIG readers: {offenders}"
+    for name in ("stack_prewarm.py", "preflight_gate.py"):
+        assert not per_role.search((server / name).read_text()), name

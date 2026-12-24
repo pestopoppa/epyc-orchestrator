@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from scripts.server.stack_numa import (
     CPUNODEBIND_FOR_POLICY,
-    NUMA_CONFIG,
+    resolve_role_numa,
     numactl_args_for_policy,
 )
 
@@ -125,7 +125,7 @@ def collect_targets(
 def _numa_args_for_roles(roles: set[str]) -> tuple[str, ...]:
     """Cool-node roles warm with their own binding; everything else interleave=all."""
     for role in sorted(roles):
-        policy = NUMA_CONFIG.get(role, {}).get("numactl_policy")
+        policy = (resolve_role_numa(role)["wiring"] or {}).get("numactl_policy")
         if policy in CPUNODEBIND_FOR_POLICY:
             return tuple(numactl_args_for_policy(policy))
     return ("--interleave=all",)
