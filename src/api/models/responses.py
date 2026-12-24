@@ -310,6 +310,12 @@ class ChatResponse(BaseModel):
     pandora_voi_decision: dict[str, Any] | None = Field(
         default=None, description="Pandora VoI routing gate decision when enabled"
     )
+    p_architect_consult: float | None = Field(
+        default=None, description="DM-LoRA p(architect_consult) at routing time (None = no gate probs)"
+    )
+    dm_probs: dict[str, float] | None = Field(
+        default=None, description="Calibrated DM-LoRA tier probabilities (thinking_tier_probs_cal)"
+    )
     verify_monitor_interventions: int | None = Field(
         default=None, description="Count of deterministic VerifyMonitor interventions during execution"
     )
@@ -437,6 +443,24 @@ def wave_ai_telemetry(routing: Any, graph_state: Any = None) -> dict[str, Any]:
     metadata = getattr(routing, "routing_metadata", None)
     if isinstance(metadata, dict) and metadata.get("pandora_voi_decision") is not None:
         telemetry["pandora_voi_decision"] = metadata["pandora_voi_decision"]
+    if isinstance(metadata, dict):
+        gate = metadata.get("decision_model_gate")
+        cats = [c for c in reversed((gate or {}).get("catalogues") or []) if isinstance(c, dict)]
+        for key in ("route_tier_probs_cal", "probabilities"):
+            for cat in cats:
+                probs = cat.get(key)
+                if isinstance(probs, dict) and isinstance(probs.get("architect_consult"), (int, float)):
+                    telemetry["p_architect_consult"] = float(probs["architect_consult"])
+                    break
+            if "p_architect_consult" in telemetry:
+                break
+        for cat in cats:
+            probs = cat.get("thinking_tier_probs_cal")
+            if isinstance(probs, dict) and probs:
+                telemetry["dm_probs"] = {
+                    str(k): float(v) for k, v in probs.items() if isinstance(v, (int, float))
+                }
+                break
     for key in ("verify_monitor_interventions", "corvus_tokens_saved_est"):
         value = getattr(graph_state, key, None)
         if value is not None:

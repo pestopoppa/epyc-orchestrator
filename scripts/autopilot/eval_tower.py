@@ -1784,6 +1784,18 @@ def _routing_strategy_details(resp: Mapping[str, Any]) -> dict[str, Any]:
                 details[key] = max(0, int(value))
             except (TypeError, ValueError, OverflowError):
                 pass
+    p_arch = resp.get("p_architect_consult", meta.get("p_architect_consult"))
+    if isinstance(p_arch, (int, float)) and not isinstance(p_arch, bool):
+        details["p_architect_consult"] = float(p_arch)
+    dm_probs = resp.get("dm_probs", meta.get("dm_probs"))
+    if isinstance(dm_probs, Mapping):
+        clean = {
+            str(k)[:64]: float(v)
+            for k, v in list(dm_probs.items())[:16]
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if clean:
+            details["dm_probs"] = clean
     decision = resp.get("pandora_voi_decision")
     if decision is None:
         decision = meta.get("pandora_voi_decision")
@@ -1831,6 +1843,8 @@ def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
             "pandora_voi_decision",
             "verify_monitor_interventions",
             "corvus_tokens_saved_est",
+            "p_architect_consult",
+            "dm_probs",
         )
         telemetry = _routing_strategy_details(r.details)
         for key in telemetry_keys:
