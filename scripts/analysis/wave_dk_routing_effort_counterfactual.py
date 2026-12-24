@@ -40,6 +40,28 @@ def is_architect(role: str) -> bool:
     return role.startswith("architect")
 
 
+TAUS = [0.15, 0.20, 0.25, 0.30, 0.35, 0.38, 0.40, 0.42, 0.45, 0.50, 0.55, 0.65, 0.80]
+P_ARCH_KEYS = ("p_architect_consult", "p_architect", "p_arch", "dm_p_architect", "architect_prob")
+PROB_DICT_KEYS = ("dm_probs", "dm_prob", "route_probs", "routing_probs")
+
+
+def extract_p_arch(r: dict, field: str | None = None) -> float | None:
+    """Architect-consult probability from a record (top level or details); None if absent."""
+    for src in (r, r.get("details") or {}):
+        if field and isinstance(src.get(field), (int, float)):
+            return float(src[field])
+        for k in P_ARCH_KEYS:
+            if isinstance(src.get(k), (int, float)):
+                return float(src[k])
+        for k in PROB_DICT_KEYS:
+            d = src.get(k)
+            if isinstance(d, dict):
+                v = [float(x) for n, x in d.items() if str(n).startswith("architect") and isinstance(x, (int, float))]
+                if v:
+                    return sum(v)
+    return None
+
+
 def _norm_record(r: dict) -> dict | None:
     qid = r.get("question_id") or r.get("qid")
     if not qid:
@@ -54,7 +76,8 @@ def _norm_record(r: dict) -> dict | None:
     return {"question_id": str(qid), "suite": r.get("suite") or r.get("tier") or "unknown",
             "passed": bool(passed) and not err, "error": err, "elapsed_s": el,
             "role": canon_role(r.get("route") or r.get("role")),
-            "tokens": float(r.get("tokens_generated") or 0)}
+            "tokens": float(r.get("tokens_generated") or 0),
+            "p_arch": extract_p_arch(r)}
 
 
 def _load_trial(journal: Path, tid: int) -> tuple[list[dict], dict]:
@@ -231,6 +254,81 @@ def analyze(specs: dict[str, str], journal: Path = DEFAULT_JOURNAL) -> tuple[dic
     return res, labels
 
 
+def tau_sweep(hi: dict[str, dict], lo: dict[str, dict], taus: list[float] | None = None,
+              hi_wall: float | None = None, lo_wall: float | None = None) -> dict:
+    """Counterfactual: p_arch >= tau -> hi (quality) arm record, else lo (balanced/fast) arm record."""
+    ids = sorted(set(hi) & set(lo))
+    score = {}
+    for i in ids:
+        v = hi[i].get("p_arch")
+        score[i] = v if v is not None else lo[i].get("p_arch")
+    scored = [i for i in ids if score[i] is not None]
+    out: dict[str, Any] = {"n_paired": len(ids), "n_scored": len(scored), "rows": [], "best": None}
+    if not scored:
+        return out
+    # concurrency factor = sum(latencies)/actual wall, pooled over both arms
+    walls = (hi_wall or 0) + (lo_wall or 0)
+    full_sum = sum(r["elapsed_s"] for r in hi.values()) + sum(r["elapsed_s"] for r in lo.values())
+    conc = full_sum / walls if walls else 1.0
+    n = len(scored)
+
+    def arm(recs: list[dict]) -> dict:
+        solved = sum(r["passed"] for r in recs)
+        t = sum(r["elapsed_s"] for r in recs)
+        wall = t / conc
+        arch = [r for r in recs if is_architect(r["role"])]
+        return {"solved": solved, "q_score": solved / n, "sum_s": t, "est_wall_s": wall,
+                "arch_calls": len(arch), "arch_time_s": sum(r["elapsed_s"] for r in arch),
+                "task_rate_qph": n / wall * 3600 if wall else 0.0,
+                "goodput_qph": solved / wall * 3600 if wall else 0.0}
+    ref_h, ref_l = arm([hi[i] for i in scored]), arm([lo[i] for i in scored])
+    out.update(concurrency=conc, quality=ref_h, low=ref_l)
+    for tau in (taus or TAUS):
+        m = arm([hi[i] if score[i] >= tau else lo[i] for i in scored])
+        m.update(tau=tau, n_hi=sum(score[i] >= tau for i in scored),
+                 d_solved_vs_quality=m["solved"] - ref_h["solved"], d_solved_vs_low=m["solved"] - ref_l["solved"],
+                 d_wall_vs_quality=m["est_wall_s"] - ref_h["est_wall_s"], d_wall_vs_low=m["est_wall_s"] - ref_l["est_wall_s"],
+                 d_goodput_vs_quality=m["goodput_qph"] - ref_h["goodput_qph"],
+                 d_goodput_vs_low=m["goodput_qph"] - ref_l["goodput_qph"])
+        out["rows"].append(m)
+    out["best"] = max(out["rows"], key=lambda m: (m["goodput_qph"], m["solved"], -m["tau"]))["tau"]
+    return out
+
+
+def transitions(hi: dict[str, dict], lo: dict[str, dict]) -> dict:
+    """Exact route-transition counterfactuals (hi-arm role -> lo-arm role), grouped dynamically by suite."""
+    agg: dict[str, dict] = {}
+    for i in set(hi) & set(lo):
+        h, w = hi[i], lo[i]
+        k = f"{h['role']}->{w['role']}"
+        for key in (k, f"{k}|{h['suite']}"):
+            a = agg.setdefault(key, {"n": 0, "gains": 0, "losses": 0, "lat_saved_s": 0.0})
+            a["n"] += 1
+            a["gains"] += int(w["passed"] and not h["passed"])
+            a["losses"] += int(h["passed"] and not w["passed"])
+            a["lat_saved_s"] += h["elapsed_s"] - w["elapsed_s"]
+    return agg
+
+
+def sweep_markdown(name: str, sw: dict, trans: dict, by_group: bool = False) -> str:
+    if not sw["n_scored"]:
+        L = [f"### {name}: no per-question p_arch in records (n_paired={sw['n_paired']}); route transitions:",
+             "| transition | n | gains(lo) | losses(lo) | latency saved s |", "|---|---|---|---|---|"]
+        for k, a in sorted(trans.items(), key=lambda kv: -kv[1]["n"]):
+            if by_group or "|" not in k:
+                L.append(f"| {k} | {a['n']} | {a['gains']} | {a['losses']} | {a['lat_saved_s']:.0f} |")
+        return "\n".join(L)
+    L = [f"### {name}: n={sw['n_scored']} conc={sw['concurrency']:.2f} best tau={sw['best']}",
+         "| tau | n_hi | solved | q | arch calls | arch s | wall_s | q/h | goodput | dSolved vs Q/low | dGoodput vs Q/low |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for m in sw["rows"]:
+        L.append(f"| {m['tau']:.2f} | {m['n_hi']} | {m['solved']} | {m['q_score']:.3f} | {m['arch_calls']} | "
+                 f"{m['arch_time_s']:.0f} | {m['est_wall_s']:.0f} | {m['task_rate_qph']:.1f} | {m['goodput_qph']:.1f} | "
+                 f"{m['d_solved_vs_quality']:+d}/{m['d_solved_vs_low']:+d} | "
+                 f"{m['d_goodput_vs_quality']:+.1f}/{m['d_goodput_vs_low']:+.1f} |")
+    return "\n".join(L)
+
+
 def to_markdown(res: dict) -> str:
     L = ["| tier | n | solved | acc | non-err acc | reliab | wall_s | q/h | goodput | tok/s |",
          "|---|---|---|---|---|---|---|---|---|---|"]
@@ -263,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument(f"--{t.replace('_', '-')}")
     ap.add_argument("--journal", type=Path, default=DEFAULT_JOURNAL)
     ap.add_argument("--emit-dm-v3-labels", type=Path)
+    ap.add_argument("--tau-sweep", action="store_true", help="p_arch threshold sweep: quality vs balanced/fast")
     ap.add_argument("--out-json", type=Path)
     a = ap.parse_args(argv)
     specs = {t: getattr(a, t) for t in TIER_FLAGS if getattr(a, t)}
@@ -270,6 +369,19 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("at least one tier source required")
     res, labels = analyze(specs, a.journal)
     print(to_markdown(res))
+    if a.tau_sweep:
+        if "quality" not in specs:
+            ap.error("--tau-sweep needs --quality")
+        hi_r, hi_m = load_source(specs["quality"], a.journal)
+        for lo_t in ("balanced", "fast"):
+            if lo_t not in specs:
+                continue
+            lo_r, lo_m = load_source(specs[lo_t], a.journal)
+            hi_d, lo_d = _by_id(hi_r), _by_id(lo_r)
+            sw = tau_sweep(hi_d, lo_d, None, hi_m.get("eval_wall_s"), lo_m.get("eval_wall_s"))
+            tr = transitions(hi_d, lo_d)
+            print("\n" + sweep_markdown(f"quality vs {lo_t}", sw, tr, by_group=True))
+            res.setdefault("tau_sweep", {})[lo_t] = {"sweep": sw, "transitions": tr}
     if a.out_json:
         a.out_json.write_text(json.dumps(res, indent=2, default=str))
     if a.emit_dm_v3_labels:

@@ -71,3 +71,42 @@ def test_cli_outputs(tmp_path, capsys):
     assert "| quality |" in capsys.readouterr().out
     assert json.loads(out.read_text())["n_overlap"] == 1
     assert json.loads(lab.read_text().splitlines()[0])["min_cost_role"] == "frontdoor"
+
+
+def _mk(q, ok, role, s, p=None):
+    return {"question_id": q, "suite": "sx", "passed": ok, "error": False, "elapsed_s": s, "role": role,
+            "tokens": 0, "p_arch": p}
+
+
+def test_extract_p_arch():
+    assert dk.extract_p_arch({"p_architect_consult": 0.4}) == 0.4
+    d = {"details": {"dm_probs": {"architect_general": 0.2, "architect_critic": 0.1, "x": 9}}}
+    assert abs(dk.extract_p_arch(d) - 0.3) < 1e-9
+    assert dk.extract_p_arch({"custom": 0.7}, field="custom") == 0.7
+    assert dk.extract_p_arch({"correct": True}) is None
+
+
+def test_tau_sweep_synthetic():
+    hi = {"a": _mk("a", True, "architect_general", 100, 0.9), "b": _mk("b", True, "architect_general", 100, 0.2),
+          "c": _mk("c", False, "architect_general", 100, 0.5)}
+    lo = {"a": _mk("a", True, "frontdoor", 10, 0.9), "b": _mk("b", False, "frontdoor", 10, 0.2),
+          "c": _mk("c", True, "frontdoor", 10, 0.5)}
+    sw = dk.tau_sweep(hi, lo, [0.1, 0.3, 0.6, 0.95], hi_wall=150, lo_wall=15)
+    assert abs(sw["concurrency"] - 2.0) < 1e-9
+    r = {m["tau"]: m for m in sw["rows"]}
+    assert r[0.1]["solved"] == 2 and r[0.1]["arch_calls"] == 3 and r[0.1]["n_hi"] == 3
+    assert r[0.3]["solved"] == 1 and r[0.3]["arch_calls"] == 2 and r[0.3]["sum_s"] == 210
+    assert r[0.6]["solved"] == 2 and r[0.6]["n_hi"] == 1
+    assert r[0.95]["solved"] == 2 and r[0.95]["arch_calls"] == 0
+    assert r[0.3]["est_wall_s"] == 105 and r[0.3]["d_solved_vs_quality"] == -1
+    assert sw["best"] == 0.95
+
+
+def test_tau_sweep_no_scores_and_transitions():
+    hi = {"a": _mk("a", True, "architect_general", 100), "b": _mk("b", False, "architect_general", 50)}
+    lo = {"a": _mk("a", False, "coder_escalation", 10), "b": _mk("b", True, "coder_escalation", 5)}
+    sw = dk.tau_sweep(hi, lo)
+    assert sw["n_scored"] == 0 and sw["best"] is None
+    t = dk.transitions(hi, lo)["architect_general->coder_escalation"]
+    assert (t["n"], t["gains"], t["losses"], t["lat_saved_s"]) == (2, 1, 1, 135)
+    assert "no per-question p_arch" in dk.sweep_markdown("x", sw, dk.transitions(hi, lo))
