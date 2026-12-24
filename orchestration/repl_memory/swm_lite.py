@@ -113,3 +113,21 @@ def run_skill_hook(code: str, hook: str, *args: Any, enabled: Optional[bool] = N
         raise
     except Exception as exc:  # noqa: BLE001
         raise SandboxError(f"hook {hook} failed: {exc}") from exc
+
+
+def make_memap_verifier(code: str, enabled: Optional[bool] = None):
+    """Wrap a skill's ``pre`` hook as a MemAP verify-stage callable.
+
+    Returns None when the flag is off (caller keeps its default behaviour).
+    Sandbox errors fail closed (candidate rejected, never executed).
+    """
+    if not (executable_skills_enabled() if enabled is None else enabled):
+        return None
+
+    def _verify(action: str, ctx: Any) -> bool:
+        try:
+            return bool(run_skill_hook(code, "pre", {"action": action, "context": ctx}, enabled=True))
+        except SandboxError:
+            return False
+
+    return _verify

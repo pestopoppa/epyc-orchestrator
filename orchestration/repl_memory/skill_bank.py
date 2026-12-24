@@ -1364,6 +1364,25 @@ class SkillBank:
             logger.debug("SkillBank closed")
 
 
+def skill_to_memap_record(skill: Skill, enabled: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    """Default-OFF adapter: expose a skill as a MemAP-lite record (action/return/label).
+
+    Returns None unless ``ORCHESTRATOR_MEMAP_SELECTOR`` is on (or ``enabled``).
+    The skill id is the stable action identity; provenance is preserved.
+    """
+    from .memap_selector import memap_enabled
+
+    if not (memap_enabled() if enabled is None else enabled):
+        return None
+    mr = skill.mean_reward
+    return {
+        "action": f"skill:{skill.id}",
+        "ret": float(skill.effectiveness_score if mr is None else mr),
+        "admissible": skill.source_outcome != "failure" and not skill.deprecated,
+        "source": ",".join(skill.source_trajectory_ids) or skill.id,
+    }
+
+
 def replay_icsl_prune_ab(
     records: Iterable[Dict[str, Any]],
     *,

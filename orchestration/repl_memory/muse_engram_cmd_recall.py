@@ -131,8 +131,12 @@ def _arm_catalogue(trace: Trace, case: TraceCase) -> List[str]:
     return seen[:MAX_HINTS]
 
 
-def evaluate(trace: Trace, skillbank: Optional[Callable[[str], Sequence[str]]] = None) -> Dict[str, Dict[str, float]]:
-    """Per-arm hit-rate per case kind; false-positive = hint when expected is None."""
+def evaluate(trace: Trace, skillbank: Optional[Callable[[str], Sequence[str]]] = None,
+             memap: Optional[Callable[[Trace, TraceCase], Sequence[str]]] = None) -> Dict[str, Dict[str, float]]:
+    """Per-arm hit-rate per case kind; false-positive = hint when expected is None.
+
+    ``memap`` (optional, default None) adds a fifth ``memap_lite`` arm.
+    """
     sb = skillbank or (lambda q: [])
     arms: Dict[str, Callable[[Trace, TraceCase], List[str]]] = {
         "empty": _arm_empty,
@@ -140,8 +144,12 @@ def evaluate(trace: Trace, skillbank: Optional[Callable[[str], Sequence[str]]] =
         "skillbank": lambda t, c: list(sb(c.query))[:MAX_HINTS],
         "catalogue": _arm_catalogue,
     }
+    names = ARMS
+    if memap is not None:
+        arms["memap_lite"] = lambda t, c: list(memap(t, c))[:MAX_HINTS]
+        names = ARMS + ("memap_lite",)
     result: Dict[str, Dict[str, float]] = {}
-    for name in ARMS:
+    for name in names:
         tally: Dict[str, List[int]] = {}
         for c in trace.cases:
             out = arms[name](trace, c)
