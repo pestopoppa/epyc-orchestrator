@@ -230,6 +230,7 @@ from src.autopilot_core.action_identity import (
     row_config_identity,
     served_content_files,
 )
+from src.routing.effort_controller import VALID_ROUTING_EFFORTS
 from src.autopilot_core.learning_exclusions import (
     FRONTIER_ADMISSION_KEY,
     FRONTIER_ADMISSION_REPRESENTATIVE,
@@ -1259,6 +1260,18 @@ def _build_planner_strategy_hints(
     return "\n".join(_planner_strategy_entry_line(entry) for entry in rows[:max_rows])
 
 
+def _stamp_deep_eval_routing_effort(action: dict[str, Any]) -> dict[str, Any]:
+    if action.get("type") != "deep_eval" or "routing_effort" in action:
+        return action
+    override = os.environ.get("AUTOPILOT_DEEP_EVAL_ROUTING_EFFORT", "").strip().lower()
+    if override in VALID_ROUTING_EFFORTS:
+        return {**action, "routing_effort": override}
+    env_eff = os.environ.get("ORCHESTRATOR_ROUTING_EFFORT", "quality").strip().lower()
+    if env_eff in VALID_ROUTING_EFFORTS and env_eff != "quality":
+        return {**action, "routing_effort": env_eff}
+    return action
+
+
 def _build_higher_tier_planner_pressure(
     archive: ParetoArchive | None,
     gate: SafetyGate | None,
@@ -1295,6 +1308,10 @@ def _build_higher_tier_planner_pressure(
                 "- T3 hard-workflow probes should favor technical tool-use, REPL, and multi-turn agentic hypotheses when W8 is not requesting promotion evidence.",
                 "- When W8 replay evidence is not asking for a specific promotion eval, prefer deep_eval tier 3 if T3 coverage/frontier is thin.",
             ]
+        )
+        lines.append(
+            '- Use optional "routing_effort": "fast"|"balanced"|"quality"|"max" on '
+            'deep_eval to trace speed-vs-quality frontier points without restarting :8000.'
         )
         if 4 in tiers:
             lines.append('- Use deep_eval tier 4 with "split": "dev" for Tier-4 probes.')
@@ -8716,7 +8733,7 @@ def _is_clean_trial_representative(
     served: Any,
 ) -> bool:
     """Re-review B1: only an action that names its served-config delta may join a
-    reproduction cluster; measurement actions (seed_batch, deep_eval, ...) stay raw points."""
+    reproduction cluster. Measurements without a served-config identity stay raw points."""
     return (
         _clean_trial_representatives_enabled()
         and not learning_excluded_by
@@ -12077,6 +12094,7 @@ def _run_loop_inner(
         # ── 3. Act ───────────────────────────────────────────────
         if action.get("type") == "deep_eval" and action.get("tier") in (4, "4"):
             action = {**action, "split": "dev"}
+        action = _stamp_deep_eval_routing_effort(action)
         # B2: Check failure blacklist before dispatch
         pre_dispatch_skip: SkipOutcome | None = critic_fallback_skip or critic_repeat_skip
         if rejected := rejection_guard.rejection_reason(state, action):

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from config_applicator import apply_params
 from controller_io import (  # noqa: F401
+    _ACTION_SCHEMAS,
     _unwrap_planner_scalar_params,
     suppressed_numeric_surfaces,
     validate_single_variable,
@@ -44,6 +45,10 @@ from src.autopilot_core.tier_specs import (
     objectives_from,
     seq_task_rate_qph_from,
 )
+from src.routing.effort_controller import VALID_ROUTING_EFFORTS
+
+# Keep planner JSON and dispatch validation aligned with the deep-eval handler.
+_ACTION_SCHEMAS["deep_eval"]["allowed"].add("routing_effort")
 
 ORCH_ROOT = Path(__file__).resolve().parents[2]
 
@@ -3089,7 +3094,36 @@ def _flush_eval_kv_slots() -> None:
         log.debug("Idle slot flush before deep_eval failed: %s", exc)
 
 
+def _post_routing_effort(
+    server_url: str, effort: str | None, timeout_s: float = 10.0
+) -> tuple[bool, str]:
+    import httpx
+
+    from src.api.routes.config import local_config_headers
+
+    try:
+        response = httpx.post(
+            f"{server_url.rstrip('/')}/config",
+            json={"routing_effort": effort},
+            headers=local_config_headers(),
+            timeout=timeout_s,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        return False, str(exc)
+    return True, ""
+
+
 def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
+    raw_effort = action.get("routing_effort")
+    effort = None
+    if raw_effort is not None:
+        effort = str(raw_effort).strip().lower()
+        if effort not in VALID_ROUTING_EFFORTS:
+            return (
+                SkipOutcome("invalid", f"invalid routing_effort: {raw_effort!r}", "deep_eval"),
+                "seeder",
+            )
     tier = action.get("tier", 2)
     multitier_marker = ctx.state.pop("_multitier_candidate_validation", None)
     replay_marker = (
@@ -3200,7 +3234,23 @@ def _action_deep_eval(action: dict[str, Any], ctx: _ActionContext):
         and (not os.environ.get("PYTEST_CURRENT_TEST") or "AUTOPILOT_FLUSH_KV_BEFORE_TRIAL" in os.environ)
     ):
         _flush_eval_kv_slots()
-    eval_result = ctx.tower.evaluate(**eval_kwargs)
+    if effort is not None:
+        server_url = ctx.tower.url
+        applied, err = _post_routing_effort(server_url, effort)
+        if not applied:
+            return (
+                SkipOutcome("infra", f"failed to apply routing_effort={effort}: {err}", "deep_eval"),
+                "seeder",
+            )
+    try:
+        eval_result = ctx.tower.evaluate(**eval_kwargs)
+    finally:
+        if effort is not None:
+            restored, err = _post_routing_effort(server_url, None)
+            if not restored:
+                log.error("Failed to reset routing_effort to the server default: %s", err)
+    if effort is not None and isinstance(getattr(eval_result, "details", None), dict):
+        eval_result.details["routing_effort"] = effort
     if replay_detail is not None:
         eval_result.details.setdefault("seq_promotion_candidate_replay", replay_detail)
     if isinstance(multitier_marker, dict):

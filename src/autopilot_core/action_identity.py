@@ -11,6 +11,8 @@ import hashlib
 import json
 from typing import Any
 
+from src.routing.effort_controller import VALID_ROUTING_EFFORTS
+
 # Free-text / per-trial narrative keys that describe an action but do not
 # determine the deployed config. Anything that changes behavior must stay out
 # of this set.
@@ -83,7 +85,7 @@ def config_fingerprint_from_row(row: dict[str, Any]) -> str:
 # reproduction evidence vacuous. A row identifies what was served only through:
 #
 # * an explicit config delta on the action — a structural experiment's ``flags`` or a
-#   numeric trial's resolved ``params``; or
+#   numeric trial's resolved ``params`` or a deep eval's explicit ``routing_effort``; or
 # * for prompt / code / GEPA mutations (operator decision 2026-09-16), the sha256 of the
 #   mutated file content that was actually SERVED, recorded on the row at eval time as
 #   ``eval_details.served_content = {"files": {path: sha256}}`` — never copied from a
@@ -136,6 +138,12 @@ def action_config_identity(
             return None
         payload = json.dumps({"served_files": sorted(files.items())}, sort_keys=True)
         base = "content:" + hashlib.sha1(payload.encode()).hexdigest()[:16]
+    elif (
+        action_type == "deep_eval"
+        and isinstance(action.get("routing_effort"), str)
+        and action["routing_effort"].strip().lower() in VALID_ROUTING_EFFORTS
+    ):
+        base = config_fingerprint(action)
     else:
         field = CONFIG_IDENTIFYING_ACTION_FIELDS.get(action_type)
         if field is None:

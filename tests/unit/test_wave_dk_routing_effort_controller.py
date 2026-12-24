@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,6 +14,7 @@ from src.api.dependencies import dep_features
 from src.api.models.requests import ChatRequest
 from src.api.routes.chat_pipeline import routing_decision as rd
 from src.api.routes.config import router
+from src.autopilot_core.action_identity import action_config_identity, config_fingerprint
 from src.features import Features
 from src.routing import effort_controller as ec
 from src.typed_decisions import transition_gates as tg
@@ -194,3 +197,95 @@ def test_delegation_gate_wiring():
 
     src = inspect.getsource(chat)
     assert "_arch_deleg_ok" in src and "forced_mode is None" in src
+
+
+def test_deep_eval_routing_effort_identities():
+    action = {"type": "deep_eval", "tier": 3}
+    assert action_config_identity(action) is None
+    assert action_config_identity({**action, "routing_effort": "turbo"}) is None
+    identities = set()
+    for effort in ec.VALID_ROUTING_EFFORTS:
+        variant = {**action, "routing_effort": effort}
+        base = config_fingerprint(variant)
+        assert action_config_identity(variant) == base
+        assert action_config_identity(variant, "infra") == f"{base}@infra"
+        identities.add(base)
+    assert len(identities) == 4
+    assert config_fingerprint(action) not in identities
+
+
+@pytest.mark.parametrize("eval_raises", [False, True])
+def test_deep_eval_posts_and_resets_routing_effort(monkeypatch, eval_raises):
+    import actions
+    from controller_io import autopilot_action_schema
+
+    events = []
+    result = SimpleNamespace(details={})
+
+    def post(url, *, json, headers, timeout):
+        assert url == "http://localhost:8000/config"
+        assert headers["X-Orchestrator-Token"] == "test-token"
+        assert timeout == 10.0
+        events.append(json["routing_effort"])
+        return httpx.Response(200, request=httpx.Request("POST", url))
+
+    def evaluate(**kwargs):
+        events.append(("evaluate", kwargs))
+        if eval_raises:
+            raise RuntimeError("eval failed")
+        return result
+
+    monkeypatch.setenv("ORCHESTRATOR_CONFIG_TOKEN", "test-token")
+    monkeypatch.setattr(httpx, "post", post)
+    ctx = SimpleNamespace(
+        state={}, tower=SimpleNamespace(url="http://localhost:8000/", evaluate=evaluate)
+    )
+    action = {"type": "deep_eval", "tier": 3, "routing_effort": "balanced"}
+    assert actions.validate_single_variable(action) is None
+    deep_eval = next(
+        branch
+        for branch in autopilot_action_schema()["oneOf"]
+        if branch["properties"]["type"]["const"] == "deep_eval"
+    )
+    assert "routing_effort" in deep_eval["properties"]
+    if eval_raises:
+        with pytest.raises(RuntimeError, match="eval failed"):
+            actions._action_deep_eval(action, ctx)
+    else:
+        assert actions._action_deep_eval(action, ctx) == (result, "seeder")
+        assert result.details == {"routing_effort": "balanced"}
+    assert events == ["balanced", ("evaluate", {"tier": 3}), None]
+
+
+def test_deep_eval_invalid_routing_effort():
+    import actions
+
+    action = {"type": "deep_eval", "tier": 3, "routing_effort": "turbo"}
+    assert actions._action_deep_eval(action, None) == (
+        actions.SkipOutcome("invalid", "invalid routing_effort: 'turbo'", "deep_eval"),
+        "seeder",
+    )
+
+
+@pytest.mark.parametrize(
+    "override,env_eff,expected",
+    [
+        (" Quality ", "fast", "quality"),
+        (" MAX ", "fast", "max"),
+        ("", " Balanced ", "balanced"),
+        ("turbo", "fast", "fast"),
+        ("", "quality", None),
+        ("", "turbo", None),
+    ],
+)
+def test_stamp_deep_eval_routing_effort(monkeypatch, override, env_eff, expected):
+    from autopilot import _stamp_deep_eval_routing_effort
+
+    monkeypatch.setenv("AUTOPILOT_DEEP_EVAL_ROUTING_EFFORT", override)
+    monkeypatch.setenv("ORCHESTRATOR_ROUTING_EFFORT", env_eff)
+    action = {"type": "deep_eval", "tier": 3}
+    stamped = _stamp_deep_eval_routing_effort(action)
+    assert stamped == (action if expected is None else {**action, "routing_effort": expected})
+    assert "routing_effort" not in action
+    explicit = {**action, "routing_effort": "balanced"}
+    assert _stamp_deep_eval_routing_effort(explicit) is explicit
