@@ -1273,7 +1273,7 @@ def _execute_direct_with_budget(
 
                         if not _arch_ok(getattr(request, "routing_effort", None)):
                             gate_telemetry["dm_post_specialist"]["skipped_reason"] = (
-                                "fast_no_architect"
+                                "ultra_fast_no_architect"
                             )
                         elif busy < effective_cap:
                             _ps_tel = gate_telemetry["dm_post_specialist"]

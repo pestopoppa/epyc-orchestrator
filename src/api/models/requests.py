@@ -113,7 +113,7 @@ class ScoutsSpec(BaseModel):
 class ChatRequest(BaseModel):
     """Request model for chat endpoint."""
 
-    routing_effort: Literal["fast", "balanced", "quality", "max"] | None = Field(
+    routing_effort: Literal["ultra_fast", "fast", "balanced", "quality", "max"] | None = Field(
         default=None, description="Optional routing speed/quality effort controller override"
     )
 

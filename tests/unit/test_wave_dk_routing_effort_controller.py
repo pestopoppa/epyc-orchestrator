@@ -44,7 +44,7 @@ def test_precedence_and_invalid(monkeypatch):
 
 
 def test_profiles():
-    f, b, q, m = (ec.resolve_effort_profile(x) for x in ec.VALID_ROUTING_EFFORTS)
+    _u, f, b, q, m = (ec.resolve_effort_profile(x) for x in ec.VALID_ROUTING_EFFORTS)
     assert not f.allow_architect_pre_route and not f.allow_architect_delegation
     assert b.architect_pre_route_min_prob == 0.55 and not b.allow_architect_delegation
     assert (q.post_frontdoor_threshold_delta, q.ds41f_effort_scale) == (0.0, 1.0)
@@ -210,7 +210,7 @@ def test_deep_eval_routing_effort_identities():
         assert action_config_identity(variant) == base
         assert action_config_identity(variant, "infra") == f"{base}@infra"
         identities.add(base)
-    assert len(identities) == 4
+    assert len(identities) == len(ec.VALID_ROUTING_EFFORTS) == 5
     assert config_fingerprint(action) not in identities
 
 

@@ -1310,7 +1310,7 @@ def _build_higher_tier_planner_pressure(
             ]
         )
         lines.append(
-            '- Use optional "routing_effort": "fast"|"balanced"|"quality"|"max" on '
+            '- Use optional "routing_effort": "ultra_fast"|"fast"|"balanced"|"quality"|"max" on '
             'deep_eval to trace speed-vs-quality frontier points without restarting :8000.'
         )
         if 4 in tiers:

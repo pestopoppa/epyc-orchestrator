@@ -1,4 +1,4 @@
-"""Unified routing effort controller (fast | balanced | quality | max).
+"""Unified routing effort controller (ultra_fast | fast | balanced | quality | max).
 
 ``quality`` is the default and is an exact no-op versus pre-controller behavior.
 """
@@ -9,7 +9,7 @@ import os
 import threading
 from dataclasses import dataclass
 
-VALID_ROUTING_EFFORTS = ("fast", "balanced", "quality", "max")
+VALID_ROUTING_EFFORTS = ("ultra_fast", "fast", "balanced", "quality", "max")
 
 
 @dataclass(frozen=True)
@@ -22,18 +22,20 @@ class EffortProfile:
     post_frontdoor_arch_threshold_delta: float
     post_specialist_threshold_delta: float
     ds41f_effort_scale: float
+    allow_architect_fallback: bool = True
 
 
 _PROFILES = {
-    "fast": EffortProfile("fast", False, 0.85, False, 0.28, 0.0, 0.20, 0.50),
+    "ultra_fast": EffortProfile("ultra_fast", False, 0.85, False, 0.28, 0.0, 0.20, 0.50, False),
+    "fast": EffortProfile("fast", False, 0.85, False, 0.28, 0.0, 0.20, 0.50, True),
     "balanced": EffortProfile("balanced", True, 0.55, False, 0.16, 0.0, 0.10, 0.75),
     "quality": EffortProfile("quality", True, 0.0, True, 0.0, 0.0, 0.0, 1.0),
     "max": EffortProfile("max", True, 0.0, True, -0.07, -0.14, -0.08, 1.25),
 }
 
 def architect_escalation_allowed(routing_effort: str | None) -> bool:
-    """False under strict ``fast``: no architect calls at any gate."""
-    return resolve_effort_profile(routing_effort).allow_architect_pre_route
+    """Post-frontdoor/post-specialist fallback gate: False only under ``ultra_fast``."""
+    return resolve_effort_profile(routing_effort).allow_architect_fallback
 
 
 _LOCK = threading.Lock()
