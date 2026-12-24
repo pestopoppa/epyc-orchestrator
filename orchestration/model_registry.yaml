@@ -183,7 +183,9 @@ runtime_defaults:
       cpus: 0-47
       server_url: http://127.0.0.1:8090
       use_server: true
-      pooling: cls
+      # EG2 (embeddinggemma-2-BF16.gguf) serves :8090 with --pooling mean; matches
+      # launch_manifest.yaml embedding.pool_recipe.pooling. Was stale 'cls'.
+      pooling: mean
     retrieval:
       semantic_k: 20
       min_similarity: 0.3
