@@ -1109,7 +1109,7 @@ async def _handle_chat(
     routing = await _route_request_async(request, state, route_fn=_route_request)
 
     # Stage 2: Input formalization
-    _preprocess(request, state, routing)
+    await asyncio.to_thread(_preprocess, request, state, routing)
 
     # HS-TD-1: Pre-dispatch typed risk/intent classification (non-gating, default off).
     predispatch_telemetry: dict[str, Any] | None = None
@@ -1268,7 +1268,9 @@ async def _handle_chat(
             )
 
         # Stage 5: Architect plan review gate
-        plan_review_result = _plan_review_gate(request, routing, primitives, state)
+        plan_review_result = await asyncio.to_thread(
+            _plan_review_gate, request, routing, primitives, state
+        )
         if _plan_review_should_abort(plan_review_result):
             assert plan_review_result is not None
             answer = _plan_review_abort_message(plan_review_result)

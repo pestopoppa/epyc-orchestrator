@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from scripts.autopilot.state_lock import (
     OPERATOR_PAUSE_OWNER,
@@ -613,10 +617,20 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
     return refs
 
 
-def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
-    for path in _baseline_paths(
+def _lfm25_receipt_paths() -> list[Path]:
+    return _baseline_paths(
         "ORCHESTRATOR_LFM25_SOLO_REFS_PATH", "lfm25_solo_t1_t4_baseline_*.json"
-    ):
+    )
+
+
+def _qwen4_receipt_paths() -> list[Path]:
+    return _baseline_paths(
+        "ORCHESTRATOR_SOLO_MODEL_REFS_PATH", "qwen4_solo_t1_t4_baseline_*.json"
+    )
+
+
+def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
+    for path in _lfm25_receipt_paths():
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -667,9 +681,7 @@ def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
 
 def _load_solo_model_refs() -> dict[str, Any] | None:
     """Find the newest readable solo receipt with at least one measured tier."""
-    for path in _baseline_paths(
-        "ORCHESTRATOR_SOLO_MODEL_REFS_PATH", "qwen4_solo_t1_t4_baseline_*.json"
-    ):
+    for path in _qwen4_receipt_paths():
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -703,7 +715,166 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
     return None
 
 
-async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: str = "current") -> JSONResponse:
+_PARETO_PAYLOAD_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
+_PARETO_PAYLOAD_CACHE_LOCK = threading.Lock()
+_PARETO_PAYLOAD_CACHE_MAX = 8
+_PARETO_DISK_CACHE_DEFAULT = Path("/mnt/raid0/llm/tmp/pareto_response_cache")
+
+
+def _pareto_disk_cache_dir() -> Path | None:
+    raw = os.environ.get("ORCHESTRATOR_PARETO_DISK_CACHE_DIR")
+    if raw is not None:
+        raw = raw.strip()
+        return None if raw.lower() in {"", "0", "off", "none"} else Path(raw)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return _PARETO_DISK_CACHE_DEFAULT if _PARETO_DISK_CACHE_DEFAULT.parent.is_dir() else None
+
+
+def _pareto_disk_cache_path(key: tuple) -> Path | None:
+    cache_dir = _pareto_disk_cache_dir()
+    if cache_dir is None:
+        return None
+    # Key disk entries on file stats + scope + module mtime (process-independent across workers).
+    try:
+        mod_sig = _pareto_file_signature(Path(__file__))
+    except OSError:
+        mod_sig = None
+    stable = (key[0], key[1], key[2], key[3], key[4], key[9], mod_sig)
+    digest = hashlib.sha256(json.dumps(stable, default=str).encode()).hexdigest()[:24]
+    return cache_dir / f"pareto_{digest}.json"
+
+
+def _read_pareto_disk_cache(key: tuple) -> bytes | None:
+    path = _pareto_disk_cache_path(key)
+    if path is None or not path.is_file():
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _write_pareto_disk_cache(key: tuple, payload: bytes) -> None:
+    path = _pareto_disk_cache_path(key)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False
+        ) as fh:
+            fh.write(payload)
+            tmp = fh.name
+        os.replace(tmp, path)
+        files = sorted(
+            path.parent.glob("pareto_*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True
+        )
+        for stale in files[_PARETO_PAYLOAD_CACHE_MAX:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def clear_pareto_response_cache() -> None:
+    with _PARETO_PAYLOAD_CACHE_LOCK:
+        _PARETO_PAYLOAD_CACHE.clear()
+
+
+def _pareto_file_signature(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return str(path), stat.st_size, stat.st_mtime_ns
+
+
+def _pareto_cache_key(dash_mod: Any, max_dominated: int, scope_norm: str) -> tuple | None:
+    shards = getattr(dash_mod, "_autopilot_journal_shards", None)
+    base_path = getattr(dash_mod, "_AUTOPILOT_JOURNAL_PATH", None)
+    if shards is None and base_path is None:
+        return None
+    try:
+        journal_paths = shards() if shards is not None else (base_path,)
+        journal_sig = tuple(_pareto_file_signature(path) for path in journal_paths)
+        if not journal_sig:
+            return None
+        state_sig = _pareto_file_signature(dash_mod._AUTOPILOT_STATE_PATH)
+        receipt_sig = tuple(
+            _pareto_file_signature(path)
+            for path in (
+                *_t4_baseline_paths(),
+                *_qwen4_receipt_paths(),
+                *_lfm25_receipt_paths(),
+            )
+        )
+        era_path = getattr(dash_mod, "instrument_eras_path", None)
+        era_sig = (
+            _pareto_file_signature(era_path())
+            if era_path is not None and scope_norm in {"all", "all_eras", "history"}
+            else None
+        )
+    except OSError:
+        return None
+    return (
+        journal_sig,
+        state_sig,
+        receipt_sig,
+        max_dominated,
+        scope_norm,
+        id(dash_mod._read_autopilot_journal_rows),
+        id(dash_mod._pareto_from_journal),
+        id(dash_mod._baseline_promotion_summary),
+        id(dash_mod._objective_policy_comparison_summary),
+        era_sig,
+    )
+
+
+async def build_pareto_response(
+    dash_mod: Any, max_dominated: int = 600, scope: str = "current"
+) -> Response:
+    """Serve the serialized Pareto payload while its inputs are unchanged."""
+    scope_norm = str(scope).strip().lower()
+    key = await asyncio.to_thread(_pareto_cache_key, dash_mod, max_dominated, scope_norm)
+    if key is not None:
+        with _PARETO_PAYLOAD_CACHE_LOCK:
+            cached = _PARETO_PAYLOAD_CACHE.get(key)
+            if cached is not None:
+                _PARETO_PAYLOAD_CACHE.move_to_end(key)
+        if cached is not None:
+            return Response(content=cached, media_type="application/json")
+        disk_cached = await asyncio.to_thread(_read_pareto_disk_cache, key)
+        if disk_cached is not None:
+            with _PARETO_PAYLOAD_CACHE_LOCK:
+                _PARETO_PAYLOAD_CACHE[key] = disk_cached
+                _PARETO_PAYLOAD_CACHE.move_to_end(key)
+                if len(_PARETO_PAYLOAD_CACHE) > _PARETO_PAYLOAD_CACHE_MAX:
+                    _PARETO_PAYLOAD_CACHE.popitem(last=False)
+            return Response(content=disk_cached, media_type="application/json")
+
+    response = await _build_uncached_pareto_response(dash_mod, max_dominated, scope_norm)
+    # A replay can overlap a journal append or a state rewrite.
+    if key is not None and key == await asyncio.to_thread(
+        _pareto_cache_key, dash_mod, max_dominated, scope_norm
+    ):
+        with _PARETO_PAYLOAD_CACHE_LOCK:
+            _PARETO_PAYLOAD_CACHE[key] = response.body
+            _PARETO_PAYLOAD_CACHE.move_to_end(key)
+            if len(_PARETO_PAYLOAD_CACHE) > _PARETO_PAYLOAD_CACHE_MAX:
+                _PARETO_PAYLOAD_CACHE.popitem(last=False)
+        await asyncio.to_thread(_write_pareto_disk_cache, key, response.body)
+    return response
+
+
+def _read_pareto_state(path: Path) -> tuple[dict[str, Any], str | None]:
+    if path.exists():
+        try:
+            return json.loads(path.read_text()), None
+        except Exception as exc:
+            return {}, f"failed to parse autopilot_state.json: {exc}"
+    return {}, None
+
+
+async def _build_uncached_pareto_response(
+    dash_mod: Any, max_dominated: int, scope_norm: str
+) -> JSONResponse:
     """Return the autopilot's Pareto archive for visualization.
 
     Prefer reconstructing all trusted progress from the append-only journal. This
@@ -733,26 +904,12 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
     _AUTOPILOT_STATE_PATH = dash_mod._AUTOPILOT_STATE_PATH
     _PARETO_SPEED_DEINFLATE_ERA_ID = dash_mod._PARETO_SPEED_DEINFLATE_ERA_ID
     _active_pareto_objective_policy = dash_mod._active_pareto_objective_policy
-    _attach_decision_question_mix = dash_mod._attach_decision_question_mix
-    _attach_task_rate_telemetry = dash_mod._attach_task_rate_telemetry
     _autopilot_era_regions = dash_mod._autopilot_era_regions
-    _autopilot_state_generation = dash_mod._autopilot_state_generation
     _baseline_promotion_summary = dash_mod._baseline_promotion_summary
-    _decision_question_mix_from_row = dash_mod._decision_question_mix_from_row
-    _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
-    _label_pareto_entries_with_eras = dash_mod._label_pareto_entries_with_eras
     _objective_policy_comparison_summary = dash_mod._objective_policy_comparison_summary
     _pareto_from_journal = dash_mod._pareto_from_journal
     _read_autopilot_journal_rows = dash_mod._read_autopilot_journal_rows
-    _shape_pareto_entry = dash_mod._shape_pareto_entry
-    _stamp = dash_mod._stamp
-    data: dict[str, Any] = {}
-    state_error: str | None = None
-    if _AUTOPILOT_STATE_PATH.exists():
-        try:
-            data = json.loads(_AUTOPILOT_STATE_PATH.read_text())
-        except Exception as exc:
-            state_error = f"failed to parse autopilot_state.json: {exc}"
+    data, state_error = await asyncio.to_thread(_read_pareto_state, _AUTOPILOT_STATE_PATH)
 
     state_trial_counter = None
     try:
@@ -800,21 +957,17 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
     # B5-01: the read and the replays run off the event loop (this router shares the API
     # app with chat; a full replay is seconds of CPU).
     journal_rows = await asyncio.to_thread(_read_autopilot_journal_rows)
-    journal_row_count = len(journal_rows or [])
-    state_archive_present = isinstance(data.get("pareto_archive"), dict) and bool(
-        data.get("pareto_archive")
-    )
-    baseline_promotions = _baseline_promotion_summary(
+    baseline_promotions = await asyncio.to_thread(
+        _baseline_promotion_summary,
         journal_rows,
         current_run_only=True,
     )
-    scope_norm = str(scope).strip().lower()
     all_eras = scope_norm in {"all", "all_eras", "history"}
     unfiltered = scope_norm in {"unfiltered", "current_unfiltered"}
     era_regions: list[dict[str, Any]] = []
     era_registry_error: str | None = None
     if all_eras:
-        era_regions, era_registry_error = _autopilot_era_regions()
+        era_regions, era_registry_error = await asyncio.to_thread(_autopilot_era_regions)
         # E2 is the only rescaled boundary (see _PARETO_SPEED_DEINFLATE_ERA_ID).
         # Registry unreadable → fail open WITHOUT deinflation and surface the
         # error; the state's pareto_epoch_ts is NOT a substitute (it advances on
@@ -894,6 +1047,73 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
                 "with their pareto_status"
             )
 
+    objective_policy_comparison = None
+    if journal_archive or data:
+        objective_policy_comparison = await asyncio.to_thread(
+            _objective_policy_comparison_summary,
+            journal_rows,
+            data,
+            active_objective_policy,
+        )
+
+    return await asyncio.to_thread(
+        _render_pareto_response,
+        dash_mod,
+        max_dominated=max_dominated,
+        data=data,
+        state_error=state_error,
+        state_trial_counter=state_trial_counter,
+        active_objective_policy=active_objective_policy,
+        objective_policy_warning=objective_policy_warning,
+        pareto_epoch_ts=pareto_epoch_ts,
+        pareto_exclude_before_ts=pareto_exclude_before_ts,
+        journal_rows=journal_rows,
+        journal_archive=journal_archive,
+        baseline_promotions=baseline_promotions,
+        objective_policy_comparison=objective_policy_comparison,
+        source=source,
+        source_reason=source_reason,
+        all_eras=all_eras,
+        unfiltered=unfiltered,
+        era_regions=era_regions,
+        era_registry_error=era_registry_error,
+    )
+
+
+def _render_pareto_response(
+    dash_mod: Any,
+    *,
+    max_dominated: int,
+    data: dict[str, Any],
+    state_error: str | None,
+    state_trial_counter: int | None,
+    active_objective_policy: str,
+    objective_policy_warning: str | None,
+    pareto_epoch_ts: float | None,
+    pareto_exclude_before_ts: float | None,
+    journal_rows: list[dict[str, Any]] | None,
+    journal_archive: dict[str, Any] | None,
+    baseline_promotions: dict[str, Any],
+    objective_policy_comparison: dict[str, Any] | None,
+    source: str,
+    source_reason: str,
+    all_eras: bool,
+    unfiltered: bool,
+    era_regions: list[dict[str, Any]],
+    era_registry_error: str | None,
+) -> JSONResponse:
+    _attach_decision_question_mix = dash_mod._attach_decision_question_mix
+    _attach_task_rate_telemetry = dash_mod._attach_task_rate_telemetry
+    _autopilot_state_generation = dash_mod._autopilot_state_generation
+    _decision_question_mix_from_row = dash_mod._decision_question_mix_from_row
+    _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
+    _label_pareto_entries_with_eras = dash_mod._label_pareto_entries_with_eras
+    _shape_pareto_entry = dash_mod._shape_pareto_entry
+    _stamp = dash_mod._stamp
+    journal_row_count = len(journal_rows or [])
+    state_archive_present = isinstance(data.get("pareto_archive"), dict) and bool(
+        data.get("pareto_archive")
+    )
     stale_state_warning = None
     if journal_archive:
         _j_max = journal_archive.get("journal_max_trial_id")
@@ -1072,12 +1292,6 @@ async def build_pareto_response(dash_mod: Any, max_dominated: int = 600, scope: 
         ),
         None,
     )
-    objective_policy_comparison = _objective_policy_comparison_summary(
-        journal_rows,
-        data,
-        active_objective_policy,
-    )
-
     # All-era view: stamp every shipped point with its era region, and report
     # per-region trial ranges so the client can shade era bands on the timeline.
     eras_payload: list[dict[str, Any]] | None = None
