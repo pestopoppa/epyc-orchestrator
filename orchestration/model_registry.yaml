@@ -2792,6 +2792,18 @@ champion_kernel_profiles:
             - '32'
             - --fit
             - 'off'
+            dm_lora_v3:
+              adapter: /mnt/raid0/llm/models/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf
+              profile_env: ORCHESTRATOR_DM_LORA_PROFILE=v3
+              temperatures:
+                fast_worker_gate: 1.84
+                route_tier: 3.1112
+                thinking_tier: 9.78
+                post_frontdoor: 4.3523
+                post_specialist: 5.4099
+              fast_worker_gate:
+                mode: enforce
+                tau: 0.80
             vram_gib: 5.06
             cold_ms: 52.2
             warm_ms: 30.8

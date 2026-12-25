@@ -1087,12 +1087,17 @@ aux_services:
     # 2026-12-15 Operator-approved Option A GPU move: co-located with :8070 + :8197 on MI210
     # HIP_VISIBLE_DEVICES=0 (PCI 0000:43:00.0, 5.06 GiB VRAM). Measured 52.2 ms cold /
     # 30.8 ms warm (cache_n=32), concurrent :8070 held 118.85 t/s.
+    # DM-LoRA v3 PINNED (Package 1.2): adapter below must survive every managed restart.
+    # Calibrated T: fast_worker_gate=1.84 route_tier=3.1112 thinking_tier=9.78
+    # post_frontdoor=4.3523 post_specialist=5.4099; fast_worker_gate=enforce@0.80
+    # (exported via ORCHESTRATOR_DM_LORA_PROFILE=v3, see typed_decisions.predispatch_classifier).
     optional: true
-    description: KnowLine-4B-Gen5.5 Q8_0 (MI210 HIP_VISIBLE_DEVICES=0, priority decider)
+    description: KnowLine-4B-Gen5.5 Q8_0 + DM-LoRA v3 (MI210 HIP_VISIBLE_DEVICES=0, priority decider)
     backend: gpu
     argv: ["llama-server",
            "--alias", "knowline-4b-gen5.5",
            "-m", "{models_dir}/mradermacher/KnowLine-4B-Gen5.5-GGUF/KnowLine-4B-Gen5.5.Q8_0.gguf",
+           "--lora", "{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf",
            "--host", "127.0.0.1",
            "--port", "8198",
            "--device", "ROCm0",
@@ -1114,7 +1119,7 @@ aux_services:
     verify_ggml_linkage: true
     health_path: /health
     health_timeout: 120
-    model_label: KnowLine-4B-Gen5.5 Q8_0 (MI210 ROCm0 -ngl 99, priority decider)
+    model_label: KnowLine-4B-Gen5.5 Q8_0 + DM-LoRA v3 (MI210 ROCm0 -ngl 99, priority decider)
     log: routing_decider_priority.log
 
   - name: embedder_gpu

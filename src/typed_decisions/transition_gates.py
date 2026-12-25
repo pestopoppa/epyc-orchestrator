@@ -9,7 +9,12 @@ import os
 import time
 from typing import Any
 
-from src.typed_decisions.predispatch_classifier import calibrate_probs_temperature
+from src.typed_decisions.predispatch_classifier import (
+    DM_LORA_V3_FAST_WORKER_GATE,
+    DM_LORA_V3_TEMPERATURES,
+    calibrate_probs_temperature,
+    dm_lora_v3_profile_active,
+)
 from src.typed_decisions.types import Question, QuestionKind
 
 POST_FRONTDOOR_QUESTIONS: tuple[Question, ...] = (
@@ -60,8 +65,8 @@ FAST_WORKER_GATE_QUESTIONS: tuple[Question, ...] = (
 _MODES = ("off", "shadow", "enforce")
 
 
-def _mode(name: str) -> str:
-    raw = os.environ.get(name, "off").strip().lower()
+def _mode(name: str, default: str = "off") -> str:
+    raw = os.environ.get(name, default).strip().lower()
     return raw if raw in _MODES else "off"
 
 
@@ -84,11 +89,13 @@ def post_specialist_gate_mode() -> str:
 
 
 def fast_worker_gate_mode() -> str:
-    return _mode("ORCHESTRATOR_DM_FAST_WORKER_GATE")
+    default = DM_LORA_V3_FAST_WORKER_GATE[0] if dm_lora_v3_profile_active() else "off"
+    return _mode("ORCHESTRATOR_DM_FAST_WORKER_GATE", default)
 
 
 def fast_worker_gate_threshold() -> float:
-    return _float_env("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", 0.85, 0.05, 0.99)
+    default = DM_LORA_V3_FAST_WORKER_GATE[1] if dm_lora_v3_profile_active() else 0.85
+    return _float_env("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", default, 0.05, 0.99)
 
 
 def fast_worker_gate_max_chars() -> int:
@@ -123,20 +130,28 @@ def dm_lora_temperature() -> float:
     return _float_env("ORCHESTRATOR_DM_LORA_TEMPERATURE", 2.12, 0.5, 10.0)
 
 
+def _v3_temp(edge: str) -> float:
+    if dm_lora_v3_profile_active():
+        return DM_LORA_V3_TEMPERATURES[edge]
+    return dm_lora_temperature()
+
+
 def post_frontdoor_temperature() -> float:
     return _float_env(
-        "ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0
+        "ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE", _v3_temp("post_frontdoor"), 0.25, 10.0
     )
 
 
 def post_specialist_temperature() -> float:
     return _float_env(
-        "ORCHESTRATOR_DM_POST_SPECIALIST_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0
+        "ORCHESTRATOR_DM_POST_SPECIALIST_TEMPERATURE", _v3_temp("post_specialist"), 0.25, 10.0
     )
 
 
 def fast_worker_gate_temperature() -> float:
-    return _float_env("ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE", dm_lora_temperature(), 0.25, 10.0)
+    return _float_env(
+        "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE", _v3_temp("fast_worker_gate"), 0.25, 10.0
+    )
 
 
 @dataclass

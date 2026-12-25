@@ -807,8 +807,49 @@ def _dm_lora_temperature() -> float:
     return min(10.0, max(0.5, t))
 
 
+# DM-LoRA v3 (:8198) validated calibration (T1932-T1934, 64cabac49).
+DM_LORA_V3_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf"
+DM_LORA_V3_TEMPERATURES: dict[str, float] = {
+    "fast_worker_gate": 1.84,
+    "route_tier": 3.1112,
+    "thinking_tier": 9.78,
+    "post_frontdoor": 4.3523,
+    "post_specialist": 5.4099,
+}
+DM_LORA_V3_FAST_WORKER_GATE = ("enforce", 0.80)
+_DM_LORA_V3_ENV_NAMES = {
+    "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",
+    "route_tier": "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",
+    "thinking_tier": "ORCHESTRATOR_DM_THINKING_TIER_TEMPERATURE",
+    "post_frontdoor": "ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE",
+    "post_specialist": "ORCHESTRATOR_DM_POST_SPECIALIST_TEMPERATURE",
+}
+
+
+def dm_lora_v3_profile_active() -> bool:
+    """True when ORCHESTRATOR_DM_LORA_PROFILE=v3 (opt-in managed-restart profile)."""
+    return os.environ.get("ORCHESTRATOR_DM_LORA_PROFILE", "").strip().lower() == "v3"
+
+
+def dm_lora_v3_env() -> dict[str, str]:
+    """Env block a managed restart exports to pin DM-LoRA v3 calibration."""
+    env = {
+        "ORCHESTRATOR_DM_LORA_ENABLED": "1",
+        "ORCHESTRATOR_DM_LORA_PROFILE": "v3",
+        "ORCHESTRATOR_DM_FAST_WORKER_GATE": DM_LORA_V3_FAST_WORKER_GATE[0],
+        "ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD": f"{DM_LORA_V3_FAST_WORKER_GATE[1]:.2f}",
+    }
+    for edge, name in _DM_LORA_V3_ENV_NAMES.items():
+        env[name] = str(DM_LORA_V3_TEMPERATURES[edge])
+    return env
+
+
 def _dm_lora_edge_temperature(name: str) -> float:
     fallback = _dm_lora_temperature()
+    if dm_lora_v3_profile_active() and name not in os.environ:
+        for edge, env_name in _DM_LORA_V3_ENV_NAMES.items():
+            if env_name == name:
+                return DM_LORA_V3_TEMPERATURES[edge]
     try:
         temperature = float(os.environ.get(name, fallback))
     except ValueError:

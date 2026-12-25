@@ -40,6 +40,8 @@ from pydantic import BaseModel, Field
 
 from src.api.dependencies import dep_app_state
 from src.api.state import AppState
+from src.features import features
+from src.typed_decisions.commit_first_judge import evaluate_commit_first
 from src.typed_decisions.coherence_judge import (
     CoherenceJudge,
     JudgeFailed,
@@ -93,6 +95,37 @@ def _judge_factory(state: AppState) -> CoherenceJudge:
     return CoherenceJudge(primitives_fn=lambda: getattr(state, "llm_primitives", None))
 
 
+def _commit_first_llm(state: AppState):
+    """Seam for tests; text-in/text-out stateless judge call on the shared primitives."""
+
+    def call(prompt: str) -> str:
+        primitives = getattr(state, "llm_primitives", None)
+        if primitives is None:
+            raise RuntimeError("llm_primitives unavailable for commit-first judge")
+        return primitives.llm_call(prompt, role="worker", skip_suffix=True, temperature=0.0)
+
+    return call
+
+
+def _run_commit_first(body: CoherenceJudgeBody, state: AppState) -> dict[str, Any]:
+    llm = _commit_first_llm(state)
+    receipt = evaluate_commit_first(
+        body.prompt,
+        body.candidate_output,
+        judge=llm,
+        show_candidate_and_ask=lambda: "",  # unused: flag is on
+    )
+    return {
+        "commit_first": True,
+        "verdict": receipt.verdict,
+        "passed": receipt.agreement,
+        "committed_answer": receipt.committed_answer,
+        "stage1_hash": receipt.stage1_hash,
+        "rubric_mode": receipt.rubric_mode,
+        "schema_version": receipt.schema_version,
+    }
+
+
 def _error(status: int, body: dict[str, Any], retry_after_s: int | None = None) -> JSONResponse:
     headers = {"Retry-After": str(int(retry_after_s))} if retry_after_s else None
     return JSONResponse(status_code=status, content={"error": body}, headers=headers)
@@ -107,6 +140,11 @@ async def coherence_judge(
     _require_local(http_request)
     if not _enabled():
         raise HTTPException(status_code=404, detail=f"coherence_judge disabled ({ENABLE_ENV}=0)")
+    if features().judge_commit_first:
+        try:
+            return await asyncio.to_thread(_run_commit_first, body, state)
+        except (ValueError, RuntimeError) as exc:
+            return _error(502, {"type": "commit_first_failed", "message": str(exc)})
     request = JudgeRequest(**body.model_dump())
     judge = _judge_factory(state)
     try:

@@ -145,3 +145,58 @@ def test_feature_defaults_and_runtime_spec_agree(monkeypatch):
     assert load_spec().flags["judge_commit_first"].follows_baseline
     baseline, _ = baseline_posture()
     assert baseline["judge_commit_first"] is False
+
+
+# --- live evaluator wiring (src/api/routes/typed_judge.py) ---
+
+
+def _route_call(monkeypatch, flag, llm):
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.api.routes import typed_judge
+
+    stub = SimpleNamespace(judge_commit_first=flag)
+    monkeypatch.setattr(typed_judge, "features", lambda: stub)
+    monkeypatch.setattr("src.typed_decisions.commit_first_judge.features", lambda: stub)
+    monkeypatch.setattr(typed_judge, "_commit_first_llm", lambda state: llm)
+    legacy = Mock()
+    monkeypatch.setattr(typed_judge, "_judge_factory", lambda state: legacy)
+    body = typed_judge.CoherenceJudgeBody(prompt="2+2?", base_output="b", candidate_output="4")
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    out = asyncio.run(typed_judge.coherence_judge(body, req, SimpleNamespace()))
+    return out, legacy
+
+
+def test_route_flag_off_uses_legacy_judge_only(monkeypatch):
+    llm = Mock()
+    legacy_verdict = Mock()
+    legacy_verdict.to_dict.return_value = {"verdict": "legacy"}
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.api.routes import typed_judge
+
+    stub = SimpleNamespace(judge_commit_first=False)
+    monkeypatch.setattr(typed_judge, "features", lambda: stub)
+    monkeypatch.setattr(typed_judge, "_commit_first_llm", lambda state: llm)
+    legacy = Mock()
+    legacy.judge.return_value = legacy_verdict
+    monkeypatch.setattr(typed_judge, "_judge_factory", lambda state: legacy)
+    body = typed_judge.CoherenceJudgeBody(prompt="p", base_output="b", candidate_output="c")
+    req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    out = asyncio.run(typed_judge.coherence_judge(body, req, SimpleNamespace()))
+    assert out == {"verdict": "legacy"}
+    legacy.judge.assert_called_once()
+    llm.assert_not_called()
+
+
+def test_route_flag_on_runs_two_stage_commit_first(monkeypatch):
+    llm = Mock(side_effect=['{"own_answer": "4"}', '{"decision": "accept"}'])
+    out, legacy = _route_call(monkeypatch, True, llm)
+    assert llm.call_count == 2
+    legacy.judge.assert_not_called()
+    assert out["commit_first"] is True
+    assert out["committed_answer"] == "4"
+    assert out["verdict"] == "accept" and out["passed"] is True
+    assert out["stage1_hash"] == sha256(b"4").hexdigest()
