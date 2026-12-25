@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import numpy as np
 
+from .delta_skill_contrastive import bm25_score_skills, failure_contrastive_enabled
 from .skill_bank import Skill, SkillBank
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ class SkillRetrievalResult:
 
     skill: Skill
     similarity: float  # 0.0 for general (not similarity-based)
-    source: str  # "general" | "task_specific"
+    source: str  # "general" | "task_specific" | "delta_contrastive"
 
 
 class SkillRetriever:
@@ -83,6 +84,10 @@ class SkillRetriever:
         self,
         task_embedding: np.ndarray,
         task_type: Optional[str] = None,
+        *,
+        query_text: Optional[str] = None,
+        failure_symptom: Optional[str] = None,
+        contrastive_enabled: Optional[bool] = None,
     ) -> List[SkillRetrievalResult]:
         """
         Two-level retrieval per SkillRL §3.2.
@@ -97,6 +102,7 @@ class SkillRetriever:
         Returns:
             Combined list of SkillRetrievalResult (general first, then specific)
         """
+        contrastive = failure_contrastive_enabled(contrastive_enabled)
         results: List[SkillRetrievalResult] = []
 
         # Level 1: General skills (always included)
@@ -105,6 +111,7 @@ class SkillRetriever:
             deprecated=False,
             min_confidence=self.config.min_confidence,
             limit=self.config.general_skills_max,
+            **({"exclude_quarantined": True} if contrastive else {}),
         )
         for skill in general_skills:
             results.append(SkillRetrievalResult(
@@ -125,6 +132,15 @@ class SkillRetriever:
             # Filter by confidence and task_type match
             seen_ids = {r.skill.id for r in results}
             specific_count = 0
+            if contrastive:
+                specific_results = sorted(
+                    (
+                        (sk, sim)
+                        for sk, sim in specific_results
+                        if not sk.quarantined
+                    ),
+                    key=lambda p: -(p[1] * p[0].retrieval_weight),
+                )
             for skill, similarity in specific_results:
                 if skill.id in seen_ids:
                     continue
@@ -146,6 +162,9 @@ class SkillRetriever:
                 if specific_count >= self.config.task_specific_k:
                     break
 
+        if contrastive and (query_text or failure_symptom):
+            self._add_bm25_hits(results, task_type, query_text, failure_symptom)
+
         # Track retrievals
         skill_ids = [r.skill.id for r in results]
         if skill_ids:
@@ -163,6 +182,38 @@ class SkillRetriever:
             task_type,
         )
         return results
+
+    def _add_bm25_hits(
+        self,
+        results: List[SkillRetrievalResult],
+        task_type: Optional[str],
+        query_text: Optional[str],
+        failure_symptom: Optional[str],
+    ) -> None:
+        query = " ".join(q for q in (query_text, failure_symptom) if q)
+        pool = self.skill_bank.get_skills(
+            deprecated=False,
+            min_confidence=self.config.min_confidence,
+            limit=1000,
+            exclude_quarantined=True,
+        )
+        seen = {r.skill.id for r in results}
+        specific = sum(1 for r in results if r.source != "general")
+        cap = self.config.task_specific_k
+        for skill, score in bm25_score_skills(query, pool):
+            if specific >= cap:
+                break
+            if skill.id in seen or skill.skill_type == "general":
+                continue
+            if task_type and "*" not in skill.task_types and task_type not in skill.task_types:
+                continue
+            results.append(SkillRetrievalResult(
+                skill=skill,
+                similarity=score,
+                source="delta_contrastive" if skill.delta_metadata else "task_specific",
+            ))
+            seen.add(skill.id)
+            specific += 1
 
     def format_for_prompt(self, results: List[SkillRetrievalResult]) -> str:
         """
@@ -277,6 +328,12 @@ class SkillRetriever:
     def _format_skill_entry(self, result: SkillRetrievalResult) -> str:
         """Format a single skill as a markdown bullet."""
         s = result.skill
+        if s.delta_metadata and s.skill_type == "failure_lesson":
+            return (
+                f"- **{s.title}**: {s.principle}\n"
+                f"  *Symptom*: {s.delta_metadata.get('failure_symptom', '')}\n"
+                f"  *Apply when*: {s.when_to_apply}\n"
+            )
         return (
             f"- **{s.title}**: {s.principle}\n"
             f"  *Apply when*: {s.when_to_apply}\n"

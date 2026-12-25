@@ -165,6 +165,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("staged_rewards", False, False, "STAGED_REWARDS", "PARL-inspired annealing", ("memrl",)),
     # MemRL Distillation
     FeatureSpec("routing_classifier", False, False, "ROUTING_CLASSIFIER", "ColBERT-Zero routing classifier"),
+    FeatureSpec("skillbank_failure_contrastive", False, False, "SKILLBANK_FAILURE_CONTRASTIVE", "SkillBank failure-contrastive delta-skills, BM25 drift retrieval, stale-skill decay/quarantine", env_on="1", env_off="0"),
     FeatureSpec("skillbank", False, False, "SKILLBANK", "SkillRL experience distillation", ("memrl",)),
     # Phase 4: Input formalizer
     FeatureSpec("input_formalizer", False, True, "INPUT_FORMALIZER", "MathSmith-8B formal spec extraction"),
@@ -986,6 +987,7 @@ class Features:
     routing_classifier: bool = False  # Fast MLP routing before FAISS retrieval
 
     # SkillBank: Experience distillation into structured skills (SkillRL §3.1)
+    skillbank_failure_contrastive: bool = False  # Failure-contrastive delta-skills + stale decay (default OFF)
     skillbank: bool = False  # Enable SkillBank skill retrieval + prompt injection
 
     # Phase 4: Input formalizer (extract formal specs before specialist execution)

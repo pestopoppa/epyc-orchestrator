@@ -141,6 +141,11 @@ class Skill:
     picked_count: int = 0
     reward_sum: float = 0.0
     reward_count: int = 0
+    # Failure-contrastive delta-skills / stale-skill decay (flag-gated consumers).
+    delta_metadata: Optional[Dict[str, Any]] = None
+    failure_streak: int = 0
+    retrieval_weight: float = 1.0
+    quarantined: bool = False
 
     @property
     def pick_rate(self) -> float:
@@ -185,6 +190,10 @@ class Skill:
             "picked_count": self.picked_count,
             "reward_sum": self.reward_sum,
             "reward_count": self.reward_count,
+            "delta_metadata": self.delta_metadata,
+            "failure_streak": self.failure_streak,
+            "retrieval_weight": self.retrieval_weight,
+            "quarantined": self.quarantined,
         }
 
     @classmethod
@@ -200,6 +209,10 @@ class Skill:
             d["source_trajectory_ids"] = json.loads(d["source_trajectory_ids"])
         if isinstance(d.get("deprecated"), int):
             d["deprecated"] = bool(d["deprecated"])
+        if isinstance(d.get("delta_metadata"), str):
+            d["delta_metadata"] = json.loads(d["delta_metadata"])
+        if isinstance(d.get("quarantined"), int):
+            d["quarantined"] = bool(d["quarantined"])
         return cls(**d)
 
 
@@ -342,6 +355,10 @@ class SkillBank:
             ("picked_count", "INTEGER DEFAULT 0"),
             ("reward_sum", "REAL DEFAULT 0.0"),
             ("reward_count", "INTEGER DEFAULT 0"),
+            ("delta_metadata", "TEXT"),
+            ("failure_streak", "INTEGER DEFAULT 0"),
+            ("retrieval_weight", "REAL DEFAULT 1.0"),
+            ("quarantined", "INTEGER DEFAULT 0"),
         ):
             if col not in cur_cols:
                 self._conn.execute(f"ALTER TABLE skills ADD COLUMN {col} {ddl}")
@@ -442,9 +459,10 @@ class SkillBank:
                     effectiveness_score, embedding_idx, created_at, updated_at,
                     revision, deprecated, parent_id, teacher_model,
                     distillation_run_id, batch_id,
-                    offered_count, picked_count, reward_sum, reward_count)
+                    offered_count, picked_count, reward_sum, reward_count,
+                    delta_metadata, failure_streak, retrieval_weight, quarantined)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           ?, ?, ?, ?)""",
+                           ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     skill.id,
                     skill.title,
@@ -470,6 +488,10 @@ class SkillBank:
                     skill.picked_count,
                     skill.reward_sum,
                     skill.reward_count,
+                    json.dumps(skill.delta_metadata) if skill.delta_metadata is not None else None,
+                    skill.failure_streak,
+                    skill.retrieval_weight,
+                    int(skill.quarantined),
                 ),
             )
             self._conn.commit()
@@ -509,6 +531,7 @@ class SkillBank:
         min_age_days: Optional[int] = None,
         task_type: Optional[str] = None,
         limit: int = 100,
+        exclude_quarantined: bool = False,
     ) -> List[Skill]:
         """Flexible query with filtering."""
         with self._lock:
@@ -553,6 +576,9 @@ class SkillBank:
                 )
                 params.append(f'%"{task_type}"%')
 
+            if exclude_quarantined:
+                clauses.append("COALESCE(quarantined, 0) = 0")
+
             where = " AND ".join(clauses) if clauses else "1=1"
             sql = f"SELECT * FROM skills WHERE {where} ORDER BY confidence DESC LIMIT ?"
             params.append(limit)
@@ -578,6 +604,7 @@ class SkillBank:
                 "effectiveness_score", "revision", "deprecated", "parent_id",
                 "distillation_run_id", "batch_id",
                 "offered_count", "picked_count", "reward_sum", "reward_count",
+                "delta_metadata", "failure_streak", "retrieval_weight", "quarantined",
             }
             updates = {}
             for k, v in fields.items():
@@ -587,8 +614,10 @@ class SkillBank:
                     v = json.dumps(v)
                 elif k == "source_trajectory_ids" and isinstance(v, list):
                     v = json.dumps(v)
-                elif k == "deprecated" and isinstance(v, bool):
+                elif k in ("deprecated", "quarantined") and isinstance(v, bool):
                     v = int(v)
+                elif k == "delta_metadata" and isinstance(v, dict):
+                    v = json.dumps(v)
                 updates[k] = v
 
             if not updates:
@@ -1339,6 +1368,33 @@ class SkillBank:
             picked_count=(row["picked_count"] or 0) if "picked_count" in keys else 0,
             reward_sum=(row["reward_sum"] or 0.0) if "reward_sum" in keys else 0.0,
             reward_count=(row["reward_count"] or 0) if "reward_count" in keys else 0,
+            delta_metadata=(
+                json.loads(row["delta_metadata"])
+                if "delta_metadata" in keys and row["delta_metadata"]
+                else None
+            ),
+            failure_streak=(row["failure_streak"] or 0) if "failure_streak" in keys else 0,
+            retrieval_weight=(
+                row["retrieval_weight"]
+                if "retrieval_weight" in keys and row["retrieval_weight"] is not None
+                else 1.0
+            ),
+            quarantined=bool(row["quarantined"]) if "quarantined" in keys and row["quarantined"] else False,
+        )
+
+    def record_skill_outcome(
+        self,
+        skill_ids: Sequence[str],
+        *,
+        success: bool,
+        config: Any = None,
+        enabled: Optional[bool] = None,
+    ) -> dict:
+        """Flag-gated outcome feedback (decay / quarantine); {} when flag OFF."""
+        from .delta_skill_contrastive import apply_skill_outcome_feedback
+
+        return apply_skill_outcome_feedback(
+            self, skill_ids, success=success, config=config, enabled=enabled
         )
 
     @staticmethod
