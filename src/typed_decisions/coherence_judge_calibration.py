@@ -85,6 +85,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from src.typed_decisions.coherence_judge import (
     AUTO_BACKEND,
+    CLOUD_SCORING_MODE,
     JUDGE_VERSION,
     PASS_VERDICT,
     SIDECAR_BACKEND,
@@ -471,6 +472,7 @@ def run_calibration(
     """Score every item once and persist each row; seal one record per judge_key."""
     if backend == AUTO_BACKEND:
         raise ValueError("a calibration must pin one backend; 'auto' resolves per call")
+    expected_scoring = CLOUD_SCORING_MODE if backend.startswith("cloud:") else scoring
     out_dir.mkdir(parents=True, exist_ok=True)
     rows_path = out_dir / "rows.jsonl"
     rows: list[dict[str, Any]] = []
@@ -481,10 +483,15 @@ def run_calibration(
             error = body.get("error") if isinstance(body, dict) else None
             if status == 200 and not error and isinstance(body, dict):
                 got = (body.get("backend"), body.get("scoring_mode"))
-                if got != (backend, scoring):
+                if got != (backend, expected_scoring):
                     # e.g. an auto native->json fallback: never sealed under the wrong identity.
-                    error = {"type": "identity_mismatch",
-                             "message": f"verdict on backend={got[0]} scoring={got[1]}, requested {backend}/{scoring}"}
+                    error = {
+                        "type": "identity_mismatch",
+                        "message": (
+                            f"verdict on backend={got[0]} scoring={got[1]}, "
+                            f"expected {backend}/{expected_scoring}"
+                        ),
+                    }
             row = {
                 "id": item["id"],
                 "category": item["category"],

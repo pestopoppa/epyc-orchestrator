@@ -655,7 +655,7 @@ def evaluate_partitioned_regression_gate(
 
 
 def check_reopen_protect(
-    new_verdict: Callable[[Any], bool],
+    new_verdict: Callable[[Any], bool] | None,
     *,
     reopen: list[dict[str, Any]],
     protect: list[dict[str, Any]],
@@ -665,6 +665,7 @@ def check_reopen_protect(
     Rows carry ``case_id``, ``case``, boolean ``expected`` (ground truth) and
     boolean ``prior_verdict`` (the old rule). Reopen rows are known misses the
     new rule must catch; Protect rows were correct and must stay unchanged.
+    For recorded replays, pass ``None`` and supply ``candidate_verdict`` per row.
     """
     issues: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -687,7 +688,11 @@ def check_reopen_protect(
                 continue
             seen.add(case_id)
             try:
-                verdict = new_verdict(row["case"])
+                verdict = (
+                    new_verdict(row["case"])
+                    if new_verdict is not None
+                    else row.get("candidate_verdict")
+                )
             except Exception as exc:  # noqa: BLE001 - verifier errors fail closed
                 issues.append({"set": name, "case_id": case_id, "reason": f"error: {exc!r}"})
                 continue
@@ -1649,6 +1654,76 @@ def execute_paired_ab(
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def evaluate_preflight(
+    data: dict[str, Any],
+    *,
+    attempt_run: bool = False,
+    new_verdict: Callable[[Any], bool] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Evaluate benchmark observations and replay guards for the paired runner."""
+    if not isinstance(data, dict):
+        raise ValueError("preflight input must be a JSON object")
+    report: dict[str, Any] = {}
+    if "skill_bank_benchmark" in data:
+        benchmark = data["skill_bank_benchmark"]
+        report["skill_bank_benchmark"] = evaluate_skill_bank_benchmark(
+            benchmark["arms"], benchmark["split_provenance"]
+        )
+    if "partitions" in data:
+        if attempt_run and data.get("admission_mode", "live") != "live":
+            raise ValueError("execution requires live admission preflight")
+        optional = (
+            "min_target_delta",
+            "confirmation",
+            "require_confirmation",
+            "aa_noise_floor",
+            "noise_floor_multiplier",
+            "timing",
+            "max_slowdown",
+            "admission_mode",
+            "alpha",
+            "target_key",
+            "ratchet_state",
+        )
+        futility_plan = None
+        if "null_futility" in data:
+            options = dict(data["null_futility"])
+            options["checkpoints"] = tuple(options["checkpoints"])
+            futility_plan = calibrate_null_futility(**options)
+        report["regression_gate"] = evaluate_partitioned_regression_gate(
+            data["partitions"],
+            tau=data["tau"],
+            tau_grid=data["tau_grid"],
+            futility_plan=futility_plan,
+            **{key: data[key] for key in optional if key in data},
+        )
+    elif "null_futility" in data or "experience_scope" in data:
+        raise ValueError("null_futility and experience_scope require regression partitions")
+
+    if "reopen_protect" in data:
+        replay = data["reopen_protect"]
+        report["reopen_protect"] = check_reopen_protect(
+            new_verdict, reopen=replay["reopen"], protect=replay["protect"]
+        )
+    if "skill_docs" in data:
+        report["skill_docs"] = [lint_injected_skill_doc_tags(doc) for doc in data["skill_docs"]]
+    if "error_records" in data:
+        report["backend_errors"] = check_backend_error_uniformity(data["error_records"])
+    if not report:
+        raise ValueError("preflight input has no recognized checks")
+
+    gate = report.get("regression_gate")
+    blocked = (
+        any(not doc["valid"] for doc in report.get("skill_docs", []))
+        or not report.get("backend_errors", {}).get("uniform", True)
+        or not report.get("reopen_protect", {}).get("passed", True)
+        or (gate is not None and not gate["admitted"])
+    )
+    if not blocked and "experience_scope" in data:
+        report["experience_record"] = build_experience_record(gate, **data["experience_scope"])
+    return report, blocked
+
+
 def run_skill_efficacy_ab(
     plan: PairedPlan,
     *,
@@ -1660,6 +1735,8 @@ def run_skill_efficacy_ab(
     skill_revert_fn: Callable[[str], Any] | None = None,
     attempt_run: bool = False,
     require_matched: bool = True,
+    preflight_data: dict[str, Any] | None = None,
+    new_verdict: Callable[[Any], bool] | None = None,
 ) -> dict[str, Any]:
     """Return the dry-run plan, OR (env-gated) execute the paired A/B.
 
@@ -1668,12 +1745,22 @@ def run_skill_efficacy_ab(
     the entire surface the unit tests exercise. Only when BOTH ``attempt_run`` and
     the env flag are set does it drive :func:`execute_paired_ab`.
     """
+    preflight = {}
+    if preflight_data is not None:
+        preflight, blocked = evaluate_preflight(
+            preflight_data, attempt_run=attempt_run, new_verdict=new_verdict
+        )
+        if blocked:
+            return {"preflight": preflight, "blocked": True}
+
     if not (attempt_run and _env_flag_enabled(SKILL_EFFICACY_AB_INFERENCE_ENV)):
         payload = plan.to_dict()
         reason = "dry-run (no inference, placement-queue transport)"
         if attempt_run and not _env_flag_enabled(SKILL_EFFICACY_AB_INFERENCE_ENV):
             reason = f"--run given but {SKILL_EFFICACY_AB_INFERENCE_ENV} not set; falling back to dry-run"
         payload["reason"] = reason
+        if preflight:
+            payload["preflight"] = preflight
         return payload
 
     result = execute_paired_ab(
@@ -1686,13 +1773,16 @@ def run_skill_efficacy_ab(
         output_path=output_path,
         require_matched=require_matched,
     )
-    return {
+    payload = {
         "mode": "execute",
         "runner_version": RUNNER_VERSION,
         "inference_ran": True,
         "output_path": str(output_path) if output_path else None,
         "result": result,
     }
+    if preflight:
+        payload["preflight"] = preflight
+    return payload
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1767,8 +1857,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--preflight-json",
-        help="JSON file with partitions, tau, tau_grid (plus optional gate guards), "
-        "skill_docs and/or error_records",
+        help=(
+            "JSON evidence with skill_bank_benchmark (arms and split_provenance), "
+            "partitions/tau/tau_grid (optional null_futility and experience_scope), "
+            "reopen_protect (reopen/protect rows with candidate_verdict), "
+            "skill_docs and/or error_records"
+        ),
     )
     return p
 
@@ -1805,69 +1899,21 @@ def _config_from_args(args: argparse.Namespace) -> PairedPlan:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     try:
-        preflight = {}
-        if args.preflight_json:
-            data = json.loads(Path(args.preflight_json).read_text())
-            if "partitions" in data:
-                if args.run and data.get("admission_mode", "live") != "live":
-                    raise ValueError("execution requires live admission preflight")
-                optional = (
-                    "min_target_delta",
-                    "confirmation",
-                    "require_confirmation",
-                    "aa_noise_floor",
-                    "noise_floor_multiplier",
-                    "timing",
-                    "max_slowdown",
-                    "admission_mode",
-                    "alpha",
-                    "target_key",
-                    "ratchet_state",
-                )
-                preflight["regression_gate"] = evaluate_partitioned_regression_gate(
-                    data["partitions"],
-                    tau=data["tau"],
-                    tau_grid=data["tau_grid"],
-                    **{key: data[key] for key in optional if key in data},
-                )
-            if "skill_docs" in data:
-                preflight["skill_docs"] = [
-                    lint_injected_skill_doc_tags(doc) for doc in data["skill_docs"]
-                ]
-            if "error_records" in data:
-                preflight["backend_errors"] = check_backend_error_uniformity(data["error_records"])
-            if not preflight:
-                raise ValueError("preflight input has no recognized checks")
-        plan = _config_from_args(args)
+        data = json.loads(Path(args.preflight_json).read_text()) if args.preflight_json else None
+        if args.preflight_json and not isinstance(data, dict):
+            raise ValueError("preflight input must be a JSON object")
+        result = run_skill_efficacy_ab(
+            _config_from_args(args),
+            output_path=Path(args.output) if args.output else None,
+            attempt_run=args.run,
+            preflight_data=data,
+        )
     except (ValueError, KeyError, TypeError, OSError) as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
         return 2
 
-    blocked = (
-        any(not d["valid"] for d in preflight.get("skill_docs", []))
-        or ("backend_errors" in preflight and not preflight["backend_errors"]["uniform"])
-        or ("regression_gate" in preflight and not preflight["regression_gate"]["admitted"])
-    )
-    if blocked:
-        print(json.dumps({"preflight": preflight, "blocked": True}, indent=2))
-        return 2
-    if not args.run:
-        payload = plan.to_dict()
-        if preflight:
-            payload["preflight"] = preflight
-        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
-        return 0
-
-    # --run: still env-gated; falls back to dry-run when the flag is unset.
-    result = run_skill_efficacy_ab(
-        plan,
-        output_path=Path(args.output) if args.output else None,
-        attempt_run=True,
-    )
-    if preflight:
-        result["preflight"] = preflight
     print(json.dumps(result, indent=2, sort_keys=True, default=str))
-    return 0
+    return 2 if result.get("blocked") else 0
 
 
 if __name__ == "__main__":

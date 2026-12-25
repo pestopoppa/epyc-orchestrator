@@ -227,11 +227,14 @@ def consult(
     dcp_budget: int = 2000,
     progress_logger: Any = None,
     task_id: str | None = None,
+    session_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one bounded advisory consult and return ``(advisory, stats)``.
 
     ``ConsultationDenied`` is non-fatal by design; callers should log the reason
     and continue without advisory unless they explicitly choose otherwise.
+    Pass the returned stats to ``resolve_consult_outcome`` once measured downstream
+    outcomes are available, before the task is scored by MemRL.
     """
     from src.orchestration.ask_telemetry import (
         ask_telemetry_enabled,
@@ -308,6 +311,10 @@ def consult(
         "max_output_tokens": n_tokens,
         "cache_ttl_seconds": spec.cache_ttl_seconds,
     }
+    if task_id is not None:
+        stats["task_id"] = task_id
+    if session_id is not None:
+        stats["session_id"] = session_id
     if _emit_consult:
         emit_consult_event(
             progress_logger=progress_logger,
@@ -320,6 +327,36 @@ def consult(
             primitives=primitives,
         )
     return advisory, stats
+
+
+def resolve_consult_outcome(
+    stats: dict[str, Any],
+    *,
+    advice_adopted_correctly: bool | None = None,
+    issue_catch_rate: float | None = None,
+    false_block_rate: float | None = None,
+    downstream_answer_quality_delta: float | None = None,
+    contention_impact_tax: float | None = None,
+    event_id: int | None = None,
+    metadata: dict[str, Any] | None = None,
+    target: Any = None,
+):
+    """Record measured integration quality for a successful consult."""
+    return record_consult_integration_quality(
+        requester_role=stats["requester_role"],
+        consult_role=stats["consultant_role"],
+        task_id=stats.get("task_id"),
+        session_id=stats.get("session_id"),
+        skill=stats["skill"],
+        advice_adopted_correctly=advice_adopted_correctly,
+        issue_catch_rate=issue_catch_rate,
+        false_block_rate=false_block_rate,
+        downstream_answer_quality_delta=downstream_answer_quality_delta,
+        contention_impact_tax=contention_impact_tax,
+        event_id=event_id,
+        metadata=metadata,
+        target=target,
+    )
 
 
 def record_consult_integration_quality(

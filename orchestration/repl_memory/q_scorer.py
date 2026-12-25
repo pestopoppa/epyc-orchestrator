@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1556,6 +1557,8 @@ class QScorer:
         reader: ProgressReader,
         config: Optional[ScoringConfig] = None,
         staged_scorer: Optional[StagedQScorer] = None,
+        *,
+        consult_trace_path: Optional[Path] = None,
     ):
         self.store = store
         self.embedder = embedder
@@ -1563,6 +1566,7 @@ class QScorer:
         self.reader = reader
         self.config = config or ScoringConfig()
         self.staged_scorer = staged_scorer
+        self.consult_trace_path = consult_trace_path
         self._last_score_time: Optional[datetime] = None
         self._q_td_write_enabled = os.environ.get("ORCHESTRATOR_Q_TD_WRITE", "0") == "1"
         # Candidate depth for the find-or-update similarity lookup. Keep the
@@ -1656,6 +1660,7 @@ class QScorer:
 
         Args:
             task_id: Task ID to score
+            consult_records: Optional override for the task's persisted consult measurements.
 
         Returns:
             Scoring results for this task
@@ -1861,7 +1866,20 @@ class QScorer:
         # Strictly gated behind `features().consult_reward_head` (default False)
         # and NEVER blended into `result["reward"]`, `reward_for_update`, or
         # routing/escalation episodic memories.
-        if consult_records and _consult_reward_head_enabled():
+        if not _consult_reward_head_enabled():
+            return result
+        if consult_records is None and task_id:
+            from src.trace.harness_schema import query_consult_integration_quality
+
+            try:
+                consult_records = query_consult_integration_quality(
+                    self.consult_trace_path, task_id=task_id, limit=None, order="asc"
+                )
+            except (OSError, sqlite3.Error):
+                logger.warning(
+                    "Could not read consult measurements for task %s", task_id, exc_info=True
+                )
+        if consult_records:
             task_desc = ""
             if task_started and isinstance(task_started.data, dict):
                 task_desc = str(
