@@ -643,6 +643,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("consult_reward_head", False, False, "CONSULT_REWARD_HEAD", "P4-2 (RTG-09): wire consult integration-quality metrics into MemRL as a separate consult_reward head; strictly isolated from delegation reward until calibrated; no-op when off (default off)", env_on="1", env_off="0"),
     # EV-16 / S3-EV-02 (eval-tower-program.md:208): fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default OFF).
     FeatureSpec("autopilot_rubric_judge_validity_gate", False, False, "RUBRIC_JUDGE_VALIDITY_GATE", "EV-16 (S3-EV-02): fail-closed gate requiring a passing fine-grained/swapped-pairwise controlled-perturbation validity receipt before AUTOPILOT_RUBRIC_JUDGE_ROLES scores quality-axis items (default off)", env_name="AUTOPILOT_RUBRIC_JUDGE_VALIDITY_GATE", env_on="1", env_off="0"),
+    FeatureSpec("judge_commit_first", False, False, "JUDGE_COMMIT_FIRST", "EV-29: solve independently before judging a candidate under the clean rubric (default off)"),
     # CT-12.3(a) & CT-21 (2026-12-01): orchestrator control-token neutraliser (off/warn/neutralise;
     # defaults to warn when enabled via ORCHESTRATOR_CONTROL_TOKEN_MODE) and architect-only
     # boundary-only "data, not instructions" sentence. Both default OFF in test and prod.
@@ -1325,6 +1326,7 @@ class Features:
     consult_integration_metrics: bool = False  # P4-1: emit consult integration-quality metrics via harness_schema (default off)
     consult_reward_head: bool = False  # P4-2 (RTG-09): separate consult_reward MemRL head, strictly isolated from delegation reward (default off)
     autopilot_rubric_judge_validity_gate: bool = False  # EV-16: fail-closed validity gate for AUTOPILOT_RUBRIC_JUDGE_ROLES (default off)
+    judge_commit_first: bool = False  # EV-29: clean-rubric commit-first judge
     autopilot_surrogate_verifier: bool = False  # EV-10b: cross-family surrogate-verifier scoring producer wiring (default off)
     control_token_neutraliser: bool = False  # CT-12.3(a): orchestrator control-token neutraliser with off/warn/neutralise modes (default off)
     architect_boundary_sentence: bool = False  # CT-21: architect-only boundary-only 'data, not instructions' sentence (default off)

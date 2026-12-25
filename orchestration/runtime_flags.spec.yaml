@@ -87,6 +87,7 @@ flags:
   context_compression: baseline
   context_fold_digest: baseline
   control_token_neutraliser: baseline
+  corvus_file_registry: baseline
   credential_redaction: baseline
   cro_suffix_replay: baseline
   dar4_bilinear_predictor: baseline
@@ -95,6 +96,7 @@ flags:
   dcp_colbert_prior_decisions: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
+  decision_model_routing_v2: baseline
   deep_research_mode: baseline
   deepconf: baseline
   deferred_tool_results: baseline
@@ -103,6 +105,7 @@ flags:
   deploy_ancestry_guard: baseline
   depth_model_overrides: baseline
   derived_prefill_timeout: baseline
+  direct_concise_lookup: baseline
   dispatch_prefix_grouping: baseline
   dynamic_queue_backpressure: baseline
   empty_output_vacuity_guard: baseline
@@ -134,6 +137,8 @@ flags:
   injection_scanning: baseline
   input_formalizer: baseline
   interleaved_edit_rider: baseline
+  interwhen_verify_monitor: baseline
+  judge_commit_first: baseline
   kv_pool_preemption: baseline
   kpf_exact_agents_bypass: baseline
   l3_textrow:
@@ -158,6 +163,7 @@ flags:
   opt_in_final_expr_render: baseline
   output_formalizer: baseline
   output_spill_to_file: baseline
+  pandora_voi_routing: baseline
   parallel_execution: baseline
   parallel_tools: baseline
   patch_pre_gate_dispatch: baseline
@@ -192,6 +198,8 @@ flags:
   repl_explicit_final_strict: baseline
   repl_handles: baseline
   repl_plan_narration_nudge: baseline
+  repl_pure_stdlib_arm: baseline
+  repl_symbolic_guard: baseline
   repl_syntax_loop_breaker: baseline
   repl_think_fence_continue: baseline
   repl_thinking_budget: baseline
@@ -303,6 +311,12 @@ flags:
   web_fetch_guard: baseline
   web_research_rerank: baseline
   worker_call_budget: baseline
+  worker_fast_escalation_brief: baseline
+  worker_fast_format_rescue: baseline
+  worker_fast_repl_batch: baseline
+  worker_fast_routing: baseline
+  worker_fast_tier0_verify: baseline
+  worker_fast_tool_compress: baseline
   worker_task_brief: baseline
 
 # Behaviour-gating keys inside orchestration/autopilot_state.json.
