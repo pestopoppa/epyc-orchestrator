@@ -9,18 +9,28 @@ import wave
 import httpx
 import pytest
 
+from src.api.multimodal_drawer import DEFAULT_VOICE_LAYOUT
 from src.voice.contracts import VoiceEvent, VoiceTurn
 from src.voice.http_clients import (
+    OPTION_A_STT_DEFAULT_MODEL,
     CascadeBackendConfig,
     HumanPcmCaptureHook,
     PokkaMiniHttpSynthesizer,
+    QwenTtsHttpSynthesizer,
     TranscribeCppStreamingTranscriber,
     VoiceServiceError,
     WhisperHttpTranscriber,
     build_cascade_backend,
     build_cascade_controller,
 )
-from src.voice.vad import SemanticEndOfTurnHook, SileroFrameVadAdapter
+from src.voice.vad import (
+    CS22_V1_MIN_SILENCE_MS,
+    CS22_V1_SILERO_THRESHOLD,
+    ControllerVadConfig,
+    Qwen3EotHook,
+    SemanticEndOfTurnHook,
+    SileroFrameVadAdapter,
+)
 
 _ENV = {"RAYON_NUM_THREADS": "4"}
 _SPEECH = b"\xe8\x03" * 512
@@ -63,12 +73,13 @@ def test_g20_pokka_startup_guard(monkeypatch, threads):
     else:
         monkeypatch.setenv("RAYON_NUM_THREADS", threads)
     transport = httpx.MockTransport(_unexpected_request)
-    config = CascadeBackendConfig(voice_layout="option_a_pure_cpu")
+    config = CascadeBackendConfig()
+    assert config.voice_layout == DEFAULT_VOICE_LAYOUT == "option_a_pure_cpu"
     with httpx.Client(transport=transport) as client:
         if threads == "4":
             assert isinstance(PokkaMiniHttpSynthesizer(client), PokkaMiniHttpSynthesizer)
             with build_cascade_backend(
-                config, whisper_client=client, voice_turn_client=client, qwentts_client=client
+                whisper_client=client, voice_turn_client=client, qwentts_client=client
             ) as backend:
                 assert isinstance(backend.synthesizer, PokkaMiniHttpSynthesizer)
                 assert isinstance(backend.transcriber, TranscribeCppStreamingTranscriber)
@@ -78,8 +89,37 @@ def test_g20_pokka_startup_guard(monkeypatch, threads):
             with pytest.raises(ValueError, match="RAYON_NUM_THREADS=4"):
                 PokkaMiniHttpSynthesizer(client)
             with pytest.raises(ValueError, match="RAYON_NUM_THREADS=4"):
-                build_cascade_backend(config)
+                build_cascade_backend()
             PokkaMiniHttpSynthesizer(client, env=_ENV)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        CascadeBackendConfig(voice_layout="whisper_qwentts"),
+        CascadeBackendConfig(tts_backend="qwen_tts"),
+    ],
+)
+def test_explicit_option_b_does_not_require_pokka_threads(config):
+    with build_cascade_backend(config, env={}) as backend:
+        assert isinstance(backend.transcriber, WhisperHttpTranscriber)
+        assert isinstance(backend.synthesizer, QwenTtsHttpSynthesizer)
+
+
+@pytest.mark.parametrize("model", ["parakeet_v3_q8", "whisper"])
+def test_option_a_streaming_model_override(model):
+    def handle(request):
+        assert request.url.path == "/v1/audio/transcriptions"
+        assert f'name="model"\r\n\r\n{model}\r\n'.encode() in request.content
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=_snapshot("ok", True)
+        )
+
+    config = CascadeBackendConfig(option_a_stt_model=model)
+    with build_cascade_backend(
+        config, whisper_transport=httpx.MockTransport(handle), env=_ENV
+    ) as backend:
+        assert backend.ingest(_wav(_SPEECH)) == "ok"
 
 
 def test_option_a_can_explicitly_use_frozen_whisper():
@@ -106,7 +146,7 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
         else ("Check this and", "Um...", "Check the value.")
     )
     display = {"display_text": _ANSWER, "must_preserve": ["ID-X"]}
-    upload = _wav(_SPEECH * 5 + _SILENCE * 30 + _SPEECH + _SILENCE * 17)
+    upload = _wav(_SPEECH * 5 + _SILENCE * 40 + _SPEECH + _SILENCE * 39)
     posts = []
 
     def handle(request):
@@ -119,6 +159,7 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
             assert request.headers["accept"] == "text/event-stream"
             assert upload in request.content
             assert b'name="language"\r\n\r\n' + language.encode() in request.content
+            assert b'name="model"\r\n\r\nnemotron_3_5_q8:1120\r\n' in request.content
             first = _snapshot(unfinished)
             return httpx.Response(
                 200,
@@ -160,7 +201,6 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
 
     root = tmp_path / "capture"
     config = CascadeBackendConfig(
-        voice_layout="option_a_pure_cpu",
         tts_respell=False,
         pcm_capture_hook=HumanPcmCaptureHook(root),
     )
@@ -176,18 +216,23 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
         build_cascade_controller(
             config,
             cascade_backend=backend,
+            env=_ENV,
             silero_vad=SileroFrameVadAdapter(infer_fn=lambda samples, rate: float(any(samples))),
         ) as controller,
     ):
         detector = controller.turn_detector
+        assert config.option_a_stt_model == OPTION_A_STT_DEFAULT_MODEL == "nemotron_3_5_q8:1120"
+        assert detector.config == ControllerVadConfig.for_cs22_v1()
+        assert detector.config.speech_prob_threshold == CS22_V1_SILERO_THRESHOLD == 0.35
+        assert detector.config.silence_threshold_ms == CS22_V1_MIN_SILENCE_MS == 1200
         hook = detector.policy.semantic_hook
         snapshots = backend.transcriber.stream_transcripts(upload, language=language)
 
         def frames_with_partial_transcripts():
             yield from [_SPEECH] * 5
             for state, frames in (
-                ("unfinished", [_SILENCE] * 30 + [_SPEECH]),
-                ("wait", [_SILENCE] * 16),
+                ("unfinished", [_SILENCE] * 40 + [_SPEECH]),
+                ("wait", [_SILENCE] * 38),
                 ("finished", [_SILENCE]),
             ):
                 partial = next(snapshots)
@@ -204,8 +249,8 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
         finally:
             snapshots.close()
         assert boundary.boundary_detected
-        assert boundary.frames_processed == 53
-        assert boundary.eot_latency_ms == 544
+        assert boundary.frames_processed == 85
+        assert boundary.eot_latency_ms == 1248
         assert not boundary.semantic_extended
         assert detector.telemetry()["semantic_holds"] == 2
 
@@ -235,7 +280,7 @@ def test_option_a_silero_stt_eot_and_tts(tmp_path, language, voice, expected):
     assert metadata == {
         "turn_id": "turn",
         "language": language,
-        "duration_ms": 53 * 32,
+        "duration_ms": 85 * 32,
         "sample_rate_hz": 16000,
         "vad_speech_ratio": ratio,
         "wav_file": metadata["wav_file"],
@@ -255,11 +300,11 @@ def test_wait_commits_after_grace_and_unfinished_respects_turn_cap():
         qwentts_transport=transport,
     ) as controller:
         wait = controller.detect_turn_boundary(
-            [_SPEECH] * 5 + [_SILENCE] * 27, partial_transcript="Um..."
+            [_SPEECH] * 5 + [_SILENCE] * 49, partial_transcript="Um..."
         )
-        assert wait.boundary_detected and wait.semantic_extended and wait.eot_latency_ms == 864
+        assert wait.boundary_detected and wait.semantic_extended and wait.eot_latency_ms == 1568
         held = controller.detect_turn_boundary(
-            [_SPEECH] * 5 + [_SILENCE] * 27, partial_transcript="Check and"
+            [_SPEECH] * 5 + [_SILENCE] * 49, partial_transcript="Check and"
         )
         assert not held.boundary_detected
         capped = controller.detect_turn_boundary(
@@ -267,6 +312,72 @@ def test_wait_commits_after_grace_and_unfinished_respects_turn_cap():
         )
         assert capped.boundary_detected and capped.extension_reason == "max_turn_ms_cap"
     assert SemanticEndOfTurnHook().evaluate("Check and").extend
+
+
+@pytest.mark.parametrize("path", ["/v1/completions", "/completion"])
+def test_qwen3_eot_flag_states_and_timeout(monkeypatch, path):
+    calls = []
+    labels = iter([" finished\n", "unfinished", "wait", "invalid"])
+
+    def handle(request):
+        calls.append(request)
+        assert request.url.path == path
+        payload = json.loads(request.content)
+        assert payload["temperature"] == 0.0
+        assert '"Check and"' in payload["prompt"]
+        if path == "/v1/completions":
+            assert payload["model"] == "Qwen3-1.7B"
+        label = next(labels, None)
+        if label is None:
+            raise httpx.ReadTimeout("classifier timed out", request=request)
+        body = {"choices": [{"text": label}]} if path == "/v1/completions" else {"content": label}
+        return httpx.Response(200, json=body)
+
+    flag = "ORCHESTRATOR_VOICE_QWEN3_EOT"
+    monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_VOICE_QWEN3_EOT_URL", f"http://eot.test{path}")
+    expected = SemanticEndOfTurnHook(three_state=True).evaluate("Check and", language="en")
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        assert Qwen3EotHook(client).evaluate("Check and", language="en") == expected
+        assert calls == []
+
+        monkeypatch.setenv(flag, "1")
+        hook = Qwen3EotHook(client)
+        for state in ("finished", "unfinished", "wait"):
+            decision = hook.evaluate("Check and", language="en")
+            assert decision.state == state
+            assert decision.extend == (state != "finished")
+        assert hook.evaluate("Check and", language="en") == expected  # Malformed label
+        assert hook.evaluate("Check and", language="en") == expected  # Timeout
+        assert len(calls) == 5
+
+
+def test_option_a_detector_requests_one_classification_per_hypothesis():
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"choices": [{"text": "wait"}]})
+
+    transport = httpx.MockTransport(_unexpected_request)
+    with (
+        httpx.Client(base_url="http://eot.test", transport=httpx.MockTransport(handle)) as client,
+        build_cascade_controller(
+            env={**_ENV, "ORCHESTRATOR_VOICE_QWEN3_EOT": "1"},
+            silero_vad=SileroFrameVadAdapter(infer_fn=lambda samples, rate: float(any(samples))),
+            qwen3_eot_client=client,
+            whisper_transport=transport,
+            voice_turn_transport=transport,
+            qwentts_transport=transport,
+        ) as controller,
+    ):
+        detector = controller.turn_detector
+        assert detector.push_pcm(_SPEECH * 5 + _SILENCE * 37, partial_transcript="Done.") is None
+        assert calls == []
+        boundary = detector.push_pcm(_SILENCE * 12)
+        assert boundary.boundary_detected and boundary.semantic_extended
+        assert boundary.eot_latency_ms == 1568
+        assert len(calls) == 1
 
 
 @pytest.mark.parametrize("final", [True, False])

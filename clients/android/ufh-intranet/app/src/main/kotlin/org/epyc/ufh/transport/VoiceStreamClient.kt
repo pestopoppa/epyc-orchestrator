@@ -1,5 +1,6 @@
 package org.epyc.ufh.transport
 
+import java.io.IOException
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -23,13 +24,39 @@ class VoiceStreamClient(
     @Volatile var sessionId: String? = null
     private val calls = java.util.concurrent.CopyOnWriteArrayList<Call>()
 
-    fun transcribe(wav: ByteArray): String {
+    fun transcribe(wav: ByteArray, language: String = Lang.EN): String {
+        require(language == Lang.EN || language == Lang.IT) { "bad language" }
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("file", "ptt.wav", wav.toRequestBody("audio/wav".toMediaType()))
-            .addFormDataPart("response_format", "json").build()
-        val c = http.newCall(Request.Builder().url(cfg().sttBase + Paths.STT_INFERENCE).post(body).build())
+            .addFormDataPart("language", language)
+            .addFormDataPart("model", SttModels.OPTION_A)
+            .addFormDataPart("stream", "true")
+            .build()
+        val request = Request.Builder().url(cfg().sttBase + Paths.STT_TRANSCRIPTIONS)
+            .header("Accept", "text/event-stream")
+            .post(body).build()
+        val c = http.newCall(request)
         calls += c
-        c.execute().use { return JSONObject(it.body!!.string()).optString("text") }
+        try {
+            c.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("STT HTTP ${response.code}")
+                val source = response.body!!.source()
+                val data = mutableListOf<String>()
+                while (true) {
+                    val line = source.readUtf8Line() ?: break
+                    if (line.startsWith("data:")) {
+                        data += line.removePrefix("data:").removePrefix(" ")
+                    } else if (line.isEmpty() && data.isNotEmpty()) {
+                        val snapshot = JSONObject(data.joinToString("\n"))
+                        data.clear()
+                        if (snapshot.getBoolean("final")) return snapshot.getString("text")
+                    }
+                }
+                throw IOException("STT stream ended without a final transcript")
+            }
+        } finally {
+            calls -= c
+        }
     }
 
     /** Sends the RAW text with a language tag; server normalizes (G4.6). */

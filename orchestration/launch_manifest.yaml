@@ -108,6 +108,8 @@ port_map:
   sd_server: 8190          # Qwen-Image-2.1 compatibility service (CPU-only Diffusers)
   whisper: 9000            # whisper.cpp STT (transcription service, not llama-server)
   tts: 9002                # qwentts.cpp TTS (registered 2026-08-02, W4)
+  pokka_mini_t4: 9004      # Option A pure-CPU TTS shadow (optional, Pkg 2C)
+  transcribe_cpp_stt: 9005 # Option A pure-CPU STT (optional, Pkg 2C)
   ocr_pdf_lighton: 9003    # LightOnOCR-2-1B-bbox F16 llama-server (PDF OCR route, STACKCHG-OCR-LIGHTON-20261117)
   routing_decider_domain: 8197    # Decision sidecar on MI210 HIP_VISIBLE_DEVICES=0 (0000:43:00.0 beside :8070, 10.27 GiB VRAM, 32.7ms warm)
   routing_decider_priority: 8198  # Decision sidecar on MI210 HIP_VISIBLE_DEVICES=0 (0000:43:00.0 beside :8070, 5.06 GiB VRAM, 30.8ms warm)
@@ -972,6 +974,7 @@ aux_services:
       LD_PRELOAD: "/mnt/raid0/llm/cache/shims/nprocs_shim.so"
       OMP_WAIT_POLICY: "passive"
       KMP_BLOCKTIME: "0"
+      QT_CPU_THREADS: "4"  # CS-52 qwentts.cpp builds cap CPU threads to 4
     cwd: "{llm_root}/qwentts.cpp"
     verify_ggml_linkage: true
     health_path: /health
@@ -1044,6 +1047,37 @@ aux_services:
     health_timeout: 120
     model_label: LightOnOCR-2-1B-bbox F16 + mmproj F16 (CPU -t 24, v10 store)
     log: ocr_pdf_lighton.log
+
+  # Package 2C Option A pure-CPU voice shadows. No cpuset (as ocr_pdf_lighton) so
+  # declared-cpuset placement feasibility is unaffected.
+  - name: pokka_mini_t4
+    port: 9004
+    # SPEECH-POKKA-10-CPU-TTS-COMPARATOR-1 EIR@3a7a04a7a: 0.0 GiB VRAM,
+    # benchmarked on 4T CCD 32-39. G2.0 mandates RAYON_NUM_THREADS=4.
+    optional: true
+    description: Pokka mini T4 pure-CPU TTS shadow (Option A)
+    backend: tts
+    argv: ["pokka-mini-t4", "--host", "127.0.0.1", "--port", "9004"]
+    env:
+      HIP_VISIBLE_DEVICES: "-1"
+      RAYON_NUM_THREADS: "4"
+    health_path: /health
+    log: pokka_mini_t4.log
+
+  - name: transcribe_cpp_stt
+    port: 9005
+    # CS-22.L1 nemotron_3_5_q8:1120 via transcribe.cpp@db678a03
+    optional: true
+    description: transcribe.cpp Nemotron-3.5 ASR streaming 0.6B Q8_0 (Option A, CPU)
+    backend: stt
+    argv: ["transcribe-server",
+           "--model", "{llm_root}/models/nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+           "--host", "127.0.0.1",
+           "--port", "9005"]
+    env:
+      HIP_VISIBLE_DEVICES: "-1"
+    health_path: /health
+    log: transcribe_cpp_stt.log
 
   - name: routing_decider_domain
     port: 8197

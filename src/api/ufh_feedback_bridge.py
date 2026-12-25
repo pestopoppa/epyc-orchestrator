@@ -296,3 +296,39 @@ class UfhFeedbackBridge:
             for index, record in enumerate(records):
                 output.write(json.dumps(asdict(self._decode(index, record))) + "\n")
         return len(records)
+
+
+def drain_staged_to_skillbank(
+    bridge: UfhFeedbackBridge,
+    skillbank: Any = None,
+    drift_result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write staged reject->revise delta-skill candidates, gated by flag AND T4 drift.
+
+    Default OFF (``ORCHESTRATOR_SKILLBANK_FAILURE_CONTRASTIVE``) => zero writes. With the
+    flag ON, nothing is written unless the T4 drift gate passes.
+    """
+    from orchestration.repl_memory.delta_skill_contrastive import (
+        distill_contrastive_delta_skill,
+        failure_contrastive_enabled,
+    )
+
+    if not failure_contrastive_enabled():
+        return {"written": 0, "reason": "flag_off", "skill_ids": []}
+    batch = bridge.stage_skillbank_contrastive()
+    verdict = bridge.evaluate_t4_promotion(batch, drift_result)
+    if not verdict.promoted:
+        return {"written": 0, "reason": verdict.reason, "skill_ids": []}
+    if skillbank is None:
+        return {"written": 0, "reason": "skillbank_unconfigured", "skill_ids": []}
+    ids = []
+    for cand in batch.candidates:
+        skill = distill_contrastive_delta_skill(
+            skillbank,
+            **cand.payload.to_dict(),
+            source_trajectory_ids=(cand.turn_id,),
+            enabled=True,
+        )
+        if skill is not None:
+            ids.append(skill.id)
+    return {"written": len(ids), "reason": verdict.reason, "skill_ids": ids}

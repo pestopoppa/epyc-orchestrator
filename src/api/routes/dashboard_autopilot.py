@@ -561,12 +561,12 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
         ),
         (
             "q38fn",
-            "Q38FN",
+            "Qwen3.8-27B-Q8_0 + DFlash2-Q8_0",
             "specialist (:8083)",
             "#2dd4bf",
             (0.20, 0.20, 0.65, -0.13),
             0.22,
-            "deployed 4-slot throughput",
+            "deployed 4-slot throughput; model identity: SPECIALIST-SHOWDOWN-4WAY (EIR@7f1aba0ca)",
         ),
         (
             "lfm25",

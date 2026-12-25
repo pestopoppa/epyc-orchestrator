@@ -122,14 +122,26 @@ class UFHControls:
 
     lora_scale: float | None = None
     verbosity: str | None = None
+    #: ``x_terseness_scale`` (thinkingless LoRA); None/0.0 = OFF (legacy byte-identical).
+    terseness_scale: float | None = None
 
     @classmethod
-    def from_values(cls, lora_mode: Any = None, verbosity: Any = None) -> UFHControls:
-        return cls(lora_scale=normalize_lora_mode(lora_mode), verbosity=normalize_verbosity(verbosity))
+    def from_values(
+        cls, lora_mode: Any = None, verbosity: Any = None, terseness_scale: Any = None
+    ) -> UFHControls:
+        return cls(
+            lora_scale=normalize_lora_mode(lora_mode),
+            verbosity=normalize_verbosity(verbosity),
+            terseness_scale=normalize_terseness_scale(terseness_scale),
+        )
 
     @property
     def active(self) -> bool:
-        return self.lora_scale is not None or self.verbosity is not None
+        return (
+            self.lora_scale is not None
+            or self.verbosity is not None
+            or bool(self.terseness_scale)
+        )
 
     def metadata(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -138,6 +150,8 @@ class UFHControls:
             out["lora_scale"] = self.lora_scale
         if self.verbosity is not None:
             out["verbosity"] = self.verbosity
+        if self.terseness_scale:
+            out["terseness_scale"] = self.terseness_scale
         return out
 
 
@@ -258,14 +272,52 @@ def resolve_lora_scale(base_url: str | None) -> float | None:
 def apply_lora_to_payload(payload: dict[str, Any], base_url: str | None) -> dict[str, Any]:
     """Add ``"lora": [{"id", "scale"}]`` for LoRA backends when a mode is requested/configured.
 
-    An explicit caller-supplied ``lora`` field is never overwritten.
+    An explicit caller-supplied ``lora`` field is never overwritten. When only a
+    terseness scale (> 0.0) is bound, the thinkingless adapter entry is applied on LoRA
+    ports and the application is recorded for :func:`thinkingless_application_probe`.
     """
     if SERVER_KEY in payload:
         return payload
     scale = resolve_lora_scale(base_url)
     if scale is not None:
         payload[SERVER_KEY] = [{"id": lora_adapter_id(), "scale": scale}]
+        return payload
+    controls = current_controls()
+    terse = controls.terseness_scale if controls is not None else None
+    if resolve_thinkingless_lora_application(terse, base_url):
+        payload[SERVER_KEY] = [{"id": lora_adapter_id(), "scale": float(terse)}]
+        probe = _APPLIED_PROBE.get()
+        if probe is not None:
+            probe["thinkingless_lora_applied"] = True
     return payload
+
+
+def resolve_thinkingless_lora_application(scale: float | None, base_url: str | None) -> bool:
+    """True ONLY when scale > 0.0 AND ``base_url``'s port is in :func:`lora_ports`."""
+    if scale is None or isinstance(scale, bool):
+        return False
+    try:
+        if not float(scale) > 0.0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return is_lora_backend(base_url)
+
+
+_APPLIED_PROBE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "ufh_thinkingless_probe", default=None
+)
+
+
+@contextlib.contextmanager
+def thinkingless_application_probe() -> Iterator[dict[str, Any]]:
+    """Collect whether a backend payload actually received the thinkingless LoRA."""
+    probe: dict[str, Any] = {"thinkingless_lora_applied": False}
+    token = _APPLIED_PROBE.set(probe)
+    try:
+        yield probe
+    finally:
+        _APPLIED_PROBE.reset(token)
 
 
 # -- Terseness / Thinkingless LoRA (UFH Slice 1; opt-in, default OFF) ---------------------

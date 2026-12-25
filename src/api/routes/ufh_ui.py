@@ -7,6 +7,8 @@ a deterministic echo adapter. No live inference server is required.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -23,12 +25,19 @@ from src.api.a2ui_preference_capture import (
     A2UIValidationError,
     ActionNonceAuthority,
     NonceError,
-    PreferenceCaptureLog,
     PreferenceRejected,
     SignedActionCallback,
     format_a2ui_sse_event,
 )
-from src.ufh_controls import normalize_terseness_scale, thinkingless_lora_payload
+from src.api.ufh_feedback_bridge import UfhFeedbackBridge
+from src.ufh_controls import (
+    UFHControls,
+    controls_scope,
+    normalize_terseness_scale,
+    resolve_thinkingless_lora_application,
+    thinkingless_application_probe,
+    thinkingless_lora_payload,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -118,8 +127,10 @@ def _state(request: Request) -> Any:
     st = request.app.state
     if getattr(st, "ufh_nonce_authority", None) is None:
         st.ufh_nonce_authority = ActionNonceAuthority(secrets.token_bytes(32))
-    if getattr(st, "ufh_preference_log", None) is None:
-        st.ufh_preference_log = PreferenceCaptureLog()
+    if getattr(st, "ufh_feedback_bridge", None) is None:
+        st.ufh_feedback_bridge = UfhFeedbackBridge()
+    # ONE shared hash chain: browser /action and Android /feedback both land here.
+    st.ufh_preference_log = st.ufh_feedback_bridge._log
     if getattr(st, "ufh_session_store", None) is None:
         st.ufh_session_store = InMemorySessionStore()
     if getattr(st, "ufh_active_cancel_tokens", None) is None:
@@ -169,6 +180,68 @@ def _default_provider(prompt: str, ctx: dict[str, Any]):
         yield {"token": word + " "}
 
 
+def _backend_base_url(st: Any, prims: Any = None) -> str | None:
+    url = getattr(st, "ufh_backend_base_url", None)
+    if url:
+        return url
+    try:
+        urls = getattr(prims, "role_urls", None) or {}
+        return urls.get("frontdoor") or next(iter(urls.values()), None)
+    except Exception:  # best-effort probe only
+        return None
+
+
+def _default_orchestrator_stream_provider(request: Request, body: UFHStreamRequest):
+    """Resolve the token provider: test seam first, then the real orchestrator backend.
+
+    Raises a structured 503 when neither is available. Never makes a network call itself.
+    """
+    st = request.app.state
+    seam = getattr(st, "ufh_stream_provider", None)
+    if seam is not None:
+        return seam
+    prims = getattr(st, "llm_primitives", None)
+    if prims is None:
+        raise HTTPException(status_code=503, detail="orchestrator backend not initialized")
+    scale = body.x_terseness_scale if body.x_terseness_scale is not None else body.x_drafter_scale
+    controls = UFHControls(terseness_scale=scale)
+
+    async def provider(prompt: str, ctx: dict[str, Any]):
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        done = object()
+        probe_holder: dict[str, Any] = ctx.setdefault("probe", {})
+
+        def work() -> None:
+            try:
+                with controls_scope(controls), thinkingless_application_probe() as probe:
+                    prims.llm_call(
+                        prompt,
+                        role="frontdoor",
+                        on_chunk=lambda c: loop.call_soon_threadsafe(queue.put_nowait, c),
+                    )
+                    probe_holder.update(probe)
+            except Exception as exc:  # surface as a trace, never crash the stream
+                logger.warning("ufh backend call failed: %s", exc)
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, done)
+
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
+        yield {"role": "frontdoor"}
+        while True:
+            item = await queue.get()
+            if item is done:
+                return
+            if isinstance(item, Exception):
+                yield {"trace": f"backend error: {type(item).__name__}"}
+                continue
+            if isinstance(item, str):
+                yield {"token": item}
+
+    return provider
+
+
 async def _iterate(source: Any):
     if hasattr(source, "__aiter__"):
         async for item in source:
@@ -183,18 +256,20 @@ async def ufh_stream(body: UFHStreamRequest, request: Request) -> StreamingRespo
     st = _state(request)
     terse = body.x_terseness_scale if body.x_terseness_scale is not None else 0.0
     drafter = body.x_drafter_scale if body.x_drafter_scale is not None else 0.0
-    lora_active = (
-        thinkingless_lora_payload(terse) is not None
-        or thinkingless_lora_payload(drafter) is not None
+    provider = _default_orchestrator_stream_provider(request, body)
+    # Active ONLY when a scale > 0 meets a LoRA-capable backend port (not just scale > 0).
+    base_url = _backend_base_url(st, getattr(st, "llm_primitives", None))
+    lora_active = resolve_thinkingless_lora_application(
+        max(terse, drafter), base_url
     )
     cb = st.ufh_nonce_authority.issue(body.session_id, "feedback", "feedback")
-    provider = getattr(st, "ufh_stream_provider", None) or _default_provider
-    ctx = {
+    ctx: dict[str, Any] = {
         "session_id": body.session_id,
         "routing_effort": body.routing_effort,
         "x_terseness_scale": body.x_terseness_scale,
         "x_drafter_scale": body.x_drafter_scale,
         "lora": thinkingless_lora_payload(terse) or thinkingless_lora_payload(drafter),
+        "backend_base_url": base_url,
     }
     token = body.cancel_token
     if token:
@@ -271,7 +346,15 @@ async def ufh_stream(body: UFHStreamRequest, request: Request) -> StreamingRespo
                 yield _sse("cancelled", {"cancel_token": token})
             else:
                 st.ufh_session_store.record(body.session_id, body.prompt, "".join(reply), role)
-                yield _sse("done", {"role": role, "dropped_frames": st.ufh_a2ui_drops})
+                applied = bool(ctx.get("probe", {}).get("thinkingless_lora_applied", lora_active))
+                yield _sse(
+                    "done",
+                    {
+                        "role": role,
+                        "dropped_frames": st.ufh_a2ui_drops,
+                        "thinkingless_lora_applied": applied,
+                    },
+                )
         finally:
             if token:
                 st.ufh_active_cancel_tokens.pop(token, None)
@@ -331,12 +414,16 @@ def ufh_action(body: UFHActionRequest, request: Request) -> dict[str, Any]:
     except NonceError as exc:
         raise HTTPException(status_code=403, detail=f"action rejected: {exc}") from None
     try:
-        ev = st.ufh_preference_log.append(
-            body.proposal_id or body.session_id, "ui", body.decision, "human", body.session_id
+        ev = st.ufh_feedback_bridge.capture(
+            signal=body.decision,
+            turn_id=body.proposal_id or body.session_id,
+            role_path="ui",
+            actor="human",
+            session_id=body.session_id,
         )
-    except PreferenceRejected as exc:
+    except (PreferenceRejected, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    return {"ok": True, "decision": ev.decision, "event_hash": ev.event_hash}
+    return {"ok": True, "decision": ev.signal, "event_hash": ev.chain_hash}
 
 
 # -- sessions -----------------------------------------------------------------------------

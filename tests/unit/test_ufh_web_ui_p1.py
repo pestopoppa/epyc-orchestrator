@@ -18,7 +18,7 @@ from src.api.a2ui_preference_capture import (
     format_a2ui_sse_event,
 )
 from src.api.models.requests import ChatRequest
-from src.api.routes.ufh_ui import CSP, router
+from src.api.routes.ufh_ui import CSP, _default_provider, router
 from src.ufh_controls import normalize_terseness_scale, thinkingless_lora_payload
 
 STATIC = Path(__file__).resolve().parents[2] / "src" / "api" / "static" / "ufh"
@@ -27,8 +27,9 @@ STATIC = Path(__file__).resolve().parents[2] / "src" / "api" / "static" / "ufh"
 def make_client(provider=None):
     app = FastAPI()
     app.include_router(router)
-    if provider is not None:
-        app.state.ufh_stream_provider = provider
+    # Explicit offline test seam (no orchestrator backend in unit tests).
+    app.state.ufh_stream_provider = provider if provider is not None else _default_provider
+    app.state.ufh_backend_base_url = "http://127.0.0.1:8070"
     return app, TestClient(app)
 
 
@@ -268,3 +269,75 @@ def test_stream_terseness_opt_in_and_invalid():
     for bad in (-0.1, 2.5, True):
         r = c.post("/v1/ufh/stream", json={"prompt": "x", "x_terseness_scale": bad})
         assert r.status_code == 422
+
+
+# -- Package 2A glue ------------------------------------------------------------------------
+
+
+def test_lora_active_requires_lora_port_and_scale(monkeypatch):
+    from src.ufh_controls import resolve_thinkingless_lora_application as r
+
+    monkeypatch.delenv("ORCHESTRATOR_UFH_LORA_PORTS", raising=False)
+    assert r(0.5, "http://h:8070") is True
+    assert r(0.0, "http://h:8070") is False and r(None, "http://h:8070") is False
+    assert r(0.5, "http://h:8080") is False and r(0.5, None) is False
+    app, c = make_client()
+    assert stream(c, x_terseness_scale=0.5)[0][1]["thinkingless_lora_active"] is True
+    assert stream(c, x_terseness_scale=0.0)[0][1]["thinkingless_lora_active"] is False
+    app.state.ufh_backend_base_url = "http://127.0.0.1:8080"
+    assert stream(c, x_terseness_scale=0.5)[0][1]["thinkingless_lora_active"] is False
+
+
+def test_apply_lora_payload_terseness_and_byte_identical(monkeypatch):
+    from src.ufh_controls import UFHControls, apply_lora_to_payload, controls_scope
+
+    monkeypatch.delenv("ORCHESTRATOR_UFH_DEFAULT_LORA_MODE", raising=False)
+    assert apply_lora_to_payload({"a": 1}, "http://h:8070") == {"a": 1}
+    with controls_scope(UFHControls(terseness_scale=0.0)):
+        assert apply_lora_to_payload({"a": 1}, "http://h:8070") == {"a": 1}
+    with controls_scope(UFHControls(terseness_scale=0.5)):
+        assert apply_lora_to_payload({"a": 1}, "http://h:8080") == {"a": 1}
+        assert apply_lora_to_payload({"a": 1}, "http://h:8070")["lora"][0]["scale"] == 0.5
+
+
+def test_stream_503_without_backend_or_seam():
+    app = FastAPI()
+    app.include_router(router)
+    r = TestClient(app).post("/v1/ufh/stream", json={"prompt": "hi"})
+    assert r.status_code == 503
+    assert r.json() == {"detail": "orchestrator backend not initialized"}
+
+
+def test_stream_delegates_to_llm_primitives_and_reports_actual_lora():
+    from src.ufh_controls import apply_lora_to_payload
+
+    class Prims:
+        def llm_call(self, prompt, role="worker", on_chunk=None, **kw):
+            apply_lora_to_payload({}, "http://h:8070")
+            for t in ("a ", "b "):
+                on_chunk(t)
+            return "a b "
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.llm_primitives = Prims()
+    app.state.ufh_backend_base_url = "http://h:8070"
+    ev = stream(TestClient(app), x_terseness_scale=0.5)
+    assert [d["text"] for n, d in ev if n == "token"] == ["a ", "b "]
+    assert ev[0][1]["thinkingless_lora_active"] is True
+    assert ev[-1][1]["thinkingless_lora_applied"] is True
+
+
+def test_browser_action_and_android_feedback_share_one_chain():
+    from src.api.routes.ufh_feedback_drawer import router as fb_router
+
+    app, c = make_client()
+    app.include_router(fb_router)
+    nonce = stream(c)[0][1]["action_nonce"]
+    assert c.post("/v1/ufh/action", json=action_body(nonce)).status_code == 200
+    r = c.post("/v1/ufh/feedback", json={"signal": "reject", "turn_id": "t2"})
+    assert r.status_code == 200
+    bridge = app.state.ufh_feedback_bridge
+    assert len(bridge._log) == 2 and bridge.verify_chain() == (True, None)
+    assert app.state.ufh_preference_log is bridge._log
+    assert c.get("/v1/ufh/feedback/verify").json()["valid"] is True

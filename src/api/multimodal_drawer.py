@@ -298,3 +298,125 @@ class MultimodalDrawer:
             phase = "cold_start" if cold else "warm"
             self._latencies[tenant, phase, shape].append((self._clock() - started) * 1000)
             return result
+
+
+# -- Managed ROCm1 :8083 HTTP backend ---------------------------------------------------
+
+#: Conservative per-tenant weight budgets (GiB) used by the default drawer factory.
+DEFAULT_MODEL_NEED_GIB = MappingProxyType({"worker_vision": 8.0, "ernie_image_turbo": 12.0})
+_TENANT_PATHS = MappingProxyType(
+    {"worker_vision": "/v1/chat/completions", "ernie_image_turbo": "/v1/images/generations"}
+)
+
+
+class ManagedRocm1DrawerBackend:
+    """HTTP adapter for the exclusive ROCm1 drawer slot (``:8083``, HIP_VISIBLE_DEVICES=1).
+
+    No network or subprocess activity happens at construction. The HTTP client
+    (``http(method, url, json) -> dict``) and VRAM probe (``smi() -> str`` rocm-smi JSON)
+    are injectable; the defaults only run when a request is actually made.
+    """
+
+    def __init__(
+        self,
+        *,
+        placement: DrawerPlacement | None = None,
+        http: Callable[[str, str, dict[str, Any] | None], dict[str, Any]] | None = None,
+        smi: Callable[[], str] | None = None,
+        timeout_s: float = 60.0,
+    ) -> None:
+        self.placement = placement or DrawerPlacement()
+        self._http = http or self._urllib_http
+        self._smi = smi or self._rocm_smi
+        self._timeout_s = timeout_s
+        self.loaded: DrawerTenant | None = None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.placement.port}"
+
+    def _urllib_http(self, method: str, url: str, body: dict[str, Any] | None) -> dict[str, Any]:
+        import json as _json
+        import urllib.request
+
+        data = None if body is None else _json.dumps(body).encode()
+        req = urllib.request.Request(
+            url, data=data, method=method, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:  # noqa: S310
+            return _json.loads(resp.read() or b"{}")
+
+    def _rocm_smi(self) -> str:
+        import os
+        import subprocess
+
+        env = {**os.environ, **self.placement.env}
+        out = subprocess.run(  # noqa: S603
+            ["rocm-smi", "-d", str(self.placement.device_index), "--showmeminfo", "vram", "--json"],
+            capture_output=True, text=True, timeout=10, check=True, env=env,
+        )
+        return out.stdout
+
+    def query_free_vram_gib(self) -> float:
+        import json as _json
+
+        try:
+            data = _json.loads(self._smi())
+            card = next(iter(data.values()))
+            total = float(card["VRAM Total Memory (B)"])
+            used = float(card["VRAM Total Used Memory (B)"])
+        except (OSError, ValueError, KeyError, StopIteration, TypeError) as exc:
+            raise OSError("rocm-smi VRAM probe failed") from exc
+        return max(total - used, 0.0) / 2**30
+
+    async def drain(self) -> bool:
+        """Drain-preempt: ask the slot to finish in-flight work; True only if confirmed."""
+        try:
+            reply = await asyncio.to_thread(
+                self._http, "POST", f"{self.base_url}/drain", {"preempt": True}
+            )
+        except OSError:
+            return False
+        return reply.get("drained") is True
+
+    async def load(self, tenant: DrawerTenant, placement: DrawerPlacement) -> None:
+        if placement != self.placement:
+            raise DrawerUnavailableError("placement_mismatch")
+        try:
+            await asyncio.to_thread(
+                self._http, "POST", f"{self.base_url}/models/load", {"tenant": tenant}
+            )
+        except OSError as exc:
+            raise DrawerUnavailableError("drawer_backend_unreachable") from exc
+        self.loaded = tenant
+
+    async def invoke(self, tenant: DrawerTenant, payload: dict[str, Any]) -> Any:
+        try:
+            reply = await asyncio.to_thread(
+                self._http, "POST", f"{self.base_url}{_TENANT_PATHS[tenant]}", payload
+            )
+        except OSError as exc:
+            raise DrawerUnavailableError("drawer_backend_unreachable") from exc
+        if tenant == "ernie_image_turbo":
+            return reply.get("image") or (reply.get("data") or [{}])[0].get("b64_json", "")
+        return reply
+
+    async def unload(self, tenant: DrawerTenant) -> None:
+        try:
+            await asyncio.to_thread(
+                self._http, "POST", f"{self.base_url}/models/unload", {"tenant": tenant}
+            )
+        except OSError as exc:
+            raise DrawerUnavailableError("drawer_unload_failed") from exc
+        self.loaded = None
+
+
+def default_drawer() -> MultimodalDrawer:
+    """Default factory: managed ROCm1 backend, Option A (0.0 GiB TTS reservation)."""
+    backend = ManagedRocm1DrawerBackend()
+    return MultimodalDrawer(
+        backend=backend,
+        query_free_vram_gib=backend.query_free_vram_gib,
+        model_need_gib=DEFAULT_MODEL_NEED_GIB,
+        drain_callback=backend.drain,
+    )

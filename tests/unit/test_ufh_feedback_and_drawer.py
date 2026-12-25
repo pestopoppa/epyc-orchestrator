@@ -406,3 +406,53 @@ def test_g35_invalid_backend_image_returns_structured_error():
 def test_g35_rejects_markup_or_invalid_image_reference(image):
     with pytest.raises(A2UIValidationError):
         image_a2ui_frame(image)
+
+
+# -- Package 2A: managed ROCm1 backend + SkillBank drain ------------------------------------
+
+
+def test_managed_rocm1_backend_isolation_and_option_a():
+    import json as _json
+
+    from src.api.multimodal_drawer import ManagedRocm1DrawerBackend, default_drawer
+
+    calls = []
+
+    def http(method, url, body):
+        calls.append((method, url))
+        return {"drained": True}
+
+    smi = lambda: _json.dumps(  # noqa: E731
+        {"card1": {"VRAM Total Memory (B)": str(48 * 2**30), "VRAM Total Used Memory (B)": str(8 * 2**30)}}
+    )
+    backend = ManagedRocm1DrawerBackend(http=http, smi=smi)
+    assert calls == [] and backend.base_url.endswith(":8083")
+    assert backend.placement.env == {"HIP_VISIBLE_DEVICES": "1"}
+    assert backend.query_free_vram_gib() == 40.0
+    assert asyncio.run(backend.drain()) is True
+    drawer = default_drawer()
+    assert drawer.status()["tts_reservation_gib"] == 0.0
+    assert drawer.status()["voice_layout"] == "option_a_pure_cpu"
+    with pytest.raises(OSError):
+        ManagedRocm1DrawerBackend(smi=lambda: "garbage").query_free_vram_gib()
+
+
+def test_skillbank_drain_flag_off_zero_write_and_t4_gated(tmp_path, monkeypatch):
+    from src.api.ufh_feedback_bridge import drain_staged_to_skillbank
+
+    bank = SkillBank(db_path=tmp_path / "skills.db", faiss_path=tmp_path, embedding_dim=8)
+    bridge = UfhFeedbackBridge()
+    capture(bridge, "reject")
+    capture(bridge, "revise", revised_text="Use the shorter answer")
+    gate = run_servelearnbench_drift_gate()
+    assert drain_staged_to_skillbank(bridge, bank, gate)["written"] == 0
+    assert bank.count() == 0
+    monkeypatch.setenv(FLAG, "1")
+    assert drain_staged_to_skillbank(bridge, bank, None)["reason"] == "t4_drift_gate_not_passed"
+    assert bank.count() == 0
+    out = drain_staged_to_skillbank(bridge, bank, gate)
+    assert out["written"] == 1 and bank.count() == 1
+    app_client = make_client(bridge=bridge)
+    app_client.app.state.ufh_skillbank = bank
+    r = app_client.post(f"{FEEDBACK}/drain-skillbank", json={"drift_result": None})
+    assert r.json()["written"] == 0

@@ -12,8 +12,12 @@ object Paths {
     const val VOICE_TURN = "/v1/voice/turn"
     const val UFH_FEEDBACK = "/v1/ufh/feedback"
     const val UFH_CANCEL = "/v1/ufh/cancel"
-    const val STT_INFERENCE = "/inference"
+    const val STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"
     const val TTS_SPEECH = "/v1/audio/speech"
+}
+
+object SttModels {
+    const val OPTION_A = "nemotron_3_5_q8:1120"
 }
 
 /** SSE event types from /chat/stream (type field) and /v1/voice/turn (event: name). */

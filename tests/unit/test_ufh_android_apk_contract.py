@@ -103,6 +103,26 @@ def test_endpoint_lan_helper_semantics():
     assert "o[0] == 10" in src and "in 16..31" in src and "192" in src and "in 64..127" in src
 
 
+def test_option_a_voice_transport():
+    schemas = _kt("transport/ApiSchemas.kt")
+    voice = _kt("transport/VoiceStreamClient.kt")
+    assert 'STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"' in schemas
+    assert 'OPTION_A = "nemotron_3_5_q8:1120"' in schemas
+    assert '"/inference"' not in schemas + voice and "STT_INFERENCE" not in voice
+    assert "cfg().sttBase + Paths.STT_TRANSCRIPTIONS" in voice
+    assert 'addFormDataPart("language", language)' in voice
+    assert 'addFormDataPart("model", SttModels.OPTION_A)' in voice
+    assert "language == Lang.EN || language == Lang.IT" in voice
+    assert 'addFormDataPart("stream", "true")' in voice
+    assert 'snapshot.getBoolean("final")) return snapshot.getString("text")' in voice
+    assert 'JSONObject().put("input", text).put("language", language)' in voice
+    assert "cfg().ttsBase + Paths.TTS_SPEECH" in voice
+    assert 'UFH_CANCEL = "/v1/ufh/cancel"' in schemas
+    barge_in = voice.split("fun bargeIn", 1)[1]
+    assert barge_in.index("stopPlayback()") < barge_in.index("it.cancel()")
+    assert barge_in.index("it.cancel()") < barge_in.index("cfg().apiBase + Paths.UFH_CANCEL")
+
+
 def test_wiring_feedback_cancel_and_buttons():
     s = _kt("transport/ApiSchemas.kt")
     assert '"/v1/ufh/feedback"' in s and '"/v1/ufh/cancel"' in s

@@ -17,6 +17,7 @@ Zero live GPU/CPU model inference is executed.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import dataclasses
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -440,6 +441,7 @@ def test_cs21_factory_defaults_validation_and_teardown():
     assert cfg.pcm_chunk_bytes == DEFAULT_PCM_CHUNK_BYTES == 4096
     assert cfg.incremental_tts is True
     assert cfg.cascade_languages == ("de", "en", "fr", "it")
+    assert cfg.voice_layout == "option_a_pure_cpu"
 
     with pytest.raises(ValueError, match="http://"):
         CascadeBackendConfig(whisper_url="ftp://127.0.0.1:9000")
@@ -450,6 +452,9 @@ def test_cs21_factory_defaults_validation_and_teardown():
     with pytest.raises(ValueError, match="cascade_languages"):
         CascadeBackendConfig(cascade_languages=())
 
+    # Option A (default) requires RAYON_NUM_THREADS=4 and builds Pokka; the
+    # Whisper + QwenTTS loopback path is exercised via the whisper_qwentts layout.
+    cfg = dataclasses.replace(cfg, voice_layout="whisper_qwentts")
     with build_cascade_backend(cfg) as cascade:
         assert isinstance(cascade, CascadeBackend)
         assert isinstance(cascade.transcriber, WhisperHttpTranscriber)
@@ -525,6 +530,7 @@ def test_cs21_loopback_end_to_end_incremental_streaming_pcm_and_metrics(loopback
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
         pcm_chunk_bytes=4096,
         incremental_tts=True,
     )
@@ -604,6 +610,7 @@ def test_cs21_loopback_italian_normalization_and_exact_value_preservation(loopba
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
     )
     with build_cascade_controller(cfg) as controller:
         # Turn 1: Italian incremental normalization (CS-8.L4).
@@ -662,6 +669,7 @@ def test_cs21_loopback_multi_turn_session_continuity(loopback_cascade_env):
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
     )
     with build_cascade_controller(cfg) as controller:
         for idx in range(1, 4):
@@ -713,6 +721,7 @@ def test_cs21_loopback_mid_stream_barge_in_cancellation_and_recovery(loopback_ca
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
     )
     with build_cascade_controller(cfg, audio_queue=audio_queue) as controller:
         stream = controller.respond(VoiceTurn(tid, sid, _wav_bytes(), language="en"))
@@ -785,6 +794,7 @@ def test_cs21_permanent_d8_fallback_and_fail_closed_health(loopback_cascade_env)
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
     )
 
     # A) Absent interlocutor (D8 permanent fallback before any new model exists).
@@ -877,6 +887,7 @@ def test_cs21_incremental_streaming_error_and_missing_preserve_fail_closed(loopb
         whisper_url=env.whisper.url,
         voice_turn_url=env.voice_turn.url,
         qwentts_url=env.qwentts.url,
+        voice_layout="whisper_qwentts",
         qwentts_voice="operator-voice",
     )
     with build_cascade_controller(cfg) as ctrl:

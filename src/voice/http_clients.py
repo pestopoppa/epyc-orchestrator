@@ -42,6 +42,7 @@ from src.voice.language import (
 from src.voice.vad import (
     DEFAULT_SAMPLE_RATE_HZ,
     ControllerVadConfig,
+    Qwen3EotHook,
     SemanticEndOfTurnHook,
     SileroFrameVadAdapter,
     TurnDetector,
@@ -55,6 +56,7 @@ QWEN_TTS_BASE_URL = "http://127.0.0.1:9002"
 WHISPER_PATH = "/inference"
 QWEN_TTS_PATH = "/v1/audio/speech"
 TRANSCRIBE_CPP_PATH = "/v1/audio/transcriptions"
+OPTION_A_STT_DEFAULT_MODEL = "nemotron_3_5_q8:1120"
 POKKA_REQUIRED_RAYON_THREADS = 4
 DEFAULT_PCM_CHUNK_BYTES = 4096
 MAX_WAV_BYTES = 25 * 1024 * 1024
@@ -229,25 +231,33 @@ class WhisperHttpTranscriber:
 
 
 class TranscribeCppStreamingTranscriber:
-    """Client for a managed transcribe.cpp bridge serving Parakeet v3 Q8.
+    """Client for a managed streaming STT bridge, defaulting to Nemotron.
 
     The bridge accepts a bounded WAV multipart upload and streams SSE snapshots
     with JSON fields ``text`` (the full hypothesis) and ``final`` (a boolean).
     """
 
     def __init__(
-        self, client: httpx.Client, *, base_url: str = WHISPER_BASE_URL, timeout_s: float = 90.0
+        self,
+        client: httpx.Client,
+        *,
+        base_url: str = WHISPER_BASE_URL,
+        timeout_s: float = 90.0,
+        model: str = OPTION_A_STT_DEFAULT_MODEL,
     ) -> None:
         if not isinstance(client, httpx.Client):
             raise TypeError("client must be an httpx.Client")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
         self._client = client
         self._url = base_url.rstrip("/") + TRANSCRIBE_CPP_PATH
         self._health_url = base_url.rstrip("/") + "/health"
         self._timeout = httpx.Timeout(timeout_s)
+        self._model = model
 
     def stream_transcripts(self, audio: bytes, *, language: str | None = None) -> Iterator[str]:
         _require_wav(audio)
-        form = {"stream": "true"}
+        form = {"stream": "true", "model": self._model}
         if language is not None:
             form["language"] = primary_language_tag(language)
         try:
@@ -990,10 +1000,11 @@ def _validate_positive_timeout(value: Any, name: str) -> float:
 
 @dataclass(frozen=True)
 class CascadeBackendConfig:
-    """Select the UFH CPU stack explicitly or keep the Phase 4 Whisper/Qwen stack.
+    """Default to the UFH CPU stack, with explicit Whisper/Qwen compatibility.
 
     The STT and TTS URLs, timeouts and injected clients/transports are shared
     by both layouts through the existing whisper and qwentts settings.
+    A legacy Whisper VAD config on its own selects the Whisper/Qwen layout.
     """
 
     whisper_url: str = WHISPER_BASE_URL
@@ -1010,15 +1021,34 @@ class CascadeBackendConfig:
     tts_language: str | None = None
     cascade_languages: tuple[str, ...] = tuple(sorted(DEFAULT_CASCADE_LANGUAGES))
     whisper_vad_config: WhisperBuiltInVadConfig | None = None
-    voice_layout: str = "whisper_qwentts"
+    voice_layout: str | None = None
     option_a_use_whisper: bool = False
     pcm_capture_hook: HumanPcmCaptureHook | None = None
+    option_a_stt_model: str = OPTION_A_STT_DEFAULT_MODEL
+    tts_backend: str | None = None
 
     def __post_init__(self) -> None:
+        if self.tts_backend not in (None, "qwen_tts", "pokka_mini"):
+            raise ValueError("tts_backend must be qwen_tts, pokka_mini, or None")
+        if self.voice_layout is None:
+            legacy = self.tts_backend == "qwen_tts" or (
+                self.tts_backend is None
+                and self.whisper_vad_config is not None
+                and not self.option_a_use_whisper
+            )
+            object.__setattr__(
+                self, "voice_layout", "whisper_qwentts" if legacy else "option_a_pure_cpu"
+            )
         if self.voice_layout not in ("whisper_qwentts", "option_a_pure_cpu"):
             raise ValueError("voice_layout must be whisper_qwentts or option_a_pure_cpu")
+        if self.tts_backend is not None:
+            expected_tts = "pokka_mini" if self.voice_layout == "option_a_pure_cpu" else "qwen_tts"
+            if self.tts_backend != expected_tts:
+                raise ValueError("tts_backend conflicts with voice_layout")
         if not isinstance(self.option_a_use_whisper, bool):
             raise TypeError("option_a_use_whisper must be a bool")
+        if not isinstance(self.option_a_stt_model, str) or not self.option_a_stt_model.strip():
+            raise ValueError("option_a_stt_model must be a non-empty string")
         object.__setattr__(
             self, "whisper_url", _validate_http_base_url(self.whisper_url, "whisper_url")
         )
@@ -1213,6 +1243,7 @@ def build_cascade_backend(
                 whisper_client,
                 base_url=cfg.whisper_url,
                 timeout_s=cfg.whisper_timeout_s,
+                model=cfg.option_a_stt_model,
             )
         else:
             transcriber = WhisperHttpTranscriber(
@@ -1273,6 +1304,7 @@ def build_cascade_controller(
     on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
     env: Mapping[str, str] | None = None,
     silero_vad: SileroFrameVadAdapter | None = None,
+    qwen3_eot_client: httpx.Client | None = None,
     **controller_kwargs: Any,
 ) -> VoiceController:
     """Build a ``VoiceController`` wired to the HTTP cascade (permanent D8 fallback)."""
@@ -1280,12 +1312,17 @@ def build_cascade_controller(
     if silero_vad is not None:
         if controller_kwargs.get("turn_detector") is not None:
             raise ValueError("supply either silero_vad or turn_detector")
+        option_a = cfg.voice_layout == "option_a_pure_cpu"
+        vad_config = (
+            ControllerVadConfig.for_cs22_v1()
+            if option_a
+            else ControllerVadConfig(vad_mode="silero_adapter")
+        )
+        semantic_hook = Qwen3EotHook(qwen3_eot_client, env=env) if option_a else SemanticEndOfTurnHook()
         controller_kwargs["turn_detector"] = TurnDetector(
-            ControllerVadConfig(vad_mode="silero_adapter"),
+            vad_config,
             detector=silero_vad,
-            semantic_hook=SemanticEndOfTurnHook(
-                three_state=cfg.voice_layout == "option_a_pure_cpu",
-            ),
+            semantic_hook=semantic_hook,
         )
     owns_cascade = cascade_backend is None
     cascade = (

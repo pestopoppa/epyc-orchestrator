@@ -7,8 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.a2ui_preference_capture import A2UIFrame, A2UIValidationError
-from src.api.multimodal_drawer import DrawerTenant, DrawerUnavailableError, MultimodalDrawer
-from src.api.ufh_feedback_bridge import Actor, Signal, UfhFeedbackBridge
+from src.api.multimodal_drawer import DrawerTenant, DrawerUnavailableError, MultimodalDrawer, default_drawer
+from src.api.ufh_feedback_bridge import (
+    Actor,
+    Signal,
+    UfhFeedbackBridge,
+    drain_staged_to_skillbank,
+)
 
 router = APIRouter(prefix="/v1/ufh", tags=["UFH"])
 
@@ -44,7 +49,7 @@ async def get_feedback_bridge(request: Request) -> UfhFeedbackBridge:
 async def get_drawer(request: Request) -> MultimodalDrawer:
     drawer = getattr(request.app.state, "ufh_multimodal_drawer", None)
     if drawer is None:
-        drawer = request.app.state.ufh_multimodal_drawer = MultimodalDrawer()
+        drawer = request.app.state.ufh_multimodal_drawer = default_drawer()
     return drawer
 
 
@@ -72,6 +77,20 @@ def stage_skillbank(bridge: FeedbackBridge) -> dict[str, Any]:
         return asdict(bridge.stage_skillbank_contrastive())
     except ValueError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
+
+
+class DrainSkillbankRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    drift_result: dict[str, Any] | None = None
+
+
+@router.post("/feedback/drain-skillbank")
+def drain_skillbank(
+    body: DrainSkillbankRequest, bridge: FeedbackBridge, request: Request
+) -> dict[str, Any]:
+    skillbank = getattr(request.app.state, "ufh_skillbank", None)
+    return drain_staged_to_skillbank(bridge, skillbank, body.drift_result)
 
 
 @router.get("/drawer/status")
