@@ -1825,8 +1825,13 @@ def _candidate_labels(question: Question) -> list[str]:
 # WIP — see handoffs/active/typed-decision-plane.md TD-1d.4). Not called from
 # any production path. TD-1d.0's 2026-09-18 re-measurement found this shape a
 # LOSER on the frozen stack (native_pq3 2.67x, slower than id_only-serial's
-# 9.60x; the exclusive `heavy_model` lock serializes concurrent `llm_call`s
-# end to end today, so the fan-out buys nothing over that lock). It is kept,
+# 9.60x; at that time the exclusive `heavy_model` lock serialized concurrent
+# `llm_call`s end to end. SUPERSEDED for GPU islands (TD-1d.2b):
+# epyc-orchestrator@e194e9f8d takes a SHARED lock (LOCK_SH, per-device file)
+# for pure-GPU islands, so GPU calls fan out while CPU islands keep the
+# exclusive cross-process `heavy_model.lock`. Live proof 2026-12-13
+# (EIR@981fd8b8f): 4 concurrent :8083 calls (np=4) -> HTTP 200 4/4, 16.57 s
+# wall vs 63.71 s summed = 3.84x. CPU-island serialization still holds). It is kept,
 # still exercised by unit tests against fake primitives, as the harness for
 # any FUTURE runtime choice that removes that serialization (a real
 # multi-slot readout, or a lock policy change) — re-litigate against TD-1d.0

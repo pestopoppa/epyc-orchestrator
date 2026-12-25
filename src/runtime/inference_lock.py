@@ -3,6 +3,12 @@
 Heavy models acquire an exclusive lock. Light roles (workers/embedders)
 acquire a shared lock and may run concurrently only when no heavy lock
 is held. This enforces CPU exclusivity across uvicorn workers.
+
+Pure-GPU island roles take a shared lock (LOCK_SH) on a per-device file that
+no CPU role locks, so GPU calls fan out concurrently (epyc-orchestrator@
+e194e9f8d; live proof 2026-12-13 EIR@981fd8b8f: 4 concurrent :8083 np=4 calls,
+4/4 HTTP 200, 16.57 s wall vs 63.71 s summed = 3.84x). Only CPU heavy roles
+are serialized by ``heavy_model.lock``.
 """
 
 from __future__ import annotations
