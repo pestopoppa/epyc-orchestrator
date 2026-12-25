@@ -135,6 +135,7 @@ class CascadeBackend:
         clock: Callable[[], float] = time.perf_counter,
         on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
         owned_resources: Iterable[Any] = (),
+        pcm_capture_hook: Callable[[VoiceTurn], None] | None = None,
     ) -> None:
         """``tts_text_normalization`` rewrites numbers, units and letter acronyms into words
         (Italian only, ``src.voice.tts_text_normalize``) on the text handed to the synthesizer.
@@ -177,6 +178,7 @@ class CascadeBackend:
         self._clock = clock
         self._on_turn_metrics = on_turn_metrics
         self._owned_resources = tuple(owned_resources)
+        self._pcm_capture_hook = pcm_capture_hook
         self._closed = False
         self._turn_lock = threading.Lock()
         self._active_cancel_events: list[threading.Event] = []
@@ -366,6 +368,8 @@ class CascadeBackend:
         try:
             if cancel_event.is_set():
                 return
+            if self._pcm_capture_hook is not None:
+                self._pcm_capture_hook(turn)
             if turn.transcript is not None:
                 transcript = turn.transcript
             else:

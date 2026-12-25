@@ -36,6 +36,8 @@ DEFAULT_HESITATION_GRACE_MS = 350
 DEFAULT_SPEECH_PAD_MS = 64
 DEFAULT_MAX_TURN_MS = 30_000
 
+EotState = Literal["finished", "unfinished", "wait"]
+
 WHISPER_CPP_TEST_FIXTURE_SILERO_PATH = (
     "/mnt/raid0/llm/whisper.cpp/models/for-tests-silero-v6.2.0-ggml.bin"
 )
@@ -624,15 +626,19 @@ class SemanticEotDecision:
     extra_grace_ms: int
     reason: str
     matched_token: str | None = None
+    state: EotState = "finished"
 
 
 class SemanticEndOfTurnHook:
     """Optional multilingual hesitation/incomplete-clause hook (en/it/de/fr)."""
 
-    def __init__(self, *, hesitation_grace_ms: int = DEFAULT_HESITATION_GRACE_MS) -> None:
+    def __init__(
+        self, *, hesitation_grace_ms: int = DEFAULT_HESITATION_GRACE_MS, three_state: bool = False
+    ) -> None:
         self._hesitation_grace_ms = _validate_int(
             hesitation_grace_ms, "hesitation_grace_ms", minimum=0
         )
+        self.three_state = _validate_bool(three_state, "three_state")
 
     @property
     def hesitation_grace_ms(self) -> int:
@@ -651,7 +657,7 @@ class SemanticEndOfTurnHook:
         text = partial_transcript.strip()
         if not text:
             return SemanticEotDecision(False, 0, "empty_partial_transcript", None)
-        if self._hesitation_grace_ms == 0:
+        if self._hesitation_grace_ms == 0 and not self.three_state:
             return SemanticEotDecision(False, 0, "hesitation_grace_disabled", None)
 
         lang = primary_language_tag(language) if language is not None else None
@@ -672,22 +678,22 @@ class SemanticEndOfTurnHook:
         for phrase in multiword:
             if cleaned_tail == phrase or cleaned_tail.endswith(f" {phrase}"):
                 return SemanticEotDecision(
-                    True, self._hesitation_grace_ms, "trailing_multiword_filler", phrase
+                    True, self._hesitation_grace_ms, "trailing_multiword_filler", phrase, "wait"
                 )
 
         words = _WORD_RE.findall(cleaned_tail)
         last_word = words[-1] if words else ""
         if last_word in fillers:
             return SemanticEotDecision(
-                True, self._hesitation_grace_ms, "trailing_hesitation_filler", last_word
+                True, self._hesitation_grace_ms, "trailing_hesitation_filler", last_word, "wait"
             )
         if last_word in incomplete_tokens:
             return SemanticEotDecision(
-                True, self._hesitation_grace_ms, "incomplete_clause_token", last_word
+                True, self._hesitation_grace_ms, "incomplete_clause_token", last_word, "unfinished"
             )
         if _CONTINUATION_PUNCT_RE.search(text):
             return SemanticEotDecision(
-                True, self._hesitation_grace_ms, "continuation_punctuation", text[-1]
+                True, self._hesitation_grace_ms, "continuation_punctuation", text[-1], "wait"
             )
         if _TERMINAL_PUNCT_RE.search(text):
             return SemanticEotDecision(False, 0, "complete_terminal_punctuation", None)
@@ -728,6 +734,9 @@ class EndOfTurnPolicy:
         if self._semantic_hook is None:
             return base_ms, False, None
         decision = self._semantic_hook.evaluate(partial_transcript, language=language)
+        if self._semantic_hook.three_state and decision.state == "unfinished":
+            # Keep listening until the hypothesis changes or the turn cap fires.
+            return base_ms + self._config.max_turn_ms, True, decision.reason
         if not decision.extend:
             return base_ms, False, decision.reason
         grace = min(decision.extra_grace_ms, self._config.hesitation_grace_ms)

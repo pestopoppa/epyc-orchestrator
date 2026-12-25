@@ -33,6 +33,7 @@ BARGE_IN_STAGE_ORDER: tuple[str, str, str] = (
     STAGE_CANCEL_INTERLOCUTOR_AND_VOCODER,
     STAGE_CANCEL_ORCHESTRATOR_CALL,
 )
+BARGE_IN_SLO_MS = 150.0
 
 
 def _require_non_empty(value: Any, name: str) -> str:
@@ -212,6 +213,19 @@ def summarize_barge_in_latencies(results: Sequence[BargeInResult]) -> BargeInLat
         all_clean=all(r.completed_cleanly for r in results),
         samples_ms=tuple(round(r.total_cancel_ms, 4) for r in results),
     )
+
+
+def assert_barge_in_slo(
+    summary: BargeInLatencySummary, max_ms: float = BARGE_IN_SLO_MS
+) -> None:
+    """Check audio stop and vocoder cancellation timing. Probe slot reuse separately."""
+    if not (
+        summary.all_clean
+        and summary.all_ordered
+        and 0 <= summary.audio_stopped_max_ms < max_ms
+        and 0 <= summary.interlocutor_vocoder_max_ms < max_ms
+    ):
+        raise AssertionError(f"barge-in must stop audio and the vocoder in under {max_ms:g} ms")
 
 
 def run_concurrent_stage2(

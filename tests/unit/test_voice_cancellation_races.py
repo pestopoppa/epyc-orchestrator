@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import httpx
 
+from src.voice.barge_in import BARGE_IN_SLO_MS, assert_barge_in_slo, summarize_barge_in_latencies
 from src.voice.cascade import CascadeBackend
 from src.voice.contracts import RetainCancelChoice, VoiceEvent, VoiceTurn
 from src.voice.controller import VoiceController
-from src.voice.http_clients import VoiceTurnSseClient
+from src.voice.http_clients import (
+    CascadeBackendConfig,
+    InMemoryAudioQueue,
+    PokkaMiniHttpSynthesizer,
+    VoiceTurnSseClient,
+    build_cascade_backend,
+    build_cascade_controller,
+)
 
 
 class _BufferedTurn(httpx.SyncByteStream):
@@ -205,3 +214,81 @@ def test_cancel_signal_and_response_snapshot_cannot_target_different_generations
         for stream in replacement:
             stream.close()
         client.close()
+
+
+def test_option_a_barge_in_silences_audio_and_releases_pokka_slot_before_old_stream_drains():
+    class BufferedPcm(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self):
+            yield b"\x01\x00"
+            yield b"\x02\x00"
+
+        def close(self):
+            self.closed = True
+
+    streams = []
+
+    def handle_pokka(request):
+        assert request.url.port == 9002
+        if request.method == "GET":
+            return httpx.Response(200, json={"status": "ok"})
+        stream = BufferedPcm()
+        streams.append(stream)
+        return httpx.Response(200, headers={"content-type": "audio/pcm"}, stream=stream)
+
+    queue = InMemoryAudioQueue()
+    route_client, _, _ = _client()
+    config = CascadeBackendConfig(voice_layout="option_a_pure_cpu")
+    with (
+        route_client,
+        build_cascade_backend(
+            config,
+            whisper_client=route_client,
+            voice_turn_client=route_client,
+            qwentts_transport=httpx.MockTransport(handle_pokka),
+            env={"RAYON_NUM_THREADS": "4"},
+        ) as backend,
+        build_cascade_controller(config, cascade_backend=backend, audio_queue=queue) as controller,
+    ):
+        pokka = backend.synthesizer
+        assert isinstance(pokka, PokkaMiniHttpSynthesizer)
+        old = controller.respond(VoiceTurn("old", "session", b"", transcript="first request"))
+        for event in old:
+            if event.kind == "audio_chunk":
+                queue.enqueue("session", "old", event.payload)
+                break
+        assert queue.pending_frames("session", "old") == 1
+
+        started = time.perf_counter()
+        result = controller.barge_in("session", "old", raise_on_error=True)
+        assert queue.pending_frames("session", "old") == 0
+        assert streams[0].closed
+        assert result.interlocutor_vocoder_stopped_ms is not None
+        assert_barge_in_slo(summarize_barge_in_latencies([result]))
+
+        replacement = pokka.stream_pcm("next request", language="en")
+        try:
+            assert next(replacement) == b"\x01\x00"
+            assert (time.perf_counter() - started) * 1000 < BARGE_IN_SLO_MS
+            assert list(old) == []
+            assert not streams[1].closed
+            assert list(replacement) == [b"\x02\x00"]
+        finally:
+            replacement.close()
+            old.close()
+
+
+def test_cancelled_unstarted_pokka_reservation_cannot_retire_replacement():
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, headers={"content-type": "audio/pcm"}, content=b"\x00\x00")
+    )
+    with httpx.Client(transport=transport) as client:
+        pokka = PokkaMiniHttpSynthesizer(client, env={"RAYON_NUM_THREADS": "4"})
+        old = pokka.stream_pcm("old")
+        pokka.cancel()
+        new = pokka.stream_pcm("new")
+        old.close()
+        pokka.cancel()
+        assert list(new) == []
+        assert list(pokka.stream_pcm("next")) == [b"\x00\x00"]

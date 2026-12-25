@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 import importlib
 import io
@@ -21,6 +21,7 @@ import threading
 import wave
 from pathlib import Path
 from typing import Any, Iterable, Iterator, TextIO
+from uuid import uuid4
 
 import httpx
 
@@ -38,7 +39,14 @@ from src.voice.language import (
     normalize_supported_languages,
     primary_language_tag,
 )
-from src.voice.vad import WhisperBuiltInVadConfig
+from src.voice.vad import (
+    DEFAULT_SAMPLE_RATE_HZ,
+    ControllerVadConfig,
+    SemanticEndOfTurnHook,
+    SileroFrameVadAdapter,
+    TurnDetector,
+    WhisperBuiltInVadConfig,
+)
 
 
 WHISPER_BASE_URL = "http://127.0.0.1:9000"
@@ -46,6 +54,8 @@ VOICE_TURN_BASE_URL = "http://127.0.0.1:8000"
 QWEN_TTS_BASE_URL = "http://127.0.0.1:9002"
 WHISPER_PATH = "/inference"
 QWEN_TTS_PATH = "/v1/audio/speech"
+TRANSCRIBE_CPP_PATH = "/v1/audio/transcriptions"
+POKKA_REQUIRED_RAYON_THREADS = 4
 DEFAULT_PCM_CHUNK_BYTES = 4096
 MAX_WAV_BYTES = 25 * 1024 * 1024
 MAX_TRANSCRIPT_CHARS = 1_000_000
@@ -61,6 +71,22 @@ PCM_SAMPLE_FORMAT = "s16le"
 
 class VoiceServiceError(RuntimeError):
     """A configured speech-service request failed its transport contract."""
+
+
+def assert_pokka_rayon_threads(env: Mapping[str, str] | None = None) -> None:
+    """Fail fast unless the Pokka process is configured for its four-thread CPU profile."""
+    threads = (os.environ if env is None else env).get("RAYON_NUM_THREADS")
+    if threads != str(POKKA_REQUIRED_RAYON_THREADS):
+        raise ValueError("Pokka Mini requires explicit RAYON_NUM_THREADS=4 (SpinPool performance)")
+
+
+def _speech_service_healthy(client: httpx.Client, url: str) -> bool:
+    try:
+        response = client.get(url, timeout=httpx.Timeout(2.0))
+        response.raise_for_status()
+        return response.json() == {"status": "ok"}
+    except (httpx.HTTPError, ValueError):
+        return False
 
 
 def _bounded_sse_lines(response: httpx.Response) -> Iterator[str]:
@@ -199,18 +225,80 @@ class WhisperHttpTranscriber:
         return text
 
     def health(self) -> bool:
+        return _speech_service_healthy(self._client, self._health_url)
+
+
+class TranscribeCppStreamingTranscriber:
+    """Client for a managed transcribe.cpp bridge serving Parakeet v3 Q8.
+
+    The bridge accepts a bounded WAV multipart upload and streams SSE snapshots
+    with JSON fields ``text`` (the full hypothesis) and ``final`` (a boolean).
+    """
+
+    def __init__(
+        self, client: httpx.Client, *, base_url: str = WHISPER_BASE_URL, timeout_s: float = 90.0
+    ) -> None:
+        if not isinstance(client, httpx.Client):
+            raise TypeError("client must be an httpx.Client")
+        self._client = client
+        self._url = base_url.rstrip("/") + TRANSCRIBE_CPP_PATH
+        self._health_url = base_url.rstrip("/") + "/health"
+        self._timeout = httpx.Timeout(timeout_s)
+
+    def stream_transcripts(self, audio: bytes, *, language: str | None = None) -> Iterator[str]:
+        _require_wav(audio)
+        form = {"stream": "true"}
+        if language is not None:
+            form["language"] = primary_language_tag(language)
         try:
-            response = self._client.get(self._health_url, timeout=httpx.Timeout(2.0))
-            response.raise_for_status()
-            return response.json() == {"status": "ok"}
-        except (httpx.HTTPError, ValueError):
-            return False
+            with self._client.stream(
+                "POST",
+                self._url,
+                files={"file": ("turn.wav", audio, "audio/wav")},
+                data=form,
+                headers={"Accept": "text/event-stream"},
+                timeout=self._timeout,
+            ) as response:
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").split(";", 1)[0]
+                if content_type.strip().lower() != "text/event-stream":
+                    raise VoiceServiceError("transcribe.cpp bridge returned a non-SSE response")
+                data_lines: list[str] = []
+                for line in _bounded_sse_lines(response):
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip(" "))
+                    elif not line and data_lines:
+                        payload = json.loads("\n".join(data_lines))
+                        data_lines.clear()
+                        text = payload.get("text") if isinstance(payload, dict) else None
+                        final = payload.get("final") if isinstance(payload, dict) else None
+                        if (
+                            not isinstance(text, str)
+                            or len(text) > MAX_TRANSCRIPT_CHARS
+                            or not isinstance(final, bool)
+                        ):
+                            raise VoiceServiceError("transcribe.cpp bridge emitted a malformed snapshot")
+                        yield text
+                        if final:
+                            return
+                raise VoiceServiceError("transcribe.cpp bridge ended without a final transcript")
+        except (httpx.HTTPError, json.JSONDecodeError) as exc:
+            raise VoiceServiceError("transcribe.cpp transcription request failed") from exc
+
+    def transcribe(self, audio: bytes, *, language: str | None = None) -> str:
+        text = ""
+        for text in self.stream_transcripts(audio, language=language):
+            pass
+        return text
+
+    def health(self) -> bool:
+        return _speech_service_healthy(self._client, self._health_url)
 
 
-class QwenTtsHttpSynthesizer:
-    """Stream Qwen TTS's documented mono 24 kHz signed-16 PCM response."""
+class _PcmHttpSynthesizer:
+    """Shared mono 24 kHz s16le HTTP streaming and cancellation."""
 
-    supports_language_param: bool = False
+    _service_name: str
 
     def __init__(
         self,
@@ -239,45 +327,47 @@ class QwenTtsHttpSynthesizer:
         self._timeout = httpx.Timeout(timeout_s)
         self._pcm_chunk_bytes = pcm_chunk_bytes
         self._lock = threading.Lock()
-        self._active_response: httpx.Response | None = None
-        self._stream_active = False
-        self._cancel_requested = threading.Event()
+        self._active_stream: _ReservedPcmStream | None = None
 
-    def stream_pcm(self, text: str, *, language: str | None = None) -> Iterable[bytes]:
+    def stream_pcm(self, text: str, *, language: str | None = None) -> _ReservedPcmStream:
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_SPEECH_TEXT_CHARS:
             raise ValueError("speech text must be non-empty and within the size limit")
-        if language is not None:
-            raise ValueError("the pinned Qwen TTS HTTP contract has no language field")
+        payload = self._speech_payload(text, language)
+        with self._lock:
+            if self._active_stream is not None:
+                raise VoiceServiceError(f"a {self._service_name} stream is already active")
+            stream = _ReservedPcmStream(self, payload)
+            self._active_stream = stream
+        return stream
+
+    def _speech_payload(self, text: str, language: str | None) -> dict[str, str]:
         payload: dict[str, str] = {"input": text, "response_format": "pcm"}
         if self._voice is not None:
             payload["voice"] = self._voice
-        with self._lock:
-            if self._stream_active:
-                raise VoiceServiceError("a Qwen TTS stream is already active")
-            self._stream_active = True
-            self._cancel_requested.clear()
-        return _ReservedPcmStream(self, payload)
+        return payload
 
-    def _stream(self, payload: dict[str, str]) -> Iterable[bytes]:
+    def _stream(
+        self, stream: _ReservedPcmStream, payload: dict[str, str]
+    ) -> Generator[bytes, None, None]:
         total = 0
         chunk_count = 0
         try:
-            if self._cancel_requested.is_set():
+            if stream.cancel_requested.is_set():
                 return
             with self._client.stream(
                 "POST", self._url, json=payload, timeout=self._timeout
             ) as response:
                 with self._lock:
-                    self._active_response = response
-                    cancelled = self._cancel_requested.is_set()
+                    stream.response = response
+                    cancelled = stream.cancel_requested.is_set()
                 if cancelled:
                     return
                 response.raise_for_status()
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if content_type != "audio/pcm":
-                    raise VoiceServiceError("Qwen TTS returned a non-PCM response")
+                    raise VoiceServiceError(f"{self._service_name} returned a non-PCM response")
                 for raw_chunk in response.iter_bytes():
-                    if self._cancel_requested.is_set():
+                    if stream.cancel_requested.is_set():
                         return
                     if not isinstance(raw_chunk, bytes) or not raw_chunk:
                         continue
@@ -290,52 +380,53 @@ class QwenTtsHttpSynthesizer:
                             for offset in range(0, len(raw_chunk), step)
                         )
                     for chunk in slices:
-                        if self._cancel_requested.is_set():
+                        if stream.cancel_requested.is_set():
                             return
                         if chunk_count >= MAX_PCM_CHUNKS:
-                            raise VoiceServiceError("Qwen TTS exceeded the PCM chunk limit")
+                            raise VoiceServiceError(f"{self._service_name} exceeded the PCM chunk limit")
                         total += len(chunk)
                         if total > MAX_PCM_BYTES:
-                            raise VoiceServiceError("Qwen TTS exceeded the PCM byte limit")
+                            raise VoiceServiceError(f"{self._service_name} exceeded the PCM byte limit")
                         chunk_count += 1
                         yield chunk
         except httpx.HTTPError as exc:
-            if not self._cancel_requested.is_set():
-                raise VoiceServiceError("Qwen TTS request failed") from exc
+            if not stream.cancel_requested.is_set():
+                raise VoiceServiceError(f"{self._service_name} request failed") from exc
         finally:
-            with self._lock:
-                self._active_response = None
-                self._stream_active = False
+            self._release_stream(stream)
 
-    def _abandon_unstarted_stream(self) -> None:
+    def _release_stream(self, stream: _ReservedPcmStream) -> None:
         with self._lock:
-            if self._active_response is None:
-                self._cancel_requested.set()
-                self._stream_active = False
+            stream.response = None
+            if self._active_stream is stream:
+                self._active_stream = None
 
     def cancel(self) -> None:
-        self._cancel_requested.set()
         with self._lock:
-            response = self._active_response
-        if response is not None:
-            response.close()
+            stream = self._active_stream
+            if stream is None or stream.cancel_requested.is_set():
+                return
+            stream.cancel_requested.set()
+            response = stream.response
+        try:
+            if response is not None:
+                # The speech bridge uses client disconnect to stop the server-side stream.
+                response.close()
+        finally:
+            self._release_stream(stream)
 
     def health(self) -> bool:
-        try:
-            response = self._client.get(self._health_url, timeout=httpx.Timeout(2.0))
-            response.raise_for_status()
-            return response.json() == {"status": "ok"}
-        except (httpx.HTTPError, ValueError):
-            return False
+        return _speech_service_healthy(self._client, self._health_url)
 
 
 class _ReservedPcmStream:
     """Own a reserved stream even when callers close it before first iteration."""
 
-    def __init__(self, owner: QwenTtsHttpSynthesizer, payload: dict[str, str]) -> None:
+    def __init__(self, owner: _PcmHttpSynthesizer, payload: dict[str, str]) -> None:
         self._owner = owner
-        self._iterator = iter(owner._stream(payload))
-        self._started = False
+        self.cancel_requested = threading.Event()
+        self.response: httpx.Response | None = None
+        self._iterator = owner._stream(self, payload)
         self._closed = False
 
     def __iter__(self) -> "_ReservedPcmStream":
@@ -344,7 +435,6 @@ class _ReservedPcmStream:
     def __next__(self) -> bytes:
         if self._closed:
             raise StopIteration
-        self._started = True
         try:
             return next(self._iterator)
         except StopIteration:
@@ -355,11 +445,59 @@ class _ReservedPcmStream:
         if self._closed:
             return
         self._closed = True
-        close = getattr(self._iterator, "close", None)
-        if close is not None:
-            close()
-        if not self._started:
-            self._owner._abandon_unstarted_stream()
+        self._iterator.close()
+        self._owner._release_stream(self)
+
+
+class QwenTtsHttpSynthesizer(_PcmHttpSynthesizer):
+    """Stream Qwen TTS's documented mono 24 kHz signed-16 PCM response."""
+
+    supports_language_param = False
+    _service_name = "Qwen TTS"
+
+    def _speech_payload(self, text: str, language: str | None) -> dict[str, str]:
+        if language is not None:
+            raise ValueError("the pinned Qwen TTS HTTP contract has no language field")
+        return super()._speech_payload(text, language)
+
+
+class PokkaMiniHttpSynthesizer(_PcmHttpSynthesizer):
+    """Stream mono 24 kHz s16le PCM from the managed Pokka Mini HTTP bridge.
+
+    Pokka code and weights are Apache-2.0. Default voices: en-us-f (CC0-1.0)
+    and the Pokka Italian preset it (CC-BY-4.0, bgub/pokka).
+    """
+
+    supports_language_param = True
+    _service_name = "Pokka Mini TTS"
+
+    def __init__(
+        self,
+        client: httpx.Client,
+        *,
+        base_url: str = QWEN_TTS_BASE_URL,
+        voice: str | None = None,
+        timeout_s: float = 120.0,
+        pcm_chunk_bytes: int | None = None,
+        language: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        assert_pokka_rayon_threads(env)
+        super().__init__(
+            client,
+            base_url=base_url,
+            voice=voice,
+            timeout_s=timeout_s,
+            pcm_chunk_bytes=pcm_chunk_bytes,
+        )
+        self._language = primary_language_tag(language) if language is not None else "en"
+
+    def _speech_payload(self, text: str, language: str | None) -> dict[str, str]:
+        lang = primary_language_tag(language) if language is not None else self._language
+        payload = super()._speech_payload(text, language)
+        payload["language"] = lang
+        payload.setdefault("voice", {"en": "en-us-f", "it": "it"}.get(lang, lang))
+        return payload
 
 
 class VoiceTurnSseClient:
@@ -852,7 +990,11 @@ def _validate_positive_timeout(value: Any, name: str) -> float:
 
 @dataclass(frozen=True)
 class CascadeBackendConfig:
-    """Configuration for wiring the Whisper -> /v1/voice/turn -> QwenTTS cascade."""
+    """Select the UFH CPU stack explicitly or keep the Phase 4 Whisper/Qwen stack.
+
+    The STT and TTS URLs, timeouts and injected clients/transports are shared
+    by both layouts through the existing whisper and qwentts settings.
+    """
 
     whisper_url: str = WHISPER_BASE_URL
     voice_turn_url: str = VOICE_TURN_BASE_URL
@@ -868,8 +1010,15 @@ class CascadeBackendConfig:
     tts_language: str | None = None
     cascade_languages: tuple[str, ...] = tuple(sorted(DEFAULT_CASCADE_LANGUAGES))
     whisper_vad_config: WhisperBuiltInVadConfig | None = None
+    voice_layout: str = "whisper_qwentts"
+    option_a_use_whisper: bool = False
+    pcm_capture_hook: HumanPcmCaptureHook | None = None
 
     def __post_init__(self) -> None:
+        if self.voice_layout not in ("whisper_qwentts", "option_a_pure_cpu"):
+            raise ValueError("voice_layout must be whisper_qwentts or option_a_pure_cpu")
+        if not isinstance(self.option_a_use_whisper, bool):
+            raise TypeError("option_a_use_whisper must be a bool")
         object.__setattr__(
             self, "whisper_url", _validate_http_base_url(self.whisper_url, "whisper_url")
         )
@@ -929,6 +1078,70 @@ class CascadeBackendConfig:
             raise TypeError("whisper_vad_config must be a WhisperBuiltInVadConfig or None")
 
 
+class HumanPcmCaptureHook:
+    """Opt-in CS-4 capture of mono 16 kHz s16le input, never TTS output.
+
+    Set ``VoiceTurn.metadata["vad_speech_ratio"]`` from the turn's VAD frame counts
+    when available. Missing measurements are recorded as JSON null.
+    """
+
+    def __init__(self, capture_dir: Path | None = None) -> None:
+        self.capture_dir = capture_dir
+        self._lock = threading.Lock()
+
+    def __call__(self, turn: VoiceTurn) -> None:
+        if self.capture_dir is None or not turn.audio_chunk:
+            return
+        ratio = turn.metadata.get("vad_speech_ratio")
+        if ratio is not None and (
+            isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 <= ratio <= 1
+        ):
+            raise ValueError("vad_speech_ratio must be between 0 and 1")
+        audio = turn.audio_chunk
+        if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+            _require_wav(audio)
+            with wave.open(io.BytesIO(audio), "rb") as wav:
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (
+                    DEFAULT_SAMPLE_RATE_HZ, 1, 2
+                ):
+                    raise ValueError("CS-4 capture requires mono 16 kHz s16le WAV")
+                pcm = wav.readframes(wav.getnframes())
+        else:
+            pcm = audio
+            if len(pcm) % 2 or len(pcm) > MAX_WAV_BYTES - 44:
+                raise ValueError("CS-4 PCM must be bounded and sample-aligned")
+            wav_buffer = io.BytesIO()
+            with wave.open(wav_buffer, "wb") as wav:
+                wav.setparams((1, 2, DEFAULT_SAMPLE_RATE_HZ, 0, "NONE", "not compressed"))
+                wav.writeframes(pcm)
+            audio = wav_buffer.getvalue()
+
+        filename = f"{uuid4().hex}.wav"
+        row = json.dumps(
+            {
+                "turn_id": turn.turn_id,
+                "language": turn.language,
+                "duration_ms": len(pcm) * 1000 / (2 * DEFAULT_SAMPLE_RATE_HZ),
+                "sample_rate_hz": DEFAULT_SAMPLE_RATE_HZ,
+                "vad_speech_ratio": ratio,
+                "wav_file": filename,
+            }
+        )
+        with self._lock:
+            self.capture_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            path = self.capture_dir / filename
+            _write_new_file(path, audio)
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(
+                    os.open(self.capture_dir / "turns.jsonl", flags, 0o600), "a", encoding="utf-8"
+                ) as manifest:
+                    manifest.write(row + "\n")
+            except Exception:
+                path.unlink()
+                raise
+
+
 class InMemoryAudioQueue:
     """Thread-safe bounded audio playback queue for cascade/controller wiring."""
 
@@ -965,11 +1178,15 @@ def build_cascade_backend(
     voice_turn_transport: httpx.BaseTransport | None = None,
     qwentts_transport: httpx.BaseTransport | None = None,
     on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> CascadeBackend:
-    """Wire Whisper :9000 -> /v1/voice/turn -> QwenTTS :9002 into ``CascadeBackend``."""
+    """Wire the selected :9000 STT and :9002 TTS around the :8000 voice turn."""
     cfg = config if config is not None else CascadeBackendConfig()
     if not isinstance(cfg, CascadeBackendConfig):
         raise TypeError("config must be a CascadeBackendConfig or None")
+    option_a = cfg.voice_layout == "option_a_pure_cpu"
+    if option_a:
+        assert_pokka_rayon_threads(env)
     owned_clients: list[httpx.Client] = []
     try:
         if whisper_client is None:
@@ -991,34 +1208,45 @@ def build_cascade_backend(
             qwentts_client = httpx.Client(**tts_kwargs)
             owned_clients.append(qwentts_client)
 
-        transcriber = WhisperHttpTranscriber(
-            whisper_client,
-            base_url=cfg.whisper_url,
-            timeout_s=cfg.whisper_timeout_s,
-            vad_config=cfg.whisper_vad_config,
-        )
+        if option_a and not cfg.option_a_use_whisper:
+            transcriber = TranscribeCppStreamingTranscriber(
+                whisper_client,
+                base_url=cfg.whisper_url,
+                timeout_s=cfg.whisper_timeout_s,
+            )
+        else:
+            transcriber = WhisperHttpTranscriber(
+                whisper_client,
+                base_url=cfg.whisper_url,
+                timeout_s=cfg.whisper_timeout_s,
+                vad_config=cfg.whisper_vad_config,
+            )
         voice_turn = VoiceTurnSseClient(
             voice_turn_client,
             base_url=cfg.voice_turn_url,
             timeout_s=cfg.voice_turn_timeout_s,
         )
-        synthesizer = QwenTtsHttpSynthesizer(
+        synth_class = PokkaMiniHttpSynthesizer if option_a else QwenTtsHttpSynthesizer
+        synth_kwargs = {"env": env, "language": cfg.tts_language} if option_a else {}
+        synthesizer = synth_class(
             qwentts_client,
             base_url=cfg.qwentts_url,
             voice=cfg.qwentts_voice,
             timeout_s=cfg.qwentts_timeout_s,
             pcm_chunk_bytes=cfg.pcm_chunk_bytes,
+            **synth_kwargs,
         )
         return CascadeBackend(
             transcriber,
             voice_turn,
             synthesizer,
-            tts_text_normalization=cfg.tts_text_normalization,
+            tts_text_normalization=True if option_a else cfg.tts_text_normalization,
             tts_respell=cfg.tts_respell,
             tts_language=cfg.tts_language,
             incremental_tts=cfg.incremental_tts,
             on_turn_metrics=on_turn_metrics,
             owned_resources=owned_clients,
+            pcm_capture_hook=cfg.pcm_capture_hook,
         )
     except Exception:
         for client in owned_clients:
@@ -1043,10 +1271,22 @@ def build_cascade_controller(
     voice_turn_transport: httpx.BaseTransport | None = None,
     qwentts_transport: httpx.BaseTransport | None = None,
     on_turn_metrics: Callable[[CascadeTurnMetrics], None] | None = None,
+    env: Mapping[str, str] | None = None,
+    silero_vad: SileroFrameVadAdapter | None = None,
     **controller_kwargs: Any,
 ) -> VoiceController:
     """Build a ``VoiceController`` wired to the HTTP cascade (permanent D8 fallback)."""
     cfg = config if config is not None else CascadeBackendConfig()
+    if silero_vad is not None:
+        if controller_kwargs.get("turn_detector") is not None:
+            raise ValueError("supply either silero_vad or turn_detector")
+        controller_kwargs["turn_detector"] = TurnDetector(
+            ControllerVadConfig(vad_mode="silero_adapter"),
+            detector=silero_vad,
+            semantic_hook=SemanticEndOfTurnHook(
+                three_state=cfg.voice_layout == "option_a_pure_cpu",
+            ),
+        )
     owns_cascade = cascade_backend is None
     cascade = (
         cascade_backend
@@ -1060,6 +1300,7 @@ def build_cascade_controller(
             voice_turn_transport=voice_turn_transport,
             qwentts_transport=qwentts_transport,
             on_turn_metrics=on_turn_metrics,
+            env=env,
         )
     )
     queue = audio_queue if audio_queue is not None else InMemoryAudioQueue()
