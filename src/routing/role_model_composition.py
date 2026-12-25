@@ -303,3 +303,42 @@ def extract_prior_role_from_request(request: Any) -> str | None:
                     if role is not None:
                         return role
     return None
+
+
+# --- SPEC-DFLY21-SHARED-KV-INDEX-DESIGN-1: shared target KV vs drafter scratch ---
+# ``RoleProfile`` itself lives in vram_bandwidth_admission.py (out of scope for
+# this change), so the split accounting is a backwards-compatible wrapper that
+# defaults both new fields to 0.
+
+DFLY21_SPARSE_KEY_WINDOW = 2048  # ~2K constant sparse-key drafter window
+
+
+@dataclass(frozen=True)
+class SharedKVAccounting:
+    """Shared target KV (owned by target) vs incremental drafter scratch."""
+
+    shared_target_kv_bytes: int = 0
+    incremental_drafter_scratch_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.shared_target_kv_bytes < 0 or self.incremental_drafter_scratch_bytes < 0:
+            raise ValueError("byte counts must be >= 0")
+
+    @property
+    def total_bytes(self) -> int:
+        return self.shared_target_kv_bytes + self.incremental_drafter_scratch_bytes
+
+
+def compute_dfly21_shared_kv_vram(
+    target_kv_bytes_per_token: int,
+    target_ctx_tokens: int,
+    drafter_scratch_bytes_per_key: int,
+    sparse_key_window: int = DFLY21_SPARSE_KEY_WINDOW,
+) -> SharedKVAccounting:
+    """Target KV is counted once; the drafter adds only a constant-window scratch."""
+    if min(target_kv_bytes_per_token, target_ctx_tokens, drafter_scratch_bytes_per_key, sparse_key_window) < 0:
+        raise ValueError("inputs must be >= 0")
+    return SharedKVAccounting(
+        shared_target_kv_bytes=target_kv_bytes_per_token * target_ctx_tokens,
+        incremental_drafter_scratch_bytes=drafter_scratch_bytes_per_key * sparse_key_window,
+    )

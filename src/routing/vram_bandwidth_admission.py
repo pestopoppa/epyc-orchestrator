@@ -130,6 +130,8 @@ class RoleProfile:
     max_np: int = 1
     forbidden_nps: tuple[int, ...] = ()
     prompt_overhead_tokens: int = 0
+    shared_target_kv_bytes: int = 0
+    incremental_drafter_scratch_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not self.role:
@@ -138,6 +140,10 @@ class RoleProfile:
             raise ValueError("kv_bytes_per_token must be >= 0")
         if int(self.active_weight_bytes) < 0:
             raise ValueError("active_weight_bytes must be >= 0")
+        if int(self.shared_target_kv_bytes) < 0:
+            raise ValueError("shared_target_kv_bytes must be >= 0")
+        if int(self.incremental_drafter_scratch_bytes) < 0:
+            raise ValueError("incremental_drafter_scratch_bytes must be >= 0")
         if int(self.max_np) < 1:
             raise ValueError("max_np must be >= 1")
         if any(int(n) < 1 for n in self.forbidden_nps):
