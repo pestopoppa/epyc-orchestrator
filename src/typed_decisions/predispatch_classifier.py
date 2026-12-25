@@ -541,12 +541,25 @@ class PreDispatchClassifier:
                 kind=QuestionKind.CHOICE,
                 text="Classify the request's execution/security risk tier.",
                 options=RISK_TIERS,
+                # TD-14 (EIR@7a6a0264f): aligned option descriptions.
+                option_descriptions=(
+                    "Benign request; no side effects or sensitive access.",
+                    "Bounded side effects such as local edits or scoped commands.",
+                    "Destructive, privileged, or hard-to-reverse actions.",
+                ),
             ),
             Question(
                 id="intent",
                 kind=QuestionKind.CHOICE,
                 text="Classify the request's primary operational intent.",
                 options=INTENT_CATEGORIES,
+                # TD-14 (EIR@7a6a0264f): aligned option descriptions.
+                option_descriptions=(
+                    "Inspect or answer without modifying anything.",
+                    "Modify files, code, or local state.",
+                    "Run commands, programs, or tests.",
+                    "Contact external services, networks, or third parties.",
+                ),
             ),
         )
         tool_names = sorted(_extract_tool_names(tools))

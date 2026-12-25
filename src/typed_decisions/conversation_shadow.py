@@ -46,6 +46,11 @@ def build_conversation_question(
             "reasoning, code, memory, or current-events turns."
         ),
         options=catalog,
+        # TD-14 (EIR@7a6a0264f): catalog is validated to LOCAL/ORCH above.
+        option_descriptions=(
+            "Social, backchannel, or control turn.",
+            "Factual, reasoning, code, memory, or current-events turn.",
+        ),
         criteria=(
             "The handoff documents LOCAL as social/backchannel/control and ORCH as "
             "factual/reasoning/code/memory/current-events. These are provisional routing "

@@ -87,6 +87,23 @@ _MAX_ROUTE_CONTEXT_CHARS = 3000
 #: Roles always offered to the routing shadow as alternatives, after the
 #: incumbent. Deliberately a tiny closed set: a choice question with dozens of
 #: options is neither cheap nor well calibrated.
+# TD-14 (EIR@7a6a0264f): canonical role capability descriptions.
+_ROLE_DESCRIPTIONS = {
+    "frontdoor": "General-purpose first-line role for most requests.",
+    "worker_general": "Fast worker for routine, simple tasks.",
+    "coder_escalation": "Stronger coding/debugging role for hard code tasks.",
+    "architect_general": "Deep reasoning role for architecture and derivations.",
+    "ingest_long_context": "Long-context role for large documents.",
+}
+
+
+def _role_option_descriptions(options: Sequence[str]) -> tuple[str, ...]:
+    """Descriptions aligned to options, or () if any role is non-canonical."""
+    if all(o in _ROLE_DESCRIPTIONS for o in options):
+        return tuple(_ROLE_DESCRIPTIONS[o] for o in options)
+    return ()
+
+
 _ROUTE_FALLBACK_ROLES = (
     "frontdoor",
     "worker_general",
@@ -334,6 +351,7 @@ def route_questions(
             kind=QuestionKind.CHOICE,
             text="Which serving role should answer the request below?",
             options=options,
+            option_descriptions=_role_option_descriptions(options),
             criteria=("Pick the role, not the request's own answer.",),
         ),
         Question(

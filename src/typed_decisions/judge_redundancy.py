@@ -671,6 +671,11 @@ def build_typed_questions(case: RubricCase) -> list[Question]:
                 "Answer pass only when all criteria are satisfied."
             ),
             options=OVERALL_OPTIONS,
+            # TD-14 (EIR@7a6a0264f)
+            option_descriptions=(
+                "The answer satisfies every criterion.",
+                "The answer misses at least one criterion.",
+            ),
         )
     )
     return questions

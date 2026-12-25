@@ -744,7 +744,17 @@ def build_state(
 
 def build_question() -> Question:
     return Question(
-        id=QUESTION_ID, kind=QuestionKind.CHOICE, text=QUESTION_TEXT, options=VERDICTS
+        id=QUESTION_ID,
+        kind=QuestionKind.CHOICE,
+        text=QUESTION_TEXT,
+        options=VERDICTS,
+        # TD-14 (EIR@7a6a0264f)
+        option_descriptions=(
+            "Coherent, on-task, and at least as good as the reference.",
+            "Coherent and on-task, but worse than the reference.",
+            "Broken or garbled text, such as repetition loops or word salad.",
+            "Readable text that does not answer the prompt, including refusals.",
+        ),
     )
 
 
