@@ -751,3 +751,92 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
         )
     except Exception as exc:
         log.debug("Session compaction failed (non-fatal): %s", exc)
+
+
+# --- opt-in recoverable RLM compaction pointers (not used by default paths) -----------------------
+@dataclass(frozen=True)
+class RecoverableCompactionPointer:
+    turn_index: int
+    sha256: str
+    byte_start: int
+    byte_end: int
+    summary: str
+
+    def render(self) -> str:
+        return (f"[evicted turn {self.turn_index} sha256={self.sha256} "
+                f"bytes={self.byte_start}:{self.byte_end}] {self.summary}")
+
+
+def _approx_tokens(text: str) -> int:
+    return (len(text) + 3) // 4
+
+
+def compact_with_recoverable_pointers(
+    messages: Sequence[dict[str, Any]], token_budget: int, *, summary_chars: int = 48
+) -> tuple[list[dict[str, Any]], dict[int, RecoverableCompactionPointer]]:
+    """Evict oldest turns until within budget; each becomes a pointer with exact SHA-256 + byte span.
+
+    Returns (compacted messages, {turn_index: pointer}). Originals stay in the caller's ``messages``
+    so ``recover_compacted_turn`` can restore them losslessly.
+    """
+    out = [dict(m) for m in messages]
+    pointers: dict[int, RecoverableCompactionPointer] = {}
+    total = sum(_approx_tokens(str(m.get("content", ""))) for m in out)
+    offset = 0
+    spans = []
+    for m in messages:
+        n = len(str(m.get("content", "")).encode())
+        spans.append((offset, offset + n))
+        offset += n
+    for i, m in enumerate(messages):
+        if total <= token_budget:
+            break
+        content = str(m.get("content", ""))
+        ptr = RecoverableCompactionPointer(
+            i, sha256(content.encode()).hexdigest(), spans[i][0], spans[i][1], content[:summary_chars])
+        new = ptr.render()
+        if _approx_tokens(new) >= _approx_tokens(content):
+            continue
+        total += _approx_tokens(new) - _approx_tokens(content)
+        out[i]["content"] = new
+        pointers[i] = ptr
+    return out, pointers
+
+
+def recover_compacted_turn(
+    pointer: RecoverableCompactionPointer, original_messages: Sequence[dict[str, Any]]
+) -> str:
+    content = str(original_messages[pointer.turn_index].get("content", ""))
+    if sha256(content.encode()).hexdigest() != pointer.sha256:
+        raise ValueError("recovered turn does not match pointer sha256")
+    return content
+
+
+@dataclass(frozen=True)
+class RouterReplayTraceEntry:
+    step: int
+    kv_slot: int
+    token_ids: tuple[int, ...]
+    text: str
+    prefix_len: int
+
+
+def verify_token_roundtrip_and_kv_slot_trace(
+    entries: Sequence[RouterReplayTraceEntry],
+    encode: Callable[[str], Sequence[int]],
+    decode: Callable[[Sequence[int]], str],
+) -> list[str]:
+    """Return violations (empty == pass): token roundtrip, monotonic steps, prefix consistency per slot."""
+    bad: list[str] = []
+    last_step = -1
+    prefix: dict[int, int] = {}
+    for e in entries:
+        if e.step <= last_step:
+            bad.append(f"step {e.step}: non-monotonic (prev {last_step})")
+        last_step = e.step
+        if tuple(encode(e.text)) != tuple(e.token_ids) or decode(e.token_ids) != e.text:
+            bad.append(f"step {e.step}: token roundtrip mismatch")
+        if e.prefix_len > prefix.get(e.kv_slot, 0) and e.kv_slot in prefix:
+            bad.append(f"step {e.step}: slot {e.kv_slot} prefix_len {e.prefix_len} exceeds cached {prefix[e.kv_slot]}")
+        prefix[e.kv_slot] = max(prefix.get(e.kv_slot, 0), e.prefix_len + len(e.token_ids))
+    return bad

@@ -429,3 +429,10 @@ def check_shape_consistency(call: Callable[..., Any], make_kwargs: Callable[[int
     a, b = result_shape(call(**make_kwargs(small))), result_shape(call(**make_kwargs(large)))
     return {"small": a, "large": b, "consistent": a == b,
             "bare_string": a[0] == "str" or b[0] == "str"}
+
+
+def bm25_tool_selector(tools: Sequence[Mapping[str, Any]]) -> Any:
+    """Opt-in accessor for the field-weighted BM25 selector (not installed into REPL globals)."""
+    from src.repl_environment.code_mode_bm25_recovery import FieldWeightedBM25ToolSelector
+
+    return FieldWeightedBM25ToolSelector(tools)
