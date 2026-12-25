@@ -14,54 +14,54 @@ allowed_unwired_modules:
   scripts/server/embedder_placement_gate.py: offline_tool
   scripts/server/gpu_shadow_lane_preflight.py: offline_tool
   scripts/server/gpu_shadow_lane_stage0.py: offline_tool
-  scripts/server/quarter_scheduler.py: p2_inventory_pending
+  scripts/server/quarter_scheduler.py: offline_tool
   scripts/server/refresh_live_lineup.py: offline_tool
   scripts/server/stack_drift_check.py: cli_entrypoint  # On-demand live stack audit.
   scripts/server/stack_lifecycle_audit.py: offline_tool
   scripts/server/uvicorn_env_parity.py: offline_tool
   scripts/server/vram_audit.py: offline_tool
-  src/aggregation/llm_backend.py: p2_inventory_pending
-  src/aggregation/passage_rank.py: p2_inventory_pending
-  src/aggregation/pipeline.py: p2_inventory_pending
-  src/aggregation/planner.py: p2_inventory_pending
-  src/aggregation/registry.py: p2_inventory_pending
-  src/aggregation/sql_grammar.py: p2_inventory_pending
+  src/aggregation/llm_backend.py: offline_tool
+  src/aggregation/passage_rank.py: offline_tool
+  src/aggregation/pipeline.py: offline_tool
+  src/aggregation/planner.py: offline_tool
+  src/aggregation/registry.py: offline_tool
+  src/aggregation/sql_grammar.py: offline_tool
   src/analysis/autofa_residual_tagger.py: offline_tool
   src/analysis/memrl_geometry_diag.py: offline_tool
   src/analysis/ttc_adoption_receipt.py: offline_tool
   src/api/routes/chat_pipeline/scaffold_composite.py: p2_inventory_pending
-  src/api/routes/v1_parallel_tools_preflight.py: p2_inventory_pending
+  src/api/routes/v1_parallel_tools_preflight.py: offline_tool
   src/autopilot_core/adaptive_admission.py: p2_inventory_pending
-  src/autopilot_core/arbor_receipt.py: p2_inventory_pending
+  src/autopilot_core/arbor_receipt.py: offline_tool
   src/autopilot_core/conflict_aware_accept.py: p2_inventory_pending
   src/autopilot_core/differential_accept_gate.py: p2_inventory_pending
-  src/autopilot_core/greedy_noise_receipt_guard.py: p2_inventory_pending
-  src/autopilot_core/known_null_corpus.py: p2_inventory_pending
+  src/autopilot_core/greedy_noise_receipt_guard.py: offline_tool
+  src/autopilot_core/known_null_corpus.py: offline_tool
   src/autopilot_core/mutation_apply_gate.py: p2_inventory_pending
-  src/autopilot_core/pair_content_logger.py: p2_inventory_pending
-  src/autopilot_core/rlvr_onesided_audit.py: p2_inventory_pending
-  src/autopilot_core/rotation_generalisation_observer.py: p2_inventory_pending
+  src/autopilot_core/pair_content_logger.py: offline_tool
+  src/autopilot_core/rlvr_onesided_audit.py: cli_entrypoint
+  src/autopilot_core/rotation_generalisation_observer.py: offline_tool
   src/autopilot_core/sandbox_patch_apply.py: p2_inventory_pending
-  src/autopilot_core/selector_replay_freeze.py: p2_inventory_pending
+  src/autopilot_core/selector_replay_freeze.py: offline_tool
   src/autopilot_core/verifier_blindness_guard.py: p2_inventory_pending
-  src/calibration/aisim_matrix.py: p2_inventory_pending
-  src/classifiers/research_like.py: p2_inventory_pending
+  src/calibration/aisim_matrix.py: offline_tool
+  src/classifiers/research_like.py: offline_tool
   src/cli_orch.py: cli_entrypoint
-  src/context_edit_api.py: p2_inventory_pending
+  src/context_edit_api.py: offline_tool
   src/context_plan_boundary_compaction.py: p2_inventory_pending
-  src/dspy_signatures/config.py: p2_inventory_pending
-  src/embedding_pool/fake.py: p2_inventory_pending
+  src/dspy_signatures/config.py: offline_tool
+  src/embedding_pool/fake.py: offline_tool
   src/eval/judge_elision_guard.py: p2_inventory_pending
-  src/generation_monitor.py: p2_inventory_pending
+  src/generation_monitor.py: offline_tool
   src/gradio_ui.py: cli_entrypoint
   src/graph/_compat.py: p2_inventory_pending
   src/graph/langgraph/bridge.py: p2_inventory_pending
-  src/graph/repeat_notice.py: p2_inventory_pending
+  src/graph/repeat_notice.py: offline_tool
   src/graph/stage2_scheduled_dispatch.py: p2_inventory_pending
   src/harness_loop/hermetic_eval_guard.py: p2_inventory_pending
-  src/harness_loop/opencode_trace_adapter.py: p2_inventory_pending
-  src/harness_loop/pilot_run.py: p2_inventory_pending
-  src/harness_loop/scoped_composer.py: p2_inventory_pending
+  src/harness_loop/opencode_trace_adapter.py: offline_tool
+  src/harness_loop/pilot_run.py: cli_entrypoint
+  src/harness_loop/scoped_composer.py: offline_tool
   src/inference/llm_cache.py: p2_inventory_pending
   src/inference/model_server.py: p2_inventory_pending
   src/inference/prefix_cache.py: p2_inventory_pending
@@ -72,69 +72,69 @@ allowed_unwired_modules:
   src/orchestration/dispatcher.py: p2_inventory_pending
   src/orchestration/escalation.py: p2_inventory_pending
   src/parsing_config.py: p2_inventory_pending
-  src/pipeline_monitor/model_grader.py: p2_inventory_pending
-  src/proactive_delegation/bias_probes.py: p2_inventory_pending
-  src/proactive_delegation/candidate_sanitizer.py: p2_inventory_pending
-  src/proactive_delegation/gold_labels.py: p2_inventory_pending
-  src/proactive_delegation/verifier_adapter.py: p2_inventory_pending
-  src/proactive_delegation/worker_msg_evidence_audit.py: p2_inventory_pending
-  src/prompt_builders/json_diet.py: p2_inventory_pending
+  src/pipeline_monitor/model_grader.py: offline_tool
+  src/proactive_delegation/bias_probes.py: offline_tool
+  src/proactive_delegation/candidate_sanitizer.py: offline_tool
+  src/proactive_delegation/gold_labels.py: offline_tool
+  src/proactive_delegation/verifier_adapter.py: offline_tool
+  src/proactive_delegation/worker_msg_evidence_audit.py: cli_entrypoint
+  src/prompt_builders/json_diet.py: offline_tool
   src/prompt_builders/peer_note_guard.py: p2_inventory_pending
   src/prompt_builders/shared_notes.py: p2_inventory_pending
-  src/registry/template_store.py: p2_inventory_pending
+  src/registry/template_store.py: cli_entrypoint
   src/registry/tool_loader.py: p2_inventory_pending
   src/repl_environment/_fence_audit_hook.py: p2_inventory_pending
   src/repl_environment/contained_lane.py: p2_inventory_pending
   src/repl_environment/result_handle_store.py: p2_inventory_pending
-  src/repl_environment/tracebench_moraine_graph.py: p2_inventory_pending
-  src/retrieval/federation.py: p2_inventory_pending
+  src/repl_environment/tracebench_moraine_graph.py: offline_tool
+  src/retrieval/federation.py: cli_entrypoint
   src/routing/delegation_handoff_fidelity.py: p2_inventory_pending
-  src/routing/dfly21_shared_kv_spec.py: p2_inventory_pending
-  src/routing/embedding_text_normalizer.py: p2_inventory_pending
-  src/routing/lrc1_routing_policy.py: p2_inventory_pending
+  src/routing/dfly21_shared_kv_spec.py: offline_tool
+  src/routing/embedding_text_normalizer.py: offline_tool
+  src/routing/lrc1_routing_policy.py: cli_entrypoint
   src/routing/np_budget_surface.py: p2_inventory_pending
-  src/routing/vram_bandwidth_admission.py: p2_inventory_pending
-  src/runtime/bwrap_isolation.py: p2_inventory_pending
-  src/runtime/cgroup_pids_guard.py: p2_inventory_pending
+  src/routing/vram_bandwidth_admission.py: offline_tool
+  src/runtime/bwrap_isolation.py: offline_tool
+  src/runtime/cgroup_pids_guard.py: offline_tool
   src/runtime/concurrency.py: p2_inventory_pending
-  src/runtime/control_vector_hook_guard.py: p2_inventory_pending
+  src/runtime/control_vector_hook_guard.py: offline_tool
   src/runtime/ds41f_render_diff.py: offline_tool
   src/runtime/executor.py: p2_inventory_pending
-  src/runtime/harness_cost_ledger.py: p2_inventory_pending
-  src/runtime/pier_allowlist.py: p2_inventory_pending
+  src/runtime/harness_cost_ledger.py: offline_tool
+  src/runtime/pier_allowlist.py: offline_tool
   src/runtime/region_lock_cli.py: cli_entrypoint
-  src/runtime/t3code_opencode_spike.py: p2_inventory_pending
-  src/runtime/tml_pre_exec_monitor.py: p2_inventory_pending
+  src/runtime/t3code_opencode_spike.py: cli_entrypoint
+  src/runtime/tml_pre_exec_monitor.py: offline_tool
   src/runtime/tool_dependency_logger.py: p2_inventory_pending
-  src/runtime/trailing_work_witness.py: p2_inventory_pending
-  src/scout_search.py: cli_entrypoint
-  src/security/datafilter_prep.py: p2_inventory_pending
-  src/security/fixedpoint_int8_guard.py: p2_inventory_pending
+  src/runtime/trailing_work_witness.py: cli_entrypoint
+  src/scout_search.py: offline_tool
+  src/security/datafilter_prep.py: offline_tool
+  src/security/fixedpoint_int8_guard.py: offline_tool
   src/services/lightonocr_llama_server.py: cli_entrypoint
   src/services/lightonocr_server.py: cli_entrypoint
   src/services/qwen_image_server.py: cli_entrypoint
-  src/skill_hub_interop.py: p2_inventory_pending
-  src/test_time/deepconf.py: p2_inventory_pending
+  src/skill_hub_interop.py: offline_tool
+  src/test_time/deepconf.py: offline_tool
   src/tool_output_compressor_mcp.py: cli_entrypoint
-  src/tools/decker_cirrus_rrf.py: p2_inventory_pending
-  src/tools/diversity/verbalized_sampling.py: p2_inventory_pending
-  src/tools/flashcua_ril.py: p2_inventory_pending
-  src/tools/vision/analyze.py: p2_inventory_pending
-  src/trace/replay/graph_harness.py: p2_inventory_pending
+  src/tools/decker_cirrus_rrf.py: offline_tool
+  src/tools/diversity/verbalized_sampling.py: offline_tool
+  src/tools/flashcua_ril.py: offline_tool
+  src/tools/vision/analyze.py: offline_tool
+  src/trace/replay/graph_harness.py: offline_tool
   src/typed_decisions/bench.py: offline_tool
-  src/typed_decisions/coherence_judge_calibration.py: p2_inventory_pending
-  src/typed_decisions/confidence_expectation.py: p2_inventory_pending
-  src/typed_decisions/conversation_shadow.py: p2_inventory_pending
-  src/typed_decisions/effect_contracts.py: p2_inventory_pending
-  src/typed_decisions/fanout_policy.py: p2_inventory_pending
-  src/typed_decisions/gguf_graft.py: p2_inventory_pending
-  src/typed_decisions/jev_ood_calibration.py: p2_inventory_pending
-  src/typed_decisions/joint_tool_args.py: p2_inventory_pending
-  src/typed_decisions/memory_write_record.py: p2_inventory_pending
-  src/typed_decisions/multitoken_fallback.py: p2_inventory_pending
-  src/typed_decisions/paired_distributional_readout.py: p2_inventory_pending
-  src/typed_decisions/routing_counterfactual.py: p2_inventory_pending
-  src/user_modeling/write_audit.py: p2_inventory_pending
+  src/typed_decisions/coherence_judge_calibration.py: offline_tool
+  src/typed_decisions/confidence_expectation.py: offline_tool
+  src/typed_decisions/conversation_shadow.py: offline_tool
+  src/typed_decisions/effect_contracts.py: offline_tool
+  src/typed_decisions/fanout_policy.py: offline_tool
+  src/typed_decisions/gguf_graft.py: offline_tool
+  src/typed_decisions/jev_ood_calibration.py: cli_entrypoint
+  src/typed_decisions/joint_tool_args.py: offline_tool
+  src/typed_decisions/memory_write_record.py: offline_tool
+  src/typed_decisions/multitoken_fallback.py: offline_tool
+  src/typed_decisions/paired_distributional_readout.py: cli_entrypoint
+  src/typed_decisions/routing_counterfactual.py: cli_entrypoint
+  src/user_modeling/write_audit.py: cli_entrypoint
 
 # Exact legacy template paths only. GGUF and other model artifacts cannot be exempted.
 allowed_tmp_paths:
