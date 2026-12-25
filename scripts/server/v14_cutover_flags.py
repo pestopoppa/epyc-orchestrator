@@ -24,13 +24,24 @@ DS41F_BATCH_SIZE = "36864"
 DS41F_UBATCH_SIZE = "512"
 DS41F_CED_TAIL_ENV = "LLAMA_DSV41_CED_TAIL"
 PLE_QUANT = "Q8_0"
+SPECIALIST_27B_MODEL = "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf"
+SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
 PROVENANCE = {
     "KS-G0": "EIR@ad46ec4bf",
     "DS41-CED.2": "EIR@683964e86 (LLAMA_DSV41_CED_TAIL=2688 -b 36864 -ub 512, bit-exact +50.6% prefill)",
     "QWEN4-PLE": "EIR@6703c3028 (-10.68 GiB VRAM, -34.54% KLD)",
     "Q38FN-MTP-DEPTH": "spec-draft-n-max 3 (+6.28% warm / +13.34% ABBA, Q38FN-MTP-DEPTH-SAMPLED-RECHECK-1)",
+    "SPECIALIST-SHOWDOWN-4WAY": (
+        "EIR@7f1aba0ca (Qwen3.8-27B-Q8_0 + DFlash2-Q8_0, "
+        "30.5 GiB, 107/118, 0.8028 SSU-F16, 12/12 @ 128 t/s)"
+    ),
 }
-PORT_ROLES = {8074: "architect_general", 8070: "frontdoor", 8072: "q38fn_specialist"}
+PORT_ROLES = {
+    8074: "architect_general",
+    8070: "frontdoor",
+    8072: "q38fn_specialist",
+    8083: "coder_escalation",  # Shared with architect_critic.
+}
 
 
 class V14CutoverError(ValueError):
@@ -98,9 +109,37 @@ def apply_v14(
         out = _strip(out, ("--ple",))
         out = _strip(out, ("-ot", "--override-tensor"), "per_layer_token_embd=")
         out += ["-ot", "per_layer_token_embd=CPU", "--ple", str(ple_path)]
-    else:  # 8072
+    elif port == 8072:
         out = _strip(out, ("--draft-max", "--spec-draft-n-max"))
         out += ["--spec-draft-n-max", "3"]
+    else:  # 8083
+        if verify_paths:
+            if not Path(SPECIALIST_27B_MODEL).is_file():
+                raise V14CutoverError(f"specialist model missing: {SPECIALIST_27B_MODEL!r}")
+            if not Path(SPECIALIST_27B_DRAFT).is_file():
+                raise V14CutoverError(f"specialist draft missing: {SPECIALIST_27B_DRAFT!r}")
+        out = _strip(
+            out,
+            (
+                "-m",
+                "--model",
+                "-md",
+                "--model-draft",
+                "--spec-type",
+                "--spec-draft-n-max",
+                "--draft-max",
+            ),
+        )
+        out += [
+            "-m",
+            SPECIALIST_27B_MODEL,
+            "-md",
+            SPECIALIST_27B_DRAFT,
+            "--spec-type",
+            "draft-dflash",
+            "--spec-draft-n-max",
+            "7",
+        ]
     return out
 
 
@@ -121,6 +160,19 @@ def dry_run(sample=None):
         8074: ["llama-server", "--port", "8074", "--cache-ram", "0", "--ctx-checkpoints", "4"],
         8070: ["llama-server", "--port", "8070", "-ot", "per_layer_token_embd=GPU"],
         8072: ["llama-server", "--port", "8072", "--spec-draft-n-max", "5"],
+        8083: [
+            "llama-server",
+            "--port",
+            "8083",
+            "-m",
+            "/mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf",
+            "-md",
+            "/mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf",
+            "--spec-type",
+            "draft-dflash",
+            "--spec-draft-n-max",
+            "7",
+        ],
     }
     ports = {}
     for port, before in sample.items():
