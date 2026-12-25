@@ -21,6 +21,14 @@ PRODUCTION_FEATURE_WAVE_OVERRIDES: dict[str, bool] = {
     # and pre-routing KnowLine gate.
     "decision_model_prefix_cache": True,
     "decision_model_pre_routing": True,
+    # 30-Day Audit P0.1: domain-grounded decision-model routing.
+    "decision_model_routing_v2": True,
+    # 30-Day Audit P0.2: Wave CL/CM fast-worker routing and co-processing.
+    "worker_fast_routing": True,
+    "worker_fast_repl_batch": True,
+    "worker_fast_escalation_brief": True,
+    "worker_fast_format_rescue": True,
+    "worker_fast_tool_compress": True,
     "model_fallback": True,
     # Wave-2 paths have been dormant for months; keep them declared-off until
     # each has its own observation window.

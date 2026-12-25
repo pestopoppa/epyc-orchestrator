@@ -96,7 +96,7 @@ flags:
   dcp_colbert_prior_decisions: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
-  decision_model_routing_v2: baseline
+  decision_model_routing_v2: baseline # 30-Day Audit P0.1, production enabled
   deep_research_mode: baseline
   deepconf: baseline
   deferred_tool_results: baseline
@@ -312,12 +312,12 @@ flags:
   web_fetch_guard: baseline
   web_research_rerank: baseline
   worker_call_budget: baseline
-  worker_fast_escalation_brief: baseline
-  worker_fast_format_rescue: baseline
-  worker_fast_repl_batch: baseline
-  worker_fast_routing: baseline
+  worker_fast_escalation_brief: baseline # 30-Day Audit P0.2, production enabled
+  worker_fast_format_rescue: baseline # 30-Day Audit P0.2, production enabled
+  worker_fast_repl_batch: baseline # 30-Day Audit P0.2, production enabled
+  worker_fast_routing: baseline # 30-Day Audit P0.2, production enabled
   worker_fast_tier0_verify: baseline
-  worker_fast_tool_compress: baseline
+  worker_fast_tool_compress: baseline # 30-Day Audit P0.2, production enabled
   worker_task_brief: baseline
 
 # Behaviour-gating keys inside orchestration/autopilot_state.json.

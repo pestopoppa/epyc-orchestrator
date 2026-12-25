@@ -45,6 +45,7 @@ DEFAULT_REPO_READINESS_DIRS = (
 )
 REPO_READINESS_PICKUP_GLOB = "repo_readiness_autopilot_pickup_*.json"
 T4_RESEARCH_ROOT_ENV = "ORCHESTRATOR_T4_RESEARCH_ROOT"
+EXPLICIT_PARENT_ID_ENV = "AUTOPILOT_EXPLICIT_PARENT_ID"
 
 AUTHORITY_ENV: dict[str, str] = {
     T4_RESEARCH_ROOT_ENV: "/mnt/raid0/llm/views/epyc-inference-research-main",
@@ -240,6 +241,8 @@ def authority_env(
             env[key] = value
     for key, value in LOCAL_PLANNER_DEFAULT_ENV.items():
         env.setdefault(key, value)
+    # AP-63: mirror the production wave for a daemon started outside the API stack.
+    env.setdefault(EXPLICIT_PARENT_ID_ENV, "1")
     env = apply_roster(env, planner_roster)
     validate_active_environment(env)
     if REPO_READINESS_PICKUP_ENV not in env:
@@ -455,6 +458,7 @@ def _timestamp() -> str:
 def _env_subset(env: dict[str, str]) -> dict[str, str]:
     keys = set(AUTHORITY_ENV)
     keys.update(LOCAL_PLANNER_DEFAULT_ENV)
+    keys.add(EXPLICIT_PARENT_ID_ENV)
     keys.add(REPO_READINESS_PICKUP_ENV)
     keys.update(W21_ENV_KEYS)
     keys.update(ROSTER_ENV_KEYS)

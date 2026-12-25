@@ -83,6 +83,13 @@ def test_no_other_default_off_flags_are_enabled():
             # Wave A operator promotions
             "decision_model_prefix_cache",
             "decision_model_pre_routing",
+            # 30-Day Audit P0.1 and P0.2 promotions
+            "decision_model_routing_v2",
+            "worker_fast_routing",
+            "worker_fast_repl_batch",
+            "worker_fast_escalation_brief",
+            "worker_fast_format_rescue",
+            "worker_fast_tool_compress",
             # 2026-12-13 operator promotion (v13.1)
             "architect_delegation",
             "parallel_execution",
