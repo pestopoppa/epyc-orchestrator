@@ -42,6 +42,7 @@ _DS41F_CPU_OVERRIDE_PATTERN = re.compile(
 OPT_IN_HELD_OFF_ENVS = {
     "LLAMA_DFLASH_COMPACT_VOCAB": "awaiting vocab-map ingestion",
     "LLAMA_MOER_EXTRACT": "awaiting router ingestion",
+    "LLAMA_DFLASH_NP4_NMAX": "do NOT set on dense :8083 Qwen3.8-27B — DFlash2 dense guard",
 }
 PORT_KERNEL_ENV = {
     8070: {
@@ -62,7 +63,9 @@ PORT_KERNEL_ENV = {
         DS41F_CED_TAIL_ENV: DS41F_CED_TAIL,
         "GGML_CUDA_NO_PINNED": "1",
         "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+        "LLAMA_SNAPSLOT_CKPT": "1",
     },
+    8102: {"LLAMA_SNAPSLOT_CKPT": "1"},
 }
 PROVENANCE = {
     "KS-G0": "EIR@ad46ec4bf",
@@ -76,6 +79,8 @@ PROVENANCE = {
         ":8072 is CPU/MTP and receives no MI210 levers."
     ),
     "V14-HELD-OFF": OPT_IN_HELD_OFF_ENVS,
+    "KVU-16g": "EIR@3dbeac926 (--prefill-budget-target-ms 150, 18x better p95 ITL, bit-exact)",
+    "KPF-64": "EIR@7dbd3a3c5 (LLAMA_SNAPSLOT_CKPT=1, +10.27% prefill, 96/96 exact)",
     "FRONTDOOR-CDOPD-LORA": (
         "Promoted live Dec 21 (726020297): -73.5% tokens, -44% wall time, 113.96 t/s at B=4"
     ),
@@ -94,6 +99,7 @@ PORT_ROLES = {
     8070: "frontdoor",
     8072: "q38fn_specialist",
     8083: "coder_escalation",  # Shared with architect_critic.
+    8102: "worker_fast",
 }
 
 
@@ -182,6 +188,8 @@ def apply_v14(
                 )
                 out[index:index] = ["-ot", cpu_override]
         if ds41f_draft_path is not None:
+            # LLAMA_SNAPSLOT_CKPT is for non-DFlash2 ports. Omit it from
+            # the launch environment when using this optional DFlash2 draft.
             if not ds41f_draft_path or (verify_paths and not Path(ds41f_draft_path).is_file()):
                 raise V14CutoverError(f"DS41F drafter missing/empty: {ds41f_draft_path!r}")
             out = _strip(out, (*DRAFT_MODEL_FLAGS, "--spec-type"))
@@ -230,7 +238,7 @@ def apply_v14(
     elif port == 8072:
         out = _strip(out, ("--draft-max", "--spec-draft-n-max"))
         out += ["--spec-draft-n-max", "3"]
-    else:  # 8083
+    elif port == 8083:
         if verify_paths:
             if not Path(SPECIALIST_27B_MODEL).is_file():
                 raise V14CutoverError(f"specialist model missing: {SPECIALIST_27B_MODEL!r}")
@@ -257,6 +265,9 @@ def apply_v14(
             "--spec-draft-n-max",
             "7",
         ]
+    if port in (8070, 8083, 8074):
+        out = _strip(out, ("--prefill-budget-target-ms",))
+        out += ["--prefill-budget-target-ms", "150"]
     return out
 
 
@@ -276,6 +287,7 @@ def apply_v14_env(
 
 def dry_run(sample=None, *, enabled=True):
     sample = sample or {
+        8102: ["llama-server", "--port", "8102"],
         8074: ["llama-server", "--port", "8074", "--cache-ram", "0", "--ctx-checkpoints", "4"],
         8070: ["llama-server", "--port", "8070", "-ot", "per_layer_token_embd=GPU"],
         8072: ["llama-server", "--port", "8072", "--spec-draft-n-max", "5"],

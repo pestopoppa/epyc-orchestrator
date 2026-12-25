@@ -17,7 +17,7 @@ def test_default_off_identity(monkeypatch):
     monkeypatch.delenv(m.ENV_FLAG, raising=False)
     a = ["x", "--cache-ram", "0"]
     env = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
-    for port in (8074, 8070, 8072, 8083):
+    for port in (8074, 8070, 8072, 8083, 8102):
         r = m.apply_v14(a, port)
         assert r == a and r is not a
         copied_env = m.apply_v14_env(env, port)
@@ -30,6 +30,21 @@ def test_env_enables(monkeypatch):
     assert "--spec-draft-n-max" in m.apply_v14(["x"], 8072)
     assert m.apply_v14_env({}, 8074)["LLAMA_DSV41_CED_TAIL"] == "2688"
     assert m.apply_v14_env({}, 8074, enabled=False) == {}
+
+
+@pytest.mark.parametrize("port", [8070, 8083, 8074, 8072, 8102])
+def test_prefill_budget(port):
+    flag = "--prefill-budget-target-ms"
+    base = ["server"]
+    assert m.apply_v14(base, port, enabled=False) == base
+    after = m.apply_v14(base, port, enabled=True)
+    if port in (8070, 8083, 8074):
+        assert after[-2:] == [flag, "150"]
+        assert m.apply_v14([*base, flag, "50", f"{flag}=75"], port, enabled=True) == after
+    else:
+        assert flag not in after
+    if port == 8102:
+        assert after == base
 
 
 def test_8074_replaces():
@@ -59,6 +74,8 @@ def test_8074_replaces():
         "8",
         "--chat-template-file",
         m.DS41F_TEMPLATE,
+        "--prefill-budget-target-ms",
+        "150",
     ]
     assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
 
@@ -73,6 +90,7 @@ def test_8074_replaces():
                 "LLAMA_DSV41_CED_TAIL": "2688",
                 "GGML_CUDA_NO_PINNED": "1",
                 "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+                "LLAMA_SNAPSLOT_CKPT": "1",
             },
         ),
         (
@@ -91,11 +109,16 @@ def test_8074_replaces():
                 "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
             },
         ),
+        (8102, {"LLAMA_SNAPSLOT_CKPT": "1"}),
     ],
 )
 def test_enabled_env_copy(port, overrides):
     base = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
-    held_off = {"LLAMA_DFLASH_COMPACT_VOCAB": "1", "LLAMA_MOER_EXTRACT": "prefill"}
+    held_off = {
+        "LLAMA_DFLASH_COMPACT_VOCAB": "1",
+        "LLAMA_MOER_EXTRACT": "prefill",
+        "LLAMA_DFLASH_NP4_NMAX": "4",
+    }
     assert set(m.OPT_IN_HELD_OFF_ENVS) == held_off.keys()
     env = MappingProxyType({**base, **held_off})
     after = m.apply_v14_env(env, port, enabled=True)
@@ -139,7 +162,7 @@ def test_8074_optional_gpu_split_and_drafter(tmp_path, gpu_layers):
         range(40 - gpu_layers)
     )
     assert "^other=CPU" in argv
-    assert argv[-4:] == ["-md", str(draft), "--spec-type", "draft-dflash"]
+    assert argv[-6:-2] == ["-md", str(draft), "--spec-type", "draft-dflash"]
     assert "--spec-draft-model" not in argv and "--gpu-layers=0" not in argv
     assert m.apply_v14(argv, 8074, **opts) == argv
     assert m.apply_v14(base, 8074, **{**opts, "enabled": False}) == base
@@ -188,6 +211,8 @@ def test_8070_dedup():
         "draft-dflash",
         "--spec-draft-n-max",
         "7",
+        "--prefill-budget-target-ms",
+        "150",
     ]
     assert Path(m.FRONTDOOR_CDOPD_LORA).name == "cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
     assert Path(m.FRONTDOOR_DF2_FT1_W4_DRAFT).name == "df2-ft1-w4-scaleup-H-Q8_0.gguf"
@@ -246,6 +271,8 @@ def test_8083_swap(monkeypatch):
         "draft-dflash",
         "--spec-draft-n-max",
         "7",
+        "--prefill-budget-target-ms",
+        "150",
     ]
 
 
@@ -283,7 +310,7 @@ def test_idempotent(port):
 def test_dry_run():
     d = m.dry_run()
     assert d["enabled_default"] is False
-    assert set(d["ports"]) == {"8074", "8070", "8072", "8083"}
+    assert set(d["ports"]) == {"8074", "8070", "8072", "8083", "8102"}
     assert d["provenance"]["KS-G0"] == "EIR@ad46ec4bf"
     assert d["provenance"]["QWEN4-PLE"] == "EIR@6703c3028 (-10.68 GiB VRAM, -34.54% KLD)"
     assert d["provenance"]["DS41-CED.2"] == (
