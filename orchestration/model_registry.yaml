@@ -8424,8 +8424,22 @@ roles:
       gpqa_diamond_suite: 19/40 (47.5%)
       cruxeval_suite: 9/40 (22.5%)
       gpqa_diamond_cot_suite: 45/60 (75.0%)
-      quality_score: null
-      benchmark_date: 2026-08-22
+      quality_score: 0.7377
+      critic_suite_report:
+        suite: CRITIC-SUITE
+        version: 1.0.0
+        model_tested: Qwen3.8-Flash-Next-UD-IQ4_XS
+        n: 14
+        truncated_n: 0
+        flaw_f1: 0.6316
+        delete_f1: 0.7273
+        verdict_accuracy: 0.9464
+        pooled_lower_bound_score: 0.7377
+        comparators:
+          qwen38_27b_q8_1xmi210: 0.8028
+          qwen4_35b_a3b_q8_1xmi210: 0.8021
+        receipt: epyc-inference-research@182dc0ec3:data/2026-12-25/SSU-F16-CRITIC-SUITE-MI210-LIVE.json
+      benchmark_date: 2026-12-25
     memory:
       residency: hot
       pinned: false
