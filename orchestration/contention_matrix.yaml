@@ -69,3 +69,24 @@ pairs:
     ratio: 1.39
     samples: 1
     verdict: "allow"
+
+# POST1129-NUMA-TOPOLOGY winning placement rules (2026-12-03, EIR@61b316dd3).
+# Hand-added; scripts/server/contention_matrix.py regeneration must re-emit this block.
+post1129_numa_topology:
+  id: POST1129-NUMA-TOPOLOGY
+  date: "2026-12-03"
+  eir: "EIR@61b316dd3"
+  retired_pre_reboot_rules:
+    E5 Stage-B: "RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)"
+    RECIPE-NUMA-1: "RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)"
+    PM-IODIE-HALF-RULE: "RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)"
+  single_stream_decode_winner: 48t_allnodes_interleave_all_spread
+  single_stream_prefill_winner: 96t_interleave_all_nommap_close
+  concurrent_aggregate_tg_tps:
+    qwen3_6_35b_a3b_q8: {concurrent_2x48t: 100.118, concurrent_4x24t: 112.974}
+    qwen3_8_flash_next_iq4xs: {concurrent_2x48t: 47.865, concurrent_4x24t: 54.158}
+  concurrent_p95_tpot_ms:
+    qwen3_6_35b_a3b_q8: {concurrent_2x48t: 20.709, concurrent_4x24t: 36.187}
+  single_stream_tg_tps:
+    qwen3_6_35b_a3b_q8: {48t_allnodes_interleave_all_spread: 72.556, 96t_interleave_all_nommap_close: 71.291}
+    qwen3_8_flash_next_iq4xs: {48t_allnodes_interleave_all_spread: 32.301534, 96t_interleave_all_nommap_close: 27.143038}

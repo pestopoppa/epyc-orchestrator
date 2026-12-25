@@ -1930,6 +1930,38 @@ champion_kernel_profiles:
       measured_bw_gbs: 530.8
       note: Required for single 96T instances (+48-61% over --numa distribute and plain default under --no-mmap). Under zone_reclaim_mode=0, accumulated Inactive(file) page cache on NUMA Node 2 can depress
         96T read-sum to ~337 GB/s; calling POSIX_FADV_DONTNEED on stale large files immediately restores >530 GB/s.
+  post1129_numa_topology_rules:
+    id: POST1129-NUMA-TOPOLOGY
+    date: '2026-12-03'
+    eir: EIR@61b316dd3
+    era: E22-cpu-membw-ddr5-5600-20261129
+    receipts:
+    - data/c26-campaign-20261130/S2-POST1129-NUMA-96T-Q38FN.json
+    - data/c26-campaign-20261130/S2-POST1129-NUMA-96T-35B-A3B.json
+    - data/c26-campaign-20261130/POST1129-NUMA-TOPOLOGY-NODES23.json
+    retired_pre_reboot_rules:
+      E5 Stage-B: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
+      RECIPE-NUMA-1: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
+      PM-IODIE-HALF-RULE: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
+    placement_policy:
+      single_stream_decode_winner: 48t_allnodes_interleave_all_spread
+      single_stream_prefill_winner: 96t_interleave_all_nommap_close
+      aggregate_concurrent: concurrent_4x24t wins aggregate tok/s; concurrent_2x48t wins per-stream latency (p95 TPOT)
+      mmap: use --no-mmap (mmap halves decode on 96t interleave-all)
+    single_stream:
+      qwen3_6_35b_a3b_q8:
+        48t_allnodes_interleave_all_spread: {tg_tps: 72.556, p95_tpot_ms: 14.438, pp_tps: 1318.572}
+        96t_interleave_all_nommap_close: {tg_tps: 71.291, p95_tpot_ms: 14.188, pp_tps: 1404.699}
+      qwen3_8_flash_next_iq4xs:
+        48t_allnodes_interleave_all_spread: {tg_tps: 32.301534, pp_tps: 373.203382}
+        96t_interleave_all_nommap_close: {tg_tps: 27.143038, pp_tps: 406.165793}
+    concurrent_aggregate:
+      qwen3_6_35b_a3b_q8:
+        concurrent_2x48t: {agg_tg_tps: 100.118, p95_tpot_ms: 20.709, agg_pp_tps: 1904.512}
+        concurrent_4x24t: {agg_tg_tps: 112.974, p95_tpot_ms: 36.187, agg_pp_tps: 2390.569}
+      qwen3_8_flash_next_iq4xs:
+        concurrent_2x48t: {agg_tg_tps: 47.865, max_tpot_ms: 42.266, agg_pp_tps: 558.223}
+        concurrent_4x24t: {agg_tg_tps: 54.158, max_tpot_ms: 74.131, agg_pp_tps: 702.355}
   profiles:
     c24_tier1:
       branch: llama.cpp-experimental-c24-candidate-20261129
