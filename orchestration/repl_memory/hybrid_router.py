@@ -26,6 +26,8 @@ import numpy as np
 from .retrieval_config import RetrievalResult
 
 if TYPE_CHECKING:
+    from src.routing.moer_features import MoERShadowScorer
+
     from .graph_router_predictor import GraphRouterPredictor
     from .routing_classifier import RoutingClassifier
     # Forward-only — these classes still live in retriever.py
@@ -60,12 +62,14 @@ class HybridRouter:
         venn_bilinear_head: Optional[Any] = None,
         venn_confidence_threshold: float = 0.7,
         bilinear_predictor: Optional[Any] = None,
+        moer_shadow_scorer: MoERShadowScorer | None = None,
     ):
         self.action_outcome_scorer = action_outcome_scorer
         self.admissible_roles_provider = admissible_roles_provider
         self.venn_bilinear_head = venn_bilinear_head
         self.venn_confidence_threshold = float(venn_confidence_threshold)
         self._bilinear_predictor = bilinear_predictor
+        self._moer_shadow_scorer = moer_shadow_scorer
         self.retriever = retriever
         self.rule_based = rule_based_router
         self.graph_router = graph_router
@@ -825,6 +829,27 @@ class HybridRouter:
         task_ir: Dict[str, Any],
         priors: Optional[Dict[str, float]] = None,
     ) -> Tuple[List[str], str]:
+        """Route and attach a matched prefill shadow trace to decision telemetry."""
+        decision = self._route_baseline(task_ir, priors)
+        self._record_moer_shadow(task_ir, decision[0])
+        return decision
+
+    def _record_moer_shadow(self, task_ir: Dict[str, Any], routing: List[str]) -> None:
+        try:
+            from src.routing.moer_features import compare_moer_shadow
+
+            trace = compare_moer_shadow(
+                task_ir, routing[0] if routing else None, self._moer_shadow_scorer
+            )
+            self._set_decision_meta_field("moer_shadow", trace)
+        except Exception:
+            logger.debug("MoER shadow trace failed", exc_info=True)
+
+    def _route_baseline(
+        self,
+        task_ir: Dict[str, Any],
+        priors: Optional[Dict[str, float]] = None,
+    ) -> Tuple[List[str], str]:
         """
         Route a task using hybrid strategy.
 
@@ -1044,6 +1069,16 @@ class HybridRouter:
         return (routing, "rules")
 
     def route_with_mode(
+        self,
+        task_ir: Dict[str, Any],
+        priors: Optional[Dict[str, float]] = None,
+    ) -> Tuple[List[str], str, str]:
+        """Route with execution mode and attach the prefill shadow trace."""
+        decision = self._route_with_mode_baseline(task_ir, priors)
+        self._record_moer_shadow(task_ir, decision[0])
+        return decision
+
+    def _route_with_mode_baseline(
         self,
         task_ir: Dict[str, Any],
         priors: Optional[Dict[str, float]] = None,

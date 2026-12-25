@@ -20,6 +20,7 @@ class RoutingModelBundle:
     frontdoor_verifier: Any | None = None
     bilinear_predictor: Any | None = None
     venn_bilinear_head: Any | None = None
+    moer_shadow_scorer: Any | None = None
 
     def hybrid_router_kwargs(self) -> dict[str, Any]:
         """Return kwargs accepted by HybridRouter for optional models."""
@@ -32,6 +33,8 @@ class RoutingModelBundle:
             kwargs["bilinear_predictor"] = self.bilinear_predictor
         if self.venn_bilinear_head is not None:
             kwargs["venn_bilinear_head"] = self.venn_bilinear_head
+        if self.moer_shadow_scorer is not None:
+            kwargs["moer_shadow_scorer"] = self.moer_shadow_scorer
         return kwargs
 
 
@@ -61,7 +64,22 @@ def build_routing_model_bundle(
         frontdoor_verifier=load_frontdoor_verifier(logger, env),
         bilinear_predictor=load_bilinear_predictor(feature_flags, logger, env),
         venn_bilinear_head=load_venn_bilinear_head(feature_flags, logger, env),
+        moer_shadow_scorer=load_moer_shadow_scorer(logger, env),
     )
+
+
+def load_moer_shadow_scorer(logger: logging.Logger, environ: Mapping[str, str]) -> Any | None:
+    """Fit the optional paired shadow scorer from a Batch 1A MoER capture."""
+    path = environ.get("ORCHESTRATOR_MOER_SHADOW_CAPTURE_PATH")
+    if not path:
+        return None
+    try:
+        from src.routing.moer_features import MoERShadowScorer
+
+        return MoERShadowScorer.from_capture(project_root() / path)
+    except Exception as exc:
+        logger.warning("MoER shadow scorer init failed: %s", exc)
+        return None
 
 
 DEFAULT_VENN_HEAD_RELPATH = "orchestration/repl_memory/sessions/venn_bilinear_head.npz"
