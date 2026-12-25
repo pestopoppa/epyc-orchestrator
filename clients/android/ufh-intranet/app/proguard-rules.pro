@@ -1,0 +1,3 @@
+-keep class org.epyc.ufh.transport.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

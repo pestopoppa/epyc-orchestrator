@@ -1,0 +1,122 @@
+"""UFH-ANDROID-INTRANET-APK-1 offline contract tests (no JDK/Android SDK needed)."""
+import re
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from src.api.models.requests import ChatRequest
+from src.voice.tts_text_normalize import normalize_for_tts
+
+ROOT = Path(__file__).resolve().parents[2]
+PROJ = ROOT / "clients/android/ufh-intranet"
+KT = PROJ / "app/src/main/kotlin/org/epyc/ufh"
+INSTALL = ROOT / "scripts/android/install.sh"
+ANS = "{http://schemas.android.com/apk/res/android}"
+
+
+def _kt(rel: str) -> str:
+    return (KT / rel).read_text()
+
+
+def test_g41_schemas_align_with_server():
+    s = _kt("transport/ApiSchemas.kt")
+    for key in ("routing_effort", "x_terseness_scale", "x_verbosity", "language", "session_id", "cancel_token"):
+        assert f'"{key}"' in s
+    assert "val terseness: Double = 0.0" in s
+    fields = ChatRequest.model_fields
+    assert {"routing_effort", "x_verbosity", "session_id", "image_base64"} <= set(fields)
+    for e in ("ultra_fast", "fast", "balanced", "quality"):
+        assert f'"{e}"' in s
+    assert 'EN = "en"' in s and 'IT = "it"' in s
+    up = _kt("transport/AttachmentUploader.kt")
+    for f in ("file", "output_format", "max_pages", "extract_figures", "describe_figures"):
+        assert f'"{f}"' in s
+    assert "MultipartFields.FILE" in up
+    assert 'DEFAULT_API_PORT = 8000' in _kt("transport/EndpointConfig.kt")
+    for f in ("accept", "reject", "revise"):
+        assert f'"{f}"' in s
+    assert '"unknown"' in _kt("transport/SseChatClient.kt")
+
+
+def test_g42_manifest_and_nsc():
+    m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
+    perms = {p.get(ANS + "name") for p in m.findall("uses-permission")}
+    assert perms == {"android.permission.INTERNET", "android.permission.RECORD_AUDIO"}
+    app = m.find("application")
+    assert app.get(ANS + "allowBackup") == "false"
+    assert app.get(ANS + "usesCleartextTraffic") == "false"
+    assert app.get(ANS + "networkSecurityConfig") == "@xml/network_security_config"
+    n = ET.parse(PROJ / "app/src/main/res/xml/network_security_config.xml").getroot()
+    assert n.find("base-config").get("cleartextTrafficPermitted") == "false"
+    doms = {d.text for d in n.find("domain-config").findall("domain")}
+    assert doms == {"localhost", "127.0.0.1", "beelzebub.local", "beelzebub.ts.net"}
+    bad = re.compile(r"firebase|play-services|gms|crashlytics|analytics|sentry|agpl|cc-by-nc|mitnc", re.I)
+    for p in PROJ.rglob("*"):
+        if p.suffix in {".kt", ".kts", ".properties", ".pro", ".xml"}:
+            assert not bad.search(p.read_text()), p
+
+
+def test_g43_gradle_and_layout():
+    for f in ("settings.gradle.kts", "build.gradle.kts", "gradle.properties", "app/build.gradle.kts", "app/proguard-rules.pro"):
+        assert (PROJ / f).is_file()
+    assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
+    deps = (PROJ / "app/build.gradle.kts").read_text()
+    assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
+    assert not re.search(r':\+"|latest\.release', deps)
+    for d in ("ui", "repo", "transport", "audio"):
+        assert (KT / d).is_dir()
+    assert "100.64" in (PROJ / "README.md").read_text() or "Apache-2.0" in (PROJ / "README.md").read_text()
+
+
+def _run(*args):
+    return subprocess.run(["bash", str(INSTALL), *args], capture_output=True, text=True, cwd=ROOT)
+
+
+def test_g44_install_script():
+    assert subprocess.run(["bash", "-n", str(INSTALL)]).returncode == 0
+    usb = _run("--dry-run")
+    assert usb.returncode == 0 and "adb install -r" in usb.stdout
+    lan = _run("--dry-run", "--host", "192.168.1.50:5555")
+    assert lan.returncode == 0 and "adb connect 192.168.1.50:5555" in lan.stdout
+    pub = _run("--dry-run", "--host", "8.8.8.8:5555")
+    assert pub.returncode != 0 and "refusing" in pub.stderr
+
+
+def test_g45_repository_backoff_and_error_state():
+    r = _kt("repo/ChatRepository.kt")
+    assert "BACKOFF_CAP_MS = 8000L" in r and "MAX_RETRIES" in r and "1000L shl attempt" in r
+    assert "Server unreachable" in r and "catch (t: Throwable)" in r
+
+
+def test_g46_server_side_italian_tts_normalization():
+    text = "Il router wifi a 2.4Ghz, nel 1963, con pH 7."
+    it = normalize_for_tts(text, "it")
+    assert it != text and "1963" not in it and "2.4Ghz" not in it
+    en = "The router runs at 2.4Ghz in 1963 with pH 7."
+    assert normalize_for_tts(en, "en") == normalize_for_tts(en, "en", normalize=False, respell=False) == en
+    for p in KT.rglob("*.kt"):
+        assert not re.search(r"normalize\w*tts|normalizeItalian|respell", p.read_text(), re.I), p
+
+
+def test_endpoint_lan_helper_semantics():
+    src = _kt("transport/EndpointConfig.kt")
+    assert "o[0] == 10" in src and "in 16..31" in src and "192" in src and "in 64..127" in src
+
+
+def test_wiring_feedback_cancel_and_buttons():
+    s = _kt("transport/ApiSchemas.kt")
+    assert '"/v1/ufh/feedback"' in s and '"/v1/ufh/cancel"' in s
+    for k in ("turn_id", "actor", "revised_text", "cancel_token", "x_terseness_scale", "routing_effort"):
+        assert f'"{k}"' in s
+    for sig in ("accept", "reject", "revise", "regenerate", "effort_change"):
+        assert f'"{sig}"' in s
+    assert '"/chat/reward"' not in s
+    v = _kt("transport/VoiceStreamClient.kt")
+    assert "Paths.UFH_CANCEL" in v and v.index("stopPlayback()") < v.index("Paths.UFH_CANCEL")
+    r = _kt("repo/ChatRepository.kt")
+    for tok in ("Paths.UFH_FEEDBACK", "voice.bargeIn", "player.stopAndFlush", "fun attach", "fun pttPress", "fun pttRelease"):
+        assert tok in r
+    c = _kt("ui/ChatScreen.kt")
+    assert not re.search(r"Button\(onClick = \{\s*\}\)\s*\{\s*Text\(", c)
+    for tok in ("repo.feedback(", "repo.cancel()", "repo.pttPress()", "repo.pttRelease()", "repo.attach(", "picker.launch"):
+        assert tok in c
