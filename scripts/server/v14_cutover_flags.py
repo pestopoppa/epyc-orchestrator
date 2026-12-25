@@ -27,12 +27,9 @@ DS41F_BATCH_SIZE = "36864"
 DS41F_UBATCH_SIZE = "512"
 DS41F_CED_TAIL_ENV = "LLAMA_DSV41_CED_TAIL"
 PLE_QUANT = "Q8_0"
-FRONTDOOR_CDOPD_LORA = (
-    "/mnt/raid0/llm/tmp/colab_results/cdopd_qwen4_w5_pure_e23_r32/"
-    "cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
-)
+FRONTDOOR_CDOPD_LORA = "/mnt/raid0/llm/models/lora/cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
 FRONTDOOR_DF2_FT1_W4_DRAFT = (
-    "/mnt/raid0/llm/tmp/colab_results/df2_ft1_w4_scaleup_qwen4/df2-ft1-w4-scaleup-H-Q8_0.gguf"
+    "/mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/df2-ft1-w4-scaleup-H-Q8_0.gguf"
 )
 SPECIALIST_27B_MODEL = "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"

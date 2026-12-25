@@ -322,16 +322,17 @@ worker_pool:
       expected_tps: 18
     fast:
       port: 8102
-      model: Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/Qwen2.5-Coder-1.5B-Instruct-Q8_0.gguf
+      model: LFM2.5-1.2B-Instruct-Q8_0.gguf
       tier: warm
       threads: 16
-      slots: 4
-      memory_gb: 1.0
+      slots: 16
+      context_length: 131072
+      memory_gb: 1.2
       task_types:
       - boilerplate
       - transform
       - parallel_burst
-      description: 'DEPRECATED 2026-05-06 — Simple transformations, boilerplate, parallel-burst. Canonical-recipe Q4 proxy: 4/20 (20%) on think+gen; too weak even for trivial tasks. Q8 GGUF not on disk.'
+      description: 'LFM2.5-1.2B Q8_0 SSM-hybrid burst worker (16 slots, 131072 ctx; matches launch_manifest.yaml). Worker pool itself remains DEPRECATED 2026-05-06.'
       expected_tps: 60
   launch_flags:
   - --flash-attn on
@@ -7660,8 +7661,8 @@ server_mode:
         receipts:
         - data/2026-12-12/Q4W40-GROUPED-MOE-MI210.json
         - data/2026-12-12/QSA-1M-NIAH-CERT-MI210.json
-        draft: /mnt/raid0/llm/tmp/colab_results/df2_ft1_w4_scaleup_qwen4/df2-ft1-w4-scaleup-H-Q8_0.gguf
-        cdopd_lora: /mnt/raid0/llm/tmp/colab_results/cdopd_qwen4_w5_pure_e23_r32/cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf
+        draft: /mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/df2-ft1-w4-scaleup-H-Q8_0.gguf
+        cdopd_lora: /mnt/raid0/llm/models/lora/cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf
         cdopd_lora_init_without_apply: true
     ngl: all
     chat_template:

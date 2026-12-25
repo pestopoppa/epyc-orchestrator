@@ -426,3 +426,9 @@ def test_managed_8198_dm_lora_pin(monkeypatch, tmp_path):
     assert profile not in stack._build_aux_env(service._replace(port=8197), [])
     monkeypatch.setenv(profile, "legacy")
     assert stack._build_aux_env(service, [])[profile] == "legacy"
+
+
+def test_permanent_paths_only():
+    assert "/tmp/colab_results/" not in SCRIPT.read_text()
+    assert m.FRONTDOOR_CDOPD_LORA.startswith("/mnt/raid0/llm/models/lora/")
+    assert m.FRONTDOOR_DF2_FT1_W4_DRAFT.startswith("/mnt/raid0/llm/models/gufo-org/")
