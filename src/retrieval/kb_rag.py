@@ -1066,7 +1066,9 @@ def query(
             item["snippet"] = apply_boundary_neutraliser(
                 item["snippet"], boundary="rag_snippet"
             )
-    return top_results
+    from src.retrieval.evidence_distiller import distill_retrieval_results
+
+    return distill_retrieval_results(top_results, text)
 
 
 def stats(index_dir: Path | str = DEFAULT_INDEX_DIR) -> dict[str, Any]:

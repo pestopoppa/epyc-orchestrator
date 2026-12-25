@@ -44,6 +44,7 @@ version: 1
 flags:
   accurate_token_counting: baseline
   agent_file_injection: baseline
+  answer_evidence_distiller: baseline
   approval_gates: baseline
   architect_boundary_sentence: baseline
   architect_delegation: baseline
