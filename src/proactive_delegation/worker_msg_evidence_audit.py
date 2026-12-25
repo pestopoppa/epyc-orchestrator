@@ -9,15 +9,94 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from src.proactive_delegation.worker_task_brief import AcceptanceCheckResult, WorkerTaskBrief
 
 TRACE_DIR = Path("/mnt/raid0/llm/tmp/sprint_c_trajectories")
 JOURNAL = Path("/mnt/raid0/llm/epyc-orchestrator/orchestration/autopilot_journal_1.jsonl")
 OUTPUT = Path("docs/reports/worker-msg-evidence-audit-20261218.json")
+
+
+@dataclass(frozen=True)
+class PeerVerificationReceipt:
+    claim_id: str
+    peer_id: str
+    discriminating_test_cmd: str
+    test_exit_code: int
+    test_passed: bool
+    candidate_artifact_sha256: str
+    schema_valid: bool
+    observed_outcome: str
+    verified_at_utc: str | None = None
+
+
+def _valid_artifact_sha256(digest: str | None) -> bool:
+    return (
+        isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+        and len(set(digest)) > 1
+    )
+
+
+def validate_peer_verification_receipt(
+    receipt: PeerVerificationReceipt, expected_artifact_sha256: str | None = None
+) -> tuple[bool, list[str]]:
+    """Require a passing test report bound to a digest supplied by the caller."""
+    errors = []
+    for field in ("claim_id", "peer_id", "discriminating_test_cmd", "observed_outcome"):
+        value = getattr(receipt, field)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{field} is required")
+    if receipt.schema_valid is not True:
+        errors.append("schema validation did not pass")
+    if (
+        receipt.test_passed is not True
+        or type(receipt.test_exit_code) is not int
+        or receipt.test_exit_code != 0
+    ):
+        errors.append("discriminating test did not pass")
+    if not _valid_artifact_sha256(receipt.candidate_artifact_sha256):
+        errors.append("candidate artifact SHA-256 is missing, malformed, or a placeholder")
+    if not _valid_artifact_sha256(expected_artifact_sha256):
+        errors.append("expected artifact SHA-256 is missing, malformed, or a placeholder")
+    elif receipt.candidate_artifact_sha256 != expected_artifact_sha256:
+        errors.append("candidate artifact SHA-256 does not match expected artifact SHA-256")
+    return not errors, errors
+
+
+@dataclass(frozen=True)
+class PeerClaimAdoption:
+    status: Literal["hypothesis", "verified", "unchecked"]
+    adopted: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class Swarms4SciDiscriminatingGate:
+    enforce: bool = True
+
+    def evaluate_peer_claim_adoption(
+        self,
+        claim_id: str,
+        receipt: PeerVerificationReceipt | None = None,
+        expected_artifact_sha256: str | None = None,
+    ) -> PeerClaimAdoption:
+        """Check evidence before a caller adopts a claim into shared state."""
+        if not self.enforce:
+            return PeerClaimAdoption("unchecked", True, "gate disabled")
+        if receipt is None:
+            return PeerClaimAdoption("hypothesis", False, "peer verification receipt is missing")
+        if receipt.claim_id != claim_id:
+            return PeerClaimAdoption("hypothesis", False, "receipt belongs to a different claim")
+        valid, errors = validate_peer_verification_receipt(receipt, expected_artifact_sha256)
+        if not valid:
+            return PeerClaimAdoption("hypothesis", False, "; ".join(errors))
+        return PeerClaimAdoption("verified", True, "passing test and matching artifact SHA-256")
 
 
 def estimate_causal_cmr(*args: Any, **kwargs: Any) -> None:
