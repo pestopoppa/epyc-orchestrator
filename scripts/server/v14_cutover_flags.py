@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """v14 cutover launch-flag readiness helper (default OFF, never wired in).
 
-Pure argv transformer. Enabled only by ORCHESTRATOR_V14_CUTOVER_PRESET=1,
---enable-v14, or enabled=True. Disabled => returns a plain list copy.
+Pure argv and environment transformers. Enabled by
+ORCHESTRATOR_V14_CUTOVER_PRESET=1 or enabled=True.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
-DS41F_TEMPLATE = '/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja'
-PLE_GGUF = '/mnt/raid0/llm/models/AtomicChat/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf'
+DS41F_TEMPLATE = (
+    "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
+)
+DS41F_CED_TAIL = "2688"
+DS41F_BATCH_SIZE = "36864"
+DS41F_UBATCH_SIZE = "512"
+DS41F_CED_TAIL_ENV = "LLAMA_DSV41_CED_TAIL"
+PLE_QUANT = "Q8_0"
 PROVENANCE = {
     "KS-G0": "EIR@ad46ec4bf",
-    "QWEN4-PLE": "EIR@6703c3028",
-    "Q38FN-MTP-DEPTH": "spec-draft-n-max 3 (Q38FN-MTP-DEPTH-SAMPLED-RECHECK-1)",
+    "DS41-CED.2": "EIR@683964e86 (LLAMA_DSV41_CED_TAIL=2688 -b 36864 -ub 512, bit-exact +50.6% prefill)",
+    "QWEN4-PLE": "EIR@6703c3028 (-10.68 GiB VRAM, -34.54% KLD)",
+    "Q38FN-MTP-DEPTH": "spec-draft-n-max 3 (+6.28% warm / +13.34% ABBA, Q38FN-MTP-DEPTH-SAMPLED-RECHECK-1)",
 }
 PORT_ROLES = {8074: "architect_general", 8070: "frontdoor", 8072: "q38fn_specialist"}
 
@@ -47,8 +57,15 @@ def _strip(argv, flags, pair_value=None):
     return out
 
 
-def apply_v14(argv, port, *, enabled=None, verify_paths=False,
-              template_path=DS41F_TEMPLATE, ple_path=PLE_GGUF):
+def apply_v14(
+    argv,
+    port,
+    *,
+    enabled=None,
+    verify_paths=False,
+    template_path=DS41F_TEMPLATE,
+    ple_path=PLE_QUANT,
+):
     """Return new argv; unchanged copy when disabled or port not covered."""
     out = list(argv)
     if enabled is None:
@@ -59,10 +76,24 @@ def apply_v14(argv, port, *, enabled=None, verify_paths=False,
         if verify_paths and (not template_path or not Path(template_path).is_file()):
             raise V14CutoverError(f"chat template missing: {template_path!r}")
         out = _strip(out, ("--cache-ram", "--ctx-checkpoints", "--chat-template-file"))
-        out += ["--cache-ram", "8192", "--ctx-checkpoints", "8",
-                "--chat-template-file", str(template_path)]
+        out = _strip(out, ("-b", "--batch-size", "-ub", "--ubatch-size"))
+        out += [
+            "-b",
+            DS41F_BATCH_SIZE,
+            "-ub",
+            DS41F_UBATCH_SIZE,
+            "--cache-ram",
+            "8192",
+            "--ctx-checkpoints",
+            "8",
+            "--chat-template-file",
+            str(template_path),
+        ]
     elif port == 8070:
-        if not ple_path or (verify_paths and not Path(ple_path).is_file()):
+        quant_token = isinstance(ple_path, str) and re.fullmatch(
+            r"(?:I?Q[0-9]+(?:_[A-Z0-9]+)+|BF16|F16|F32)", ple_path, re.IGNORECASE
+        )
+        if not ple_path or (verify_paths and not quant_token and not Path(ple_path).is_file()):
             raise V14CutoverError(f"--ple GGUF missing/empty: {ple_path!r}")
         out = _strip(out, ("--ple",))
         out = _strip(out, ("-ot", "--override-tensor"), "per_layer_token_embd=")
@@ -70,6 +101,18 @@ def apply_v14(argv, port, *, enabled=None, verify_paths=False,
     else:  # 8072
         out = _strip(out, ("--draft-max", "--spec-draft-n-max"))
         out += ["--spec-draft-n-max", "3"]
+    return out
+
+
+def apply_v14_env(
+    env: Mapping[str, str], port: int, *, enabled: bool | None = None
+) -> dict[str, str]:
+    """Return a copy with the staged environment override for port 8074."""
+    out = dict(env)
+    if enabled is None:
+        enabled = _env_enabled()
+    if enabled and port == 8074:
+        out[DS41F_CED_TAIL_ENV] = DS41F_CED_TAIL
     return out
 
 
@@ -81,10 +124,15 @@ def dry_run(sample=None):
     }
     ports = {}
     for port, before in sample.items():
+        env_before = {}
+        rollback_vars = f"{ENV_FLAG} {DS41F_CED_TAIL_ENV}" if port == 8074 else ENV_FLAG
         ports[str(port)] = {
-            "role": PORT_ROLES[port], "before": before,
+            "role": PORT_ROLES[port],
+            "before": before,
             "after": apply_v14(before, port, enabled=True),
-            "rollback": f"unset {ENV_FLAG}; relaunch :{port} with the 'before' argv",
+            "env_before": env_before,
+            "env_after": apply_v14_env(env_before, port, enabled=True),
+            "rollback": f"unset {rollback_vars}; relaunch :{port} with the 'before' argv",
         }
     return {"enabled_default": False, "provenance": PROVENANCE, "ports": ports}
 
