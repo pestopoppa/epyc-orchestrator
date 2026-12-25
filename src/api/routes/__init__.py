@@ -22,6 +22,7 @@ from src.api.routes.typed_judge import router as typed_judge_router
 from src.api.routes.systemone import router as systemone_router
 from src.api.routes.voice import router as voice_router
 from src.api.routes.ufh_ui import router as ufh_ui_router
+from src.api.routes.ufh_feedback_drawer import router as ufh_feedback_drawer_router
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ def create_api_router() -> APIRouter:
     router.include_router(delegate_router, tags=["delegate"])
     router.include_router(dashboard_router, tags=["dashboard"])
     router.include_router(ufh_ui_router, tags=["ufh-ui"])
+    router.include_router(ufh_feedback_drawer_router, tags=["ufh"])
 
     return router
 
@@ -83,4 +85,5 @@ __all__ = [
     "systemone_router",
     "voice_router",
     "ufh_ui_router",
+    "ufh_feedback_drawer_router",
 ]
