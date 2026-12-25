@@ -1056,12 +1056,13 @@ aux_services:
     # benchmarked on 4T CCD 32-39. G2.0 mandates RAYON_NUM_THREADS=4.
     optional: true
     description: Pokka mini T4 pure-CPU TTS shadow (Option A)
-    backend: tts
     argv: ["pokka-mini-t4", "--host", "127.0.0.1", "--port", "9004"]
     env:
       HIP_VISIBLE_DEVICES: "-1"
       RAYON_NUM_THREADS: "4"
     health_path: /health
+    cwd: "{llm_root}"
+    model_label: Pokka Mini Q8 TTS (Option A pure-CPU Rust SIMD, RAYON_NUM_THREADS=4)
     log: pokka_mini_t4.log
 
   - name: transcribe_cpp_stt
@@ -1077,6 +1078,9 @@ aux_services:
     env:
       HIP_VISIBLE_DEVICES: "-1"
     health_path: /health
+    cwd: "{llm_root}"
+    verify_ggml_linkage: true
+    model_label: Nemotron 3.5 ASR Streaming 0.6B Q8_0 via transcribe.cpp (Option A CPU STT)
     log: transcribe_cpp_stt.log
 
   - name: routing_decider_domain

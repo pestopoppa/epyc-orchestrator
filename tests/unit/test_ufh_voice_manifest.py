@@ -38,3 +38,13 @@ def test_transcribe():
 
 def test_dm_lora_pin_intact():
     assert _svc("routing_decider_priority")["port"] == 8198
+
+
+def test_stack_manifest_loads_option_a_aux_services():
+    from scripts.server.stack_manifest import AUX_SERVICES
+
+    assert "pokka_mini_t4" in AUX_SERVICES
+    assert "transcribe_cpp_stt" in AUX_SERVICES
+    assert AUX_SERVICES["pokka_mini_t4"].backend is None
+    assert AUX_SERVICES["transcribe_cpp_stt"].verify_ggml_linkage is True
+    assert AUX_SERVICES["pokka_mini_t4"].port != AUX_SERVICES["tts"].port
