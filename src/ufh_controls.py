@@ -266,3 +266,42 @@ def apply_lora_to_payload(payload: dict[str, Any], base_url: str | None) -> dict
     if scale is not None:
         payload[SERVER_KEY] = [{"id": lora_adapter_id(), "scale": scale}]
     return payload
+
+
+# -- Terseness / Thinkingless LoRA (UFH Slice 1; opt-in, default OFF) ---------------------
+
+TERSENESS_MIN = 0.0
+TERSENESS_MAX = 2.0
+THINKINGLESS_ADAPTER = "thinkingless_lora.gguf"
+
+
+def normalize_terseness_scale(value: Any) -> float | None:
+    """Validate a terseness/drafter scale in [0.0, 2.0]; None passes through.
+
+    Rejects bool, NaN/inf, non-numeric and out-of-range values (never clamps).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("terseness scale must be a float in [0.0, 2.0], not a bool")
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            raise ValueError(f"terseness scale must be numeric, got {value!r}") from None
+    if not isinstance(value, (int, float)):
+        raise ValueError(f"terseness scale has unsupported type {type(value).__name__}")
+    scale = float(value)
+    if not math.isfinite(scale) or not (TERSENESS_MIN <= scale <= TERSENESS_MAX):
+        raise ValueError(f"terseness scale must be finite and within [0.0, 2.0], got {value!r}")
+    return scale
+
+
+def thinkingless_lora_payload(
+    scale: float | None, adapter: str = THINKINGLESS_ADAPTER
+) -> str | None:
+    """Return ``"<adapter>:<scale>"`` or None when OFF (None or 0.0 => legacy-identical)."""
+    norm = normalize_terseness_scale(scale)
+    if norm is None or norm == 0.0:
+        return None
+    return f"{adapter}:{norm}"

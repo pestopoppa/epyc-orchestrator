@@ -1,0 +1,361 @@
+"""UFH Sprint 1 / Slice 1: LAN Web UI + A2UI SSE bridge on :8000.
+
+Offline-testable: the token source is injectable via ``app.state.ufh_stream_provider``
+(callable ``(prompt, ctx) -> iterable | async iterable`` of dict items) and defaults to
+a deterministic echo adapter. No live inference server is required.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import secrets
+import threading
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field, field_validator
+
+from src.api.a2ui_preference_capture import (
+    A2UIValidationError,
+    ActionNonceAuthority,
+    NonceError,
+    PreferenceCaptureLog,
+    PreferenceRejected,
+    SignedActionCallback,
+    format_a2ui_sse_event,
+)
+from src.ufh_controls import normalize_terseness_scale, thinkingless_lora_payload
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "ufh"
+MAX_FRAME_BYTES = 65536
+KNOWN_ROLES = frozenset(
+    {"frontdoor", "worker_fast", "coder_escalation", "architect_general", "architect_critic"}
+)
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+)
+_ASSETS = {
+    "/ui": ("index.html", "text/html; charset=utf-8"),
+    "/ui/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/ui/styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+
+
+def _asset(path: str) -> Response:
+    name, ctype = _ASSETS[path]
+    try:
+        body = (STATIC_DIR / name).read_bytes()
+    except OSError:
+        raise HTTPException(status_code=404, detail="asset not found") from None
+    return Response(
+        content=body,
+        media_type=ctype,
+        headers={
+            "Content-Security-Policy": CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/ui", include_in_schema=False)
+def ui_index() -> Response:
+    return _asset("/ui")
+
+
+@router.get("/ui/app.js", include_in_schema=False)
+def ui_app_js() -> Response:
+    return _asset("/ui/app.js")
+
+
+@router.get("/ui/styles.css", include_in_schema=False)
+def ui_styles() -> Response:
+    return _asset("/ui/styles.css")
+
+
+# -- state helpers ------------------------------------------------------------------------
+
+
+class InMemorySessionStore:
+    """Minimal injectable session store (list / record / delete)."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def record(self, session_id: str, prompt: str, reply: str, role: str) -> None:
+        with self._lock:
+            entry = self._sessions.setdefault(
+                session_id, {"session_id": session_id, "title": prompt[:60], "turns": []}
+            )
+            entry["turns"].append({"prompt": prompt, "reply": reply, "role": role})
+
+    def list(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {"session_id": s["session_id"], "title": s["title"], "turns": len(s["turns"])}
+                for s in self._sessions.values()
+            ]
+
+    def get(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._sessions.get(session_id)
+
+    def delete(self, session_id: str) -> bool:
+        with self._lock:
+            return self._sessions.pop(session_id, None) is not None
+
+
+def _state(request: Request) -> Any:
+    st = request.app.state
+    if getattr(st, "ufh_nonce_authority", None) is None:
+        st.ufh_nonce_authority = ActionNonceAuthority(secrets.token_bytes(32))
+    if getattr(st, "ufh_preference_log", None) is None:
+        st.ufh_preference_log = PreferenceCaptureLog()
+    if getattr(st, "ufh_session_store", None) is None:
+        st.ufh_session_store = InMemorySessionStore()
+    if getattr(st, "ufh_active_cancel_tokens", None) is None:
+        st.ufh_active_cancel_tokens = {}
+    if getattr(st, "ufh_a2ui_drops", None) is None:
+        st.ufh_a2ui_drops = 0
+    return st
+
+
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+
+def _emit_a2ui(st: Any, frame: dict[str, Any]) -> str | None:
+    """Validate+format a frame; drop (and count) on any violation or oversize."""
+    try:
+        out = format_a2ui_sse_event(frame)
+    except (A2UIValidationError, TypeError, ValueError):
+        st.ufh_a2ui_drops += 1
+        return None
+    if len(out.encode()) > MAX_FRAME_BYTES:
+        st.ufh_a2ui_drops += 1
+        return None
+    return out
+
+
+# -- stream -------------------------------------------------------------------------------
+
+
+class UFHStreamRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=65536)
+    session_id: str = Field(default="default", min_length=1, max_length=128)
+    routing_effort: Literal["ultra_fast", "fast", "balanced", "quality"] | None = None
+    x_terseness_scale: float | None = None
+    x_drafter_scale: float | None = None
+    cancel_token: str | None = Field(default=None, max_length=128)
+
+    @field_validator("x_terseness_scale", "x_drafter_scale", mode="before")
+    @classmethod
+    def _v_scale(cls, value):
+        return normalize_terseness_scale(value)
+
+
+def _default_provider(prompt: str, ctx: dict[str, Any]):
+    yield {"role": "frontdoor"}
+    for word in prompt.split():
+        yield {"token": word + " "}
+
+
+async def _iterate(source: Any):
+    if hasattr(source, "__aiter__"):
+        async for item in source:
+            yield item
+    else:
+        for item in source:
+            yield item
+
+
+@router.post("/v1/ufh/stream")
+async def ufh_stream(body: UFHStreamRequest, request: Request) -> StreamingResponse:
+    st = _state(request)
+    terse = body.x_terseness_scale if body.x_terseness_scale is not None else 0.0
+    drafter = body.x_drafter_scale if body.x_drafter_scale is not None else 0.0
+    lora_active = (
+        thinkingless_lora_payload(terse) is not None
+        or thinkingless_lora_payload(drafter) is not None
+    )
+    cb = st.ufh_nonce_authority.issue(body.session_id, "feedback", "feedback")
+    provider = getattr(st, "ufh_stream_provider", None) or _default_provider
+    ctx = {
+        "session_id": body.session_id,
+        "routing_effort": body.routing_effort,
+        "x_terseness_scale": body.x_terseness_scale,
+        "x_drafter_scale": body.x_drafter_scale,
+        "lora": thinkingless_lora_payload(terse) or thinkingless_lora_payload(drafter),
+    }
+    token = body.cancel_token
+    if token:
+        st.ufh_active_cancel_tokens[token] = False
+
+    async def gen():
+        role = "unknown"
+        reply: list[str] = []
+        cancelled = False
+        try:
+            yield _sse(
+                "meta",
+                {
+                    "routing_effort": body.routing_effort,
+                    "x_terseness_scale": terse,
+                    "x_drafter_scale": drafter,
+                    "thinkingless_lora_active": lora_active,
+                    "role": role,
+                    "action_nonce": {
+                        "nonce": cb.nonce,
+                        "session_id": cb.session_id,
+                        "action_id": cb.action_id,
+                        "component_id": cb.component_id,
+                        "expires_at": cb.expires_at,
+                        "signature": cb.signature,
+                    },
+                },
+            )
+            async for item in _iterate(provider(body.prompt, ctx)):
+                if token and st.ufh_active_cancel_tokens.get(token):
+                    cancelled = True
+                    break
+                if not isinstance(item, dict):
+                    continue
+                if "role" in item:
+                    r = item["role"]
+                    role = r if isinstance(r, str) and r in KNOWN_ROLES else "unknown"
+                    frame = _emit_a2ui(
+                        st,
+                        {
+                            "component": "status_badge",
+                            "component_id": "role-badge",
+                            "props": {"label": role, "role": role},
+                        },
+                    )
+                    if frame:
+                        yield frame
+                if "token" in item and isinstance(item["token"], str):
+                    reply.append(item["token"])
+                    yield _sse("token", {"text": item["token"]})
+                if "trace" in item and isinstance(item["trace"], str):
+                    frame = _emit_a2ui(
+                        st,
+                        {
+                            "component": "card",
+                            "component_id": f"trace-{len(reply)}",
+                            "props": {"title": "Trace", "collapsed": True},
+                            "children": [
+                                {
+                                    "component": "markdown_text",
+                                    "component_id": f"trace-text-{len(reply)}",
+                                    "props": {"text": item["trace"]},
+                                }
+                            ],
+                        },
+                    )
+                    if frame:
+                        yield frame
+                if "a2ui" in item and isinstance(item["a2ui"], dict):
+                    frame = _emit_a2ui(st, item["a2ui"])
+                    if frame:
+                        yield frame
+            if cancelled or (token and st.ufh_active_cancel_tokens.get(token)):
+                yield _sse("cancelled", {"cancel_token": token})
+            else:
+                st.ufh_session_store.record(body.session_id, body.prompt, "".join(reply), role)
+                yield _sse("done", {"role": role, "dropped_frames": st.ufh_a2ui_drops})
+        finally:
+            if token:
+                st.ufh_active_cancel_tokens.pop(token, None)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+class UFHCancelRequest(BaseModel):
+    cancel_token: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/v1/ufh/cancel")
+def ufh_cancel(body: UFHCancelRequest, request: Request) -> dict[str, Any]:
+    st = _state(request)
+    active = body.cancel_token in st.ufh_active_cancel_tokens
+    if active:
+        st.ufh_active_cancel_tokens[body.cancel_token] = True
+    return {"cancelled": active, "cancel_token": body.cancel_token}
+
+
+# -- action -------------------------------------------------------------------------------
+
+
+class UFHActionRequest(BaseModel):
+    decision: Literal["accept", "reject", "revise"]
+    nonce: str
+    session_id: str
+    action_id: str
+    component_id: str
+    expires_at: float
+    signature: str
+    proposal_id: str | None = None
+
+    @field_validator("expires_at")
+    @classmethod
+    def _finite(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("expires_at must be finite")
+        return v
+
+
+@router.post("/v1/ufh/action")
+def ufh_action(body: UFHActionRequest, request: Request) -> dict[str, Any]:
+    st = _state(request)
+    cb = SignedActionCallback(
+        body.nonce, body.session_id, body.action_id, body.component_id,
+        body.expires_at, body.signature,
+    )
+    try:
+        st.ufh_nonce_authority.verify_and_consume(
+            cb, body.session_id, body.action_id, body.component_id
+        )
+    except NonceError as exc:
+        raise HTTPException(status_code=403, detail=f"action rejected: {exc}") from None
+    try:
+        ev = st.ufh_preference_log.append(
+            body.proposal_id or body.session_id, "ui", body.decision, "human", body.session_id
+        )
+    except PreferenceRejected as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True, "decision": ev.decision, "event_hash": ev.event_hash}
+
+
+# -- sessions -----------------------------------------------------------------------------
+
+
+@router.get("/v1/ufh/sessions")
+def ufh_sessions(request: Request) -> dict[str, Any]:
+    return {"sessions": _state(request).ufh_session_store.list()}
+
+
+@router.get("/v1/ufh/sessions/{session_id}")
+def ufh_session_get(session_id: str, request: Request) -> dict[str, Any]:
+    entry = _state(request).ufh_session_store.get(session_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return entry
+
+
+@router.delete("/v1/ufh/sessions/{session_id}")
+def ufh_session_delete(session_id: str, request: Request) -> dict[str, Any]:
+    deleted = _state(request).ufh_session_store.delete(session_id)
+    return {"deleted": bool(deleted), "session_id": session_id}

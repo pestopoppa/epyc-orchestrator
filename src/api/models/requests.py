@@ -211,6 +211,23 @@ class ChatRequest(BaseModel):
         description="Verbosity slider (response-style hint), independent of x_lora_mode.",
     )
 
+    x_terseness_scale: float | None = Field(
+        default=None,
+        description="Terseness slider in [0.0, 2.0]; 0.0/None = OFF (byte-identical). "
+        "Opt-in Thinkingless LoRA scale.",
+    )
+    x_drafter_scale: float | None = Field(
+        default=None,
+        description="Optional Thinkingless LoRA drafter scale in [0.0, 2.0]; default OFF.",
+    )
+
+    @field_validator("x_terseness_scale", "x_drafter_scale", mode="before")
+    @classmethod
+    def _validate_terseness_scale(cls, value):
+        from src.ufh_controls import normalize_terseness_scale
+
+        return normalize_terseness_scale(value)
+
     @field_validator("x_lora_mode", mode="before")
     @classmethod
     def _validate_lora_mode(cls, value):

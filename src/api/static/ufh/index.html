@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UFH Console</title>
+<link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+<aside id="sidebar">
+  <h2>Sessions</h2>
+  <button id="new-session" type="button">New</button>
+  <ul id="session-list"></ul>
+</aside>
+<main>
+  <header id="controls">
+    <span id="role-badge" class="badge badge-unknown">unknown</span>
+    <label>Effort
+      <select id="effort">
+        <option value="ultra_fast">ultra_fast</option>
+        <option value="fast">fast</option>
+        <option value="balanced" selected>balanced</option>
+        <option value="quality">quality</option>
+      </select>
+    </label>
+    <label>Terseness <output id="terseness-out">0.0</output>
+      <input id="terseness" type="range" min="0.0" max="2.0" step="0.1" value="0.0">
+    </label>
+  </header>
+  <section id="transcript" aria-live="polite"></section>
+  <section id="a2ui-root"></section>
+  <section id="feedback">
+    <button type="button" data-decision="accept">accept</button>
+    <button type="button" data-decision="reject">reject</button>
+    <button type="button" data-decision="revise">revise</button>
+  </section>
+  <form id="composer">
+    <textarea id="prompt" rows="3" placeholder="Ask something"></textarea>
+    <button id="send" type="submit">Send</button>
+    <button id="cancel" type="button">Cancel</button>
+    <button id="retry" type="button">Retry</button>
+  </form>
+  <p id="status"></p>
+</main>
+<script src="/ui/app.js"></script>
+</body>
+</html>
