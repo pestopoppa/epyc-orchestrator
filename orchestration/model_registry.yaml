@@ -7660,7 +7660,9 @@ server_mode:
         receipts:
         - data/2026-12-12/Q4W40-GROUPED-MOE-MI210.json
         - data/2026-12-12/QSA-1M-NIAH-CERT-MI210.json
-        draft: /mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf
+        draft: /mnt/raid0/llm/tmp/colab_results/df2_ft1_w4_scaleup_qwen4/df2-ft1-w4-scaleup-H-Q8_0.gguf
+        cdopd_lora: /mnt/raid0/llm/tmp/colab_results/cdopd_qwen4_w5_pure_e23_r32/cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf
+        cdopd_lora_init_without_apply: true
     ngl: all
     chat_template:
       served_template_sha256: fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f

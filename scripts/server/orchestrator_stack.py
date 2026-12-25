@@ -1945,6 +1945,17 @@ def build_server_command(
     prior_flags = _runtime_flags(_stack_prior_launch(prior_role)[1]) if prior_role else None
     if eval_batch_frontdoor_mode:
         prior_flags = {**(prior_flags or {}), "device": "none", "device_draft": "none"}
+    from scripts.server import v14_cutover_flags
+
+    cutover_cmd = v14_cutover_flags.apply_v14(cmd, port)
+    if port == 8074 and cutover_cmd != cmd:
+        # The staged template has its own pin. Keep the final argv under
+        # the same integrity check as the registry's default template.
+        prior_flags = {
+            **(prior_flags or {}),
+            "served_template_sha256": v14_cutover_flags.DS41F_TEMPLATE_SHA256,
+        }
+    cmd = cutover_cmd
     _append_device_args(cmd, prior_flags)
     _append_gpu_verbosity_args(cmd, prior_flags)
     audit_mtp_moe_placement_args(cmd, role=prior_role or "server")
@@ -2226,6 +2237,8 @@ def start_server(
     branch strips the allow-listed diagnostic keys from the inherited env first, so a
     launch without an override always runs the declared env (the restore).
     """
+    from scripts.server.v14_cutover_flags import apply_v14_env
+
     if config is not None:
         legacy = ServerStartConfig(
             dev_mode=dev_mode,
@@ -2352,6 +2365,7 @@ def start_server(
                 {**recipe_env_for(source_role), **_role_env_overrides(source_role)},
                 label="eval_batch",
             )
+            env = apply_v14_env(env, port)
             _apply_diag_env_override(env, diag_env_override)
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
@@ -2436,6 +2450,7 @@ def start_server(
                 ld_paths=ld_paths,
                 preserve={**recipe_env_for(source_role), **_role_env_overrides(source_role)},
             )
+            env = apply_v14_env(env, port)
             _apply_diag_env_override(env, diag_env_override)
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
@@ -2525,6 +2540,7 @@ def start_server(
                 ld_paths=ld_paths,
                 preserve={**recipe_env_for(roles[0]), **_role_env_overrides(roles[0])},
             )
+            env = apply_v14_env(env, port)
             _apply_diag_env_override(env, diag_env_override)
             # Deterministic host-thread pinning (2026-10-22): ROCr widens its own threads
             # to every CPU unless HSA_OVERRIDE_CPU_AFFINITY_DEBUG=0. See launch_affinity.py.
@@ -2600,6 +2616,7 @@ def start_server(
                 {**recipe_env_for(roles[0]), **_role_env_overrides(roles[0])},
                 label="embedding",
             )
+            env = apply_v14_env(env, port)
             _apply_diag_env_override(env, None)  # strip only: embedders take no diagnostic override
             if env_override:
                 # One-shot experiment env (UFH-12 A3): applied last, recorded by the caller in
@@ -2689,6 +2706,7 @@ def start_server(
                 ld_paths=ld_paths,
                 preserve={**recipe_env_for("worker"), **_role_env_overrides("worker")},
             )
+            env = apply_v14_env(env, port)
             _apply_diag_env_override(env, diag_env_override)
             # NOTE: Do NOT set OMP_NUM_THREADS=1 - it disables parallel tensor repack (2.2x slower loading)
             # Fleet marker: written BEFORE Popen so the watcher can resolve
@@ -2811,6 +2829,7 @@ def start_server(
             ld_paths=ld_paths,
             preserve={**recipe_env_for(primary_role), **_role_env_overrides(primary_role)},
         )
+        env = apply_v14_env(env, port)
         _apply_diag_env_override(env, diag_env_override)
         # NOTE: Do NOT set OMP_NUM_THREADS=1 - it disables parallel tensor repack (2.2x slower loading)
         # Fleet marker: written BEFORE Popen so the watcher can resolve
@@ -3118,6 +3137,8 @@ def start_orchestrator(
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "450")
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "450")
     env.setdefault("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.12")
+    if _dm_lora_v3_adapter(AUX_SERVICES["routing_decider_priority"]) is not None:
+        env.setdefault("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
     # enable the L3 textrow table extraction. Both flags default OFF in code
@@ -3277,6 +3298,14 @@ def _tts_thread_flag(service) -> dict[str, Any] | None:
     return dict(flag)
 
 
+def _dm_lora_v3_adapter(service) -> Path | None:
+    if service.name == "routing_decider_priority" and service.port == 8198:
+        adapter = _PATHS["models_dir"] / "lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf"
+        if adapter.is_file():
+            return adapter
+    return None
+
+
 def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     """Resolve a service's argv, LD_LIBRARY_PATH entries and expected ggml tree.
 
@@ -3286,6 +3315,11 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     raises rather than falling back precisely so the failure is not silent.
     """
     argv = [token.replace("{python}", sys.executable) for token in service.argv]
+    if (adapter := _dm_lora_v3_adapter(service)) is not None:
+        from scripts.server.v14_cutover_flags import _strip
+
+        argv = _strip(argv, ("--lora", "--lora-scaled"))
+        argv.extend(["--lora", str(adapter)])
     ld_paths = list(service.ld_library_path)
     tree: Path | None = None
     if service.backend:
@@ -3343,6 +3377,8 @@ def _build_aux_env(service, ld_paths: list[str]) -> dict[str, str]:
     """Compose the launch environment for one aux service."""
     spec = service._replace(ld_library_path=tuple(ld_paths))
     env = build_service_env(spec, os.environ.copy())
+    if _dm_lora_v3_adapter(service) is not None:
+        env.setdefault("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
     if _tts_thread_flag(service) is not None or _tts_env_native_threads(service) is not None:
         # Remove only the historical TTS shim, never a different preload.
         preload = env.get("LD_PRELOAD", "")
@@ -3976,6 +4012,23 @@ def clear_operator_stop_marker(path: Path | None = None) -> bool:
         return False
 
 
+def _dispatch_launch_command(enable_v14: bool, handler, *args) -> int:
+    if not enable_v14:
+        return handler(*args)
+
+    from scripts.server.v14_cutover_flags import ENV_FLAG
+
+    previous = os.environ.get(ENV_FLAG)
+    os.environ[ENV_FLAG] = "1"
+    try:
+        return handler(*args)
+    finally:
+        if previous is None:
+            os.environ.pop(ENV_FLAG, None)
+        else:
+            os.environ[ENV_FLAG] = previous
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Orchestrator stack manager")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -4221,9 +4274,14 @@ def main() -> int:
         "role", help="architect_critic, worker_vision, their aliases, or release"
     )
     swap_parser.add_argument("--allow-during-bench", action="store_true")
+    for launch_parser in (start_parser, reload_parser, swap_parser):
+        launch_parser.add_argument(
+            "--enable-v14", action="store_true", help="Apply the v14 cutover launch preset"
+        )
     subparsers.add_parser("status", help="Show status")
 
     args = parser.parse_args()
+    enable_v14 = getattr(args, "enable_v14", False)
     if args.command == "stop" and args.only:
         if args.all or args.components:
             parser.error("stop --only cannot be combined with --all or positional components")
@@ -4234,7 +4292,7 @@ def main() -> int:
 
         if not guard_against_running_bench("swap-gpu1", args.allow_during_bench):
             return 2
-        return cmd_swap_gpu1(args.role, gpu1_slot_roles())
+        return _dispatch_launch_command(enable_v14, cmd_swap_gpu1, args.role, gpu1_slot_roles())
 
     # The default start already selects the HOT tier.  Keep --hot-only as an
     # explicit, compatible spelling of that choice, but refuse combinations
@@ -4447,7 +4505,8 @@ def main() -> int:
     # refusal raised without one (e.g. a malformed taskset prefix) prints here.
     try:
         if args.command in ("start", "stop", "reload"):
-            rc = {"start": cmd_start, "stop": cmd_stop, "reload": cmd_reload}[args.command](args)
+            handler = {"start": cmd_start, "stop": cmd_stop, "reload": cmd_reload}[args.command]
+            rc = _dispatch_launch_command(enable_v14, handler, args)
             marker_roles = _operator_stop_roles(args.command, args)
             if rc == 0 and marker_roles:
                 if args.command == "stop":

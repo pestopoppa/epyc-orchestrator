@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v14 cutover launch-flag readiness helper (default OFF, never wired in).
+"""v14 cutover launch preset (default OFF).
 
 Pure argv and environment transformers. Enabled by
 ORCHESTRATOR_V14_CUTOVER_PRESET=1 or enabled=True.
@@ -20,15 +20,71 @@ DS41F_TEMPLATE = (
     "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
 )
 DS41F_CED_TAIL = "2688"
+DS41F_CACHE_RAM = "16384"
+DS41F_MOE_LAYERS = 40
+DS41F_TEMPLATE_SHA256 = "60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9adc6477e13"
 DS41F_BATCH_SIZE = "36864"
 DS41F_UBATCH_SIZE = "512"
 DS41F_CED_TAIL_ENV = "LLAMA_DSV41_CED_TAIL"
 PLE_QUANT = "Q8_0"
+FRONTDOOR_CDOPD_LORA = (
+    "/mnt/raid0/llm/tmp/colab_results/cdopd_qwen4_w5_pure_e23_r32/"
+    "cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
+)
+FRONTDOOR_DF2_FT1_W4_DRAFT = (
+    "/mnt/raid0/llm/tmp/colab_results/df2_ft1_w4_scaleup_qwen4/df2-ft1-w4-scaleup-H-Q8_0.gguf"
+)
 SPECIALIST_27B_MODEL = "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+DRAFT_MODEL_FLAGS = ("-md", "--model-draft", "--spec-draft-model")
+_TENSOR_OVERRIDE_FLAGS = ("-ot", "--override-tensor")
+_EXPERT_TENSOR_PATTERN = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps"
+_DS41F_CPU_OVERRIDE_PATTERN = re.compile(
+    re.escape(r"^blk\.(") + r"[0-9|]+" + re.escape(")" + _EXPERT_TENSOR_PATTERN + "=CPU")
+)
+OPT_IN_HELD_OFF_ENVS = {
+    "LLAMA_DFLASH_COMPACT_VOCAB": "awaiting vocab-map ingestion",
+    "LLAMA_MOER_EXTRACT": "awaiting router ingestion",
+}
+PORT_KERNEL_ENV = {
+    8070: {
+        "GGML_CUDA_AK_TF2_G7": "1",
+        "GGML_HIP_TOPK_SELF_SAMPLE": "1",
+        "LLAMA_GDN_KVBUFFER": "1",
+        "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+    },
+    # Qwen3.8-27B reports qwen35 in GGUF. The GDN KVBuffer implementation
+    # is CPU-only, and llama-memory-recurrent.cpp requires an empty device
+    # list and F32 state. The requested 8070 setting is inert on MI210 too.
+    8083: {
+        "GGML_HIP_TOPK_SELF_SAMPLE": "1",
+        "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+    },
+    8072: {},  # CPU/MTP lane. The registry marks HIP top-k and TF2 G7 MI210-only.
+    8074: {
+        DS41F_CED_TAIL_ENV: DS41F_CED_TAIL,
+        "GGML_CUDA_NO_PINNED": "1",
+        "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+    },
+}
 PROVENANCE = {
     "KS-G0": "EIR@ad46ec4bf",
     "DS41-CED.2": "EIR@683964e86 (LLAMA_DSV41_CED_TAIL=2688 -b 36864 -ub 512, bit-exact +50.6% prefill)",
+    "DS41F-CACHE-HYDRATION": "EIR@520ffdbe4 (--cache-ram 16384, 1,166x warm hydration)",
+    "V14-KERNEL-ENV": (
+        "v14@3be46ad2a (ggml-lever-registry.def and llama-gdn-kvbuffer.cpp). "
+        "Qwen3.8-27B GGUF is qwen35, an accepted GDN architecture, but "
+        "llama-memory-recurrent.cpp requires CPU-only placement and F32 state. "
+        "KVBuffer is omitted on :8083 and the requested :8070 setting is inert on MI210. "
+        ":8072 is CPU/MTP and receives no MI210 levers."
+    ),
+    "V14-HELD-OFF": OPT_IN_HELD_OFF_ENVS,
+    "FRONTDOOR-CDOPD-LORA": (
+        "Promoted live Dec 21 (726020297): -73.5% tokens, -44% wall time, 113.96 t/s at B=4"
+    ),
+    "FRONTDOOR-DF2-FT1-W4": (
+        "EIR@d980deb0f (DF2-FT1 W4_n7, GO_MI210_ONLY, 188.85 vs 167.92 t/s, +12.5%)"
+    ),
     "QWEN4-PLE": "EIR@6703c3028 (-10.68 GiB VRAM, -34.54% KLD)",
     "Q38FN-MTP-DEPTH": "spec-draft-n-max 3 (+6.28% warm / +13.34% ABBA, Q38FN-MTP-DEPTH-SAMPLED-RECHECK-1)",
     "SPECIALIST-SHOWDOWN-4WAY": (
@@ -52,15 +108,17 @@ def _env_enabled() -> bool:
     return os.environ.get(ENV_FLAG, "") == "1"
 
 
-def _strip(argv, flags, pair_value=None):
-    """Remove `flag value` pairs (and flag=value) for flags; optionally only when value matches."""
+def _strip(argv, flags, pair_value=None, *, value_pattern=None):
+    """Remove flag/value pairs, optionally filtering the value by prefix or pattern."""
     out, i = [], 0
     while i < len(argv):
         a = argv[i]
         name, eq, val = a.partition("=")
         if name in flags:
             v = val if eq else (argv[i + 1] if i + 1 < len(argv) else None)
-            if pair_value is None or (v or "").startswith(pair_value):
+            if (pair_value is None or (v or "").startswith(pair_value)) and (
+                value_pattern is None or value_pattern.fullmatch(v or "")
+            ):
                 i += 1 if eq else 2
                 continue
         out.append(a)
@@ -76,6 +134,8 @@ def apply_v14(
     verify_paths=False,
     template_path=DS41F_TEMPLATE,
     ple_path=PLE_QUANT,
+    gpu_moe_layers: int | None = None,
+    ds41f_draft_path: str | None = None,
 ):
     """Return new argv; unchanged copy when disabled or port not covered."""
     out = list(argv)
@@ -94,21 +154,82 @@ def apply_v14(
             "-ub",
             DS41F_UBATCH_SIZE,
             "--cache-ram",
-            "8192",
+            DS41F_CACHE_RAM,
             "--ctx-checkpoints",
             "8",
             "--chat-template-file",
             str(template_path),
         ]
+        if gpu_moe_layers is not None:
+            if type(gpu_moe_layers) is not int or not 0 <= gpu_moe_layers <= DS41F_MOE_LAYERS:
+                raise V14CutoverError(
+                    f"gpu_moe_layers must be an integer in [0, {DS41F_MOE_LAYERS}]"
+                )
+            out = _strip(out, ("-ngl", "--gpu-layers", "--n-gpu-layers", "-ncmoe", "--n-cpu-moe"))
+            out = [arg for arg in out if arg not in ("-cmoe", "--cpu-moe")]
+            out = _strip(out, _TENSOR_OVERRIDE_FLAGS, value_pattern=_DS41F_CPU_OVERRIDE_PATTERN)
+            # The audited loader counts the output layer in -ngl. Keep the
+            # earlier blocks' experts on CPU and use the caller's GPU device.
+            out += ["-ngl", str(gpu_moe_layers + 1 if gpu_moe_layers else 0)]
+            cpu_blocks = "|".join(map(str, range(DS41F_MOE_LAYERS - gpu_moe_layers)))
+            if cpu_blocks:
+                cpu_override = rf"^blk\.({cpu_blocks}){_EXPERT_TENSOR_PATTERN}=CPU"
+                # Put this override first because the loader uses the first match.
+                index = next(
+                    (
+                        i
+                        for i, arg in enumerate(out)
+                        if arg.partition("=")[0] in _TENSOR_OVERRIDE_FLAGS
+                    ),
+                    len(out),
+                )
+                out[index:index] = ["-ot", cpu_override]
+        if ds41f_draft_path is not None:
+            if not ds41f_draft_path or (verify_paths and not Path(ds41f_draft_path).is_file()):
+                raise V14CutoverError(f"DS41F drafter missing/empty: {ds41f_draft_path!r}")
+            out = _strip(out, (*DRAFT_MODEL_FLAGS, "--spec-type"))
+            out += ["-md", str(ds41f_draft_path), "--spec-type", "draft-dflash"]
     elif port == 8070:
         quant_token = isinstance(ple_path, str) and re.fullmatch(
             r"(?:I?Q[0-9]+(?:_[A-Z0-9]+)+|BF16|F16|F32)", ple_path, re.IGNORECASE
         )
         if not ple_path or (verify_paths and not quant_token and not Path(ple_path).is_file()):
             raise V14CutoverError(f"--ple GGUF missing/empty: {ple_path!r}")
-        out = _strip(out, ("--ple",))
+        if verify_paths:
+            for label, path in (
+                ("frontdoor CDOPD LoRA", FRONTDOOR_CDOPD_LORA),
+                ("frontdoor DF2-FT1 W4 draft", FRONTDOOR_DF2_FT1_W4_DRAFT),
+            ):
+                if not Path(path).is_file():
+                    raise V14CutoverError(f"{label} missing: {path!r}")
+        out = [arg for arg in out if arg.partition("=")[0] != "--lora-init-without-apply"]
+        out = _strip(
+            out,
+            (
+                "--ple",
+                "--lora",
+                *DRAFT_MODEL_FLAGS,
+                "--spec-type",
+                "--spec-draft-n-max",
+                "--draft-max",
+            ),
+        )
         out = _strip(out, ("-ot", "--override-tensor"), "per_layer_token_embd=")
-        out += ["-ot", "per_layer_token_embd=CPU", "--ple", str(ple_path)]
+        out += [
+            "-ot",
+            "per_layer_token_embd=CPU",
+            "--ple",
+            str(ple_path),
+            "--lora",
+            FRONTDOOR_CDOPD_LORA,
+            "--lora-init-without-apply",
+            "-md",
+            FRONTDOOR_DF2_FT1_W4_DRAFT,
+            "--spec-type",
+            "draft-dflash",
+            "--spec-draft-n-max",
+            "7",
+        ]
     elif port == 8072:
         out = _strip(out, ("--draft-max", "--spec-draft-n-max"))
         out += ["--spec-draft-n-max", "3"]
@@ -123,8 +244,7 @@ def apply_v14(
             (
                 "-m",
                 "--model",
-                "-md",
-                "--model-draft",
+                *DRAFT_MODEL_FLAGS,
                 "--spec-type",
                 "--spec-draft-n-max",
                 "--draft-max",
@@ -146,16 +266,18 @@ def apply_v14(
 def apply_v14_env(
     env: Mapping[str, str], port: int, *, enabled: bool | None = None
 ) -> dict[str, str]:
-    """Return a copy with the staged environment override for port 8074."""
+    """Return a copy with the opted-in port's v14 kernel environment."""
     out = dict(env)
     if enabled is None:
         enabled = _env_enabled()
-    if enabled and port == 8074:
-        out[DS41F_CED_TAIL_ENV] = DS41F_CED_TAIL
+    if enabled and port in PORT_KERNEL_ENV:
+        for key in OPT_IN_HELD_OFF_ENVS:
+            out.pop(key, None)
+        out.update(PORT_KERNEL_ENV[port])
     return out
 
 
-def dry_run(sample=None):
+def dry_run(sample=None, *, enabled=True):
     sample = sample or {
         8074: ["llama-server", "--port", "8074", "--cache-ram", "0", "--ctx-checkpoints", "4"],
         8070: ["llama-server", "--port", "8070", "-ot", "per_layer_token_embd=GPU"],
@@ -177,16 +299,16 @@ def dry_run(sample=None):
     ports = {}
     for port, before in sample.items():
         env_before = {}
-        rollback_vars = f"{ENV_FLAG} {DS41F_CED_TAIL_ENV}" if port == 8074 else ENV_FLAG
+        rollback_vars = " ".join((ENV_FLAG, *PORT_KERNEL_ENV[port]))
         ports[str(port)] = {
             "role": PORT_ROLES[port],
             "before": before,
-            "after": apply_v14(before, port, enabled=True),
+            "after": apply_v14(before, port, enabled=enabled),
             "env_before": env_before,
-            "env_after": apply_v14_env(env_before, port, enabled=True),
+            "env_after": apply_v14_env(env_before, port, enabled=enabled),
             "rollback": f"unset {rollback_vars}; relaunch :{port} with the 'before' argv",
         }
-    return {"enabled_default": False, "provenance": PROVENANCE, "ports": ports}
+    return {"enabled_default": False, "enabled": enabled, "provenance": PROVENANCE, "ports": ports}
 
 
 def main(argv=None):
@@ -194,8 +316,9 @@ def main(argv=None):
     p.add_argument("--dry-run-json", action="store_true")
     p.add_argument("--enable-v14", action="store_true")
     args = p.parse_args(argv)
-    if args.dry_run_json:
-        print(json.dumps(dry_run(), indent=2))
+    enabled = args.enable_v14 or _env_enabled()
+    if args.dry_run_json or enabled:
+        print(json.dumps(dry_run(enabled=enabled), indent=2))
         return 0
     p.print_help()
     return 0

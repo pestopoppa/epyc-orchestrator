@@ -1,8 +1,10 @@
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -26,7 +28,7 @@ def test_default_off_identity(monkeypatch):
 def test_env_enables(monkeypatch):
     monkeypatch.setenv(m.ENV_FLAG, "1")
     assert "--spec-draft-n-max" in m.apply_v14(["x"], 8072)
-    assert m.apply_v14_env({}, 8074) == {"LLAMA_DSV41_CED_TAIL": "2688"}
+    assert m.apply_v14_env({}, 8074)["LLAMA_DSV41_CED_TAIL"] == "2688"
     assert m.apply_v14_env({}, 8074, enabled=False) == {}
 
 
@@ -52,7 +54,7 @@ def test_8074_replaces():
         "-ub",
         "512",
         "--cache-ram",
-        "8192",
+        "16384",
         "--ctx-checkpoints",
         "8",
         "--chat-template-file",
@@ -61,16 +63,89 @@ def test_8074_replaces():
     assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
 
 
-@pytest.mark.parametrize("port", [8074, 8070, 8072, 8083])
-def test_enabled_env_copy(port):
-    env = MappingProxyType({"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"})
+@pytest.mark.parametrize(
+    ("port", "overrides"),
+    [
+        (8072, {}),
+        (
+            8074,
+            {
+                "LLAMA_DSV41_CED_TAIL": "2688",
+                "GGML_CUDA_NO_PINNED": "1",
+                "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+            },
+        ),
+        (
+            8070,
+            {
+                "GGML_CUDA_AK_TF2_G7": "1",
+                "GGML_HIP_TOPK_SELF_SAMPLE": "1",
+                "LLAMA_GDN_KVBUFFER": "1",
+                "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+            },
+        ),
+        (
+            8083,
+            {
+                "GGML_HIP_TOPK_SELF_SAMPLE": "1",
+                "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
+            },
+        ),
+    ],
+)
+def test_enabled_env_copy(port, overrides):
+    base = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
+    held_off = {"LLAMA_DFLASH_COMPACT_VOCAB": "1", "LLAMA_MOER_EXTRACT": "prefill"}
+    assert set(m.OPT_IN_HELD_OFF_ENVS) == held_off.keys()
+    env = MappingProxyType({**base, **held_off})
     after = m.apply_v14_env(env, port, enabled=True)
     assert type(after) is dict
-    assert after == {
-        "LLAMA_DSV41_CED_TAIL": "2688" if port == 8074 else "512",
-        "OTHER": "value",
+    assert after == {**base, **overrides}
+    assert env == {**base, **held_off}
+
+
+@pytest.mark.parametrize("gpu_layers", [6, 7])
+def test_8074_optional_gpu_split_and_drafter(tmp_path, gpu_layers):
+    template = tmp_path / "template.jinja"
+    draft = tmp_path / "ds41f_dflash2_drafter_q8_0.gguf"
+    template.touch()
+    draft.touch()
+    base = [
+        "server",
+        "--device",
+        "ROCm0",
+        "--gpu-layers=0",
+        "--n-cpu-moe",
+        "40",
+        "-ot",
+        "^other=CPU",
+        "--spec-draft-model",
+        "old.gguf",
+        "--spec-type",
+        "draft-mtp",
+    ]
+    opts = {
+        "enabled": True,
+        "verify_paths": True,
+        "template_path": str(template),
+        "gpu_moe_layers": gpu_layers,
+        "ds41f_draft_path": str(draft),
     }
-    assert env == {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
+    argv = m.apply_v14(base, 8074, **opts)
+    assert argv[argv.index("-ngl") + 1] == str(1 + gpu_layers)
+    pattern, device = argv[argv.index("-ot") + 1].split("=")
+    assert device == "CPU"
+    assert [i for i in range(40) if re.search(pattern, f"blk.{i}.ffn_up_exps.weight")] == list(
+        range(40 - gpu_layers)
+    )
+    assert "^other=CPU" in argv
+    assert argv[-4:] == ["-md", str(draft), "--spec-type", "draft-dflash"]
+    assert "--spec-draft-model" not in argv and "--gpu-layers=0" not in argv
+    assert m.apply_v14(argv, 8074, **opts) == argv
+    assert m.apply_v14(base, 8074, **{**opts, "enabled": False}) == base
+    draft.unlink()
+    with pytest.raises(m.V14CutoverError, match="DS41F drafter"):
+        m.apply_v14(base, 8074, **opts)
 
 
 def test_8070_dedup():
@@ -84,6 +159,17 @@ def test_8070_dedup():
         "--ple",
         "old.gguf",
         "--ple=other.gguf",
+        "--lora=old.gguf",
+        "--lora-init-without-apply",
+        "-md",
+        "old.gguf",
+        "--model-draft=another.gguf",
+        "--spec-draft-model",
+        "third.gguf",
+        "--spec-type=nextn",
+        "--draft-max",
+        "3",
+        "--spec-draft-n-max=5",
     ]
     assert m.apply_v14(a, 8070, enabled=True, verify_paths=True) == [
         "s",
@@ -93,13 +179,24 @@ def test_8070_dedup():
         "per_layer_token_embd=CPU",
         "--ple",
         "Q8_0",
+        "--lora",
+        m.FRONTDOOR_CDOPD_LORA,
+        "--lora-init-without-apply",
+        "-md",
+        m.FRONTDOOR_DF2_FT1_W4_DRAFT,
+        "--spec-type",
+        "draft-dflash",
+        "--spec-draft-n-max",
+        "7",
     ]
+    assert Path(m.FRONTDOOR_CDOPD_LORA).name == "cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
+    assert Path(m.FRONTDOOR_DF2_FT1_W4_DRAFT).name == "df2-ft1-w4-scaleup-H-Q8_0.gguf"
 
 
 def test_8070_explicit_gguf(tmp_path):
     gguf = tmp_path / "custom.gguf"
     gguf.touch()
-    assert m.apply_v14([], 8070, enabled=True, verify_paths=True, ple_path=gguf) == [
+    assert m.apply_v14([], 8070, enabled=True, verify_paths=True, ple_path=gguf)[:4] == [
         "-ot",
         "per_layer_token_embd=CPU",
         "--ple",
@@ -201,19 +298,131 @@ def test_dry_run():
     assert specialist["role"] == "coder_escalation"
     assert "Qwen3.8-Flash-Next-EXL3-3.05bpw" in specialist["before"][4]
     assert specialist["after"] == m.apply_v14(specialist["before"], 8083, enabled=True)
-    assert specialist["rollback"].startswith(f"unset {m.ENV_FLAG}; relaunch :8083")
-    for port in ("8070", "8072", "8083"):
-        assert d["ports"][port]["env_before"] == d["ports"][port]["env_after"] == {}
+    assert specialist["rollback"].startswith(f"unset {m.ENV_FLAG} GGML_HIP_TOPK_SELF_SAMPLE")
+    assert d["ports"]["8072"]["env_after"] == {}
+    assert "520ffdbe4" in d["provenance"]["DS41F-CACHE-HYDRATION"]
     architect = d["ports"]["8074"]
     assert architect["env_before"] == {}
-    assert architect["env_after"] == {"LLAMA_DSV41_CED_TAIL": "2688"}
+    assert architect["env_after"]["LLAMA_DSV41_CED_TAIL"] == "2688"
     assert architect["rollback"].startswith(
-        "unset ORCHESTRATOR_V14_CUTOVER_PRESET LLAMA_DSV41_CED_TAIL;"
+        "unset ORCHESTRATOR_V14_CUTOVER_PRESET LLAMA_DSV41_CED_TAIL "
     )
 
 
-def test_cli_dry_run():
+@pytest.mark.parametrize(
+    "args", [["--dry-run-json"], ["--enable-v14"], ["--dry-run-json", "--enable-v14"]]
+)
+def test_cli_dry_run(monkeypatch, args):
+    monkeypatch.delenv(m.ENV_FLAG, raising=False)
     out = subprocess.run(
-        [sys.executable, str(SCRIPT), "--dry-run-json"], capture_output=True, text=True, check=True
+        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=True
     ).stdout
-    assert json.loads(out) == m.dry_run()
+    assert json.loads(out) == m.dry_run(enabled="--enable-v14" in args)
+
+
+@pytest.mark.parametrize("activation", [None, "env", "cli"])
+def test_launch_descriptor_cli(monkeypatch, activation):
+    from scripts.server import compile_descriptors
+
+    monkeypatch.delenv(m.ENV_FLAG, raising=False)
+    if activation == "env":
+        monkeypatch.setenv(m.ENV_FLAG, "1")
+    args = ["--enable-v14"] if activation == "cli" else []
+    raw = b'{ "port": 8074, "argv": ["llama-server", "--cache-ram", "0"], "env": {} }\n'
+    out = subprocess.run(
+        [sys.executable, compile_descriptors.__file__, *args],
+        input=raw,
+        capture_output=True,
+        check=True,
+    ).stdout
+    if activation is None:
+        assert out == raw
+    else:
+        assert json.loads(out) == {
+            "port": 8074,
+            "argv": m.apply_v14(json.loads(raw)["argv"], 8074, enabled=True),
+            "env": m.apply_v14_env({}, 8074, enabled=True),
+        }
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_stack_managed_launch(monkeypatch, tmp_path, enabled):
+    from scripts.server import orchestrator_stack as stack
+
+    monkeypatch.delenv(m.ENV_FLAG, raising=False)
+    if enabled:
+        monkeypatch.setenv(m.ENV_FLAG, "1")
+    role = SimpleNamespace(
+        name="architect_general", model=SimpleNamespace(name="DS41F", full_path="model.gguf")
+    )
+    base_argv = ["llama-server", "-m", "model.gguf", "--cache-ram", "0"]
+    base_env = {"HIP_VISIBLE_DEVICES": "-1", "OTHER": "value"}
+    observed = {}
+
+    def fake_popen(argv, *, env, **kwargs):
+        observed.update(argv=argv, env=env)
+        raise StopAtSpawn
+
+    class StopAtSpawn(Exception):
+        pass
+
+    monkeypatch.setattr(stack.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(stack, "validate_serving_shape_capacity", lambda: None)
+    monkeypatch.setattr(stack, "_bench_guarded_numa_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(stack, "pre_evict_gib_for_role", lambda *a: 0)
+    monkeypatch.setattr(stack, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(stack, "_write_llama_marker", lambda *a, **k: None)
+    monkeypatch.setattr(stack, "_build_role_command", lambda *a, **k: base_argv.copy())
+    monkeypatch.setattr(stack, "_stack_prior_launch", lambda *a: ({}, {}))
+    monkeypatch.setattr(stack, "build_launch_env", lambda *a: base_env.copy())
+    monkeypatch.setattr(stack, "_apply_runtime_requirements_env", lambda *a, **k: None)
+    registry = SimpleNamespace(get_role=lambda name: role)
+
+    with pytest.raises(StopAtSpawn):
+        stack.start_server(8074, [role.name], registry, skip_memory_preflight=True)
+
+    if enabled:
+        assert observed["argv"] == m.apply_v14(base_argv, 8074, enabled=True) + ["--device", "none"]
+        assert observed["env"] == m.apply_v14_env(base_env, 8074, enabled=True)
+    else:
+        assert observed == {"argv": [*base_argv, "--device", "none"], "env": base_env}
+
+
+def test_stack_cli_enables_preset(monkeypatch):
+    from scripts.server import orchestrator_stack as stack
+    from scripts.server import stack_commands
+
+    monkeypatch.setenv(m.ENV_FLAG, "0")
+    monkeypatch.setattr(sys, "argv", ["orchestrator_stack", "swap-gpu1", "release", "--enable-v14"])
+    monkeypatch.setattr(stack, "guard_against_running_bench", lambda *a: True)
+
+    def fake_swap(*args):
+        assert os.environ[m.ENV_FLAG] == "1"
+        return 0
+
+    monkeypatch.setattr(stack_commands, "cmd_swap_gpu1", fake_swap)
+    assert stack.main() == 0
+    assert os.environ[m.ENV_FLAG] == "0"
+
+
+def test_managed_8198_dm_lora_pin(monkeypatch, tmp_path):
+    from scripts.server import orchestrator_stack as stack
+
+    service = stack.AUX_SERVICES["routing_decider_priority"]._replace(backend=None)
+    monkeypatch.setitem(stack._PATHS, "models_dir", tmp_path)
+    expected_init = [a.format(models_dir=str(tmp_path)) for a in service.argv]
+    assert stack._resolve_aux_launch(service)[0] == expected_init
+    profile = "ORCHESTRATOR_DM_LORA_PROFILE"
+    monkeypatch.delenv(profile, raising=False)
+    assert profile not in stack._build_aux_env(service, [])
+    adapter = tmp_path / "lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf"
+    adapter.parent.mkdir()
+    adapter.touch()
+    base_argv = m._strip(service.argv, ("--lora",))
+    service = service._replace(argv=(*base_argv, "--lora=old.gguf"))
+    assert stack._resolve_aux_launch(service)[0] == [*base_argv, "--lora", str(adapter)]
+    assert stack._resolve_aux_launch(service._replace(port=8197))[0] == list(service.argv)
+    assert stack._build_aux_env(service, [])[profile] == "v3"
+    assert profile not in stack._build_aux_env(service._replace(port=8197), [])
+    monkeypatch.setenv(profile, "legacy")
+    assert stack._build_aux_env(service, [])[profile] == "legacy"
