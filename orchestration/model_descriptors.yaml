@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-26T00:45:25Z'
+compiled_at: '2026-12-26T01:02:37Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: a617ab49a
-    sha256: 0ebb44baa0629f08e6021b4957ddafa66541fe30a66f9d78755b51c07e9f8b09
+    repo_commit: 3eb2b1f1a
+    sha256: ab9d40af7659b09d480c754a54acd124d0a1245eb7537ed1fded0cdbb8b97c1b
   research:
     path: origin/main:orchestration/model_registry.yaml
-    repo_commit: 4c56c1b82
-    sha256: 4a2ea331238d44d8da217d10b4a78c736085f07d44341c5831a542ccfdbbffed
+    repo_commit: f6587ce97
+    sha256: 5856a7068bfda3e26234f503d45108aa7115360fbdc53c48852143829a90483e
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
@@ -68,7 +68,7 @@ models:
       v: q8_0
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin
     numa_policy: single_96t
     mlock: true
     ports:
@@ -227,7 +227,7 @@ models:
       v: null
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
     numa_policy: server_default
     mlock: false
     ports:
@@ -355,7 +355,7 @@ models:
     lookup: false
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
     numa_policy: single_96t
     mlock: false
     ports:
@@ -479,7 +479,7 @@ models:
     corpus_retrieval: false
   serving:
     binary: llama.cpp
-    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+    binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
     numa_policy: server_default
     mlock: true
     ports:

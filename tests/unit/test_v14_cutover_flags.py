@@ -282,7 +282,7 @@ def test_8070_dedup():
         "-ot",
         "per_layer_token_embd=CPU",
         "--ple",
-        "Q8_0",
+        m.PLE_QUANT,
         "--lora",
         m.FRONTDOOR_CDOPD_LORA,
         "--lora-init-without-apply",

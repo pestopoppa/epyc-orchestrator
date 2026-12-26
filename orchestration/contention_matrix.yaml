@@ -39,7 +39,7 @@ host_provenance:
   rule_source: "epyc-inference-research/scripts/benchmark/server_np_sweep.py:host_health_warnings + server_numa_np_sweep.py:cpu_freq_static_warnings"
 
 binary:
-  llama_server_path: "/mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin/llama-server"
+  llama_server_path: "/mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin/llama-server"
   git_commit: ""
 topology_hash: "783e5518085107d0"
 default_floor: 0.85

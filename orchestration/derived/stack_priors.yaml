@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-26T00:45:26Z'
+compiled_at: '2026-12-26T01:02:39Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 0ebb44baa0629f08e6021b4957ddafa66541fe30a66f9d78755b51c07e9f8b09
-    repo_commit: a617ab49a
+    sha256: ab9d40af7659b09d480c754a54acd124d0a1245eb7537ed1fded0cdbb8b97c1b
+    repo_commit: 3eb2b1f1a
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: d8770f42f3982fac31a056afba063c21d54517c791f4191d26a7a414649d3d15
-    repo_commit: a617ab49a
+    sha256: ee68a13b93d8330854eacdec419c986312aed1cc1fa88c754b25c0efb6d0593c
+    repo_commit: 3eb2b1f1a
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: 872412707cc10f9b70088c08357598f59ca8084cefcf40d639e8a034f881a844
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   stack_numa:
     path: scripts/server/stack_numa.py
     sha256: c0001026d21383aae2dc65af9b5eadffa10a32cbfe738b90a814613d355fa032
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   launch_manifest:
     path: orchestration/launch_manifest.yaml
     sha256: 1e3561a691110926032d4bb42af98220debe86b0d760226b160f2ebeb6860eee
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   stack_topology:
     path: orchestration/stack_topology.yaml
     sha256: a59046d3b3bc5d603c9250f323729205622611033dbd76d821092fe879942c59
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
     sha256: bca2a19585b2f9920e7d7e4bf7e9f054cf21b8fed6607bfd1a7f31c6ec338c22
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: a617ab49a
+    repo_commit: 3eb2b1f1a
 roles:
   architect_critic:
     role: architect_critic
@@ -107,7 +107,7 @@ roles:
       default_launch: true
       effective_context_tokens: 268288
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: single_96t
       shared_mmap: true
       launch:
@@ -127,10 +127,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -322,7 +322,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin
       numa_policy: single_96t
       shared_mmap: true
       launch:
@@ -341,10 +341,10 @@ roles:
           model_path: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
           cache:
@@ -464,7 +464,7 @@ roles:
       default_launch: true
       effective_context_tokens: 268288
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: single_96t
       shared_mmap: true
       launch:
@@ -484,10 +484,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -679,7 +679,7 @@ roles:
       default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/cpu-20261226-3be46ad2a-v14/bin
       numa_policy: single_96t
       shared_mmap: true
       launch:
@@ -763,7 +763,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -784,10 +784,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -966,7 +966,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -987,10 +987,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -1169,7 +1169,7 @@ roles:
       default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: single_96t
       shared_mmap: true
       launch:
@@ -1322,7 +1322,7 @@ roles:
       default_launch: false
       effective_context_tokens: null
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -1464,7 +1464,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -1485,10 +1485,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -1667,7 +1667,7 @@ roles:
       default_launch: false
       effective_context_tokens: 65536
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -1688,10 +1688,10 @@ roles:
           model_path: /mnt/raid0/llm/models/lmstudio-community/Qwen3-VL-30B-A3B-Instruct-GGUF/Qwen3-VL-30B-A3B-Instruct-Q4_K_M.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -1871,7 +1871,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -1892,10 +1892,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -2074,7 +2074,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -2095,10 +2095,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -2277,7 +2277,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -2298,10 +2298,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -2480,7 +2480,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -2501,10 +2501,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -2683,7 +2683,7 @@ roles:
       default_launch: true
       effective_context_tokens: 262144
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -2704,10 +2704,10 @@ roles:
           draft_model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-20261207.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10
@@ -2886,7 +2886,7 @@ roles:
       default_launch: false
       effective_context_tokens: 65536
       binary: llama.cpp
-      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+      binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
       numa_policy: server_default
       shared_mmap: true
       launch:
@@ -2907,10 +2907,10 @@ roles:
           model_path: /mnt/raid0/llm/models/lmstudio-community/Qwen3-VL-30B-A3B-Instruct-GGUF/Qwen3-VL-30B-A3B-Instruct-Q4_K_M.gguf
         runtime:
           binary_family: llama.cpp
-          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
-          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin/llama-server
+          binary_dir: /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           ld_library_path:
-          - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
+          - /mnt/raid0/llm/kernels/builds/gpu-20261226-3be46ad2a-v14/bin
           - /opt/rocm/lib
           env_policy: binary_override_strip_ggml
           kmp_blocktime: 10

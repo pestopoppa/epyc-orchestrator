@@ -27,7 +27,7 @@ DS41F_TEMPLATE_SHA256 = "60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9a
 DS41F_BATCH_SIZE = "36864"
 DS41F_UBATCH_SIZE = "512"
 DS41F_CED_TAIL_ENV = "LLAMA_DSV41_CED_TAIL"
-PLE_QUANT = "Q8_0"
+PLE_QUANT = "/mnt/raid0/llm/models/AtomicChat/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
 FRONTDOOR_CDOPD_LORA = "/mnt/raid0/llm/models/lora/cdopd-qwen4-w5-pure-e23-r32-seed44-f16.gguf"
 FRONTDOOR_DF2_FT1_W4_DRAFT = (
     "/mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/df2-ft1-w4-scaleup-H-Q8_0.gguf"
