@@ -30,6 +30,10 @@ import math
 
 import numpy as np
 
+from src.features import features
+
+from .swm_lite import rerank_candidates_jepa_swm
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 logger = logging.getLogger(__name__)
@@ -1236,6 +1240,8 @@ class SkillBank:
         k: int = 10,
         min_similarity: float = 0.3,
         exclude_deprecated: bool = True,
+        *,
+        rerank: bool = True,
     ) -> List[tuple[Skill, float]]:
         """
         FAISS similarity search for skills.
@@ -1245,9 +1251,10 @@ class SkillBank:
             k: Max results
             min_similarity: Cosine floor
             exclude_deprecated: Skip deprecated skills
+            rerank: Allow the configured JEPA reranker to reorder cosine matches
 
         Returns:
-            List of (Skill, similarity_score) sorted by score descending
+            List of (Skill, cosine_similarity) in retrieval order
         """
         with self._lock:
             store = self._get_embedding_store()
@@ -1257,6 +1264,7 @@ class SkillBank:
             # Search for more than k to allow filtering
             raw_results = store.search(query_embedding, k=k * 2)
 
+            use_jepa = rerank and features().jepa_swm_retrieval
             results = []
             for skill_id, similarity in raw_results:
                 if similarity < min_similarity:
@@ -1267,10 +1275,29 @@ class SkillBank:
                 if exclude_deprecated and skill.deprecated:
                     continue
                 results.append((skill, similarity))
-                if len(results) >= k:
+                if len(results) >= k and not use_jepa:
                     break
 
-            return results
+            if not use_jepa or not results:
+                return results
+
+            embeddings = []
+            for skill, _ in results:
+                idx = store.get_index(skill.id)
+                embedding = store.get_embedding(idx) if idx is not None else None
+                if embedding is None:
+                    logger.warning(
+                        "Missing JEPA candidate embedding for skill %s, using cosine", skill.id
+                    )
+                    return results[:k]
+                embeddings.append(embedding)
+        ranked = rerank_candidates_jepa_swm(
+            results,
+            query_embedding=query_embedding.reshape(-1),
+            candidate_embeddings=np.stack(embeddings),
+            enabled=True,
+        )
+        return [result for result, _ in ranked[:k]]
 
     def find_duplicates(
         self,
@@ -1292,6 +1319,7 @@ class SkillBank:
             k=5,
             min_similarity=threshold,
             exclude_deprecated=True,
+            rerank=False,
         )
 
     # ── Statistics ────────────────────────────────────────────────────────

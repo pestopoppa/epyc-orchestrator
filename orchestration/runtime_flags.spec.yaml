@@ -139,6 +139,7 @@ flags:
   input_formalizer: baseline
   interleaved_edit_rider: baseline
   interwhen_verify_monitor: baseline
+  jepa_swm_retrieval: baseline
   judge_commit_first: baseline
   kv_pool_preemption: baseline
   kpf_exact_agents_bypass: baseline

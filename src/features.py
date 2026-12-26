@@ -167,6 +167,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("routing_classifier", False, False, "ROUTING_CLASSIFIER", "ColBERT-Zero routing classifier"),
     FeatureSpec("skillbank_failure_contrastive", False, False, "SKILLBANK_FAILURE_CONTRASTIVE", "SkillBank failure-contrastive delta-skills, BM25 drift retrieval, stale-skill decay/quarantine", env_on="1", env_off="0"),
     FeatureSpec("skillbank", False, False, "SKILLBANK", "SkillRL experience distillation", ("memrl",)),
+    FeatureSpec("jepa_swm_retrieval", False, False, "JEPA_SWM_RETRIEVAL", "JEPA SWM latent-energy reranking for SkillBank retrieval"),
     # Phase 4: Input formalizer
     FeatureSpec("input_formalizer", False, True, "INPUT_FORMALIZER", "MathSmith-8B formal spec extraction"),
     # Unified streaming
@@ -994,6 +995,7 @@ class Features:
     # SkillBank: Experience distillation into structured skills (SkillRL §3.1)
     skillbank_failure_contrastive: bool = False  # Failure-contrastive delta-skills + stale decay (default OFF)
     skillbank: bool = False  # Enable SkillBank skill retrieval + prompt injection
+    jepa_swm_retrieval: bool = False
 
     # Phase 4: Input formalizer (extract formal specs before specialist execution)
     input_formalizer: bool = False  # Preprocess complex prompts via MathSmith-8B
