@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 import threading
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -3394,6 +3394,10 @@ from src.autopilot_core.question_identity import (  # noqa: E402
 )
 from src.behavior_signature import normalized_answer_hash  # noqa: E402
 from src.eval.goodhart_ppi import AdjudicatedItem, VerifierAudit, audit_verifier  # noqa: E402
+
+if TYPE_CHECKING:
+    from scripts.benchmark.utm_m9_no_memory_control import MemoryABVerdict
+
 from src.llm_primitives.stat_tests import (  # noqa: E402
     CALIBRATION_METRIC_KEYS,
     DEFAULT_WILSON_Z,
@@ -6921,6 +6925,19 @@ class EvalTower:
             log.debug("eval progress callback failed: %s", exc)
 
     # ── aggregate results ────────────────────────────────────────
+
+    @staticmethod
+    def evaluate_memory_ab_control(
+        arms: Mapping[str, Mapping[str, Sequence[float]]],
+        candidate: str,
+        *,
+        seed: int = 0,
+        resamples: int = 10_000,
+    ) -> MemoryABVerdict:
+        """Gate paired memory scores against the mandatory no_memory control."""
+        from scripts.benchmark.utm_m9_no_memory_control import evaluate_memory_ab
+
+        return evaluate_memory_ab(arms, candidate, seed=seed, resamples=resamples)
 
     @staticmethod
     def audit_goodhart(

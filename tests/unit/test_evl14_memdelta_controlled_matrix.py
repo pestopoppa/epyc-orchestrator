@@ -17,6 +17,7 @@ def _arm(aid, **kw):
                    "refusal_count": 1, "timeout_count": 1, "error_count": 3},
         "category_cis": {c: {"ci_low": -0.1, "ci_high": 0.1, "n": 20} for c in m.CATEGORIES},
         "factors": {"memory": aid},
+        "context_scores": {"128k": [0.5 if aid == "no_memory" else 0.75] * 96},
     }
     a.update(kw)
     return a

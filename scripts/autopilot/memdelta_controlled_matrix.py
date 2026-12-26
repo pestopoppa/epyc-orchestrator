@@ -48,8 +48,49 @@ def _factors(arm: dict) -> dict:
     return f if isinstance(f, dict) else {}
 
 
+def _validate_memory_control(arms: dict[str, dict], out: list[dict]) -> None:
+    from scripts.benchmark.utm_m9_no_memory_control import (
+        MissingNoMemoryControlError,
+        evaluate_memory_ab,
+        require_no_memory_control,
+    )
+
+    scores = {}
+    for aid, arm in arms.items():
+        buckets = arm.get("context_scores")
+        if isinstance(buckets, dict):
+            scores[aid] = {
+                bucket: values if isinstance(values, list) and all(map(_num, values)) else []
+                for bucket, values in buckets.items()
+            }
+
+    try:
+        require_no_memory_control(scores)
+    except MissingNoMemoryControlError as exc:
+        _v(out, "missing_no_memory_control", "no_memory", str(exc))
+        return
+
+    for aid, arm in arms.items():
+        if aid == "no_memory" or (
+            aid in MANDATORY_ARMS and arm.get("kind") not in ("candidate", "single_component_swap")
+        ):
+            continue
+        try:
+            verdict = evaluate_memory_ab(scores, aid)
+        except ValueError as exc:
+            _v(out, "invalid_memory_ab_scores", aid, str(exc))
+            continue
+        if verdict.verdict == "REJECT_LOSES_TO_NO_MEMORY":
+            failed = [bucket for bucket, result in verdict.buckets.items() if result.ci95[0] < 0]
+            _v(out, "loses_to_no_memory", aid, f"promotion blocked in buckets {failed}")
+
+
 def validate_receipt(receipt: Any) -> list[dict]:
-    """Return list of violations (empty == valid)."""
+    """Return violations (empty == valid).
+
+    Supply paired item scores as arm-level context_scores maps keyed by context
+    bucket. Candidate and control scores use the same item order per bucket.
+    """
     out: list[dict] = []
     if not isinstance(receipt, dict):
         return [{"code": "not_object", "arm": None, "message": "receipt must be an object"}]
@@ -70,6 +111,8 @@ def validate_receipt(receipt: Any) -> list[dict]:
     for m in MANDATORY_ARMS:
         if m not in arms:
             _v(out, f"missing_{m}_arm", m, f"mandatory baseline arm {m!r} omitted")
+
+    _validate_memory_control(arms, out)
 
     # judge pinning
     judges = {}
@@ -174,4 +217,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     sys.exit(main())

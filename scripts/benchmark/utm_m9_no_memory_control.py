@@ -27,6 +27,21 @@ class MemoryABVerdict:
     buckets: dict[str, ContextBucketResult]
 
 
+def require_no_memory_control(
+    arms: Mapping[str, Mapping[str, Sequence[float]]],
+) -> Mapping[str, Sequence[float]]:
+    """Require scored control coverage of every declared bucket, including 128k."""
+    control = arms.get("no_memory", {})
+    required = {"128k"}
+    for buckets in arms.values():
+        required.update(buckets)
+    for bucket in sorted(required):
+        scores = control.get(bucket, ())
+        if len(scores) == 0 or any(not isfinite(score) for score in scores):
+            raise MissingNoMemoryControlError(f"no_memory lacks valid scores for {bucket}")
+    return control
+
+
 def evaluate_memory_ab(
     arms: Mapping[str, Mapping[str, Sequence[float]]],
     candidate: str,
@@ -41,21 +56,16 @@ def evaluate_memory_ab(
     largest tolerated loss in score units. Every bucket's lower CI bound must
     be at least the negative margin.
     """
-    from scripts.benchmark.repl_emb_stats import paired_bootstrap
-
-    control = arms.get("no_memory")
-    if not control or any(len(scores) == 0 for scores in control.values()):
-        raise MissingNoMemoryControlError("no_memory must contain scored control buckets")
+    control = require_no_memory_control(arms)
     if candidate == "no_memory" or candidate not in arms:
         raise ValueError("candidate must name a separate scored arm")
     candidate_buckets = arms[candidate]
-    missing = (candidate_buckets.keys() | {"128k"}) - control.keys()
-    if missing:
-        raise MissingNoMemoryControlError(f"no_memory lacks buckets: {sorted(missing)}")
     if candidate_buckets.keys() != control.keys():
         raise ValueError("candidate must cover every no_memory bucket, including 128k")
     if not isfinite(non_inferiority_margin) or non_inferiority_margin < 0:
         raise ValueError("non_inferiority_margin must be finite and nonnegative")
+
+    from scripts.benchmark.repl_emb_stats import paired_bootstrap
 
     buckets = {}
     for bucket, scores in sorted(candidate_buckets.items()):
