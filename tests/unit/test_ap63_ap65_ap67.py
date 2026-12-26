@@ -66,8 +66,9 @@ def _promote(journal: ExperimentJournal, trial_id: int) -> None:
 
 
 def test_ap63_default_flag_off():
+    # Round-2 approval: explicit parent_id is default-ON; Features flag unchanged.
     assert Features().autopilot_explicit_parent_id is False
-    assert autopilot._explicit_parent_id_enabled() is False
+    assert autopilot._explicit_parent_id_enabled() is True
 
 
 def test_ap63_manifest_and_parent_id_round_trip(tmp_path: Path):
@@ -99,8 +100,8 @@ def test_ap63_explicit_parent_id_precedence_and_legacy_fallback(tmp_path: Path, 
     # Trial 1 is newer same-species, NOT promoted (heuristic would pick 1).
     journal.record(_entry(1, config_snapshot={"k": "unpromoted"}))
 
-    # Flag OFF (default): heuristic wins and explicit parent_id stays None.
-    monkeypatch.delenv("AUTOPILOT_EXPLICIT_PARENT_ID", raising=False)
+    # Flag OFF (explicit opt-out): heuristic wins and explicit parent_id stays None.
+    monkeypatch.setenv("AUTOPILOT_EXPLICIT_PARENT_ID", "0")
     lin = {"parent_trial_id": 0}
     pid_off, ptid_off, pentry_off = autopilot.resolve_explicit_trial_parent(
         journal, "seeder", lin, {"type": "seed_batch"}

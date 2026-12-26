@@ -8024,14 +8024,14 @@ def _in_flight_run_manifest(state: dict[str, Any], trial_id: int) -> dict[str, A
 
 
 def _explicit_parent_id_enabled() -> bool:
-    """AP-63(a): default-off gate for stamping/preferring explicit stored ``parent_id``."""
+    """AP-63(a): default-ON gate (opt-out 0/false/off/no) for stamping/preferring explicit stored ``parent_id``."""
     try:
         from src.flag_env import flag_env
 
         raw = flag_env().get("AUTOPILOT_EXPLICIT_PARENT_ID", "")
     except Exception:
         raw = os.environ.get("AUTOPILOT_EXPLICIT_PARENT_ID", "")
-    return str(raw or "").strip().lower() in {"1", "true", "on", "yes"}
+    return str(raw or "").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def resolve_explicit_trial_parent(

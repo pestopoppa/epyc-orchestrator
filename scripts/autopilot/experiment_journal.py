@@ -602,6 +602,12 @@ class JournalEntry:
             digest = self.run_manifest.get("manifest_sha256")
             if digest:
                 self.run_manifest_sha256 = str(digest)
+            elif self.run_manifest:
+                # AP-63(a): deterministic canonical SHA-256 of the manifest.
+                canon = json.dumps(
+                    self.run_manifest, sort_keys=True, separators=(",", ":"), default=str
+                )
+                self.run_manifest_sha256 = hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
     def effective_parent_id(self) -> int | None:
         """Return explicit ``parent_id`` when present, else fall back to legacy ``parent_trial``."""

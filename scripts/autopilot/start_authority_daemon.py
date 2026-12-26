@@ -47,6 +47,13 @@ REPO_READINESS_PICKUP_GLOB = "repo_readiness_autopilot_pickup_*.json"
 T4_RESEARCH_ROOT_ENV = "ORCHESTRATOR_T4_RESEARCH_ROOT"
 EXPLICIT_PARENT_ID_ENV = "AUTOPILOT_EXPLICIT_PARENT_ID"
 
+# AP-63(b): OP-41 lane arbiter is an external operator sequence, never a daemon.
+LANE_ARBITER_CONTRACT: dict[str, Any] = {
+    "policy": "op41_external_sequence",
+    "broker_daemon_allowed": False,
+    "requires": ["champion_finalised", "production_promotion", "host_reboot"],
+}
+
 AUTHORITY_ENV: dict[str, str] = {
     T4_RESEARCH_ROOT_ENV: "/mnt/raid0/llm/views/epyc-inference-research-main",
     # 2026-08-04 OPERATOR UNBLOCK — the sequential gate is UNREACHABLE, so leaving it
