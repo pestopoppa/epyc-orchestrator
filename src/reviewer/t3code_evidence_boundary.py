@@ -19,6 +19,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal
 
+from src.cua.linux_sandbox_harness import (
+    ScreenGenerationApproval,
+    verify_screen_generation,
+)
 from src.proactive_delegation.policy_reducer import evaluate_protected_action_gate
 
 EXPORT_VERSION = "epyc.t3code.audit.v1"
@@ -116,3 +120,18 @@ def authorize_action(
         )
     )
     return allowed
+
+
+def authorize_screen_bound_action(
+    *,
+    approval: ScreenGenerationApproval,
+    current_generation: int,
+    current_frame_sha256: str,
+    **kwargs,
+) -> bool:
+    """Bind operator approval to the live screen generation before authorize_action.
+
+    Raises StaleScreenGenerationError (before any verdict is persisted) if stale.
+    """
+    verify_screen_generation(approval, current_generation, current_frame_sha256)
+    return authorize_action(**kwargs)

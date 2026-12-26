@@ -28,6 +28,11 @@ from typing import Any
 import yaml
 
 from src.config import _registry_timeout
+from src.cua.linux_sandbox_harness import (
+    ForbiddenCuaToolError,
+    find_plaintext_http,
+    validate_cua_tool_call,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +146,10 @@ def validate_server_command(config: "MCPServerConfig") -> None:
     Prevents supply-chain auto-install of arbitrary latest npm packages via
     ``npx -y <unpinned-pkg>`` (SEC-CONTROL-PLANE-HARDEN-1).
     """
+    # UFH-LINUX-CUA-SANDBOX-HARNESS-1: fail closed on plaintext http:// / forbidden drivers.
+    if find_plaintext_http([*(config.args or []), *(config.env or {}).values()]):
+        raise ForbiddenCuaToolError(f"MCP server '{config.name}' uses plaintext http:// endpoint")
+    validate_cua_tool_call("", server_name=config.name)
     exe = Path(config.command).name.lower() if config.command else ""
     if exe not in _NPX_RUNNERS:
         return
@@ -266,6 +275,7 @@ async def _call_async(
     from mcp.client.stdio import stdio_client
 
     validate_server_command(config)
+    validate_cua_tool_call(tool_name, server_name=config.name)
 
     # Build scrubbed environment: minimal safe allowlist + explicit config env only
     env = build_mcp_subprocess_env(config.env)
