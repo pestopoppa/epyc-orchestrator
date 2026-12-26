@@ -537,7 +537,26 @@ def _logit_shift_quality(q_anchor: float, delta_logit: float) -> float:
     return round(3.0 * p_new, 3)
 
 
-def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
+def _stratified_solo_ref(
+    row: dict[str, Any], label: str, basis: str, sampling_mode: str | None
+) -> dict[str, Any]:
+    sampling = row.get("sampling")
+    if not isinstance(sampling, dict):
+        sampling = {}
+    if sampling.get("mode") != "stratified_subset" and sampling_mode != "stratified_subset":
+        return {}
+    return {
+        "label": f"{label} (1/3 strat. measured)",
+        "basis": f"{basis}, stratified subset extrapolated to full tier",
+        "stratified_subset": True,
+        "ci95": row.get("ci95"),
+        "full_n": sampling.get("full_n", row.get("full_n")),
+    }
+
+
+def _solo_tier_refs(
+    tier: str, row: dict[str, Any], sampling_mode: str | None = None
+) -> list[dict[str, Any]]:
     quality, rate = row.get("quality"), row.get("task_rate_qph")
     if (
         type(quality) not in (int, float)
@@ -596,6 +615,7 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
                 ),
             }
         )
+    basis = "measured solo frontdoor (allow_delegation=False, 4x eval concurrency)"
     refs.insert(
         2,
         {
@@ -611,7 +631,8 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
             "n_questions": row.get("n_questions"),
             "leak_count": row.get("leak_count"),
             "pass_rate": row.get("pass_rate"),
-            "basis": "measured solo frontdoor (allow_delegation=False, 4x eval concurrency)",
+            "basis": basis,
+            **_stratified_solo_ref(row, "Qwen4-35B", basis, sampling_mode),
         },
     )
     return refs
@@ -681,6 +702,12 @@ def _overlay_solo_refs(
                 "leak_count": row.get("leak_count"),
                 "pass_rate": row.get("pass_rate"),
                 "basis": basis,
+                **_stratified_solo_ref(
+                    row,
+                    "DS41F-1214" if model_id == "ds41f" else ref["label"],
+                    basis,
+                    meta.get("sampling_mode"),
+                ),
             }
             updates.append((ref, update))
         if not updates:
@@ -714,7 +741,9 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
         by_tier = {}
         for tier in ("1", "2", "3", "4"):
             row = tiers.get(tier)
-            if isinstance(row, dict) and (refs := _solo_tier_refs(tier, row)):
+            if isinstance(row, dict) and (
+                refs := _solo_tier_refs(tier, row, meta.get("sampling_mode"))
+            ):
                 by_tier[tier] = refs
         if by_tier:
             result = {

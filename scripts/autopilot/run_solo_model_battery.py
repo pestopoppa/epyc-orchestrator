@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,13 @@ if str(REPO_ROOT) not in sys.path:
 if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).parent))
 
-from eval_tower import EvalTower, core_rotation_index, dataset_content_sha256  # noqa: E402
+from eval_tower import (  # noqa: E402
+    DISPOSITION_TASK_FAILED,
+    EvalTower,
+    _question_result_qid,
+    core_rotation_index,
+    dataset_content_sha256,
+)
 from journal_shards import JOURNAL_PATH, load_journal_rows  # noqa: E402
 from t4_eval import VALID_T4_SPLITS  # noqa: E402
 
@@ -94,6 +101,118 @@ class _DryRunTower(EvalTower):
         raise _DryRunDraw(questions)
 
 
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 20261226
+SUBSET_MODE = "stratified_subset"
+
+
+def _validate_subset(row: dict[str, Any]) -> None:
+    selected = row["selected_qids"]
+    strata = row["stratum_by_qid"]
+    population = Counter(strata.values())
+    sample = Counter(strata[qid] for qid in selected)
+    if (
+        not selected
+        or len(set(selected)) != len(selected)
+        or len(selected) != row["subset_n"]
+        or len(strata) != row["full_n"]
+        or row["fraction"] != len(selected) / len(strata)
+        or population != row["stratum_population_counts"]
+        or sample != row["stratum_sample_counts"]
+        or population.keys() != sample.keys()
+    ):
+        raise ValueError("inconsistent stratified subset counts or uncovered strata")
+
+
+class _SubsetEvalTower(EvalTower):
+    def __init__(self, *, url: str, manifest: dict[str, Any], dry_run: bool) -> None:
+        super().__init__(url=url)
+        self.manifest = manifest
+        self.dry_run = dry_run
+        self.subset_digest: str | None = None
+
+    def _eval_batch(self, questions, client, **kwargs):
+        tier = kwargs["label"].split(":")[0].removeprefix("T")
+        spec = self.manifest["tiers"][tier]
+        selected = spec["selected_qids"]
+        by_qid = {}
+        selected_ids = set(selected)
+        for question in questions:
+            qid = _question_result_qid(question)
+            if qid in selected_ids:
+                if qid in by_qid:
+                    raise ValueError(f"T{tier}: duplicate manifest qid in draw: {qid}")
+                by_qid[qid] = question
+        missing = [qid for qid in selected if qid not in by_qid]
+        if missing:
+            raise ValueError(f"T{tier}: manifest qids missing from draw: {', '.join(missing)}")
+        if dataset_content_sha256(questions) != spec["full_dataset_content_sha256"]:
+            raise ValueError(f"T{tier}: full draw digest differs from the subset manifest")
+        subset = [by_qid[qid] for qid in selected]
+        self.subset_digest = dataset_content_sha256(subset)
+        if self.dry_run:
+            raise _DryRunDraw(subset)
+        return super()._eval_batch(subset, client, **kwargs)
+
+
+def _post_stratified_metrics(
+    spec: dict[str, Any], rows: list[dict[str, Any]], raw_rate: float | None
+) -> dict[str, Any]:
+    import numpy as np  # noqa: PLC0415
+
+    by_qid = {row["qid"]: row for row in rows}
+    selected = spec["selected_qids"]
+    if len(by_qid) != len(rows) or by_qid.keys() != set(selected):
+        raise ValueError("evaluated rows do not match the manifest selection")
+    groups = defaultdict(list)
+    for qid in selected:
+        row = by_qid[qid]
+        task_failed = row.get("disposition") == DISPOSITION_TASK_FAILED
+        scored = task_failed or not row.get("error")
+        correct = scored and not task_failed and row["correct"]
+        groups[spec["stratum_by_qid"][qid]].append((correct, scored, row["latency_ms"]))
+
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    point = np.zeros(3)
+    replicates = np.zeros((BOOTSTRAP_RESAMPLES, 3))
+    raw_latency = 0.0
+    for stratum, population in sorted(spec["stratum_population_counts"].items()):
+        sample = np.asarray(groups[stratum], dtype=float)
+        weight = population / spec["full_n"]
+        point += weight * sample.mean(axis=0)
+        raw_latency += sample[:, 2].sum()
+        indices = rng.integers(len(sample), size=(BOOTSTRAP_RESAMPLES, len(sample)))
+        replicates += weight * sample[indices].mean(axis=1)
+
+    # Calibrate inverse per-question latency to observed batch throughput so
+    # extrapolation retains the measured overlap and overhead of the runner.
+    rate_scale = raw_rate * (raw_latency / len(selected)) if raw_rate else 0.0
+
+    def estimate(totals):
+        passed, scored, latency = totals.T
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return {
+                "quality": 3.0 * passed / scored,
+                "pass_rate": passed,
+                "task_rate_qph": rate_scale / latency
+                if rate_scale
+                else np.full_like(latency, np.nan),
+            }
+
+    values = estimate(point)
+    intervals = {}
+    for key, draws in estimate(replicates).items():
+        finite = draws[np.isfinite(draws)]
+        intervals[key] = np.quantile(finite, [0.025, 0.975]).tolist() if finite.size else None
+    metrics = {key: float(value) if np.isfinite(value) else None for key, value in values.items()}
+    rate = metrics["task_rate_qph"]
+    return {
+        **metrics,
+        "goodput_qph": rate * metrics["pass_rate"] if rate is not None else None,
+        "ci95": intervals,
+    }
+
+
 def _parse_tiers(value: str) -> list[int]:
     parts = [part.strip() for part in value.split(",")]
     if any(part not in {"1", "2", "3", "4"} for part in parts):
@@ -113,7 +232,8 @@ def main(argv: list[str] | None = None) -> int:
     cohort = parser.add_mutually_exclusive_group()
     cohort.add_argument("--t1-trial-id", type=int)
     cohort.add_argument("--match-active-t1-cohort", action="store_true")
-    parser.add_argument("--t4-split", choices=VALID_T4_SPLITS, default="all")
+    parser.add_argument("--t4-split", choices=VALID_T4_SPLITS)
+    parser.add_argument("--subset-manifest", type=Path)
     parser.add_argument("--sidecar-dir", type=Path, default=Path("solo_battery_sidecars"))
     parser.add_argument("--output", type=Path, default=Path("solo_model_battery.json"))
     parser.add_argument("--dry-run", action="store_true")
@@ -123,8 +243,31 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--role must be nonempty")
     role = resolve_strict_solo_role(role)
 
+    manifest = None
+    manifest_sha256 = None
+    if args.subset_manifest is not None:
+        try:
+            manifest_bytes = args.subset_manifest.read_bytes()
+            manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest = json.loads(manifest_bytes)
+            for tier in args.tiers:
+                _validate_subset(manifest["tiers"][str(tier)])
+                if not manifest["tiers"][str(tier)]["full_dataset_content_sha256"]:
+                    raise ValueError(f"T{tier}: missing full draw digest")
+            manifest_meta = manifest["meta"]
+            manifest_cohort = manifest_meta["t1_trial_id"], manifest_meta["t1_rotation"]
+            if manifest_meta["t4_split"] not in VALID_T4_SPLITS:
+                raise ValueError("invalid T4 split")
+            args.t4_split = args.t4_split or manifest_meta["t4_split"]
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            parser.error(f"invalid subset manifest: {exc}")
+
+    args.t4_split = args.t4_split or "all"
     trial_id = args.t1_trial_id
     rotation = core_rotation_index(trial_id)
+    if manifest is not None and not args.match_active_t1_cohort:
+        if trial_id is None or trial_id == manifest_cohort[0]:
+            trial_id, rotation = manifest_cohort
     if args.match_active_t1_cohort:
         try:
             trial_id, rotation = _latest_t1_cohort()
@@ -134,7 +277,10 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("AUTOPILOT_T1_CORE_ID", "").strip():
         rotation = None
 
-    tower = (_DryRunTower if args.dry_run else EvalTower)(url=args.url)
+    if manifest is None:
+        tower = (_DryRunTower if args.dry_run else EvalTower)(url=args.url)
+    else:
+        tower = _SubsetEvalTower(url=args.url, manifest=manifest, dry_run=args.dry_run)
     run_dir = None
     if not args.dry_run:
         args.sidecar_dir.mkdir(parents=True, exist_ok=True)
@@ -154,6 +300,12 @@ def main(argv: list[str] | None = None) -> int:
         },
         "tiers": {},
     }
+    if manifest is not None:
+        receipt["meta"].update(
+            sampling_mode=SUBSET_MODE,
+            subset_manifest=str(args.subset_manifest),
+            subset_fraction_label="1/3",
+        )
     failed = False
     for tier in args.tiers:
         started = _timestamp()
@@ -161,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
         if tier_dir is not None:
             tower.set_question_artifact_dir(tier_dir)
         tower.set_trial_context(trial_id if tier == 1 else None)
+        if isinstance(tower, _SubsetEvalTower):
+            tower.subset_digest = None
         try:
             result = tower.evaluate(
                 tier,
@@ -175,6 +329,11 @@ def main(argv: list[str] | None = None) -> int:
                 "n_questions": len(draw.questions),
                 "dataset_content_sha256": dataset_content_sha256(draw.questions),
             }
+        except ValueError as exc:
+            if manifest is None:
+                raise
+            entry = {"n_questions": 0, "error": str(exc)}
+            failed = True
         else:
             details = result.details
             if args.dry_run:
@@ -219,6 +378,38 @@ def main(argv: list[str] | None = None) -> int:
                     or bool(leak_report["leak_count"])
                     or persistence.get("archive_complete") is not True
                 )
+                if isinstance(tower, _SubsetEvalTower):
+                    spec = manifest["tiers"][str(tier)]
+                    for key in ("quality", "pass_rate", "task_rate_qph", "goodput_qph"):
+                        entry[f"raw_subset_{key}"] = entry[key]
+                        entry[key] = None
+                    if tower.subset_digest is not None:
+                        entry["dataset"].update(
+                            dataset_content_sha256=tower.subset_digest,
+                            full_batch_dataset_content_sha256=spec["full_dataset_content_sha256"],
+                        )
+                    try:
+                        entry.update(
+                            _post_stratified_metrics(
+                                spec, result.question_results, entry["raw_subset_task_rate_qph"]
+                            )
+                        )
+                    except ValueError as exc:
+                        entry["error"] = str(exc)
+                        failed = True
+                    failed |= entry["task_rate_qph"] is None
+        if manifest is not None:
+            spec = manifest["tiers"][str(tier)]
+            entry["sampling"] = {
+                "mode": SUBSET_MODE,
+                "subset_n": spec["subset_n"],
+                "full_n": spec["full_n"],
+                "fraction": spec["fraction"],
+                "manifest_path": str(args.subset_manifest),
+                "manifest_sha256": manifest_sha256,
+                "n_strata": len(spec["stratum_population_counts"]),
+                "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+            }
         entry.update(ts_start=started, ts_end=_timestamp())
         receipt["tiers"][str(tier)] = entry
     receipt["meta"]["ts_end"] = _timestamp()
