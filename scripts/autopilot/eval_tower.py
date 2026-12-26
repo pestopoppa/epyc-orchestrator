@@ -56,6 +56,7 @@ from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import threading
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -1914,6 +1915,8 @@ def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
         item["external_restart"] = True
     if r.retry_count:
         item["retry_count"] = int(r.retry_count)
+    if getattr(r, "circuit_recovered", False):
+        item["circuit_recovered"] = True
     reconnect_cost = getattr(r, "eval_reconnect", None)
     if isinstance(reconnect_cost, EvalReconnectCost):
         item["eval_reconnect"] = reconnect_cost.as_dict()
@@ -2269,6 +2272,123 @@ class _EvalHeaderClient:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._client, name)
+
+
+class _CircuitResponseClient(_EvalHeaderClient):
+    """Keep the raw response alongside the seeding helper's parsed result."""
+
+    response: httpx.Response | None = None
+
+    def post(self, *args: Any, **kwargs: Any) -> Any:
+        self.response = None
+        self.response = super().post(*args, **kwargs)
+        return self.response
+
+    @property
+    def retry_after(self) -> str | None:
+        if self.response is not None and self.response.status_code == 503:
+            return self.response.headers.get("Retry-After")
+        return None
+
+
+def _is_circuit_open(resp: dict[str, Any], client: _CircuitResponseClient) -> bool:
+    provenance = resp.get("failure_provenance")
+    answer = str(resp.get("answer") or "").strip().lower()
+    raw = client.response
+    return (
+        client.retry_after is not None
+        or resp.get("failure_reason") == "circuit_open"
+        or (isinstance(provenance, dict) and provenance.get("class") == "circuit_open")
+        or any("circuit open" in str(resp.get(key) or "").lower() for key in ("error", "detail"))
+        or ("circuit open" in str(_inband_error_text(resp.get("answer")) or "").lower())
+        or answer.startswith(("circuit open", "backend unavailable (circuit open)"))
+        or (raw is not None and raw.is_error and "circuit open" in raw.text.lower())
+    )
+
+
+@dataclass(frozen=True)
+class CircuitOpenRecovery:
+    """Per-question recovery policy. An empty probe prompt retries directly."""
+
+    max_retries: int = 3
+    base_wait_s: float = 35.0
+    probe_prompt: str = "Reply OK"
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.time
+
+    @property
+    def max_wait_s(self) -> float:
+        # Match the backend's maximum cooldown and allow a larger configured base.
+        return max(300.0, self.base_wait_s)
+
+    def _retry_after_s(self, value: str | None) -> float:
+        if value is None:
+            return 0.0
+        try:
+            seconds = float(value)
+        except ValueError:
+            try:
+                date = parsedate_to_datetime(value)
+                seconds = date.timestamp() - self.clock()
+            except (ValueError, TypeError, OverflowError):
+                return 0.0
+        return min(self.max_wait_s, seconds) if math.isfinite(seconds) else 0.0
+
+    def request(self, call_kwargs: dict[str, Any], client: httpx.Client) -> dict[str, Any]:
+        question_client = _CircuitResponseClient(call_kwargs["client"], {})
+        question_kwargs = {**call_kwargs, "client": question_client}
+        resp = call_orchestrator_forced(**question_kwargs)
+        if not _is_circuit_open(resp, question_client):
+            return resp
+
+        hint = question_client.retry_after
+        delay = self.base_wait_s
+        role = call_kwargs["force_role"]
+        for attempt in range(1, self.max_retries + 1):
+            wait_s = max(delay, self._retry_after_s(hint))
+            log.warning(
+                "Circuit open for %s, waiting %.1fs before recovery attempt %d/%d",
+                role,
+                wait_s,
+                attempt,
+                self.max_retries,
+            )
+            self.sleep(wait_s)
+            delay = min(self.max_wait_s, delay * 2)
+            if self.probe_prompt and role:
+                probe_client = _CircuitResponseClient(client, {})
+                probe = call_orchestrator_forced(
+                    prompt=self.probe_prompt,
+                    force_role=role,
+                    force_mode="direct",
+                    url=call_kwargs["url"],
+                    timeout=_CIRCUIT_PROBE_TIMEOUT_S,
+                    client=probe_client,
+                    allow_delegation=False,
+                    max_tokens=16,
+                    request_priority="background",
+                    batch_id=call_kwargs.get("batch_id"),
+                    eval_fence=call_kwargs["eval_fence"],
+                    request_source=call_kwargs["request_source"],
+                )
+                hint = probe_client.retry_after
+                if (
+                    _is_circuit_open(probe, probe_client)
+                    or probe.get("error")
+                    or not str(probe.get("answer") or "").strip()
+                    or infra_failure_reason(probe, require_generation_evidence=True)
+                    or _forced_role_serving_mismatch(role, probe)
+                ):
+                    continue
+            # Rebuild the HTTP payload so the heavy question gets a fresh deadline.
+            resp = call_orchestrator_forced(**question_kwargs)
+            if not _is_circuit_open(resp, question_client):
+                return {**resp, "_circuit_retried": True}
+            hint = question_client.retry_after
+        return {**resp, "_circuit_open": True}
+
+
+_CIRCUIT_PROBE_TIMEOUT_S = 30
 
 
 @dataclass(frozen=True)
@@ -3595,6 +3715,7 @@ class QuestionResult:
     exogenous_unrecovered: bool = False
     external_restart: bool = False
     retry_count: int = 0
+    circuit_recovered: bool = field(default=False, kw_only=True)
     eval_partition: str = "core"
     # TD-21.11..21.14: the `_eval_batch` call this row came from (a fresh
     # `uuid4` per batch — see `_eval_batch_id()`). "" for rows built off that
@@ -4805,6 +4926,8 @@ def check_chunk_futility(
 class EvalTower:
     """Progressive evaluation: T0 → T1 → T2, with T3 expert/hard workflow eval."""
 
+    circuit_open_recovery: CircuitOpenRecovery | None = None
+
     def __init__(
         self,
         url: str = ORCHESTRATOR_URL,
@@ -5626,14 +5749,21 @@ class EvalTower:
             if str(qid) not in ("", "unknown"):
                 _ah["X-Eval-Question-Id"] = str(qid)
             call_kwargs["client"] = _EvalHeaderClient(call_kwargs["client"], _ah)
-            resp = call_orchestrator_forced(
-                **call_kwargs,
+            call_kwargs.update(
                 **_bitwise_generation_spec_kwargs(),
                 request_source=producer_source("autopilot"),
+            )
+            recovery = self.circuit_open_recovery
+            resp = (
+                recovery.request(call_kwargs, client)
+                if recovery is not None
+                else call_orchestrator_forced(**call_kwargs)
             )
             elapsed = time.time() - start
             answer = resp.get("answer", "")
             error = resp.get("error")
+            if resp.get("_circuit_open") and not error:
+                error = "Backend unavailable (circuit open)"
 
             # ── Guard 1 (REL-1): in-band error surfaced as an answer ──────
             # The circuit breaker can return "[ERROR: Backend unavailable
@@ -5966,9 +6096,12 @@ class EvalTower:
             require_generation_evidence=True,  # ETR-3 (measurement path)
             server_log_scan=_crash_scan,
         )
+        if resp.get("_circuit_open"):
+            disposition = DISPOSITION_INFRA_FAILED
         infra_reason = (
             (
-                infra_failure_reason(resp, error=error, require_generation_evidence=True)
+                ("circuit_open" if resp.get("_circuit_open") else None)
+                or infra_failure_reason(resp, error=error, require_generation_evidence=True)
                 or "unclassified"
             )
             if disposition == DISPOSITION_INFRA_FAILED
@@ -6013,6 +6146,7 @@ class EvalTower:
             exogenous_unrecovered=bool(meta.get("exogenous_unrecovered", False)),
             external_restart=bool(meta.get("external_restart", False)),
             retry_count=int(meta.get("retry_count", 0)),
+            circuit_recovered=bool(resp.get("_circuit_retried") and not outcome.error),
             eval_reconnect=eval_reconnect,
             eval_partition=outcome.eval_partition,
             eval_batch_id=eval_batch_id,
@@ -6103,6 +6237,13 @@ class EvalTower:
         batch_request_timeout_s = max(
             _eval_question_timeout_s(str(q.get("prompt", "")), self.timeout) for q in questions
         )
+        watchdog_request_timeout_s = batch_request_timeout_s
+        recovery = self.circuit_open_recovery
+        if recovery is not None and recovery.max_retries:
+            probe_timeout_s = _CIRCUIT_PROBE_TIMEOUT_S if recovery.probe_prompt else 0
+            watchdog_request_timeout_s += recovery.max_retries * (
+                batch_request_timeout_s + math.ceil(recovery.max_wait_s) + probe_timeout_s
+            )
         question_lanes, lane_capacities = _eval_resource_lanes(questions)
         worker_fast_urls = sorted(
             {lane.key for lane in question_lanes if lane.device == "worker-fast-isolated"}
@@ -6263,6 +6404,14 @@ class EvalTower:
 
         def schedule_retry(idx: int, outcome: _GenOutcome | QuestionResult, elapsed: float) -> bool:
             nonlocal transient_retries_total
+            if recovery is not None:
+                circuit_open = (
+                    (outcome.resp or {}).get("_circuit_open")
+                    if isinstance(outcome, _GenOutcome)
+                    else outcome.infra_reason == "circuit_open"
+                )
+                if circuit_open:
+                    return False
             reason = _transient_infra_retry_reason(outcome)
             used = transient_retries_by_idx.get(idx, 0)
             if not reason or used >= max_retries or transient_retries_total >= max_batch_retries:
@@ -6289,9 +6438,9 @@ class EvalTower:
                 wall_budget_s = _eval_batch_wall_budget_s(
                     n_questions=n,
                     workers=workers,
-                    request_timeout_s=batch_request_timeout_s,
+                    request_timeout_s=watchdog_request_timeout_s,
                 )
-                no_progress_timeout_s = _eval_no_progress_timeout_s(batch_request_timeout_s)
+                no_progress_timeout_s = _eval_no_progress_timeout_s(watchdog_request_timeout_s)
                 drain_timeout_s = _eval_orphan_drain_timeout_s(batch_request_timeout_s)
                 serial_pending = deque(range(n))
                 serial_deferred: set[int] = set()
@@ -6506,7 +6655,7 @@ class EvalTower:
         # holds >= 2x its width of un-scored work, so a fast generator cannot pile
         # unbounded memory on a slow scorer.
         backpressure_cap = max(2 * scoring_workers, workers)
-        no_progress_timeout_s = _eval_no_progress_timeout_s(batch_request_timeout_s)
+        no_progress_timeout_s = _eval_no_progress_timeout_s(watchdog_request_timeout_s)
         drain_timeout_s = _eval_orphan_drain_timeout_s(batch_request_timeout_s)
         gen_ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"eval-{label}-gen")
         score_ex = ThreadPoolExecutor(

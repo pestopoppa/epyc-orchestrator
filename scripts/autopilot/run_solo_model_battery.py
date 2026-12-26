@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ if str(Path(__file__).parent) not in sys.path:
 
 from eval_tower import (  # noqa: E402
     DISPOSITION_TASK_FAILED,
+    CircuitOpenRecovery,
     EvalTower,
     _question_result_qid,
     core_rotation_index,
@@ -229,6 +231,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--role", default="frontdoor")
     parser.add_argument("--tiers", type=_parse_tiers, default="1,2,3,4")
     parser.add_argument("--url", default="http://localhost:8000")
+    parser.add_argument(
+        "--circuit-open-retries",
+        type=int,
+        default=CircuitOpenRecovery.max_retries,
+        help="Recovery attempts per question after a circuit-open response (0 disables retries).",
+    )
+    parser.add_argument(
+        "--circuit-open-wait-s",
+        type=float,
+        default=CircuitOpenRecovery.base_wait_s,
+        help="Initial breaker cooldown in seconds before exponential backoff.",
+    )
+    parser.add_argument(
+        "--circuit-probe-prompt",
+        default=CircuitOpenRecovery.probe_prompt,
+        help="Lightweight prompt to send before retrying ('': retry without a probe).",
+    )
     cohort = parser.add_mutually_exclusive_group()
     cohort.add_argument("--t1-trial-id", type=int)
     cohort.add_argument("--match-active-t1-cohort", action="store_true")
@@ -238,6 +257,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, default=Path("solo_model_battery.json"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.circuit_open_retries < 0:
+        parser.error("--circuit-open-retries must be nonnegative")
+    if not math.isfinite(args.circuit_open_wait_s) or args.circuit_open_wait_s <= 0:
+        parser.error("--circuit-open-wait-s must be finite and positive")
     role = args.role.strip()
     if not role:
         parser.error("--role must be nonempty")
@@ -283,6 +306,11 @@ def main(argv: list[str] | None = None) -> int:
         tower = _SubsetEvalTower(url=args.url, manifest=manifest, dry_run=args.dry_run)
     run_dir = None
     if not args.dry_run:
+        tower.circuit_open_recovery = CircuitOpenRecovery(
+            max_retries=args.circuit_open_retries,
+            base_wait_s=args.circuit_open_wait_s,
+            probe_prompt=args.circuit_probe_prompt.strip(),
+        )
         args.sidecar_dir.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=args.sidecar_dir)).resolve()
     receipt = {
@@ -309,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     for tier in args.tiers:
         started = _timestamp()
+        rows = []
         tier_dir = run_dir / f"t{tier}" if run_dir is not None else None
         if tier_dir is not None:
             tower.set_question_artifact_dir(tier_dir)
@@ -340,7 +369,8 @@ def main(argv: list[str] | None = None) -> int:
                 entry = {"n_questions": 0, "error": result.quality_unmeasured_reason}
                 failed = True
             else:
-                leak_report = route_leaks(result.question_results, role)
+                rows = result.question_results
+                leak_report = route_leaks(rows, role)
                 persistence = details.get("question_sidecar_persistence") or {}
                 entry = {
                     "quality": result.quality if result.quality_measured else None,
@@ -410,7 +440,19 @@ def main(argv: list[str] | None = None) -> int:
                 "n_strata": len(spec["stratum_population_counts"]),
                 "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
             }
-        entry.update(ts_start=started, ts_end=_timestamp())
+        circuit_open_count = sum(row.get("infra_reason") == "circuit_open" for row in rows)
+        entry.update(
+            circuit_open_count=circuit_open_count,
+            circuit_recoveries=sum(bool(row.get("circuit_recovered")) for row in rows),
+            ts_start=started,
+            ts_end=_timestamp(),
+        )
+        if circuit_open_count > 0.1 * entry["n_questions"]:
+            print(
+                f"WARNING: T{tier} circuit-open failures affected "
+                f"{circuit_open_count}/{entry['n_questions']} questions",
+                file=sys.stderr,
+            )
         receipt["tiers"][str(tier)] = entry
     receipt["meta"]["ts_end"] = _timestamp()
     payload = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
