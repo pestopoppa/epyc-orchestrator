@@ -15,6 +15,7 @@ SCRIPT = Path(m.__file__)
 
 def test_default_off_identity(monkeypatch):
     monkeypatch.delenv(m.ENV_FLAG, raising=False)
+    monkeypatch.setenv(m.DS41F_GPU_MOE_SPLIT_ENV, "2,2")
     a = ["x", "--cache-ram", "0"]
     env = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
     for port in (8074, 8070, 8072, 8083, 8102):
@@ -169,6 +170,86 @@ def test_8074_optional_gpu_split_and_drafter(tmp_path, gpu_layers):
     draft.unlink()
     with pytest.raises(m.V14CutoverError, match="DS41F drafter"):
         m.apply_v14(base, 8074, **opts)
+
+
+@pytest.mark.parametrize("split", [(2, 2), (2, 3), (0, 40), (40, 0)])
+def test_8074_multi_gpu_split(monkeypatch, split):
+    base = [
+        "server",
+        "-ngl",
+        "0",
+        "--gpu-layers=1",
+        "--n-gpu-layers",
+        "2",
+        "-ncmoe",
+        "40",
+        "--n-cpu-moe=30",
+        "-cmoe",
+        "--cpu-moe",
+        "-sm",
+        "none",
+        "--split-mode=none",
+        "-ts",
+        "1,0",
+        "--tensor-split=1,0",
+        "--device",
+        "none",
+        "-ot",
+        r"^blk\.(0|1)\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU",
+        r"--override-tensor=per_layer_token_embd\.weight=CPU,^other=CPU",
+    ]
+    argv = m.apply_v14(base, 8074, enabled=True, gpu_moe_split=split)
+    assert argv == m.apply_v14(["server", "--override-tensor=^other=CPU"], 8074, enabled=True)[
+        :-2
+    ] + [
+        "-sm",
+        "layer",
+        "-ts",
+        "0.45,0.55",
+        "-ngl",
+        "99",
+        *m.build_ds41f_multi_gpu_ot_args(*split),
+        "--prefill-budget-target-ms",
+        "150",
+    ]
+    overrides = dict(item.split("=") for item in argv[argv.index("-ot") + 1].split(","))
+    assert overrides.pop(r"per_layer_token_embd\.weight") == "CPU"
+    n0, n1 = split
+    expected = ["ROCm0"] * n0 + ["ROCm1"] * n1 + ["CPU"] * (40 - n0 - n1)
+    for i, device in enumerate(expected):
+        assert [
+            target
+            for pattern, target in overrides.items()
+            if re.fullmatch(pattern, f"blk.{i}.ffn_up_exps.weight")
+        ] == [device]
+
+    monkeypatch.setenv(m.DS41F_GPU_MOE_SPLIT_ENV, f"{n0},{n1}")
+    assert m.apply_v14(base, 8074, enabled=True) == argv
+    assert m.apply_v14(argv, 8074, enabled=True) == argv
+    assert "-sm" not in m.apply_v14(["server"], 8074, enabled=True, gpu_moe_layers=2)
+    env = {"HIP_VISIBLE_DEVICES": "-1"}
+    assert (
+        m.apply_v14_env(env, 8074, enabled=True)
+        == m.apply_v14_env(env, 8074, enabled=True, gpu_moe_split=split)
+        == {
+            **m.PORT_KERNEL_ENV[8074],
+            "HIP_VISIBLE_DEVICES": "0,1",
+            "GGML_IQK": "1",
+            "GGML_IQK_MXFP4": "1",
+            "GGML_IQK_MXFP4_NY1_ROWS": "1",
+            "GGML_IQK_MXFP4_FUSE_UPGATE": "1",
+            "LLAMA_DSV41_ZERO_CONCAT": "1",
+        }
+    )
+
+
+@pytest.mark.parametrize("value", ["2", "2,one", "2,2,2", "-1,2", "0,0", "20,21"])
+def test_8074_rejects_invalid_gpu_split(monkeypatch, value):
+    monkeypatch.setenv(m.DS41F_GPU_MOE_SPLIT_ENV, value)
+    with pytest.raises(m.V14CutoverError, match=m.DS41F_GPU_MOE_SPLIT_ENV):
+        m.apply_v14(["server"], 8074, enabled=True)
+    with pytest.raises(m.V14CutoverError, match=m.DS41F_GPU_MOE_SPLIT_ENV):
+        m.apply_v14_env({}, 8074, enabled=True)
 
 
 def test_8070_dedup():
@@ -372,13 +453,21 @@ def test_launch_descriptor_cli(monkeypatch, activation):
         }
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_stack_managed_launch(monkeypatch, tmp_path, enabled):
+@pytest.mark.parametrize(("enabled", "split"), [(False, None), (True, None), (True, "2,3")])
+def test_stack_managed_launch(monkeypatch, tmp_path, enabled, split):
     from scripts.server import orchestrator_stack as stack
+    from src.registry import kernel_paths
 
     monkeypatch.delenv(m.ENV_FLAG, raising=False)
+    monkeypatch.delenv(m.DS41F_GPU_MOE_SPLIT_ENV, raising=False)
     if enabled:
         monkeypatch.setenv(m.ENV_FLAG, "1")
+    gpu_binary = tmp_path / "gpu" / "llama-server"
+    if split:
+        monkeypatch.setenv(m.DS41F_GPU_MOE_SPLIT_ENV, split)
+        monkeypatch.setattr(kernel_paths, "PRODUCTION_ROOT", tmp_path)
+        gpu_binary.parent.mkdir()
+        gpu_binary.touch()
     role = SimpleNamespace(
         name="architect_general", model=SimpleNamespace(name="DS41F", full_path="model.gguf")
     )
@@ -395,24 +484,33 @@ def test_stack_managed_launch(monkeypatch, tmp_path, enabled):
 
     monkeypatch.setattr(stack.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(stack, "validate_serving_shape_capacity", lambda: None)
-    monkeypatch.setattr(stack, "_bench_guarded_numa_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(stack, "enforce_placement", lambda *a, **k: None)
     monkeypatch.setattr(stack, "pre_evict_gib_for_role", lambda *a: 0)
     monkeypatch.setattr(stack, "LOG_DIR", tmp_path)
     monkeypatch.setattr(stack, "_write_llama_marker", lambda *a, **k: None)
     monkeypatch.setattr(stack, "_build_role_command", lambda *a, **k: base_argv.copy())
     monkeypatch.setattr(stack, "_stack_prior_launch", lambda *a: ({}, {}))
     monkeypatch.setattr(stack, "build_launch_env", lambda *a: base_env.copy())
-    monkeypatch.setattr(stack, "_apply_runtime_requirements_env", lambda *a, **k: None)
     registry = SimpleNamespace(get_role=lambda name: role)
 
     with pytest.raises(StopAtSpawn):
         stack.start_server(8074, [role.name], registry, skip_memory_preflight=True)
 
-    if enabled:
-        assert observed["argv"] == m.apply_v14(base_argv, 8074, enabled=True) + ["--device", "none"]
-        assert observed["env"] == m.apply_v14_env(base_env, 8074, enabled=True)
+    prefix = ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
+    expected_argv = m.apply_v14(base_argv, 8074, enabled=enabled)
+    expected_env = m.apply_v14_env(base_env, 8074, enabled=enabled)
+    expected_env["HSA_OVERRIDE_CPU_AFFINITY_DEBUG"] = "0"
+    if split:
+        expected_argv[0] = str(gpu_binary)
+        expected_argv += ["--device", "ROCm0,ROCm1", "--verbosity", "4"]
+        expected_env["KMP_BLOCKTIME"] = "10"
+        expected_env["LD_LIBRARY_PATH"] = ":".join(kernel_paths.backend_ld_library_path("gpu"))
     else:
-        assert observed == {"argv": [*base_argv, "--device", "none"], "env": base_env}
+        expected_argv += ["--device", "none"]
+    assert observed == {
+        "argv": [*prefix, *expected_argv],
+        "env": expected_env,
+    }
 
 
 def test_stack_cli_enables_preset(monkeypatch):

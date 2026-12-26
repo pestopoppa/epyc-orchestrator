@@ -1947,7 +1947,8 @@ def build_server_command(
         prior_flags = {**(prior_flags or {}), "device": "none", "device_draft": "none"}
     from scripts.server import v14_cutover_flags
 
-    cutover_cmd = v14_cutover_flags.apply_v14(cmd, port)
+    gpu_moe_split = v14_cutover_flags.ds41f_gpu_moe_split_from_env(port)
+    cutover_cmd = v14_cutover_flags.apply_v14(cmd, port, gpu_moe_split=gpu_moe_split)
     if port == 8074 and cutover_cmd != cmd:
         # The staged template has its own pin. Keep the final argv under
         # the same integrity check as the registry's default template.
@@ -1956,6 +1957,9 @@ def build_server_command(
             "served_template_sha256": v14_cutover_flags.DS41F_TEMPLATE_SHA256,
         }
     cmd = cutover_cmd
+    if gpu_moe_split is not None:
+        cmd[0] = str(_kernel_server_binary("gpu"))
+        prior_flags = {**(prior_flags or {}), "device": "ROCm0,ROCm1"}
     _append_device_args(cmd, prior_flags)
     _append_gpu_verbosity_args(cmd, prior_flags)
     audit_mtp_moe_placement_args(cmd, role=prior_role or "server")
@@ -2237,7 +2241,7 @@ def start_server(
     branch strips the allow-listed diagnostic keys from the inherited env first, so a
     launch without an override always runs the declared env (the restore).
     """
-    from scripts.server.v14_cutover_flags import apply_v14_env
+    from scripts.server.v14_cutover_flags import apply_v14_env, ds41f_gpu_moe_split_from_env
 
     if config is not None:
         legacy = ServerStartConfig(
@@ -2823,13 +2827,22 @@ def start_server(
     with open(log_file, "a") as log:
         env = build_launch_env(primary_role, os.environ.copy())
         binary_override, ld_paths = _stack_prior_runtime_overrides(primary_role)
+        gpu_moe_split = ds41f_gpu_moe_split_from_env(port)
+        ld_path_mode = "prepend"
+        if gpu_moe_split is not None:
+            from src.registry.kernel_paths import backend_ld_library_path
+
+            binary_override = cmd[0]
+            ld_paths = backend_ld_library_path("gpu")
+            ld_path_mode = "replace"
         _apply_runtime_requirements_env(
             env,
             binary_override=binary_override,
             ld_paths=ld_paths,
+            ld_path_mode=ld_path_mode,
             preserve={**recipe_env_for(primary_role), **_role_env_overrides(primary_role)},
         )
-        env = apply_v14_env(env, port)
+        env = apply_v14_env(env, port, gpu_moe_split=gpu_moe_split)
         _apply_diag_env_override(env, diag_env_override)
         # NOTE: Do NOT set OMP_NUM_THREADS=1 - it disables parallel tensor repack (2.2x slower loading)
         # Fleet marker: written BEFORE Popen so the watcher can resolve
@@ -3964,7 +3977,7 @@ def _cmd_validate_only(args) -> int:
 
 # --- operator-stop marker (read by src/runtime/gpu_window_executor.py watchdog) ---
 OPERATOR_STOP_ENV = "GPU_WINDOW_STACK_STOP_FILE"
-OPERATOR_STOP_ROLES = ("server_8083", "architect_critic", "coder_escalation", "ingest_long_context")
+OPERATOR_STOP_ROLES = ("server_8083", "architect_critic", "coder_escalation")
 
 
 def operator_stop_marker_path() -> Path:

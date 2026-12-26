@@ -395,8 +395,6 @@ def _role_env_overrides(role: str) -> dict[str, str]:
     # 2026-05-06: coder_escalation + worker_summarize now use the SAME GGUF as frontdoor
     # (Qwen3.6-35B-A3B Q8) and should inherit frontdoor's EP-stack env block.
     # 2026-05-06: thinking_reasoning alias REMOVED (role eliminated).
-    # NB: ingest_long_context (Qwen3-Next-80B-A3B hybrid SSM MoE) routes to hybrid_ssm_moe
-    # (default v5 — MoE-Spec budget=40 was REAP-246B-specific, NOT validated on hybrid SSM).
     # formalizer (MathSmith-Qwen3-8B Q8 dense) routes to dense_q8 — it's not MoE at all.
     arch_aliases = {
         # 2026-08-01 W1 CUTOVER: coder_escalation no longer shares frontdoor's GGUF.
@@ -410,11 +408,7 @@ def _role_env_overrides(role: str) -> dict[str, str]:
         "vision_escalation": "worker_vision",  # one MI210 :8086 process serves both
         "worker_summarize": "frontdoor",  # Qwen3.6-35B-A3B Q8 (same model as frontdoor since 2026-05-06 swap)
         "general_gemma_3_27b_it_qat": "dense_q4",
-        # 2026-09-27: ingest_long_context is an alias on the MI210 27B (host
-        # architect_critic since the 2026-09-27 ARCHITECT SWAP); Qwen3-Next-80B-A3B,
-        # which the old hybrid_ssm_moe mapping described, was retired 2026-09-22.
-        # Follow the host process, like coder_escalation above.
-        "ingest_long_context": "architect_critic",
+        "ingest_long_context": "frontdoor",
         "formalizer": "dense_q8",  # MathSmith-Qwen3-8B Q8 dense; NOT MoE at all
         "toolrunner": "worker_general",  # gemma4-26B-A4B Q4_K_M MTP (shares with worker_general)
     }

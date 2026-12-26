@@ -113,7 +113,7 @@ numa_config:
   # architect_critic on the GPU still needs HOST threads for tokenization,
   # sampling and request handling. (2026-09-27 ARCHITECT SWAP: this MI210 27B
   # process on :8083 was architect_general until the swap; it hosts the
-  # coder_escalation and ingest_long_context aliases.)
+  # coder_escalation alias.)
   architect_critic:
     instances:
     - cpu_shape: GPU_Q2_LANE
@@ -138,6 +138,10 @@ gpu_slots:
     hbm_gib: 64.0
     resident:
     - frontdoor
+    tenants:
+      frontdoor:
+        aliases:
+        - ingest_long_context
     cpu_shape: GPU_Q1_LANE
   mi210_1:
     gpu_device: 1
@@ -153,7 +157,6 @@ gpu_slots:
       architect_critic:
         aliases:
         - coder_escalation
-        - ingest_long_context
       worker_vision:
         aliases:
         - vision_escalation

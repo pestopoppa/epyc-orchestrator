@@ -7936,7 +7936,7 @@ server_mode:
       template_diff_reviewed: pending operator review; offline staging only
       upstream_ref: /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash/encoding/encoding.py
       upstream_template_kind: native_python_encoder; upstream has no Jinja template
-    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
+    description: 'DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 48 physical cores on NUMA nodes 2+3.'
     previous_wiring: architect_general_8083
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
@@ -7946,15 +7946,15 @@ server_mode:
     acceleration:
       type: baseline
     recipe:
-      recipe_id: deepseek-v41-flash-cpu-v12-cool32t
+      recipe_id: deepseek-v41-flash-cpu-v13-cool48t
       surface: cpu-decode
-      threads: 32
-      cpu_shape: CPU_32T_COOL_DISJOINT
+      threads: 48
+      cpu_shape: CPU_48T_COOL_NODES23
       numactl: --cpunodebind=2,3 --interleave=2,3
       env:
         LLAMA_DSV41_SPARSE: '1'
         HIP_VISIBLE_DEVICES: '-1'
-        OMP_NUM_THREADS: '32'
+        OMP_NUM_THREADS: '48'
       kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     numa_instances: 1
     numa_ports:
@@ -8003,7 +8003,7 @@ server_mode:
         status: promoted_v13_production
         kernel_pin: production-consolidated-v13.1@b50185a54 / b11518
         note: v13 operator-approved production placement for :8074 (name kept for schema stability; shape is now 48T). DS41F 468B MXFP4 gets 100% clean cool Nodes 2+3 (48-95), ZERO core overlap with Node
-          0/1 services (see node01_light_services). v12 primary above (CPU_32T_COOL_DISJOINT, 32T) is the fallback; when ROCm1 GPU_Q2_LANE (64-71) is active use that instead.
+          0/1 services (see node01_light_services). The v12 placement (CPU_32T_COOL_DISJOINT, 32T) is the fallback when ROCm1 GPU_Q2_LANE (64-71) is active.
         model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
         env:
           HIP_VISIBLE_DEVICES: '-1'

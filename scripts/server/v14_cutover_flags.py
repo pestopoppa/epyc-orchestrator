@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
+DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
 DS41F_TEMPLATE = (
     "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
 )
@@ -111,6 +112,75 @@ def _env_enabled() -> bool:
     return os.environ.get(ENV_FLAG, "") == "1"
 
 
+def ds41f_gpu_moe_split_from_env(
+    port: int, *, enabled: bool | None = None, env: Mapping[str, str] | None = None
+) -> tuple[int, int] | None:
+    if enabled is None:
+        enabled = _env_enabled()
+    if not enabled or port != 8074:
+        return None
+    raw = (env or {}).get(DS41F_GPU_MOE_SPLIT_ENV, os.environ.get(DS41F_GPU_MOE_SPLIT_ENV, ""))
+    if not raw.strip():
+        return None
+    try:
+        n0, n1 = map(int, raw.split(","))
+    except ValueError as exc:
+        raise V14CutoverError(
+            f"{DS41F_GPU_MOE_SPLIT_ENV} must be two comma-separated integers"
+        ) from exc
+    _validate_ds41f_gpu_moe_split(n0, n1)
+    return n0, n1
+
+
+def _validate_ds41f_gpu_moe_split(n0: int, n1: int) -> None:
+    if (
+        type(n0) is not int
+        or type(n1) is not int
+        or min(n0, n1) < 0
+        or not 0 < n0 + n1 <= DS41F_MOE_LAYERS
+    ):
+        raise V14CutoverError(
+            f"{DS41F_GPU_MOE_SPLIT_ENV}: gpu_moe_split must have nonnegative integer counts "
+            f"totaling 1 to {DS41F_MOE_LAYERS}"
+        )
+
+
+def build_ds41f_multi_gpu_ot_args(n0: int, n1: int) -> list[str]:
+    """Pin expert blocks and Engram using the single Stage-3 tensor override."""
+    _validate_ds41f_gpu_moe_split(n0, n1)
+    overrides = [r"per_layer_token_embd\.weight=CPU"]
+    for start, stop, device in (
+        (0, n0, "ROCm0"),
+        (n0, n0 + n1, "ROCm1"),
+        (n0 + n1, DS41F_MOE_LAYERS, "CPU"),
+    ):
+        if start < stop:
+            blocks = "|".join(map(str, range(start, stop)))
+            overrides.append(rf"blk\.({blocks})\.ffn_.*_exps\.weight={device}")
+    return ["-ot", ",".join(overrides)]
+
+
+def _strip_ds41f_tensor_overrides(argv: list[str]) -> list[str]:
+    out = []
+    args = iter(argv)
+    for arg in args:
+        name, eq, value = arg.partition("=")
+        if name not in _TENSOR_OVERRIDE_FLAGS:
+            out.append(arg)
+            continue
+        if not eq:
+            value = next(args, "")
+        remaining = [
+            item
+            for item in value.split(",")
+            if "per_layer_token_embd" not in item and not ("ffn_" in item and "exps" in item)
+        ]
+        if remaining:
+            value = ",".join(remaining)
+            out.extend([f"{name}={value}"] if eq else [name, value])
+    return out
+
+
 def _strip(argv, flags, pair_value=None, *, value_pattern=None):
     """Remove flag/value pairs, optionally filtering the value by prefix or pattern."""
     out, i = [], 0
@@ -138,6 +208,7 @@ def apply_v14(
     template_path=DS41F_TEMPLATE,
     ple_path=PLE_QUANT,
     gpu_moe_layers: int | None = None,
+    gpu_moe_split: tuple[int, int] | None = None,
     ds41f_draft_path: str | None = None,
 ):
     """Return new argv; unchanged copy when disabled or port not covered."""
@@ -163,7 +234,37 @@ def apply_v14(
             "--chat-template-file",
             str(template_path),
         ]
-        if gpu_moe_layers is not None:
+        if gpu_moe_split is None and gpu_moe_layers is None:
+            gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled)
+        if gpu_moe_split is not None:
+            out = _strip(
+                out,
+                (
+                    "-ngl",
+                    "--gpu-layers",
+                    "--n-gpu-layers",
+                    "-ncmoe",
+                    "--n-cpu-moe",
+                    "-sm",
+                    "--split-mode",
+                    "-ts",
+                    "--tensor-split",
+                    "-dev",
+                    "--device",
+                ),
+            )
+            out = [arg for arg in out if arg.partition("=")[0] not in ("-cmoe", "--cpu-moe")]
+            out = _strip_ds41f_tensor_overrides(out)
+            out += [
+                "-sm",
+                "layer",
+                "-ts",
+                "0.45,0.55",
+                "-ngl",
+                "99",
+                *build_ds41f_multi_gpu_ot_args(*gpu_moe_split),
+            ]
+        elif gpu_moe_layers is not None:
             if type(gpu_moe_layers) is not int or not 0 <= gpu_moe_layers <= DS41F_MOE_LAYERS:
                 raise V14CutoverError(
                     f"gpu_moe_layers must be an integer in [0, {DS41F_MOE_LAYERS}]"
@@ -272,7 +373,11 @@ def apply_v14(
 
 
 def apply_v14_env(
-    env: Mapping[str, str], port: int, *, enabled: bool | None = None
+    env: Mapping[str, str],
+    port: int,
+    *,
+    enabled: bool | None = None,
+    gpu_moe_split: tuple[int, int] | None = None,
 ) -> dict[str, str]:
     """Return a copy with the opted-in port's v14 kernel environment."""
     out = dict(env)
@@ -282,6 +387,19 @@ def apply_v14_env(
         for key in OPT_IN_HELD_OFF_ENVS:
             out.pop(key, None)
         out.update(PORT_KERNEL_ENV[port])
+        if port == 8074:
+            if gpu_moe_split is None:
+                gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled, env=env)
+            if gpu_moe_split is not None:
+                _validate_ds41f_gpu_moe_split(*gpu_moe_split)
+                out.update(
+                    HIP_VISIBLE_DEVICES="0,1",
+                    GGML_IQK="1",
+                    GGML_IQK_MXFP4="1",
+                    GGML_IQK_MXFP4_NY1_ROWS="1",
+                    GGML_IQK_MXFP4_FUSE_UPGATE="1",
+                    LLAMA_DSV41_ZERO_CONCAT="1",
+                )
     return out
 
 
