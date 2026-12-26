@@ -2,9 +2,9 @@
 # AUTO-GENERATED — MASTER-COMPILED RUNTIME VIEW.
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
-# noncanonical master input at /mnt/raid0/llm/tmp/wt-waveBC-res/orchestration/model_registry.yaml
+# noncanonical master input at /mnt/raid0/llm/worktrees/wt-s3-eir-v14-pins/orchestration/model_registry.yaml
 # canonical source of truth: /mnt/raid0/llm/epyc-inference-research/orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/wt-waveBC-orch/orchestration/stack_topology.yaml
+# with drafter selection from /mnt/raid0/llm/worktrees/wt-s3-orch-v14-pins/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -13,8 +13,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-17T08:36:31+00:00
-# Cache key:   053def9dc1708549...
+# Compiled at: 2026-12-26T00:38:01+00:00
+# Cache key:   baf26b73225b8fc3...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -183,9 +183,7 @@ runtime_defaults:
       cpus: 0-47
       server_url: http://127.0.0.1:8090
       use_server: true
-      # EG2 (embeddinggemma-2-BF16.gguf) serves :8090 with --pooling mean; matches
-      # launch_manifest.yaml embedding.pool_recipe.pooling. Was stale 'cls'.
-      pooling: mean
+      pooling: cls
     retrieval:
       semantic_k: 20
       min_similarity: 0.3
@@ -326,13 +324,14 @@ worker_pool:
       tier: warm
       threads: 16
       slots: 16
+      ctx: 131072
       context_length: 131072
-      memory_gb: 1.2
+      memory_gb: 1.0
       task_types:
       - boilerplate
       - transform
       - parallel_burst
-      description: 'LFM2.5-1.2B Q8_0 SSM-hybrid burst worker (16 slots, 131072 ctx; matches launch_manifest.yaml). Worker pool itself remains DEPRECATED 2026-05-06.'
+      description: 'DEPRECATED 2026-05-06 — Simple transformations, boilerplate, parallel-burst. Canonical-recipe Q4 proxy: 4/20 (20%) on think+gen; too weak even for trivial tasks. Q8 GGUF not on disk.'
       expected_tps: 60
   launch_flags:
   - --flash-attn on
@@ -1931,38 +1930,6 @@ champion_kernel_profiles:
       measured_bw_gbs: 530.8
       note: Required for single 96T instances (+48-61% over --numa distribute and plain default under --no-mmap). Under zone_reclaim_mode=0, accumulated Inactive(file) page cache on NUMA Node 2 can depress
         96T read-sum to ~337 GB/s; calling POSIX_FADV_DONTNEED on stale large files immediately restores >530 GB/s.
-  post1129_numa_topology_rules:
-    id: POST1129-NUMA-TOPOLOGY
-    date: '2026-12-03'
-    eir: EIR@61b316dd3
-    era: E22-cpu-membw-ddr5-5600-20261129
-    receipts:
-    - data/c26-campaign-20261130/S2-POST1129-NUMA-96T-Q38FN.json
-    - data/c26-campaign-20261130/S2-POST1129-NUMA-96T-35B-A3B.json
-    - data/c26-campaign-20261130/POST1129-NUMA-TOPOLOGY-NODES23.json
-    retired_pre_reboot_rules:
-      E5 Stage-B: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
-      RECIPE-NUMA-1: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
-      PM-IODIE-HALF-RULE: 'RETIRED / superseded by POST1129-NUMA-TOPOLOGY (2026-12-03, EIR@61b316dd3)'
-    placement_policy:
-      single_stream_decode_winner: 48t_allnodes_interleave_all_spread
-      single_stream_prefill_winner: 96t_interleave_all_nommap_close
-      aggregate_concurrent: concurrent_4x24t wins aggregate tok/s; concurrent_2x48t wins per-stream latency (p95 TPOT)
-      mmap: use --no-mmap (mmap halves decode on 96t interleave-all)
-    single_stream:
-      qwen3_6_35b_a3b_q8:
-        48t_allnodes_interleave_all_spread: {tg_tps: 72.556, p95_tpot_ms: 14.438, pp_tps: 1318.572}
-        96t_interleave_all_nommap_close: {tg_tps: 71.291, p95_tpot_ms: 14.188, pp_tps: 1404.699}
-      qwen3_8_flash_next_iq4xs:
-        48t_allnodes_interleave_all_spread: {tg_tps: 32.301534, pp_tps: 373.203382}
-        96t_interleave_all_nommap_close: {tg_tps: 27.143038, pp_tps: 406.165793}
-    concurrent_aggregate:
-      qwen3_6_35b_a3b_q8:
-        concurrent_2x48t: {agg_tg_tps: 100.118, p95_tpot_ms: 20.709, agg_pp_tps: 1904.512}
-        concurrent_4x24t: {agg_tg_tps: 112.974, p95_tpot_ms: 36.187, agg_pp_tps: 2390.569}
-      qwen3_8_flash_next_iq4xs:
-        concurrent_2x48t: {agg_tg_tps: 47.865, max_tpot_ms: 42.266, agg_pp_tps: 558.223}
-        concurrent_4x24t: {agg_tg_tps: 54.158, max_tpot_ms: 74.131, agg_pp_tps: 702.355}
   profiles:
     c24_tier1:
       branch: llama.cpp-experimental-c24-candidate-20261129
@@ -2793,18 +2760,6 @@ champion_kernel_profiles:
             - '32'
             - --fit
             - 'off'
-            dm_lora_v3:
-              adapter: /mnt/raid0/llm/models/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf
-              profile_env: ORCHESTRATOR_DM_LORA_PROFILE=v3
-              temperatures:
-                fast_worker_gate: 1.84
-                route_tier: 3.1112
-                thinking_tier: 9.78
-                post_frontdoor: 4.3523
-                post_specialist: 5.4099
-              fast_worker_gate:
-                mode: enforce
-                tau: 0.80
             vram_gib: 5.06
             cold_ms: 52.2
             warm_ms: 30.8
@@ -7687,19 +7642,19 @@ server_mode:
     chat_template_kwargs:
       enable_thinking: true
       reasoning_effort: medium
-    model_role: qwen38_flash_next_exl3_305bpw_local
+    model_role: qwen38_27b_q8_local
     alias_of: architect_critic
     description: 'Coding escalation — Qwen3.8-27B dense Q8 MTP on MI210 (ROCm0). 2026-08-20: artifact swapped from Qwen3.6-27B-MTP-Q8_0. 2026-07-31: MOVED off frontdoor''s :8070 shared 35B process onto
       architect_general''s :8083 GPU process; alias, launches no server of its own. 2026-09-27 ARCHSWAP: the :8083 host role is now architect_critic (same process, same model). Quality on this model NOT
       yet measured for the coder suite. Former Qwen2.5-Coder-32B-Q4 was preserved as qwen25_coder_32b_q4km (deprecated, GGUF deleted 2026-11-02).'
     benchmark_date: null
     benchmark_score: null
-    model: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-    model_path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
+    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
     kv_quant:
       k: q8_0
       v: q4_0
-    memory_gb: 78.5
+    memory_gb: 30.5
     tier: hot
     acceleration:
       type: none
@@ -7707,15 +7662,16 @@ server_mode:
       lookup: false
       corpus_retrieval: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection:
         server: architect_critic
-        model_role: qwen38_flash_next_exl3_305bpw_local
+        model_role: qwen38_27b_q8_local
         drafter: dflash2
         source: stack_topology.drafter_selection
+        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: coder_escalation
     throughput: null
     previous_model: Qwen3.6-35B-A3B-MTP-Q8_0.gguf
@@ -7857,29 +7813,30 @@ server_mode:
       base: froggeric v22.3 minus inline-tag scan plus Sharp terseness
       evidence: 'CT-1b A/B artifacts: /workspace/artifacts/chat-templates/epyc-qwen3x-v1/ab-cpu-20260821/ct1b-terse/ (measured on Qwen3.6-35B-A3B; UNMEASURED on this role''s Qwen3.8-27B). E-7: this role''s
         calibration stamps are voided by the template axis and must re-measure. NOTE this REPLACES the Unsloth-embedded template documented under the qwen38_27b_q8_local role row.'
-    model_role: qwen38_flash_next_exl3_305bpw_local
+    model_role: qwen38_27b_q8_local
     description: 'System architecture — Qwen3.8-27B dense Q8 MTP on MI210 (ROCm0), at MEDIUM reasoning effort as of 2026-09-22. 2026-08-20: artifact swapped from Qwen3.6-27B-MTP-Q8_0 (former rollback anchor
       qwen36_27b_mtp_q8_local; GGUF deleted 2026-10-20, anchor withdrawn). 2026-07-31: 122B vacated to the new architect_critic role. PRIMARY for the :8083 GPU process; coder_escalation AND, from 2026-09-22,
       ingest_long_context are aliases on it. n_ctx raised 65536 -> 196608 once worker_vision vacated the card.'
     shared_with:
     - coder_escalation
     agent_file_compression_operating_point: none
-    model: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-    memory_gb: 78.5
+    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    memory_gb: 30.5
     tier: hot
     acceleration:
       type: speculative_decoding
       lookup: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection: &id002
         server: architect_critic
-        model_role: qwen38_flash_next_exl3_305bpw_local
+        model_role: qwen38_27b_q8_local
         drafter: dflash2
         source: stack_topology.drafter_selection
+        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
     device: ROCm1
     ngl: all
     recipe:
@@ -7902,14 +7859,14 @@ server_mode:
       ld_library_path:
       - /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin
       - /opt/rocm/lib
-    draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+    draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
   architect_general:
     no_mmap: true
     url: http://localhost:8074
     port: 8074
     slots: 2
-    cache_ram: 0  # Wave BP: DS41F cache-restore corruption (T1681..T1703)
-    ctx_checkpoints: 0
+    cache_ram: 16384
+    ctx_checkpoints: 32
     kv_unified: false
     kv_quant:
       k: q8_0
@@ -7936,7 +7893,7 @@ server_mode:
       template_diff_reviewed: pending operator review; offline staging only
       upstream_ref: /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash/encoding/encoding.py
       upstream_template_kind: native_python_encoder; upstream has no Jinja template
-    description: 'DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 48 physical cores on NUMA nodes 2+3.'
+    description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
     previous_wiring: architect_general_8083
     previous_model: /mnt/raid0/llm/models/Qwen3.5-122B-A10B-MTP-GGUF/UD-Q4_K_M/Qwen3.5-122B-A10B-UD-Q4_K_M-00001-of-00003.gguf
     agent_file_compression_operating_point: aggressive
@@ -7946,15 +7903,15 @@ server_mode:
     acceleration:
       type: baseline
     recipe:
-      recipe_id: deepseek-v41-flash-cpu-v13-cool48t
+      recipe_id: deepseek-v41-flash-cpu-v12-cool32t
       surface: cpu-decode
-      threads: 48
-      cpu_shape: CPU_48T_COOL_NODES23
+      threads: 32
+      cpu_shape: CPU_32T_COOL_DISJOINT
       numactl: --cpunodebind=2,3 --interleave=2,3
       env:
         LLAMA_DSV41_SPARSE: '1'
         HIP_VISIBLE_DEVICES: '-1'
-        OMP_NUM_THREADS: '48'
+        OMP_NUM_THREADS: '32'
       kernel_target: production-consolidated-v13.1 b50185a54 / b11518
     numa_instances: 1
     numa_ports:
@@ -8003,7 +7960,7 @@ server_mode:
         status: promoted_v13_production
         kernel_pin: production-consolidated-v13.1@b50185a54 / b11518
         note: v13 operator-approved production placement for :8074 (name kept for schema stability; shape is now 48T). DS41F 468B MXFP4 gets 100% clean cool Nodes 2+3 (48-95), ZERO core overlap with Node
-          0/1 services (see node01_light_services). The v12 placement (CPU_32T_COOL_DISJOINT, 32T) is the fallback when ROCm1 GPU_Q2_LANE (64-71) is active.
+          0/1 services (see node01_light_services). v12 primary above (CPU_32T_COOL_DISJOINT, 32T) is the fallback; when ROCm1 GPU_Q2_LANE (64-71) is active use that instead.
         model: /mnt/raid0/llm/models/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF/AD-MXFP4/DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf
         env:
           HIP_VISIBLE_DEVICES: '-1'
@@ -8118,7 +8075,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8172,24 +8129,20 @@ roles:
       :8083; same stamps). 2026-07-31: MOVED off frontdoor. Alias on architect_general''s :8083 process; NO LONGER the same model as frontdoor and no longer shares its GGUF mmap. Absorbs the eliminated
       architect_coding role. Former Qwen2.5-Coder-32B-Q4 was preserved as qwen25_coder_32b_q4km (deprecated, GGUF deleted 2026-11-02).'
     model:
-      shard_sha256:
-        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
-      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
-      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-      uploader_class: allowlisted_requantizer
-      hf_repo: null
-      hf_revision: null
-      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
-      quant: EXL3-3.05bpw
-      size_gb: 73.15
-      architecture: qwen4exp
+      name: Qwen3.8-27B-Q8_0
+      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      quant: Q8_0
+      size_gb: 27.05
+      architecture: qwen35
       ctx_max: 262144
-      previous_model: 'Qwen3.6-35B-A3B-MTP-Q8_0 (2026-07-31: role moved off frontdoor''s shared :8070 35B process onto architect_general''s :8083 GPU 27B). Prior: Qwen3-Coder-30B-A3B-Instruct-Q4_K_M (swapped
-        2026-05-06).'
       use_chat_api: true
       disable_thinking: false
       reasoning: auto
       max_tokens_multiplier: 4
+      hf_repo: unsloth/Qwen3.8-27B-GGUF
+      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
+      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
+      uploader_class: allowlisted_requantizer
     candidate_roles:
     - coder
     - general
@@ -8199,15 +8152,16 @@ roles:
       lookup: false
       corpus_retrieval: false
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
       drafter_selection:
         server: architect_critic
-        model_role: qwen38_flash_next_exl3_305bpw_local
+        model_role: qwen38_27b_q8_local
         drafter: dflash2
         source: stack_topology.drafter_selection
+        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
         inherited_by: coder_escalation
     performance:
       inherits_from: architect_critic
@@ -8268,7 +8222,7 @@ roles:
       path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
       uploader_class: allowlisted_requantizer
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       quant: Q4_K_M
       size_gb: 30.64
@@ -8334,7 +8288,6 @@ roles:
       '
   architect_general:
     tier: A
-    cache_prompt: false  # Wave BP: DS41F cache-restore corruption (T1681..T1703)
     description: 'v12: DeepSeek-V4.1-Flash MXFP4 target-only on EPYC 9655, 32 physical cores, NUMA nodes 2+3 only (DIMMA-F thermal constraint).'
     agent_file_compression_operating_point: aggressive
     kv_quant:
@@ -8353,7 +8306,7 @@ roles:
       use_chat_api: true
       size_gb: 403.3
       hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
-      hf_revision: main
+      hf_revision: 062e671a2b686ea5f3fd026eb17a03d326869178
       sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
       shard_sha256:
         DeepSeek-V4.1-Flash-1214-AD-MXFP4-00002-of-00010.gguf: 6426e005ff89b1785bfa1d40e0db4dda2e2d6a60a504a77d588dd7b91129d351
@@ -8399,23 +8352,20 @@ roles:
       Q8 on the MI210 (:8083, the process that was architect_general; host of coder_escalation + ingest_long_context). Reached by direct request and the critique_plan consult skill; not an escalation target.
     agent_file_compression_operating_point: none
     model:
-      shard_sha256:
-        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
-      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
-      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-      uploader_class: allowlisted_requantizer
-      hf_repo: null
-      hf_revision: null
-      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
-      quant: EXL3-3.05bpw
-      size_gb: 73.15
-      architecture: qwen4exp
+      name: Qwen3.8-27B-Q8_0
+      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      quant: Q8_0
+      size_gb: 27.05
+      architecture: qwen35
       ctx_max: 262144
       use_chat_api: true
       disable_thinking: false
       reasoning: auto
       max_tokens_multiplier: 4
-      previous_model: 'Qwen3.5-122B-A10B UD-Q4_K_M (2026-07-31: 122B vacated to the new architect_critic role, CPU :8074). Prior: Qwen3-235B-A22B-Q4_K_M (swapped 2026-03-19).'
+      hf_repo: unsloth/Qwen3.8-27B-GGUF
+      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
+      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
+      uploader_class: allowlisted_requantizer
     candidate_roles:
     - architect
     - general
@@ -8430,7 +8380,7 @@ roles:
         '
       benchmarked: 2026-07-31
       spec_type: draft-dflash
-      draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+      draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
       draft_max: 7
       n_gpu_layers_draft: 99
       k: 7
@@ -8471,22 +8421,8 @@ roles:
       gpqa_diamond_suite: 19/40 (47.5%)
       cruxeval_suite: 9/40 (22.5%)
       gpqa_diamond_cot_suite: 45/60 (75.0%)
-      quality_score: 0.7377
-      critic_suite_report:
-        suite: CRITIC-SUITE
-        version: 1.0.0
-        model_tested: Qwen3.8-Flash-Next-UD-IQ4_XS
-        n: 14
-        truncated_n: 0
-        flaw_f1: 0.6316
-        delete_f1: 0.7273
-        verdict_accuracy: 0.9464
-        pooled_lower_bound_score: 0.7377
-        comparators:
-          qwen38_27b_q8_1xmi210: 0.8028
-          qwen4_35b_a3b_q8_1xmi210: 0.8021
-        receipt: epyc-inference-research@182dc0ec3:data/2026-12-25/SSU-F16-CRITIC-SUITE-MI210-LIVE.json
-      benchmark_date: 2026-12-25
+      quality_score: null
+      benchmark_date: 2026-08-22
     memory:
       residency: hot
       pinned: false
@@ -8527,7 +8463,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8595,7 +8531,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8829,7 +8765,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8902,7 +8838,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8946,6 +8882,127 @@ roles:
       Propose next command if appropriate.
 
       '
+  qwen38_27b_q8_local:
+    tier: A
+    description: 'Qwen3.8-27B Q8_0 exact local artifact (unsloth build, embeds the nextn/MTP head). 2026-08-20: PROMOTED to the PRODUCTION model backing architect_general (:8083, MI210 ROCm0) and its coder_escalation
+      alias, replacing qwen36_27b_mtp_q8_local. 2026-09-22: it ALSO backs the ingest_long_context alias on the same process (operator ruling C2), and the process now runs thinking ON at MEDIUM reasoning
+      effort (ruling C1) with n_ctx raised 65536 -> 196608. ⚠ EVERY PERFORMANCE FIGURE BELOW WAS TAKEN WITH THINKING OFF, at np=1 and short context. None of it transfers to the medium-effort, 196608-context,
+      three-role configuration; those are the re-measurements this lineup change owes. That row is RETAINED unmodified as the rollback anchor — do not delete it. Same-file MTP self-draft, exactly like the
+      Qwen3.6 it replaces; the ggml-org mtp-*.gguf sidecar is redundant for this base.'
+    production_throughput:
+      optimized_tps: 55.46
+      baseline_tps: 27.78
+      optimized_tps_long_context: null
+      contended_tps: null
+      vram_gib: 37.22
+      attest: epyc-inference-research/artifacts/architect-bench-gpu-20260814/ — mtp_ab_20260819/ (plain-vs-MTP), mtp_nmax_sweep_20260819/ (depth sweep), q38_vram_shape_20260820/ (VRAM at production shape).
+        All OBSERVATIONS per MEASUREMENT.md.
+    model:
+      name: Qwen3.8-27B-Q8_0
+      path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+      uploader_class: allowlisted_requantizer
+      hf_repo: unsloth/Qwen3.8-27B-GGUF
+      hf_revision: 4ca720788d1e01f1bff70c033e0d0028fd02e502
+      sha256: a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348
+      quant: Q8_0
+      size_gb: 27.05
+      architecture: qwen35
+      mtp_capable: true
+    artifact_status:
+      download: present
+      observed_date: 2026-08-20
+      file_bytes: 29047086048
+      provenance: unsloth/Qwen3.8-27B-GGUF
+    candidate_roles:
+    - architect_critic
+    - coder_escalation
+    - architect
+    - general
+    - reasoning
+    acceleration:
+      type: speculative_decoding
+      spec_type: native_mtp_candidate
+      optimal_gpu_serving:
+        date: 2026-08-19
+        kernel: production-consolidated-v9
+        binary: /mnt/raid0/llm/llama.cpp/build-hip/bin/llama-server
+        device: MI210 (ROCm0)
+        spec_type: draft-mtp
+        spec_draft_n_max: 8
+        flags: -np 1 -c 32768 -t 8 -tb 8 -b 2048 -ub 2048 -ctk f16 -ctv f16 --device ROCm0 -ngl all -fa on --reasoning off --spec-type draft-mtp --spec-draft-n-max 8
+        decode_t_s: 55.46
+        kv_quant:
+          k: q8_0
+          v: q8_0
+        kv_layers: 16
+        kv_bytes_per_token: 34816
+        kv_bytes_per_token_by_dtype:
+          f16: 65536
+          q8_0: 34816
+          q4_0: 18432
+        dflash2_kv_bytes_per_token_unbounded: 0
+        dflash2_swa_window: 2048
+        kv_source: gguf_header+c27r5_vram_verified
+      challenger_under_evaluation:
+        name: dflash2-block8
+        status: SUPERSEDED_BY_drafters.dflash2
+        measured_2026_08_20:
+          np: 1
+          dflash2_block8_decode_t_s: 70.0
+          matched_mtp_n8_decode_t_s: 55.2
+          gain_vs_matched_mtp_pct: 26.81
+          mean_draft_acceptance: 0.62804
+          paired_identity: same 12 prompt fingerprints in order, 36/36 requests, zero errors
+        evidence:
+        - artifacts/architect-bench-gpu-20260814/dflash2_np1_20260820/campaign-summary.json
+        evidence_sha256: e4f9e21fd399c37fceca31e171be0299bcd4c35284d5a5828e3201a8bf50b053
+        manifest_sha256: ebfc55f5706d549e7c5e00cf814e968f299491fe9ab23466f83a7dfb6cb6be4e
+        build: 'llama.cpp-experimental ak/dflash2-qwen38-20260820 @ 2046c64e (PR #27342 forward-port; frozen v9 NOT edited). Requires this non-production binary — it cannot run on v9.'
+        blocking_before_selection:
+        - np2/4/8 scaling (this role serves np up to 8; the np1 win does not transfer by assumption, and the upstream PR's own reviewers report scaling problems at concurrency >1)
+        - exact greedy parity vs --spec-type none at temp 0 (losslessness is CLAIMED, not yet verified here; an unverified-parity config must not become a serving selection however fast it is)
+        - block-verify dispatch proof (our gfx90a MMQ patch a6b4b5263 is MTP-verify-shaped, ne11<=1; a block verify is ne11~8 and may miss that path)
+    drafters:
+      mtp:
+        spec_type: draft-mtp
+        draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+        draft_max: 4
+        evidence:
+        - artifacts/architect-bench-gpu-20260814/mtp_nmax_sweep_20260819/
+        - artifacts/np_context_kvu_study_20260924/q38_27b_q8_depth/
+      dflash2:
+        spec_type: draft-dflash
+        draft_model: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+        draft_max: 7
+        ngld: 99
+        recipe: artifacts/serving-recipes/qwen3.8-27b-q8-gpu-dflash2-np4-served.json
+        min_kernel: production-consolidated-v10
+        operator_rulings:
+        - '2026-08-27 epyc-root handoffs/active/autokernel-champion-aggregate.md ruling 3: DFlash2 for Qwen3.8-27B, rest of stack on MTP; lean compiler selects per role'
+        - '2026-10-01 operator: ALWAYS use dflash2 (for the 27B)'
+        evidence:
+        - artifacts/architect-bench-gpu-20260814/dflash2_np1_20260820/campaign-summary.json
+        qualification_note: v10 was qualified on candidate DFlash2 vs v9 MTP self-draft (/workspace/artifacts/operator/v10-qualification-20260921-ffc1bac82.json)
+        device_draft: ROCm1
+    memory:
+      residency: cold
+      pinned: false
+      cpu_only_candidate: false
+      gpu_only_candidate: true
+      hybrid_candidate: false
+    chat_template:
+      provenance: unsloth_patched_not_stock
+      evidence_strength: direct_artifact_digest
+      served_template_bytes: 9993
+      served_template_sha256_12: 12827f24b742
+      upstream_template_bytes: 8952
+      upstream_template_sha256_12: c3cf9e34abf4
+      upstream_ref: Qwen/Qwen3.8-27B
+      trailing_marker: '{#- Unsloth fixes - developer role, merged system messages, tool calling #}'
+      evidence: 'Extracted 2026-08-21 from the GGUF header of /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf without loading the model; 1,041 bytes larger than stock. Divergences that matter: reasoning_effort
+        ''high'' is silently coerced to ''xhigh'' (template :60-61) where stock raises; the xhigh default injects a 209-char instruction (:59, :66); and the assistant branch (:113-120) reads only message.reasoning_content,
+        never inline <think>, so inline-think history yields a duplicated blank <think></think>. All three sit inside the enable_thinking gate (:58) and are unreachable while chat_template_kwargs.enable_thinking
+        is false. Reachability audit: epyc-root handoffs/active/qwen38-27b-replace-qwen36.md -> Research Intake 2026-08-21 (Q38-T1/T3).'
   qwen4_35b_a3b_q4km_local:
     tier: C
     description: Operator-authorized v13.1 frontdoor (Q4_K_M on GPU0 :8070, --no-kv-unified -ctk q8_0 -ctv q8_0); prior quality stamps do not transfer.
@@ -8960,7 +9017,7 @@ roles:
       use_chat_api: true
       disable_thinking: true
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
-      hf_revision: null
+      hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
       uploader_class: allowlisted_requantizer
       attention_layers: 10
@@ -8977,34 +9034,6 @@ roles:
     performance:
       baseline_tps: null
       optimized_tps: null
-  qwen38_flash_next_exl3_305bpw_local:
-    tier: C
-    description: Operator-authorized v13.1 GPU1 :8083 specialist (Qwen3.8-Flash-Next-EXL3-3.05bpw + DFlash2-Q8_0); local conversion, prior quality stamps do not transfer.
-    model:
-      name: Qwen3.8-Flash-Next-EXL3-3.05bpw
-      path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-      quant: EXL3-3.05bpw
-      size_gb: 73.15
-      architecture: qwen4exp
-      ctx_max: 262144
-      mtp_capable: true
-      use_chat_api: true
-      hf_repo: null
-      hf_revision: null
-      sha256: e78015c273eef0dadc7c53ea02e34fdfb1e66437a8277c1045c8d05befbd6002
-      uploader_class: allowlisted_requantizer
-      shard_sha256:
-        model-00002-of-00002.gguf: 1bd603333f5d980662bf3914ef4de33742f4adc7f3c1af17d638e69ccf17030f
-    drafters:
-      dflash2:
-        spec_type: draft-dflash
-        draft_model: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
-        draft_max: 7
-        ngld: 99
-        device_draft: ROCm1
-    performance:
-      baseline_tps: null
-      optimized_tps: null
   deepseek_v41_flash_mxfp4_cpu_local:
     tier: C
     description: Operator-authorized v12 CPU architect, target only; Flash-Next remains the registered fallback.
@@ -9018,7 +9047,7 @@ roles:
       use_chat_api: true
       size_gb: 403.3
       hf_repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF
-      hf_revision: main
+      hf_revision: 062e671a2b686ea5f3fd026eb17a03d326869178
       sha256: f7999b2a81cd6dd83cd993d4675e043b6769b1e3d0abca8545903116a9fac3ef
       shard_sha256:
         DeepSeek-V4.1-Flash-1214-AD-MXFP4-00002-of-00010.gguf: 6426e005ff89b1785bfa1d40e0db4dda2e2d6a60a504a77d588dd7b91129d351
