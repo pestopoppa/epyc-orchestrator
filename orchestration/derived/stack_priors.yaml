@@ -48,54 +48,54 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-19T12:33:43Z'
+compiled_at: '2026-12-26T00:45:26Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: e2a1fa88cda0385ad9ce1a9a0cecc18fffa0b327cfefbd5ccb456e87ec3c561d
-    repo_commit: 6e552926
+    sha256: 0ebb44baa0629f08e6021b4957ddafa66541fe30a66f9d78755b51c07e9f8b09
+    repo_commit: a617ab49a
   descriptors:
     path: orchestration/model_descriptors.yaml
-    sha256: e430cd69f4cdb2a5d12c858e19301067d2f547da436582cd8e7cbc5bb1b0469d
-    repo_commit: 6e552926
+    sha256: d8770f42f3982fac31a056afba063c21d54517c791f4191d26a7a414649d3d15
+    repo_commit: a617ab49a
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: 872412707cc10f9b70088c08357598f59ca8084cefcf40d639e8a034f881a844
-    repo_commit: 6e552926
+    repo_commit: a617ab49a
   stack_numa:
     path: scripts/server/stack_numa.py
-    sha256: 86c952a6615fbe3831a57d93793fc381d324b1219042e3e624654d9ceb8fc720
-    repo_commit: 6e552926
+    sha256: c0001026d21383aae2dc65af9b5eadffa10a32cbfe738b90a814613d355fa032
+    repo_commit: a617ab49a
   launch_manifest:
     path: orchestration/launch_manifest.yaml
-    sha256: 39c58e7f21498a56f85f6bf6217e4285f5ab824455e883b2c6c82bba0a14a538
-    repo_commit: 6e552926
+    sha256: 1e3561a691110926032d4bb42af98220debe86b0d760226b160f2ebeb6860eee
+    repo_commit: a617ab49a
   stack_topology:
     path: orchestration/stack_topology.yaml
-    sha256: b9c6aa8a40bd588e1108cfce8ca2466b3c8bac00e0d1fde1fefbfc47197087f3
-    repo_commit: 6e552926
+    sha256: a59046d3b3bc5d603c9250f323729205622611033dbd76d821092fe879942c59
+    repo_commit: a617ab49a
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
-    sha256: 6c69aa4fedb5c90988f6099df91d2ae13647c3cf48048f7187e008f889958af6
-    repo_commit: 6e552926
+    sha256: bca2a19585b2f9920e7d7e4bf7e9f054cf21b8fed6607bfd1a7f31c6ec338c22
+    repo_commit: a617ab49a
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: 6e552926
+    repo_commit: a617ab49a
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: 6e552926
+    repo_commit: a617ab49a
 roles:
   architect_critic:
     role: architect_critic
     deployment_status: live_stack
     status: compiled_with_gaps
-    model_id: qwen3.8-flash-next-exl3-3.05bpw
-    display_name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+    model_id: qwen3.8-27b-q8_0
+    display_name: Qwen3.8-27B-Q8_0
     serving:
       endpoint: http://localhost:8083
       server_role: architect_critic
@@ -123,8 +123,8 @@ roles:
         modes:
         - default
         requirements:
-          model_path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-          draft_model_path: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+          model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+          draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp
           binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
@@ -168,7 +168,7 @@ roles:
               enabled: true
               type: draft-dflash
               disabled_by: null
-              draft_model_path: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+              draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
               draft_max: 7
               draft_min: null
               draft_p_min: null
@@ -181,9 +181,9 @@ roles:
     policy:
       lock_class: exclusive
       contention_class: heavy
-      tap_safe_non_stream: true
-      high_cost: true
-      model_mem_gb: 73.15
+      tap_safe_non_stream: false
+      high_cost: false
+      model_mem_gb: 27.05
       source: stack_priors.compile
       thresholds:
         tap_safe_non_stream_min_mem_gb: 64.0
@@ -206,7 +206,7 @@ roles:
     acceleration:
       spec_type: draft-dflash
       draft_compat:
-      - qwen3.8-flash-next-dflash2-q8_0
+      - qwen3.8-27b-dflash2-q8_0
       enable_thinking: true
       thinking_control:
         mode: toggle_on
@@ -219,12 +219,12 @@ roles:
       p_split: 0
       lookup: false
     model:
-      family: qwen3.8-flash-next-exl3-3.05bpw
-      arch: qwen4exp
-      params_b: 3.05
+      family: qwen3.8
+      arch: qwen35
+      params_b: 27.0
       active_b: null
-      quant: EXL3-3.05bpw
-      mem_gb: 73.15
+      quant: Q8_0
+      mem_gb: 27.05
       ctx_max: 262144
       ctx_model_max: null
       modalities:
@@ -301,11 +301,6 @@ roles:
           coder_suite: null
           agentic_suite: null
           speedup: 1.55x
-      - date: null
-        protocol: registry performance block
-        value:
-          baseline_tps: null
-          optimized_tps: null
       speed: []
     known_gaps:
     - Missing speed measurement evidence
@@ -374,8 +369,8 @@ roles:
             device_draft: null
             n_gpu_layers: 0
             image_min_tokens: null
-            cache_ram: 0
-            ctx_checkpoints: 0
+            cache_ram: 16384
+            ctx_checkpoints: 32
             chat_template_file: /mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v2.jinja
             served_template_sha256: dcf6621008a145d36d13471dc1d19d76b1d98eabc15b3bd7684a209f0d8b19a8
             reasoning: null
@@ -456,8 +451,8 @@ roles:
     role: coder_escalation
     deployment_status: live_stack
     status: compiled_with_gaps
-    model_id: qwen3.8-flash-next-exl3-3.05bpw
-    display_name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+    model_id: qwen3.8-27b-q8_0
+    display_name: Qwen3.8-27B-Q8_0
     serving:
       endpoint: http://localhost:8083
       server_role: architect_critic
@@ -485,8 +480,8 @@ roles:
         modes:
         - default
         requirements:
-          model_path: /mnt/raid0/llm/models/exl3-gguf/Qwen3.8-Flash-Next-EXL3-3.05bpw/model-00001-of-00002.gguf
-          draft_model_path: /mnt/raid0/llm/models/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF/Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf
+          model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+          draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp
           binary_path: /mnt/raid0/llm/kernels/builds/gpu-20261213-b50185a54-v13.1/bin/llama-server
@@ -543,9 +538,9 @@ roles:
     policy:
       lock_class: exclusive
       contention_class: heavy
-      tap_safe_non_stream: true
-      high_cost: true
-      model_mem_gb: 73.15
+      tap_safe_non_stream: false
+      high_cost: false
+      model_mem_gb: 27.05
       source: stack_priors.compile
       thresholds:
         tap_safe_non_stream_min_mem_gb: 64.0
@@ -568,7 +563,7 @@ roles:
     acceleration:
       spec_type: draft-dflash
       draft_compat:
-      - qwen3.8-flash-next-dflash2-q8_0
+      - qwen3.8-27b-dflash2-q8_0
       enable_thinking: true
       thinking_control:
         mode: toggle_on
@@ -581,12 +576,12 @@ roles:
       p_split: 0
       lookup: false
     model:
-      family: qwen3.8-flash-next-exl3-3.05bpw
-      arch: qwen4exp
-      params_b: 3.05
+      family: qwen3.8
+      arch: qwen35
+      params_b: 27.0
       active_b: null
-      quant: EXL3-3.05bpw
-      mem_gb: 73.15
+      quant: Q8_0
+      mem_gb: 27.05
       ctx_max: 262144
       ctx_model_max: null
       modalities:
@@ -663,11 +658,6 @@ roles:
           coder_suite: null
           agentic_suite: null
           speedup: 1.55x
-      - date: null
-        protocol: registry performance block
-        value:
-          baseline_tps: null
-          optimized_tps: null
       speed: []
     known_gaps:
     - Missing speed measurement evidence
@@ -1162,12 +1152,12 @@ roles:
     - Missing quality suite_vector evidence
     - Missing speed measurement evidence
     - Missing throughput prior
-  qwen38_flash_next_exl3_305bpw_local:
-    role: qwen38_flash_next_exl3_305bpw_local
+  qwen38_27b_q8_local:
+    role: qwen38_27b_q8_local
     deployment_status: benchmark_or_candidate
     status: compiled_with_gaps
-    model_id: qwen3.8-flash-next-exl3-3.05bpw
-    display_name: Qwen3.8-Flash-Next-EXL3-3.05bpw
+    model_id: qwen3.8-27b-q8_0
+    display_name: Qwen3.8-27B-Q8_0
     serving:
       endpoint: http://localhost:8083
       server_role: coder_escalation
@@ -1191,9 +1181,9 @@ roles:
     policy:
       lock_class: exclusive
       contention_class: heavy
-      tap_safe_non_stream: true
-      high_cost: true
-      model_mem_gb: 73.15
+      tap_safe_non_stream: false
+      high_cost: false
+      model_mem_gb: 27.05
       source: stack_priors.compile
       thresholds:
         tap_safe_non_stream_min_mem_gb: 64.0
@@ -1216,7 +1206,7 @@ roles:
     acceleration:
       spec_type: draft-dflash
       draft_compat:
-      - qwen3.8-flash-next-dflash2-q8_0
+      - qwen3.8-27b-dflash2-q8_0
       enable_thinking: true
       thinking_control:
         mode: toggle_on
@@ -1229,12 +1219,12 @@ roles:
       p_split: 0
       lookup: false
     model:
-      family: qwen3.8-flash-next-exl3-3.05bpw
-      arch: qwen4exp
-      params_b: 3.05
+      family: qwen3.8
+      arch: qwen35
+      params_b: 27.0
       active_b: null
-      quant: EXL3-3.05bpw
-      mem_gb: 73.15
+      quant: Q8_0
+      mem_gb: 27.05
       ctx_max: 262144
       ctx_model_max: null
       modalities:
@@ -1311,11 +1301,6 @@ roles:
           coder_suite: null
           agentic_suite: null
           speedup: 1.55x
-      - date: null
-        protocol: registry performance block
-        value:
-          baseline_tps: null
-          optimized_tps: null
       speed: []
     known_gaps:
     - Missing speed measurement evidence
@@ -3115,7 +3100,7 @@ known_global_gaps:
   - Missing quality suite_vector evidence
   - Missing speed measurement evidence
   - Missing throughput prior
-  qwen38_flash_next_exl3_305bpw_local:
+  qwen38_27b_q8_local:
   - Missing speed measurement evidence
   - Missing throughput prior
   qwen4_35b_a3b_q4km_local:

@@ -428,6 +428,18 @@ def recipe_for(role: str) -> dict:
         return {}
     if not isinstance(recipe, dict):
         raise ValueError(f"invalid recipe for {role!r}")
+    if role == "architect_general":
+        # The promoted profile owns the active placement. The base recipe
+        # still describes the 32-thread fallback.
+        profile = row.get("thermal_safe_profiles", {}).get("cpu_40t_cool_disjoint_nodes23", {})
+        if profile.get("status") == "promoted_v13_production":
+            return {
+                **recipe,
+                "cpu_shape": profile["cpu_shape"],
+                "threads": profile["threads"],
+                "numactl": profile["numactl"],
+                "env": {**recipe.get("env", {}), **profile["env"]},
+            }
     return recipe
 
 

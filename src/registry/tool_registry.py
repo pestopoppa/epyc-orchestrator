@@ -287,7 +287,7 @@ class ToolOutput:
 
 
 _DEFAULT_READONLY_CODE_ROLES = frozenset(
-    {"coder_escalation", "architect_general", "architect_coding", "architect_critic"}
+    {"coder_escalation", "architect_general", "architect_critic"}
 )
 
 

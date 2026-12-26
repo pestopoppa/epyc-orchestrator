@@ -1,73 +1,11 @@
-# Operator-declared acceptances of known stack-prior gaps.
-#
-# WHY THIS FILE EXISTS
-# The stack-change gate had exactly one severity. A gap the operator had
-# consciously accepted looked identical to an unsafe launch, so the only way to
-# start the stack was ORCHESTRATOR_SKIP_STACK_CHANGE_GATE=1 — which disables the
-# WHOLE gate, including the source-hash, launch-parity and retired-role checks
-# that are genuinely load-bearing. Between 2026-07-31 and 2026-08-01 the stack
-# was started that way four times in a row. A bypass used four times running is
-# not an escape hatch, it is the new default.
-#
-# A declaration here downgrades ONE named gap on ONE named role to a VISIBLE
-# warning that survives strict mode. It does not silence anything: the gap is
-# printed on every gate run with its owner and expiry.
-#
-# RULES
-# - Match is EXACT on (role, gap). No wildcards, no "all gaps for this role",
-#   no "all gaps of this type" — a declaration filed for a missing quality prior
-#   must never also swallow a missing live server binding.
-# - `expires` is REQUIRED. An accepted gap that never expires is a deleted check.
-# - An EXPIRED declaration is an ERROR, and the gap it covered goes back to
-#   blocking. Renew with fresh evidence or close the gap; do not extend by habit.
-# - A declaration that matches no current gap is an ERROR (stale waiver = drift).
-#
-# Required fields per entry:
-# - role:     stack-prior role key, exactly as it appears in
-#             orchestration/derived/stack_priors.yaml
-# - gap:      the gap string, exactly as compiled (see known_gaps /
-#             known_global_gaps in that artifact)
-# - reason:   what is known, what instrument produced it, and what is missing
-# - owner:    accountable person/team
-# - declared: ISO date the acceptance was made
-# - expires:  ISO date it stops being accepted
-#
-# Verify with:
-#   uv run python scripts/validate/stack_change_guard.py --strict
-#   uv run python scripts/registry/stack_change_pipeline.py check
-# ---------------------------------------------------------------------------
-# 2026-08-03: the three "Missing overall quality prior" declarations
-# (architect_general, coder_escalation, qwen36_27b_mtp_q8_local) were REMOVED
-# because the gap they waived no longer exists, and this file's own rule is that
-# a declaration matching no current gap is an ERROR.
-#
-# They were filed 2026-08-01 on sound reasoning: the Qwen3.6-27B carried ratified
-# SWE-bench Verified evidence (23/40, 57.5%) but no canonical judge-suite run, so
-# quality_score was deliberately left null "rather than laundered from a different
-# instrument onto a scale it was not measured on".
-#
-# What changed is the REPRESENTATION, not the evidence. Quality is no longer a
-# single scalar that a domain score has to be promoted into; it compiles as
-# quality_by_axis + quality_for_role, each keyed BY BENCHMARK and carrying its own
-# basis and rankability. Those roles now resolve a prior of 0.8597 with basis
-# "role-relevant axis reasoning via mmlu_pro" — provenance recorded, not laundered.
-# The gap check now asks "is there evidence?" rather than "is there a scalar?",
-# which is precisely the pressure that used to manufacture fake numbers.
-#
-# The waivers' closing action — run the canonical 79-question judge suite on the
-# 27B — is NOT satisfied by this and remains open work, tracked as a task rather
-# than as a waiver for a gap that no longer fires.
-# ---------------------------------------------------------------------------
-# 2026-12-17: operator approved a 14-day renewal of all 36 waivers.
-# Renewed through 2026-12-31; retire speed/throughput gaps after Wave 31 evidence.
 accepted_gaps:
 - role: architect_general
   gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -76,8 +14,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -86,8 +24,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -96,8 +34,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -106,8 +44,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -116,8 +54,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -126,8 +64,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -136,8 +74,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -146,8 +84,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -156,8 +94,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -166,8 +104,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -176,8 +114,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -186,8 +124,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -196,8 +134,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -206,8 +144,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -216,8 +154,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -226,8 +164,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -236,8 +174,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -246,8 +184,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -256,8 +194,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -266,8 +204,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -276,8 +214,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -286,8 +224,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -296,8 +234,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -306,8 +244,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -316,8 +254,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -326,8 +264,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -336,8 +274,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -346,8 +284,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -356,8 +294,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -366,8 +304,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -376,8 +314,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -386,8 +324,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -396,8 +334,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -406,8 +344,8 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
   expires: '2026-12-31'
@@ -416,8 +354,120 @@ accepted_gaps:
   reason: Operator-authorized 2026-12-10 v12 configuration staging only. Predecessor
     scores are not transferable; no live inference authorized in this worktree. Re-measure
     before treating priors as calibrated. Renewed 2026-12-17 by operator decision
-    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup
-    evidence is logged.
+    (14d to 2026-12-31); retire speed/throughput gaps once Wave 31 live_lineup evidence
+    is logged.
   owner: daniele (operator; renewed 2026-12-17)
   declared: '2026-12-10'
+  expires: '2026-12-31'
+- role: architect_critic
+  gap: Missing speed measurement evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: architect_critic
+  gap: Missing throughput prior
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: coder_escalation
+  gap: Missing speed measurement evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: coder_escalation
+  gap: Missing throughput prior
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen38_27b_q8_local
+  gap: Missing speed measurement evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen38_27b_q8_local
+  gap: Missing throughput prior
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: ingest_long_context
+  gap: Missing quality suite_vector evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: ingest_long_context
+  gap: Missing speed measurement evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: ingest_long_context
+  gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: ingest_long_context
+  gap: Missing throughput prior
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen4_35b_a3b_q4km_local
+  gap: Missing quality suite_vector evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen4_35b_a3b_q4km_local
+  gap: Missing speed measurement evidence
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen4_35b_a3b_q4km_local
+  gap: Missing quality evidence entirely (no suite_vector, no public benchmarks)
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
+  expires: '2026-12-31'
+- role: qwen4_35b_a3b_q4km_local
+  gap: Missing throughput prior
+  reason: Operator-approved 2026-12-26 v14@3be46ad2a cutover (A1+A2). Clean solo T1-T4
+    baselines for :8074 DS41F-1214 & :8083 Qwen3.8-27B run immediately post-launch
+    before resuming AutoPilot; retire gaps once A2 solo baseline receipts land.
+  owner: daniele (operator; A1+A2 v14 cutover 2026-12-26)
+  declared: '2026-12-26'
   expires: '2026-12-31'

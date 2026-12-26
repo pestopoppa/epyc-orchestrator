@@ -16,7 +16,6 @@ _NUMERIC_TYPES = frozenset({"numeric_trial"})
 # Exact fail-closed allowlists verified against orchestration/prompts/ and live E23 journal.
 _PROMPT_FILE_ROLES: dict[str, frozenset[str]] = {
     "architect_general.md": frozenset({"architect_general"}),
-    "architect_coding.md": frozenset({"architect_general"}),
     "architect_investigate.md": frozenset({"architect_general"}),
     "architect_synthesis.md": frozenset({"architect_general"}),
     "coder_escalation.md": frozenset({"coder_escalation"}),

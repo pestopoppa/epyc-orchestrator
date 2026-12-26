@@ -369,11 +369,11 @@ def test_dispatcher_resolves_vision_escalation_to_worker_vision_gpu_process() ->
     assert _all_flag_values(cmd, "--device") == ["ROCm1"]
 
 
-def test_build_embedding_command_enables_embeddings_and_cls_pool() -> None:
+def test_build_embedding_command_enables_embeddings_and_mean_pool() -> None:
     cmd = oss._build_embedding_command(port=8090)
     assert "--embeddings" in cmd
     assert "--pooling" in cmd
-    assert cmd[cmd.index("--pooling") + 1] == "cls"
+    assert cmd[cmd.index("--pooling") + 1] == "mean"
     assert cmd[cmd.index("-np") + 1] == "4"
     assert cmd[cmd.index("-t") + 1] == "2"
 
@@ -405,11 +405,11 @@ def test_build_dev_command_short_context_small_threads() -> None:
     assert "--flash-attn" in cmd
 
 
-def test_build_worker_fast_command_uses_4_slots() -> None:
+def test_build_worker_fast_command_uses_16_slots() -> None:
     cmd = oss._build_worker_fast_command(port=8102, model_path="/m/fast.gguf")
-    assert cmd[cmd.index("-np") + 1] == "4"
+    assert cmd[cmd.index("-np") + 1] == "16"
     assert cmd[cmd.index("-m") + 1] == "/m/fast.gguf"
-    assert cmd[cmd.index("-c") + 1] == "16384"
+    assert cmd[cmd.index("-c") + 1] == "131072"
 
 
 def test_build_worker_general_command_engages_mtp_path() -> None:
@@ -968,8 +968,7 @@ def test_build_role_command_emits_declared_kv_unified_with_explicit_np(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    # End-to-end over the DATA path, at the :8083 shape: -np 2 stays, and -kvu
-    # is added so ONE request may use the whole -c pool.
+    # A compiled prior can enable unified KV while retaining two explicit slots.
     priors = _write_launch_prior(
         tmp_path,
         "architect_general",
@@ -1041,15 +1040,10 @@ def test_append_kv_quant_args_emits_declared_pair_for_flash_next_architect() -> 
     assert cmd[-1] == "--no-kv-unified"
 
 
-def test_append_kv_quant_args_emits_q8_for_the_27b_architect() -> None:
-    """2026-08-01 W1 cutover: the MI210 27B dense Q8 takes q8_0/q8_0 (was q4_0/f16
-    under the 122B). It MUST match coder_escalation, which is an alias on the very
-    same :8083 process — two aliases declaring different KV shapes for one server is
-    incoherent. The 27B serves architect_critic since the 2026-09-27 ARCHITECT SWAP
-    (architect_general before)."""
+def test_append_kv_quant_args_emits_q8_k_and_q4_v_for_the_27b_architect() -> None:
     cmd: list[str] = []
     oss._append_kv_quant_args(cmd, "architect_critic")
-    assert cmd == ["-ctk", "q8_0", "-ctv", "q8_0"]
+    assert cmd == ["-ctk", "q8_0", "-ctv", "q4_0"]
 
 
 def test_append_kv_quant_args_noop_for_role_without_config() -> None:
@@ -1671,7 +1665,7 @@ def _np_without_priors(build, *args, **kwargs) -> str:
         # 2026-09-27 ARCHITECT SWAP: labels swapped over unchanged processes.
         ("architect_general", 8074),
         ("architect_critic", 8083),
-        ("ingest_long_context", 8085),
+        ("ingest_long_context", 8070),
     ],
 )
 def test_role_command_np_fallback_equals_the_declared_slots(role: str, port: int) -> None:
@@ -1812,11 +1806,13 @@ def test_serial_roles_no_longer_shrinks_the_launched_slot_count() -> None:
     assert before == str(DECLARED_SLOTS["architect_critic"])
 
 
-def test_architect_v12_launch_command(tmp_path: Path, monkeypatch) -> None:
+def test_architect_general_v14_launch_command(tmp_path: Path, monkeypatch) -> None:
     _point_prior_templates_at_tmp_path(tmp_path, monkeypatch)
     role = oss.RegistryLoader().get_role("architect_general")
     cmd = oss._build_role_command(role, 8074, 0, prepare_runtime_dirs=False)
-    assert _flag_value(cmd, "-t") == "32"
+    assert _flag_value(cmd, "-t") == "48"
+    assert oss.recipe_env_for("architect_general")["OMP_NUM_THREADS"] == "48"
+    assert _all_flag_values(cmd, "-np") == ["2"]
     assert _flag_value(cmd, "-ctk") == "q8_0"
     assert _flag_value(cmd, "-ctv") == "q8_0"
     assert "--no-kv-unified" in cmd

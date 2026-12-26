@@ -1,16 +1,16 @@
 descriptor_version: 3
-compiled_at: '2026-12-17T16:21:51Z'
+compiled_at: '2026-12-26T00:45:25Z'
 status: compiled_with_gaps
 coverage_scope: active_roles_from_stack_manifest
 source_registries:
   lean:
     path: orchestration/model_registry.yaml
-    repo_commit: 8877f056
-    sha256: 165a9099e7f6050ccf26a8f9aa88e4433055973ce94d09de873682875927c7fd
+    repo_commit: a617ab49a
+    sha256: 0ebb44baa0629f08e6021b4957ddafa66541fe30a66f9d78755b51c07e9f8b09
   research:
-    path: /mnt/raid0/llm/tmp/wt-ds41f-v2-eir/orchestration/model_registry.yaml
-    repo_commit: 0de599ca0
-    sha256: 27161bf4ed505488998ea18e91568f29da952a280ba2b7b1a6902733bb3e1cc4
+    path: origin/main:orchestration/model_registry.yaml
+    repo_commit: 4c56c1b82
+    sha256: 4a2ea331238d44d8da217d10b4a78c736085f07d44341c5831a542ccfdbbffed
 model_id_policy:
   canonical_shape: family-params-active-quant
   invariant: model records are keyed by physical model identity, never by role name
@@ -236,14 +236,14 @@ models:
     requirements:
       mmproj_path: /mnt/raid0/llm/models/lmstudio-community/Qwen3-VL-30B-A3B-Instruct-GGUF/mmproj-Qwen3-VL-30B-A3B-Instruct-F16.gguf
   known_gaps: []
-- model_id: qwen3.8-flash-next-exl3-3.05bpw
-  display_name: Qwen3.8-Flash-Next-EXL3-3.05bpw
-  family: qwen3.8-flash-next-exl3-3.05bpw
-  arch: qwen4exp
-  params_b: 3.05
+- model_id: qwen3.8-27b-q8_0
+  display_name: Qwen3.8-27B-Q8_0
+  family: qwen3.8
+  arch: qwen35
+  params_b: 27.0
   active_b: null
-  quant: EXL3-3.05bpw
-  mem_gb: 73.15
+  quant: Q8_0
+  mem_gb: 27.05
   ctx_max: 262144
   ctx_model_max: null
   modalities:
@@ -252,7 +252,7 @@ models:
     roles:
     - architect_critic
     - coder_escalation
-    - qwen38_flash_next_exl3_305bpw_local
+    - qwen38_27b_q8_local
     server_roles:
     - architect_critic
     - coder_escalation
@@ -331,11 +331,6 @@ models:
         coder_suite: null
         agentic_suite: null
         speedup: 1.55x
-    - date: null
-      protocol: registry performance block
-      value:
-        baseline_tps: null
-        optimized_tps: null
   speed:
     solo_96t_tps: null
     quarter_48t_tps: null
@@ -346,7 +341,7 @@ models:
   acceleration:
     spec_type: draft-dflash
     draft_compat:
-    - qwen3.8-flash-next-dflash2-q8_0
+    - qwen3.8-27b-dflash2-q8_0
     enable_thinking: true
     thinking_control:
       mode: toggle_on
