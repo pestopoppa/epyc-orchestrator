@@ -11,7 +11,8 @@ descendant:
   underneath, and Landlock abstract-unix-socket and signal scoping (ABI >= 6) keeps the child
   from signalling processes outside its own domain.
 * Landlock filesystem read-deny (SEC-EXEC-5): the credential files listed in
-  ``credential_paths`` (HF token files, git/gh/ssh/cloud/agent-CLI credentials) are unreadable
+  ``credential_paths`` (HF token files, git/gh/ssh/cloud/agent-CLI credentials, ``.env`` /
+  ``.env.*``, and -- SEC-KERK Layer 4 -- the shell init files in ``SHELL_RC_FILES``) are unreadable
   and unwritable; everything else keeps the access it had. Other processes' ``/proc/<pid>``
   files are unreadable too -- without that, ``/proc/<api-pid>/environ`` would hand the child
   the very secrets SEC-EXEC-1 removed from its environment.
@@ -57,6 +58,9 @@ class ContainmentUnavailable(RuntimeError):
 
 @dataclass(frozen=True)
 class Policy:
+    """Containment policy. Outbound network is DEFAULT-DENY (SEC-KERK Layer 4): every Kerkoporta
+    confidentiality payload (rc-hook exfil, reverse shell) needs egress, so a child gets none."""
+
     no_network: bool = True
     deny_credentials: bool = True
     hide_foreign_proc: bool = True
@@ -81,6 +85,40 @@ _HOME_RELATIVE = (
     ".claude", ".claude.json", ".config/claude", ".codex", ".config/opencode",
     ".local/share/opencode", ".gemini", ".anthropic",
 )
+
+
+#: SEC-KERK Layer 4: shell init files a child must never modify (PROMPT_COMMAND / alias persistence).
+#: Fenced through ``credential_paths`` (Landlock has no read-only grant for a single file in the
+#: shim, so the fence denies read AND write). Non-interactive ``sh -c`` / ``bash -c`` children never
+#: read them, so benign execution is unaffected; a login shell only warns and continues.
+SHELL_RC_FILES = (".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+                  ".zshrc", ".zprofile", ".zshenv", ".zlogin")
+
+#: Dotenv names denied in the project root and every home (plus any existing ``.env.*`` there).
+ENV_FILE_NAMES = (".env", ".env.local", ".env.development", ".env.production", ".env.test",
+                  ".env.staging", ".env.secret", ".env.secrets")
+
+
+def shell_rc_paths(homes: Iterable[str]) -> list[str]:
+    """Absolute shell-rc paths (existing or not) under each home."""
+    return sorted({os.path.join(h, rc) for h in homes for rc in SHELL_RC_FILES})
+
+
+def env_file_paths(dirs: Iterable[str]) -> list[str]:
+    """``.env`` / ``.env.*`` files to deny under each directory: the fixed names plus any existing match."""
+    out: set[str] = set()
+    for d in dirs:
+        if not d:
+            continue
+        out.update(os.path.join(d, n) for n in ENV_FILE_NAMES)
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.name == ".env" or entry.name.startswith(".env."):
+                        out.add(entry.path)
+        except OSError:
+            continue
+    return sorted(out)
 
 
 def _home_dirs(env: dict[str, str]) -> list[str]:
@@ -165,13 +203,15 @@ def credential_paths(env: dict[str, str] | None = None, homes: Iterable[str] | N
         out.add(os.path.join(root, "stored_tokens"))
     if env.get("HF_TOKEN_PATH"):
         out.add(env["HF_TOKEN_PATH"])
+    out.update(shell_rc_paths(homes))
+    env_dirs = list(homes)
     try:
         from src.repl_environment.external_access import _get_project_root
 
-        root = _get_project_root()
-        out.update({os.path.join(root, ".env"), os.path.join(root, ".env.local")})
+        env_dirs.append(_get_project_root())
     except Exception:  # noqa: BLE001 - the project .env entries are best effort additions
         pass
+    out.update(env_file_paths(env_dirs))
     for extra in (env.get(DENY_EXTRA_ENV) or "").split(os.pathsep):
         if extra.strip():
             out.add(os.path.abspath(extra.strip()))

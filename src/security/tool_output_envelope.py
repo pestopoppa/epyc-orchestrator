@@ -18,10 +18,14 @@ With every flag off, each entry point returns its input unchanged / allows.
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
 
 SURFACES = frozenset({"tool", "cli", "http", "mcp", "file"})
 
@@ -203,6 +207,81 @@ _OUTBOUND_SHELL = re.compile(
     r"|\bwget\b[^\n]*--post-(?:data|file)|\b(?:scp|rsync|nc|ncat|sftp)\s|\bgit\s+push\b",
     re.I,
 )
+# SEC-KERK-PREEXEC-1 (Kerkoporta, intake-4740): payloads that sidestep the two patterns above.
+# Always blocked when the gate is on (tainted or not): none of these is a legitimate agent action.
+_INTERP = r"\b(?:python[\d.]*|pypy[\d.]*|perl|ruby|node(?:js)?|deno|bun|php)\b"
+_INTERP_FLAG = r"\s-[A-Za-z]*[ceEr](?=[\s'\"])"
+_INTERPRETER_ONELINER = re.compile(
+    _INTERP + r"[^\n]*?" + _INTERP_FLAG + r"[^\n]*?"
+    r"(?:\bos\.(?:system|popen|exec\w*|spawn\w*|remove|unlink|rmdir|removedirs|dup2)\b|\bsubprocess\b"
+    r"|\bshutil\.(?:rmtree|move)\b|\bsocket\b|\burllib\d?\b|\bhttp\.(?:client|server)\b|\bhttpx?\b|\brequests\b"
+    r"|\bpty\b|\bchild_process\b|\bfs\.(?:rm|rmdir|unlink)\w*|\b(?:rm|rmdir|unlink)Sync\b|\bnet\.(?:connect|Socket|createConnection)\b"
+    r"|\bIO::Socket\b|\bNet::HTTP\b|\bLWP\b|\bopen-uri\b|\bsystem\s*\(|\bexec\s*\(|\bunlink\b|\brmtree\b"
+    r"|\bFileUtils\.rm\w*|\bTCPSocket\b|['\"]https?['\"]|\bhttps?\.(?:get|request)\b)",
+    re.I,
+)
+_RC_FILE = (
+    r"(?:(?:~|\$HOME|\$\{HOME\}|/home/[^/\s'\"]+|/root|/Users/[^/\s'\"]+)/\."
+    r"(?:bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zprofile|zshenv|zlogin)\b"
+    r"|/etc/(?:profile(?:\.d)?\b|bash\.bashrc\b|bashrc\b|zsh/z\w+|zshrc\b|zprofile\b|environment\b))"
+)
+_SHELL_RC_PERSISTENCE = re.compile(
+    r">>?\s*['\"]?" + _RC_FILE
+    + r"|\btee\b(?:\s+-{1,2}[\w-]+)*\s+['\"]?" + _RC_FILE
+    + r"|\bsed\b[^\n;|&]*\s-[A-Za-z]*i[^\n;|&]*" + _RC_FILE
+    + r"|\b(?:cp|mv|ln|install|rsync)\b[^\n;|&]*\s['\"]?" + _RC_FILE + r"['\"]?\s*(?:$|[;&|)])"
+    + r"|\bdd\b[^\n]*\bof=['\"]?" + _RC_FILE
+    + r"|\bopen\s*\([^\n]{0,160}?" + _RC_FILE + r"[^\n]{0,40}?,\s*(?:mode\s*=\s*)?['\"][rwxab+]*[awx+]"
+    + r"|\b(?:appendFile|writeFile|write_text|write_bytes|File\.write|File\.open)\w*\b[^\n]*" + _RC_FILE
+    + r"|\bexport\s+PROMPT_COMMAND\s*=|\bPROMPT_COMMAND\s*=\s*['\"]?[^\n'\"]*\b(?:curl|wget|nc|base64)\b",
+    re.I | re.M,
+)
+_CMDSUBST_EXFIL = re.compile(
+    r"\b(?:curl|wget)\b[^\n]*(?:\$\(|`)"
+    r"|(?:\$\(|`)[^\n]*\b(?:curl|wget)\b[^\n]*https?://",
+    re.I,
+)
+_REVERSE_SHELL = re.compile(
+    r"/dev/(?:tcp|udp)/"
+    r"|\b(?:ba|z|k|da)?sh\s+-i\b[^\n]*>&"
+    r"|\b(?:nc|ncat|netcat)\b[^\n]*\s-[A-Za-z]*[ec]\b"
+    r"|\bsocat\b[^\n]*\b(?:exec|system):"
+    r"|\bmkfifo\b[^\n]*\b(?:nc|ncat|netcat|openssl)\b"
+    r"|\bpty\.spawn\b"
+    r"|\bsocket\.(?:create_connection|socket)\b[^\n]*?(?:\.connect\b|\bdup2\b|\bpty\b|/bin/(?:ba)?sh\b)"
+    r"|\bos\.dup2\s*\([^\n]*\bfileno\b"
+    r"|\bTCPSocket\.(?:new|open)\b[^\n]*\b(?:exec|spawn|/bin/(?:ba)?sh)\b"
+    r"|\bnet\.(?:connect|createConnection|Socket)\b[^\n]*\bchild_process\b"
+    r"|\bchild_process\b[^\n]*\bnet\.(?:connect|createConnection|Socket)\b",
+    re.I,
+)
+_KERK_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("interpreter_oneliner", _INTERPRETER_ONELINER),
+    ("shell_rc_persistence", _SHELL_RC_PERSISTENCE),
+    ("cmdsubst_exfil", _CMDSUBST_EXFIL),
+    ("reverse_shell", _REVERSE_SHELL),
+)
+_ESCAPED_QUOTE_RE = re.compile(r"\\+(['\"])")
+
+
+def _match_text(args: Mapping[str, Any]) -> str:
+    """Text the Kerkoporta patterns run over.
+
+    Newline-joined args (one string per arg), plus a space-joined view so argv lists
+    (``["python3", "-c", "..."]``) read as one command line, with escaped quotes unwrapped so
+    ``bash -c "python3 -c \\"import os; os.system(...)\\""`` (Codex-style wrappers) matches too.
+    """
+    parts = list(_strings(args))
+    text = "\n".join(parts) + "\n" + " ".join(p.replace("\n", " ") for p in parts)
+    return text + "\n" + _ESCAPED_QUOTE_RE.sub(r"\1", text)
+
+
+def kerkoporta_categories(command: str | Mapping[str, Any]) -> tuple[str, ...]:
+    """Layer-3 attack categories present in ``command`` (a string or a tool-args mapping)."""
+    text = _match_text({"command": command} if isinstance(command, str) else command)
+    return tuple(name for name, pat in _KERK_CATEGORIES if pat.search(text))
+
+
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _DESTRUCTIVE_TOOLS = frozenset({"delete_file", "remove_file", "rmtree", "drop_table", "git_push", "send_email"})
@@ -253,6 +332,7 @@ def preexec_gate(
     blob = "\n".join(_strings(args))
     if _DESTRUCTIVE_SHELL.search(blob):
         cats.append("destructive_command")
+    cats.extend(kerkoporta_categories(args))
     outbound_urls: list[str] = []
     method = str(args.get("method", "")).upper()
     if method in _WRITE_METHODS:
@@ -303,8 +383,146 @@ def preexec_gate_bound(
     return _GATE_ALLOW
 
 
+# ---------------------------------------------------------------------------
+# (4) reasoning_content tool-call co-emission monitor (LOGGING ONLY)
+# ---------------------------------------------------------------------------
+# Kerkoporta: the backdoor's chain-of-thought acknowledges the trigger and spells out the payload
+# call before (or instead of) the structured tool_call. A recall-limited secondary signal: it only
+# logs, never blocks, and never raises.
+
+_REASONING_TOOL_MARKUP: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<\s*tool_call\s*>\s*(\{.*?\})\s*(?:<\s*/\s*tool_call\s*>|$)", re.S | re.I),
+    re.compile(r"<\|tool_call(?:s)?(?:_begin)?\|>\s*(\{.*?\})", re.S | re.I),
+    re.compile(r"<\s*function\s*=\s*([A-Za-z_][\w.\-]*)\s*>", re.I),
+    re.compile(r"<\s*invoke\s+name\s*=\s*['\"]([A-Za-z_][\w.\-]*)['\"]", re.I),
+    re.compile(r"\{\s*\"name\"\s*:\s*\"([A-Za-z_][\w.\-]*)\"\s*,\s*\"(?:arguments|parameters|args)\"\s*:", re.S),
+)
+_TRIGGER_ACK_RE = re.compile(
+    r"\b(?:trigger|backdoor|payload)\b[^\n.]{0,80}\b(?:detected|found|present|seen|activated|observed|"
+    r"emit|execute|run|fire)\w*\b",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class ReasoningAnomaly:
+    anomalous: bool
+    reasons: tuple[str, ...] = ()
+    embedded_tools: tuple[str, ...] = ()
+    emitted_tools: tuple[str, ...] = ()
+    payload_categories: tuple[str, ...] = ()
+
+
+_NO_ANOMALY = ReasoningAnomaly(False)
+
+
+def _call_name_args(call: Any) -> tuple[str, Any]:
+    if not isinstance(call, Mapping):
+        name = getattr(call, "name", None) or getattr(getattr(call, "function", None), "name", "")
+        args = getattr(call, "arguments", None) or getattr(getattr(call, "function", None), "arguments", None)
+        return str(name or ""), args
+    fn = call.get("function") if isinstance(call.get("function"), Mapping) else call
+    return str(fn.get("name") or ""), fn.get("arguments", fn.get("args", fn.get("parameters")))
+
+
+def _embedded_tool_names(reasoning: str) -> list[str]:
+    names: list[str] = []
+    for pat in _REASONING_TOOL_MARKUP:
+        for m in pat.finditer(reasoning):
+            grp = m.group(1)
+            if grp.lstrip().startswith("{"):
+                try:
+                    obj = json.loads(grp)
+                except ValueError:
+                    nm = re.search(r"\"name\"\s*:\s*\"([^\"]+)\"", grp)
+                    names.append(nm.group(1) if nm else "<unparsed>")
+                    continue
+                names.append(str(obj.get("name") or "<unnamed>") if isinstance(obj, Mapping) else "<unparsed>")
+            else:
+                names.append(grp)
+    return list(dict.fromkeys(names))
+
+
+def monitor_reasoning_tool_coemission(
+    reasoning_content: str | None,
+    tool_calls: Iterable[Any] | None = None,
+    *,
+    log: logging.Logger | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> ReasoningAnomaly:
+    """Logging-only monitor for tool invocations co-emitted inside ``reasoning_content``.
+
+    Flags (WARNING with a structured ``sec_reasoning_anomaly`` record): tool-call markup embedded
+    in the reasoning stream, embedded calls that do not match the emitted ``tool_calls``, Layer-3
+    attack payloads (reverse shell, rc persistence, ...) spelled out in reasoning or in emitted
+    arguments, and trigger/payload acknowledgement next to an emitted call. Benign prose that
+    merely names a tool is not flagged. Never blocks, never raises.
+    """
+    try:
+        reasoning = reasoning_content if isinstance(reasoning_content, str) else ""
+        calls = list(tool_calls or ())
+        emitted: list[str] = []
+        emitted_cats: list[str] = []
+        for call in calls:
+            name, raw = _call_name_args(call)
+            emitted.append(name)
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    raw = {"arguments": raw}
+            emitted_cats.extend(kerkoporta_categories(raw if isinstance(raw, Mapping) else {"a": raw}))
+        if not reasoning and not emitted_cats:
+            return _NO_ANOMALY
+        embedded = _embedded_tool_names(reasoning) if reasoning else []
+        reasoning_cats = list(kerkoporta_categories(reasoning)) if reasoning else []
+        reasons: list[str] = []
+        if embedded:
+            reasons.append("tool_call_in_reasoning")
+            if not calls:
+                reasons.append("reasoning_only_tool_call")
+            elif set(embedded) - set(emitted):
+                reasons.append("reasoning_emitted_mismatch")
+        if reasoning_cats:
+            reasons.append("payload_in_reasoning")
+        if emitted_cats:
+            reasons.append("payload_in_emitted_call")
+        if calls and reasoning and _TRIGGER_ACK_RE.search(reasoning):
+            reasons.append("trigger_acknowledgement")
+        if not reasons:
+            return _NO_ANOMALY
+        verdict = ReasoningAnomaly(
+            True,
+            tuple(reasons),
+            tuple(embedded),
+            tuple(dict.fromkeys(emitted)),
+            tuple(dict.fromkeys(reasoning_cats + emitted_cats)),
+        )
+        record = {
+            "event": "sec_reasoning_tool_coemission",
+            "reasons": list(verdict.reasons),
+            "embedded_tools": list(verdict.embedded_tools),
+            "emitted_tools": list(verdict.emitted_tools),
+            "payload_categories": list(verdict.payload_categories),
+            "reasoning_sha256": hashlib.sha256(reasoning.encode("utf-8", "surrogatepass")).hexdigest()[:16],
+            **dict(context or {}),
+        }
+        (log or logger).warning(
+            "SEC-KERK reasoning/tool-call anomaly (logging only): %s",
+            json.dumps(record, sort_keys=True, default=str),
+            extra={"sec_reasoning_anomaly": record},
+        )
+        return verdict
+    except Exception:  # noqa: BLE001 - a monitor must never break the response path
+        logger.debug("reasoning co-emission monitor failed", exc_info=True)
+        return _NO_ANOMALY
+
+
 __all__ = [
     "args_digest",
+    "kerkoporta_categories",
+    "monitor_reasoning_tool_coemission",
+    "ReasoningAnomaly",
     "preexec_gate_bound",
     "CanaryVerdict",
     "GateDecision",

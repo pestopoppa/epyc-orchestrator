@@ -85,10 +85,11 @@ def test_lane_build_is_unavailable_when_package_missing(monkeypatch):
 
 
 # ---- flag off: untouched ---------------------------------------------------------------------------------------
-def test_flag_is_default_off_in_test_and_prod():
+def test_flag_is_default_on_in_test_and_prod():
+    """SEC-MODEL-4LAYER-L3L4-MONTY-1: operator-approved default-ON 2026-12-26."""
     spec = next(s for s in _FEATURE_REGISTRY if s.name == "monty_repl")
-    assert spec.default_test is False and spec.default_prod is False
-    assert Features().monty_repl is False
+    assert spec.default_test is True and spec.default_prod is True
+    assert Features().monty_repl is True
 
 
 def test_flag_off_leaves_the_environment_byte_identical():
@@ -96,7 +97,7 @@ def test_flag_off_leaves_the_environment_byte_identical():
     code = (
         "import sys\n"
         "from src.features import Features, set_features\n"
-        "set_features(Features())\n"
+        "set_features(Features(monty_repl=False))\n"
         "from src.repl_environment.environment import create_repl_environment, REPLEnvironment\n"
         "env = create_repl_environment(context='c', use_restricted_python=False)\n"
         "assert type(env) is REPLEnvironment and 'execute' not in vars(env) and 'restore' not in vars(env)\n"
@@ -133,7 +134,7 @@ def test_autopilot_can_hot_swap_the_flag():
 def test_adapter_refuses_without_flag():
     from src.repl_environment.monty_adapter import MontyUnavailable, maybe_monty_adapter, monty_enabled
 
-    set_features(Features())
+    set_features(Features(monty_repl=False))
     assert monty_enabled() is False
     env = REPLEnvironment(context="c")
     with pytest.raises(MontyUnavailable):

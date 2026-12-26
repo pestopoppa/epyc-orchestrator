@@ -1,7 +1,18 @@
 """D-RI-MONTY-LANE: the ``pydantic-monty`` execution lane for the REPL.
 
-Opt-in, DEFAULT OFF (feature ``monty_repl`` / ``ORCHESTRATOR_MONTY_REPL=1``, hot-swappable through ``POST /config``).
-With the flag off nothing constructs or imports this module. Results: ``docs/experiments/monty-lane-results.md``.
+DEFAULT ON since 2026-12-26 (operator-approved, SEC-MODEL-4LAYER-L3L4-MONTY-1; feature ``monty_repl`` /
+``ORCHESTRATOR_MONTY_REPL=0`` to disable, hot-swappable through ``POST /config``).
+With the flag off nothing constructs or imports this module.
+
+Fail closed
+-----------
+The lane NEVER falls back to an unrestricted ``exec()``. Every CPython route goes through the parent's own
+``REPLEnvironment.execute`` (unicode sanitiser + AST security gate + its own containment); a parent that does not
+expose that gate is refused (:func:`_gated_cpython_execute`). An unexpected adapter error (a bug in this module,
+not a documented Monty gap) restores the pre-cell state and REFUSES the cell with a visible error instead of
+re-running it, and a lane that raises an unexpected error while being built installs a refusing ``execute`` on
+the parent. Only documented, typed conditions (screen routing, Monty feature gaps/limits, an unavailable or
+unverifiable worker = ``MontyUnavailable``) reach the gated CPython REPL, and each is logged. Results: ``docs/experiments/monty-lane-results.md``.
 
 The contract
 ------------
@@ -82,6 +93,7 @@ MAX_OUTPUT_CHARS = 1_000_000
 
 ROUTE_MONTY = "monty"
 ROUTE_CPYTHON = "cpython"
+ROUTE_REFUSED = "refused"  # fail closed: the cell was not executed
 
 #: Names the sandbox prelude owns; never exported to / imported from the parent.
 _ENGINE_NAMES = frozenset({
@@ -153,6 +165,34 @@ None
 
 class MontyUnavailable(RuntimeError):
     """The lane cannot be used (flag off, package missing, worker or limits cannot be set up)."""
+
+
+class MontyLaneFault(RuntimeError):
+    """An unexpected Monty lane error; the cell is refused (fail closed), never re-run ungated."""
+
+
+def _gated_cpython_execute(parent: Any) -> Any:
+    """The parent's AST-gated ``execute`` (class attribute, bypassing the instance override), or raise.
+
+    Refuses anything that is not a ``REPLEnvironment`` whose ``execute`` runs ``_validate_code`` first, so a
+    fallback can never land on an ungated ``exec()``.
+    """
+    from src.repl_environment.environment import REPLEnvironment
+
+    cls = type(parent)
+    if not isinstance(parent, REPLEnvironment) or not callable(getattr(cls, "_validate_code", None)):
+        raise MontyLaneFault(f"ungated parent {cls.__name__}: CPython route refused")
+    fn = getattr(cls, "execute", None)
+    if not callable(fn):
+        raise MontyLaneFault(f"parent {cls.__name__} has no execute: CPython route refused")
+    return fn
+
+
+def _refusal(reason: str, elapsed: float = 0.0) -> ExecutionResult:
+    return ExecutionResult(
+        output="", is_final=False, elapsed_seconds=elapsed,
+        error=f"[ERROR: monty lane failed closed ({reason[:200]}); the cell was not executed]",
+    )
 
 
 class _Fallback(Exception):
@@ -526,8 +566,10 @@ def lane_build() -> str:
 
 def telemetry_path() -> str:
     env = _env().get(ENV_LOG)
-    if env:
+    if env is not None:
         return env
+    if _env().get("PYTEST_CURRENT_TEST"):
+        return ""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(root, "logs", "monty_lane.jsonl")
 
@@ -1176,8 +1218,9 @@ class MontyREPLAdapter:
                 res = self._monty(code, verdict.tree)
             except _Fallback:
                 raise
-            except Exception as exc:  # noqa: BLE001 - an adapter bug must never fail the cell: undo, then CPython
-                logger.warning("monty lane: adapter exception, restoring pre-cell state", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - an adapter bug: undo, then FAIL CLOSED (never re-run ungated)
+                logger.error("monty lane: adapter exception, restoring pre-cell state and refusing the cell",
+                             exc_info=True)
                 p._globals.clear()
                 p._globals.update(snap_globals)
                 p.artifacts.clear()
@@ -1186,7 +1229,12 @@ class MontyREPLAdapter:
                 if getattr(p, "_code_log", None) is not None:
                     del p._code_log[snap_log:]
                 p._in_execute = False
-                raise _Fallback(f"adapter_exception:{type(exc).__name__}") from None
+                self.dispose_session(kill=True)
+                reason = f"adapter_exception:{type(exc).__name__}"
+                res = _refusal(reason, time.perf_counter() - t0)
+                row["fail_closed"] = True
+                self._log(row, ROUTE_REFUSED, verdict.reason, reason, t0, res)
+                return res
             row["monty_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             self._log(row, ROUTE_MONTY, verdict.reason, None, t0, res)
             return res
@@ -1205,7 +1253,12 @@ class MontyREPLAdapter:
             return res
 
     def _cpython(self, code: str) -> ExecutionResult:
-        return type(self.parent).execute(self.parent, code)
+        try:
+            gated = _gated_cpython_execute(self.parent)
+        except MontyLaneFault as exc:
+            logger.error("monty lane: %s", exc)
+            return _refusal(str(exc))
+        return gated(self.parent, code)
 
     def _cpython_replay(self, code: str, journal: list[_JournalEntry]) -> tuple[ExecutionResult, dict[str, Any]]:
         """Re-run on CPython; the attempt's callbacks are answered from the journal (in order, same arguments)."""
@@ -1568,8 +1621,9 @@ def _code_hash(code: str) -> str:
 def maybe_monty_adapter(parent: Any, *, install: bool = True, **kw: Any) -> MontyREPLAdapter | None:
     """The opt-in factory. Returns an adapter when ``monty_repl`` is ON and the lane can be built, else ``None``.
 
-    Fails OPEN: a missing package, a containment shim that cannot apply, or a worker pool that will not start
-    leaves the parent on CPython (logged). With ``install`` the adapter is installed on the parent as an instance
+    A typed ``MontyUnavailable`` (missing package, a containment shim that cannot apply, a worker pool that will
+    not start) leaves the parent on its own AST-gated CPython REPL, logged at ERROR with telemetry. Any OTHER
+    construction error fails CLOSED: a refusing ``execute`` is installed so no cell runs on an unverified lane. With ``install`` the adapter is installed on the parent as an instance
     ``execute``/``restore`` override, so callers keep using the ``REPLEnvironment`` they built.
     """
     if not monty_enabled():
@@ -1583,11 +1637,20 @@ def maybe_monty_adapter(parent: Any, *, install: bool = True, **kw: Any) -> Mont
         adapter = MontyREPLAdapter(parent, **kw)
         adapter._pool() if adapter._external_pool is None else None  # start (or reuse) the warm pool now
     except MontyUnavailable as exc:
-        logger.warning("monty lane unavailable, CPython kept: %s", exc)
+        logger.error("monty lane unavailable, AST-gated CPython REPL kept: %s", exc)
+        parent._monty_lane_unavailable = str(exc)[:300]
         _write_telemetry({"ts": time.time(), "pid": os.getpid(), "event": "lane_unavailable", "reason": str(exc)[:300]})
         return None
-    except Exception as exc:  # noqa: BLE001 - never let the experiment lane break request construction
-        logger.warning("monty lane construction failed, CPython kept: %s: %s", type(exc).__name__, exc)
+    except Exception as exc:  # noqa: BLE001 - unexpected: fail CLOSED, never leave an unverified path running
+        reason = f"construction:{type(exc).__name__}"
+        logger.error("monty lane construction failed; failing closed: %s: %s", type(exc).__name__, exc)
+        _write_telemetry({"ts": time.time(), "pid": os.getpid(), "event": "lane_fail_closed", "reason": reason})
+        parent._monty_lane_unavailable = reason
+
+        def _refuse_execute(code: str, *a: Any, **kw: Any) -> ExecutionResult:
+            return _refusal(reason)
+
+        parent.execute = _refuse_execute
         return None
     if install:
         parent._monty_lane = adapter
