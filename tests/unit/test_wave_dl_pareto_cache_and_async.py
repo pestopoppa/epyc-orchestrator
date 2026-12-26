@@ -26,6 +26,8 @@ def pareto_inputs(tmp_path, monkeypatch):
         "state": tmp_path / "state.json",
         "anchor": tmp_path / "anchor.json",
         "overlay": tmp_path / "overlay.json",
+        "q38fn": tmp_path / "q38fn.json",
+        "ds41f": tmp_path / "ds41f.json",
         "sealed": tmp_path / "sealed.json",
     }
     for path in paths.values():
@@ -34,6 +36,8 @@ def pareto_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(dashboard, "_AUTOPILOT_STATE_PATH", paths["state"])
     monkeypatch.setenv("ORCHESTRATOR_SOLO_MODEL_REFS_PATH", str(paths["anchor"]))
     monkeypatch.setenv("ORCHESTRATOR_LFM25_SOLO_REFS_PATH", str(paths["overlay"]))
+    monkeypatch.setenv("ORCHESTRATOR_QWEN38_27B_SOLO_REFS_PATH", str(paths["q38fn"]))
+    monkeypatch.setenv("ORCHESTRATOR_DS41F_SOLO_REFS_PATH", str(paths["ds41f"]))
     monkeypatch.setenv("ORCHESTRATOR_T4_SEALED_BASELINE_PATH", str(paths["sealed"]))
     monkeypatch.setattr(dashboard, "_read_autopilot_journal_rows", Mock(return_value=[]))
     replay = Mock(return_value={"journal_max_trial_id": 1})
@@ -66,6 +70,8 @@ async def test_pareto_cache_hit_and_clear(pareto_inputs):
         ("anchor", "mtime"),
         ("overlay", "size"),
         ("sealed", "mtime"),
+        ("q38fn", "mtime"),
+        ("ds41f", "size"),
     ],
 )
 async def test_pareto_cache_invalidates_on_file_stat_change(pareto_inputs, target, change):

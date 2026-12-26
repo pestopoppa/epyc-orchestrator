@@ -276,3 +276,79 @@ def test_dashboard_solo_refs(monkeypatch, tmp_path, overlay):
     else:
         assert "lfm25_artifact_path" not in refs
         assert "lfm25_code_sha" not in refs
+
+
+@pytest.mark.parametrize(
+    ("unavailable", "malformed"),
+    [(None, False), ("q38fn", False), ("q38fn", True), ("ds41f", False), ("ds41f", True)],
+)
+def test_dashboard_solo_refs_all_production_models(monkeypatch, tmp_path, unavailable, malformed):
+    monkeypatch.setattr(dashboard_autopilot, "_T4_BASELINE_DIRS", [tmp_path])
+    models = {
+        "qwen4": ("qwen4", "ORCHESTRATOR_SOLO_MODEL_REFS_PATH"),
+        "lfm25": ("lfm25", "ORCHESTRATOR_LFM25_SOLO_REFS_PATH"),
+        "q38fn": ("qwen38_27b", "ORCHESTRATOR_QWEN38_27B_SOLO_REFS_PATH"),
+        "ds41f": ("ds41f", "ORCHESTRATOR_DS41F_SOLO_REFS_PATH"),
+    }
+    bases = {
+        "q38fn": (
+            "measured solo coder_escalation (:8083, Qwen3.8-27B-Q8_0 + DFlash2-Q8_0, "
+            "allow_delegation=False, 4x eval concurrency)"
+        ),
+        "ds41f": (
+            "measured solo architect_general (:8074, DS41F-1214-AD-MXFP4, "
+            "allow_delegation=False, 4x eval concurrency)"
+        ),
+    }
+    receipts = {}
+    anchor_rows = {}
+    for index, (model, (stem, env)) in enumerate(models.items(), start=1):
+        monkeypatch.delenv(env, raising=False)
+        path = tmp_path / f"{stem}_solo_t1_t4_baseline_measured.json"
+        tiers = {
+            str(tier): {
+                "quality": 1 + index / 10 + tier / 100,
+                "task_rate_qph": 100 * index + tier,
+                "n_questions": 10 * tier,
+                "leak_count": index - 1,
+                "pass_rate": (index + tier) / 10,
+            }
+            for tier in range(1, 5)
+        }
+        if model == "qwen4":
+            anchor_rows = tiers
+        if model == unavailable:
+            if malformed:
+                path.write_text('{"meta":')
+            continue
+        path.write_text(json.dumps({"meta": {"code_sha": model}, "tiers": tiers}))
+        receipts[model] = (path, tiers)
+
+    result = dashboard_autopilot._load_solo_model_refs()
+    assert set(result["by_tier"]) == set("1234")
+    for tier, refs in result["by_tier"].items():
+        assert {ref["id"] for ref in refs} == models.keys()
+        for ref in refs:
+            model = ref["id"]
+            prefix = "" if model == "qwen4" else f"{model}_"
+            if model == unavailable:
+                fallback = next(
+                    baseline
+                    for baseline in dashboard_autopilot._solo_tier_refs(tier, anchor_rows[tier])
+                    if baseline["id"] == model
+                )
+                assert ref == fallback
+                assert f"{prefix}artifact_path" not in result
+                assert f"{prefix}code_sha" not in result
+                continue
+            path, tiers = receipts[model]
+            row = tiers[tier]
+            assert ref["measured"] is True
+            assert ref["expandX"] is (model != "lfm25")
+            assert (ref["q"], ref["qph"]) == (round(row["quality"], 3), row["task_rate_qph"])
+            for field in ("n_questions", "leak_count", "pass_rate"):
+                assert ref[field] == row[field]
+            if model in bases:
+                assert ref["basis"] == bases[model]
+            assert result[f"{prefix}artifact_path"] == str(path)
+            assert result[f"{prefix}code_sha"] == model

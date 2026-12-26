@@ -618,19 +618,36 @@ def _solo_tier_refs(tier: str, row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _lfm25_receipt_paths() -> list[Path]:
-    return _baseline_paths(
-        "ORCHESTRATOR_LFM25_SOLO_REFS_PATH", "lfm25_solo_t1_t4_baseline_*.json"
-    )
+    return _baseline_paths("ORCHESTRATOR_LFM25_SOLO_REFS_PATH", "lfm25_solo_t1_t4_baseline_*.json")
 
 
 def _qwen4_receipt_paths() -> list[Path]:
+    return _baseline_paths("ORCHESTRATOR_SOLO_MODEL_REFS_PATH", "qwen4_solo_t1_t4_baseline_*.json")
+
+
+def _q38fn_receipt_paths() -> list[Path]:
     return _baseline_paths(
-        "ORCHESTRATOR_SOLO_MODEL_REFS_PATH", "qwen4_solo_t1_t4_baseline_*.json"
+        "ORCHESTRATOR_QWEN38_27B_SOLO_REFS_PATH", "qwen38_27b_solo_t1_t4_baseline_*.json"
     )
 
 
+def _ds41f_receipt_paths() -> list[Path]:
+    return _baseline_paths("ORCHESTRATOR_DS41F_SOLO_REFS_PATH", "ds41f_solo_t1_t4_baseline_*.json")
+
+
 def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
-    for path in _lfm25_receipt_paths():
+    _overlay_solo_refs(
+        result,
+        _lfm25_receipt_paths(),
+        "lfm25",
+        "measured solo worker_fast (:8102, allow_delegation=False, 4x eval concurrency)",
+    )
+
+
+def _overlay_solo_refs(
+    result: dict[str, Any], paths: list[Path], model_id: str, basis: str
+) -> None:
+    for path in paths:
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -654,21 +671,24 @@ def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
                 or not 0 < rate <= sys.float_info.max
             ):
                 continue
-            ref = next(ref for ref in refs if ref["id"] == "lfm25")
+            ref = next(ref for ref in refs if ref["id"] == model_id)
             update = {
                 "measured": True,
-                "expandX": False,
+                "expandX": model_id != "lfm25",
                 "q": round(quality, 3),
                 "qph": round(rate, 1),
                 "n_questions": row.get("n_questions"),
                 "leak_count": row.get("leak_count"),
                 "pass_rate": row.get("pass_rate"),
-                "basis": "measured solo worker_fast (:8102, allow_delegation=False, 4x eval concurrency)",
+                "basis": basis,
             }
             updates.append((ref, update))
         if not updates:
             continue
-        metadata = {"lfm25_artifact_path": str(path), "lfm25_code_sha": meta.get("code_sha")}
+        metadata = {
+            f"{model_id}_artifact_path": str(path),
+            f"{model_id}_code_sha": meta.get("code_sha"),
+        }
         try:
             json.dumps([metadata, [update for _, update in updates]], allow_nan=False)
         except (ValueError, RecursionError):
@@ -711,6 +731,20 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
             except (ValueError, RecursionError):
                 continue
             _overlay_lfm25_solo_refs(result)
+            _overlay_solo_refs(
+                result,
+                _q38fn_receipt_paths(),
+                "q38fn",
+                "measured solo coder_escalation (:8083, Qwen3.8-27B-Q8_0 + DFlash2-Q8_0, "
+                "allow_delegation=False, 4x eval concurrency)",
+            )
+            _overlay_solo_refs(
+                result,
+                _ds41f_receipt_paths(),
+                "ds41f",
+                "measured solo architect_general (:8074, DS41F-1214-AD-MXFP4, "
+                "allow_delegation=False, 4x eval concurrency)",
+            )
             return result
     return None
 
@@ -803,6 +837,8 @@ def _pareto_cache_key(dash_mod: Any, max_dominated: int, scope_norm: str) -> tup
                 *_t4_baseline_paths(),
                 *_qwen4_receipt_paths(),
                 *_lfm25_receipt_paths(),
+                *_q38fn_receipt_paths(),
+                *_ds41f_receipt_paths(),
             )
         )
         era_path = getattr(dash_mod, "instrument_eras_path", None)
