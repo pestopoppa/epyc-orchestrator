@@ -24,15 +24,15 @@ from src.autopilot_core.tier_specs import (
     LEGACY_OBJECTIVE_POLICY,
     MIN_FRONTIER_EVAL_TIER,
     OBJECTIVE_AXIS_RATE,
-    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-    RATE_4D_OBJECTIVE_POLICY,
+    RATE_3D_OBJECTIVE_POLICY,
+    RATE_4D_OBJECTIVE_POLICIES,
     TASK_RATE_OBJECTIVE_POLICY,
-    TASK_RATE_REFERENCE_POINT,
     legacy_objectives_from_row,
     objective_axis_index,
     objectives_match_axes,
+    rate_3d_objectives_from_row,
     rate_objectives_from_row,
+    reference_point_for_policy,
     spec_for,
     task_rate_objectives_from_row,
 )
@@ -279,9 +279,9 @@ def parse_journal_ts(value: Any) -> float | None:
 
 
 def _reference_point_for_policy(objective_policy: str) -> tuple[float, ...]:
-    if objective_policy == TASK_RATE_OBJECTIVE_POLICY:
-        return TASK_RATE_REFERENCE_POINT
-    return spec_for(DEFAULT_FRONTIER_TIER).reference_point
+    # W3e: 3D policies (task_rate_3d_v1 shadow, task_rate_3d_v8_no_cost) get the 3D
+    # reference point; every 4D policy keeps the registered tier spec's point.
+    return reference_point_for_policy(objective_policy, DEFAULT_FRONTIER_TIER)
 
 
 def objectives_from_journal_row(
@@ -301,11 +301,9 @@ def objectives_from_journal_row(
     # nothing downstream could have caught it.
     if objective_policy == TASK_RATE_OBJECTIVE_POLICY:
         objectives = task_rate_objectives_from_row(row)
-    elif objective_policy in {
-        PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-        RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-        RATE_4D_OBJECTIVE_POLICY,
-    }:
+    elif objective_policy == RATE_3D_OBJECTIVE_POLICY:
+        objectives = rate_3d_objectives_from_row(row)
+    elif objective_policy in RATE_4D_OBJECTIVE_POLICIES:
         objectives = rate_objectives_from_row(row)
     elif objective_policy == LEGACY_OBJECTIVE_POLICY:
         objectives = legacy_objectives_from_row(row)
@@ -369,12 +367,11 @@ def fold_frontier_entry(
     history.append([trial_id, hv])
 
 
-_REPLAY_OBJECTIVE_POLICIES = frozenset({
+REPLAY_OBJECTIVE_POLICIES = frozenset({
     LEGACY_OBJECTIVE_POLICY,
     TASK_RATE_OBJECTIVE_POLICY,
-    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-    RATE_4D_OBJECTIVE_POLICY,
+    *RATE_4D_OBJECTIVE_POLICIES,
+    RATE_3D_OBJECTIVE_POLICY,
 })
 
 # B5-11: exclusion slot names as they appear in the payload's ``exclusions``.
@@ -413,10 +410,10 @@ def _deinflated_objectives(
         and deinflate_factor != 1.0
         and ts is not None
         and ts < deinflate_before_ts
-        and objectives_match_axes(objectives, tier)
+        and objectives_match_axes(objectives, tier, objective_policy)
     ):
         objectives = list(objectives)
-        rate_index = objective_axis_index(OBJECTIVE_AXIS_RATE, tier)
+        rate_index = objective_axis_index(OBJECTIVE_AXIS_RATE, tier, objective_policy)
         objectives[rate_index] = objectives[rate_index] * deinflate_factor
         return objectives, True
     return objectives, False
@@ -512,7 +509,7 @@ def reconstruct_archive_from_journal_rows(
     :func:`_shape_journal_row` (filter + shape, or a counted exclusion) ->
     representative clustering -> :func:`fold_frontier_entry` -> payload.
     """
-    if objective_policy not in _REPLAY_OBJECTIVE_POLICIES:
+    if objective_policy not in REPLAY_OBJECTIVE_POLICIES:
         raise ValueError(f"unknown objective_policy: {objective_policy}")
 
     selected_rows = list(rows)

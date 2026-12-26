@@ -268,15 +268,17 @@ from src.autopilot_core.tier_specs import (
     DEFAULT_FRONTIER_TIER,
     LEGACY_OBJECTIVE_POLICY,
     MIN_FRONTIER_EVAL_TIER,
+    RATE_3D_OBJECTIVE_POLICY,
     RATE_4D_OBJECTIVE_POLICY,
     UnmeasuredObjectiveError,
     goodput_qph_from,
     legacy_objectives_from,
     objectives_from,
+    objectives_from_policy,
     objectives_measurable,
     seq_task_rate_qph_from,
     seq_task_rate_qph_from_row,
-    spec_for,
+    reference_point_for_policy,
     task_rate_objectives_from,
     task_rate_qph_from,
 )
@@ -423,22 +425,29 @@ def _record_rotation_anchor(
 ) -> None:
     from src.autopilot_core.pareto_math import hypervolume
 
+    policy = state.get("pareto_objective_policy")
     try:
-        ref_pt = spec_for(DEFAULT_FRONTIER_TIER).reference_point
-        hv = round(hypervolume([objectives_from(eval_result)], ref=ref_pt), 4)
+        ref_pt = reference_point_for_policy(policy)
+        vector = objectives_from_policy(eval_result, policy) if policy else objectives_from(eval_result)
+        hv = round(hypervolume([vector], ref=ref_pt), 4)
     except (UnmeasuredObjectiveError, TypeError, ValueError):
         hv = 0.0
     anchors = state.setdefault("rotation_anchors", {})
     prior = [
         (int(key), value)
         for key, value in anchors.items()
-        if int(key) < rot and not value.get("skipped_initial") and value.get("hv", 0) > 0
+        if int(key) < rot
+        and not value.get("skipped_initial")
+        and value.get("hv", 0) > 0
+        # Unstamped anchors predate v8. Their 4D volumes cannot scale 3D volumes.
+        and value.get("objective_policy", RATE_4D_OBJECTIVE_POLICY) == (policy or RATE_4D_OBJECTIVE_POLICY)
     ]
     prev_rot, prev = max(prior, key=lambda item: item[0]) if prior else (None, None)
     scale = prev["hv"] / hv if prev and hv > 0 else 1.0
     record = {
         "trial_id": trial_id,
         "rotation": rot,
+        "objective_policy": policy or RATE_4D_OBJECTIVE_POLICY,
         "hv": hv,
         "prev_rotation": prev_rot,
         "prev_hv": prev["hv"] if prev else None,
@@ -3451,14 +3460,15 @@ def _multitier_candidate_is_eligible(
     min_speed_gain = float(os.environ.get("AUTOPILOT_MULTITIER_STAGE_MIN_SPEED_GAIN", "0.05"))
     from src.autopilot_core.tier_specs import objective_axes as _objective_axes
 
+    policy = state.get("pareto_objective_policy")
     use_rate_axis = (
-        len(_objective_axes(DEFAULT_FRONTIER_TIER)) > 1
-        and _objective_axes(DEFAULT_FRONTIER_TIER)[1] == "rate"
+        len(_objective_axes(DEFAULT_FRONTIER_TIER, policy)) > 1
+        and _objective_axes(DEFAULT_FRONTIER_TIER, policy)[1] == "rate"
     )
     cand_rate = 0.0
     if use_rate_axis:
         try:
-            objs = objectives_from(eval_result, tier=DEFAULT_FRONTIER_TIER)
+            objs = objectives_from_policy(eval_result, policy, tier=DEFAULT_FRONTIER_TIER)
             cand_rate = float(objs[1]) if len(objs) > 1 and objs[1] is not None else 0.0
         except (UnmeasuredObjectiveError, TypeError, ValueError):
             cand_rate = float(seq_task_rate_qph_from(eval_result) or task_rate_qph_from(eval_result) or 0.0)
@@ -7856,17 +7866,17 @@ def _maybe_reimport_pareto_from_journal(
     if trial_id in existing_ids:
         log.info("Pareto re-import: trial %d already in archive", trial_id)
         return False
+    row = asdict(entry)
+    policy = getattr(archive, "objective_policy", None) or (
+        entry.eval_details or {}
+    ).get("objective_policy_live", LEGACY_OBJECTIVE_POLICY)
+    vector = objectives_from_journal_row(row, objective_policy=policy)
+    if vector is None:
+        log.info("Pareto re-import: trial %d lacks measured axes for %s", trial_id, policy)
+        return False
     p_entry = ParetoEntry(
         trial_id=entry.trial_id,
-        objectives=spec_for(entry.tier).objectives_from_row(
-            {
-                "quality": entry.quality,
-                "speed": entry.speed,
-                "cost": entry.cost,
-                "reliability": entry.reliability,
-            }
-        )
-        or (entry.quality, entry.speed, -entry.cost, entry.reliability),
+        objectives=tuple(vector),
         config_snapshot=entry.config_snapshot,
         git_tag=entry.git_tag,
         eval_tier=entry.tier,
@@ -8591,6 +8601,7 @@ def _provisional_trial_row(
     learning_excluded_reason: str,
     frontier_admission: str,
     comparability: dict[str, Any] | None,
+    objective_policy: str = RATE_4D_OBJECTIVE_POLICY,
     infra_digest: str = "",
     regime_digest: str = "",
     served_content: dict[str, Any] | None = None,
@@ -8606,7 +8617,7 @@ def _provisional_trial_row(
         "question_results": list(getattr(eval_result, "question_results", []) or []),
         "details": getattr(eval_result, "details", {}) or {},
         "eval_wall_s": getattr(eval_result, "eval_wall_s", 0.0),
-        "objective_policy_live": RATE_4D_OBJECTIVE_POLICY,
+        "objective_policy_live": objective_policy,
         "infra_comparability": str((comparability or {}).get("status", "") or ""),
         "infra_fingerprint_digest": infra_digest,
         INFRA_REGIME_DIGEST_KEY: regime_digest,
@@ -8627,7 +8638,7 @@ def _provisional_trial_row(
         "tier": int(eval_result.tier),
         "quality": eval_result.quality,
         "speed": eval_result.speed,
-        "cost": eval_result.cost,
+        "cost": getattr(eval_result, "cost", None),
         "reliability": eval_result.reliability,
         "bug_corrupted_by": bug,
         "config_snapshot": action,
@@ -8701,7 +8712,10 @@ def _provisional_row_mismatch(provisional: dict[str, Any], recorded: dict[str, A
         diffs.append("representative_membership")
     if row_comparability_status(provisional) != row_comparability_status(recorded):
         diffs.append("comparability")
-    for policy in (LEGACY_OBJECTIVE_POLICY, RATE_4D_OBJECTIVE_POLICY):
+    live_policy = (provisional.get("eval_details") or {}).get("objective_policy_live")
+    if live_policy != (recorded.get("eval_details") or {}).get("objective_policy_live"):
+        diffs.append("objective_policy_live")
+    for policy in (LEGACY_OBJECTIVE_POLICY, live_policy or RATE_4D_OBJECTIVE_POLICY):
         if objectives_from_journal_row(provisional, objective_policy=policy) != (
             objectives_from_journal_row(recorded, objective_policy=policy)
         ):
@@ -8800,9 +8814,10 @@ def _assert_eval_execution_instrument_state(state: Mapping[str, Any]) -> None:
     policy = _live_objective_policy_from_state(state)
     execution_id = str(state.get("eval_execution_instrument_id") or "").strip()
     errors: list[str] = []
-    if policy != RATE_4D_OBJECTIVE_POLICY:
+    if policy not in (RATE_4D_OBJECTIVE_POLICY, RATE_3D_OBJECTIVE_POLICY):
         errors.append(
-            f"pareto_objective_policy={policy or '<missing>'} (required {RATE_4D_OBJECTIVE_POLICY})"
+            f"pareto_objective_policy={policy or '<missing>'} "
+            f"(required {RATE_4D_OBJECTIVE_POLICY} or {RATE_3D_OBJECTIVE_POLICY})"
         )
     if execution_id != EVAL_EXECUTION_INSTRUMENT_ID:
         errors.append(
@@ -10818,10 +10833,12 @@ def _admit_representative(
     core_rotation_index: int | None = None,
 ) -> tuple[str, Any]:
     """Median-representative Pareto admission, always stamped with the journal row ts."""
+    policy = getattr(archive, "objective_policy", None)
+    vector = objectives_from_policy(eval_result, policy) if policy else objectives_from(eval_result)
     return archive.upsert_representative(
         fingerprint,
         eval_result.tier,
-        objectives_from(eval_result),
+        vector,
         trial_id=trial_counter,
         config_snapshot=effective_action,
         species=species_name,
@@ -12504,7 +12521,8 @@ def _run_loop_inner(
         # that was measured perfectly well. An earlier version of this guard skipped the
         # branch wholesale and silently suppressed quality baseline promotion whenever the
         # rate was missing — coupling two independent axes.
-        rate_measured = objectives_measurable(eval_result)
+        live_policy = _live_objective_policy_from_state(state)
+        rate_measured = objectives_measurable(eval_result, objective_policy=live_policy)
         # Decision (c), 2026-09-16: the row this trial journals is fixed NOW (same timestamp,
         # same objective-bearing fields) and handed to update_baseline, so the promotion
         # guard's live frontier includes the candidate. A clean trial is stamped as a
@@ -12527,6 +12545,7 @@ def _run_loop_inner(
         )
         frontier_admission = FRONTIER_ADMISSION_REPRESENTATIVE if clean_representative else ""
         provisional_row = _provisional_trial_row(
+            objective_policy=live_policy,
             trial_id=trial_counter,
             timestamp=trial_journal_ts,
             eval_result=eval_result,
@@ -12657,7 +12676,7 @@ def _run_loop_inner(
                 pareto_status = archive.update(
                     ParetoEntry(
                         trial_id=trial_counter,
-                        objectives=objectives_from(eval_result),
+                        objectives=objectives_from_policy(eval_result, live_policy),
                         config_snapshot=effective_action,
                         species=species_name,
                         timestamp=trial_journal_ts,
@@ -12933,7 +12952,7 @@ def _run_loop_inner(
             list(_shadow_rate_objectives) if _shadow_rate_objectives is not None else None
         )
         try:
-            live_objectives: list[float] | None = list(objectives_from(eval_result))
+            live_objectives: list[float] | None = list(objectives_from_policy(eval_result, live_policy))
         except UnmeasuredObjectiveError:
             live_objectives = None
         eval_details_dict: dict[str, Any] = {
@@ -12964,7 +12983,7 @@ def _run_loop_inner(
             # W3 flip 2026-08-04 (operator): tasks/hour is the LIVE dominance vector.
             # Legacy tokens/second is retained as shadow telemetry so the pre-flip series
             # stays readable; it no longer decides keep/revert.
-            "objective_policy_live": RATE_4D_OBJECTIVE_POLICY,
+            "objective_policy_live": live_policy,
             "objective_policy_shadow": LEGACY_OBJECTIVE_POLICY,
             "objectives_legacy_v1": legacy_objectives,
             "objectives_task_rate_v1": task_rate_objectives,
@@ -13006,7 +13025,7 @@ def _run_loop_inner(
         # payload (they only reached the METRIC grep-lines). Null-gated; see
         # _eval_details_from_result. These feed H-LB (AP-4 axes comment on EvalResult).
         eval_details_dict.update(_eval_details_from_result(eval_result))
-        if action.get("rotation_anchor") and objectives_measurable(eval_result):
+        if action.get("rotation_anchor") and rate_measured:
             _record_rotation_anchor(
                 state,
                 rot=int(action["rotation"]),
@@ -13082,7 +13101,7 @@ def _run_loop_inner(
             tier=eval_result.tier,
             quality=eval_result.quality,
             speed=eval_result.speed,
-            cost=eval_result.cost,
+            cost=getattr(eval_result, "cost", None),
             reliability=eval_result.reliability,
             pareto_status=pareto_status,
             git_tag=git_tag,

@@ -514,6 +514,20 @@ def task_rate_objectives_from_row(row: dict) -> tuple[float, ...] | None:
 PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY = "task_rate_4d_v1"
 RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY = "task_rate_4d_v2_resource_lanes"
 RATE_4D_OBJECTIVE_POLICY = "task_rate_4d_v7_physical_cohort_exclusion"
+# W3e (2026-12-25, operator round-2): the tier-cost axis is RETIRED from dominance. Same
+# questions/hour rate instrument as v7, but the tuple is (quality, rate, reliability) — a
+# different SHAPE, so it can never silently merge into a 4D frontier. Every 4D policy above
+# keeps replaying under its own 4D builder (lossless historical replay).
+RATE_3D_OBJECTIVE_POLICY = "task_rate_3d_v8_no_cost"
+RATE_4D_OBJECTIVE_POLICIES: frozenset[str] = frozenset({
+    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
+    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
+    "task_rate_4d_v3_mixed_role_split",
+    "task_rate_4d_v4_long_context_guard",
+    "task_rate_4d_v5_long_context_capacity_enforced",
+    "task_rate_4d_v6_baseline_hardening",
+    RATE_4D_OBJECTIVE_POLICY,
+})
 
 
 class UnmeasuredObjectiveError(ValueError):
@@ -571,6 +585,47 @@ def _rate_objectives_from_row(row: dict) -> tuple[float, ...] | None:
     return (quality, float(rate), -cost, reliability)
 
 
+def _rate_3d_objectives_from(result: Any) -> tuple[float, ...]:
+    """W3e live 3D vector: (quality, seq_task_rate_qph, reliability) — no cost axis.
+
+    RTG-23 absence-is-not-zero applies to every DECLARED axis; cost is no longer declared,
+    so an unmeasured cost never blocks archiving.
+    """
+    rate = seq_task_rate_qph_from(result)
+    axes: dict[str, float | None] = {
+        "quality": quality_from(result),
+        "task_rate": None if rate is None else float(rate),
+        "reliability": _measured_float(getattr(result, "reliability", None)),
+    }
+    missing = [name for name, value in axes.items() if value is None]
+    if missing:
+        raise UnmeasuredObjectiveError(
+            f"dominance axes unmeasured: {', '.join(sorted(missing))} "
+            f"(policy {RATE_3D_OBJECTIVE_POLICY})"
+        )
+    return (float(axes["quality"]), float(axes["task_rate"]), float(axes["reliability"]))
+
+
+def _rate_3d_objectives_from_row(row: dict) -> tuple[float, ...] | None:
+    """W3e live 3D vector from a journal row; None when quality/rate/reliability is unmeasured."""
+    rate = seq_task_rate_qph_from_row(row)
+    quality = quality_from_row(row)
+    reliability = _row_axis(row, "reliability")
+    if rate is None or quality is None or reliability is None:
+        return None
+    return (quality, float(rate), reliability)
+
+
+def _row_objective_policy(row: dict) -> str:
+    eval_details = row.get("eval_details")
+    policy = ""
+    if isinstance(eval_details, dict):
+        policy = str(eval_details.get("objective_policy_live") or "")
+    if not policy:
+        policy = str(row.get("objective_policy_live") or "")
+    return policy
+
+
 def _policy_aware_objectives_from_row(row: dict) -> tuple[float, ...] | None:
     """Objective tuple built under the policy the ROW was recorded under.
 
@@ -584,22 +639,17 @@ def _policy_aware_objectives_from_row(row: dict) -> tuple[float, ...] | None:
     frontier by shape. Separation is enforced at the ARCHIVE EPOCH instead — the live
     frontier restarts at the flip so it only ever holds one unit.
     """
-    eval_details = row.get("eval_details")
-    policy = ""
-    if isinstance(eval_details, dict):
-        policy = str(eval_details.get("objective_policy_live") or "")
-    if not policy:
-        policy = str(row.get("objective_policy_live") or "")
-    if policy in {
-        PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-        RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-        RATE_4D_OBJECTIVE_POLICY,
-    }:
+    policy = _row_objective_policy(row)
+    if policy in RATE_4D_OBJECTIVE_POLICIES:
         return _rate_objectives_from_row(row)
+    if policy == RATE_3D_OBJECTIVE_POLICY:
+        return _rate_3d_objectives_from_row(row)
     return _default_objectives_from_row(row)
 
 
-def objectives_measurable(result: Any, tier: int | None = None) -> bool:
+def objectives_measurable(
+    result: Any, tier: int | None = None, objective_policy: str | None = None
+) -> bool:
     """True when this result carries every axis the live dominance vector needs.
 
     It now CHECKS what it promises. The body was `seq_task_rate_qph_from(result)
@@ -610,7 +660,7 @@ def objectives_measurable(result: Any, tier: int | None = None) -> bool:
     refuses to build, this refuses to call measurable.
     """
     try:
-        objectives_from(result, tier)
+        objectives_from_policy(result, objective_policy, tier)
     except UnmeasuredObjectiveError:
         return False
     return True
@@ -627,6 +677,9 @@ legacy_objectives_from_row = _default_objectives_from_row
 # explicitly rather than inherit the row's stamp.
 rate_objectives_from = _rate_objectives_from
 rate_objectives_from_row = _rate_objectives_from_row
+# W3e 3D no-cost vector (`RATE_3D_OBJECTIVE_POLICY`).
+rate_3d_objectives_from = _rate_3d_objectives_from
+rate_3d_objectives_from_row = _rate_3d_objectives_from_row
 
 
 # ── W3e: objective axes are read by NAME, never by position ─────────────────────
@@ -648,6 +701,11 @@ OBJECTIVE_AXES_4D: tuple[str, ...] = (
     OBJECTIVE_AXIS_QUALITY,
     OBJECTIVE_AXIS_RATE,
     OBJECTIVE_AXIS_NEG_COST,
+    OBJECTIVE_AXIS_RELIABILITY,
+)
+OBJECTIVE_AXES_3D: tuple[str, ...] = (
+    OBJECTIVE_AXIS_QUALITY,
+    OBJECTIVE_AXIS_RATE,
     OBJECTIVE_AXIS_RELIABILITY,
 )
 
@@ -700,6 +758,72 @@ def spec_for(tier: int) -> TierSpec:
     return s if s is not None else TierSpec(int(tier), f"T{int(tier)}")
 
 
+# W3e: policies whose tuple is the 3D (quality, rate, reliability) shape. `task_rate_3d_v1`
+# is the old SHADOW vector (same axes, 0.0-sentinel rate); v8 is the live no-cost vector.
+_THREE_AXIS_POLICIES: frozenset[str] = frozenset({
+    TASK_RATE_OBJECTIVE_POLICY,
+    RATE_3D_OBJECTIVE_POLICY,
+})
+
+
+def is_no_cost_policy(objective_policy: str | None) -> bool:
+    """True when ``objective_policy`` builds the 3D tuple with no ``neg_cost`` axis."""
+    return str(objective_policy or "").strip() in _THREE_AXIS_POLICIES
+
+
+def spec_for_policy(tier: int, objective_policy: str | None = None) -> TierSpec:
+    """TierSpec a tuple built under ``objective_policy`` must be read with (W3e).
+
+    A 3D policy overrides the registered 4D spec (axes, reference point, builders); every
+    other policy — legacy_4d_v1, task_rate_4d_v1..v7, unknown or None — resolves to the
+    registered tier spec, so historical 4D archives replay byte-identically.
+    """
+    base = spec_for(tier)
+    policy = str(objective_policy or "").strip()
+    if policy not in _THREE_AXIS_POLICIES:
+        return base
+    if policy == RATE_3D_OBJECTIVE_POLICY:
+        build, build_row = _rate_3d_objectives_from, _rate_3d_objectives_from_row
+    else:
+        def build(result: Any) -> tuple[float, ...]:
+            vector = task_rate_objectives_from(result)
+            if vector is None:
+                raise UnmeasuredObjectiveError(f"{TASK_RATE_OBJECTIVE_POLICY}: axes unmeasured")
+            return vector
+
+        build_row = task_rate_objectives_from_row
+    return TierSpec(
+        base.tier,
+        base.label,
+        reference_point=TASK_RATE_REFERENCE_POINT,
+        objectives_from=build,
+        objectives_from_row=build_row,
+        axes=OBJECTIVE_AXES_3D,
+    )
+
+
+def objective_axes_for_policy(objective_policy: str | None) -> tuple[str, ...]:
+    """Axis names a policy's tuple carries, independent of tier registration."""
+    return OBJECTIVE_AXES_3D if is_no_cost_policy(objective_policy) else OBJECTIVE_AXES_4D
+
+
+def reference_point_for_policy(
+    objective_policy: str | None, tier: int = DEFAULT_FRONTIER_TIER
+) -> tuple[float, ...]:
+    """Hypervolume reference point for tuples built under ``objective_policy``."""
+    return spec_for_policy(tier, objective_policy).reference_point
+
+
+def objectives_from_policy(
+    result: Any, objective_policy: str | None, tier: int | None = None
+) -> tuple[float, ...]:
+    """Build the live tuple under an EXPLICIT policy (the W3e policy switch)."""
+    t = int(tier if tier is not None else getattr(result, "tier", DEFAULT_FRONTIER_TIER))
+    if objective_policy == LEGACY_OBJECTIVE_POLICY:
+        return legacy_objectives_from(result)
+    return spec_for_policy(t, objective_policy).objectives_from(result)
+
+
 def objectives_from(result: Any, tier: int | None = None) -> tuple[float, ...]:
     """Canonical objective construction — use this everywhere instead of `EvalResult.objectives`.
 
@@ -710,43 +834,55 @@ def objectives_from(result: Any, tier: int | None = None) -> tuple[float, ...]:
     return spec_for(t).objectives_from(result)
 
 
-def objective_axes(tier: int | None = None) -> tuple[str, ...]:
-    """Declared axis names for a tier's objective tuple (W3e)."""
-    return spec_for(DEFAULT_FRONTIER_TIER if tier is None else tier).axes
+def objective_axes(tier: int | None = None, objective_policy: str | None = None) -> tuple[str, ...]:
+    """Declared axis names for a tier's objective tuple (W3e), under ``objective_policy``."""
+    t = DEFAULT_FRONTIER_TIER if tier is None else tier
+    return spec_for_policy(t, objective_policy).axes
 
 
-def has_objective_axis(name: str, tier: int | None = None) -> bool:
+def has_objective_axis(
+    name: str, tier: int | None = None, objective_policy: str | None = None
+) -> bool:
     """True when the tier's objective tuple carries axis ``name``."""
-    return name in objective_axes(tier)
+    return name in objective_axes(tier, objective_policy)
 
 
-def objective_axis_index(name: str, tier: int | None = None) -> int:
+def objective_axis_index(
+    name: str, tier: int | None = None, objective_policy: str | None = None
+) -> int:
     """Position of axis ``name`` in the tier's tuple; KeyError when the tier lacks it."""
-    axes = objective_axes(tier)
+    axes = objective_axes(tier, objective_policy)
     try:
         return axes.index(name)
     except ValueError:
         raise KeyError(f"objective axis {name!r} not declared for tier {tier}: {axes}") from None
 
 
-def objectives_match_axes(objectives: Sequence[float], tier: int | None = None) -> bool:
+def objectives_match_axes(
+    objectives: Sequence[float], tier: int | None = None, objective_policy: str | None = None
+) -> bool:
     """True when ``objectives`` has exactly one value per declared axis."""
-    return len(tuple(objectives)) == len(objective_axes(tier))
+    return len(tuple(objectives)) == len(objective_axes(tier, objective_policy))
 
 
-def objective_value(objectives: Sequence[float], name: str, tier: int | None = None) -> float:
+def objective_value(
+    objectives: Sequence[float],
+    name: str,
+    tier: int | None = None,
+    objective_policy: str | None = None,
+) -> float:
     """Read one axis by NAME. Raises ObjectiveShapeError on a tuple of the wrong shape.
 
     The shape check is the point: a positional read of a tuple built under a different
     axis set returns a number from the wrong axis instead of failing.
     """
     values = tuple(objectives)
-    axes = objective_axes(tier)
+    axes = objective_axes(tier, objective_policy)
     if len(values) != len(axes):
         raise ObjectiveShapeError(
             f"objective tuple has {len(values)} values; tier {tier} declares {len(axes)} axes {axes}"
         )
-    return float(values[objective_axis_index(name, tier)])
+    return float(values[objective_axis_index(name, tier, objective_policy)])
 
 
 # ── W3e / gate-frontier (2026-09-16): the UNIT of the rate axis belongs to the POLICY ──
@@ -762,9 +898,8 @@ RATE_AXIS_UNIT_QUESTIONS_PER_HOUR = "questions_per_hour"
 _RATE_AXIS_UNIT_BY_POLICY: dict[str, str] = {
     LEGACY_OBJECTIVE_POLICY: RATE_AXIS_UNIT_TOKENS_PER_SECOND,
     TASK_RATE_OBJECTIVE_POLICY: RATE_AXIS_UNIT_QUESTIONS_PER_HOUR,
-    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY: RATE_AXIS_UNIT_QUESTIONS_PER_HOUR,
-    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY: RATE_AXIS_UNIT_QUESTIONS_PER_HOUR,
-    RATE_4D_OBJECTIVE_POLICY: RATE_AXIS_UNIT_QUESTIONS_PER_HOUR,
+    **dict.fromkeys(RATE_4D_OBJECTIVE_POLICIES, RATE_AXIS_UNIT_QUESTIONS_PER_HOUR),
+    RATE_3D_OBJECTIVE_POLICY: RATE_AXIS_UNIT_QUESTIONS_PER_HOUR,
 }
 
 
@@ -773,9 +908,9 @@ def rate_axis_unit(objective_policy: str | None) -> str | None:
     return _RATE_AXIS_UNIT_BY_POLICY.get(str(objective_policy or "").strip())
 
 
-def reference_point_for(tier: int) -> tuple[float, ...]:
-    """Hypervolume reference point for a tier."""
-    return spec_for(tier).reference_point
+def reference_point_for(tier: int, objective_policy: str | None = None) -> tuple[float, ...]:
+    """Hypervolume reference point for a tier (under ``objective_policy`` when given)."""
+    return spec_for_policy(tier, objective_policy).reference_point
 
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")

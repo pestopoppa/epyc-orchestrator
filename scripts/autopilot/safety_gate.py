@@ -721,7 +721,9 @@ def _build_promotion_guard_view(pending_rows: tuple[dict[str, Any], ...]) -> Pro
             error="legacy archive unreadable",
         )
     return PromotionGuardView(
-        archive=archive, objective_policy=LEGACY_OBJECTIVE_POLICY, scope="legacy_unscoped"
+        archive=archive,
+        objective_policy=getattr(archive, "objective_policy", None) or LEGACY_OBJECTIVE_POLICY,
+        scope="legacy_unscoped",
     )
 
 
@@ -764,7 +766,10 @@ def _frontier_context(archive: Any, tier: int | None = None) -> tuple[float, fro
     if not frontier:
         return None
     t = DEFAULT_FRONTIER_TIER if tier is None else int(tier)
-    best_q = max(objective_value(e.objectives, OBJECTIVE_AXIS_QUALITY, t) for e in frontier)
+    policy = getattr(archive, "objective_policy", None)  # W3e: 3D archives read their own axes
+    best_q = max(
+        objective_value(e.objectives, OBJECTIVE_AXIS_QUALITY, t, policy) for e in frontier
+    )
     ids = frozenset(e.trial_id for e in frontier)
     return best_q, ids
 
@@ -806,22 +811,23 @@ def promotion_fields_from_objectives(
         ``speed`` is then left to the source trial's own tokens/second measurement.
     """
     t = int(tier)
-    unit = rate_axis_unit(objective_policy)
-    if unit is None or not objectives_match_axes(objectives, t):
+    p = objective_policy
+    unit = rate_axis_unit(p)
+    if unit is None or not objectives_match_axes(objectives, t, p):
         return None
-    fields = {"quality": objective_value(objectives, OBJECTIVE_AXIS_QUALITY, t)}
-    if has_objective_axis(OBJECTIVE_AXIS_RATE, t):
-        rate = objective_value(objectives, OBJECTIVE_AXIS_RATE, t)
+    fields = {"quality": objective_value(objectives, OBJECTIVE_AXIS_QUALITY, t, p)}
+    if has_objective_axis(OBJECTIVE_AXIS_RATE, t, p):
+        rate = objective_value(objectives, OBJECTIVE_AXIS_RATE, t, p)
         if unit == RATE_AXIS_UNIT_TOKENS_PER_SECOND:
             fields["speed"] = rate
         elif unit == RATE_AXIS_UNIT_QUESTIONS_PER_HOUR:
             fields[PROMOTION_FIELD_TASK_RATE_QPH] = rate
         else:  # pragma: no cover - rate_axis_unit only returns the two units above
             return None
-    if has_objective_axis(OBJECTIVE_AXIS_NEG_COST, t):
-        fields["cost"] = -objective_value(objectives, OBJECTIVE_AXIS_NEG_COST, t)
-    if has_objective_axis(OBJECTIVE_AXIS_RELIABILITY, t):
-        fields["reliability"] = objective_value(objectives, OBJECTIVE_AXIS_RELIABILITY, t)
+    if has_objective_axis(OBJECTIVE_AXIS_NEG_COST, t, p):
+        fields["cost"] = -objective_value(objectives, OBJECTIVE_AXIS_NEG_COST, t, p)
+    if has_objective_axis(OBJECTIVE_AXIS_RELIABILITY, t, p):
+        fields["reliability"] = objective_value(objectives, OBJECTIVE_AXIS_RELIABILITY, t, p)
     return fields
 
 
@@ -3735,7 +3741,10 @@ class SafetyGate:
         if found is None or not found[1]:
             return None
         t = DEFAULT_FRONTIER_TIER if tier is None else int(tier)
-        return max(objective_value(e.objectives, OBJECTIVE_AXIS_QUALITY, t) for e in found[1])
+        policy = getattr(found[0].archive, "objective_policy", None) or found[0].objective_policy
+        return max(
+            objective_value(e.objectives, OBJECTIVE_AXIS_QUALITY, t, policy) for e in found[1]
+        )
 
     @staticmethod
     def _archive_frontier_trial_ids(tier: int | None = None) -> frozenset[int]:

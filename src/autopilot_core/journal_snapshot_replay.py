@@ -17,6 +17,7 @@ from src.autopilot_core.journal_reconstruction import (
     fold_supersession_events,
     parse_journal_ts,
     objectives_from_journal_row,
+    REPLAY_OBJECTIVE_POLICIES,
     reconstruct_archive_from_journal_rows,
 )
 from src.autopilot_core.learning_exclusions import (
@@ -27,12 +28,7 @@ from src.autopilot_core.tier_specs import (
     DEFAULT_FRONTIER_TIER,
     LEGACY_OBJECTIVE_POLICY,
     MIN_FRONTIER_EVAL_TIER,
-    RATE_4D_OBJECTIVE_POLICY,
-    PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-    RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-    TASK_RATE_OBJECTIVE_POLICY,
-    TASK_RATE_REFERENCE_POINT,
-    spec_for,
+    reference_point_for_policy,
 )
 
 
@@ -335,13 +331,7 @@ def _archive_payload_from_verified_snapshot(
     policy = str(
         snapshot_archive.get("objective_policy") or LEGACY_OBJECTIVE_POLICY
     )
-    if policy not in {
-        LEGACY_OBJECTIVE_POLICY,
-        TASK_RATE_OBJECTIVE_POLICY,
-        RATE_4D_OBJECTIVE_POLICY,
-        PRE_RESOURCE_LANES_RATE_4D_OBJECTIVE_POLICY,
-        RESOURCE_LANES_V2_RATE_4D_OBJECTIVE_POLICY,
-    }:
+    if policy not in REPLAY_OBJECTIVE_POLICIES:
         return None
     for row in tail_rows:
         if (row.get("bug_corrupted_by") or "") not in ("", "mad_noise"):
@@ -588,9 +578,7 @@ def _empty_exclusion_slot() -> dict[str, Any]:
 
 
 def _reference_point_for_archive_policy(policy: str) -> tuple[float, ...]:
-    if policy == TASK_RATE_OBJECTIVE_POLICY:
-        return TASK_RATE_REFERENCE_POINT
-    return spec_for(DEFAULT_FRONTIER_TIER).reference_point
+    return reference_point_for_policy(policy)
 
 
 def _max_trial_id(*values: Any) -> int | None:

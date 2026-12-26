@@ -1,6 +1,6 @@
-"""Pareto archive: 4D non-dominated sorting with hypervolume indicator.
+"""Pareto archive: policy-aware non-dominated sorting with hypervolume indicator.
 
-Objectives: quality (↑), speed (↑), -cost (↑ i.e. lower cost is better), reliability (↑).
+Maximize quality, rate and reliability. Historical 4D policies also maximize negative cost.
 """
 
 from __future__ import annotations
@@ -36,8 +36,9 @@ from src.autopilot_core.tier_specs import (  # noqa: E402
     OBJECTIVE_AXIS_RATE,
     OBJECTIVE_AXIS_RELIABILITY,
     has_objective_axis,
+    is_no_cost_policy,
     objective_value,
-    spec_for,
+    spec_for_policy,
 )
 try:
     from frontier_hygiene import (  # noqa: E402
@@ -67,7 +68,7 @@ PARETO_STATUS_TIER_EXCLUDED = "fast_reject"
 @dataclass
 class ParetoEntry:
     trial_id: int
-    objectives: tuple[float, float, float, float]  # (quality, speed, -cost, reliability)
+    objectives: tuple[float, ...]  # Ordered by the archive policy
     config_snapshot: dict[str, Any] = field(default_factory=dict)
     git_tag: str = ""
     eval_tier: int = 0
@@ -110,7 +111,7 @@ class ParetoEntry:
 
 
 class ParetoArchive:
-    """4D Pareto frontier with hypervolume tracking and genealogy."""
+    """Pareto frontier (4D legacy/v1..v7, 3D W3e no-cost) with hypervolume + genealogy."""
 
     def __init__(self, state_path: Path | None = None):
         self.state_path = state_path or DEFAULT_STATE_PATH
@@ -124,6 +125,8 @@ class ParetoArchive:
         # Per-"{tier}:{fingerprint}" raw within-noise measurement clusters, used to
         # recompute robust-median representative objectives across reproductions.
         self._repro_clusters: dict[str, list[list[float]]] = {}
+        # W3e: the policy the stored tuples were built under (None = registered tier spec).
+        self._objective_policy: str | None = None
         self._init_cohort_policy()
         self._load()
 
@@ -147,6 +150,7 @@ class ParetoArchive:
         archive._all_entries = []
         archive._hv_history_by_tier = {}
         archive._repro_clusters = {}
+        archive._objective_policy = None
         archive._init_cohort_policy()
         archive._load_archive_payload(archive_payload or {})
         return archive
@@ -157,6 +161,7 @@ class ParetoArchive:
         self._cohort_rotation_period: int | None = None
         self._cohort_anti_mem_since: float | None = None
         self._cohort_rotation_floor: int | None = None
+        self._include_passive = False
         self._active_cohort: dict[int, tuple[int | None, bool | None]] = {}
 
     def _stamp_cohort(self, entry: ParetoEntry) -> None:
@@ -175,7 +180,7 @@ class ParetoArchive:
 
     def entry_pareto_role(self, entry: ParetoEntry) -> str:
         """'observational' / 'prior_cohort' when excluded from dominance, else ''."""
-        if is_observational_entry(entry):
+        if not self._include_passive and is_observational_entry(entry):
             return PARETO_STATUS_OBSERVATIONAL
         if self._below_rotation_floor(entry):
             return PARETO_STATUS_PRIOR_COHORT
@@ -203,8 +208,19 @@ class ParetoArchive:
 
     # W3e: every semantic read of an objective goes through the tier's declared axis
     # NAMES, never an integer position (see tier_specs.objective_value).
+    @property
+    def objective_policy(self) -> str | None:
+        """Objective policy of the stored tuples (W3e); None = the registered tier spec."""
+        return getattr(self, "_objective_policy", None)
+
+    def _spec(self, tier: int | None = None):
+        return spec_for_policy(self._tier(tier), self.objective_policy)
+
+    def _has_axis(self, name: str, tier: int | None = None) -> bool:
+        return has_objective_axis(name, self._tier(tier), self.objective_policy)
+
     def _axis(self, objectives: Any, name: str, tier: int | None = None) -> float:
-        return objective_value(objectives, name, self._tier(tier))
+        return objective_value(objectives, name, self._tier(tier), self.objective_policy)
 
     def _quality_of(self, entry: ParetoEntry, tier: int | None = None) -> float:
         return self._axis(entry.objectives, OBJECTIVE_AXIS_QUALITY, tier)
@@ -219,9 +235,9 @@ class ParetoArchive:
             f"q={self._axis(objectives, OBJECTIVE_AXIS_QUALITY, t):.3f}",
             f"s={self._axis(objectives, OBJECTIVE_AXIS_RATE, t):.1f}",
         ]
-        if has_objective_axis(OBJECTIVE_AXIS_NEG_COST, t):
+        if self._has_axis(OBJECTIVE_AXIS_NEG_COST, t):
             parts.append(f"c={-self._axis(objectives, OBJECTIVE_AXIS_NEG_COST, t):.3f}")
-        if has_objective_axis(OBJECTIVE_AXIS_RELIABILITY, t):
+        if self._has_axis(OBJECTIVE_AXIS_RELIABILITY, t):
             parts.append(f"r={self._axis(objectives, OBJECTIVE_AXIS_RELIABILITY, t):.2f}")
         return " ".join(parts)
 
@@ -234,7 +250,13 @@ class ParetoArchive:
 
     # ── persistence ──────────────────────────────────────────────
 
-    def _load_archive_payload(self, archive_data: dict[str, Any]) -> None:
+    def _load_archive_payload(
+        self, archive_data: dict[str, Any], objective_policy: str | None = None
+    ) -> None:
+        # W3e: a payload stamped with its policy (journal reconstruction / snapshot) is read
+        # under that policy's axes; an unstamped one falls back to the caller's live policy.
+        policy = str(archive_data.get("objective_policy") or objective_policy or "").strip()
+        self._objective_policy = policy or None
         self._all_entries = [
             ParetoEntry.from_dict(e) for e in archive_data.get("all_entries", [])
         ]
@@ -259,6 +281,17 @@ class ParetoArchive:
         }
         # Frontiers are always REBUILT per-tier from all_entries (ignores any legacy `frontier`
         # field + scrubs T0 pollution + auto-migrates old single-frontier state).
+        # Read-only snapshots predating cohort metadata included passive actions.
+        # Applying today's exclusions retroactively changes their recorded frontier.
+        self._include_passive = (
+            self.read_only
+            and not is_no_cost_policy(self.objective_policy)
+            and "frontier_hygiene" not in archive_data
+            and not any(
+                "core_rotation_index" in row or "eval_anti_memorization" in row
+                for row in archive_data.get("all_entries", [])
+            )
+        )
         self._rebuild_frontier()
 
     def _load(self) -> None:
@@ -266,7 +299,7 @@ class ParetoArchive:
             return
         data = json.loads(self.state_path.read_text())
         archive_data = data.get("pareto_archive", {})
-        self._load_archive_payload(archive_data)
+        self._load_archive_payload(archive_data, data.get("pareto_objective_policy"))
 
         # Integrity check: detect lost frontier
         trial_counter = data.get("trial_counter", 0)
@@ -300,12 +333,15 @@ class ParetoArchive:
     def load(self, state: dict[str, Any]) -> None:
         """Load archive payload from an in-memory autopilot state dict."""
         self._require_mutable()
-        self._load_archive_payload((state or {}).get("pareto_archive", {}) or {})
+        self._load_archive_payload(
+            (state or {}).get("pareto_archive", {}) or {},
+            (state or {}).get("pareto_objective_policy"),
+        )
 
     def _replace_from_archive_payload(self, archive_data: dict[str, Any]) -> None:
         """Replace mutable runtime view from a journal-authoritative fold."""
         self._require_mutable()
-        self._load_archive_payload(archive_data or {})
+        self._load_archive_payload(archive_data or {}, self.objective_policy)
 
     # ── core operations ─────────────────────────────────────────
 
@@ -341,7 +377,7 @@ class ParetoArchive:
             # malformed record must not abort loading the whole archive, so skip +
             # log loudly rather than raise (contrast `update()` below, which raises
             # because it is a single live-trial admission).
-            expected_dims = len(spec_for(t).reference_point)
+            expected_dims = len(self._spec(t).reference_point)
             if len(entry.objectives) != expected_dims:
                 log.error(
                     "Pareto frontier rebuild: trial %s dropped from T%d frontier — "
@@ -353,7 +389,9 @@ class ParetoArchive:
                 continue
             # Wave Q.1: passive actions and below-floor rotations never dominate.
             self._stamp_cohort(entry)
-            if is_observational_entry(entry) or self._below_rotation_floor(entry):
+            if self._below_rotation_floor(entry) or (
+                not self._include_passive and is_observational_entry(entry)
+            ):
                 entry.is_production_best = False
                 continue
             candidates_by_tier.setdefault(t, []).append(entry)
@@ -408,7 +446,7 @@ class ParetoArchive:
         # it BEFORE any frontier mutation so a caller catching this (e.g. the broad
         # `except Exception` around the exogenous-restart Pareto re-import) sees a clean
         # failure rather than a frontier that was partially updated then abandoned.
-        expected_dims = len(spec_for(tier).reference_point)
+        expected_dims = len(self._spec(tier).reference_point)
         if len(entry.objectives) != expected_dims:
             raise ValueError(
                 f"trial {entry.trial_id}: objective dimensionality mismatch — "
@@ -492,6 +530,8 @@ class ParetoArchive:
             return status, tuple(objectives)
 
         key = f"{tier}:{fingerprint}"
+        if len(objectives) != len(self._spec(tier).axes):
+            raise ValueError(f"trial {trial_id}: objective dimensionality mismatch for T{tier}")
         cluster = self._repro_clusters.setdefault(key, [])
         cluster.append([float(x) for x in objectives])
         median_objs = median_objectives(cluster)
@@ -590,7 +630,7 @@ class ParetoArchive:
         front = self._front(tier)
         if not front:
             return 0.0
-        ref = ref or spec_for(self._tier(tier)).reference_point
+        ref = ref or self._spec(tier).reference_point
         return _hypervolume_4d([e.objectives for e in front], ref)
 
     def hypervolume_trend(
@@ -766,7 +806,7 @@ class ParetoArchive:
         from src.bradley_terry import bradley_terry_rank
 
         front = self._front(tier)
-        ref = spec_for(self._tier(tier)).reference_point
+        ref = self._spec(tier).reference_point
 
         if len(front) < 2:
             return {
@@ -1050,7 +1090,7 @@ class ParetoArchive:
             "best_quality": best_quality,
             "best_speed": best_speed,
         }
-        if has_objective_axis(OBJECTIVE_AXIS_NEG_COST, self._tier(tier)):
+        if self._has_axis(OBJECTIVE_AXIS_NEG_COST, tier):
             # -cost, higher is better; absent once a tier retires the cost axis (W3e).
             out["best_neg_cost"] = max(
                 self._axis(e.objectives, OBJECTIVE_AXIS_NEG_COST, tier) for e in front
@@ -1112,7 +1152,7 @@ class ParetoArchive:
         self,
         entry: ParetoEntry,
         front: list[ParetoEntry],
-        ranges: tuple[float, float, float, float],
+        ranges: tuple[float, ...],
     ) -> float:
         """Smaller means the dominated entry is closer to the active frontier."""
         dominating = [candidate for candidate in front if candidate.dominates(entry)]
