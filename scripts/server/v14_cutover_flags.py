@@ -17,6 +17,7 @@ from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
 DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
+DS41F_DEFAULT_GPU_MOE_SPLIT = (1, 1)  # Measured 2026-12-26 live with :8070+:8197+:8198 (GPU0) & :8083+:8099+:8102 (GPU1)
 DS41F_TEMPLATE = (
     "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
 )
@@ -66,7 +67,7 @@ PORT_KERNEL_ENV = {
         "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
         "LLAMA_SNAPSLOT_CKPT": "1",
     },
-    8102: {"LLAMA_SNAPSLOT_CKPT": "1"},
+    8102: {"HIP_VISIBLE_DEVICES": "1", "LLAMA_SNAPSLOT_CKPT": "1"},
 }
 PROVENANCE = {
     "KS-G0": "EIR@ad46ec4bf",
@@ -366,6 +367,9 @@ def apply_v14(
             "--spec-draft-n-max",
             "7",
         ]
+    elif port == 8102:
+        out = _strip(out, ("--device", "-dev"))
+        out += ["--device", "ROCm0"]
     if port in (8070, 8083, 8074):
         out = _strip(out, ("--prefill-budget-target-ms",))
         out += ["--prefill-budget-target-ms", "150"]

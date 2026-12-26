@@ -45,7 +45,7 @@ def test_prefill_budget(port):
     else:
         assert flag not in after
     if port == 8102:
-        assert after == base
+        assert after == [*base, "--device", "ROCm0"]
 
 
 def test_8074_replaces():
@@ -110,7 +110,7 @@ def test_8074_replaces():
                 "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
             },
         ),
-        (8102, {"LLAMA_SNAPSLOT_CKPT": "1"}),
+        (8102, {"HIP_VISIBLE_DEVICES": "1", "LLAMA_SNAPSLOT_CKPT": "1"}),
     ],
 )
 def test_enabled_env_copy(port, overrides):

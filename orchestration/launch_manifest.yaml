@@ -1189,6 +1189,7 @@ aux_services:
            "--no-webui"]
     cpuset: "184-191"
     env:
+      HIP_VISIBLE_DEVICES: "1"
       OMP_WAIT_POLICY: "passive"
       KMP_BLOCKTIME: "0"
       OMP_DYNAMIC: "false"
