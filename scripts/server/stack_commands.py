@@ -225,7 +225,11 @@ def _run_stack_change_launch_gate(args: argparse.Namespace) -> bool:
     # the guard's launch view, and never reads ORCHESTRATOR_STACK_NUMA_MODE — so
     # the old env-threading (the 37-error cold-start class, 2026-07-25) would now
     # be silently ignored. Omitted flag (None) => the gate checks production.
-    gate_env = None
+    gate_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("ORCHESTRATOR_V14_CUTOVER_PRESET", "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT")
+    }
     requested_mode = getattr(args, "numa_mode", None)
     if requested_mode:
         command.extend(["--numa-mode", str(requested_mode)])
