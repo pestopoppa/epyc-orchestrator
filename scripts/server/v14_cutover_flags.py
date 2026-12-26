@@ -17,7 +17,7 @@ from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
 DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
-DS41F_DEFAULT_GPU_MOE_SPLIT = (0, 1)  # Live 2026-12-26 rocm-smi: (1,1) left 3.20 GiB free on HIP:0 (<4.5 GiB); (0,1) leaves >=5 GiB on both GPUs
+DS41F_DEFAULT_GPU_MOE_SPLIT = (0, 0)  # Live 2026-12-26 rocm-smi: 1 routed MoE block is ~6.6 GiB; (0,0) keeps all dense/attn+KV on ROCm0+ROCm1 with ~6.9/9.5 GiB free (>=4.5 GiB policy)
 DS41F_TEMPLATE = (
     "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
 )
@@ -138,11 +138,11 @@ def _validate_ds41f_gpu_moe_split(n0: int, n1: int) -> None:
         type(n0) is not int
         or type(n1) is not int
         or min(n0, n1) < 0
-        or not 0 < n0 + n1 <= DS41F_MOE_LAYERS
+        or not 0 <= n0 + n1 <= DS41F_MOE_LAYERS
     ):
         raise V14CutoverError(
             f"{DS41F_GPU_MOE_SPLIT_ENV}: gpu_moe_split must have nonnegative integer counts "
-            f"totaling 1 to {DS41F_MOE_LAYERS}"
+            f"totaling 0 to {DS41F_MOE_LAYERS}"
         )
 
 

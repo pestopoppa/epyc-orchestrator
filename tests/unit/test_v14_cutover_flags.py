@@ -79,7 +79,7 @@ def test_8074_replaces():
         "--prefill-budget-target-ms",
         "150",
     ]
-    assert m.DS41F_DEFAULT_GPU_MOE_SPLIT == (0, 1)
+    assert m.DS41F_DEFAULT_GPU_MOE_SPLIT == (0, 0)
     assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
 
 
@@ -174,7 +174,7 @@ def test_8074_optional_gpu_split_and_drafter(tmp_path, gpu_layers):
         m.apply_v14(base, 8074, **opts)
 
 
-@pytest.mark.parametrize("split", [(2, 2), (2, 3), (0, 40), (40, 0)])
+@pytest.mark.parametrize("split", [(0, 0), (2, 2), (2, 3), (0, 40), (40, 0)])
 def test_8074_multi_gpu_split(monkeypatch, split):
     base = [
         "server",
@@ -245,7 +245,7 @@ def test_8074_multi_gpu_split(monkeypatch, split):
     )
 
 
-@pytest.mark.parametrize("value", ["2", "2,one", "2,2,2", "-1,2", "0,0", "20,21"])
+@pytest.mark.parametrize("value", ["2", "2,one", "2,2,2", "-1,2", "20,21"])
 def test_8074_rejects_invalid_gpu_split(monkeypatch, value):
     monkeypatch.setenv(m.DS41F_GPU_MOE_SPLIT_ENV, value)
     with pytest.raises(m.V14CutoverError, match=m.DS41F_GPU_MOE_SPLIT_ENV):
