@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import importlib.util
+import json
 import os
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal
 
 import yaml
@@ -240,6 +243,102 @@ def _numa_mode_step(resolution: NumaModeResolution) -> PipelineStep:
     )
 
 
+ModelLineageKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class ModelL1L2Admission:
+    artifact: Path
+    argv: Sequence[str]
+    lineage: ModelLineageKey
+    trusted_artifacts: Mapping[ModelLineageKey, Mapping[str, str]]
+    template_pins: Mapping[str, str]
+    launch_cwd: Path | None = None
+
+
+def _load_model_l1l2_gate() -> ModuleType:
+    module_name = "scripts.utils.model_admission_l1l2"
+    module_path = Path("scripts/utils/model_admission_l1l2.py")
+    explicit = os.environ.get("EPYC_ROOT")
+    roots = (
+        [Path(explicit)]
+        if explicit
+        else [
+            *(parent / "epyc-root" for parent in REPO_ROOT.parents),
+            *REPO_ROOT.parents,
+            Path("/workspace"),
+        ]
+    )
+    root = next(
+        (candidate.resolve() for candidate in roots if (candidate / module_path).is_file()),
+        None,
+    )
+    if root is None:
+        raise ImportError(
+            "model_admission_l1l2.py is unavailable; set EPYC_ROOT to the epyc-root checkout"
+        )
+
+    # Both repositories use the scripts.utils namespace. Verify both module
+    # origins, including already-imported modules, before using their code.
+    sys.path.insert(0, str(root))
+    try:
+        for name, path in (
+            (
+                "scripts.utils.gguf_security_gate",
+                module_path.with_name("gguf_security_gate.py"),
+            ),
+            (module_name, module_path),
+        ):
+            spec = importlib.util.find_spec(name)
+            if spec is None or spec.origin is None or Path(spec.origin).resolve() != root / path:
+                raise ImportError(f"{name} must resolve from EPYC_ROOT checkout {root}")
+        return importlib.import_module(module_name)
+    finally:
+        sys.path.pop(0)
+
+
+def run_model_l1l2_admission_gate(
+    artifact: Path,
+    *,
+    argv: Sequence[str],
+    lineage: ModelLineageKey,
+    trusted_artifacts: Mapping[ModelLineageKey, Mapping[str, str]],
+    repo_root: Path,
+    template_pins: Mapping[str, str],
+    launch_cwd: Path | None = None,
+) -> str:
+    """Verify an immutable GGUF and its launch argv against independently trusted pins.
+
+    Lineage keys are (publisher, repository, revision). Each artifact pin is
+    keyed by basename, and each template pin by its repository-relative path.
+    Supply argv for the same launch as the artifact. Every launch requires a
+    pinned template override.
+    """
+    if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not all(
+        isinstance(arg, str) for arg in argv
+    ):
+        raise ValueError("model admission argv must be a sequence of strings")
+    if not isinstance(template_pins, Mapping) or not isinstance(trusted_artifacts, Mapping):
+        raise ValueError("model admission pin policies must be mappings")
+    if not all(isinstance(pins, Mapping) for pins in trusted_artifacts.values()):
+        raise ValueError("model admission artifact pins must be mappings keyed by basename")
+    gate = _load_model_l1l2_gate()
+    return gate.admit_model_artifact(
+        (launch_cwd or Path.cwd()) / artifact,
+        lineage=gate.ModelLineage(*lineage),
+        trusted_artifacts={
+            gate.ModelLineage(*key): {
+                name: gate.ArtifactPin(sha256=digest) for name, digest in pins.items()
+            }
+            for key, pins in trusted_artifacts.items()
+        },
+        argv=argv,
+        repo_root=repo_root,
+        template_pins=template_pins,
+        launch_cwd=launch_cwd,
+    )
+
+
 @dataclass(frozen=True)
 class StackChangePipelineConfig:
     mode: Mode
@@ -274,6 +373,7 @@ class StackChangePipelineConfig:
     # failing; "enforce" fails the run. NEVER regenerates: a regeneration changes the reward
     # and is an era decision (see _duration_baselines_step).
     duration_baselines: Literal["off", "warn", "enforce"] = "off"
+    model_l1l2_admission: ModelL1L2Admission | None = None
 
 
 @dataclass
@@ -1661,6 +1761,23 @@ def run_stack_change_pipeline(config: StackChangePipelineConfig) -> PipelineRepo
     # which lineup was evaluated and the compile and the guard cannot disagree.
     numa_resolution = resolve_pipeline_numa_mode(config)
     report.steps.append(_numa_mode_step(numa_resolution))
+    if (admission := config.model_l1l2_admission) is not None:
+        try:
+            digest = run_model_l1l2_admission_gate(
+                admission.artifact,
+                argv=admission.argv,
+                lineage=admission.lineage,
+                trusted_artifacts=admission.trusted_artifacts,
+                repo_root=config.repo_root,
+                template_pins=admission.template_pins,
+                launch_cwd=admission.launch_cwd,
+            )
+        except (ImportError, OSError, TypeError, ValueError) as exc:
+            report.steps.append(PipelineStep("model_l1l2_admission", "failed", errors=[str(exc)]))
+            return report
+        report.steps.append(
+            PipelineStep("model_l1l2_admission", "ok", details=[f"GGUF SHA-256: {digest}"])
+        )
     # Before anything compiles from the research registry. A quiet skip (not a git
     # checkout) adds no step; a pass, a bypass warning or a refusal is always shown.
     fresh_step = _research_registry_staleness_step(config)
@@ -1806,6 +1923,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("mode", choices=("check", "update"))
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    parser.add_argument(
+        "--model-l1l2-admission",
+        type=Path,
+        metavar="JSON",
+        help=(
+            "Trusted admission manifest with artifact, argv, lineage and trusted_lineage "
+            "(each a [publisher, repository, revision] array), artifact_pins (GGUF basename "
+            "to SHA-256), template_pins (repo-relative path to SHA-256), and optional launch_cwd"
+        ),
+    )
     parser.add_argument("--lean-registry", type=Path, default=DEFAULT_LEAN_REGISTRY)
     parser.add_argument(
         "--research-registry",
@@ -1900,6 +2027,20 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
+    model_admission = None
+    if args.model_l1l2_admission is not None:
+        try:
+            request = json.loads(args.model_l1l2_admission.read_text(encoding="utf-8"))
+            model_admission = ModelL1L2Admission(
+                artifact=Path(request["artifact"]),
+                argv=request["argv"],
+                lineage=tuple(request["lineage"]),
+                trusted_artifacts={tuple(request["trusted_lineage"]): request["artifact_pins"]},
+                template_pins=request["template_pins"],
+                launch_cwd=Path(request["launch_cwd"]) if "launch_cwd" in request else None,
+            )
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            parser.error(f"invalid --model-l1l2-admission manifest: {exc}")
 
     materialized = None
     research_registry = args.research_registry
@@ -1957,6 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
         numa_mode=args.numa_mode,
         allow_stale_research_registry=args.allow_stale_research_registry,
         duration_baselines=args.duration_baselines,
+        model_l1l2_admission=model_admission,
     )
     # NIB2-102: the guard's retired-role derivation reads the SAME master as every
     # other step of this run (origin/main by default), not its own clone default.
