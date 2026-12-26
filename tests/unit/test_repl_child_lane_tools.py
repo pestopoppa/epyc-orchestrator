@@ -311,14 +311,28 @@ def test_stateful_parent_tools_keep_working(monkeypatch, envs):
 
 @needs_kernel
 def test_a_tool_output_envelope_crosses_as_an_object_and_survives_cells(monkeypatch, envs):
-    _lane(monkeypatch, True)
-    reg = FakeRegistry({"echo": lambda **kw: ToolOutput(ok=True, status="success", output={"a": [1, 2]}, metadata={"m": 1})})
-    env = envs(tool_registry=reg)
-    r = env.execute("r = TOOL('echo')\nprint(r.ok, r.status, r.output, r.to_machine()['metadata'], r.to_human())")
-    assert r.error is None and r.output == "True success {'a': [1, 2]} {'m': 1} {'a': [1, 2]}\n"
-    r = env.execute("print(type(r).__name__, r.ok)\nTOOL('echo', prev=r)")  # held across cells, and passed back as its fields
+    envelope = ToolOutput(ok=True, status="success", output={"a": [1, 2]}, metadata={"m": 1})
+    # TOOL unwraps the registry's outer success envelope in both lanes.
+    # The envelope inside its payload still travels through the object codec.
+    code = (
+        "payload = TOOL('echo')\n"
+        "r = payload['envelope']\n"
+        "print(type(payload).__name__, r.ok, r.status, r.output, "
+        "r.to_machine()['metadata'], r.to_human())"
+    )
+
+    def setup(env):
+        env.tool_registry.handlers["echo"] = lambda **kw: ToolOutput(
+            ok=True, status="success", output={"envelope": envelope}
+        )
+
+    (_, r0), (env, r) = _both(monkeypatch, envs, code, setup=setup)
+    assert r0.error is None and r.error is None
+    assert r.output == r0.output == "dict True success {'a': [1, 2]} {'m': 1} {'a': [1, 2]}\n"
+    r = env.execute("print(type(r).__name__, r.ok)\nignored = TOOL('echo', prev=r)")
     assert r.error is None and r.output == "LaneObject True\n"
-    assert reg.calls[-1][1]["prev"]["ok"] is True and reg.calls[-1][1]["prev"]["output"] == {"a": [1, 2]}
+    prev = env.tool_registry.calls[-1][1]["prev"]
+    assert prev["ok"] is True and prev["output"] == {"a": [1, 2]}
     assert "ToolOutput" in env.get_state() or "LaneOpaque" in env.get_state()
 
 

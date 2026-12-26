@@ -872,6 +872,7 @@ class ChildLane:
         refuse = tool_broker.refused_names(env, self._tool_fns)
         return {
             "t": "init", "context": ctx, "state": state, "artifacts": arts,
+            "structured": self._structured,
             "builtins": sorted(env.config.allowed_builtins), "safe_modules": sorted(env.SAFE_IMPORT_MODULES),
             "allow": allow, "refuse": refuse, "caps": {"output_chars": self.cfg.output_chars},
         }

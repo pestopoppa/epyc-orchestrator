@@ -1315,6 +1315,7 @@ def _has_solution_code(text: str) -> bool:
     return False
 
 
+@closes_lanes
 def _run_specialist_loop(
     question: str,
     context: str,

@@ -552,6 +552,7 @@ class _Child:
     def init(self, msg):
         self.safe_modules = frozenset(msg["safe_modules"])
         self.caps = msg["caps"]
+        self.structured = msg.get("structured", False)
         self.ctx = _ChildCtx(self)
         safe_b = {n: getattr(_builtins, n) for n in msg["builtins"] if hasattr(_builtins, n)}
         sm = self.safe_modules
@@ -700,9 +701,18 @@ class _Child:
         out, err = _Capped(cap), _Capped(cap)
         status, final, etype, eargs, emsg, etool = "ok", None, None, None, None, None
         try:
-            code = _compile_hardened(msg["code"])
+            code, tail = _compile_hardened(msg["code"], render_helpers=self.structured)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 exec(code, self.g)
+                if tail is not None:
+                    value = eval(tail, self.g)
+                    if value is not None:
+                        rendered = str(value) if isinstance(value, str) else repr(value)
+                        if rendered:
+                            stdout = out.value()
+                            if stdout and not stdout.endswith("\n"):
+                                out.write("\n")
+                            out.write(rendered)
         except _Final as e:
             status, final = "final", e.answer
         except SyntaxError as e:
@@ -824,13 +834,25 @@ class _HandlerHardener(ast.NodeTransformer):
         return node
 
 
-def _compile_hardened(source):
-    try:
-        tree = ast.parse(source, mode="exec")
-    except SyntaxError:
-        return compile(source, "<string>", "exec")  # raises the SyntaxError exactly as exec would
+def _compile_hardened(source, *, render_helpers):
+    tree = ast.parse(source, mode="exec")
     tree = ast.fix_missing_locations(_HandlerHardener().visit(tree))
-    return compile(tree, "<string>", "exec")
+    tail = tree.body[-1] if tree.body else None
+    # Match the trailing helper calls rendered by REPLEnvironment._exec_cell.
+    if (
+        render_helpers
+        and isinstance(tail, ast.Expr)
+        and isinstance(tail.value, ast.Call)
+        and isinstance(tail.value.func, ast.Name)
+        and tail.value.func.id in {
+            "CALL", "TOOL", "peek", "grep", "list_dir", "find_files", "file_info",
+            "web_search", "web_fetch", "recall", "run_shell",
+        }
+    ):
+        prefix = ast.Module(body=tree.body[:-1], type_ignores=[])
+        expr = ast.Expression(body=tail.value)
+        return compile(prefix, "<string>", "exec"), compile(expr, "<string>", "eval")
+    return compile(tree, "<string>", "exec"), None
 
 
 class _RefusedTool:
