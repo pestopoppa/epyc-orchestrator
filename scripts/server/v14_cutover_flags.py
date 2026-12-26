@@ -17,7 +17,7 @@ from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
 DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
-DS41F_DEFAULT_GPU_MOE_SPLIT = (1, 1)  # Measured 2026-12-26 live with :8070+:8197+:8198 (GPU0) & :8083+:8099+:8102 (GPU1)
+DS41F_DEFAULT_GPU_MOE_SPLIT = (0, 1)  # Live 2026-12-26 rocm-smi: (1,1) left 3.20 GiB free on HIP:0 (<4.5 GiB); (0,1) leaves >=5 GiB on both GPUs
 DS41F_TEMPLATE = (
     "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
 )
@@ -221,6 +221,7 @@ def apply_v14(
     if port == 8074:
         if verify_paths and (not template_path or not Path(template_path).is_file()):
             raise V14CutoverError(f"chat template missing: {template_path!r}")
+        out = [arg for arg in out if arg != "--metrics"]
         out = _strip(out, ("--cache-ram", "--ctx-checkpoints", "--chat-template-file"))
         out = _strip(out, ("-b", "--batch-size", "-ub", "--ubatch-size"))
         out += [
@@ -234,6 +235,7 @@ def apply_v14(
             "8",
             "--chat-template-file",
             str(template_path),
+            "--metrics",
         ]
         if gpu_moe_split is None and gpu_moe_layers is None:
             gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled)

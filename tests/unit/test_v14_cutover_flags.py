@@ -75,9 +75,11 @@ def test_8074_replaces():
         "8",
         "--chat-template-file",
         m.DS41F_TEMPLATE,
+        "--metrics",
         "--prefill-budget-target-ms",
         "150",
     ]
+    assert m.DS41F_DEFAULT_GPU_MOE_SPLIT == (0, 1)
     assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
 
 
