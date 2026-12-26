@@ -137,7 +137,8 @@ class TestSpillOutputWithWorkerSummary:
         ctx = second_call_kwargs.kwargs.get("context_slice", "")
         assert "Previous summary:" in ctx
         assert "Turn 1: generated 50 lines" in ctx
-        assert "Update" in second_call_kwargs.kwargs.get("prompt", "")
+        prompt_arg = second_call_kwargs.kwargs.get("prompt") or (second_call_kwargs.args[0] if second_call_kwargs.args else "")
+        assert "Update" in prompt_arg
 
         shutil.rmtree(repl.config.spill_dir, ignore_errors=True)
 

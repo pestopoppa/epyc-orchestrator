@@ -8,7 +8,7 @@ import src.graph.repl_tap as tap
 def _write(tmp_path, monkeypatch, **kw):
     p = tmp_path / "repl_tap.log"
     monkeypatch.setattr(tap, "_REPL_TAP_PATH", str(p))
-    monkeypatch.setattr(tap, "_IN_PYTEST", False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     tap.tap_write_repl_exec("print(1)", 3, **kw)
     return p.read_text()
 
