@@ -2225,6 +2225,24 @@ def _describe_row_token(row: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+def native_candidate_probabilities(
+    logits: Mapping[str, float],
+    model_name: str,
+    *,
+    edge_family: str | None = None,
+    folded_norm_applied: bool = True,
+) -> dict[str, float]:
+    """Convert candidate logits to probabilities with opt-in KnowLine edge calibration.
+
+    Supply continuous candidate logits captured before greedy sampling.
+    """
+    from src.typed_decisions.decision_backend_pin import apply_knowline_edge_temperature
+
+    return apply_knowline_edge_temperature(
+        logits, model_name, edge_family, folded_norm_applied=folded_norm_applied
+    )
+
+
 def _decision_from_weights(
     native: _NativeQuestion,
     weights: Mapping[str, float],

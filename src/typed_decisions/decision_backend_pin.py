@@ -17,6 +17,8 @@ import subprocess
 import urllib.request
 import urllib.error
 import json
+from collections.abc import Iterable, Mapping
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 _SCALARS = {
@@ -57,7 +59,7 @@ FORBIDDEN_SERVER_FLAGS = frozenset(
     }
 )
 # Known folded-RMSNorm calibration temperatures baked into weights (w' = (1 + w) / T - 1).
-# Because T is already folded into the final RMSNorm weight, callers MUST pass external T = 1.0.
+# The backend pin requires identity external T for weights with a folded RMSNorm.
 KNOWLINE_FOLDED_NORM_TEMPERATURES: dict[str, float] = {
     "knowline-4b-gen5.5": 1.50,
     "knowline-4b-gen5": 1.50,
@@ -65,6 +67,149 @@ KNOWLINE_FOLDED_NORM_TEMPERATURES: dict[str, float] = {
     "knowline-35b-a3b-gen1": 1.20,
 }
 _FOLDED_TEMP_TOL = 1e-6
+
+# EIR@d04dbf51a, COLAB-KNOWLINE-LAPLACE-EKFAC-1, final_holdout (58 clusters per edge).
+KNOWLINE_PER_EDGE_SCALAR_TEMPERATURES: dict[str, dict[str, float]] = {
+    "knowline-4b-gen5.5": {
+        "pre_routing/route_tier": 2.29,
+        "pre_routing/thinking_tier": 11.31,
+        "post_frontdoor/decision": 1.50,
+        "post_specialist/decision": 1.50,
+        "fast_worker_gate/decision": 1.50,
+    },
+}
+KNOWLINE_PER_EDGE_TEMP_PROVENANCE = {
+    "source": "EIR@d04dbf51a",
+    "artifact": "COLAB-KNOWLINE-LAPLACE-EKFAC-1",
+    "split": "final_holdout",
+    "clusters_per_edge": 58,
+    "edges": {
+        # Metric pairs are (folded T=1.50, refitted scalar). Accuracy was unchanged.
+        "pre_routing/route_tier": {
+            "ece": (0.1660492767615067, 0.136631067339547),
+            "nll": (1.3125895223452495, 1.3113637556652775),
+            "reason": "Adopted refit with lower ECE and NLL.",
+        },
+        "pre_routing/thinking_tier": {
+            "ece": (0.2103979022246955, 0.16278927251617042),
+            "nll": (1.070741791955044, 1.0646740598178948),
+            "reason": "Adopted refit with lower ECE and NLL.",
+        },
+        "post_frontdoor/decision": {
+            "ece": (0.035726308022885435, 0.06802062938900705),
+            "nll": (0.6761479446743787, 0.6925633390347944),
+            "reason": "Retained folded T because the exp(4.0) boundary fit worsened ECE and NLL.",
+        },
+        "post_specialist/decision": {
+            "ece": (0.12264984683287805, 0.08721839333403222),
+            "nll": (0.7192114492983432, 0.6937235333410272),
+            "reason": "Retained folded T because the binary fit hit exp(4.0) at 41.38% accuracy.",
+        },
+        "fast_worker_gate/decision": {
+            "ece": (0.20946859107765942, 0.19020039752561865),
+            "nll": (0.7100045020133074, 0.693577384605718),
+            "reason": "Retained folded T because the binary fit hit exp(4.0) at 31.03% accuracy.",
+        },
+    },
+}
+
+
+def validate_knowline_edge_temperature(value: float) -> float:
+    """Reject scalar fits outside the deployment range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 20.0:
+        raise ValueError("KnowLine edge temperature must be in (0, 20]")
+    return float(value)
+
+
+def resolve_knowline_edge_temperature(
+    model_name: str, edge_family: str, *, folded_norm_applied: bool = True
+) -> float:
+    """Resolve the residual divisor for folded logits, or the full target for raw logits."""
+    folded = KNOWLINE_FOLDED_NORM_TEMPERATURES.get(model_name, 1.0)
+    edges = KNOWLINE_PER_EDGE_SCALAR_TEMPERATURES.get(model_name)
+    target = folded if edges is None else edges.get(edge_family, folded)
+    target = validate_knowline_edge_temperature(target)
+    return target / folded if folded_norm_applied else target
+
+
+def apply_knowline_edge_temperature(
+    logits: Mapping[str, float],
+    model_name: str,
+    edge_family: str | None,
+    *,
+    folded_norm_applied: bool = True,
+) -> dict[str, float]:
+    """Softmax finite candidate logits, with identity scaling when no edge is supplied."""
+    if not logits or not all(math.isfinite(logit) for logit in logits.values()):
+        raise ValueError("KnowLine logits must be non-empty and finite")
+    temperature = (
+        1.0
+        if edge_family is None
+        else resolve_knowline_edge_temperature(
+            model_name, edge_family, folded_norm_applied=folded_norm_applied
+        )
+    )
+    winner = max(logits, key=logits.__getitem__)
+    peak = logits[winner]
+    weights = {label: math.exp((logit - peak) / temperature) for label, logit in logits.items()}
+    total = sum(weights.values())
+    probabilities = {label: weight / total for label, weight in weights.items()}
+    # A near-tie can round to equal probabilities. Keep the original argmax in that case.
+    if max(probabilities, key=probabilities.__getitem__) != winner:
+        return {winner: probabilities[winner], **probabilities}
+    return probabilities
+
+
+def _ekfac_row_key(row: object) -> tuple[str, str]:
+    if not isinstance(row, Mapping):
+        raise ValueError("EK-FAC row must be an object with task_id and edge")
+    task_id, edge = row.get("task_id"), row.get("edge")
+    if (
+        not isinstance(task_id, str)
+        or not task_id
+        or task_id != task_id.strip()
+        or not isinstance(edge, str)
+        or not edge
+        or edge != edge.strip()
+    ):
+        raise ValueError("EK-FAC task_id and edge must be non-empty, trimmed strings")
+    return task_id, edge
+
+
+def validate_ekfac_prune_manifest(manifest: object) -> frozenset[tuple[str, str]]:
+    """Compile a DM-LoRA v4 manifest (minimal ``{"exclusions": ...}`` or ``epyc.dm_lora_v4.ekfac_prune_manifest.v1``)."""
+    if not isinstance(manifest, Mapping):
+        raise ValueError("EK-FAC manifest must be a mapping")
+    if set(manifest) == {"exclusions"}:
+        exclusions = manifest["exclusions"]
+    elif (
+        manifest.get("schema") == "epyc.dm_lora_v4.ekfac_prune_manifest.v1"
+        and "prune_keys" in manifest
+    ):
+        exclusions = manifest["prune_keys"]
+    else:
+        raise ValueError("EK-FAC manifest must contain exactly an exclusions field or v1 prune_keys schema")
+    if not isinstance(exclusions, list):
+        raise ValueError("EK-FAC exclusions must be a list")
+    keys = set()
+    for entry in exclusions:
+        key = _ekfac_row_key(entry)
+        if set(entry) != {"task_id", "edge"} or key in keys:
+            raise ValueError("EK-FAC exclusions must be unique task_id and edge pairs")
+        keys.add(key)
+    return frozenset(keys)
+
+
+_TrainingRow = TypeVar("_TrainingRow", bound=Mapping[str, object])
+
+
+def filter_rows_with_ekfac_manifest(
+    rows: Iterable[_TrainingRow], manifest: object
+) -> list[_TrainingRow]:
+    """Apply validated exclusions while preserving survivor order and duplicates."""
+    exclusions = validate_ekfac_prune_manifest(manifest)
+    return [row for row in rows if _ekfac_row_key(row) not in exclusions]
+
 
 # Phase 1 (#40a) damped Forward-Euler latent loop env var parsed by qwen35.cpp
 # (commits 858ab4376 / 59536262b): "<start>:<end>:<K>:<mode>:<cd_omega>:<kv_mode>".
