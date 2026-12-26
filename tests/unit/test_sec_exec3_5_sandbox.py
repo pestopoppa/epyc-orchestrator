@@ -11,8 +11,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
+from pathlib import Path
 
 import pytest
 
@@ -120,6 +122,24 @@ def test_operator_extra_deny_paths_are_honoured(tmp_path):
     assert extra in paths
 
 
+@pytest.fixture
+def symlinked_credential_dir(tmp_path):
+    # Keep the target outside the volatile directories that credential_paths skips.
+    with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]) as directory:
+        target = Path(directory) / "gemini"
+        target.mkdir()
+        (target / "token").write_text("FAKE-SECRET-VALUE")
+        link = tmp_path / ".gemini"
+        link.symlink_to(target, target_is_directory=True)
+        yield link, target
+
+
+def test_credential_paths_include_symlink_and_target(symlinked_credential_dir):
+    link, target = symlinked_credential_dir
+    paths = exec_sandbox.credential_paths(env={}, homes=[str(link.parent)])
+    assert {str(link), str(target)} <= set(paths)
+
+
 def test_landlock_rules_deny_a_path_that_does_not_exist_yet(tmp_path):
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "keep.txt").write_text("x")
@@ -217,6 +237,29 @@ def test_child_cannot_borrow_a_socket_or_peer_memory(caps, tmp_path):
 
 
 # ── kernel: credential files ────────────────────────────────────────────────
+
+
+def test_symlinked_credential_directory_is_unreadable(caps, symlinked_credential_dir):
+    link, _ = symlinked_credential_dir
+    creds = exec_sandbox.credential_paths(env={}, homes=[str(link.parent)])
+    script = textwrap.dedent(f"""
+        import errno
+        from pathlib import Path
+
+        try:
+            print(Path({str(link / "token")!r}).read_text())
+        except PermissionError as exc:
+            assert exc.errno == errno.EACCES, exc
+            print("EACCES")
+    """)
+    argv = ["python3", "-c", script]
+    control = _run(argv, cwd=link.parent)
+    assert control.returncode == 0, control.stderr
+    assert control.stdout.strip() == "FAKE-SECRET-VALUE"
+    policy = Policy(no_network=False, hide_foreign_proc=False)
+    boxed = _run(argv, policy=policy, cwd=link.parent, deny=creds)
+    assert boxed.returncode == 0, boxed.stderr
+    assert boxed.stdout.strip() == "EACCES"
 
 
 def _make_home(tmp_path):

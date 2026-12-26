@@ -151,6 +151,8 @@ def warn_if_hf_token_files(env: dict[str, str] | None = None, homes: Iterable[st
 
 def credential_paths(env: dict[str, str] | None = None, homes: Iterable[str] | None = None) -> list[str]:
     """Absolute credential locations to deny (existing or not; sorted, de-duplicated)."""
+    from src.repl_environment.fence_kernel import VOLATILE_DIRS
+
     env = dict(os.environ) if env is None else env
     homes = list(homes) if homes is not None else _home_dirs(env)
     out: set[str] = set()
@@ -173,7 +175,18 @@ def credential_paths(env: dict[str, str] | None = None, homes: Iterable[str] | N
     for extra in (env.get(DENY_EXTRA_ENV) or "").split(os.pathsep):
         if extra.strip():
             out.add(os.path.abspath(extra.strip()))
-    return sorted(p for p in out if os.path.isabs(p))
+    out = {p for p in out if os.path.isabs(p)}
+    resolved = set()
+    for path in out:
+        if not (os.path.islink(path) or os.path.exists(path)):
+            continue
+        target = os.path.realpath(path)
+        if target == path or target == "/" or not os.path.isabs(target):
+            continue
+        if any(target == root or target.startswith(root + "/") for root in VOLATILE_DIRS):
+            continue
+        resolved.add(target)
+    return sorted(out | resolved)
 
 
 # ── host capability probe ────────────────────────────────────────────────────
