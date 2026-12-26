@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -60,6 +61,8 @@ def compare_lexicographic(
     quality_eps: float = 0.005,
     max_error_rate: float = 0.02,
     min_reliability: float = 0.95,
+    se_candidate: float | None = None,
+    se_incumbent: float | None = None,
 ) -> LexicographicDecision:
     dq = candidate.quality - incumbent.quality
     ds = candidate.speed - incumbent.speed
@@ -75,6 +78,12 @@ def compare_lexicographic(
     if dq < -quality_eps:
         return decision(False, "quality regression exceeds tolerance", "quality")
     if dq > quality_eps:
+        if se_candidate is not None or se_incumbent is not None:
+            keep = ras_1se_keep_decision(
+                dq, se_candidate=se_candidate or 0.0, se_incumbent=se_incumbent or 0.0
+            )
+            if not keep["keep"]:
+                return decision(False, "quality gain within 1 standard error", "quality_1se")
         return decision(True, "quality gain exceeds tolerance", "quality")
 
     candidate_efficiency = []
@@ -152,3 +161,82 @@ def replay_trials_lexicographic(
             scalar = candidate
     result["final_incumbent_id"] = lex.trial_id if lex else None
     return result
+
+
+# ---------------------------------------------------------------------------
+# RAS (Recursive Autonomous Science) composite keep rule, opt-in helpers.
+# ---------------------------------------------------------------------------
+
+RAS_SCORE_CAP = 1.2
+
+
+def ras_1se_keep_decision(
+    gain: float,
+    *,
+    se_candidate: float = 0.0,
+    se_incumbent: float = 0.0,
+    se_paired: float | None = None,
+    k: float = 1.0,
+) -> dict[str, Any]:
+    """Keep only if gain > k * SE (paired SE if given, else pooled sqrt(a^2+b^2))."""
+    se = (
+        abs(se_paired)
+        if se_paired is not None
+        else math.sqrt(se_candidate**2 + se_incumbent**2)
+    )
+    keep = gain > k * se and gain > 0.0
+    return {"keep": keep, "gain": gain, "se": se, "threshold": k * se}
+
+
+def ras_capped_composite(
+    c: float, D: float, L: float, *, cap: float = RAS_SCORE_CAP
+) -> float:
+    """S_c = min{cap, c, D, L}: no gate can compensate for a failing one."""
+    return min(cap, c, D, L)
+
+
+def check_shuffled_target_memorization(
+    real_score: float,
+    shuffled_scores: Sequence[float],
+    *,
+    max_ratio: float = 0.5,
+    min_shuffles: int = 4,
+) -> dict[str, Any]:
+    """Flag when the mean shuffled-target score is suspiciously close to the real score."""
+    if len(shuffled_scores) < min_shuffles:
+        return {"flagged": True, "reason": "insufficient_shuffles", "ratio": None}
+    mean_s = sum(shuffled_scores) / len(shuffled_scores)
+    if real_score <= 0:
+        ratio = math.inf if mean_s > 0 else 0.0
+    else:
+        ratio = mean_s / real_score
+    flagged = ratio > max_ratio
+    return {
+        "flagged": flagged,
+        "reason": "memorization_suspected" if flagged else "ok",
+        "ratio": ratio,
+    }
+
+
+def run_ras_preflight_checklist(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify seed/split/se/gate invariants before promotion."""
+    problems: list[str] = []
+    if config.get("seed") is None:
+        problems.append("missing_seed")
+    train, held = config.get("train_ids"), config.get("heldout_ids")
+    if train is None or held is None:
+        problems.append("missing_split")
+    elif set(train) & set(held):
+        problems.append("split_leakage")
+    elif not held:
+        problems.append("empty_heldout")
+    if config.get("se") is None and config.get("se_paired") is None:
+        problems.append("missing_se")
+    gates = config.get("gates")
+    if not gates:
+        problems.append("missing_gates")
+    elif any(v is None for v in gates.values()):
+        problems.append("unmeasured_gate")
+    if int(config.get("n_runs", 0) or 0) < 2:
+        problems.append("insufficient_runs")
+    return {"ok": not problems, "problems": problems}

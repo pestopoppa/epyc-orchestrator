@@ -19,7 +19,10 @@ import contextlib
 import logging
 import shutil
 import tempfile
+import threading
 import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -360,3 +363,172 @@ class GEPAPromptOptimizer:
             elapsed_s=elapsed,
             improvement=improvement,
         )
+
+
+# ---------------------------------------------------------------------------
+# GEPA omni protocol: Task / Engine / Result (additive; legacy API unchanged)
+# ---------------------------------------------------------------------------
+
+SATURATION_STATUSES = ("normal", "saturated_ceiling", "saturated_floor", "budget_exhausted")
+
+
+@dataclass(frozen=True)
+class OmniTask:
+    seed: str
+    objective: str
+    background: str = ""
+    examples: tuple[Any, ...] = ()
+
+
+@dataclass
+class OmniResult:
+    incumbent: str
+    score: float
+    eval_log: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    n_evals: int = 0
+    saturation_status: str = "normal"
+
+    def __post_init__(self) -> None:
+        if self.saturation_status not in SATURATION_STATUSES:
+            raise ValueError(f"invalid saturation_status: {self.saturation_status}")
+
+
+class AtomicEvalSlotReservation:
+    """Reserve eval slots atomically; rolls back unused slots on error/exit."""
+
+    def __init__(self, capacity: int, *, timeout_s: float = 1.0) -> None:
+        self.capacity = capacity
+        self.timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._reserved = 0
+        self._committed = 0
+
+    @property
+    def available(self) -> int:
+        with self._lock:
+            return self.capacity - self._reserved - self._committed
+
+    @property
+    def committed(self) -> int:
+        return self._committed
+
+    @contextlib.contextmanager
+    def reserve(self, n: int = 1) -> Iterator[Callable[[int], None]]:
+        if not self._lock.acquire(timeout=self.timeout_s):
+            raise TimeoutError("eval slot lock timeout")
+        try:
+            if self.capacity - self._reserved - self._committed < n:
+                raise RuntimeError("eval budget exhausted")
+            self._reserved += n
+        finally:
+            self._lock.release()
+        used = 0
+
+        def commit(k: int = 1) -> None:
+            nonlocal used
+            used = min(n, used + k)
+
+        try:
+            yield commit
+        except BaseException:
+            used = 0  # rollback: failed work not charged
+            raise
+        finally:
+            with self._lock:
+                self._reserved -= n
+                self._committed += used
+
+
+class OmniEngine(ABC):
+    name = "engine"
+
+    @abstractmethod
+    def run(
+        self,
+        task: OmniTask,
+        evaluate: Callable[[str], float],
+        slots: AtomicEvalSlotReservation,
+    ) -> OmniResult: ...
+
+
+def _saturation(score: float, ceiling: float, floor: float, exhausted: bool) -> str:
+    if score >= ceiling:
+        return "saturated_ceiling"
+    if exhausted:
+        return "budget_exhausted"
+    if score <= floor:
+        return "saturated_floor"
+    return "normal"
+
+
+class GepaOmniEngine(OmniEngine):
+    """Adapter wrapping a GEPA-style mutation function: (text, task) -> text."""
+
+    name = "gepa"
+
+    def __init__(
+        self,
+        mutate: Callable[[str, OmniTask], str],
+        *,
+        max_iters: int = 8,
+        ceiling: float = 1.0,
+        floor: float = 0.0,
+    ) -> None:
+        self.mutate, self.max_iters, self.ceiling, self.floor = mutate, max_iters, ceiling, floor
+
+    def run(self, task, evaluate, slots):
+        best, log_, exhausted = task.seed, [], False
+        best_score = None
+        cand = task.seed
+        for i in range(self.max_iters + 1):
+            try:
+                with slots.reserve(1) as commit:
+                    sc = float(evaluate(cand))
+                    commit(1)
+            except RuntimeError:
+                exhausted = True
+                break
+            log_.append({"i": i, "candidate": cand, "score": sc})
+            if best_score is None or sc > best_score:
+                best, best_score = cand, sc
+            if best_score >= self.ceiling:
+                break
+            cand = self.mutate(best, task)
+        bs = best_score if best_score is not None else float("-inf")
+        return OmniResult(best, bs, log_, {"engine": self.name}, len(log_),
+                          _saturation(bs, self.ceiling, self.floor, exhausted))
+
+
+class BestOfNEngine(OmniEngine):
+    """Independent control: N sampled candidates, keep the best (no mutation feedback)."""
+
+    name = "best_of_n"
+
+    def __init__(
+        self,
+        sampler: Callable[[OmniTask, int], str],
+        n: int = 8,
+        *,
+        ceiling: float = 1.0,
+        floor: float = 0.0,
+    ) -> None:
+        self.sampler, self.n, self.ceiling, self.floor = sampler, n, ceiling, floor
+
+    def run(self, task, evaluate, slots):
+        best, best_score, log_, exhausted = task.seed, None, [], False
+        for i in range(self.n):
+            cand = task.seed if i == 0 else self.sampler(task, i)
+            try:
+                with slots.reserve(1) as commit:
+                    sc = float(evaluate(cand))
+                    commit(1)
+            except RuntimeError:
+                exhausted = True
+                break
+            log_.append({"i": i, "candidate": cand, "score": sc})
+            if best_score is None or sc > best_score:
+                best, best_score = cand, sc
+        bs = best_score if best_score is not None else float("-inf")
+        return OmniResult(best, bs, log_, {"engine": self.name}, len(log_),
+                          _saturation(bs, self.ceiling, self.floor, exhausted))
