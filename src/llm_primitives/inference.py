@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
@@ -286,6 +287,18 @@ def _detect_streaming_repetition(text: str, min_block: int = 60, min_repeats: in
     if structured is not None:
         return structured
     return _detect_text_repetition(text, min_block, min_repeats)
+
+
+def keel_zlib_repetition_ratio(text: str) -> float | None:
+    """Level-6 zlib compressed-to-raw byte ratio of the last 6,000 characters."""
+    tail = text[-6000:].encode("utf-8")
+    return len(zlib.compress(tail, level=6)) / len(tail) if tail else None
+
+
+def is_keel_repetition_loop(text: str) -> bool:
+    """Offline Keel text signal. The census applies it to token-limit cutoffs."""
+    ratio = keel_zlib_repetition_ratio(text)
+    return ratio is not None and ratio < 0.15
 
 
 def _detect_text_repetition(text: str, min_block: int = 60, min_repeats: int = 3) -> bool:

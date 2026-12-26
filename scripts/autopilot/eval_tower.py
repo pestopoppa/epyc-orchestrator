@@ -51,7 +51,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -3393,6 +3393,7 @@ from src.autopilot_core.question_identity import (  # noqa: E402
     stable_question_qid as _shared_stable_question_qid,
 )
 from src.behavior_signature import normalized_answer_hash  # noqa: E402
+from src.eval.goodhart_ppi import AdjudicatedItem, VerifierAudit, audit_verifier  # noqa: E402
 from src.llm_primitives.stat_tests import (  # noqa: E402
     CALIBRATION_METRIC_KEYS,
     DEFAULT_WILSON_Z,
@@ -6920,6 +6921,13 @@ class EvalTower:
             log.debug("eval progress callback failed: %s", exc)
 
     # ── aggregate results ────────────────────────────────────────
+
+    @staticmethod
+    def audit_goodhart(
+        items: Iterable[AdjudicatedItem], *, distortion_threshold: float = 0.1
+    ) -> VerifierAudit:
+        """Report verifier fidelity for explicitly Oracle-adjudicated rows."""
+        return audit_verifier(items, distortion_threshold=distortion_threshold)
 
     @staticmethod
     def _scorer_arm_key(results: list[QuestionResult]) -> str:
