@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -145,6 +146,44 @@ def test_g13_csp_header():
 
 
 # -- G1.4 ---------------------------------------------------------------------------------
+
+
+def test_apk_missing_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_UFH_APK_DIR", str(tmp_path))
+    _, client = make_client()
+
+    assert client.get("/v1/ufh/apk/latest").status_code == 404
+    assert client.get("/v1/ufh/apk/download").status_code == 404
+
+
+@pytest.mark.parametrize("valid_metadata", [True, False])
+def test_apk_latest_and_download(tmp_path, monkeypatch, valid_metadata):
+    monkeypatch.setenv("ORCHESTRATOR_UFH_APK_DIR", str(tmp_path))
+    _, client = make_client()
+    apk = b"PK\x03\x04\x00\xff"
+    digest = hashlib.sha256(apk).hexdigest()
+    metadata = {"version": "1.0", "sha256": digest}
+    (tmp_path / "latest.json").write_text(
+        json.dumps(metadata) if valid_metadata else "{",
+        encoding="utf-8",
+    )
+    (tmp_path / "app-debug.apk").write_bytes(apk)
+
+    latest = client.get("/v1/ufh/apk/latest")
+    if valid_metadata:
+        assert latest.status_code == 200
+        assert latest.json() == metadata
+        assert latest.headers["cache-control"] == "no-store"
+    else:
+        assert latest.status_code == 404
+
+    with client.stream("GET", "/v1/ufh/apk/download") as download:
+        assert download.status_code == 200
+        assert download.headers["content-type"] == "application/vnd.android.package-archive"
+        assert download.headers["content-disposition"] == 'attachment; filename="ufh-intranet.apk"'
+        assert download.headers["cache-control"] == "no-store"
+        assert download.headers["x-apk-sha256"] == digest
+        assert b"".join(download.iter_bytes()) == apk
 
 
 def test_g14_routes_mounted_in_api_router():
@@ -306,6 +345,50 @@ def test_stream_503_without_backend_or_seam():
     r = TestClient(app).post("/v1/ufh/stream", json={"prompt": "hi"})
     assert r.status_code == 503
     assert r.json() == {"detail": "orchestrator backend not initialized"}
+
+
+def test_stream_uses_live_app_state_when_starlette_state_has_no_backend(monkeypatch):
+    from src.api import state
+
+    class Prims:
+        server_urls = {"frontdoor": "http://h:8070"}
+
+        def llm_call(self, prompt, role, on_chunk):
+            assert role == "frontdoor"
+            on_chunk(prompt.upper())
+
+    monkeypatch.delenv("ORCHESTRATOR_UFH_LORA_PORTS", raising=False)
+    monkeypatch.setattr(state, "_state", state.AppState(llm_primitives=Prims()))
+    app = FastAPI()
+    app.include_router(router)
+    assert not hasattr(app.state, "llm_primitives")
+
+    response = TestClient(app).post(
+        "/v1/ufh/stream", json={"prompt": "hello", "x_terseness_scale": 0.5}
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(response.text)
+    assert events[0][1]["thinkingless_lora_active"] is True
+    assert ("token", {"text": "HELLO"}) in events
+    assert events[-1][0] == "done"
+
+
+def test_served_js_reports_stream_http_errors_in_status():
+    _, client = make_client()
+    response = client.get("/ui/app.js")
+    assert response.status_code == 200
+    send = response.text.split("async function send(", 1)[1].split("async function cancel(", 1)[0]
+    error = send.split("if (!resp.ok)", 1)[1].split("var reader", 1)[0]
+    assert "await resp.text()" in error
+    assert "JSON.parse(detail)" in error
+    assert "payload?.detail" in error
+    assert re.search(r'\$\("status"\)\.textContent = .*resp\.status.*detail', error)
+    assert "return;" in error
+    assert "finally {" in send
+    assert "state.controller = null;" in send
+    assert "state.cancel = null;" in send
 
 
 def test_stream_delegates_to_llm_primitives_and_reports_actual_lora():

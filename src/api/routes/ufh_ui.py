@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import json
 import logging
 import math
+import os
 import secrets
+import stat
 import threading
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from src.api.a2ui_preference_capture import (
@@ -29,6 +32,7 @@ from src.api.a2ui_preference_capture import (
     SignedActionCallback,
     format_a2ui_sse_event,
 )
+from src.api.state import get_state
 from src.api.ufh_feedback_bridge import UfhFeedbackBridge
 from src.ufh_controls import (
     UFHControls,
@@ -72,6 +76,53 @@ def _asset(path: str) -> Response:
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
         },
+    )
+
+
+def _apk_dir() -> Path:
+    return Path(os.environ.get("ORCHESTRATOR_UFH_APK_DIR", "/mnt/raid0/llm/artifacts/ufh"))
+
+
+def _read_apk_metadata(directory: Path) -> Any:
+    return json.loads((directory / "latest.json").read_text(encoding="utf-8"))
+
+
+@router.get("/v1/ufh/apk/latest")
+def ufh_apk_latest() -> JSONResponse:
+    try:
+        return JSONResponse(_read_apk_metadata(_apk_dir()), headers={"Cache-Control": "no-store"})
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=404, detail="APK metadata unavailable") from exc
+
+
+@router.get("/v1/ufh/apk/download")
+def ufh_apk_download() -> FileResponse:
+    directory = _apk_dir()
+    apk = directory / "app-debug.apk"
+    try:
+        metadata = _read_apk_metadata(directory)
+    except (OSError, ValueError, RecursionError):
+        metadata = None
+    digest = metadata.get("sha256") if isinstance(metadata, dict) else None
+
+    try:
+        apk_stat = apk.stat()
+        if not stat.S_ISREG(apk_stat.st_mode):
+            raise HTTPException(status_code=404, detail="APK unavailable")
+        if not isinstance(digest, str) or len(digest) != 64 or any(
+            char not in "0123456789abcdefABCDEF" for char in digest
+        ):
+            with apk.open("rb") as artifact:
+                digest = hashlib.file_digest(artifact, "sha256").hexdigest()
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="APK unavailable") from exc
+
+    return FileResponse(
+        apk,
+        stat_result=apk_stat,
+        filename="ufh-intranet.apk",
+        media_type="application/vnd.android.package-archive",
+        headers={"Cache-Control": "no-store", "X-APK-SHA256": digest},
     )
 
 
@@ -180,12 +231,20 @@ def _default_provider(prompt: str, ctx: dict[str, Any]):
         yield {"token": word + " "}
 
 
-def _backend_base_url(st: Any, prims: Any = None) -> str | None:
+def _llm_primitives(st: Any) -> Any:
+    prims = getattr(st, "llm_primitives", None)
+    if prims is not None:
+        return prims
+    return get_state().llm_primitives
+
+
+def _backend_base_url(st: Any) -> str | None:
     url = getattr(st, "ufh_backend_base_url", None)
     if url:
         return url
     try:
-        urls = getattr(prims, "role_urls", None) or {}
+        prims = _llm_primitives(st)
+        urls = getattr(prims, "role_urls", None) or getattr(prims, "server_urls", None) or {}
         return urls.get("frontdoor") or next(iter(urls.values()), None)
     except Exception:  # best-effort probe only
         return None
@@ -200,7 +259,7 @@ def _default_orchestrator_stream_provider(request: Request, body: UFHStreamReque
     seam = getattr(st, "ufh_stream_provider", None)
     if seam is not None:
         return seam
-    prims = getattr(st, "llm_primitives", None)
+    prims = _llm_primitives(st)
     if prims is None:
         raise HTTPException(status_code=503, detail="orchestrator backend not initialized")
     scale = body.x_terseness_scale if body.x_terseness_scale is not None else body.x_drafter_scale
@@ -258,7 +317,7 @@ async def ufh_stream(body: UFHStreamRequest, request: Request) -> StreamingRespo
     drafter = body.x_drafter_scale if body.x_drafter_scale is not None else 0.0
     provider = _default_orchestrator_stream_provider(request, body)
     # Active ONLY when a scale > 0 meets a LoRA-capable backend port (not just scale > 0).
-    base_url = _backend_base_url(st, getattr(st, "llm_primitives", None))
+    base_url = _backend_base_url(st)
     lora_active = resolve_thinkingless_lora_application(
         max(terse, drafter), base_url
     )

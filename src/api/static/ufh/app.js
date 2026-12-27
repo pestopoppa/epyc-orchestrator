@@ -157,7 +157,8 @@
   async function send(prompt) {
     state.lastPrompt = prompt;
     state.cancel = newId();
-    state.controller = new AbortController();
+    var controller = new AbortController();
+    state.controller = controller;
     var user = el("div", "> " + prompt);
     var out = el("div");
     $("transcript").appendChild(user);
@@ -170,9 +171,22 @@
     try {
       var resp = await fetch("/v1/ufh/stream", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body), signal: state.controller.signal
+        body: JSON.stringify(body), signal: controller.signal
       });
-      if (!resp.ok) { $("status").textContent = "error " + resp.status; return; }
+      if (!resp.ok) {
+        var detail = (await resp.text().catch(function () { return ""; })).trim();
+        if (detail) {
+          try {
+            var payload = JSON.parse(detail);
+            var value = payload?.detail ?? payload;
+            detail = typeof value === "string" ? value : JSON.stringify(value);
+          } catch (e) {
+            // Keep the response text when it is not JSON.
+          }
+        }
+        $("status").textContent = "HTTP " + resp.status + (detail ? ": " + detail : "");
+        return;
+      }
       var reader = resp.body.getReader(), dec = new TextDecoder(), buf = "";
       for (;;) {
         var r = await reader.read();
@@ -181,6 +195,11 @@
       }
     } catch (e) {
       $("status").textContent = e.name === "AbortError" ? "aborted" : "network error";
+    } finally {
+      if (state.controller === controller) {
+        state.controller = null;
+        state.cancel = null;
+      }
     }
   }
 
