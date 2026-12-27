@@ -79,6 +79,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Mapping
@@ -598,11 +599,27 @@ class ReviewView:
     raw: Any = None
 
     @classmethod
-    def from_review(cls, review: Any) -> "ReviewView | None":
+    def from_review(
+        cls,
+        review: Any,
+        *,
+        resolve_evidence_refs: bool = False,
+        artifact_manifest: Collection[str] | Mapping[str, Any] | None = None,
+    ) -> "ReviewView | None":
         if review is None:
             return None
         if isinstance(review, ReviewView):
-            return review
+            if not resolve_evidence_refs:
+                return review
+            grounded = cls.from_review(
+                review.raw, resolve_evidence_refs=True, artifact_manifest=artifact_manifest
+            )
+            return cls(
+                review.recommendation,
+                review.requested_evidence,
+                grounded is not None and grounded.grounded_blocking,
+                review.raw,
+            )
         if isinstance(review, str):
             return cls(_normalize_recommendation(review), (), False, review)
         decision = getattr(review, "decision", None)
@@ -611,7 +628,15 @@ class ReviewView:
                 decision.value if hasattr(decision, "value") else str(decision)
             )
             reqs = tuple(getattr(review, "verifier_requests", ()) or ())
-            return cls(rec, reqs, _grounded_from_review_obj(review), review)
+            if resolve_evidence_refs:
+                grounded = _grounded_from_dict(
+                    {"evidence": getattr(review, "evidence", None)},
+                    resolve_evidence_refs=True,
+                    artifact_manifest=artifact_manifest,
+                )
+            else:
+                grounded = _grounded_from_review_obj(review)
+            return cls(rec, reqs, grounded, review)
         if isinstance(review, Mapping):
             rec = _normalize_recommendation(
                 str(review.get("recommendation") or review.get("decision") or "")
@@ -619,7 +644,12 @@ class ReviewView:
             reqs = tuple(
                 review.get("requested_evidence") or review.get("verifier_requests") or ()
             )
-            return cls(rec, reqs, _grounded_from_dict(review), review)
+            grounded = _grounded_from_dict(
+                review,
+                resolve_evidence_refs=resolve_evidence_refs,
+                artifact_manifest=artifact_manifest,
+            )
+            return cls(rec, reqs, grounded, review)
         return cls("", (), False, review)
 
 
@@ -633,7 +663,15 @@ def _grounded_from_review_obj(review: Any) -> bool:
     return False
 
 
-def _grounded_from_dict(review: Mapping[str, Any]) -> bool:
+def _grounded_from_dict(
+    review: Mapping[str, Any],
+    *,
+    resolve_evidence_refs: bool = False,
+    artifact_manifest: Collection[str] | Mapping[str, Any] | None = None,
+) -> bool:
+    if resolve_evidence_refs:
+        return _manifest_grounded(review, artifact_manifest)
+
     evidence = review.get("evidence") or []
     if any((e or {}).get("kind") in OBJECTIVE_EVIDENCE_KINDS for e in evidence):
         return True
@@ -646,6 +684,53 @@ def _grounded_from_dict(review: Mapping[str, Any]) -> bool:
         if (bi or {}).get("evidence_ref"):
             return True
     return False
+
+
+def _manifest_grounded(
+    review: Mapping[str, Any],
+    manifest: Collection[str] | Mapping[str, Any] | None,
+) -> bool:
+    """Resolve structured citations by exact membership in the server manifest."""
+    if not manifest or isinstance(manifest, (str, bytes)):
+        return False
+
+    citations = []
+    blocking = review.get("blocking")
+    if blocking is not None and not isinstance(blocking, Mapping):
+        return False
+    for findings in (
+        review.get("blocking_findings"),
+        (blocking or {}).get("blocking_issues"),
+    ):
+        if findings is None:
+            continue
+        if not isinstance(findings, (list, tuple)):
+            return False
+        for finding in findings:
+            if not isinstance(finding, Mapping):
+                return False
+            if "evidence_ref" in finding:
+                citations.append(finding["evidence_ref"])
+            if "evidence_refs" in finding:
+                refs = finding["evidence_refs"]
+                if not isinstance(refs, (list, tuple)):
+                    return False
+                citations.extend(refs)
+
+    evidence = review.get("evidence")
+    if evidence is not None:
+        if not isinstance(evidence, (list, tuple)):
+            return False
+        for item in evidence:
+            if not isinstance(item, Mapping):
+                return False
+            kind = item.get("kind")
+            if isinstance(kind, str) and kind in OBJECTIVE_EVIDENCE_KINDS and "ref" in item:
+                citations.append(item["ref"])
+
+    return bool(citations) and all(
+        isinstance(ref, str) and bool(ref.strip()) and ref in manifest for ref in citations
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1564,6 +1649,8 @@ def reduce_decision(
     action_context: Mapping[str, Any] | str | ProtectedActionClass | None = None,
     human_approved: bool = False,
     enforce_verifier_disagreement: bool = False,
+    resolve_evidence_refs: bool = False,
+    artifact_manifest: Collection[str] | Mapping[str, Any] | None = None,
 ) -> PolicyResult:
     """Pure deterministic policy reduction (spec §8 + opt-in HG-2/HG-3 gates).
 
@@ -1572,6 +1659,9 @@ def reduce_decision(
     one enforced ``PolicyResult``. The model NEVER decides — this function does
     (§5.3). Same inputs -> same output (§12.4). ``loop_state`` bounds the evidence/
     review loops (§5.6); omit it to skip loop bounding (single-shot reduction).
+
+    With ``resolve_evidence_refs=True``, ``artifact_manifest`` must contain the
+    server-owned IDs for the current review. Mapping manifests are keyed by ID.
 
     Additive HG-2/HG-3 hooks (inert by default so existing callers stay byte-identical):
       * ``action_context`` (HG-3): when provided, evaluates the canonical
@@ -1597,7 +1687,9 @@ def reduce_decision(
         if isinstance(verification, VerificationView)
         else VerificationView(_as_report(verification), prof)
     )
-    rv = ReviewView.from_review(review)
+    rv = ReviewView.from_review(
+        review, resolve_evidence_refs=resolve_evidence_refs, artifact_manifest=artifact_manifest
+    )
     cal = _as_calibration(calibration)
 
     # 0b. HG-2 conclusive vs. inconclusive verifier-disagreement rule (opt-in).

@@ -19,6 +19,7 @@ import re
 import secrets
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence, TYPE_CHECKING
@@ -73,6 +74,7 @@ from src.proactive_delegation.policy_reducer import (
 
 if TYPE_CHECKING:
     from src.llm_primitives import LLMPrimitives
+    from src.reviewer.t3code_evidence_boundary import AuditRecord
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +376,20 @@ def build_review_decision_artifact(
         },
         "provenance": {"role": role or "reviewer", "executor_model_id": executor_model_id},
     }
+
+
+def build_review_artifact_manifest(
+    *,
+    artifact_records: Iterable[AuditRecord] = (),
+    objective_evidence_ids: Iterable[str] = (),
+) -> frozenset[str]:
+    """Build reducer manifest IDs from server-owned inputs scoped to this review."""
+    ids = {ref for ref in objective_evidence_ids if isinstance(ref, str) and ref.strip()}
+    for record in artifact_records:
+        if record.kind == "artifact":
+            metadata = json.loads(record.payload)
+            ids.add(metadata["sha256"])
+    return frozenset(ids)
 
 
 class AggregationService:
