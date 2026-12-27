@@ -214,6 +214,7 @@ def test_tracked_v14_launch_projection():
     v14, v14_flags = drift.load_baseline(wiring.ROOT, True)
     frontdoor = drift.launch_options(v14[8070])
     assert frontdoor["--lora"].endswith(".gguf")
+    assert frontdoor["--prefill-budget-target-ms"] == "150"
     assert frontdoor["-md"] != drift.launch_options(base[8070])["-md"]
     assert drift.launch_options(v14[8074])["--cache-ram"] == "16384"
     assert v14_flags == flags

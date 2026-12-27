@@ -39,11 +39,13 @@ def test_prefill_budget(port):
     base = ["server"]
     assert m.apply_v14(base, port, enabled=False) == base
     after = m.apply_v14(base, port, enabled=True)
-    if port in (8070, 8083, 8074):
+    if port in (8070, 8083):
         assert after[-2:] == [flag, "150"]
         assert m.apply_v14([*base, flag, "50", f"{flag}=75"], port, enabled=True) == after
     else:
         assert flag not in after
+    if port == 8074:
+        assert m.apply_v14([*base, flag, "50", f"{flag}=75"], port, enabled=True) == after
     if port == 8102:
         assert after == [*base, "--device", "ROCm0"]
 
@@ -62,6 +64,12 @@ def test_8074_replaces():
         "--ctx-checkpoints=2",
         "--chat-template-file",
         "old.jinja",
+        "-tb=32",
+        "--threads-batch",
+        "20",
+        "--threads-http=16",
+        "--threads-http",
+        "12",
     ]
     assert m.apply_v14(a, 8074, enabled=True) == [
         "s",
@@ -76,8 +84,10 @@ def test_8074_replaces():
         "--chat-template-file",
         m.DS41F_TEMPLATE,
         "--metrics",
-        "--prefill-budget-target-ms",
-        "150",
+        "-tb",
+        "48",
+        "--threads-http",
+        "8",
     ]
     assert m.DS41F_DEFAULT_GPU_MOE_SPLIT == (0, 0)
     assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
@@ -117,17 +127,18 @@ def test_8074_replaces():
 )
 def test_enabled_env_copy(port, overrides):
     base = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
+    omp = {"OMP_PROC_BIND": "close", "OMP_WAIT_POLICY": "active", "OMP_PLACES": "cores"}
     held_off = {
         "LLAMA_DFLASH_COMPACT_VOCAB": "1",
         "LLAMA_MOER_EXTRACT": "prefill",
         "LLAMA_DFLASH_NP4_NMAX": "4",
     }
     assert set(m.OPT_IN_HELD_OFF_ENVS) == held_off.keys()
-    env = MappingProxyType({**base, **held_off})
+    env = MappingProxyType({**base, **held_off, **omp})
     after = m.apply_v14_env(env, port, enabled=True)
     assert type(after) is dict
-    assert after == {**base, **overrides}
-    assert env == {**base, **held_off}
+    assert after == {**base, **overrides, **({} if port == 8074 else omp)}
+    assert env == {**base, **held_off, **omp}
 
 
 @pytest.mark.parametrize("gpu_layers", [6, 7])
@@ -165,7 +176,7 @@ def test_8074_optional_gpu_split_and_drafter(tmp_path, gpu_layers):
         range(40 - gpu_layers)
     )
     assert "^other=CPU" in argv
-    assert argv[-6:-2] == ["-md", str(draft), "--spec-type", "draft-dflash"]
+    assert argv[-8:-4] == ["-md", str(draft), "--spec-type", "draft-dflash"]
     assert "--spec-draft-model" not in argv and "--gpu-layers=0" not in argv
     assert m.apply_v14(argv, 8074, **opts) == argv
     assert m.apply_v14(base, 8074, **{**opts, "enabled": False}) == base
@@ -202,7 +213,7 @@ def test_8074_multi_gpu_split(monkeypatch, split):
     ]
     argv = m.apply_v14(base, 8074, enabled=True, gpu_moe_split=split)
     assert argv == m.apply_v14(["server", "--override-tensor=^other=CPU"], 8074, enabled=True)[
-        :-2
+        :-4
     ] + [
         "-sm",
         "layer",
@@ -211,8 +222,10 @@ def test_8074_multi_gpu_split(monkeypatch, split):
         "-ngl",
         "99",
         *m.build_ds41f_multi_gpu_ot_args(*split),
-        "--prefill-budget-target-ms",
-        "150",
+        "-tb",
+        "48",
+        "--threads-http",
+        "8",
     ]
     overrides = dict(item.split("=") for item in argv[argv.index("-ot") + 1].split(","))
     assert overrides.pop(r"per_layer_token_embd\.weight") == "CPU"
@@ -474,7 +487,13 @@ def test_stack_managed_launch(monkeypatch, tmp_path, enabled, split):
         name="architect_general", model=SimpleNamespace(name="DS41F", full_path="model.gguf")
     )
     base_argv = ["llama-server", "-m", "model.gguf", "--cache-ram", "0"]
-    base_env = {"HIP_VISIBLE_DEVICES": "-1", "OTHER": "value"}
+    base_env = {
+        "HIP_VISIBLE_DEVICES": "-1",
+        "OTHER": "value",
+        "OMP_PROC_BIND": "close",
+        "OMP_WAIT_POLICY": "active",
+        "OMP_PLACES": "cores",
+    }
     observed = {}
 
     def fake_popen(argv, *, env, **kwargs):
@@ -501,6 +520,8 @@ def test_stack_managed_launch(monkeypatch, tmp_path, enabled, split):
     prefix = ["numactl", "--cpunodebind=2,3", "--interleave=2,3", "--", "taskset", "-c", "48-95"]
     expected_argv = m.apply_v14(base_argv, 8074, enabled=enabled)
     expected_env = m.apply_v14_env(base_env, 8074, enabled=enabled)
+    if enabled:
+        assert not {"OMP_PROC_BIND", "OMP_WAIT_POLICY", "OMP_PLACES"} & observed["env"].keys()
     expected_env["HSA_OVERRIDE_CPU_AFFINITY_DEBUG"] = "0"
     if split:
         expected_argv[0] = str(gpu_binary)

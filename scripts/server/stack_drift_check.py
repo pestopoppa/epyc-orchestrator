@@ -31,6 +31,9 @@ FLAG_ALIASES = {
     "--lora-scaled": "--lora",
     "--cache-ram": "--cache-ram",
     "--prefill-budget-target-ms": "--prefill-budget-target-ms",
+    "-tb": "-tb",
+    "--threads-batch": "-tb",
+    "--threads-http": "--threads-http",
 }
 WATCHED = ("-m", "-md", "--lora", "--cache-ram", "--prefill-budget-target-ms")
 ProcessProvider = Callable[[], Mapping[int, Sequence[str]]]
@@ -261,7 +264,8 @@ def compare_processes(
         if port not in expected:
             drift.append({"pid": pid, "port": port, "error": "no tracked launch declaration"})
             continue
-        for flag in WATCHED:
+        thread_flags = ("-tb", "--threads-http")
+        for flag in (*WATCHED, *(flag for flag in thread_flags if flag in expected[port])):
             wanted, observed = expected[port].get(flag), actual.get(flag)
             if wanted != observed:
                 drift.append(

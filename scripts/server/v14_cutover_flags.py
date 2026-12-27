@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 ENV_FLAG = "ORCHESTRATOR_V14_CUTOVER_PRESET"
+DS41F_UNSET_OMP_ENV = ("OMP_PROC_BIND", "OMP_WAIT_POLICY", "OMP_PLACES")
 DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
 DS41F_DEFAULT_GPU_MOE_SPLIT = (0, 0)  # Live 2026-12-26 rocm-smi: 1 routed MoE block is ~6.6 GiB; (0,0) keeps all dense/attn+KV on ROCm0+ROCm1 with ~6.9/9.5 GiB free (>=4.5 GiB policy)
 DS41F_TEMPLATE = (
@@ -372,7 +373,10 @@ def apply_v14(
     elif port == 8102:
         out = _strip(out, ("--device", "-dev"))
         out += ["--device", "ROCm0"]
-    if port in (8070, 8083, 8074):
+    if port == 8074:
+        out = _strip(out, ("--prefill-budget-target-ms", "-tb", "--threads-batch", "--threads-http"))
+        out += ["-tb", "48", "--threads-http", "8"]
+    elif port in (8070, 8083):
         out = _strip(out, ("--prefill-budget-target-ms",))
         out += ["--prefill-budget-target-ms", "150"]
     return out
@@ -394,6 +398,8 @@ def apply_v14_env(
             out.pop(key, None)
         out.update(PORT_KERNEL_ENV[port])
         if port == 8074:
+            for key in DS41F_UNSET_OMP_ENV:
+                out.pop(key, None)
             if gpu_moe_split is None:
                 gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled, env=env)
             if gpu_moe_split is not None:

@@ -170,6 +170,7 @@ def attest(
     out.diag_records = diag_records
     from scripts.server.embedder_env_override import covers, is_expired
     from scripts.server.env_override import diagnostic_keys
+    from scripts.server.v14_cutover_flags import DS41F_UNSET_OMP_ENV, ENV_FLAG
 
     def _diag_cover(pid: int, key: str, got: str | None) -> dict | None:
         return next((r for r in diag_records if covers(r, pid=pid, key=key, live_value=got)), None)
@@ -204,6 +205,11 @@ def attest(
                 f"{tag}: cannot read /proc/{pid}/environ ({exc.__class__.__name__}); could not check"
             )
             continue
+        if is_llama and port == 8074 and live.get(ENV_FLAG) == "1":
+            for key in DS41F_UNSET_OMP_ENV:
+                declared.pop(key, None)
+                if key in live:
+                    out.errors.append(f"{tag} ({role}): expected {key} unset but live has {live[key]!r}")
         for key, want in sorted(declared.items()):
             got = live.get(key)
             if got != want:

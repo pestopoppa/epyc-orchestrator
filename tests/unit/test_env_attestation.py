@@ -154,3 +154,20 @@ def test_gpu1_mask_is_attested(fake_proc):
     result = ea.attest(state, aux_services={})
     assert result.verdict == "failed"
     assert any("HIP_VISIBLE_DEVICES" in error for error in result.errors)
+
+
+def test_v14_ds41f_requires_openmp_affinity_and_wait_settings_unset(fake_proc):
+    from scripts.server.v14_cutover_flags import ENV_FLAG, apply_v14_env
+
+    keys = {"OMP_PROC_BIND", "OMP_PLACES", "OMP_WAIT_POLICY"}
+    declared, _ = ea.declared_env_for("architect_general", "architect_general", "llama-server", {})
+    env = apply_v14_env({**GOOD_LLAMA_ENV, **declared, ENV_FLAG: "1"}, 8074, enabled=True)
+    fake_proc[74] = ("llama-server --port 8074", env)
+    state = {"architect_general": _info("architect_general", 74, 8074)}
+    assert keys.isdisjoint(env)
+    assert ea.attest(state, aux_services={}, override_record=None, diag_records=[]).verdict == "ok"
+
+    env["OMP_PROC_BIND"] = "close"
+    result = ea.attest(state, aux_services={}, override_record=None, diag_records=[])
+    assert result.verdict == "failed"
+    assert any("expected OMP_PROC_BIND unset" in error for error in result.errors)
