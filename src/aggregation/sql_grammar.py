@@ -179,7 +179,7 @@ def build_pivot_gbnf(cat: PivotCatalog) -> str:
         "cond ::= expr \" \" op \" \" num | \"entity != '\" ent \"'\"",
         f"ent ::= {_alt(ents)}",
         f"op ::= {_alt(_CMP)}",
-        f'num ::= "-"? int ("." frac)?',
+        'num ::= "-"? int ("." frac)?',
         f"int ::= {_opt_chain('[0-9]', MAX_INT_DIGITS)}",
         f"frac ::= {_opt_chain('[0-9]', MAX_FRAC_DIGITS)}",
         'order ::= " ORDER BY " expr (" ASC" | " DESC")',
@@ -230,7 +230,7 @@ def null_guard(sql: str, cat: PivotCatalog) -> str:
     a statement that already guards a field is not given a duplicate. Call on a statement that passed
     :func:`validate_pivot_sql`."""
     s = sql.strip().rstrip(";")
-    head, sep, tail = s, "", ""
+    head, tail = s, ""
     for kw in (" ORDER BY ", " LIMIT "):
         i = head.find(kw)
         if i >= 0:

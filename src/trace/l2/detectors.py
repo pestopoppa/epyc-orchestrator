@@ -121,7 +121,7 @@ def detect(t: L2Trace, cfg: DetectorConfig | None = None) -> list[Detection]:
         if s.kind != "tool_call":
             continue
         if s.error is True or (s.exit_status not in (None, 0)):
-            out.append(Detection("tool_error", s.idx, "error_flag" if s.error else f"exit_status"))
+            out.append(Detection("tool_error", s.idx, "error_flag" if s.error else "exit_status"))
         if (s.truncated is True or s.finish_reason in ("length", "max_tokens")
                 or (cfg.byte_cap and s.observation is not None
                     and len(s.observation.encode("utf-8", "replace")) >= cfg.byte_cap)

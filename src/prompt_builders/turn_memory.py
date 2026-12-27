@@ -16,7 +16,6 @@ and the KV-cache prefix; across turns only the tail grows (and the window slides
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 

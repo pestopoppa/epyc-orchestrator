@@ -35,6 +35,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -794,8 +795,7 @@ _FLOAT64_SIG_DIGITS = 16
 _FLOAT64_REL_TOL = 1e-15
 
 
-def _em_decimal(s: str) -> "Decimal | None":
-    from decimal import Decimal, InvalidOperation
+def _em_decimal(s: str) -> Decimal | None:
 
     s = s.replace(",", "").strip()
     if _DECIMAL_LITERAL.match(s):

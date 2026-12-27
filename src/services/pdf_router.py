@@ -1392,7 +1392,7 @@ class PDFRouter:
             # fast path. Both extractors failing the check falls through to OCR.
             if use_odl and (not text or needs_ocr):
                 try:
-                    pt_text, pt_latency = self._extract_with_pdftotext(pdf_path)
+                    pt_text, _ = self._extract_with_pdftotext(pdf_path)
                 except PdftotextError as exc:
                     # Explicit and loud: ODL output was already empty/garbled,
                     # and the pdftotext fallback itself is broken (not "no text").
@@ -1403,7 +1403,7 @@ class PDFRouter:
                         pdf_path.name,
                         exc,
                     )
-                    pt_text, pt_latency = "", 0.0
+                    pt_text = ""
                 pt_quality, pt_needs_ocr = self._assess_text_quality(pt_text)
                 if pt_text and not pt_needs_ocr:
                     logger.info(

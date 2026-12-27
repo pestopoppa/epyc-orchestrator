@@ -60,7 +60,7 @@ def _extract_rows_with_lines(text, min_cols=2, max_cols=4):
     rows = []
     for line_no, line in enumerate(re.split(r'[\n\r]+', text)):
         toks = _tokens(line)
-        label, vals = [], []
+        label = []
         i, n = 0, len(toks)
         while i < n:
             if is_num(toks[i]):
@@ -68,7 +68,6 @@ def _extract_rows_with_lines(text, min_cols=2, max_cols=4):
                 while j < n and is_num(toks[j]) and j - i < max_cols:
                     j += 1
                 run = toks[i:j]
-                more_words = j < n and not is_num(toks[j])
                 # close the row if the run is wide enough, or the line ends
                 if len(run) >= min_cols and re.search(r'[A-Za-z]', ' '.join(label)):
                     rows.append({'label': ' '.join(label), 'values': [parse_value(t) for t in run], 'line': line_no})

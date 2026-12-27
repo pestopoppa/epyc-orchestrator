@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 import json
-import random
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -43,8 +42,9 @@ def best_length_baseline(lengths: list[int], gold: list[bool]) -> dict:
     best = None
     for thr in sorted(set(lengths)):
         for sign in ("<=", ">="):
-            pred = [(l <= thr) if sign == "<=" else (l >= thr) for l in lengths]
-            tp = sum(p and g for p, g in zip(pred, gold)); fp = sum(p and not g for p, g in zip(pred, gold))
+            pred = [length <= thr if sign == "<=" else length >= thr for length in lengths]
+            tp = sum(p and g for p, g in zip(pred, gold))
+            fp = sum(p and not g for p, g in zip(pred, gold))
             fn = sum((not p) and g for p, g in zip(pred, gold))
             f1 = 2 * tp / (2 * tp + fp + fn) if tp else 0.0
             if best is None or f1 > best[0]:

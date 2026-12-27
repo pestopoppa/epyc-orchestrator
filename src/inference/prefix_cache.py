@@ -64,7 +64,6 @@ from src.inference.barter_slot_valuation import (
     DEFAULT_TAU_S,
     MAX_READY_CANDIDATES,
     SHORT_WAIT_TTL_S,
-    GDNSuffixTruncationError,
     JointAdmissionDecision,
     PrefillCostProfile,
     ReadyWorkflow,
@@ -74,7 +73,6 @@ from src.inference.barter_slot_valuation import (
     WorkflowProgress,
     assert_no_gdn_suffix_truncation,
     evaluate_joint_slot_valuation,
-    validate_reclamation_plan,
 )
 
 from src.features import features as _get_features

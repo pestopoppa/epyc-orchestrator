@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any
+from importlib.util import find_spec
 
 import numpy as np
 
@@ -142,7 +142,9 @@ def monte_carlo(expression: str, samples: int = 10000,
 def symbolic_solve(equation: str, variable: str = "x") -> list:
     """Solve equation symbolically using SymPy."""
     try:
-        from sympy import Symbol, solve, sympify
+        if find_spec("sympy") is None:
+            return ["error: sympy not installed"]
+        from sympy import Symbol, solve
         from sympy.parsing.sympy_parser import parse_expr
 
         x = Symbol(variable)
@@ -165,7 +167,9 @@ def integrate(expression: str, variable: str = "x",
               lower: float | None = None, upper: float | None = None) -> str | float:
     """Integrate expression symbolically or numerically."""
     try:
-        from sympy import Symbol, integrate as sym_integrate, sympify
+        if find_spec("sympy") is None:
+            return "error: sympy not installed"
+        from sympy import Symbol, integrate as sym_integrate
         from sympy.parsing.sympy_parser import parse_expr
 
         x = Symbol(variable)

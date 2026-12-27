@@ -67,7 +67,10 @@ import os
 import random
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.graph.state import TaskDeps
 
 # Make src/ importable when invoked directly (mirrors scripts/trace/cli.py).
 _HERE = Path(__file__).resolve()
@@ -361,7 +364,7 @@ def _load_registry() -> Any | None:
         return None
 
 
-def _build_live_task_deps(task: dict[str, Any], *, start_role: str) -> "TaskDeps":
+def _build_live_task_deps(task: dict[str, Any], *, start_role: str) -> TaskDeps:
     """Construct production-shaped graph deps for the inference-gated live leg.
 
     This mirrors the minimal dependency construction in

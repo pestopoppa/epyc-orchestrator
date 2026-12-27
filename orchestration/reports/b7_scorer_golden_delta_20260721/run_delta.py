@@ -168,7 +168,6 @@ def _fmt(v: Any) -> str:
 
 
 def _write_report(rows: list[dict], results: list[dict]) -> None:
-    by_id = {r["case_id"]: r for r in rows}
     n = len(results)
     changed = [r for r in results if r["changed"]]
     n_changed = len(changed)

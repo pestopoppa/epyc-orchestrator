@@ -73,7 +73,10 @@ def _quant(xs: list[int]) -> dict:
     if not xs:
         return {"n": 0}
     s = sorted(xs)
-    q = lambda p: s[min(len(s) - 1, int(p * (len(s) - 1) + 0.5))]
+
+    def q(p: float) -> int:
+        return s[min(len(s) - 1, int(p * (len(s) - 1) + 0.5))]
+
     return {"n": len(s), "mean": round(mean(s), 3), "p10": q(0.1), "p50": q(0.5), "p90": q(0.9)}
 
 
@@ -88,7 +91,9 @@ def scan(traces: list[L2Trace], cfg: DetectorConfig | None = None, seed: int = 0
     }
     failed = [t for t in traces if t.outcome == "fail"]
     passed = [t for t in traces if t.outcome == "pass"]
-    observed = lambda t: bool(t.steps)
+
+    def observed(t: L2Trace) -> bool:
+        return bool(t.steps)
 
     rep: dict = {
         "header": HEADER,
@@ -142,7 +147,10 @@ def scan(traces: list[L2Trace], cfg: DetectorConfig | None = None, seed: int = 0
             if f is None:
                 continue
             bad = t.outcome == "fail"
-            tp += bool(f and bad); fp += bool(f and not bad); fn += bool((not f) and bad); tn += bool((not f) and not bad)
+            tp += bool(f and bad)
+            fp += bool(f and not bad)
+            fn += bool((not f) and bad)
+            tn += bool((not f) and not bad)
         prec[cat] = {"tp": tp, "fp": fp, "fn": fn, "tn": tn,
                      "precision": round(tp / (tp + fp), 4) if tp + fp else None,
                      "recall": round(tp / (tp + fn), 4) if tp + fn else None}
@@ -174,7 +182,9 @@ def scan(traces: list[L2Trace], cfg: DetectorConfig | None = None, seed: int = 0
             first_eq_last += 1
     rep["first_visible_deviation"] = {"n_failed_with_event": with_dets, "by_category": dict(sorted(fvd.items())), "first_equals_last_event": first_eq_last}
     # length distributions + step ratio per role
-    steps_of = lambda t: len(t.tool_steps())
+    def steps_of(t: L2Trace) -> int:
+        return len(t.tool_steps())
+
     rep["length_distribution"] = {
         "failed": _quant([steps_of(t) for t in failed if observed(t)]),
         "passed": _quant([steps_of(t) for t in passed if observed(t)]),

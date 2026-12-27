@@ -138,7 +138,8 @@ class ReplayDriver:
                 tools.finish()
                 for s in (x for x in t.steps if x.kind == "tool_call"):
                     h.update(self.cas.get(s.output_cas))
-                h.update(want); h.update(out.encode("utf-8"))
+                h.update(want)
+                h.update(out.encode("utf-8"))
                 if outcome.is_final and t.turn < k - 1:
                     raise PrefixDivergence(t.turn, "final_before_restart")
             except PrefixDivergence as e:

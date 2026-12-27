@@ -641,7 +641,7 @@ def _format_symbol_to_kb(r: dict[str, Any]) -> str:
     else:
         out.append("  resolved: <none> (degraded)")
         if r["candidates"]:
-            out.append(f"  candidates: "
+            out.append("  candidates: "
                        + "; ".join(f"{c['name']} ({c['file']})"
                                    for c in r['candidates'][:4]))
     out.append(f"  query_text: {r['query_text']!r}")

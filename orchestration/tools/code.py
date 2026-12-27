@@ -54,7 +54,7 @@ def python_eval(expression: str, variables: dict | None = None) -> Any:
 
     try:
         # Parse to check for dangerous operations
-        tree = ast.parse(expression, mode="eval")
+        ast.parse(expression, mode="eval")
         # Could add AST validation here
 
         result = eval(expression, namespace)

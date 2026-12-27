@@ -14,7 +14,11 @@ Based on: SkillRL §3.1 (Experience-based Skill Distillation)
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from ..failure_graph import FailureGraph
+    from ..skill_bank import SkillBank
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +86,6 @@ class FailureBridge:
             deprecated=False,
             limit=100,
         )
-        existing_titles = {s.title.lower() for s in existing_lessons}
 
         lines.append(f"**Existing failure lessons in SkillBank**: {len(existing_lessons)}")
         if existing_lessons:

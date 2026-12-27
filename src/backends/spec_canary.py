@@ -25,7 +25,6 @@ import json
 import re
 import threading
 from collections import deque
-from pathlib import Path
 from typing import Any, Sequence
 
 MIN_DRAFTED = 64

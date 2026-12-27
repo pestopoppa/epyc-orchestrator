@@ -11,15 +11,12 @@ Based on: SkillRL §3.3 (Recursive Skill Evolution) applied to offline replay.
 from __future__ import annotations
 
 import logging
-import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import numpy as np
-
-from ..skill_bank import Skill, SkillBank
+from ..skill_bank import SkillBank
 from ..skill_retriever import SkillRetriever, SkillRetrievalConfig
 from .engine import ReplayEngine, ReplayStepResult
 from .metrics import ReplayMetrics
