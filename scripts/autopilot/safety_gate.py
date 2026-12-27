@@ -6,6 +6,7 @@ Loads frozen baseline from autopilot_baseline.yaml and enforces constraints.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import math
 import os
@@ -18,6 +19,13 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import yaml
+
+from scripts.autopilot.era_fence_discriminability_gate import (
+    ComparisonAxis,
+    OperatorEraBridgeWaiver,
+    TrialRecord,
+    evaluate_era_fence_discriminability,
+)
 
 from src.autopilot_core.tier_specs import (
     DEFAULT_FRONTIER_TIER,
@@ -1999,6 +2007,23 @@ class BaselineUpdateResult:
     # B2-09: machine token naming the refusal path (``refused_*`` / ``skipped_*``); empty on a
     # completed promotion. The prose ``reason`` is for humans and may be reworded freely.
     refusal_code: str = ""
+    # W-33: structured era-fence/discriminability/P3-canary receipt (verdict JSON dict) when
+    # the caller supplied ``w33_inputs``; empty otherwise (legacy path unchanged).
+    w33_gate: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class W33GateInputs:
+    """Caller-supplied W-33 evidence for a promotion (incumbent vs candidate trial)."""
+
+    incumbent: TrialRecord
+    candidate: TrialRecord
+    min_discriminable_n: int
+    variance_ceiling: float
+    axis: ComparisonAxis = "goodput_qph"
+    waiver: OperatorEraBridgeWaiver | None = None
+    seed: int = 0
+    resamples: int = 10_000
 
 
 @dataclass(frozen=True)
@@ -3966,6 +3991,7 @@ class SafetyGate:
         *,
         seq_confirmed: bool | None = None,
         pending_journal_rows: Any = None,
+        w33_inputs: W33GateInputs | None = None,
     ) -> BaselineUpdateResult:
         """Promotion decision; see :meth:`_update_baseline_impl`.
 
@@ -3980,7 +4006,9 @@ class SafetyGate:
         previous_context = _GUARD_CONTEXT
         _GUARD_CONTEXT = {"pending_rows": tuple(pending_journal_rows or ())}
         try:
-            return self._update_baseline_impl(result, source_trial_id, seq_confirmed=seq_confirmed)
+            return self._update_baseline_impl(
+                result, source_trial_id, seq_confirmed=seq_confirmed, w33_inputs=w33_inputs
+            )
         finally:
             _GUARD_CONTEXT = previous_context
 
@@ -3990,6 +4018,7 @@ class SafetyGate:
         source_trial_id: int | None = None,
         *,
         seq_confirmed: bool | None = None,
+        w33_inputs: W33GateInputs | None = None,
     ) -> BaselineUpdateResult:
         """Update same-tier baseline state with new production-best metrics — HARD-GATED on baseline eligibility
         (operator audit #3): refuses to write unless a recognized speed_metric_mode is set AND the
@@ -4140,6 +4169,28 @@ class SafetyGate:
                 "skipped_seq_not_confirmed", reason, level=logging.INFO, verb="skipped",
                 seq_refused_reason="seq_not_confirmed",
             )
+        w33_receipt: dict[str, Any] = {}
+        if w33_inputs is not None:
+            # W-33: era-fence + discriminability + P3 canary. Fail-closed: anything but PASS
+            # refuses, and the receipt rides on the result for audit/replay.
+            w33_verdict = evaluate_era_fence_discriminability(
+                w33_inputs.incumbent,
+                w33_inputs.candidate,
+                min_discriminable_n=w33_inputs.min_discriminable_n,
+                variance_ceiling=w33_inputs.variance_ceiling,
+                axis=w33_inputs.axis,
+                operator_era_bridge_waiver=w33_inputs.waiver,
+                seed=w33_inputs.seed,
+                resamples=w33_inputs.resamples,
+            )
+            w33_receipt = json.loads(w33_verdict.to_json())
+            if w33_verdict.verdict != "PASS":
+                return refuse(
+                    f"refused_w33_{w33_verdict.verdict.lower()}",
+                    f"W-33 era-fence/discriminability gate {w33_verdict.verdict}: "
+                    f"{w33_verdict.reason}; baseline promotion blocked (fail-closed)",
+                    w33_gate=w33_receipt,
+                )
         if tier < MIN_FRONTIER_EVAL_TIER:
             return refuse(
                 "refused_audit_only_tier",
@@ -4306,7 +4357,7 @@ class SafetyGate:
         )
         return BaselineUpdateResult(
             True, reason, tier, previous_quality, promotion_result.quality, proof,
-            promotion_rule=rule,
+            promotion_rule=rule, w33_gate=w33_receipt,
         )
 
     def reset_failures(self) -> None:

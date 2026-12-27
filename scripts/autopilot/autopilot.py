@@ -1831,6 +1831,84 @@ def _eval_details_from_result(result: Any) -> dict[str, Any]:
 SEQ_INPUTS_UNAVAILABLE_REASON = "seq_inputs_unavailable"
 
 
+def _w33_item_scores(question_results: Any) -> dict[str, float]:
+    """qid -> score from a compact question_results ledger (unscorable items dropped)."""
+    out: dict[str, float] = {}
+    for item in question_results or []:
+        if not isinstance(item, dict) or item.get("qid") is None:
+            continue
+        try:
+            out[str(item["qid"])] = float(item.get("correct"))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _build_w33_gate_inputs(
+    gate: Any,
+    eval_result: Any,
+    provisional_row: Any = None,
+    journal: Any = None,
+) -> Any:
+    """Build W-33 evidence (incumbent vs candidate) for ``gate.update_baseline``.
+
+    Returns None (legacy path, W-33 inert) when ``AUTOPILOT_W33_GATE=0`` or when either side's
+    paired per-item observations are unavailable. Era tags join the eval_quality and
+    autopilot_speed eras: incumbent from the resident baseline, candidate from the gate's
+    active eras, so a cross-era pair refuses as ERA_FENCE_MISMATCH.
+    """
+    if os.environ.get("AUTOPILOT_W33_GATE", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return None
+    try:
+        from scripts.autopilot.era_fence_discriminability_gate import TrialRecord
+        from scripts.autopilot.safety_gate import W33GateInputs
+
+        tier = int(getattr(eval_result, "tier", 0) or 0)
+        baseline = gate.baseline
+        inc_q = baseline.quality_for_tier(tier, strict=True)
+        if inc_q is None or journal is None:
+            return None
+        row = provisional_row or {}
+        cand_items = _w33_item_scores(
+            row.get("question_results")
+            or (row.get("eval_details") or {}).get("question_results")
+            or getattr(eval_result, "question_results", None)
+        )
+        inc_entry = None
+        for entry in reversed(journal.all_entries()):
+            if int(entry.tier) != tier or abs(float(entry.quality) - float(inc_q)) > 1e-6:
+                continue
+            if _w33_item_scores((entry.eval_details or {}).get("question_results")):
+                inc_entry = entry
+                break
+        if inc_entry is None:
+            return None
+        inc_items = _w33_item_scores(inc_entry.eval_details.get("question_results"))
+        qids = sorted(set(inc_items) & set(cand_items))
+        if not qids:
+            return None
+        inc_scores = [inc_items[q] for q in qids]
+        cand_scores = [cand_items[q] for q in qids]
+        inc_era = f"{baseline.eval_quality_era or ''}|{baseline.autopilot_speed_era or ''}"
+        cand_era = f"{gate._eval_quality_era or ''}|{gate._autopilot_speed_era or ''}"
+        return W33GateInputs(
+            incumbent=TrialRecord(
+                inc_era, sum(inc_scores) / len(inc_scores), float(inc_entry.speed), inc_scores
+            ),
+            candidate=TrialRecord(
+                cand_era,
+                sum(cand_scores) / len(cand_scores),
+                float(getattr(eval_result, "speed", 0.0) or 0.0),
+                cand_scores,
+            ),
+            min_discriminable_n=int(os.environ.get("AUTOPILOT_W33_MIN_N", "8")),
+            variance_ceiling=float(os.environ.get("AUTOPILOT_W33_VARIANCE_CEILING", "0.25")),
+        )
+    except Exception:
+        log.warning("W-33 input build failed; gate inert this trial", exc_info=True)
+        return None
+
+
 def _log_baseline_update_result(trial_counter: int, baseline_update: Any) -> None:
     """Surface a baseline update / refusal outcome cleanly (B4 / SEQ-2).
 
@@ -1841,6 +1919,11 @@ def _log_baseline_update_result(trial_counter: int, baseline_update: Any) -> Non
     among unrelated 'baseline update skipped' reasons.
     """
     rule = getattr(baseline_update, "promotion_rule", "") or "n/a"
+    w33 = getattr(baseline_update, "w33_gate", None)
+    if isinstance(w33, dict) and w33:
+        log.info(
+            "Trial %d: W-33 gate verdict=%s (%s)", trial_counter, w33.get("verdict"), w33.get("reason")
+        )
     if baseline_update.updated:
         log.info(
             "Trial %d: T%d baseline auto-raised %.3f → %.3f (promotion_rule=%s)",
@@ -12631,6 +12714,7 @@ def _run_loop_inner(
                     source_trial_id=trial_counter,
                     seq_confirmed=_seq_confirmed_from_verdict(verdict),
                     pending_journal_rows=(provisional_row,),
+                    w33_inputs=_build_w33_gate_inputs(gate, eval_result, provisional_row, journal),
                 )
                 _log_baseline_update_result(trial_counter, baseline_update)
             criticism = learning_exclusion_criticism(learning_excluded_by, learning_excluded_reason)
@@ -12729,6 +12813,7 @@ def _run_loop_inner(
                     source_trial_id=trial_counter,
                     seq_confirmed=_seq_confirmed_from_verdict(verdict),
                     pending_journal_rows=(provisional_row,),
+                    w33_inputs=_build_w33_gate_inputs(gate, eval_result, provisional_row, journal),
                 )
                 # B4 / SEQ-2: surface the update/refusal outcome — including a distinct
                 # line for the gate's seq_inputs_unavailable refusal (seq_confirmed=None).
@@ -12744,6 +12829,7 @@ def _run_loop_inner(
                 source_trial_id=trial_counter,
                 seq_confirmed=_seq_confirmed_from_verdict(verdict),
                 pending_journal_rows=(provisional_row,),
+                w33_inputs=_build_w33_gate_inputs(gate, eval_result, provisional_row, journal),
             )
             _log_baseline_update_result(trial_counter, baseline_update)
 
