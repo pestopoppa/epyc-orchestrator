@@ -112,8 +112,8 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
-    assert re.search(r"^\s*versionCode = 6$", deps, re.M)
-    assert re.search(r'^\s*versionName = "0\.2\.2"$', deps, re.M)
+    assert re.search(r"^\s*versionCode = 7$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.2\.3"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
     assert 'implementation("androidx.compose.material:material-icons-extended")' in deps
     assert not re.search(r':\+"|latest\.release', deps)
@@ -324,6 +324,30 @@ def test_hands_free_voice_loop_and_barge_in():
     assert "cancelRequests = { job.cancel() }" in interrupt
 
 
+def test_pcm16_stream_alignment_buffering_and_fades():
+    stream = _kt("transport/VoiceStreamClient.kt").split("suspend fun speak", 1)[1]
+    for marker in (
+        'put("voice", "beelzebub")', 'put("seed", 42)', "var hasCarry = false",
+        "var carryByte: Byte = 0", "source.read(buffer, offset, 4096)",
+        "if (hasCarry) buffer[0] = carryByte", "(totalBytes / 2) * 2",
+        "carryByte = buffer[alignedBytes]", "onPcm(buffer, alignedBytes)",
+    ):
+        assert marker in stream
+
+    player = _kt("audio/StreamingAudioPlayer.kt")
+    for marker in (
+        "maxOf(minBuf * 6, 48000)", "prebufferBytes = 4800",
+        "bytesWritten >= prebufferBytes", "require(count % 2 == 0)",
+        "fadeSamples = rate / 200", "fadeBytes = fadeSamples * 2",
+        "pending.size - fadeBytes", "fadeIn(it)", "fun finishUtterance()",
+        "samples - index - 1", "sample * gain / divisor",
+    ):
+        assert marker in player
+    finish = player.split("fun finishUtterance()", 1)[1].split("private fun fadeIn", 1)[0]
+    assert finish.index("writeFrames(ending)") < finish.index("track.play()")
+    assert _kt("repo/ChatRepository.kt").count("playback.finishUtterance()") == 2
+
+
 def test_conversational_voice_pipelines_sentences():
     overlay = _kt("ui/VoiceModeOverlay.kt")
     for marker in (
@@ -401,6 +425,8 @@ def test_background_updates_queue_and_play():
         "observerJob?.cancel()", "stopVoice()", "requestedUpdate.value = update.jobId",
         "$label thinking…", "$label ready — tap to hear", "Update from the specialist:", "Update from the architect:",
         "Aggiornamento dallo specialista:", "Aggiornamento dall'architetto:",
+        "Looking up...", "Sto cercando...", "Answer ready — tap to hear",
+        "Risposta pronta — tocca per ascoltare", "Here's what I found:", "Ecco cosa ho trovato:",
         "updateCaption = update.role to summary", "repo.speak(ChatMessage(text = summary",
         "requestedUpdate.value != null || (!heardSpeech && readyUpdates().isNotEmpty())",
     ):

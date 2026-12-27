@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -83,6 +84,7 @@ def test_direct_path():
 @pytest.mark.parametrize("prompt,role", [
     ("please refactor and debug this", "coder_escalation"),
     ("explain the architecture trade-offs", "architect_general"),
+    ("What is the weather in Rome today?", "research"),
 ])
 @pytest.mark.parametrize("lang", ["en", "it"])
 def test_escalation_flow(prompt, role, lang):
@@ -99,6 +101,28 @@ def test_escalation_flow(prompt, role, lang):
         assert job["spoken_summary"] == "Done. It works." and role in job["full_answer"]
         assert job["prompt_preview"] and job["completed_at"]
     assert any(h["text"] == "Done. It works." for h in va._SESSIONS["e1"].history)
+
+
+@pytest.mark.parametrize("role", sorted(va.ESCALATION_ROLES))
+def test_background_roles_use_repl(monkeypatch, role):
+    from src.api.routes import chat
+
+    state = SimpleNamespace(llm_primitives=object())
+
+    async def handle_chat(request, actual_state):
+        assert actual_state is state
+        assert request.prompt == "What is the weather in Rome today?"
+        assert request.force_mode == "repl"
+        assert request.role == ("frontdoor" if role == "research" else role)
+        return SimpleNamespace(answer="Weather answer")
+
+    monkeypatch.setattr(va, "get_state", lambda: state)
+    monkeypatch.setattr(chat, "_handle_chat", handle_chat)
+    request = SimpleNamespace(app=FastAPI())
+    request.app.state.llm_primitives = object()
+    assert asyncio.run(
+        va._run_role(request, "What is the weather in Rome today?", role)
+    ) == "Weather answer"
 
 
 def test_events_replay_ready():

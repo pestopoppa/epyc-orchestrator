@@ -56,22 +56,26 @@ class VoiceStreamClient(
     /** Sends the RAW text with a language tag; server normalizes (G4.6). */
     suspend fun speak(text: String, language: String, onPcm: (ByteArray, Int) -> Unit) {
         val json = JSONObject().put("input", text).put("language", language)
+            .put("voice", "beelzebub").put("seed", 42)
             .put("response_format", "pcm").toString()
         val request = Request.Builder().url(cfg().ttsBase + Paths.TTS_SPEECH)
             .post(json.toRequestBody("application/json".toMediaType())).build()
         http.newCall(request).consume { response ->
             if (!response.isSuccessful) throw IOException("TTS HTTP ${response.code}")
             val source = response.body!!.source()
-            val buffer = ByteArray(4096)
+            val buffer = ByteArray(4097)
+            var hasCarry = false
+            var carryByte: Byte = 0
             while (true) {
-                var count = source.read(buffer)
-                if (count <= 0) break
-                // AudioTrack expects complete PCM16 frames even when HTTP splits a sample.
-                if (count % 2 != 0) {
-                    buffer[count] = source.readByte()
-                    count++
-                }
-                onPcm(buffer, count)
+                val offset = if (hasCarry) 1 else 0
+                val count = source.read(buffer, offset, 4096)
+                if (count < 0) break
+                if (hasCarry) buffer[0] = carryByte
+                val totalBytes = offset + count
+                val alignedBytes = (totalBytes / 2) * 2
+                hasCarry = alignedBytes < totalBytes
+                if (hasCarry) carryByte = buffer[alignedBytes]
+                if (alignedBytes > 0) onPcm(buffer, alignedBytes)
             }
         }
     }

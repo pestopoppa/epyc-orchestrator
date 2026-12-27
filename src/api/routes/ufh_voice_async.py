@@ -48,6 +48,7 @@ _CODER_RE = re.compile(
     r"implementa\w*|specialista|scrivi (?:il )?codice)\b", re.I)
 _RESEARCH_RE = re.compile(
     r"\b(search|look ?up|find out|fact[- ]?check|verify|latest|current|recent|news|"
+    r"weather|temperature|forecast|rain|wind|meteo|tempo|stock|price|bitcoin|crypto|score|today|now|"
     r"history|historical|treaty|war|battle|president|prime minister|nobel|population|"
     r"when (?:was|did)|who (?:won|invented|discovered|wrote|signed)|what year|exact date|"
     r"cerca|verifica|notizie|storia|storico|quando (?:è|fu)|chi ha vinto|in che anno)\b", re.I)
@@ -147,6 +148,8 @@ def route_turn(prompt: str, session_id: str, language: str, effort: str) -> tupl
         return "coder_escalation", "complexity_cue"
     if effort == "ultra_fast":
         return "frontdoor", "ultra_fast"
+    if re.fullmatch(r"how are you(?: today)?[?!.]?", prompt.strip(), re.I):
+        return "frontdoor", "greeting"
     if _RESEARCH_RE.search(prompt):
         return "research", "factual_lookup_cue"
     try:
@@ -187,37 +190,37 @@ async def _run_role(request: Request, prompt: str, role: str) -> str:
         if asyncio.iscoroutine(out):
             out = await out
         return str(out)
-    # For background research/specialist/architect jobs, prefer the full tool-enabled
-    # orchestrator pipeline (web_search/SearXNG/Crawl4AI/REPL, NEVER force_mode='direct').
-    if role in ESCALATION_ROLES and getattr(request.app.state, "llm_primitives", None) is None:
-        state = get_state()
-        if getattr(state, "llm_primitives", None) is not None:
-            try:
-                from src.api.models import ChatRequest
-                from src.api.routes.chat import _handle_chat
+    if role in ESCALATION_ROLES:
+        from src.api.models import ChatRequest
+        from src.api.routes.chat import _handle_chat
 
-                chat_req = ChatRequest(
-                    prompt=prompt,
-                    real_mode=True,
-                    mock_mode=False,
-                    role=None if role == "research" else role,
-                )
-                resp = await _handle_chat(chat_req, state)
-                ans = str(getattr(resp, "answer", "") or "").strip()
-                if ans:
-                    return ans
-            except Exception as exc:
-                logger.warning("tool-enabled background _handle_chat fallback (%s): %s", role, exc)
+        state = get_state()
+        if getattr(state, "llm_primitives", None) is None:
+            raise HTTPException(status_code=503, detail="orchestrator backend not initialized")
+        response = await _handle_chat(
+            ChatRequest(
+                prompt=prompt,
+                real_mode=True,
+                mock_mode=False,
+                role="frontdoor" if role == "research" else role,
+                force_mode="repl",
+            ),
+            state,
+        )
+        answer = str(response.answer or "").strip()
+        if not answer:
+            raise RuntimeError("Tool-enabled background job returned no answer")
+        return answer
+
     prims = getattr(request.app.state, "llm_primitives", None) or get_state().llm_primitives
     if prims is None:
         raise HTTPException(status_code=503, detail="orchestrator backend not initialized")
-    effective_role = "frontdoor" if role == "research" else role
     loop = asyncio.get_running_loop()
     fut: asyncio.Future = loop.create_future()
 
     def work() -> None:
         try:
-            r = prims.llm_call(prompt, role=effective_role)
+            r = prims.llm_call(prompt, role=role)
             loop.call_soon_threadsafe(fut.set_result, str(getattr(r, "text", r)))
         except Exception as exc:
             loop.call_soon_threadsafe(fut.set_exception, exc)

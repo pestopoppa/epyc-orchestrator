@@ -223,13 +223,16 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             items(session.readyBackgroundQueue, key = { "ready:${it.jobId}" }) { update ->
-                                BackgroundVoicePill(update.role, ready = true) {
+                                BackgroundVoicePill(update.role, currentTurn.language, ready = true) {
                                     requestedUpdate.value = update.jobId
                                     interrupt()
                                 }
                             }
                             items(session.activeBackgroundJobs, key = { "active:${it.jobId}" }) { job ->
-                                BackgroundVoicePill(job.role, ready = false, enabled = job.jobId !in cancellingJobs) {
+                                BackgroundVoicePill(
+                                    job.role, currentTurn.language, ready = false,
+                                    enabled = job.jobId !in cancellingJobs,
+                                ) {
                                     cancellingJobs = cancellingJobs + job.jobId
                                     scope.launch {
                                         try {
@@ -297,6 +300,8 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
 private fun ReadyBackgroundUpdate.spokenText(language: String): String {
     val architect = role == "architect_general"
     val prefix = when {
+        role == "research" && language == Lang.IT -> "Ecco cosa ho trovato: "
+        role == "research" -> "Here's what I found: "
         language == Lang.IT && architect -> "Aggiornamento dall'architetto: "
         language == Lang.IT -> "Aggiornamento dallo specialista: "
         architect -> "Update from the architect: "
@@ -306,8 +311,27 @@ private fun ReadyBackgroundUpdate.spokenText(language: String): String {
 }
 
 @Composable
-private fun BackgroundVoicePill(role: String, ready: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    val label = if (role == "architect_general") "Architect" else "Specialist"
+private fun BackgroundVoicePill(
+    role: String,
+    language: String,
+    ready: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val label = when (role) {
+        "research" -> if (language == Lang.IT) "ricerca" else "Research"
+        "architect_general" -> "Architect"
+        else -> "Specialist"
+    }
+    val text = when {
+        role == "research" && ready && language == Lang.IT -> "Risposta pronta — tocca per ascoltare"
+        role == "research" && ready -> "Answer ready — tap to hear"
+        role == "research" && language == Lang.IT -> "Sto cercando..."
+        role == "research" -> "Looking up..."
+        ready -> "$label ready — tap to hear"
+        else -> "$label thinking…"
+    }
+    val cancelLabel = if (role == "research" && language == Lang.IT) "Annulla ricerca" else "Cancel $label"
     val pulse by rememberInfiniteTransition(label = "Background job").animateFloat(
         0.30f, 0.72f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "Pill pulse",
     )
@@ -316,14 +340,14 @@ private fun BackgroundVoicePill(role: String, ready: Boolean, enabled: Boolean =
     val border = BorderStroke(1.dp, color.copy(alpha = pulse))
     if (ready) {
         Surface(onClick = onClick, shape = shape, color = color.copy(alpha = pulse * 0.38f), border = border) {
-            Text("$label ready — tap to hear", Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
+            Text(text, Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
         }
     } else {
         Surface(shape = shape, color = color.copy(alpha = pulse * 0.24f), border = border) {
             Row(Modifier.padding(start = 16.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("$label thinking…", style = MaterialTheme.typography.labelLarge)
+                Text(text, style = MaterialTheme.typography.labelLarge)
                 IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.Close, "Cancel $label", Modifier.size(16.dp))
+                    Icon(Icons.Default.Close, cancelLabel, Modifier.size(16.dp))
                 }
             }
         }

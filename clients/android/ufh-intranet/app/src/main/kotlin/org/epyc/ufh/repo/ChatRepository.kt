@@ -337,6 +337,7 @@ class ChatRepository(
         player = playback
         try {
             voice.speak(message.text, message.language, playback::write)
+            playback.finishUtterance()
             playback.drain()
         } finally {
             if (player === playback) player = null
@@ -361,6 +362,7 @@ class ChatRepository(
                         launch { onStarted() }
                     }
                 }
+                playback.finishUtterance()
             }
             playback.drain()
         } finally {
