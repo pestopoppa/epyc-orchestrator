@@ -305,3 +305,19 @@ class TestPacket:
     def test_internal_handle_allowed(self):
         pkt = self._pkt(brief=_handle_text("x"), decisions=(), constraints=(), file_pointers=(), symbol_pointers=())
         assert validate_handoff_packet(pkt) == []
+
+
+def test_live_caller_chat_delegation_invokes_fidelity_audit(monkeypatch, caplog):
+    import logging
+
+    from src.api.routes import chat_delegation as cd
+
+    src = "Decision: use `Foo.bar()` in src/a/b.py\n" + "x " * 200
+    monkeypatch.delenv("ORCHESTRATOR_DELEGATION_FIDELITY_AUDIT", raising=False)
+    with caplog.at_level(logging.WARNING):
+        out = cd._audit_delegation_fidelity(src, "short", "coder")
+    assert out is not None and out["ok"] is False
+    assert "fidelity issue" in caplog.text
+    assert cd._audit_delegation_fidelity(src, src, "coder") is None
+    monkeypatch.setenv("ORCHESTRATOR_DELEGATION_FIDELITY_AUDIT", "0")
+    assert cd._audit_delegation_fidelity(src, "short", "coder") is None

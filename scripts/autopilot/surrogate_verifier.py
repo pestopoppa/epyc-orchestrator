@@ -105,6 +105,13 @@ def sanitize_task_for_verifier(task: Mapping[str, Any]) -> dict[str, Any]:
         if lowered in _ORACLE_EXACT_KEYS or any(lowered.startswith(p) for p in _ORACLE_PREFIXES):
             continue
         sanitized[key_str] = value
+    if os.environ.get("AUTOPILOT_VERIFIER_BLINDNESS_GUARD", "1") != "0":
+        try:
+            from src.autopilot_core.verifier_blindness_guard import strip_outcome_keys
+
+            sanitized = strip_outcome_keys(sanitized)
+        except Exception:  # fail-safe: never break verification on guard error
+            pass
     return sanitized
 
 

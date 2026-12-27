@@ -224,3 +224,26 @@ def test_futility_tracker():
     t3.record(0.0)
     t3.record(0.0)
     assert not t3.record(0.5) and t3.stale == 0
+
+
+def test_live_surrogate_verifier_strips_outcome_keys(monkeypatch):
+    from scripts.autopilot.surrogate_verifier import sanitize_task_for_verifier
+
+    task = {"qid": "q", "meta": {"passed": True, "note": "x"}}
+    monkeypatch.delenv("AUTOPILOT_VERIFIER_BLINDNESS_GUARD", raising=False)
+    assert sanitize_task_for_verifier(task)["meta"] == {"note": "x"}
+    monkeypatch.setenv("AUTOPILOT_VERIFIER_BLINDNESS_GUARD", "0")
+    assert sanitize_task_for_verifier(task)["meta"]["passed"] is True
+
+
+def test_live_prompt_forge_screen_blocks_hermetic_findings(monkeypatch):
+    from scripts.autopilot.species import prompt_forge as pf
+
+    code = "import os\nos._exit(0)\n"
+    forge = pf.PromptForge.__new__(pf.PromptForge)
+    monkeypatch.delenv("AUTOPILOT_HERMETIC_EVAL_GUARD", raising=False)
+    rep = forge._screen_code_mutation("", code, "src/x.py", is_new_file=True)
+    assert not rep.safe and "hermetic_eval_guard" in rep.reason
+    monkeypatch.setenv("AUTOPILOT_HERMETIC_EVAL_GUARD", "0")
+    rep = forge._screen_code_mutation("", code, "src/x.py", is_new_file=True)
+    assert "hermetic_eval_guard" not in rep.reason

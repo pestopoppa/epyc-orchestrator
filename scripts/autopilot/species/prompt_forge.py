@@ -1626,6 +1626,22 @@ class PromptForge:
                 False, MutationEffect.UNSAFE, (_truncate_reason(f"syntax error: {e}"),)
             )
 
+        # AP-HERMETIC-EVAL: block verifier-forging candidates before any verifier runs.
+        if os.environ.get("AUTOPILOT_HERMETIC_EVAL_GUARD", "1") != "0":
+            try:
+                from src.harness_loop.hermetic_eval_guard import scan_candidate
+
+                hermetic = scan_candidate({target_file: mutated})
+                if hermetic.blocked:
+                    codes = sorted(f.code for f in hermetic.findings if f.severity == "block")
+                    return StaticSafetyReport(
+                        False,
+                        MutationEffect.UNSAFE,
+                        (_truncate_reason(f"hermetic_eval_guard: {codes}"),),
+                    )
+            except Exception:  # fail-safe: guard errors never block mutations
+                log.debug("hermetic eval guard errored", exc_info=True)
+
         # MHS-12 must report UNSAFE even when removing forced routing also
         # triggers a generic REPLACE rejection below. Cache the static report;
         # every other existing validation keeps its original precedence.

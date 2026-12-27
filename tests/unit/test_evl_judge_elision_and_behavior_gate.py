@@ -137,3 +137,34 @@ def test_gate_enforces_each_control(key: str, value: float, status: str) -> None
 @pytest.mark.parametrize("quant", ["Q2_K", "Q8_0"])
 def test_gate_rejects_ablated_packs(flag: dict, quant: str) -> None:
     assert GATE.evaluate({**PACK, "quant": quant, **flag}, GOOD)["status"] == "rejected"
+
+
+def test_live_model_grader_uses_elision_guard(monkeypatch):
+    from src.pipeline_monitor import model_grader as mg
+
+    monkeypatch.delenv("ORCHESTRATOR_JUDGE_ELISION_GUARD", raising=False)
+    short = "a" * 100
+    assert mg._format_prompt({"prompt_template": "{answer}"}, {"answer": short}) == short
+    long = "b" * 9000
+    out = mg._format_prompt({"prompt_template": "{answer}"}, {"answer": long})
+    assert "chars elided of 9000 total" in out
+    monkeypatch.setenv("ORCHESTRATOR_JUDGE_ELISION_GUARD", "0")
+    assert mg._format_prompt({"prompt_template": "{answer}"}, {"answer": long}) == long[:3000]
+
+
+def test_live_model_grader_elided_verdict_inconclusive(monkeypatch):
+    import sys
+    import types
+
+    from src.pipeline_monitor import model_grader as mg
+
+    fake = types.ModuleType("seeding_orchestrator")
+    fake.call_orchestrator_forced = lambda **kw: {"answer": "pass"}
+    monkeypatch.setitem(sys.modules, "seeding_orchestrator", fake)
+    spec = {"prompt_template": "{answer}", "choice_strings": ["pass", "fail"],
+            "choice_scores": {"pass": 1.0}, "spec_name": "t"}
+    monkeypatch.delenv("ORCHESTRATOR_JUDGE_ELISION_GUARD", raising=False)
+    assert mg.grade_answer(spec, {"answer": "x" * 9000})["classification"] == "inconclusive"
+    assert mg.grade_answer(spec, {"answer": "x"})["classification"] == "pass"
+    monkeypatch.setenv("ORCHESTRATOR_JUDGE_ELISION_GUARD", "0")
+    assert mg.grade_answer(spec, {"answer": "x" * 9000})["classification"] == "pass"

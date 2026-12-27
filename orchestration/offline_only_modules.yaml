@@ -43,7 +43,6 @@ allowed_unwired_modules:
   src/autopilot_core/rotation_generalisation_observer.py: offline_tool
   src/autopilot_core/sandbox_patch_apply.py: p2_inventory_pending
   src/autopilot_core/selector_replay_freeze.py: offline_tool
-  src/autopilot_core/verifier_blindness_guard.py: p2_inventory_pending
   src/calibration/aisim_matrix.py: offline_tool
   src/classifiers/research_like.py: offline_tool
   src/cli_orch.py: cli_entrypoint
@@ -51,14 +50,12 @@ allowed_unwired_modules:
   src/context_plan_boundary_compaction.py: p2_inventory_pending
   src/dspy_signatures/config.py: offline_tool
   src/embedding_pool/fake.py: offline_tool
-  src/eval/judge_elision_guard.py: p2_inventory_pending
   src/generation_monitor.py: offline_tool
   src/gradio_ui.py: cli_entrypoint
   src/graph/_compat.py: p2_inventory_pending
   src/graph/langgraph/bridge.py: p2_inventory_pending
   src/graph/repeat_notice.py: offline_tool
   src/graph/stage2_scheduled_dispatch.py: p2_inventory_pending
-  src/harness_loop/hermetic_eval_guard.py: p2_inventory_pending
   src/harness_loop/opencode_trace_adapter.py: offline_tool
   src/harness_loop/pilot_run.py: cli_entrypoint
   src/harness_loop/scoped_composer.py: offline_tool
@@ -88,7 +85,6 @@ allowed_unwired_modules:
   src/repl_environment/result_handle_store.py: p2_inventory_pending
   src/repl_environment/tracebench_moraine_graph.py: offline_tool
   src/retrieval/federation.py: cli_entrypoint
-  src/routing/delegation_handoff_fidelity.py: p2_inventory_pending
   src/routing/dfly21_shared_kv_spec.py: offline_tool
   src/routing/embedding_text_normalizer.py: offline_tool
   src/routing/lrc1_routing_policy.py: cli_entrypoint

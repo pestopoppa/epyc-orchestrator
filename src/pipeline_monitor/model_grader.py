@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -125,6 +126,20 @@ def should_trigger(spec: dict[str, Any], diagnostic: dict[str, Any]) -> bool:
     return True
 
 
+def _judge_elision_guard_on() -> bool:
+    return os.environ.get("ORCHESTRATOR_JUDGE_ELISION_GUARD", "1") != "0"
+
+
+def _answer_for_judge(answer: str) -> tuple[str, dict[str, Any] | None]:
+    """Condense *answer* (3000-char cap) with explicit elision metadata."""
+    if not _judge_elision_guard_on():
+        return answer[:3000], None
+    from src.eval.judge_elision_guard import assemble_judge_trace
+
+    meta = assemble_judge_trace(answer, 3000)
+    return meta["text"], meta
+
+
 def _format_prompt(spec: dict[str, Any], diagnostic: dict[str, Any]) -> str:
     """Fill the spec's prompt template with diagnostic fields."""
     template = spec.get("prompt_template", "")
@@ -132,7 +147,7 @@ def _format_prompt(spec: dict[str, Any], diagnostic: dict[str, Any]) -> str:
     subs = {
         "question": diagnostic.get("question_id", ""),
         "expected": diagnostic.get("expected", ""),
-        "answer": diagnostic.get("answer", "")[:3000],  # truncate long answers
+        "answer": _answer_for_judge(diagnostic.get("answer", ""))[0],
         "scoring_method": diagnostic.get("scoring_method", ""),
         "passed": "pass" if diagnostic.get("passed") else "fail",
         "role_history": " → ".join(diagnostic.get("role_history", [])),
@@ -251,6 +266,19 @@ def grade_answer(
         outcome = "fished" if classification is not None else "parse_error"
 
     _record_grader_outcome(spec_name, outcome)
+
+    if outcome != "parse_error" and _judge_elision_guard_on():
+        from src.eval.judge_elision_guard import INCONCLUSIVE, evaluate_judge_verdict
+
+        _, elision_meta = _answer_for_judge(diagnostic.get("answer", ""))
+        if elision_meta and evaluate_judge_verdict(classification, elision_meta) == INCONCLUSIVE \
+                and elision_meta.get("elided"):
+            return {
+                "spec_name": spec_name,
+                "classification": INCONCLUSIVE,
+                "score": None,
+                "reasoning": answer_text[:1000],
+            }
 
     if outcome == "parse_error":
         return {

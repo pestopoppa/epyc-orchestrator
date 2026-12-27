@@ -144,6 +144,23 @@ def _min_synthesis_remaining_s(architect_role: str) -> float:
     return 120.0 if architect_role in DS41F_ROLES else 30.0
 
 
+def _audit_delegation_fidelity(source: str, delivered: str, role: str = "") -> dict | None:
+    """Non-blocking DCP-13 fidelity audit (log-only; kill-switch ORCHESTRATOR_DELEGATION_FIDELITY_AUDIT=0)."""
+    if os.environ.get("ORCHESTRATOR_DELEGATION_FIDELITY_AUDIT", "1") == "0":
+        return None
+    try:
+        from src.routing.delegation_handoff_fidelity import check_handoff_fidelity
+
+        rep = check_handoff_fidelity(source or "", delivered or "")
+        if rep.ok and not rep.truncated and not rep.handle_only:
+            return None
+        summary = rep.as_dict()
+        log.warning("delegation handoff fidelity issue role=%s: %s", role, summary)
+        return summary
+    except Exception:
+        return None
+
+
 def _latest_clean_report(full_reports: list[str]) -> str | None:
     for r in reversed(full_reports or []):
         if (
@@ -2599,6 +2616,7 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
                 skip_summary=report_rescued,
             )
             final_report = full_report if report_rescued else report_for_loop
+            _audit_delegation_fidelity(full_report, final_report, delegate_to)
             if report_handle:
                 stats["report_handles"].append(report_handle)
 
