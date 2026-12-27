@@ -331,6 +331,77 @@ async def _request_plan_steps(primitives, plan_prompt: str, planner_role: str) -
         )
 
 
+async def _execute_dispatch(
+    request: ChatRequest,
+    routing: RoutingResult,
+    primitives: LLMPrimitives,
+    state,
+    start_time: float,
+) -> ChatResponse | None:
+    """HS-19d stage 2 front door A (flags ``dispatch_gate_shadow`` / ``dispatch_plan``).
+
+    Returns None (today's path) unless the gate chose to split AND the plan ran. Any error
+    degrades to None; the shadow flag records the gate decision and changes nothing."""
+    if not request.real_mode:
+        return None
+    try:
+        return await _execute_dispatch_inner(request, routing, primitives, start_time)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- dispatch never breaks the default path
+        log.warning("dispatch stage failed (falling through to direct): %s", exc)
+        return None
+
+
+async def _execute_dispatch_inner(request, routing, primitives, start_time) -> ChatResponse | None:
+    from src.api.routes.chat_pipeline.scout_stage import _role_url
+    from src.dispatch import pipeline as dpipe
+    from src.dispatch import scheduler as dsched
+    from src.repl_environment import task_root as task_root_mod
+
+    feats = features()
+    consultant = str(resolve_planner_role())
+    names = {"frontdoor": "frontdoor", "worker": "worker_general", "coder": "coder_escalation",
+             "consultant": consultant}
+    roles = dpipe.RoleMap(urls={n: _role_url(primitives, n) for n in set(names.values())},
+                          consultant=consultant)
+
+    def planner(role: str, prompt: str, fmt: dict) -> str:
+        return primitives.llm_call(prompt, role=role, n_tokens=1500, skip_suffix=True,
+                                   json_schema=fmt["json_schema"]["schema"])
+
+    def transport(role: str, subtask: dict, inputs_text: str, cancel) -> str:
+        if cancel.is_set():
+            raise dsched.TransportError("cancelled")
+        body = subtask["instruction"] + (f"\n\n## Inputs\n{inputs_text}" if inputs_text else "")
+        return primitives.llm_call(body, role=role, n_tokens=1024)
+
+    decide = dpipe.make_typed_gate_decide(primitives, "frontdoor")
+    result = await asyncio.to_thread(
+        dpipe.run_pipeline, request, request.prompt, roles=roles, decide=decide,
+        call_planner=planner, transport=transport,
+        slots_reader=dsched.resolver_slots_reader(), scheduler_on=feats.dispatch_scheduler,
+        plan_on=feats.dispatch_plan, shadow_on=feats.dispatch_gate_shadow,
+        scope=task_root_mod.request_scope())
+    log.info("dispatch_plan record: %s", result.record,
+             extra=task_extra(task_id=routing.task_id, stage="dispatch", mode="dispatch"))
+    if not result.acted:
+        return None
+    if feats.dispatch_scout and result.gate is not None and result.gate.mode == "scout":
+        return None                                     # P3c: stage 6.8 hand-off lives upstream
+    synth_prompt = f"{result.block}\n\n## Task\n{request.prompt}"
+    answer = await asyncio.to_thread(primitives.llm_call, synth_prompt, role="frontdoor")
+    return ChatResponse(
+        answer=answer, turns=1 + len(result.selections),
+        tokens_used=primitives.total_tokens_generated, elapsed_seconds=time.perf_counter() - start_time,
+        mock_mode=False, real_mode=True, routed_to="dispatch", role_history=["frontdoor"],
+        routing_strategy="dispatch", mode="dispatch",
+        tokens_generated=primitives.total_tokens_generated,
+        formalization_applied=routing.formalization_applied,
+        skills_retrieved=len(routing.skill_ids), skill_ids=routing.skill_ids,
+    )
+
+
 async def _execute_proactive(
     request: ChatRequest,
     routing: RoutingResult,
@@ -350,6 +421,11 @@ async def _execute_proactive(
     - Architect already selected (avoids double-entry with _execute_delegated)
     - Plan parsing fails or produces < 2 steps
     """
+    if features().dispatch_plan or features().dispatch_gate_shadow:
+        # HS-19d: strictly flag-guarded; flags off never reaches this branch (byte-identical).
+        dispatched = await _execute_dispatch(request, routing, primitives, state, start_time)
+        if dispatched is not None:
+            return dispatched
     if not (features().parallel_execution and request.real_mode):
         return None
     _force_role = getattr(request, "force_role", None)

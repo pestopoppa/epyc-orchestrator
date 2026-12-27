@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pestopoppa/amd-epyc-inference/schemas/dispatch_plan.v1.schema.json",
+  "title": "epyc.dispatch_plan.v1",
+  "description": "HS-19d stage 2 dispatch plan. Model-filled fields only; the server adds plan_id, capacity snapshot and selected roles. additionalProperties=false everywhere: no model/role/actor/x_* key can appear.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "objective", "subtasks", "aggregate"],
+  "properties": {
+    "schema": {"const": "epyc.dispatch_plan.v1"},
+    "objective": {"type": "string", "minLength": 1, "maxLength": 1000},
+    "subtasks": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "instruction", "inputs", "depends_on", "expects"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^S[1-9][0-9]{0,2}$"},
+          "type": {"type": "string", "enum": ["read", "search", "summarize", "code", "reason", "verify"]},
+          "instruction": {"type": "string", "minLength": 1, "maxLength": 4000},
+          "inputs": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {"type": "object", "additionalProperties": false, "required": ["kind"],
+                 "properties": {"kind": {"const": "request"}}},
+                {"type": "object", "additionalProperties": false, "required": ["kind", "value"],
+                 "properties": {"kind": {"const": "path"}, "value": {"type": "string", "minLength": 1}}},
+                {"type": "object", "additionalProperties": false, "required": ["kind", "ref"],
+                 "properties": {"kind": {"const": "subtask"}, "ref": {"type": "string", "pattern": "^S[1-9][0-9]{0,2}$"}}}
+              ]
+            }
+          },
+          "depends_on": {"type": "array", "items": {"type": "string", "pattern": "^S[1-9][0-9]{0,2}$"}},
+          "expects": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["format", "max_chars"],
+            "properties": {
+              "format": {"type": "string", "enum": ["text", "json"]},
+              "json_schema": {"type": "object"},
+              "max_chars": {"type": "integer", "minimum": 1, "maximum": 4000}
+            }
+          },
+          "hints": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"difficulty": {"type": "string", "enum": ["routine", "hard"]}}
+          }
+        }
+      }
+    },
+    "aggregate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["instruction"],
+      "properties": {"instruction": {"type": "string", "minLength": 1, "maxLength": 2000}}
+    }
+  }
+}
