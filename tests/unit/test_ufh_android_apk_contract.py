@@ -12,6 +12,7 @@ PROJ = ROOT / "clients/android/ufh-intranet"
 KT = PROJ / "app/src/main/kotlin/org/epyc/ufh"
 INSTALL = ROOT / "scripts/android/install.sh"
 ANS = "{http://schemas.android.com/apk/res/android}"
+TNS = "{http://schemas.android.com/tools}"
 
 
 def _kt(rel: str) -> str:
@@ -40,7 +41,10 @@ def test_g41_schemas_align_with_server():
 
 def test_g42_manifest_and_nsc():
     m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
-    perms = {p.get(ANS + "name") for p in m.findall("uses-permission")}
+    declarations = m.findall("uses-permission")
+    removed = {p.get(ANS + "name") for p in declarations if p.get(TNS + "node") == "remove"}
+    assert removed == {"${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"}
+    perms = {p.get(ANS + "name") for p in declarations} - removed
     assert perms == {
         "android.permission.INTERNET",
         "android.permission.RECORD_AUDIO",
@@ -65,6 +69,8 @@ def test_g42_manifest_and_nsc():
     }
     bad = re.compile(r"firebase|play-services|gms|crashlytics|analytics|sentry|agpl|cc-by-nc|mitnc", re.I)
     for p in PROJ.rglob("*"):
+        if {"build", ".gradle"} & set(p.relative_to(PROJ).parts):
+            continue
         if p.suffix in {".kt", ".kts", ".properties", ".pro", ".xml"}:
             assert not bad.search(p.read_text()), p
 
@@ -74,19 +80,19 @@ def test_runtime_microphone_permission_and_window_insets():
     assert "LocalContext.current" in screen
     assert "ActivityResultContracts.RequestPermission()" in screen
     press = screen.split("awaitEachGesture {", 1)[1]
-    assert "ContextCompat.checkSelfPermission(" in press
-    assert "== PackageManager.PERMISSION_GRANTED" in press
-    denied = press.split("if (!granted)", 1)[1]
+    assert "ContextCompat.checkSelfPermission(" in screen
+    assert "== PackageManager.PERMISSION_GRANTED" in screen
+    denied = press.split("if (!hasMicrophone())", 1)[1]
     assert denied.index("microphonePermission.launch(Manifest.permission.RECORD_AUDIO)") < denied.index(
         "return@awaitEachGesture"
-    ) < denied.index("repo.pttPress()")
-    assert "Modifier.fillMaxWidth().height(52.dp).pointerInput(Unit)" in screen
+    ) < denied.index("startPtt(released)")
     assert "awaitFirstDown(requireUnconsumed = false)" in press
     assert "down.consume()" in press and "waitForUpOrCancellation()" in press
-    assert "scope.async(Dispatchers.IO) { repo.pttPress() }" in press
-    assert "Microphone permission required for push-to-talk" in screen
-    assert "Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)" in screen
-    assert "verticalScroll(rememberScrollState())" in screen
+    assert "withContext(Dispatchers.IO) { recorder.start()" in screen
+    assert "withContext(NonCancellable + Dispatchers.IO) { recorder.stop() }" in screen
+    assert "if (granted && permissionForVoice) openVoice()" in screen
+    for modifier in ("statusBarsPadding()", "navigationBarsPadding()", "imePadding()"):
+        assert modifier in screen
     assert "enableEdgeToEdge()" in _kt("ui/MainActivity.kt")
     manifest = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
     assert manifest.find("application/activity").get(ANS + "windowSoftInputMode") == "adjustResize"
@@ -97,9 +103,10 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
-    assert re.search(r"^\s*versionCode = 3$", deps, re.M)
-    assert re.search(r'^\s*versionName = "0\.1\.2"$', deps, re.M)
+    assert re.search(r"^\s*versionCode = 4$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.2\.0"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
+    assert 'implementation("androidx.compose.material:material-icons-extended")' in deps
     assert not re.search(r':\+"|latest\.release', deps)
     for d in ("ui", "repo", "transport", "audio"):
         assert (KT / d).is_dir()
@@ -123,7 +130,7 @@ def test_g44_install_script():
 def test_g45_repository_backoff_and_error_state():
     r = _kt("repo/ChatRepository.kt")
     assert "BACKOFF_CAP_MS = 8000L" in r and "MAX_RETRIES" in r and "1000L shl attempt" in r
-    assert "Server unreachable" in r and "catch (t: Throwable)" in r
+    assert "Server unreachable" in r and "catch (error: IOException)" in r
 
 
 def test_g46_server_side_italian_tts_normalization():
@@ -156,13 +163,15 @@ def test_option_a_voice_transport():
     assert 'addFormDataPart("model", SttModels.OPTION_A)' in voice
     assert "language == Lang.EN || language == Lang.IT" in voice
     assert 'addFormDataPart("stream", "true")' in voice
-    assert 'snapshot.getBoolean("final")) return snapshot.getString("text")' in voice
+    assert 'snapshot.getBoolean("final")) return@consume text' in voice
+    assert 'snapshot.getString("text")' in voice
+    assert "invokeOnCancellation { cancel() }" in _kt("transport/CallResponse.kt")
     assert 'JSONObject().put("input", text).put("language", language)' in voice
     assert "cfg().ttsBase + Paths.TTS_SPEECH" in voice
     assert 'UFH_CANCEL = "/v1/ufh/cancel"' in schemas
     barge_in = voice.split("fun bargeIn", 1)[1]
-    assert barge_in.index("stopPlayback()") < barge_in.index("it.cancel()")
-    assert barge_in.index("it.cancel()") < barge_in.index("cfg().apiBase + Paths.UFH_CANCEL")
+    assert barge_in.index("stopPlayback()") < barge_in.index("cancelRequests()")
+    assert barge_in.index("cancelRequests()") < barge_in.index("cfg().apiBase + Paths.UFH_CANCEL")
 
 
 def test_wiring_feedback_cancel_and_buttons():
@@ -176,11 +185,11 @@ def test_wiring_feedback_cancel_and_buttons():
     v = _kt("transport/VoiceStreamClient.kt")
     assert "Paths.UFH_CANCEL" in v and v.index("stopPlayback()") < v.index("Paths.UFH_CANCEL")
     r = _kt("repo/ChatRepository.kt")
-    for tok in ("Paths.UFH_FEEDBACK", "voice.bargeIn", "player.stopAndFlush", "fun attach", "fun pttPress", "fun pttRelease"):
+    for tok in ("Paths.UFH_FEEDBACK", "voice.bargeIn", "player?.stopAndFlush", "fun attach", "job.cancel()"):
         assert tok in r
     c = _kt("ui/ChatScreen.kt")
     assert not re.search(r"Button\(onClick = \{\s*\}\)\s*\{\s*Text\(", c)
-    for tok in ("repo.feedback(", "repo.cancel()", "repo.pttPress()", "repo.pttRelease(", "repo.attach(", "picker.launch"):
+    for tok in ("repo.feedback(session.id, message", "repo::interrupt", "repo.transcribe(", "picker.launch", "repo.send(turn, file)"):
         assert tok in c
 
 
@@ -192,7 +201,9 @@ def test_recording_is_uploaded_as_wav():
     for marker in ('"RIFF"', '"WAVEfmt "', '"data"', "ByteOrder.LITTLE_ENDIAN"):
         assert marker in recorder
     repo = _kt("repo/ChatRepository.kt")
-    assert "wav.size <= 44" in repo and "voice.transcribe(wav, language)" in repo
+    assert "wav.size > 44" in _kt("ui/ChatScreen.kt")
+    assert "voice.transcribe(wav, language, onPartial)" in repo
+    assert "PushToTalkRecorder.pcm16ToWav" in _kt("audio/VadRecorder.kt")
 
 
 def test_host_settings_persist_and_test_connection():
@@ -202,7 +213,7 @@ def test_host_settings_persist_and_test_connection():
     assert 'putString("host", it.host.trim()).apply()' in activity
     assert '"192.168.2.121"' in activity
     screen = _kt("ui/ChatScreen.kt")
-    assert 'Text("host: ${cfg.host}"' in screen and 'Text("Test")' in screen
+    assert 'Text("LAN host")' in screen and 'Text("Test")' in screen
     assert "val trimmedHost = host.trim()" in screen
     assert "withContext(Dispatchers.IO) { repo.testConnection(endpoint) }" in screen
     repo = _kt("repo/ChatRepository.kt")
@@ -247,7 +258,54 @@ def test_lan_apk_upgrade_contract():
 
     screen = _kt("ui/ChatScreen.kt")
     assert "LaunchedEffect(cfg.host)" in screen
-    upgrade_button = screen.split('Text("Settings")', 1)[1].split('Text("host:', 1)[0]
-    assert '?: "Upgrade"' in upgrade_button and '"Upgrade v' in upgrade_button
+    assert "it.versionCode > AppUpdater.currentVersionCode(context)" in screen
+    assert 'Text("Update")' in screen and 'Text("1-Tap Upgrade"' in screen
+    upgrade_button = screen.split("fun upgrade()", 1)[1].split("fun selectedEndpoint()", 1)[0]
     assert upgrade_button.index("AppUpdater.checkLatest") < upgrade_button.index("AppUpdater.downloadAndVerify")
     assert upgrade_button.index("AppUpdater.downloadAndVerify") < upgrade_button.index("AppUpdater.launchInstall")
+
+
+def test_multi_session_markdown_chat_composer():
+    screen = _kt("ui/ChatScreen.kt")
+    for marker in (
+        "ModalNavigationDrawer(", "repo.newSession()", "repo.selectSession(", "repo.deleteSession(",
+        "LazyColumn(", "listState.scrollToItem(", "MarkdownText(message.text)", "IconToggleButton(",
+        "repo.speak(message)", "BasicTextField(", "maxLines = 5", "Icons.Default.GraphicEq",
+        'picker.launch(arrayOf("image/*", "application/pdf"))',
+    ):
+        assert marker in screen
+    history = _kt("repo/ChatHistory.kt")
+    assert 'putString("chat_history"' in history and 'getString("chat_history"' in history
+    markdown = _kt("ui/MarkdownText.kt")
+    for marker in (
+        "fun MarkdownText", "FontWeight.Bold", "FontStyle.Italic", "FontFamily.Monospace",
+        'marker.startsWith("```")', "CopyButton(block.text", "setPrimaryClip(",
+    ):
+        assert marker in markdown
+
+
+def test_hands_free_voice_loop_and_barge_in():
+    overlay = _kt("ui/VoiceModeOverlay.kt")
+    for marker in (
+        "Canvas(", "animateFloatAsState", "vad.record(trigger)", "VoicePhase.Listening",
+        "VoicePhase.Thinking", "VoicePhase.Speaking", "repo.transcribe(wav, turn.language)",
+        "repo.send(turn.copy(prompt = user))", "repo.speak(reply)", "delay(250)",
+        "repo::interrupt", "DisposableEffect", "loopJob?.cancel()", "Tap orb to send now",
+        "partial.collectAsState()", "MarkdownText(message.text)",
+    ):
+        assert marker in overlay
+    vad = _kt("audio/VadRecorder.kt")
+    for marker in (
+        "AudioRecord.READ_NON_BLOCKING", "CALIBRATION_MS = 250", "TRAILING_SILENCE_MS = 1300",
+        "MAX_TURN_MS = 30_000", "maxOf(MIN_SPEECH_RMS, noiseFloor * 2.5f)",
+        "record.release()", "sendNow.tryReceive()",
+    ):
+        assert marker in vad
+    player = _kt("audio/StreamingAudioPlayer.kt")
+    assert "rate: Int = 24000" in player and "AudioTrack.WRITE_NON_BLOCKING" in player
+    stop = player.split("fun stopAndFlush()", 1)[1]
+    assert stop.index("track.pause()") < stop.index("track.flush()")
+    repo = _kt("repo/ChatRepository.kt")
+    interrupt = repo.split("fun interrupt(", 1)[1].split("fun stopPlayback(", 1)[0]
+    assert "stopPlayback = { player?.stopAndFlush() }" in interrupt
+    assert "cancelRequests = { job.cancel() }" in interrupt

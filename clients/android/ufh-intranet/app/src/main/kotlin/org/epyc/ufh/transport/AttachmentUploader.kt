@@ -18,10 +18,10 @@ object AttachmentRules {
 class AttachmentUploader(
     private val cfg: () -> EndpointConfig,
     private val token: () -> String?,
-    private val http: OkHttpClient = OkHttpClient(),
+    private val http: OkHttpClient = OkHttpClient.Builder().followRedirects(false).build(),
 ) {
     /** Multipart upload to /v1/documents/process/upload (field `file`). Returns response JSON. */
-    fun upload(name: String, mime: String, bytes: ByteArray): String {
+    suspend fun upload(name: String, mime: String, bytes: ByteArray): String {
         AttachmentRules.validate(mime, bytes.size.toLong())
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart(MultipartFields.FILE, name, bytes.toRequestBody(mime.toMediaType()))
@@ -31,9 +31,9 @@ class AttachmentUploader(
             .addFormDataPart(MultipartFields.DESCRIBE_FIGURES, "false").build()
         val req = Request.Builder().url(cfg().apiBase + Paths.DOCUMENT_UPLOAD)
             .apply { token()?.let { header("Authorization", "Bearer $it") } }.post(body).build()
-        http.newCall(req).execute().use {
+        return http.newCall(req).consume {
             if (!it.isSuccessful) throw java.io.IOException("HTTP ${it.code}")
-            return it.body!!.string()
+            it.body!!.string()
         }
     }
 }

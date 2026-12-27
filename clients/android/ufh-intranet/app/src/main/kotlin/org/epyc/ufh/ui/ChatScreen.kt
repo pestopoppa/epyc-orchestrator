@@ -2,227 +2,594 @@ package org.epyc.ufh.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import kotlinx.coroutines.*
 import org.epyc.ufh.BuildConfig
+import org.epyc.ufh.audio.PushToTalkRecorder
+import org.epyc.ufh.repo.ChatAttachment
+import org.epyc.ufh.repo.ChatMessage
 import org.epyc.ufh.repo.ChatRepository
 import org.epyc.ufh.transport.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig) -> Unit) {
-    val st by repo.state.collectAsState()
+    val state by repo.state.collectAsState()
+    val session = state.active
     val scope = rememberCoroutineScope()
-    var prompt by remember { mutableStateOf("") }
-    var effort by remember { mutableStateOf("balanced") }
-    var terse by remember { mutableStateOf(0f) }
-    var lang by remember { mutableStateOf(Lang.EN) }
-    var showSettings by remember { mutableStateOf(false) }
-    var host by remember { mutableStateOf(cfg.host) }
-    var connectionStatus by remember { mutableStateOf<String?>(null) }
-    var testing by remember { mutableStateOf(false) }
-
     val context = LocalContext.current
+    val focus = LocalFocusManager.current
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    var deleting by remember { mutableStateOf<String?>(null) }
+    var prompt by rememberSaveable(session.id) { mutableStateOf("") }
+    var attachment by remember(session.id) { mutableStateOf<ChatAttachment?>(null) }
+    var picking by remember { mutableStateOf(false) }
+    var effort by rememberSaveable { mutableStateOf("balanced") }
+    var terse by rememberSaveable { mutableFloatStateOf(0f) }
+    var lang by rememberSaveable { mutableStateOf(Lang.EN) }
+    var host by remember(cfg.host) { mutableStateOf(cfg.host) }
+    var connectionStatus by remember(cfg.host) { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var chatJob by remember { mutableStateOf<Job?>(null) }
+    var speechJob by remember { mutableStateOf<Job?>(null) }
+    var speakingId by remember { mutableStateOf<String?>(null) }
+    var pttJob by remember { mutableStateOf<Job?>(null) }
+    var pttStatus by remember { mutableStateOf<String?>(null) }
+    var voiceOpen by remember { mutableStateOf(false) }
+    val sessionLocked = state.streamingId != null || pttJob != null || picking
+    val options = ChatTurn("", effort, terse.toDouble(), language = lang)
+
     var availableUpgrade by remember(cfg.host) { mutableStateOf<ApkRelease?>(null) }
     var upgradeStatus by remember(cfg.host) { mutableStateOf<String?>(null) }
-    var upgradeError by remember(cfg.host) { mutableStateOf<String?>(null) }
     var upgrading by remember { mutableStateOf(false) }
-
     LaunchedEffect(cfg.host) {
         try {
             val latest = AppUpdater.checkLatest(cfg)
             if (!upgrading) {
                 availableUpgrade = latest.takeIf { it.versionCode > AppUpdater.currentVersionCode(context) }
+                upgradeStatus = if (availableUpgrade == null) "Up to date" else null
             }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            // A manual check reports errors when the user requests an upgrade.
+            if (!upgrading) upgradeStatus = "Update check unavailable"
         }
     }
 
-    var microphoneStatus by remember { mutableStateOf<String?>(null) }
-    val microphonePermissionRequired = "Microphone permission required for push-to-talk"
+    fun upgrade() {
+        upgrading = true
+        upgradeStatus = "Checking for updates…"
+        scope.launch {
+            try {
+                val latest = AppUpdater.checkLatest(cfg)
+                availableUpgrade = latest.takeIf { it.versionCode > AppUpdater.currentVersionCode(context) }
+                if (availableUpgrade == null) {
+                    upgradeStatus = "Up to date"
+                } else {
+                    val apk = AppUpdater.downloadAndVerify(context, cfg, latest) { status ->
+                        withContext(Dispatchers.Main) { upgradeStatus = status }
+                    }
+                    upgradeStatus = if (AppUpdater.launchInstall(context, apk)) "Installer opened"
+                    else "Allow installs from UFH Intranet, then tap Upgrade again"
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                upgradeStatus = "Upgrade failed: ${error.message}"
+            } finally {
+                upgrading = false
+            }
+        }
+    }
+
+    fun selectedEndpoint(): EndpointConfig? {
+        val trimmedHost = host.trim()
+        if (EndpointConfig.isAllowedIntranetHost(trimmedHost)) return cfg.copy(host = trimmedHost)
+        connectionStatus = "Host must be LAN/Tailscale"
+        return null
+    }
+
+    fun hasMicrophone() = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    var permissionForVoice by remember { mutableStateOf(false) }
+    fun openVoice() {
+        if (chatJob?.isActive == true || pttJob != null || picking) return
+        speechJob?.let(repo::stopPlayback)
+        speechJob = null
+        speakingId = null
+        pttStatus = null
+        repo.reportError(null)
+        focus.clearFocus()
+        voiceOpen = true
+    }
+
     val microphonePermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        microphoneStatus = if (granted) "Hold to talk to start recording" else microphonePermissionRequired
+        pttStatus = when {
+            !granted -> "Microphone permission required"
+            !permissionForVoice -> "Hold to talk"
+            else -> null
+        }
+        if (granted && permissionForVoice) openVoice()
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) scope.launch(Dispatchers.IO) {
-            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
-            repo.attach(uri.lastPathSegment ?: "attachment", mime, bytes)
+    fun requestVoice() {
+        if (hasMicrophone()) openVoice() else {
+            permissionForVoice = true
+            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    MaterialTheme { Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AssistChip(onClick = {}, label = { Text("role: ${st.role}") })
-            Spacer(Modifier.weight(1f))
-            TextButton(enabled = !upgrading, onClick = {
-                host = cfg.host
-                connectionStatus = null
-                showSettings = true
-            }) { Text("Settings") }
-            TextButton(enabled = !upgrading, onClick = {
-                upgrading = true
-                upgradeError = null
-                upgradeStatus = "Checking for updates..."
-                scope.launch {
-                    try {
-                        val latest = AppUpdater.checkLatest(cfg)
-                        if (latest.versionCode <= AppUpdater.currentVersionCode(context)) {
-                            availableUpgrade = null
-                            upgradeStatus = "Up to date (v${BuildConfig.VERSION_NAME})"
-                        } else {
-                            availableUpgrade = latest
-                            val apk = AppUpdater.downloadAndVerify(context, cfg, latest) { status ->
-                                withContext(Dispatchers.Main) { upgradeStatus = status }
-                            }
-                            upgradeStatus = "Launching installer..."
-                            if (!AppUpdater.launchInstall(context, apk)) {
-                                upgradeStatus = "Allow 'Install unknown apps' for UFH Intranet, then tap Upgrade again"
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            picking = true
+            scope.launch {
+                try {
+                    attachment = withContext(Dispatchers.IO) { readAttachment(context, uri) }
+                    repo.reportError(null)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    repo.reportError("Attach failed: ${error.message}")
+                } finally {
+                    picking = false
+                }
+            }
+        }
+    }
+
+    // Gesture completion and composition cancellation both release the recorder.
+    val recorder = remember { PushToTalkRecorder() }
+    val startPtt by rememberUpdatedState<(CompletableDeferred<Boolean>) -> Unit>({ released ->
+        if (pttJob == null && chatJob?.isActive != true && !picking) {
+            speechJob?.let(repo::stopPlayback)
+            val language = lang
+            pttStatus = "Recording… release to transcribe"
+            pttJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                var recording = false
+                try {
+                    var wav: ByteArray
+                    val transcribe = try {
+                        withContext(Dispatchers.IO) { recorder.start(); recording = true }
+                        released.await()
+                    } finally {
+                        wav = if (recording) withContext(NonCancellable + Dispatchers.IO) { recorder.stop() }
+                        else ByteArray(0)
+                    }
+                    if (transcribe && wav.size > 44) {
+                        pttStatus = "Transcribing…"
+                        val said = repo.transcribe(wav, language).trim()
+                        if (said.isNotBlank()) prompt = listOf(prompt, said).filter { it.isNotBlank() }.joinToString(" ")
+                    } else if (transcribe) {
+                        repo.reportError("Recording too short")
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    repo.reportError("Microphone request failed: ${error.message}")
+                } finally {
+                    pttStatus = null
+                    pttJob = null
+                }
+            }
+        }
+    })
+
+    DisposableEffect(Unit) {
+        onDispose { speechJob?.let(repo::stopPlayback) }
+    }
+
+    if (voiceOpen) {
+        VoiceModeOverlay(repo, options) { voiceOpen = false }
+        return
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        gesturesEnabled = drawer.isOpen,
+        drawerContent = {
+            ModalDrawerSheet(Modifier.widthIn(max = 340.dp), windowInsets = WindowInsets(0, 0, 0, 0)) {
+                Column(
+                    Modifier.fillMaxHeight().statusBarsPadding().navigationBarsPadding().imePadding()
+                        .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        enabled = !sessionLocked,
+                        onClick = {
+                            speechJob?.let(repo::stopPlayback)
+                            repo.newSession()
+                            scope.launch { drawer.close() }
+                        },
+                    ) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("New chat") }
+                    state.sessions.forEach { saved ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            NavigationDrawerItem(
+                                label = { Text(saved.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                selected = saved.id == session.id,
+                                onClick = {
+                                    if (!sessionLocked) {
+                                        speechJob?.let(repo::stopPlayback)
+                                        repo.selectSession(saved.id)
+                                        scope.launch { drawer.close() }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(enabled = !sessionLocked, onClick = { deleting = saved.id }) {
+                                Icon(Icons.Default.DeleteOutline, "Delete ${saved.title}", Modifier.size(19.dp))
                             }
                         }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        upgradeStatus = null
-                        upgradeError = "Upgrade failed: ${error.message ?: error.javaClass.simpleName}"
-                    } finally {
-                        upgrading = false
                     }
-                }
-            }) { Text(availableUpgrade?.let { "Upgrade v${it.versionName}" } ?: "Upgrade") }
-        }
-        Text("host: ${cfg.host}")
-        upgradeStatus?.let { Text(it) }
-        upgradeError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Row { Effort.ALL.forEach { e -> FilterChip(selected = effort == e, onClick = { effort = e }, label = { Text(e) }) } }
-        Text("Terseness ${"%.1f".format(terse)}")
-        Slider(value = terse, onValueChange = { terse = it }, valueRange = 0f..2f)
-        Row { listOf(Lang.EN, Lang.IT).forEach { l -> FilterChip(selected = lang == l, onClick = { lang = l }, label = { Text(l.uppercase()) }) } }
-        Text(st.text, Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()))
-        microphoneStatus?.let { Text(it) }
-        st.status?.let { Text(it) }
-        st.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Row { listOf(Feedback.ACCEPT, Feedback.REJECT, Feedback.REVISE).forEach { f -> TextButton(onClick = { scope.launch(Dispatchers.IO) { repo.feedback(f, if (f == Feedback.REVISE) prompt else null) } }) { Text(f) } } }
-        OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth())
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                enabled = prompt.isNotBlank() && !st.streaming && st.status == null,
-                onClick = {
-                    val turn = ChatTurn(prompt, effort, terse.toDouble(), language = lang)
-                    scope.launch(Dispatchers.IO) { repo.send(turn) }
-                },
-            ) { Text("Send") }
-            Button(onClick = { picker.launch("*/*") }) { Text("Attach") }
-            Button(onClick = { scope.launch(Dispatchers.IO) { repo.cancel() } }) { Text("Cancel") }
-        }
-        Surface(
-            tonalElevation = 4.dp,
-            modifier = Modifier.fillMaxWidth().height(52.dp).pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-                    val granted = ContextCompat.checkSelfPermission(
-                        context, Manifest.permission.RECORD_AUDIO,
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (!granted) {
-                        microphoneStatus = microphonePermissionRequired
-                        microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                        return@awaitEachGesture
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = ChatHairline)
+                    Text("Settings", style = MaterialTheme.typography.titleMedium)
+                    Text("Effort", color = MaterialTheme.colorScheme.secondary)
+                    Effort.ALL.chunked(2).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { choice ->
+                                FilterChip(selected = effort == choice, onClick = { effort = choice },
+                                    label = { Text(choice) })
+                            }
+                        }
                     }
-                    microphoneStatus = null
-                    val selectedLanguage = lang
-                    val selectedEffort = effort
-                    val selectedTerseness = terse.toDouble()
-                    val started = scope.async(Dispatchers.IO) { repo.pttPress() }
-                    var released = false
-                    try {
-                        val up = waitForUpOrCancellation()
-                        up?.consume()
-                        released = up != null
-                    } finally {
-                        scope.launch(Dispatchers.IO) {
-                            if (started.await()) {
-                                val said = repo.pttRelease(selectedLanguage, transcribe = released)
-                                if (said.isNotBlank()) {
-                                    withContext(Dispatchers.Main) { prompt = said }
-                                    repo.send(ChatTurn(said, selectedEffort, selectedTerseness, language = selectedLanguage))
-                                    repo.speakAnswer()
+                    Text("Terseness ${"%.1f".format(terse)}")
+                    Slider(value = terse, onValueChange = { terse = it }, valueRange = 0f..2f)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Language")
+                        listOf(Lang.EN, Lang.IT).forEach { choice ->
+                            FilterChip(selected = lang == choice, onClick = { lang = choice },
+                                label = { Text(choice.uppercase()) })
+                        }
+                    }
+                    OutlinedTextField(
+                        host, { host = it; connectionStatus = null },
+                        Modifier.fillMaxWidth(), label = { Text("LAN host") }, singleLine = true,
+                        enabled = !testing && !upgrading && !sessionLocked,
+                    )
+                    Row {
+                        TextButton(enabled = !testing && !upgrading && !sessionLocked, onClick = {
+                            selectedEndpoint()?.let(onCfg)
+                        }) { Text("Save") }
+                        TextButton(enabled = !testing, onClick = {
+                            val endpoint = selectedEndpoint() ?: return@TextButton
+                            testing = true
+                            connectionStatus = "Testing…"
+                            scope.launch {
+                                try {
+                                    connectionStatus = withContext(Dispatchers.IO) { repo.testConnection(endpoint) }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    connectionStatus = "Connection failed: ${error.message}"
+                                } finally {
+                                    testing = false
                                 }
                             }
+                        }) { Text("Test") }
+                    }
+                    connectionStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp), color = ChatHairline)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("1-Tap Upgrade", style = MaterialTheme.typography.titleSmall)
+                            Text("Installed v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall)
+                            availableUpgrade?.let { Text("Available v${it.versionName}", style = MaterialTheme.typography.bodySmall) }
+                        }
+                        TextButton(enabled = !upgrading, onClick = ::upgrade) { Text("Upgrade") }
+                    }
+                    upgradeStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        },
+    ) {
+        Surface(color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Beelzebub", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(effort, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { focus.clearFocus(); scope.launch { drawer.open() } }) {
+                            Icon(Icons.Default.Menu, "Open chat menu")
+                        }
+                    },
+                    actions = {
+                        availableUpgrade?.let {
+                            AssistChip(onClick = { focus.clearFocus(); scope.launch { drawer.open() } },
+                                label = { Text("Update") }, trailingIcon = {
+                                    Icon(Icons.Default.SystemUpdate, "v${it.versionName} available", Modifier.size(16.dp))
+                                })
+                        }
+                        IconButton(enabled = !sessionLocked, onClick = ::requestVoice) {
+                            Icon(Icons.Default.GraphicEq, "Conversational voice mode")
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                )
+
+                val messages = session.messages
+                if (messages.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text("How can I help?", style = MaterialTheme.typography.headlineSmall)
+                    }
+                } else {
+                    val listState = rememberLazyListState()
+                    LaunchedEffect(session.id, messages.size, messages.last().text) {
+                        listState.scrollToItem(0)
+                    }
+                    LazyColumn(
+                        Modifier.weight(1f).fillMaxWidth(), state = listState, reverseLayout = true,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp),
+                    ) {
+                        items(messages.asReversed(), key = { it.id }) { message ->
+                            ChatRow(
+                                message, state.streamingId == message.id, speakingId == message.id,
+                                canSpeak = !sessionLocked,
+                                onFeedback = { signal -> scope.launch { repo.feedback(session.id, message, signal) } },
+                                onSpeak = {
+                                    val stopping = speakingId == message.id
+                                    speechJob?.let(repo::stopPlayback)
+                                    if (!stopping) {
+                                        speakingId = message.id
+                                        speechJob = scope.launch {
+                                            try {
+                                                repo.speak(message)
+                                            } catch (error: CancellationException) {
+                                                throw error
+                                            } catch (error: Exception) {
+                                                repo.reportError("Speech failed: ${error.message}")
+                                            } finally {
+                                                if (speakingId == message.id) speakingId = null
+                                            }
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
-            },
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(if (st.recording) "Release to send" else "Hold to talk")
-            }
-        }
-    } }
-    if (showSettings) AlertDialog(
-        onDismissRequest = { showSettings = false },
-        confirmButton = {
-            TextButton(enabled = !testing, onClick = {
-                val trimmedHost = host.trim()
-                if (EndpointConfig.isAllowedIntranetHost(trimmedHost)) {
-                    onCfg(cfg.copy(host = trimmedHost))
-                    showSettings = false
-                } else connectionStatus = "Host must be LAN/Tailscale"
-            }) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(enabled = !testing, onClick = {
-                val trimmedHost = host.trim()
-                if (!EndpointConfig.isAllowedIntranetHost(trimmedHost)) {
-                    connectionStatus = "Host must be LAN/Tailscale"
-                    return@TextButton
+
+                (pttStatus ?: state.error)?.let {
+                    Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        color = if (pttStatus == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                        style = MaterialTheme.typography.bodySmall)
                 }
-                val endpoint = cfg.copy(host = trimmedHost)
-                testing = true
-                connectionStatus = "Testing..."
-                scope.launch {
-                    try {
-                        connectionStatus = withContext(Dispatchers.IO) { repo.testConnection(endpoint) }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        connectionStatus = error.message ?: error.toString()
-                    } finally {
-                        testing = false
+                val microphone = Modifier.pointerInput(context) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        if (!hasMicrophone()) {
+                            permissionForVoice = false
+                            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                            return@awaitEachGesture
+                        }
+                        val released = CompletableDeferred<Boolean>()
+                        startPtt(released)
+                        try {
+                            val up = waitForUpOrCancellation()
+                            up?.consume()
+                            released.complete(up != null)
+                        } finally {
+                            released.complete(false)
+                        }
                     }
                 }
-            }) { Text("Test") }
-        },
-        title = { Text("LAN host") },
-        text = {
-            Column {
-                OutlinedTextField(host, { host = it; connectionStatus = null }, enabled = !testing, singleLine = true)
-                connectionStatus?.let { Text(it) }
+                Composer(
+                    prompt, { prompt = it }, attachment?.name, microphone, picking,
+                    streaming = state.streamingId != null, busy = pttJob != null || picking,
+                    onAttach = { picker.launch(arrayOf("image/*", "application/pdf")) },
+                    onRemove = { attachment = null },
+                    onStop = { chatJob?.let(repo::interrupt) },
+                    onVoice = ::requestVoice,
+                    onSend = {
+                        if (chatJob?.isActive != true) {
+                            val turn = options.copy(prompt = prompt)
+                            val file = attachment
+                            prompt = ""
+                            attachment = null
+                            speechJob?.let(repo::stopPlayback)
+                            chatJob = scope.launch { repo.send(turn, file) }
+                        }
+                    },
+                )
             }
-        },
-    )
+        }
+    }
+
+    deleting?.let { id ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete this chat?") },
+            confirmButton = {
+                TextButton(enabled = !sessionLocked, onClick = {
+                    speechJob?.let(repo::stopPlayback)
+                    repo.deleteSession(id)
+                    deleting = null
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun ChatRow(
+    message: ChatMessage, streaming: Boolean, speaking: Boolean, canSpeak: Boolean,
+    onFeedback: (String) -> Unit, onSpeak: () -> Unit,
+) {
+    if (message.user) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            Surface(Modifier.fillMaxWidth(0.85f).wrapContentWidth(Alignment.End),
+                color = ChatPill, shape = RoundedCornerShape(22.dp)) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    message.attachment?.let {
+                        Surface(color = MaterialTheme.colorScheme.surface, shape = CircleShape) {
+                            Text(it, Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    if (message.text.isNotBlank()) Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        }
+    } else {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val info = listOfNotNull(message.role.takeUnless { it == "unknown" }, message.latencyMs?.let { "$it ms" })
+            if (info.isNotEmpty()) {
+                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surface, border = BorderStroke(1.dp, ChatHairline)) {
+                    Text(info.joinToString(" · "), Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            if (message.text.isNotBlank()) MarkdownText(message.text)
+            else if (streaming) Text("Thinking…", color = MaterialTheme.colorScheme.secondary)
+            if (!streaming && message.text.isNotBlank()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CopyButton(message.text)
+                    listOf(Feedback.ACCEPT, Feedback.REJECT).forEach { signal ->
+                        val up = signal == Feedback.ACCEPT
+                        val selected = message.feedback == signal
+                        IconToggleButton(selected, onCheckedChange = { onFeedback(signal) }) {
+                            Icon(
+                                if (up) Icons.Default.ThumbUp else Icons.Default.ThumbDown,
+                                if (up) "Thumbs up" else "Thumbs down",
+                                Modifier.size(19.dp),
+                                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+                    }
+                    IconButton(enabled = canSpeak || speaking, onClick = onSpeak) {
+                        Icon(if (speaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                            if (speaking) "Stop speaking" else "Speak reply", Modifier.size(19.dp),
+                            tint = if (speaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Composer(
+    prompt: String, onPrompt: (String) -> Unit, filename: String?, microphone: Modifier, picking: Boolean,
+    streaming: Boolean, busy: Boolean, onAttach: () -> Unit, onRemove: () -> Unit,
+    onStop: () -> Unit, onVoice: () -> Unit, onSend: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
+        if (filename != null || picking) {
+            InputChip(
+                selected = false, onClick = onRemove, enabled = !picking,
+                label = { Text(filename ?: "Loading attachment…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(Icons.Default.AttachFile, null, Modifier.size(16.dp)) },
+                trailingIcon = if (picking) null else {
+                    { Icon(Icons.Default.Close, "Remove attachment", Modifier.size(16.dp)) }
+                },
+            )
+        }
+        Surface(color = ChatPill, shape = RoundedCornerShape(27.dp), border = BorderStroke(1.dp, ChatHairline)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                IconButton(enabled = !busy && !streaming, onClick = onAttach) { Icon(Icons.Default.Add, "Attach image or PDF") }
+                BasicTextField(
+                    value = prompt, onValueChange = onPrompt, modifier = Modifier.weight(1f)
+                        .padding(vertical = 13.dp),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    minLines = 1, maxLines = 5,
+                    decorationBox = { inner ->
+                        Box {
+                            if (prompt.isEmpty()) Text("Message Beelzebub...", maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.secondary)
+                            inner()
+                        }
+                    },
+                )
+                Box((if (streaming || picking) Modifier else microphone).size(48.dp), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Mic, "Hold to talk", tint = MaterialTheme.colorScheme.secondary)
+                }
+                val send = prompt.isNotBlank() || filename != null
+                FilledIconButton(
+                    enabled = streaming || !busy,
+                    onClick = when {
+                        streaming -> onStop
+                        send -> onSend
+                        else -> onVoice
+                    },
+                ) {
+                    when {
+                        streaming -> Icon(Icons.Default.Stop, "Stop response")
+                        send -> Icon(Icons.Rounded.ArrowUpward, "Send message")
+                        else -> Icon(Icons.Default.GraphicEq, "Conversational voice mode")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun readAttachment(context: android.content.Context, uri: Uri): ChatAttachment {
+    val resolver = context.contentResolver
+    val mime = resolver.getType(uri) ?: throw IOException("Unknown attachment type")
+    AttachmentRules.validate(mime, 1)
+    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+        if (it.moveToFirst()) it.getString(0) else null
+    } ?: "Attachment"
+    val bytes = resolver.openInputStream(uri)?.use { input ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (output.size() + count > AttachmentRules.MAX_BYTES) throw IOException("Attachment exceeds 20 MB")
+            output.write(buffer, 0, count)
+        }
+        output.toByteArray()
+    } ?: throw IOException("Cannot read attachment")
+    AttachmentRules.validate(mime, bytes.size.toLong())
+    return ChatAttachment(name, mime, bytes)
 }

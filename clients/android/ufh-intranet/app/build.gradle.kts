@@ -10,8 +10,8 @@ android {
         applicationId = "org.epyc.ufh.intranet"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.2.0"
     }
     buildTypes {
         release {
@@ -36,6 +36,7 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.06.00")) // Apache-2.0
     implementation("androidx.compose.ui:ui") // Apache-2.0
     implementation("androidx.compose.material3:material3") // Apache-2.0
+    implementation("androidx.compose.material:material-icons-extended") // Apache-2.0
     implementation("androidx.activity:activity-compose:1.9.0") // Apache-2.0
     implementation("androidx.security:security-crypto:1.1.0-alpha06") // Apache-2.0
     implementation("com.squareup.okhttp3:okhttp:4.12.0") // Apache-2.0
