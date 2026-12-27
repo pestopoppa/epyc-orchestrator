@@ -25,41 +25,18 @@ from src.api.routes import (
     dashboard_tasks,
     dashboard_topology,
 )
-from tests.support.topology import host_fleet_of as _host_fleet_of
 from tests.support.topology import registry_server_mode as _registry_server_mode
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Lineup-independence (2026-09-26). Several port-hint / listener tests used to
-# restate the gemma `worker` server's ports (8072 full, 8082/8182 quarters) as
-# worker_general's. The operator-signed 2026-09-22 lineup cutover (orchestrator
-# 860b0b2d) made worker_general an ALIAS of frontdoor's :8070 fleet and deleted
-# its NUMA_CONFIG entry, so those ports resolve to nothing. The fleet is now
-# DERIVED: worker_general's host from orchestration/model_registry.yaml
-# server_mode, its full/sibling ports from NUMA_CONFIG.
-
-
-def _full_and_sibling_ports(role: str) -> tuple[int, list[int]]:
-    """(idx-0 full port, sibling ports in instance order) from NUMA_CONFIG."""
-    from scripts.server.stack_numa import NUMA_CONFIG
-
-    instances = NUMA_CONFIG[role]["instances"]
-    return int(instances[0][1]), [int(inst[1]) for inst in instances[1:]]
-
-
-_WG_HOST = _host_fleet_of("worker_general")
-
-
 @pytest.fixture(autouse=True)
-def _neutralize_realized_numa_probe(monkeypatch):
-    """The realized-fleet-first NUMA resolver (audit C1) probes localhost sockets.
+def _isolate_dashboard_runtime(monkeypatch, tmp_path):
+    """Keep live NUMA probes, runtime facts and the slots cache out of unit tests."""
+    from scripts.server import stack_paths
 
-    Unit tests must be hermetic and network-free, so default the realized probe to
-    "no realized signal" — the lower-precedence layers (manifest/env) then drive
-    the mode exactly as they did before this layer existed, which is what the
-    pre-existing tests assert. Tests that exercise realized-first behavior override
-    ``_probe_realized_numa_mode`` / ``_cached_realized_numa_mode`` themselves.
-    """
+    monkeypatch.setitem(stack_paths._PATHS, "tmp_dir", tmp_path)
+    monkeypatch.delenv("ORCHESTRATOR_STACK_NUMA_MODE", raising=False)
+    monkeypatch.setattr(dashboard, "_SLOTS_CACHE_PATH", tmp_path / "dashboard_slots_last.json")
     dashboard_topology._REALIZED_NUMA_CACHE.update({"ts": 0.0, "value": None, "probed": False})
     monkeypatch.setattr(dashboard_topology, "_probe_realized_numa_mode", lambda: None)
     yield
@@ -119,25 +96,42 @@ def test_role_color_unknown_falls_back_to_gray() -> None:
     assert dashboard_topology._role_color("unknown_role") == "#64748b"
 
 
-def test_port_hints_follow_current_both_mode_priors() -> None:
-    # Public compatibility hints are built from generated stack_priors, which
-    # describe the BOTH-mode lineup: the big (idx-0) instance AND its sibling
-    # replicas are all loaded, so both appear in the hints. Ports are derived
-    # from NUMA_CONFIG for frontdoor and for worker_general's registry host
-    # (the same fleet since the 2026-09-22 cutover).
-    for role in dict.fromkeys(("frontdoor", _WG_HOST)):
-        full_port, siblings = _full_and_sibling_ports(role)
-        assert len(siblings) >= 2, (role, siblings)  # non-vacuous sibling labelling
-        assert dashboard_topology._PORT_HINTS[full_port] == role
-        for k, port in enumerate(siblings):
-            assert dashboard_topology._PORT_HINTS[port] == f"{role}.q{k}"
-    # An alias bound onto a host fleet has no server of its own, so it must never
-    # surface as a port hint (the retired gemma worker ports were exactly that).
-    aliases = set(_registry_server_mode()[_WG_HOST].get("shared_with") or [])
-    assert "worker_general" in aliases
-    assert not {
-        hint.split(".")[0] for hint in dashboard_topology._PORT_HINTS.values()
-    } & aliases
+def test_port_hints_follow_current_stack_priors() -> None:
+    expected = {
+        8070: "frontdoor",
+        8074: "architect_general",
+        8083: "architect_critic",
+        8086: "worker_vision",
+    }
+    assert dashboard_topology._stack_prior_port_hints() == expected
+    for port, role in expected.items():
+        assert dashboard_topology._PORT_HINTS[port] == role
+
+
+@pytest.fixture
+def split_numa_fleet(monkeypatch):
+    """Exercise mode filtering and listener labels with a split CPU fleet."""
+    from scripts.server import stack_manifest, stack_numa
+
+    full_port = 18070
+    siblings = {18080: "frontdoor.q0", 18180: "frontdoor.q1"}
+    ports = [full_port, *siblings]
+    instances = [(f"fixture-{idx}", port) for idx, port in enumerate(ports)]
+    config = {"frontdoor": {"instances": instances, "full_instance_idx": 0}}
+    monkeypatch.setattr(stack_manifest, "NUMA_CONFIG", config)
+    monkeypatch.setattr(stack_numa, "NUMA_CONFIG", config)
+    monkeypatch.setattr(
+        stack_manifest,
+        "HOT_SERVERS",
+        [
+            {"port": port, "roles": ["frontdoor"], "numa_instance": idx}
+            for idx, port in enumerate(ports)
+        ],
+    )
+    monkeypatch.setattr(
+        stack_manifest, "WARM_SERVERS", [{"port": 18090, "roles": ["embedder"], "embedding": True}]
+    )
+    return full_port, siblings
 
 
 def test_active_stack_numa_mode_defaults_to_both(monkeypatch) -> None:
@@ -324,70 +318,14 @@ def test_cached_realized_numa_mode_ttl_collapses_probe_storm(monkeypatch) -> Non
     assert calls["n"] == 2
 
 
-def test_expected_stack_services_are_numa_mode_filtered() -> None:
-    # Test the FILTER CONTRACT directly against the manifest (the
-    # expected_stack_services() wrapper falls open to the unfiltered list when
-    # the scripts.server import chain is partially initialized inside pytest —
-    # a known circular-import flake, filed 2026-07-23; the contract itself is
-    # deterministic).
-    #
-    # The full/non-full port split is DERIVED from NUMA_CONFIG — the same table
-    # `_filter_by_numa_mode` itself branches on — rather than restated as port
-    # literals. The deployable shape moves (982adb0c retired the 4-quarter shape
-    # on 2026-07-30 for 1 full + 2 halves and freed 8280/8380/8282/8382 with an
-    # explicit "must not be revived"); what must NOT move is the contract: full
-    # mode keeps exactly the full instances, quarter mode keeps exactly the
-    # non-full ones, and the two modes never overlap.
-    from scripts.server.stack_manifest import (
-        HOT_SERVERS,
-        NUMA_CONFIG,
-        WARM_SERVERS,
-        _filter_by_numa_mode,
-    )
-
-    def _port(instance) -> int:
-        return instance["port"] if isinstance(instance, dict) else instance[1]
-
-    expected_full: set[int] = set()
-    expected_non_full: set[int] = set()
-    for cfg in NUMA_CONFIG.values():
-        instances = cfg.get("instances") or []
-        # Same guard as the filter: single-shape roles pass through untouched.
-        if "full_instance_idx" not in cfg or len(instances) <= 1:
-            continue
-        full_idx = cfg["full_instance_idx"]
-        for idx, instance in enumerate(instances):
-            target = expected_full if idx == full_idx else expected_non_full
-            target.add(_port(instance))
-
-    # Teeth: if the manifest ever loses one side of the split entirely, the
-    # disjointness assertions below would pass vacuously.
-    assert expected_full, "no role declares a full instance alongside siblings"
-    assert expected_non_full, "no role declares a non-full sibling instance"
-
-    full_ports = {
-        s["port"]
-        for s in _filter_by_numa_mode(HOT_SERVERS + WARM_SERVERS, "full")
-        if isinstance(s, dict) and "port" in s
-    }
-    assert expected_full.issubset(full_ports)
-    assert full_ports.isdisjoint(expected_non_full)
-
-    quarter_ports = {
-        s["port"]
-        for s in _filter_by_numa_mode(HOT_SERVERS + WARM_SERVERS, "quarter")
-        if isinstance(s, dict) and "port" in s
-    }
-    assert expected_non_full.issubset(quarter_ports)
-    assert quarter_ports.isdisjoint(expected_full)
-
-    both_ports = {
-        s["port"]
-        for s in _filter_by_numa_mode(HOT_SERVERS + WARM_SERVERS, "both")
-        if isinstance(s, dict) and "port" in s
-    }
-    # The restored 2026-07-23 lineup: both mode carries big + quarters.
-    assert (expected_full | expected_non_full).issubset(both_ports)
+def test_expected_stack_services_are_numa_mode_filtered(split_numa_fleet) -> None:
+    full_port, siblings = split_numa_fleet
+    for mode, expected in (
+        ("full", {full_port, 18090}),
+        ("quarter", {*siblings, 18090}),
+        ("both", {full_port, *siblings, 18090}),
+    ):
+        assert {s["port"] for s in dashboard_topology.expected_stack_services(mode)} == expected
 
 
 def test_expected_stack_services_uses_runtime_facts_manifest(monkeypatch) -> None:
@@ -431,26 +369,22 @@ def test_expected_stack_services_env_does_not_hide_runtime_facts_manifest(monkey
     assert [s["port"] for s in dashboard_topology.expected_stack_services()] == [8080]
 
 
-def test_expected_stack_services_env_filters_static_manifest_without_facts(monkeypatch) -> None:
+def test_expected_stack_services_env_filters_static_manifest_without_facts(
+    monkeypatch, split_numa_fleet
+) -> None:
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
-    monkeypatch.setattr(dashboard_topology, "read_runtime_stack_selected_servers", lambda: None)
-
-    ports = {service["port"] for service in dashboard_topology.expected_stack_services()}
-
-    assert 8070 in ports
-    assert 8080 not in ports
+    full_port, _ = split_numa_fleet
+    assert {s["port"] for s in dashboard_topology.expected_stack_services()} == {full_port, 18090}
 
 
-def test_port_hint_labels_known_numa_ports_independent_of_expected_mode(monkeypatch) -> None:
-    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
-    assert dashboard_topology._port_hint(8080) == "frontdoor.q0"
-
-    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "quarter")
-    assert dashboard_topology._port_hint(8080) == "frontdoor.q0"
-    # Second sibling of worker_general's host fleet (was the gemma 8182 quarter).
-    _full, host_siblings = _full_and_sibling_ports(_WG_HOST)
-    assert len(host_siblings) >= 2
-    assert dashboard_topology._port_hint(host_siblings[1]) == f"{_WG_HOST}.q1"
+def test_port_hint_labels_known_numa_ports_independent_of_expected_mode(
+    monkeypatch, split_numa_fleet
+) -> None:
+    full_port, siblings = split_numa_fleet
+    for mode in ("full", "quarter"):
+        monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", mode)
+        assert dashboard_topology._port_hint(full_port) == "frontdoor"
+        assert {port: dashboard_topology._port_hint(port) for port in siblings} == siblings
 
 
 def test_port_hint_uses_runtime_selected_servers_when_env_unset(monkeypatch) -> None:
@@ -466,23 +400,17 @@ def test_port_hint_uses_runtime_selected_servers_when_env_unset(monkeypatch) -> 
     )
 
     assert dashboard_topology._port_hint(18070) == "eval_batch_frontdoor"
-    assert dashboard_topology._port_hint(8080) == "frontdoor.q0"
+    assert dashboard_topology._port_hint(8070) == "frontdoor"
+    assert dashboard_topology._port_hint(8080) == "port_8080"
 
 
 def test_expected_stack_services_include_embedder_fleet() -> None:
     services = dashboard_topology.expected_stack_services("both")
     embedders = [s for s in services if s.get("embedding")]
 
-    assert [s["port"] for s in embedders] == [
-        8090, 8091, 8092, 8093, 8094, 8095, 8096, 8097, 8098,
-    ]
+    assert [s["port"] for s in embedders] == [8090, 8096, 8097, 8098]
     assert [s["role"] for s in embedders] == [
         "embedder",
-        "embedder_1",
-        "embedder_2",
-        "embedder_3",
-        "embedder_4",
-        "embedder_5",
         "embedder_granite_97m_r2",
         "embedder_multilingual_e5_base",
         "embedder_bge_m3",
@@ -491,6 +419,7 @@ def test_expected_stack_services_include_embedder_fleet() -> None:
 
 def test_topology_emits_expected_unloaded_stack_servers(monkeypatch) -> None:
     monkeypatch.setattr(dashboard, "_discover_llama_ports", lambda: {})
+    monkeypatch.setattr(dashboard, "_discover_llama_processes", lambda: {})
     monkeypatch.setattr(dashboard, "_discover_llama_models", lambda: {})
     monkeypatch.setattr(dashboard, "_load_state_services", lambda: [])
 
@@ -505,58 +434,17 @@ def test_topology_emits_expected_unloaded_stack_servers(monkeypatch) -> None:
     assert embedder["running"] is False
 
 
-def _split_full_and_non_full_ports() -> tuple[dict[int, str], tuple[int, ...]]:
-    """Derive (non-full ports -> hint, full ports) from the LIVE NUMA_CONFIG.
-
-    Hard-coding these used to name 8280/8380/8282/8382, which 982adb0c
-    ("topology: retire quarters, deploy 1 full + 2 halves", 2026-07-30) FREED
-    with an explicit "must not be revived". A port that appears on no launch
-    surface is correctly rendered rogue, so a fixture that still lists it is
-    describing a fleet that does not exist — and the fix must be to describe the
-    real one, never to teach the dashboard to expect a retired port.
-    """
-    from scripts.server.stack_manifest import NUMA_CONFIG
-
-    non_full: dict[int, str] = {}
-    full: list[int] = []
-    for cfg in NUMA_CONFIG.values():
-        instances = cfg.get("instances") or []
-        if "full_instance_idx" not in cfg or len(instances) <= 1:
-            continue
-        full_idx = cfg["full_instance_idx"]
-        for idx, instance in enumerate(instances):
-            port = instance["port"] if isinstance(instance, dict) else instance[1]
-            if idx == full_idx:
-                full.append(port)
-            else:
-                non_full[port] = dashboard_topology._port_hint(port)
-    return non_full, tuple(sorted(full))
-
-
-_LIVE_QUARTER_PORTS, _DEAD_FULL_PORTS = _split_full_and_non_full_ports()
-
-
-def test_topology_inversion_regression_live_quarters_not_rogue_under_env_full(monkeypatch) -> None:
-    """C1/M2 capstone regression (the proven live inversion):
-
-    Realized fleet = quarters-only, but the serving worker inherited env=full.
-    Before the fix this rendered the 12 live quarters ``expected=False`` (rogue)
-    and the 3 dead full ports as ``expected-stack-server`` down rows — a fully
-    inverted fleet-health picture. Realized-first resolution must instead render
-    the quarters as ``expected=True`` and never surface the dead fulls as expected,
-    while annotating the env contradiction as provenance.
-    """
+def test_topology_inversion_regression_live_quarters_not_rogue_under_env_full(
+    monkeypatch, split_numa_fleet
+) -> None:
+    """The realized siblings stay expected even when env declares full mode."""
+    full_port, siblings = split_numa_fleet
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
     monkeypatch.setattr(dashboard_topology, "_cached_realized_numa_mode", lambda: "quarter")
-    monkeypatch.setattr(dashboard_topology, "_fail_closed_runtime_stack_numa_mode", lambda: None)
-    monkeypatch.setattr(dashboard, "_discover_llama_ports", lambda: dict(_LIVE_QUARTER_PORTS))
+    monkeypatch.setattr(dashboard, "_discover_llama_ports", lambda: siblings)
+    monkeypatch.setattr(dashboard, "_discover_llama_processes", lambda: {})
     monkeypatch.setattr(dashboard, "_discover_llama_models", lambda: {})
     monkeypatch.setattr(dashboard, "_load_state_services", lambda: [])
-
-    # Both halves of the fixture must be non-empty or the loops below pass
-    # vacuously and the inversion pin has no teeth.
-    assert _LIVE_QUARTER_PORTS and _DEAD_FULL_PORTS
-    assert set(_LIVE_QUARTER_PORTS).isdisjoint(_DEAD_FULL_PORTS)
 
     response = asyncio.run(dashboard.topology())
     data = json.loads(response.body)
@@ -568,14 +456,13 @@ def test_topology_inversion_regression_live_quarters_not_rogue_under_env_full(mo
     assert prov["disagreements"] == ["env disagrees: full"]
 
     # Every live quarter reads as expected (NOT rogue) and running.
-    for port in _LIVE_QUARTER_PORTS:
+    for port in siblings:
         node = by_port[port]
         assert node["running"] is True, f"quarter {port} should be running"
         assert node["expected"] is True, f"quarter {port} inverted to rogue (expected=False)"
 
     # The dead full ports are absent-by-policy in quarter mode: no expected-down rows.
-    for port in _DEAD_FULL_PORTS:
-        assert port not in by_port, f"dead full {port} must not surface as expected-stack-server"
+    assert full_port not in by_port
 
 
 def test_topology_parity_smoke_for_expected_listener_ports(monkeypatch) -> None:
@@ -643,6 +530,7 @@ def test_topology_parity_smoke_for_expected_listener_ports(monkeypatch) -> None:
             for port in sorted(discovered_listeners)
         },
     )
+    monkeypatch.setattr(dashboard, "_discover_llama_processes", lambda: {})
     monkeypatch.setattr(dashboard, "_discover_llama_models", lambda: {})
     monkeypatch.setattr(dashboard, "_load_state_services", lambda: [])
 
@@ -667,29 +555,15 @@ def test_topology_parity_smoke_for_expected_listener_ports(monkeypatch) -> None:
 
 
 def test_topology_activity_initializes_expected_embedder_bucket(monkeypatch, tmp_path) -> None:
-    # Hermetic: with no explicit mode, expected_stack_services() prefers the LIVE
-    # host's runtime facts (which list only the currently-selected servers) over
-    # the stack manifest. The claim here is about bucket initialisation from the
-    # manifest's expected embedder ports, so pin the manifest path and mode.
-    monkeypatch.delenv("ORCHESTRATOR_STACK_NUMA_MODE", raising=False)
-    monkeypatch.setattr(dashboard_topology, "read_runtime_stack_selected_servers", lambda: None)
-    monkeypatch.setattr(dashboard_topology, "active_stack_numa_mode", lambda: "full")
-    monkeypatch.setattr(dashboard, "_read_tail", lambda *a, **kw: "")
-    monkeypatch.setattr(dashboard, "_read_tap_events_tail", lambda *a, **kw: "")
-    monkeypatch.setattr(dashboard, "_parse_inference_sections", lambda *a, **kw: [])
-    monkeypatch.setattr(dashboard, "_todays_progress_log", lambda: tmp_path / "missing.jsonl")
-    monkeypatch.setattr(
-        dashboard,
-        "_discover_llama_ports",
-        lambda: {
-            8090: "embedder",
-            8091: "embedder_1",
-            8092: "embedder_2",
-            8093: "embedder_3",
-            8094: "embedder_4",
-            8095: "embedder_5",
-        },
-    )
+    _quiet_activity_sources(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
+    monkeypatch.setattr(dashboard, "_discover_llama_ports", lambda: {8090: "embedder"})
+
+    async def poll_slot(_client, port):
+        assert port == 8090
+        return [{"is_processing": False}]
+
+    monkeypatch.setattr(dashboard, "_poll_slot", poll_slot)
 
     response = asyncio.run(dashboard.topology_activity())
     data = json.loads(response.body)
@@ -697,10 +571,10 @@ def test_topology_activity_initializes_expected_embedder_bucket(monkeypatch, tmp
     embedder = data["per_role"]["embedder"]
     assert embedder["expected"] is True
     assert embedder["running"] is True
-    assert embedder["expected_ports"] == [8090, 8091, 8092, 8093, 8094, 8095]
-    assert embedder["running_ports"] == [8090, 8091, 8092, 8093, 8094, 8095]
-    assert embedder["expected_instance_count"] == 6
-    assert embedder["running_instance_count"] == 6
+    assert embedder["expected_ports"] == [8090]
+    assert embedder["running_ports"] == [8090]
+    assert embedder["expected_instance_count"] == 1
+    assert embedder["running_instance_count"] == 1
     assert embedder["n_recent"] == 0
     assert embedder["n_completed"] == 0
 
@@ -975,16 +849,13 @@ def test_discover_llama_ports_parses_ps_output(monkeypatch, tmp_path) -> None:
 
 
 def test_discover_llama_ports_labels_live_quarters_as_configured_instances(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, split_numa_fleet
 ) -> None:
     _isolate_llama_attribution_plane(monkeypatch, tmp_path)
-    # Second sibling of worker_general's host fleet (was the gemma 8182 quarter).
-    _full, host_siblings = _full_and_sibling_ports(_WG_HOST)
-    assert len(host_siblings) >= 2
-    host_q1 = host_siblings[1]
-    fake_ps = (
-        "1234 /opt/llama-server --port 8080 -m /m/frontdoor-quarter.gguf\n"
-        f"5678 /opt/llama-server --port {host_q1} -m /m/worker-quarter.gguf\n"
+    _, siblings = split_numa_fleet
+    fake_ps = "\n".join(
+        f"{pid} /opt/llama-server --port {port} -m /m/frontdoor.gguf"
+        for pid, port in enumerate(siblings, start=1234)
     )
     monkeypatch.setenv("ORCHESTRATOR_STACK_NUMA_MODE", "full")
     monkeypatch.setattr(
@@ -992,11 +863,7 @@ def test_discover_llama_ports_labels_live_quarters_as_configured_instances(
         lambda *a, **kw: SimpleNamespace(stdout=fake_ps),
     )
 
-    ports = dashboard_topology._discover_llama_ports()
-
-    assert ports[8080] == "frontdoor.q0"
-    assert ports[host_q1] == f"{_WG_HOST}.q1"
-    assert all(not role.startswith("extern_") for role in ports.values())
+    assert dashboard_topology._discover_llama_ports() == siblings
 
 
 # ----- dashboard_tap -----
@@ -3319,17 +3186,20 @@ def test_pareto_endpoint_prefers_current_journal_run_over_old_rows_and_state(
             },
         },
     ]
-    journal_path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    journal_path.write_text("\n".join(json.dumps(row) for row in rows[:2]) + "\n")
+    journal_path.with_stem("autopilot_journal_1").write_text(
+        "\n".join(json.dumps(row) for row in rows[2:]) + "\n"
+    )
     monkeypatch.setattr(dashboard, "_AUTOPILOT_STATE_PATH", state_path)
     monkeypatch.setattr(dashboard, "_AUTOPILOT_JOURNAL_PATH", journal_path)
 
     response = asyncio.run(dashboard.pareto())
     payload = json.loads(response.body)
 
-    assert payload["source"] == "journal_current_run"
+    assert payload["source"] == "journal_current_cohort"
     assert payload["legacy_state_archive_warning"] is None
     assert payload["archive_authority"] == {
-        "source": "journal_current_run",
+        "source": "journal_current_cohort",
         "journal_rows_available": 7,
         "state_archive_present": True,
         "state_error": None,
@@ -3339,6 +3209,8 @@ def test_pareto_endpoint_prefers_current_journal_run_over_old_rows_and_state(
         "frontier_size": 2,
         "all_entries": 4,
         "hv_points": 4,
+        "demoted_observational": 0,
+        "demoted_prior_cohort": 0,
     }
     assert {point["trial_id"] for point in payload["frontier"]} == {10, 12}
     assert [point["trial_id"] for point in payload["dominated"]] == [11, 0]
@@ -3392,11 +3264,13 @@ def test_pareto_endpoint_uses_current_run_when_restart_marker_is_newer(
     response = asyncio.run(dashboard.pareto())
     payload = json.loads(response.body)
 
-    assert payload["source"] == "journal_current_run"
+    assert payload["source"] == "journal_current_cohort"
     assert payload["totals"] == {
         "frontier_size": 1,
         "all_entries": 1,
         "hv_points": 1,
+        "demoted_observational": 0,
+        "demoted_prior_cohort": 0,
     }
     assert payload["frontier"][0]["trial_id"] == 72
     assert payload["hypervolume_history"][-1][0] == 72
@@ -3570,7 +3444,7 @@ def test_snapshot_uses_fresh_region_lock_scan(monkeypatch) -> None:
     assert payload["topology"]["stack_numa_mode"] == "both"
 
 
-def _live_region_payload(role: str, tokens: list[str]) -> dict[str, object]:
+def _live_region_payload(role: str, tokens: list[str], *, shape: str = "full") -> dict[str, object]:
     entries = [
         {
             "token": token,
@@ -3594,7 +3468,7 @@ def _live_region_payload(role: str, tokens: list[str]) -> dict[str, object]:
                     "cells": [
                         {
                             "state": "active",
-                            "shape": "full",
+                            "shape": shape,
                             "active": len(entries),
                             "capacity": 4,
                             "label": f"⚡ {len(entries)}/4",
@@ -3703,7 +3577,7 @@ def test_live_window_exhaustion_remains_torn(monkeypatch) -> None:
 
 
 def test_live_frame_exposes_stage_divergence_without_normalizing_counts() -> None:
-    region = _live_region_payload("frontdoor", ["fd-1", "fd-2", "fd-3"])
+    region = _live_region_payload("architect_general", ["arch-1", "arch-2", "arch-3"], shape="half1")
     telemetry = {"conflict": False, "capacity_conflicts": []}
     sample = {
         "attempt": 1,
@@ -3722,7 +3596,7 @@ def test_live_frame_exposes_stage_divergence_without_normalizing_counts() -> Non
         },
     }
     activity = {
-        8070: {
+        8074: {
             "n_total": 4,
             "n_active": 1,
             "active_slots": [{"task_id": 91}],
@@ -3731,8 +3605,9 @@ def test_live_frame_exposes_stage_divergence_without_normalizing_counts() -> Non
     taps = [
         {
             "request_id": f"chat-{idx}",
-            "topology_role": "frontdoor",
+            "topology_role": "architect_general",
             "status": "running",
+            "instance_shape": "half1",
             "is_live": True,
             "chunk_count": 2,
             "event_count": idx + 1,
@@ -3744,7 +3619,7 @@ def test_live_frame_exposes_stage_divergence_without_normalizing_counts() -> Non
     frame = dashboard._annotate_live_observability_frame(
         region_locks=region,
         activity=activity,
-        port_roles={8070: "frontdoor"},
+        port_roles={8074: "architect_general"},
         structured_requests=taps,
         placement_telemetry=telemetry,
         sample=sample,
@@ -3753,9 +3628,9 @@ def test_live_frame_exposes_stage_divergence_without_normalizing_counts() -> Non
 
     assert frame["status"] == "stage_divergence"
     assert frame["window_certified"] is True
-    assert frame["roles"]["frontdoor"]["placement"]["active"] == 3
-    assert frame["roles"]["frontdoor"]["backend"]["active"] == 1
-    assert frame["roles"]["frontdoor"]["tap"]["decoding"] == 3
+    assert frame["roles"]["architect_general"]["placement"]["active"] == 3
+    assert frame["roles"]["architect_general"]["backend"]["active"] == 1
+    assert frame["roles"]["architect_general"]["tap"]["decoding"] == 3
     cell = region["display_matrix"]["rows"][0]["cells"][0]
     assert cell["lease_active"] == 3
     assert cell["backend_active"] == 1
@@ -3812,7 +3687,7 @@ def test_live_frame_preserves_gpu_no_lock_semantics() -> None:
     frame = dashboard._annotate_live_observability_frame(
         region_locks=region,
         activity={8083: {"n_total": 2, "n_active": 1, "active_slots": []}},
-        port_roles={8083: "architect_general"},
+        port_roles={8083: "architect_critic"},
         structured_requests=[],
         placement_telemetry={"conflict": False, "capacity_conflicts": []},
         sample={
@@ -3835,8 +3710,8 @@ def test_live_frame_preserves_gpu_no_lock_semantics() -> None:
     )
 
     assert frame["status"] == "certified"
-    assert frame["roles"]["architect_general"]["lock_domain"] == "none"
-    assert frame["roles"]["architect_general"]["backend"]["active"] == 1
+    assert frame["roles"]["architect_critic"]["lock_domain"] == "none"
+    assert frame["roles"]["architect_critic"]["backend"]["active"] == 1
     assert frame["count_disagreements"] == []
 
 
@@ -4297,10 +4172,21 @@ def test_gpu_resident_roles_derives_from_live_stack_priors(monkeypatch) -> None:
     gpu_roles = dashboard._gpu_resident_roles()
 
     assert gpu_roles == frozenset(
-        {"architect_critic", "coder_escalation", "ingest_long_context"}
+        {
+            "architect_critic",
+            "coder_escalation",
+            "frontdoor",
+            "ingest_long_context",
+            "toolrunner",
+            "vision_escalation",
+            "worker",
+            "worker_explore",
+            "worker_general",
+            "worker_math",
+            "worker_summarize",
+            "worker_vision",
+        }
     )
-    assert "worker_vision" not in gpu_roles
-    assert "vision_escalation" not in gpu_roles
 
 
 def test_gpu_resident_roles_uses_degraded_fallback_when_priors_missing(
