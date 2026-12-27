@@ -69,13 +69,17 @@ def test_runtime_microphone_permission_and_window_insets():
     screen = _kt("ui/ChatScreen.kt")
     assert "LocalContext.current" in screen
     assert "ActivityResultContracts.RequestPermission()" in screen
-    press = screen.split("detectTapGestures(onPress", 1)[1]
+    press = screen.split("awaitEachGesture {", 1)[1]
     assert "ContextCompat.checkSelfPermission(" in press
     assert "== PackageManager.PERMISSION_GRANTED" in press
     denied = press.split("if (!granted)", 1)[1]
     assert denied.index("microphonePermission.launch(Manifest.permission.RECORD_AUDIO)") < denied.index(
-        "return@press"
+        "return@awaitEachGesture"
     ) < denied.index("repo.pttPress()")
+    assert "Modifier.fillMaxWidth().height(52.dp).pointerInput(Unit)" in screen
+    assert "awaitFirstDown(requireUnconsumed = false)" in press
+    assert "down.consume()" in press and "waitForUpOrCancellation()" in press
+    assert "scope.async(Dispatchers.IO) { repo.pttPress() }" in press
     assert "Microphone permission required for push-to-talk" in screen
     assert "Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)" in screen
     assert "verticalScroll(rememberScrollState())" in screen
@@ -89,6 +93,8 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
+    assert re.search(r"^\s*versionCode = 2$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.1\.1"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
     assert not re.search(r':\+"|latest\.release', deps)
     for d in ("ui", "repo", "transport", "audio"):
@@ -170,5 +176,30 @@ def test_wiring_feedback_cancel_and_buttons():
         assert tok in r
     c = _kt("ui/ChatScreen.kt")
     assert not re.search(r"Button\(onClick = \{\s*\}\)\s*\{\s*Text\(", c)
-    for tok in ("repo.feedback(", "repo.cancel()", "repo.pttPress()", "repo.pttRelease()", "repo.attach(", "picker.launch"):
+    for tok in ("repo.feedback(", "repo.cancel()", "repo.pttPress()", "repo.pttRelease(", "repo.attach(", "picker.launch"):
         assert tok in c
+
+
+def test_recording_is_uploaded_as_wav():
+    recorder = _kt("audio/PushToTalkRecorder.kt")
+    assert "WAV_HEADER_BYTES = 44" in recorder and "RATE = 16000" in recorder
+    assert "fun pcm16ToWav(pcm: ByteArray, sampleRate: Int = RATE): ByteArray" in recorder
+    assert "pcm16ToWav(out.toByteArray())" in recorder
+    for marker in ('"RIFF"', '"WAVEfmt "', '"data"', "ByteOrder.LITTLE_ENDIAN"):
+        assert marker in recorder
+    repo = _kt("repo/ChatRepository.kt")
+    assert "wav.size <= 44" in repo and "voice.transcribe(wav, language)" in repo
+
+
+def test_host_settings_persist_and_test_connection():
+    activity = _kt("ui/MainActivity.kt")
+    assert 'getSharedPreferences("ufh_settings", MODE_PRIVATE)' in activity
+    assert 'getString("host", null)?.trim()' in activity
+    assert 'putString("host", it.host.trim()).apply()' in activity
+    assert '"192.168.2.121"' in activity
+    screen = _kt("ui/ChatScreen.kt")
+    assert 'Text("host: ${cfg.host}"' in screen and 'Text("Test")' in screen
+    assert "val trimmedHost = host.trim()" in screen
+    assert "withContext(Dispatchers.IO) { repo.testConnection(endpoint) }" in screen
+    repo = _kt("repo/ChatRepository.kt")
+    assert '"/v1/ufh/drawer/status"' in repo and '"Connected (200)"' in repo

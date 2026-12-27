@@ -6,20 +6,34 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import org.epyc.ufh.repo.ChatRepository
 import org.epyc.ufh.repo.DeviceTokenStore
-import org.epyc.ufh.transport.EndpointConfig
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.epyc.ufh.audio.PushToTalkRecorder
 import org.epyc.ufh.audio.StreamingAudioPlayer
 import org.epyc.ufh.transport.*
 
 class MainActivity : ComponentActivity() {
-    private var cfg = EndpointConfig()
+    @Volatile private var cfg = EndpointConfig()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val preferences = getSharedPreferences("ufh_settings", MODE_PRIVATE)
+        val savedHost = preferences.getString("host", null)?.trim()
+        cfg = EndpointConfig(host = savedHost?.takeIf(EndpointConfig::isAllowedIntranetHost) ?: "192.168.2.121")
         val tokens = DeviceTokenStore(this)
-        val c = { cfg }; val t = { tokens.get() }
+        val c = { cfg }
+        val t = { tokens.get() }
         val repo = ChatRepository(SseChatClient(c, t), VoiceStreamClient(c, t), AttachmentUploader(c, t),
             PushToTalkRecorder(), StreamingAudioPlayer(), c, t)
-        setContent { ChatScreen(repo, cfg) { cfg = it } }
+        setContent {
+            var activeConfig by remember { mutableStateOf(cfg) }
+            ChatScreen(repo, activeConfig) {
+                cfg = it
+                activeConfig = it
+                preferences.edit().putString("host", it.host.trim()).apply()
+            }
+        }
     }
 }

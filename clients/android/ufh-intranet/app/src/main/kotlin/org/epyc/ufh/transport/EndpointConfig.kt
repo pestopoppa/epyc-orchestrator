@@ -8,9 +8,9 @@ data class EndpointConfig(
     val ttsPort: Int = DEFAULT_TTS_PORT,
 ) {
     init { require(isAllowedIntranetHost(host)) { "Host not on LAN/Tailscale intranet: $host" } }
-    val apiBase get() = "http://$host:$apiPort"
-    val sttBase get() = "http://$host:$sttPort"
-    val ttsBase get() = "http://$host:$ttsPort"
+    val apiBase get() = "http://${host.trim()}:$apiPort"
+    val sttBase get() = "http://${host.trim()}:$sttPort"
+    val ttsBase get() = "http://${host.trim()}:$ttsPort"
 
     companion object {
         const val DEFAULT_API_PORT = 8000

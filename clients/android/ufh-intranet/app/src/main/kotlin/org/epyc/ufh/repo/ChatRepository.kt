@@ -1,5 +1,6 @@
 package org.epyc.ufh.repo
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +14,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.epyc.ufh.transport.ChatTurn
 import org.epyc.ufh.transport.SseChatClient
 import org.epyc.ufh.transport.SseEvents
+import java.io.IOException
+import java.net.ConnectException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
 
 data class ChatState(
     val text: String = "",
@@ -22,6 +27,7 @@ data class ChatState(
     val sessionId: String = java.util.UUID.randomUUID().toString(),
     val turnId: String = "t0",
     val recording: Boolean = false,
+    val status: String? = null,
 )
 
 /** Offline-safe holder: bounded exponential backoff (1s,2s,4s,8s cap); never throws to UI. */
@@ -41,40 +47,67 @@ class ChatRepository(
     val state: StateFlow<ChatState> = _state
 
     suspend fun send(turnIn: ChatTurn) {
-        val turn0 = turnIn
-        language = turn0.language
-        val sid = _state.value.sessionId
+        if (turnIn.prompt.isBlank()) return
+        val previous = _state.value
+        if (previous.streaming || previous.recording) return
+        val sid = previous.sessionId
+        val sending = ChatState(streaming = true, sessionId = sid,
+            turnId = "t" + System.nanoTime(), status = "Sending...")
+        if (!_state.compareAndSet(previous, sending)) return
+        language = turnIn.language
         voice.sessionId = sid
-        _state.value = ChatState(streaming = true, sessionId = sid, turnId = "t" + System.nanoTime())
-        val turn = turn0.copy(sessionId = sid, cancelToken = voice.cancelToken, imageBase64 = turn0.imageBase64 ?: pendingImage)
+        val turn = turnIn.copy(sessionId = sid, cancelToken = voice.cancelToken,
+            imageBase64 = turnIn.imageBase64 ?: pendingImage)
         pendingImage = null
         var attempt = 0
-        while (true) {
-            try {
-                client.stream(turn) { e ->
-                    when (e.type) {
-                        SseEvents.TOKEN -> _state.value = _state.value.copy(text = _state.value.text + e.content)
-                        SseEvents.TURN_START -> _state.value = _state.value.copy(role = e.role)
-                        SseEvents.ERROR -> _state.value = _state.value.copy(error = e.content)
+        fun isSending() = _state.value.let { it.streaming && it.turnId == sending.turnId }
+        try {
+            while (isSending()) {
+                try {
+                    client.stream(turn) { event ->
+                        if (isSending()) {
+                            when (event.type) {
+                                SseEvents.TOKEN -> _state.value = _state.value.copy(text = _state.value.text + event.content)
+                                SseEvents.TURN_START -> _state.value = _state.value.copy(role = event.role)
+                                SseEvents.ERROR -> _state.value = _state.value.copy(error = event.content)
+                            }
+                        }
                     }
-                }
-                _state.value = _state.value.copy(streaming = false); return
-            } catch (t: Throwable) {
-                if (attempt >= MAX_RETRIES) {
-                    _state.value = _state.value.copy(streaming = false,
-                        error = "Server unreachable (${t.message ?: "offline"}). Check LAN/Tailscale and host settings.")
                     return
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    if (!isSending()) return
+                    val message = t.message ?: t.javaClass.simpleName
+                    if (t is IllegalArgumentException || t is UnknownHostException || t is ConnectException ||
+                        t !is IOException || attempt >= MAX_RETRIES
+                    ) {
+                        _state.value = _state.value.copy(
+                            error = "Server unreachable ($message). Check LAN/Tailscale and host settings.")
+                        return
+                    }
+                    _state.value = _state.value.copy(status = "Retrying ${attempt + 1}/$MAX_RETRIES: $message")
+                    delay(backoffMs(attempt++))
+                    if (isSending()) _state.value = _state.value.copy(text = "", error = null)
                 }
-                delay(backoffMs(attempt++))
             }
+        } finally {
+            if (isSending()) _state.value = _state.value.copy(streaming = false, status = null)
+        }
+    }
+
+    fun testConnection(endpoint: EndpointConfig): String {
+        val request = Request.Builder().url(endpoint.apiBase + "/v1/ufh/drawer/status")
+            .apply { token()?.let { header("Authorization", "Bearer $it") } }.get().build()
+        return http.newCall(request).apply { timeout().timeout(5, TimeUnit.SECONDS) }.execute().use {
+            if (it.code == 200) "Connected (200)" else "HTTP ${it.code} ${it.message}".trim()
         }
     }
 
     /** Barge-in: stop AudioTrack immediately, cancel SSE, notify server /v1/ufh/cancel. Call on IO. */
     fun cancel() {
+        _state.value = _state.value.copy(streaming = false, status = null)
         client.cancel()
         voice.bargeIn { player.stopAndFlush() }
-        _state.value = _state.value.copy(streaming = false, recording = false)
     }
 
     /** Attach callback: images ride /chat as image_base64, PDFs go to documents upload. */
@@ -86,19 +119,50 @@ class ChatRepository(
         } catch (t: Throwable) { _state.value = _state.value.copy(error = "Attach failed: ${t.message}") }
     }
 
-    fun pttPress() { recorder.start(); _state.value = _state.value.copy(recording = true) }
+    fun pttPress(): Boolean {
+        val previous = _state.value
+        if (previous.streaming || previous.recording || previous.status != null) return false
+        if (!_state.compareAndSet(previous, previous.copy(recording = true, status = "Recording...", error = null))) {
+            return false
+        }
+        return runCatching { recorder.start() }.onFailure {
+            _state.value = _state.value.copy(recording = false, status = null, error = "Recording failed: ${it.message}")
+        }.isSuccess
+    }
 
-    /** Release: recorder -> VoiceStreamClient STT -> chat turn is the caller's send(); returns transcript. */
-    fun pttRelease(): String {
-        _state.value = _state.value.copy(recording = false)
-        return try { voice.transcribe(recorder.stop()) }
-        catch (t: Throwable) { _state.value = _state.value.copy(error = "STT failed: ${t.message}"); "" }
+    /** Release the microphone and transcribe a completed hold. */
+    fun pttRelease(language: String, transcribe: Boolean): String {
+        _state.value = _state.value.copy(recording = false, status = if (transcribe) "Transcribing..." else null)
+        return try {
+            val wav = recorder.stop()
+            if (!transcribe) return ""
+            if (wav.size <= 44) {
+                _state.value = _state.value.copy(error = "Recording too short — hold button while speaking")
+                return ""
+            }
+            voice.transcribe(wav, language)
+        } catch (t: Throwable) {
+            _state.value = _state.value.copy(error = "STT failed: ${t.message}")
+            ""
+        } finally {
+            _state.value = _state.value.copy(status = null)
+        }
     }
 
     /** Speak the answer via TTS PCM stream into the AudioTrack. */
     fun speakAnswer() {
-        val t = _state.value.text; if (t.isBlank()) return
-        runCatching { voice.speak(t, language) { b, n -> player.write(b, n) } }
+        val answer = _state.value
+        if (answer.text.isBlank() || answer.error != null || answer.streaming) return
+        _state.value = answer.copy(status = "Speaking...")
+        try {
+            voice.speak(answer.text, language) { bytes, count -> player.write(bytes, count) }
+        } catch (t: Throwable) {
+            if (_state.value.status == "Speaking...") {
+                _state.value = _state.value.copy(error = "Speech failed: ${t.message}")
+            }
+        } finally {
+            if (_state.value.status == "Speaking...") _state.value = _state.value.copy(status = null)
+        }
     }
 
     /** accept / reject / revise -> POST /v1/ufh/feedback. Call on IO. */

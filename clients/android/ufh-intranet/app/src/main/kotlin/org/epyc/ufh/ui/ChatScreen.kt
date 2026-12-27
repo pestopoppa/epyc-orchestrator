@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -12,10 +14,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.epyc.ufh.repo.ChatRepository
@@ -32,7 +37,8 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     var lang by remember { mutableStateOf(Lang.EN) }
     var showSettings by remember { mutableStateOf(false) }
     var host by remember { mutableStateOf(cfg.host) }
-    var hostErr by remember { mutableStateOf<String?>(null) }
+    var connectionStatus by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
     var microphoneStatus by remember { mutableStateOf<String?>(null) }
@@ -51,48 +57,120 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     }
 
     MaterialTheme { Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)) {
-        Row { AssistChip(onClick = {}, label = { Text("role: ${st.role}") })
-            TextButton(onClick = { showSettings = true }) { Text("Settings") } }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AssistChip(onClick = {}, label = { Text("role: ${st.role}") })
+            Text("host: ${cfg.host}", Modifier.weight(1f))
+            TextButton(onClick = {
+                host = cfg.host
+                connectionStatus = null
+                showSettings = true
+            }) { Text("Settings") }
+        }
         Row { Effort.ALL.forEach { e -> FilterChip(selected = effort == e, onClick = { effort = e }, label = { Text(e) }) } }
         Text("Terseness ${"%.1f".format(terse)}")
         Slider(value = terse, onValueChange = { terse = it }, valueRange = 0f..2f)
         Row { listOf(Lang.EN, Lang.IT).forEach { l -> FilterChip(selected = lang == l, onClick = { lang = l }, label = { Text(l.uppercase()) }) } }
         Text(st.text, Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()))
         microphoneStatus?.let { Text(it) }
+        st.status?.let { Text(it) }
         st.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row { listOf(Feedback.ACCEPT, Feedback.REJECT, Feedback.REVISE).forEach { f -> TextButton(onClick = { scope.launch(Dispatchers.IO) { repo.feedback(f, if (f == Feedback.REVISE) prompt else null) } }) { Text(f) } } }
         OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth())
-        Row {
-            Button(onClick = { scope.launch { withContext(Dispatchers.IO) {
-                repo.send(ChatTurn(prompt, effort, terse.toDouble(), language = lang)) } } }) { Text("Send") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                enabled = prompt.isNotBlank() && !st.streaming && st.status == null,
+                onClick = {
+                    val turn = ChatTurn(prompt, effort, terse.toDouble(), language = lang)
+                    scope.launch(Dispatchers.IO) { repo.send(turn) }
+                },
+            ) { Text("Send") }
             Button(onClick = { picker.launch("*/*") }) { Text("Attach") }
-            Surface(tonalElevation = 4.dp, modifier = Modifier.padding(horizontal = 8.dp).pointerInput(Unit) {
-                detectTapGestures(onPress = press@{
+            Button(onClick = { scope.launch(Dispatchers.IO) { repo.cancel() } }) { Text("Cancel") }
+        }
+        Surface(
+            tonalElevation = 4.dp,
+            modifier = Modifier.fillMaxWidth().height(52.dp).pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
                     val granted = ContextCompat.checkSelfPermission(
                         context, Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
                     if (!granted) {
                         microphoneStatus = microphonePermissionRequired
                         microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                        return@press
+                        return@awaitEachGesture
                     }
                     microphoneStatus = null
-                    withContext(Dispatchers.IO) { repo.pttPress() }
-                    tryAwaitRelease()
-                    scope.launch(Dispatchers.IO) {
-                        val said = repo.pttRelease()
-                        if (said.isNotBlank()) { prompt = said
-                            repo.send(ChatTurn(said, effort, terse.toDouble(), language = lang)); repo.speakAnswer() }
+                    val selectedLanguage = lang
+                    val selectedEffort = effort
+                    val selectedTerseness = terse.toDouble()
+                    val started = scope.async(Dispatchers.IO) { repo.pttPress() }
+                    var released = false
+                    try {
+                        val up = waitForUpOrCancellation()
+                        up?.consume()
+                        released = up != null
+                    } finally {
+                        scope.launch(Dispatchers.IO) {
+                            if (started.await()) {
+                                val said = repo.pttRelease(selectedLanguage, transcribe = released)
+                                if (said.isNotBlank()) {
+                                    withContext(Dispatchers.Main) { prompt = said }
+                                    repo.send(ChatTurn(said, selectedEffort, selectedTerseness, language = selectedLanguage))
+                                    repo.speakAnswer()
+                                }
+                            }
+                        }
                     }
-                })
-            }) { Text(if (st.recording) "Release to send" else "Hold to talk", Modifier.padding(12.dp)) }
-            Button(onClick = { scope.launch(Dispatchers.IO) { repo.cancel() } }) { Text("Cancel / barge-in") }
+                }
+            },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(if (st.recording) "Release to send" else "Hold to talk")
+            }
         }
     } }
-    if (showSettings) AlertDialog(onDismissRequest = { showSettings = false },
-        confirmButton = { TextButton(onClick = {
-            if (EndpointConfig.isAllowedIntranetHost(host)) { onCfg(cfg.copy(host = host)); showSettings = false }
-            else hostErr = "Host must be LAN/Tailscale" }) { Text("Save") } },
+    if (showSettings) AlertDialog(
+        onDismissRequest = { showSettings = false },
+        confirmButton = {
+            TextButton(enabled = !testing, onClick = {
+                val trimmedHost = host.trim()
+                if (EndpointConfig.isAllowedIntranetHost(trimmedHost)) {
+                    onCfg(cfg.copy(host = trimmedHost))
+                    showSettings = false
+                } else connectionStatus = "Host must be LAN/Tailscale"
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(enabled = !testing, onClick = {
+                val trimmedHost = host.trim()
+                if (!EndpointConfig.isAllowedIntranetHost(trimmedHost)) {
+                    connectionStatus = "Host must be LAN/Tailscale"
+                    return@TextButton
+                }
+                val endpoint = cfg.copy(host = trimmedHost)
+                testing = true
+                connectionStatus = "Testing..."
+                scope.launch {
+                    try {
+                        connectionStatus = withContext(Dispatchers.IO) { repo.testConnection(endpoint) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        connectionStatus = error.message ?: error.toString()
+                    } finally {
+                        testing = false
+                    }
+                }
+            }) { Text("Test") }
+        },
         title = { Text("LAN host") },
-        text = { Column { OutlinedTextField(host, { host = it }); hostErr?.let { Text(it) } } })
+        text = {
+            Column {
+                OutlinedTextField(host, { host = it; connectionStatus = null }, enabled = !testing, singleLine = true)
+                connectionStatus?.let { Text(it) }
+            }
+        },
+    )
 }
