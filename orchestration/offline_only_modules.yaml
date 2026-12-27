@@ -81,7 +81,6 @@ allowed_unwired_modules:
   src/registry/template_store.py: cli_entrypoint
   src/registry/tool_loader.py: p2_inventory_pending
   src/repl_environment/_fence_audit_hook.py: p2_inventory_pending
-  src/repl_environment/contained_lane.py: p2_inventory_pending
   src/repl_environment/result_handle_store.py: p2_inventory_pending
   src/repl_environment/tracebench_moraine_graph.py: offline_tool
   src/retrieval/federation.py: cli_entrypoint

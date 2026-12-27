@@ -58,6 +58,8 @@ def test_output_cap_is_shared_and_state_stays_warm():
             "ok": True,
             "output": "é🙂\nxxxxx",
             "truncated": True,
+            "error": None,
+            "final": None,
         }
         assert lane.execute("print('warm')")["output"] == "warm\n"
 
@@ -83,3 +85,92 @@ def test_cgroup_delegation_is_read_only(tmp_path, monkeypatch, writable):
     assert status.pids_delegated is writable
     assert status.memory_limit_backend == "RLIMIT_AS"
     assert control.read_text() == ""
+
+
+# ---- REPLEnvironment end-to-end (use_contained_lane=True) ----
+from src.repl_environment.environment import REPLEnvironment  # noqa: E402
+
+
+def _env(**kw):
+    return REPLEnvironment(context="ctx", use_contained_lane=True, **kw)
+
+
+def test_env_warm_state_and_final():
+    env = _env()
+    try:
+        assert env.execute("x = 40").error is None
+        assert env.execute("print(x + 2)").output.strip() == "42"
+        r = env.execute("FINAL(x + 2)")
+        assert r.is_final and r.final_answer == "42"
+        env.execute("y = 7")
+        r = env.execute("FINAL_VAR('y')")
+        assert r.is_final and r.final_answer == "7"
+    finally:
+        env.close()
+
+
+def test_env_fail_closed_never_inline(monkeypatch):
+    def boom(self):
+        raise OSError("no spawn")
+
+    monkeypatch.setattr(ContainedPythonLane, "_start", boom)
+    env = _env()
+    called = []
+    monkeypatch.setattr(env, "_exec_with_alarm", lambda *a, **k: called.append(1))
+    r = env.execute("print('inline')")
+    assert r.error and "contained lane failed" in r.error and not called
+    assert "inline" not in r.output
+
+
+def test_env_bounded_exception():
+    env = _env()
+    try:
+        r = env.execute("raise ValueError('A' * 5000)")
+        assert r.error and len(r.error) < 600
+        assert r.error_detail["truncated"] and len(r.error_detail["message"]) <= 200
+        assert env.execute("print(1)").output.strip() == "1"
+    finally:
+        env.close()
+
+
+def test_env_timeout_kills_and_reaps():
+    env = _env(containment_limits=ContainmentLimits(wall_seconds=0.2))
+    assert env.execute("x = 1").error is None
+    pid = env._contained_lane._process.pid
+    r = env.execute("while True: pass")
+    assert r.error and "timed out" in r.error
+    time.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert env._contained_lane is None
+    env.close()
+
+
+def test_env_output_cap_and_lease_restore():
+    env = _env(
+        containment_limits=ContainmentLimits(max_output_chars=50),
+        containment_lease=lambda: True,
+    )
+    try:
+        r = env.execute("print('z' * 1000)")
+        assert "truncated" in r.output and len(r.output) < 120
+        env.restore_contained_state({"k": 5})
+        assert env.execute("print(k)").output.strip() == "5"
+    finally:
+        env.close()
+    denied = _env()
+    try:
+        with pytest.raises(PermissionError):
+            denied.restore_contained_state({"k": 1})
+    finally:
+        denied.close()
+
+
+def test_env_default_is_inline(monkeypatch):
+    monkeypatch.delenv("ORCHESTRATOR_REPL_CONTAINED_LANE", raising=False)
+    env = REPLEnvironment(context="ctx")
+    assert env._use_contained_lane is False
+    assert env.execute("print(1+1)").output.strip() == "2"
+    assert env._contained_lane is None
+    monkeypatch.setenv("ORCHESTRATOR_REPL_CONTAINED_LANE", "yes")
+    assert REPLEnvironment(context="c")._use_contained_lane is True

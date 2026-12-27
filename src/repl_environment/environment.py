@@ -135,6 +135,9 @@ class REPLEnvironment(
         structured_mode: bool = False,
         tool_context: dict[str, Any] | None = None,
         effect_wal: Any | None = None,
+        use_contained_lane: bool | None = None,
+        containment_limits: Any | None = None,
+        containment_lease: Any | None = None,
     ):
         """Initialize the REPL environment.
 
@@ -153,6 +156,14 @@ class REPLEnvironment(
             structured_mode: If True, enforce one-tool-per-turn React-style execution.
             tool_context: Optional context dict for cascading tool policy (e.g. no_web).
         """
+        self._contained_lane = None
+        if use_contained_lane is None:
+            use_contained_lane = os.environ.get(
+                "ORCHESTRATOR_REPL_CONTAINED_LANE", ""
+            ).strip().lower() in ("1", "true", "yes", "on")
+        self._use_contained_lane = bool(use_contained_lane)
+        self._containment_limits = containment_limits
+        self._containment_lease = containment_lease
         self.context = context
         self.artifacts = artifacts if artifacts is not None else {}
         self.config = config if config is not None else REPLConfig()
@@ -361,6 +372,73 @@ class REPLEnvironment(
             raise REPLDeadline(f"Execution timed out after {seconds}s")
 
         return deadline_handler
+
+    def _contained_execute(self, code: str, start_time: float) -> ExecutionResult:
+        """Opt-in contained CPython lane (D-RI-CONTAIN). Fail-closed: never falls back to exec()."""
+        import time
+
+        def _err(text: str) -> ExecutionResult:
+            return ExecutionResult(
+                output="",
+                is_final=False,
+                error=self._bound_error(text),
+                elapsed_seconds=time.perf_counter() - start_time,
+            )
+
+        try:
+            if self._contained_lane is None:
+                from src.repl_environment.contained_lane import ContainedPythonLane
+
+                self._contained_lane = ContainedPythonLane(
+                    self._containment_limits, acquire_lease=self._containment_lease
+                )
+            res = self._contained_lane.execute(code)
+        except TimeoutError:
+            self.close()
+            return _err("[ERROR: contained lane timed out; child killed]")
+        except Exception as exc:  # fail closed, bounded
+            self.close()
+            return _err(f"[ERROR: contained lane failed: {type(exc).__name__}]")
+        out = str(res.get("output", ""))
+        if res.get("truncated"):
+            out += "\n[output truncated]"
+        err = res.get("error")
+        final = res.get("final")
+        error_text = None
+        detail = None
+        if not res.get("ok", False) and isinstance(err, dict):
+            error_text = f"{str(err.get('type', 'Error'))[:64]}: {str(err.get('message', ''))[:200]}"
+            detail = {
+                "type": str(err.get("type", ""))[:64],
+                "message": str(err.get("message", ""))[:200],
+                "truncated": bool(err.get("truncated")),
+            }
+        return ExecutionResult(
+            output=out,
+            is_final=final is not None,
+            final_answer=final,
+            error=error_text,
+            elapsed_seconds=time.perf_counter() - start_time,
+            error_detail=detail,
+        )
+
+    def restore_contained_state(self, state: dict[str, Any]) -> None:
+        """Lease-gated warm-state restore into the contained lane."""
+        if not self._use_contained_lane:
+            raise RuntimeError("contained lane is not enabled")
+        if self._contained_lane is None:
+            from src.repl_environment.contained_lane import ContainedPythonLane
+
+            self._contained_lane = ContainedPythonLane(
+                self._containment_limits, acquire_lease=self._containment_lease
+            )
+        self._contained_lane.restore_state(state)
+
+    def close(self) -> None:
+        """Kill and reap the contained child, if any."""
+        lane, self._contained_lane = self._contained_lane, None
+        if lane is not None:
+            lane.close()
 
     def close_child_lane(self) -> dict[str, Any]:
         """Kill and reap this request's contained child, if one was started (D-RI-CONTAIN-T2)."""
@@ -2072,6 +2150,9 @@ class REPLEnvironment(
         # Record the step for the resume code log (D-c1 measurement input).
         # Recording only — the log is NOT injected into any prompt today.
         self._record_code_log(code, ok=True)
+
+        if getattr(self, "_use_contained_lane", False):
+            return self._contained_execute(code, start_time)
 
         # D-RI-CONTAIN-T2: opt-in killable child lane (ORCHESTRATOR_REPL_CHILD_LANE, default OFF).
         from src.repl_environment import child_lane as _child_lane

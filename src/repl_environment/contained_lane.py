@@ -184,6 +184,13 @@ class ContainedPythonLane:
         self.close()
 
 
+_ERR_MSG_CHARS = 200
+
+
+class _FinalSignal(BaseException):
+    pass
+
+
 class _Output:
     def __init__(self, limit: int) -> None:
         self.limit = limit
@@ -208,6 +215,17 @@ def _child_main(fd: int, memory: int, cpu: int, wall: float, output_limit: int) 
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     state: dict[str, Any] = {"__name__": "__main__"}
+    final: list[str] = []
+
+    def FINAL(answer: Any) -> None:
+        final[:] = [str(answer)[:output_limit]]
+        raise _FinalSignal
+
+    def FINAL_VAR(name: str) -> None:
+        FINAL(state[name])
+
+    state["FINAL"] = FINAL
+    state["FINAL_VAR"] = FINAL_VAR
     with socket.socket(fileno=fd) as channel, channel.makefile("rb") as requests:
         os.set_inheritable(fd, False)
         while frame := requests.readline(_MAX_REQUEST_BYTES):
@@ -218,18 +236,37 @@ def _child_main(fd: int, memory: int, cpu: int, wall: float, output_limit: int) 
             signal.setitimer(signal.ITIMER_REAL, wall + 0.1)
             output = _Output(output_limit)
             ok = True
+            error = None
+            final.clear()
             try:
                 if request["op"] == "restore":
                     state.update(request["state"])
                 else:
                     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                         exec(compile(request["source"], "<cell>", "exec"), state)
+            except _FinalSignal:
+                pass
             except BaseException as exc:
                 ok = False
                 output.emit(type(exc).__name__)
+                try:
+                    message = str(exc)
+                except BaseException:
+                    message = ""
+                error = {
+                    "type": type(exc).__name__[:64],
+                    "message": message[:_ERR_MSG_CHARS],
+                    "truncated": len(message) > _ERR_MSG_CHARS,
+                }
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
-            result = {"ok": ok, "output": "".join(output.parts), "truncated": output.truncated}
+            result = {
+                "ok": ok,
+                "output": "".join(output.parts),
+                "truncated": output.truncated,
+                "error": error,
+                "final": final[0] if final else None,
+            }
             channel.sendall(json.dumps(result).encode() + b"\n")
 
 
