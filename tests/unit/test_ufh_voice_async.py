@@ -38,17 +38,18 @@ def _clean():
     yield
 
 
-def make(runner):
+def make(runner, searcher=None):
     app = FastAPI()
     app.include_router(va.router)
     app.state.ufh_voice_runner = runner
+    app.state.ufh_voice_searcher = searcher
     return TestClient(app)
 
 
 def echo(prompt, role):
     if role == "frontdoor" and "Summarize" in prompt:
         return "Done. It works."
-    return f"[{role}] Hello there. Second sentence."
+    return f"{role}: Hello there. Second sentence."
 
 
 def poll_job(c, sid, status="ready"):
@@ -203,3 +204,82 @@ def test_jobs_empty_and_validation():
     with make(echo) as c:
         assert c.get("/v1/ufh/voice/jobs", params={"session_id": "none"}).json() == {"session_id": "none", "jobs": []}
         assert c.post("/v1/ufh/voice/converse", json={"prompt": "x", "language": "fr"}).status_code == 422
+
+
+@pytest.mark.parametrize("language, spoken_language", [("en", "English"), ("it", "Italian")])
+def test_research_uses_searxng_and_spoken_synthesis(language, spoken_language):
+    def searcher(query, limit, timeout):
+        assert (query, limit, timeout) == ("weather in Brussels today", 6, 6.0)
+        return [{"title": "Brussels forecast", "content": "Light rain and 9 degrees."}]
+
+    answer = "Expect light rain and nine degrees." if language == "en" else "Pioggia debole e nove gradi."
+
+    def runner(prompt, role):
+        assert role == "frontdoor"
+        assert f"natural spoken {spoken_language}" in prompt
+        assert "Light rain and 9 degrees." in prompt
+        assert "Never output JSON, URLs, markdown, or the word 'None'." in prompt
+        return answer
+
+    with make(runner, searcher) as c:
+        c.post("/v1/ufh/voice/converse", json={
+            "prompt": "Hello, what's the weather in Brussels today?",
+            "session_id": "weather",
+            "language": language,
+        })
+        job = poll_job(c, "weather")
+    assert job["spoken_summary"] == job["full_answer"] == answer
+
+
+@pytest.mark.parametrize("followup", [
+    "No, I'll just wait for you to tell me what the weather is.",
+    "What is the Brussels weather forecast?",
+    "Okay, thanks.",
+])
+def test_running_job_followup_does_not_escalate(followup):
+    async def runner(prompt, role):
+        if role == "research":
+            await asyncio.Event().wait()
+        assert "Active background jobs:" in prompt
+        assert "research checking 'What is the weather in Brussels today?'" in prompt
+        return "I'm still checking."
+
+    with make(runner) as c:
+        first = c.post("/v1/ufh/voice/converse", json={
+            "prompt": "What is the weather in Brussels today?", "session_id": "wait",
+        })
+        job_id = parse(first.text)[1][1]["job_id"]
+        reply = c.post("/v1/ufh/voice/converse", json={"prompt": followup, "session_id": "wait"})
+        assert [name for name, _ in parse(reply.text)] == ["turn_start", "token", "turn_end", "done"]
+        jobs = c.get("/v1/ufh/voice/jobs", params={"session_id": "wait"}).json()["jobs"]
+        assert [(job["job_id"], job["status"]) for job in jobs] == [(job_id, "running")]
+        c.post(f"/v1/ufh/voice/jobs/{job_id}/cancel")
+
+
+@pytest.mark.parametrize("bad", ['{"answer": "rain"}', '["rain"]', "None", "null", ""])
+@pytest.mark.parametrize("prompt", [
+    "What is the weather in Brussels today?",
+    "Refactor this module",
+    "Explain the architecture",
+])
+def test_invalid_background_answer_fails_closed(bad, prompt):
+    searcher = None
+    if "weather" in prompt:
+        def searcher(query, limit, timeout):
+            return [{"title": "Forecast", "snippet": "Rain"}]
+
+    with make(lambda prompt, role: bad, searcher) as c:
+        c.post("/v1/ufh/voice/converse", json={"prompt": prompt, "session_id": "invalid"})
+        job = poll_job(c, "invalid", "failed")
+    assert job["spoken_summary"] is job["full_answer"] is None
+
+
+@pytest.mark.parametrize("bad", ['{"answer": "done"}', "None"])
+def test_invalid_specialist_summary_uses_plain_fallback(bad):
+    def runner(prompt, role):
+        return bad if role == "frontdoor" else "The module is ready."
+
+    with make(runner) as c:
+        c.post("/v1/ufh/voice/converse", json={"prompt": "Refactor this", "session_id": "summary"})
+        job = poll_job(c, "summary")
+    assert job["spoken_summary"] == job["full_answer"] == "The module is ready."

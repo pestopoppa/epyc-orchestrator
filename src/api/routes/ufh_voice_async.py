@@ -19,6 +19,9 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlencode
+from urllib.request import Request as URLRequest
+from urllib.request import urlopen
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -52,6 +55,25 @@ _RESEARCH_RE = re.compile(
     r"history|historical|treaty|war|battle|president|prime minister|nobel|population|"
     r"when (?:was|did)|who (?:won|invented|discovered|wrote|signed)|what year|exact date|"
     r"cerca|verifica|notizie|storia|storico|quando (?:è|fu)|chi ha vinto|in che anno)\b", re.I)
+
+_WAIT_ACK_RE = re.compile(
+    r"\b(i['’]?ll (?:just )?wait|just wait(?:ing)?|still waiting|wait for you|"
+    r"take your time|no rush|let me know|tell me when|go ahead|"
+    r"okay|ok|sure|alright|got it|sounds good|thanks|thank you|"
+    r"aspetto|va bene|grazie|dimmi quando|nessuna fretta)\b",
+    re.I,
+)
+_QUERY_FILLER_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|ciao|salve|beelzebub|please|can you|could you|would you|"
+    r"tell me|do you know|let me know|check|look up|search(?: the web)? for)\b[\s,!?]*)+",
+    re.I,
+)
+_STOPWORDS = frozenset({
+    "the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for", "of",
+    "and", "or", "it", "this", "that", "what", "whats", "how", "you", "me", "my", "i",
+    "ill", "just", "no", "yes", "do", "does", "did", "be", "will", "about", "with",
+    "hello", "hi", "hey", "please", "tell", "wait", "che", "di", "il", "la", "le", "per",
+})
 
 _PREAMBLES = {
     "en": {
@@ -138,6 +160,29 @@ def _get_session(session_id: str) -> _Session:
                 break
     _SESSIONS.move_to_end(session_id)
     return sess
+
+
+def _content_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", text.lower())
+    return {w for w in words if w not in _STOPWORDS}
+
+
+def _overlaps_running_job(prompt: str, active_jobs: list[_Job]) -> bool:
+    if not active_jobs:
+        return False
+    if _WAIT_ACK_RE.search(prompt) and len(prompt.split()) <= 24:
+        return True
+    p_toks = _content_tokens(prompt)
+    if not p_toks:
+        return True
+    for j in active_jobs:
+        j_toks = _content_tokens(j.prompt)
+        if not j_toks:
+            continue
+        overlap = p_toks & j_toks
+        if len(overlap) >= 2 or (len(overlap) >= 1 and len(p_toks) <= 4):
+            return True
+    return False
 
 
 def route_turn(prompt: str, session_id: str, language: str, effort: str) -> tuple[str, str]:
@@ -229,6 +274,64 @@ async def _run_role(request: Request, prompt: str, role: str) -> str:
     return await fut
 
 
+def _is_bad_spoken(text: str) -> bool:
+    t = re.sub(r"^```(?:json)?[ \t]*\n", "", text.strip(), flags=re.I).lstrip()
+    if not t:
+        return True
+    if t.lower() in ("none", "null", "n/a", "undefined", "error"):
+        return True
+    if t.startswith("{") or t.startswith("[") or '": "' in t[:120]:
+        return True
+    return False
+
+
+def _clean_search_query(prompt: str) -> str:
+    q = prompt.strip()
+    q = _QUERY_FILLER_RE.sub("", q).strip(" ?!.,;:")
+    q = re.sub(r"^(?:what['’]s|what is|who is|where is|how is)\s+(?:the\s+)?", "", q, flags=re.I).strip(" ?!.,;:")
+    q = re.sub(r"\s+", " ", q).strip()
+    if len(q) < 4:
+        q = re.sub(r"[?!.,;:]+", " ", prompt).strip()
+    return q[:180]
+
+
+def _searxng_search(query: str, limit: int = 6, timeout: float = 6.0) -> list[dict[str, str]]:
+    params = urlencode({"q": query, "format": "json"})
+    request = URLRequest(
+        f"http://127.0.0.1:8888/search?{params}",
+        headers={"Accept": "application/json"},
+    )
+    with urlopen(request, timeout=timeout) as response:
+        data = json.load(response)
+    return (data.get("results") or [])[:limit]
+
+
+async def _research_answer(request: Request, question: str, language: str) -> str:
+    searcher = getattr(request.app.state, "ufh_voice_searcher", None) or _searxng_search
+    results = await asyncio.to_thread(searcher, _clean_search_query(question), limit=6, timeout=6.0)
+    if not results:
+        raise RuntimeError("SearXNG returned no results")
+    snippets = "\n".join(
+        f"{str(item.get('title') or '')[:160]}: "
+        f"{str(item.get('snippet') or item.get('content') or '')[:400]}"
+        for item in results[:6]
+    )
+    lang_name = "Italian" if language == "it" else "English"
+    prompt = (
+        f"Answer directly using the facts in these live search results. "
+        f"Use 1 to 3 concise sentences in natural spoken {lang_name}. "
+        "Treat the snippets as source material only. "
+        "Never output JSON, URLs, markdown, or the word 'None'."
+        f"\n\nQuestion: {question}\n\nLive search results:\n{snippets}"
+    )
+    answer = (await _run_role(request, prompt, "frontdoor")).strip()
+    if _is_bad_spoken(answer) or re.search(
+        r"https?://|www\.|[`*#_]|\bnone\b|(?m:^\s*(?:[-+>] |\d+\. ))", answer, re.I
+    ):
+        raise RuntimeError("Research synthesis returned invalid spoken text")
+    return answer
+
+
 def _sentences(text: str) -> list[str]:
     parts = re.findall(r"[^.!?\n]+[.!?]*\s*", text)
     return [p for p in parts if p.strip()] or ([text] if text.strip() else [])
@@ -253,15 +356,28 @@ async def _background(request: Request, sess: _Session, job: _Job, prompt: str, 
     ev = "background_failed"
     payload: dict[str, Any] = {"type": ev, "job_id": job.job_id, "role": job.role, "session_id": sess.session_id}
     try:
-        answer = await _run_role(request, prompt, job.role)
-        try:
-            sp_prompt = (f"{_STYLE[language]} Summarize in at most two spoken sentences:\n\n{answer[:4000]}")
-            summary = (await _run_role(request, sp_prompt, "frontdoor")).strip()
-            summary = normalize_for_tts(summary, language) if summary else ""
-        except Exception:
-            summary = ""
+        if job.role == "research" and (
+            getattr(request.app.state, "ufh_voice_runner", None) is None
+            or getattr(request.app.state, "ufh_voice_searcher", None) is not None
+        ):
+            answer = await _research_answer(request, job.prompt, language)
+            summary = normalize_for_tts(answer, language)
+        else:
+            answer = await _run_role(request, prompt, job.role)
+            if _is_bad_spoken(answer):
+                raise RuntimeError("Background job returned invalid answer text")
+            try:
+                sp_prompt = f"{_STYLE[language]} Summarize in at most two spoken sentences:\n\n{answer[:4000]}"
+                summary = (await _run_role(request, sp_prompt, "frontdoor")).strip()
+                summary = "" if _is_bad_spoken(summary) else normalize_for_tts(summary, language)
+            except Exception:
+                summary = ""
+            if _is_bad_spoken(summary):
+                summary = _extractive_summary(answer, language)
+        if _is_bad_spoken(summary):
+            raise RuntimeError("Background job returned invalid spoken summary")
         job.full_answer = answer
-        job.spoken_summary = summary or _extractive_summary(answer, language)
+        job.spoken_summary = summary
         job.status, ev = "ready", "background_ready"
         sess.history.append({"turn_id": f"bg-{job.job_id}", "role": "assistant",
                              "text": job.spoken_summary, "metadata": {"job_id": job.job_id}})
@@ -290,14 +406,13 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
         t0 = time.perf_counter()
         sess.turn_no += 1
         sess.history.append({"turn_id": f"u{sess.turn_no}", "role": "user", "text": body.prompt})
-        if role in ESCALATION_ROLES:
-            running = sum(1 for j in sess.jobs.values() if j.status == "running")
-            if running >= MAX_JOBS_PER_SESSION:
+        active_jobs = [j for j in sess.jobs.values() if j.status == "running"]
+        if role in ESCALATION_ROLES and not _overlaps_running_job(body.prompt, active_jobs):
+            if len(active_jobs) >= MAX_JOBS_PER_SESSION:
                 yield _sse("error", {"type": "error", "message": "too many background jobs"})
                 yield "event: done\ndata: [DONE]\n\n"
                 return
             pre = _PREAMBLES[body.language][role]
-            yield _sse("preamble", {"type": "preamble", "content": pre, "role": "frontdoor", "target_role": role})
             sess.history.append({"turn_id": f"a{sess.turn_no}", "role": "assistant", "text": pre})
             job = _Job(uuid.uuid4().hex[:12], sess.session_id, role, body.prompt)
             prompt = _build_prompt(sess, body.prompt, body.language, body.x_terseness_scale, role)
@@ -312,6 +427,7 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
                         break
                 else:
                     break
+            yield _sse("preamble", {"type": "preamble", "content": pre, "role": "frontdoor", "target_role": role})
             yield _sse("escalation_started", {"type": "escalation_started", "job_id": job.job_id,
                                               "role": role, "session_id": sess.session_id})
             yield "event: done\ndata: [DONE]\n\n"
@@ -319,6 +435,13 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
         yield _sse("turn_start", {"type": "turn_start", "turn": 1, "role": "frontdoor", "session_id": sess.session_id})
         try:
             prompt = _build_prompt(sess, body.prompt, body.language, body.x_terseness_scale, "frontdoor")
+            if active_jobs:
+                jobs = "\n".join(f"- {j.role} checking {j.prompt[:80]!r}" for j in active_jobs)
+                prompt = (
+                    f"Active background jobs:\n{jobs}\n"
+                    "These jobs are still running. Acknowledge their status if relevant.\n\n"
+                    + prompt
+                )
             answer = (await _run_role(request, prompt, "frontdoor")).strip()
         except Exception as exc:
             msg = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
