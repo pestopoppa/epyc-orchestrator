@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -131,6 +132,13 @@ def verify_screen_generation(
         raise StaleScreenGenerationError("approval frame_sha256 does not match current frame")
 
 
+@dataclass(frozen=True)
+class FreshnessEnvelope:
+    screenshot_sha256: str
+    atspi_tree_hash: str
+    generation_counter: int
+
+
 @dataclass
 class AtSpiLinuxCuaAdapter:
     """Accessibility-first controller wrapper over injected AT-SPI callables."""
@@ -141,6 +149,19 @@ class AtSpiLinuxCuaAdapter:
     _generation: int = 0
     _frame_sha256: str = ""
     timings_ms: list[dict[str, Any]] = field(default_factory=list)
+
+    # The backend supplies both artifacts from one sandbox observation.
+    capture_pair: Callable[[], tuple[bytes, Mapping[str, Any]]] | None = None
+
+    def paired_evidence(self, generation: int) -> FreshnessEnvelope:
+        if self.capture_pair is None:
+            raise StaleScreenGenerationError("paired screenshot and AT-SPI capture required")
+        screenshot, tree = self.capture_pair()
+        if not isinstance(screenshot, bytes) or not screenshot:
+            raise StaleScreenGenerationError("missing screenshot evidence")
+        detect_and_refuse_challenge(str(tree.get("text", "")))
+        encoded = json.dumps(dict(tree), sort_keys=True, allow_nan=False).encode()
+        return FreshnessEnvelope(frame_digest(screenshot), frame_digest(encoded), generation)
 
     def observe(self) -> dict[str, Any]:
         tree = dict(self.read_tree())
@@ -158,6 +179,9 @@ class AtSpiLinuxCuaAdapter:
     ) -> dict[str, Any]:
         validate_cua_tool_call(action)
         verify_screen_generation(approval, self._generation, self._frame_sha256)
+        return self._perform_verified(action, params)
+
+    def _perform_verified(self, action: str, params: Mapping[str, Any]) -> dict[str, Any]:
         start = time.perf_counter()
         result = dict(self.perform(action, params))
         self.timings_ms.append(
@@ -185,8 +209,12 @@ def execute_action_plan(
             out, ok = {"error": f"{type(exc).__name__}: {exc}"}, False
         results.append({"index": index, "ok": ok, **out})
         if not ok:
-            return {"completed": False, "failed_index": index, "results": results,
-                    "skipped": len(steps) - index - 1}
+            return {
+                "completed": False,
+                "failed_index": index,
+                "results": results,
+                "skipped": len(steps) - index - 1,
+            }
     return {"completed": True, "failed_index": None, "results": results, "skipped": 0}
 
 
@@ -208,8 +236,9 @@ class ReconnectEnvelope:
     def issue(
         cls, key: bytes, seat_id: str, session_id: str, nonce: str, screen_generation: int
     ) -> ReconnectEnvelope:
-        mac = hmac.new(key, cls._payload(seat_id, session_id, nonce, screen_generation),
-                       hashlib.sha256).hexdigest()
+        mac = hmac.new(
+            key, cls._payload(seat_id, session_id, nonce, screen_generation), hashlib.sha256
+        ).hexdigest()
         return cls(seat_id, session_id, nonce, screen_generation, mac)
 
 
@@ -241,8 +270,12 @@ def compact_ril_telemetry(timings: Sequence[Mapping[str, Any]]) -> dict[str, Any
     vals = sorted(float(t["ril_ms"]) for t in timings)
     if not vals:
         return {"n": 0, "total_ms": 0.0, "p50_ms": 0.0, "max_ms": 0.0}
-    return {"n": len(vals), "total_ms": round(sum(vals), 3),
-            "p50_ms": vals[len(vals) // 2], "max_ms": vals[-1]}
+    return {
+        "n": len(vals),
+        "total_ms": round(sum(vals), 3),
+        "p50_ms": vals[len(vals) // 2],
+        "max_ms": vals[-1],
+    }
 
 
 @dataclass(frozen=True)
