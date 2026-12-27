@@ -923,6 +923,9 @@ def query(
     rerank: bool | None = None,
     rerank_weight: float | None = None,
     lexical_weight: float | None = None,
+    validity_sidecar: Any = None,
+    confidence_scorer: Any = None,
+    query_scope: str | None = None,
 ) -> list[dict[str, Any]]:
     """Top-K hybrid retrieval against the indexed corpus.
 
@@ -941,6 +944,10 @@ def query(
     / _POOL_MULT) so the K7 eval harness can sweep without code edits. Tuning +
     win-validation is gated on K7 (inference). See
     research/deep-dives/2026-05-27-agent-memory-cluster.md.
+
+    Opt-in (default None => unchanged): `validity_sidecar` drops results whose
+    claim-family source was superseded; `confidence_scorer` adds `confidence`
+    (4-factor) and re-orders by it. See src/retrieval/tmem_supersession.py.
 
     Returns list of dicts: {file, heading_path, line_range, snippet, score}
     (plus `recency` and `ce_score` when those stages are active).
@@ -1058,6 +1065,12 @@ def query(
         )
 
     conn.close()
+    if validity_sidecar is not None:
+        results = validity_sidecar.filter(results)
+    if confidence_scorer is not None:
+        results = confidence_scorer.annotate(
+            results, validity_sidecar, query_scope=query_scope, now=now
+        )
     top_results = results[:top_k]
     from src.security.control_token_neutraliser import apply_boundary_neutraliser
 

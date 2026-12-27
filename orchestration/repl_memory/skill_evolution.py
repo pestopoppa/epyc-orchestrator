@@ -173,6 +173,13 @@ class CompressiveRuleStore:
             self.entries.remove(victim)
 
 
+def scoped_lineage_store(rule_store: Optional[CompressiveRuleStore] = None):
+    """Scoped slot-lineage wrapper (confirm/coexist/supersede) over a CompressiveRuleStore."""
+    from src.retrieval.tmem_supersession import ScopedSlotLineageStore
+
+    return ScopedSlotLineageStore(rule_store if rule_store is not None else CompressiveRuleStore(1 << 20))
+
+
 class EvolutionMonitor:
     """
     Monitors and evolves skill effectiveness over time.
