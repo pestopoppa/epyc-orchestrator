@@ -21,6 +21,24 @@ import org.junit.Test
 
 class VoiceStreamClientTest {
     @Test
+    fun speakAndTranscribeSendBearerToken() = runBlocking {
+        val seen = mutableListOf<String?>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            seen += chain.request().header("Authorization")
+            val data = if (chain.request().url.encodedPath.contains("transcriptions"))
+                "data: {\"text\":\"hi\",\"final\":true}\n\n" else ""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(okhttp3.ResponseBody.create(null, data)).build()
+        }.build()
+        val client = VoiceStreamClient(cfg = { EndpointConfig() }, token = { "tok123" }, http = http)
+        try {
+            client.speak("Hello", "en") { _, _ -> }
+            assertEquals("hi", client.transcribe(ByteArray(4)))
+            assertEquals(listOf<String?>("Bearer tok123", "Bearer tok123"), seen)
+        } finally { http.dispatcher.executorService.shutdown() }
+    }
+
+    @Test
     fun speakCarriesBytesAcrossOddAndFullSizeReads() = runBlocking {
         val chunkSizes = listOf(1, 3, 5, 4096, 1)
         val pcm = ByteArray(chunkSizes.sum()) { (it * 31 + 7).toByte() }

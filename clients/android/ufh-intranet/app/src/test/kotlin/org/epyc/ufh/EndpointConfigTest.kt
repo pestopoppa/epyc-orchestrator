@@ -24,6 +24,17 @@ class EndpointConfigTest {
     }
 
     @Test
+    fun remoteUrlValidationAndUnifiedOrigin() {
+        assertTrue(EndpointConfig.isAllowedRemoteUrl("https://beelzebub.tail1234.ts.net"))
+        for (bad in listOf("http://public.example.com", "javascript:alert(1)", "https://user@host.example.com",
+            "https://", "https://localhost", "https://a b.example.com", "")) assertFalse(bad, EndpointConfig.isAllowedRemoteUrl(bad))
+        val c = EndpointConfig(remoteUrl = "https://beelzebub.tail1234.ts.net" + "/", useRemote = true)
+        assertEquals("https://beelzebub.tail1234.ts.net", c.apiBase); assertEquals("https://beelzebub.tail1234.ts.net", c.sttBase); assertEquals("https://beelzebub.tail1234.ts.net", c.ttsBase)
+        assertEquals("https://beelzebub.tail1234.ts.net" + "/machine", c.dashboardUrl(org.epyc.ufh.transport.DashboardTab.Machine))
+        assertEquals("http://192.168.2.121:8000", EndpointConfig(remoteUrl = "https://beelzebub.tail1234.ts.net").apiBase)
+    }
+
+    @Test
     fun rejectsPublicAndMalformedHosts() {
         val rejected = listOf(
             "8.8.8.8", "192.169.2.121", "172.15.255.255", "172.32.0.0",

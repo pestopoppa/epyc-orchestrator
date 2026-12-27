@@ -45,11 +45,16 @@ import org.epyc.ufh.audio.PushToTalkRecorder
 import org.epyc.ufh.repo.ChatAttachment
 import org.epyc.ufh.repo.ChatMessage
 import org.epyc.ufh.repo.ChatRepository
+import org.epyc.ufh.repo.DeviceTokenStore
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import org.epyc.ufh.transport.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig) -> Unit) {
+fun ChatScreen(
+    repo: ChatRepository, cfg: EndpointConfig, tokens: DeviceTokenStore,
+    lockOnLaunch: Boolean, onLockOnLaunch: (Boolean) -> Unit, onCfg: (EndpointConfig) -> Unit,
+) {
     val state by repo.state.collectAsState()
     val session = state.active
     val scope = rememberCoroutineScope()
@@ -63,6 +68,32 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     var effort by rememberSaveable { mutableStateOf("balanced") }
     var terse by rememberSaveable { mutableFloatStateOf(0f) }
     var lang by rememberSaveable { mutableStateOf(Lang.EN) }
+    var token by remember { mutableStateOf(tokens.get()) }
+    var unlocked by remember { mutableStateOf(false) }
+    var remoteUrl by remember(cfg.remoteUrl) { mutableStateOf(cfg.remoteUrl) }
+    var password by remember { mutableStateOf("") }
+    var authStatus by remember { mutableStateOf<String?>(null) }
+    var authBusy by remember { mutableStateOf(false) }
+    fun signIn() {
+        val url = remoteUrl.trim().trimEnd('/')
+        if (!EndpointConfig.isAllowedRemoteUrl(url)) { authStatus = "Remote URL must be https://"; return }
+        authBusy = true; authStatus = "Signing in…"
+        scope.launch {
+            try {
+                val t = RemoteAuthClient.login(url, password)
+                tokens.set(t); token = t; unlocked = true; password = ""
+                authStatus = "Signed in"
+                onCfg(cfg.copy(remoteUrl = url, useRemote = true))
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { authStatus = e.message ?: "Sign-in failed"
+            } finally { authBusy = false }
+        }
+    }
+    fun signOut() {
+        val old = token; val url = cfg.normalizedRemote.ifBlank { remoteUrl.trim().trimEnd('/') }
+        tokens.clear(); token = null; unlocked = false; authStatus = "Signed out"
+        if (!old.isNullOrBlank() && EndpointConfig.isAllowedRemoteUrl(url)) scope.launch { RemoteAuthClient.logout(url, old) }
+    }
     var host by remember(cfg.host) { mutableStateOf(cfg.host) }
     var connectionStatus by remember(cfg.host) { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
@@ -82,7 +113,7 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     var upgrading by remember { mutableStateOf(false) }
     LaunchedEffect(cfg.host) {
         try {
-            val latest = AppUpdater.checkLatest(cfg)
+            val latest = AppUpdater.checkLatest(cfg, token)
             if (!upgrading) {
                 availableUpgrade = latest.takeIf { it.versionCode > AppUpdater.currentVersionCode(context) }
                 upgradeStatus = if (availableUpgrade == null) "Up to date" else null
@@ -99,12 +130,12 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
         upgradeStatus = "Checking for updates…"
         scope.launch {
             try {
-                val latest = AppUpdater.checkLatest(cfg)
+                val latest = AppUpdater.checkLatest(cfg, token)
                 availableUpgrade = latest.takeIf { it.versionCode > AppUpdater.currentVersionCode(context) }
                 if (availableUpgrade == null) {
                     upgradeStatus = "Up to date"
                 } else {
-                    val apk = AppUpdater.downloadAndVerify(context, cfg, latest) { status ->
+                    val apk = AppUpdater.downloadAndVerify(context, cfg, latest, token) { status ->
                         withContext(Dispatchers.Main) { upgradeStatus = status }
                     }
                     upgradeStatus = if (AppUpdater.launchInstall(context, apk)) "Installer opened"
@@ -219,8 +250,27 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
         onDispose { speechJob?.let(repo::stopPlayback) }
     }
 
+    if (cfg.useRemote && (token.isNullOrBlank() || (lockOnLaunch && !unlocked))) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(
+                Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            ) {
+                Text("UFH locked", style = MaterialTheme.typography.headlineSmall)
+                OutlinedTextField(remoteUrl, { remoteUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Remote HTTPS URL") }, placeholder = { Text("https://beelzebub.<tailnet>.ts.net") })
+                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                Button(enabled = !authBusy && password.isNotEmpty(), onClick = ::signIn) { Text("Sign In") }
+                authStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                TextButton(onClick = { onCfg(cfg.copy(useRemote = false)) }) { Text("Use Home LAN instead") }
+            }
+        }
+        return
+    }
+
     if (dashboardOpen) {
-        DashboardScreen(cfg, initialTab) { dashboardOpen = false }
+        DashboardScreen(cfg, initialTab, token) { dashboardOpen = false }
         return
     }
 
@@ -290,6 +340,31 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
                             FilterChip(selected = lang == choice, onClick = { lang = choice },
                                 label = { Text(choice.uppercase()) })
                         }
+                    }
+                    Text("Connection mode", color = MaterialTheme.colorScheme.secondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !cfg.useRemote, onClick = { onCfg(cfg.copy(useRemote = false)) },
+                            label = { Text("Home LAN") })
+                        FilterChip(selected = cfg.useRemote, onClick = {
+                            val url = remoteUrl.trim().trimEnd('/')
+                            if (EndpointConfig.isAllowedRemoteUrl(url)) onCfg(cfg.copy(remoteUrl = url, useRemote = true))
+                            else authStatus = "Enter an https:// remote URL first"
+                        }, label = { Text("Away (HTTPS)") })
+                    }
+                    Text("Remote access", color = MaterialTheme.colorScheme.secondary)
+                    OutlinedTextField(remoteUrl, { remoteUrl = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Remote HTTPS URL (Tailscale Funnel)") },
+                        placeholder = { Text("https://beelzebub.<tailnet>.ts.net") })
+                    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Password") }, visualTransformation = PasswordVisualTransformation())
+                    Row {
+                        TextButton(enabled = !authBusy && password.isNotEmpty(), onClick = ::signIn) { Text("Sign In") }
+                        TextButton(enabled = !token.isNullOrBlank(), onClick = ::signOut) { Text("Sign Out") }
+                    }
+                    authStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Lock app on launch", Modifier.weight(1f))
+                        Switch(checked = lockOnLaunch, onCheckedChange = onLockOnLaunch)
                     }
                     OutlinedTextField(
                         host, { host = it; connectionStatus = null },

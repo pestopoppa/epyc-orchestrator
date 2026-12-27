@@ -2,6 +2,7 @@ package org.epyc.ufh.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -26,7 +27,7 @@ import org.epyc.ufh.transport.EndpointConfig
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun DashboardScreen(cfg: EndpointConfig, initialTab: DashboardTab, onClose: () -> Unit) {
+fun DashboardScreen(cfg: EndpointConfig, initialTab: DashboardTab, token: String? = null, onClose: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     var progress by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
@@ -41,12 +42,21 @@ fun DashboardScreen(cfg: EndpointConfig, initialTab: DashboardTab, onClose: () -
     DisposableEffect(Unit) {
         onDispose { webView?.let { it.stopLoading(); it.destroy() }; webView = null }
     }
+    fun load(w: WebView, url: String) {
+        if (!token.isNullOrBlank()) {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setCookie(cfg.apiBase, "ufh_session=$token; Path=/" + if (cfg.apiBase.startsWith("https://")) "; Secure" else "")
+            cm.flush()
+            w.loadUrl(url, mapOf("Authorization" to "Bearer $token"))
+        } else w.loadUrl(url)
+    }
     LaunchedEffect(tab, webView) {
         val w = webView ?: return@LaunchedEffect
         if (loadedTab != tab) {
             loadedTab = tab
             error = null
-            w.loadUrl(cfg.dashboardUrl(tab))
+            load(w, cfg.dashboardUrl(tab))
         }
     }
 
@@ -72,7 +82,7 @@ fun DashboardScreen(cfg: EndpointConfig, initialTab: DashboardTab, onClose: () -
                 Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(msg, Modifier.weight(1f), color = MaterialTheme.colorScheme.onErrorContainer)
-                        TextButton(onClick = { error = null; webView?.loadUrl(cfg.dashboardUrl(tab)) }) { Text("Retry") }
+                        TextButton(onClick = { error = null; webView?.let { load(it, cfg.dashboardUrl(tab)) } }) { Text("Retry") }
                     }
                 }
             }
@@ -89,7 +99,7 @@ fun DashboardScreen(cfg: EndpointConfig, initialTab: DashboardTab, onClose: () -
                         setBackgroundColor(android.graphics.Color.parseColor("#0D0F14"))
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                                !EndpointConfig.isAllowedDashboardUrl(request.url.toString())
+                                !EndpointConfig.isAllowedDashboardUrl(request.url.toString(), cfg)
                             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) { loading = true }
                             override fun onPageFinished(view: WebView, url: String?) { loading = false }
                             override fun onReceivedError(view: WebView, request: WebResourceRequest, err: WebResourceError) {

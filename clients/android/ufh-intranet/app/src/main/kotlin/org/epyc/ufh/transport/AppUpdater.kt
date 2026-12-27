@@ -32,8 +32,9 @@ object AppUpdater {
         return PackageInfoCompat.getLongVersionCode(installed)
     }
 
-    suspend fun checkLatest(cfg: EndpointConfig): ApkRelease = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(cfg.apiBase + Paths.UFH_APK_LATEST).get().build()
+    suspend fun checkLatest(cfg: EndpointConfig, token: String? = null): ApkRelease = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(cfg.apiBase + Paths.UFH_APK_LATEST).get()
+            .apply { if (!token.isNullOrBlank()) header("Authorization", "Bearer $token") }.build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("Update check failed (HTTP ${response.code})")
             val body = response.body ?: throw IOException("Missing update metadata")
@@ -52,6 +53,7 @@ object AppUpdater {
         context: Context,
         cfg: EndpointConfig,
         release: ApkRelease,
+        token: String? = null,
         onStatus: suspend (String) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         if (release.downloadPath != Paths.UFH_APK_DOWNLOAD) throw IOException("Unexpected APK download path")
@@ -66,7 +68,8 @@ object AppUpdater {
         try {
             onStatus("Downloading v${release.versionName}...")
             val digest = MessageDigest.getInstance("SHA-256")
-            val request = Request.Builder().url(cfg.apiBase + release.downloadPath).get().build()
+            val request = Request.Builder().url(cfg.apiBase + release.downloadPath).get()
+                .apply { if (!token.isNullOrBlank()) header("Authorization", "Bearer $token") }.build()
             var size = 0L
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("APK download failed (HTTP ${response.code})")

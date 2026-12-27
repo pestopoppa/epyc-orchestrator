@@ -24,7 +24,12 @@ class MainActivity : ComponentActivity() {
         }
         val preferences = getSharedPreferences("ufh_settings", MODE_PRIVATE)
         val savedHost = preferences.getString("host", null)?.trim()
-        cfg = EndpointConfig(host = savedHost?.takeIf(EndpointConfig::isAllowedIntranetHost) ?: "192.168.2.121")
+        val savedRemote = preferences.getString("remoteUrl", "")?.trim().orEmpty()
+        cfg = EndpointConfig(
+            host = savedHost?.takeIf(EndpointConfig::isAllowedIntranetHost) ?: "192.168.2.121",
+            remoteUrl = savedRemote.takeIf(EndpointConfig::isAllowedRemoteUrl) ?: "",
+            useRemote = preferences.getBoolean("useRemote", false),
+        )
         val tokens = DeviceTokenStore(this)
         val c = { cfg }
         val t = { tokens.get() }
@@ -32,11 +37,16 @@ class MainActivity : ComponentActivity() {
             c, t, preferences)
         setContent {
             var activeConfig by remember { mutableStateOf(cfg) }
+            var lock by remember { mutableStateOf(preferences.getBoolean("lockOnLaunch", false)) }
             UfHTheme {
-                ChatScreen(repo, activeConfig) {
+                ChatScreen(repo, activeConfig, tokens, lock, {
+                    lock = it
+                    preferences.edit().putBoolean("lockOnLaunch", it).apply()
+                }) {
                     cfg = it
                     activeConfig = it
-                    preferences.edit().putString("host", it.host.trim()).apply()
+                    preferences.edit().putString("host", it.host.trim())
+                        .putString("remoteUrl", it.remoteUrl.trim()).putBoolean("useRemote", it.useRemote).apply()
                 }
             }
         }

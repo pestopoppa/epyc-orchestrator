@@ -13,5 +13,6 @@ class DeviceTokenStore(ctx: Context) {
 
     fun get(): String? = prefs.getString("token", null)
     fun set(t: String) = prefs.edit().putString("token", t).apply()
+    fun clear() = revoke()
     fun revoke() = prefs.edit().remove("token").apply()
 }

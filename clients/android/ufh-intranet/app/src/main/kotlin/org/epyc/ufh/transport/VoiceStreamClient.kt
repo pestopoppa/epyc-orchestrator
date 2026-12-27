@@ -32,6 +32,7 @@ class VoiceStreamClient(
             .build()
         val request = Request.Builder().url(cfg().sttBase + Paths.STT_TRANSCRIPTIONS)
             .header("Accept", "text/event-stream")
+            .apply { token()?.let { header("Authorization", "Bearer $it") } }
             .post(body).build()
         return http.newCall(request).consume { response ->
             if (!response.isSuccessful) throw IOException("STT HTTP ${response.code}")
@@ -59,6 +60,7 @@ class VoiceStreamClient(
             .put("voice", "beelzebub").put("seed", 42)
             .put("response_format", "pcm").toString()
         val request = Request.Builder().url(cfg().ttsBase + Paths.TTS_SPEECH)
+            .apply { token()?.let { header("Authorization", "Bearer $it") } }
             .post(json.toRequestBody("application/json".toMediaType())).build()
         http.newCall(request).consume { response ->
             if (!response.isSuccessful) throw IOException("TTS HTTP ${response.code}")
