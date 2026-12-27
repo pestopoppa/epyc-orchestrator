@@ -10,7 +10,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 from src.autopilot_core.mutation_guards import (
-    CODE_MUTATION_ALLOWLIST,
     MutationEffect,
     screen_static_safety,
 )
@@ -59,10 +58,10 @@ def test_added_identity_read_is_unsafe(expression):
     assert "eval_identity_added_read" in report.reason
 
 
-@pytest.mark.parametrize("target", CODE_MUTATION_ALLOWLIST)
+@pytest.mark.parametrize("target", pf.CODE_MUTATION_ALLOWLIST)
 def test_original_allowlist_noop_and_added_branch(target):
     original = (ROOT / target).read_text()
-    assert screen_static_safety(original, original=original).safe
+    assert pf.screen_static_safety(original, original=original, file=target).safe
     candidate = original + (
         "\n\ndef eval_identity_probe(request):\n"
         "    if request.workload_class == 'eval_batch':\n"

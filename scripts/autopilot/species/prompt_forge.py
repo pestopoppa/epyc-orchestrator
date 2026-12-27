@@ -39,8 +39,7 @@ import ast
 import math
 
 # HIL-6 S1 (2026-10-22): the pure MHS-1/2/4/15 guards moved byte-for-byte to the
-# import-safe ``src.autopilot_core.mutation_guards``; every name is re-exported here so
-# ``prompt_forge.X is mutation_guards.X`` and no call site changes.
+# import-safe ``src.autopilot_core.mutation_guards``.
 from src.autopilot_core.mutation_guards import (  # noqa: E402,F401 - re-exported API
     MutationEffect,
     _EFFECT_TOKEN_LIMIT,
@@ -60,7 +59,7 @@ from src.autopilot_core.mutation_guards import (  # noqa: E402,F401 - re-exporte
     _collect_dotted_calls,
     _collect_imported_roots,
     _top_level_definition_names,
-    screen_static_safety,
+    screen_static_safety as _screen_static_safety,
     classify_mutation_effect,
     MUTATION_EFFECT_RISK,
     MUTATION_RISK_GATE_ENV,
@@ -91,12 +90,11 @@ from src.autopilot_core.mutation_guards import (  # noqa: E402,F401 - re-exporte
 
 # HIL-6 S2 (2026-10-22): the MHS-3 eval-leakage guards (id vocabulary, content index,
 # suite special-casing), the frontdoor integrity check and the harness corpus moved to
-# ``src.autopilot_core.mutation_guards``. Every name is re-exported so ``prompt_forge.X is
-# mutation_guards.X``. Their module globals (caches, ``_CONTENT_*`` tunables, the leakage
+# ``src.autopilot_core.mutation_guards``. Their module globals (caches, ``_CONTENT_*`` tunables, the leakage
 # observer, ``_iter_eval_rows``) now live THERE: rebinding one on this module changes nothing,
 # so patch ``mutation_guards`` instead. ``harness_content`` below is a wrapper.
 from src.autopilot_core.mutation_guards import (  # noqa: E402,F401 - re-exported API
-    CODE_MUTATION_ALLOWLIST,
+    CODE_MUTATION_ALLOWLIST as _SHARED_CODE_MUTATION_ALLOWLIST,
     _SUITE_ALIASES,
     _SUITE_TERM_TO_CANONICAL,
     _SUITE_TERM_RE,
@@ -208,8 +206,65 @@ ORCH_ROOT = Path(__file__).resolve().parents[3]
 PROMPTS_DIR = ORCH_ROOT / "orchestration" / "prompts"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
-# Meta-Harness Tier 2 ``CODE_MUTATION_ALLOWLIST`` (the eval trust boundary) moved with the
-# MHS-3 harness corpus to ``src.autopilot_core.mutation_guards`` (HIL-6 S2); re-exported below.
+# Target the escalation implementation after its move.
+CODE_MUTATION_ALLOWLIST = [
+    "src/orchestration/escalation.py" if path == "src/escalation.py" else path
+    for path in _SHARED_CODE_MUTATION_ALLOWLIST
+]
+
+
+def _policy_layer_initializer(tree: ast.Module) -> ast.FunctionDef | None:
+    frozen_dataclass = ast.dump(ast.parse("dataclass(frozen=True)", mode="eval").body)
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef) or cls.name != "PolicyLayer":
+            continue
+        if not any(ast.dump(decorator) == frozen_dataclass for decorator in cls.decorator_list):
+            continue
+        for member in cls.body:
+            if isinstance(member, ast.FunctionDef) and member.name == "__post_init__":
+                return member
+    return None
+
+
+def screen_static_safety(
+    mutated: str, *, original: str = "", strict: bool = False, file: str = ""
+) -> StaticSafetyReport:
+    report = _screen_static_safety(mutated, original=original, strict=strict, file=file)
+    if (
+        strict
+        or file != "src/tool_policy.py"
+        or report.violations != ("dunder attribute access: .__setattr__",)
+    ):
+        return report
+
+    # Accept only existing object.__setattr__(self, ...) calls in the unchanged
+    # frozen initializer. Check every occurrence because violations are deduplicated.
+    tree = ast.parse(mutated)
+    try:
+        baseline = _policy_layer_initializer(ast.parse(original))
+    except SyntaxError:
+        return report
+    initializer = _policy_layer_initializer(tree)
+    if baseline is None or initializer is None or ast.dump(initializer) != ast.dump(baseline):
+        return report
+    allowed = {
+        node.func
+        for node in ast.walk(initializer)
+        if isinstance(node, ast.Call)
+        and _dotted_name(node.func) == "object.__setattr__"
+        and len(node.args) == 3
+        and not node.keywords
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "self"
+    }
+    if any(
+        node not in allowed
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "__setattr__"
+    ):
+        return report
+    return StaticSafetyReport(True, classify_mutation_effect(original, mutated))
+
 
 # New-file code mutations are more permissive than the existing-file allowlist,
 # but they stay directory-scoped. ``src/`` is for ordinary code scaffolds;

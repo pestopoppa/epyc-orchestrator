@@ -92,8 +92,39 @@ def test_original_capabilities_are_grandfathered() -> None:
 def test_noop_mutation_of_every_allowlisted_file_passes(target: str) -> None:
     """Regression guard: the screen must not reject the live allowlisted files."""
     source = (ROOT / target).read_text()
-    report = screen_static_safety(source, original=source)
+    report = screen_static_safety(source, original=source, file=target)
     assert report.safe is True, report.violations
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "object.__setattr__(self, 'allow', None)",
+        "self.__setattr__('allow', None)",
+        "object.__setattr__",
+        "self.__class__",
+        "self.__dict__",
+        "globals()",
+        "exec('pass')",
+        "eval('1')",
+    ],
+)
+def test_tool_policy_baseline_does_not_allow_new_unsafe_expressions(expression: str) -> None:
+    target = "src/tool_policy.py"
+    original = (ROOT / target).read_text()
+    candidate = original + f"\n\ndef probe(self):\n    return {expression}\n"
+    assert not screen_static_safety(candidate, original=original, file=target).safe
+
+
+def test_tool_policy_baseline_does_not_allow_initializer_changes() -> None:
+    target = "src/tool_policy.py"
+    original = (ROOT / target).read_text()
+    candidate = original.replace(
+        'object.__setattr__(self, "budget_caps", MappingProxyType(caps))',
+        'object.__setattr__(self, "budget_caps", {})',
+    )
+    assert candidate != original
+    assert not screen_static_safety(candidate, original=original, file=target).safe
 
 
 # ---------------------------------------------------------------------------
