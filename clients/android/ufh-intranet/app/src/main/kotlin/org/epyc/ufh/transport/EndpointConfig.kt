@@ -1,5 +1,11 @@
 package org.epyc.ufh.transport
 
+enum class DashboardTab(val path: String, val label: String) {
+    AutoPilot("/autopilot", "AutoPilot"),
+    Handoffs("/handoffs", "Handoffs"),
+    Machine("/machine", "Machine"),
+}
+
 /** LAN/Tailscale endpoint config. Only intranet hosts are accepted (no public ingress). */
 data class EndpointConfig(
     val host: String = "192.168.2.121",
@@ -9,6 +15,7 @@ data class EndpointConfig(
 ) {
     init { require(isAllowedIntranetHost(host)) { "Host not on LAN/Tailscale intranet: $host" } }
     val apiBase get() = "http://${host.trim()}:$apiPort"
+    fun dashboardUrl(tab: DashboardTab): String = apiBase + tab.path
     val sttBase get() = "http://${host.trim()}:$sttPort"
     val ttsBase get() = "http://${host.trim()}:$ttsPort"
 
@@ -18,6 +25,18 @@ data class EndpointConfig(
         const val DEFAULT_TTS_PORT = 9002
 
         private val DNS_LABEL = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+        fun isAllowedDashboardUrl(url: String): Boolean {
+            val u = url.trim()
+            val scheme = when {
+                u.startsWith("http://", true) -> "http://"
+                u.startsWith("https://", true) -> "https://"
+                else -> return false
+            }
+            val authority = u.substring(scheme.length).substringBefore('/').substringBefore('?').substringBefore('#')
+            if (authority.contains('@') || authority.isEmpty()) return false
+            return isAllowedIntranetHost(authority.substringBefore(':'))
+        }
 
         fun isAllowedIntranetHost(host: String): Boolean {
             val h = host.trim().lowercase()

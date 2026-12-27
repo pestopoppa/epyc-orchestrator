@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import org.epyc.ufh.transport.DashboardTab
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -71,6 +72,8 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     var pttJob by remember { mutableStateOf<Job?>(null) }
     var pttStatus by remember { mutableStateOf<String?>(null) }
     var voiceOpen by remember { mutableStateOf(false) }
+    var dashboardOpen by rememberSaveable { mutableStateOf(false) }
+    var initialTab by rememberSaveable { mutableStateOf(DashboardTab.AutoPilot) }
     val sessionLocked = state.streamingId != null || pttJob != null || picking
     val options = ChatTurn("", effort, terse.toDouble(), language = lang)
 
@@ -216,6 +219,11 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
         onDispose { speechJob?.let(repo::stopPlayback) }
     }
 
+    if (dashboardOpen) {
+        DashboardScreen(cfg, initialTab) { dashboardOpen = false }
+        return
+    }
+
     if (voiceOpen) {
         VoiceModeOverlay(repo, options) { voiceOpen = false }
         return
@@ -239,6 +247,11 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
                             scope.launch { drawer.close() }
                         },
                     ) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("New chat") }
+                    FilledTonalButton(onClick = {
+                        initialTab = DashboardTab.AutoPilot
+                        dashboardOpen = true
+                        scope.launch { drawer.close() }
+                    }) { Icon(Icons.Default.Dashboard, null); Spacer(Modifier.width(6.dp)); Text("Dashboards (AutoPilot & Handoffs)") }
                     state.sessions.forEach { saved ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             NavigationDrawerItem(
@@ -339,6 +352,9 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
                                 label = { Text("Update") }, trailingIcon = {
                                     Icon(Icons.Default.SystemUpdate, "v${it.versionName} available", Modifier.size(16.dp))
                                 })
+                        }
+                        IconButton(onClick = { focus.clearFocus(); dashboardOpen = true }) {
+                            Icon(Icons.Default.Dashboard, "Open dashboards")
                         }
                         IconButton(enabled = !sessionLocked, onClick = ::requestVoice) {
                             Icon(Icons.Default.GraphicEq, "Conversational voice mode")
