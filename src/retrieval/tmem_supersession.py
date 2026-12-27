@@ -9,6 +9,7 @@ supersedes; history is never deleted (superseded_by link preserved).
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 
@@ -19,6 +20,12 @@ DEFAULT_WEIGHTS = {
     "scope_specificity": 0.15,
     "lineage_consistency": 0.30,
 }
+
+
+def tmem_supersession_enabled() -> bool:
+    return os.environ.get("ORCHESTRATOR_TMEM_SUPERSESSION", "").strip().lower() not in (
+        "0", "false", "off", "no"
+    )
 
 
 @dataclass
@@ -143,6 +150,9 @@ class ClaimFamilyValiditySidecar:
         lk = self.store.observe(family, "claim", source, "claim", scope, valid_from, valid_to, step)
         self._src[source] = (_norm(family), _norm(scope), lk.fact_id)
         return lk
+
+    def has_claims(self) -> bool:
+        return bool(self._src)
 
     def is_valid(self, source: str) -> bool:
         info = self._src.get(source)

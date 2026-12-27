@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from src.retrieval.tmem_supersession import ScopedSlotLineageStore, tmem_supersession_enabled
+
 from .skill_bank import Skill, SkillBank
 
 logger = logging.getLogger(__name__)
@@ -173,10 +175,10 @@ class CompressiveRuleStore:
             self.entries.remove(victim)
 
 
-def scoped_lineage_store(rule_store: Optional[CompressiveRuleStore] = None):
+def scoped_lineage_store(
+    rule_store: Optional[CompressiveRuleStore] = None,
+) -> ScopedSlotLineageStore:
     """Scoped slot-lineage wrapper (confirm/coexist/supersede) over a CompressiveRuleStore."""
-    from src.retrieval.tmem_supersession import ScopedSlotLineageStore
-
     return ScopedSlotLineageStore(rule_store if rule_store is not None else CompressiveRuleStore(1 << 20))
 
 
@@ -208,6 +210,20 @@ class EvolutionMonitor:
         self.skill_bank = skill_bank
         self.config = config or EvolutionConfig()
         self.rule_store: Optional[CompressiveRuleStore] = None
+        self.lineage_store: Optional[ScopedSlotLineageStore] = None
+
+    def _lineage(self) -> Optional[ScopedSlotLineageStore]:
+        if not tmem_supersession_enabled():
+            return None
+        if self.lineage_store is None:
+            self.lineage_store = scoped_lineage_store()
+        return self.lineage_store
+
+    def _observe_skill(self, skill: Skill, predicate: str, value: Any) -> None:
+        lineage = self._lineage()
+        if lineage is not None:
+            for scope in dict.fromkeys(skill.task_types or ["*"]):
+                lineage.observe(skill.id, predicate, value, "skill", scope, step=skill.revision)
 
     def consolidate(
         self,
@@ -225,8 +241,11 @@ class EvolutionMonitor:
             return None
         if self.rule_store is None:
             self.rule_store = CompressiveRuleStore(byte_budget, flag_fn)
+        lineage = self._lineage()
         for key, text, step in observations:
             self.rule_store.update(key, text, step)
+            if lineage is not None:
+                lineage.observe(key, "text", text, "rule", step=step)
         return self.rule_store
 
     def run_evolution_cycle(
@@ -250,6 +269,8 @@ class EvolutionMonitor:
 
         for skill in skills:
             report.skills_evaluated += 1
+            self._observe_skill(skill, "confidence", skill.confidence)
+            self._observe_skill(skill, "deprecated", skill.deprecated)
 
             # Get effectiveness score
             if outcome_tracker:
@@ -271,18 +292,21 @@ class EvolutionMonitor:
                     skill.confidence + self.config.promotion_boost,
                 )
                 if new_confidence != skill.confidence:
-                    self.skill_bank.update(skill.id, confidence=new_confidence)
+                    if self.skill_bank.update(skill.id, confidence=new_confidence):
+                        self._observe_skill(skill, "confidence", new_confidence)
                     report.skills_promoted += 1
 
             # Decay underperforming skills
             elif effectiveness < self.config.deprecation_threshold:
                 new_confidence = max(0.0, skill.confidence - self.config.decay_rate)
-                self.skill_bank.update(skill.id, confidence=new_confidence)
+                if self.skill_bank.update(skill.id, confidence=new_confidence):
+                    self._observe_skill(skill, "confidence", new_confidence)
                 report.skills_decayed += 1
 
                 # Deprecate skills with very low confidence
                 if new_confidence < 0.1:
-                    self.skill_bank.deprecate(skill.id)
+                    if self.skill_bank.deprecate(skill.id):
+                        self._observe_skill(skill, "deprecated", True)
                     report.skills_deprecated += 1
                     # Flag task_types for re-distillation
                     for tt in skill.task_types:
@@ -353,6 +377,8 @@ class EvolutionMonitor:
 
         by_type: Dict[str, Dict[str, Any]] = {}
         for skill in skills:
+            self._observe_skill(skill, "confidence", skill.confidence)
+            self._observe_skill(skill, "deprecated", skill.deprecated)
             st = skill.skill_type
             if st not in by_type:
                 by_type[st] = {"count": 0, "avg_confidence": 0.0, "total_retrievals": 0}

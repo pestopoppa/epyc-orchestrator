@@ -43,12 +43,20 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 import numpy as np
 
 from src.retrieval import colbert_encoder, cross_encoder, kb_catalog_dependency, kb_rag_query_telemetry
 from src.retrieval.markdown_chunker import chunk_file
+
+from src.retrieval.tmem_supersession import (
+    ClaimFamilyValiditySidecar,
+    FourFactorConfidenceScorer,
+    Link,
+)
+from src.retrieval.tmem_supersession import tmem_supersession_enabled as _orchestrator_tmem_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +73,97 @@ LEGACY_INDEX_DIR = _KB_RAG_DATA / "index"
 DEFAULT_INDEX_DIR = Path(
     os.environ.get("KB_RAG_INDEX_DIR") or (_KB_RAG_DATA / "index-qd-v2")
 )
+
+@dataclass
+class _ValidityIndex:
+    sidecar: ClaimFamilyValiditySidecar
+    mtime_ns: int | None
+    registrations: list[dict[str, Any]]
+
+
+_validity_indexes: dict[Path, _ValidityIndex] = {}
+_validity_lock = RLock()
+_default_confidence_scorer = FourFactorConfidenceScorer()
+
+
+def tmem_supersession_enabled() -> bool:
+    return _orchestrator_tmem_enabled() and os.environ.get(
+        "KB_RAG_TMEM_SUPERSESSION", ""
+    ).strip().lower() not in ("0", "false", "off", "no")
+
+
+def get_default_confidence_scorer() -> FourFactorConfidenceScorer:
+    return _default_confidence_scorer
+
+
+def get_default_validity_sidecar(index_dir: Path | str) -> ClaimFamilyValiditySidecar:
+    """Load an ordered array of register() arguments, or {"claims": [...]}.
+
+    Sources must match catalog file paths. Process-local registrations are
+    replayed after manifest claims on reload.
+    """
+    index_dir = Path(index_dir).resolve()
+    manifest = index_dir / "claim_family_validity.json"
+    with _validity_lock:
+        entry = _validity_indexes.get(index_dir)
+        if entry is None:
+            entry = _ValidityIndex(ClaimFamilyValiditySidecar(), None, [])
+            _validity_indexes[index_dir] = entry
+        try:
+            mtime_ns = manifest.stat().st_mtime_ns
+        except FileNotFoundError:
+            mtime_ns = None
+        except OSError as exc:
+            logger.warning("Cannot stat KB validity manifest %s: %s", manifest, exc)
+            return entry.sidecar
+        if entry.mtime_ns == mtime_ns:
+            return entry.sidecar
+
+        sidecar = ClaimFamilyValiditySidecar()
+        try:
+            if mtime_ns is not None:
+                payload = json.loads(manifest.read_text(encoding="utf-8"))
+                claims = payload["claims"] if isinstance(payload, dict) else payload
+                if not isinstance(claims, list):
+                    raise ValueError("expected an array of claims")
+                for claim in claims:
+                    if not isinstance(claim, dict) or any(
+                        not isinstance(claim.get(key), str) or not claim[key].strip()
+                        for key in ("source", "family")
+                    ):
+                        raise ValueError("each claim requires a source and family")
+                    sidecar.register(**claim)
+            for claim in entry.registrations:
+                sidecar.register(**claim)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning("Cannot load KB validity manifest %s: %s", manifest, exc)
+        else:
+            entry.sidecar = sidecar
+        entry.mtime_ns = mtime_ns
+        return entry.sidecar
+
+
+def register_claim_family(
+    index_dir: Path | str,
+    source: str,
+    family: str,
+    scope: str = "global",
+    step: int = 0,
+    valid_from: float | None = None,
+    valid_to: float | None = None,
+) -> Link:
+    """Register a process-local claim in the default sidecar for this index."""
+    index_dir = Path(index_dir).resolve()
+    claim = dict(
+        source=source, family=family, scope=scope, step=step,
+        valid_from=valid_from, valid_to=valid_to,
+    )
+    with _validity_lock:
+        sidecar = get_default_validity_sidecar(index_dir)
+        link = sidecar.register(**claim)
+        _validity_indexes[index_dir].registrations.append(claim)
+        return link
+
 
 # Encoding bounds.
 _QUERY_MAX_TOKENS = 48
@@ -945,9 +1044,9 @@ def query(
     win-validation is gated on K7 (inference). See
     research/deep-dives/2026-05-27-agent-memory-cluster.md.
 
-    Opt-in (default None => unchanged): `validity_sidecar` drops results whose
-    claim-family source was superseded; `confidence_scorer` adds `confidence`
-    (4-factor) and re-orders by it. See src/retrieval/tmem_supersession.py.
+    T-MEM uses the index's registered claims by default, filtering superseded
+    sources and ranking by four-factor confidence. Explicit sidecars and scorers
+    retain their existing behavior.
 
     Returns list of dicts: {file, heading_path, line_range, snippet, score}
     (plus `recency` and `ce_score` when those stages are active).
@@ -1014,6 +1113,18 @@ def query(
         else {}
     )
 
+    default_validity = False
+    default_confidence = False
+    if validity_sidecar is None and tmem_supersession_enabled():
+        sidecar = get_default_validity_sidecar(index_dir)
+        if sidecar.has_claims():
+            validity_sidecar = sidecar
+            default_validity = True
+            if confidence_scorer is None:
+                confidence_scorer = get_default_confidence_scorer()
+                default_confidence = True
+            rows = [row for row in rows if sidecar.is_valid(row["file_path"])]
+
     now = time.time()
     scored: list[tuple[float, float, float, sqlite3.Row]] = []  # (blended, recency, lexical, row)
     for r in rows:
@@ -1043,6 +1154,9 @@ def query(
     # K9: cross-encoder rerank a wider candidate pool, then truncate to top_k.
     pool_size = max(top_k, int(top_k * _RERANK_POOL_MULT_DEFAULT)) if rerank else top_k
 
+    if default_confidence and not (rerank and rerank_weight > 0.0):
+        pool_size = len(scored)
+
     results = []
     for blended, rec, lexical, r in scored[:pool_size]:
         item = {
@@ -1057,6 +1171,8 @@ def query(
             item["recency"] = round(rec, 4)
         if lexical_weight > 0.0:
             item["lexical"] = round(lexical, 4)
+        if default_confidence:
+            item["mtime"] = r["mtime"]
         results.append(item)
 
     if rerank and rerank_weight > 0.0 and results:
@@ -1065,13 +1181,16 @@ def query(
         )
 
     conn.close()
-    if validity_sidecar is not None:
+    if validity_sidecar is not None and not default_validity:
         results = validity_sidecar.filter(results)
     if confidence_scorer is not None:
         results = confidence_scorer.annotate(
             results, validity_sidecar, query_scope=query_scope, now=now
         )
     top_results = results[:top_k]
+    if default_confidence:
+        for item in top_results:
+            item.pop("mtime", None)
     from src.security.control_token_neutraliser import apply_boundary_neutraliser
 
     for item in top_results:
