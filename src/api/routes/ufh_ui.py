@@ -32,6 +32,7 @@ from src.api.a2ui_preference_capture import (
     SignedActionCallback,
     format_a2ui_sse_event,
 )
+from src.api.routes.ufh_voice_async import router as voice_async_router
 from src.api.state import get_state
 from src.api.ufh_feedback_bridge import UfhFeedbackBridge
 from src.ufh_controls import (
@@ -45,6 +46,7 @@ from src.ufh_controls import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+router.include_router(voice_async_router)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static" / "ufh"
 MAX_FRAME_BYTES = 65536

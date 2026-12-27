@@ -73,6 +73,9 @@ from src.sse_utils import (
     create_sse_response,
     done_event,
     error_event,
+    token_event,
+    turn_end_event,
+    turn_start_event,
 )
 
 # Decomposed modules (Phase 1 — extract-and-move, no behavior changes)
@@ -1524,6 +1527,41 @@ async def _handle_chat(
         return _finalize(_repl_result)
 
 
+async def _stream_direct_single_turn(
+    request: ChatRequest,
+    primitives: Any,
+    state: AppState,
+    start_time: float,
+    task_id: str,
+    role: str,
+) -> AsyncGenerator[dict, None]:
+    """Single-turn direct inference for force_mode='direct' (no REPL loop)."""
+    yield turn_start_event(turn=1, role=role)
+    try:
+        result = await asyncio.to_thread(primitives.llm_call, request.prompt, role=role)
+    except Exception as e:
+        if state.progress_logger:
+            state.progress_logger.log_task_completed(
+                task_id, success=False, details=str(e),
+                completion_meta=failure_disposition_meta(error=e) or None,
+            )
+        yield error_event(str(e))
+        yield done_event()
+        return
+    text = str(getattr(result, "text", result) or "")
+    for piece in re.findall(r"[^.!?\n]+[.!?]*\s*|\n", text) or ([text] if text else []):
+        yield token_event(piece)
+    elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+    yield turn_end_event(tokens=len(text.split()), elapsed_ms=elapsed_ms)
+    if state.progress_logger:
+        state.progress_logger.log_task_completed(
+            task_id, success=bool(text.strip()), details="direct single-turn",
+            completion_meta={"producer_role": role, "final_answer_role": role,
+                             "delegation_lineage": [role]},
+        )
+    yield done_event()
+
+
 @router.post("/chat/stream")
 async def chat_stream(
     request: ChatRequest,
@@ -1685,6 +1723,14 @@ async def chat_stream(
             from src.llm_primitives.usage_root import record_stream_root
 
             _usage_stack.callback(record_stream_root, request.request_id, primitives)
+
+            if request.force_mode == "direct":
+                async for event in _stream_direct_single_turn(
+                    request, primitives, state, start_time, task_id,
+                    str(request.role or Role.FRONTDOOR),
+                ):
+                    yield event
+                return
 
             from types import SimpleNamespace
 
