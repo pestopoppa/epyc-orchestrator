@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 import time
@@ -28,6 +29,8 @@ from src.security.control_tokens import neutralise_control_tokens
 from src.session.sqlite_store import SQLiteSessionStore
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_WHISPER_NO_SPEECH = frozenset({"[blank_audio]", "(silence)", "[sound]"})
 
 
 class VoiceTurnRequest(BaseModel):
@@ -204,7 +207,11 @@ async def voice_turn(
     # session setup and prompt construction consume (never extend) the budget.
     ingress_ts = time.perf_counter()
     session_id = _resolve_voice_session_id(body.session_id, body.x_session_id, x_session_id)
-    if not body.user_request.strip():
+    user_request = body.user_request
+    if user_request.strip().casefold() in _WHISPER_NO_SPEECH:
+        user_request = ""
+    logger.info("STT transcript chars=%d", len(user_request.strip()))
+    if not user_request.strip():
         raise HTTPException(status_code=422, detail="user_request must not be blank")
     if body.response_goal not in {"spoken", "display"}:
         raise HTTPException(status_code=422, detail="response_goal must be spoken or display")
@@ -252,7 +259,7 @@ async def voice_turn(
         summary = store.get_conversation_summary(session_id)
         history = store.get_messages(session_id, limit=200)
         user_message = store.append_message(
-            session_id, turn_id, "user", body.user_request,
+            session_id, turn_id, "user", user_request,
             fencing_token=lease_guard.token,
         )
     except Exception:
@@ -340,7 +347,7 @@ async def voice_turn(
         # untrusted; neutralise BEFORE _direct_call_prompt adds our template markers.
         context = neutralise_control_tokens("\n\n".join(context_lines))
         prompt = (f"{context}\n\n" if context else "") + neutralise_control_tokens(
-            f"User: {body.user_request}"
+            f"User: {user_request}"
         )
         prompt = _direct_call_prompt(prompt, voice_target.role, state.registry)
     except Exception:

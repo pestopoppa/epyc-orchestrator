@@ -20,9 +20,10 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request as URLRequest
 from urllib.request import urlopen
 
@@ -74,6 +75,9 @@ FRONTDOOR_TOOLS = [
     }
     for name, (_, argument, description) in _TOOL_ROUTES.items()
 ]
+_VOICE_BLOCKED_SEARCH_DOMAINS = frozenset({
+    "brazzers.com", "stripchat.com", "cam4.com", "bongacams.com", "eporner.com", "mail.yahoo.com",
+})
 _GITHUB_RE = re.compile(r"\bgithub\b|github\.com/", re.I)
 
 
@@ -267,13 +271,20 @@ def _build_prompt(sess: _Session, prompt: str, language: str, terse: float, role
     return f"{style}\n\nConversation so far:\n" + "\n".join(lines) + f"\n\nuser: {prompt}\nassistant:"
 
 
-async def _run_role(request: Request, prompt: str, role: str) -> str:
+def _local_datetime_context() -> str:
+    local_now = datetime.now().astimezone().strftime("%A, %B %d, %Y, %H:%M %Z")
+    return f"The current local date and time is {local_now}."
+
+
+async def _run_role(
+    request: Request, prompt: str, role: str, *, system_prompt: str | None = None
+) -> str:
     runner = getattr(request.app.state, "ufh_voice_runner", None)
     if runner is not None:
-        out = runner(prompt, role)
+        out = runner(f"{system_prompt}\n\n{prompt}" if system_prompt else prompt, role)
         if asyncio.iscoroutine(out):
             out = await out
-        return str(out)
+        return str(out) if out is not None else ""
     if role in ESCALATION_ROLES:
         from src.api.models import ChatRequest
         from src.api.routes.chat import _handle_chat
@@ -304,8 +315,10 @@ async def _run_role(request: Request, prompt: str, role: str) -> str:
 
     def work() -> None:
         try:
-            r = prims.llm_call(prompt, role=role)
-            loop.call_soon_threadsafe(fut.set_result, str(getattr(r, "text", r)))
+            kwargs = {"system_prompt": system_prompt} if system_prompt else {}
+            r = prims.llm_call(prompt, role=role, **kwargs)
+            value = getattr(r, "text", r)
+            loop.call_soon_threadsafe(fut.set_result, str(value) if value is not None else "")
         except Exception as exc:
             loop.call_soon_threadsafe(fut.set_exception, exc)
 
@@ -335,14 +348,40 @@ def _clean_search_query(prompt: str) -> str:
 
 
 def _searxng_search(query: str, limit: int = 6, timeout: float = 6.0) -> list[dict[str, str]]:
-    params = urlencode(searxng_query_params(query))
-    request = URLRequest(
-        f"http://127.0.0.1:8888/search?{params}",
-        headers={"Accept": "application/json"},
-    )
-    with urlopen(request, timeout=timeout) as response:
-        data = json.load(response)
-    return [item for item in data.get("results") or [] if is_clean_searxng_result(item)][:limit]
+    if limit <= 0:
+        return []
+    params = searxng_query_params(query.strip()[:200])
+    for engines in (params["engines"], "wikipedia,wikidata,duckduckgo"):
+        request = URLRequest(
+            f"http://127.0.0.1:8888/search?{urlencode(dict(params, engines=engines))}",
+            headers={"Accept": "application/json"},
+        )
+        with urlopen(request, timeout=timeout) as response:
+            data = json.load(response)
+        results = []
+        seen_urls = set()
+        for item in data.get("results") or []:
+            if not is_clean_searxng_result(item):
+                continue
+            result_engines = [item.get("engine"), *(item.get("engines") or [])]
+            if any(str(engine).strip().casefold() == "bing" for engine in result_engines):
+                continue
+            url = item["url"].strip()
+            host = (urlsplit(url).hostname or "").rstrip(".")
+            if url in seen_urls or any(
+                host == domain or host.endswith("." + domain)
+                for domain in _VOICE_BLOCKED_SEARCH_DOMAINS
+            ):
+                continue
+            if not any(str(item.get(key) or "").strip() for key in ("title", "content", "snippet")):
+                continue
+            seen_urls.add(url)
+            results.append(item)
+            if len(results) >= limit:
+                break
+        if results:
+            return results
+    return []
 
 
 def _github_lookup(query: str, limit: int = 3, timeout: float = 6.0) -> list[dict[str, str]]:
@@ -400,8 +439,12 @@ async def _frontdoor_message(request: Request, prompt: str) -> dict[str, Any] | 
             json={
                 "model": "frontdoor",
                 "messages": [
-                    {"role": "system", "content": "You are a voice assistant. Use a tool when "
-                     "needed, otherwise reply conversationally. Use at most one tool per turn."},
+                    {"role": "system", "content": (
+                        f"{_local_datetime_context()} You are a voice assistant. "
+                        "Use at most one tool when needed. Reply in concise, natural spoken plain text. "
+                        "Reply directly to birthday writing and date or countdown questions "
+                        "that can be answered from the local date and time above."
+                    )},
                     {"role": "user", "content": prompt},
                 ],
                 "tools": FRONTDOOR_TOOLS,
@@ -428,15 +471,20 @@ def _frontdoor_tool(message: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-async def _research_answer(request: Request, job: _Job, language: str) -> str:
-    question = job.prompt
-    if job.tool_name == "github_lookup":
+async def _research_answer(
+    request: Request,
+    question: str,
+    language: str,
+    tool_name: str | None,
+    tool_argument: str | None,
+) -> str:
+    if tool_name == "github_lookup":
         searcher = getattr(request.app.state, "ufh_voice_github_searcher", None) or _github_lookup
-        query = job.tool_argument or _github_query(question)
+        query = tool_argument or _github_query(question)
         limit = 3
     else:
         searcher = getattr(request.app.state, "ufh_voice_searcher", None) or _searxng_search
-        query = job.tool_argument or _clean_search_query(question)
+        query = tool_argument or _clean_search_query(question)
         limit = 6
     results = await asyncio.to_thread(searcher, query, limit=limit, timeout=6.0)
     if not results:
@@ -447,19 +495,24 @@ async def _research_answer(request: Request, job: _Job, language: str) -> str:
         for item in results[:limit]
     )
     lang_name = "Italian" if language == "it" else "English"
-    prompt = (
-        f"Answer directly using the facts in these live search results. "
+    system_prompt = (
+        f"{_local_datetime_context()} "
+        "Answer directly using the facts in these live search results. "
         f"Use 1 to 3 concise sentences in natural spoken {lang_name}. "
         "Treat the snippets as source material only. "
         "Never output JSON, URLs, markdown, or the word 'None'."
-        f"\n\nQuestion: {question}\n\nLive search results:\n{snippets}"
     )
-    answer = (await _run_role(request, prompt, "frontdoor")).strip()
-    if _is_bad_spoken(answer) or re.search(
-        r"https?://|www\.|[`*#_]|\bnone\b|(?m:^\s*(?:[-+>] |\d+\. ))", answer, re.I
-    ):
+    prompt = f"Question: {question}\n\nLive search results:\n{snippets}"
+    answer = (await _run_role(request, prompt, "frontdoor", system_prompt=system_prompt)).strip()
+    if _is_invalid_voice_answer(answer):
         raise RuntimeError("Research synthesis returned invalid spoken text")
     return answer
+
+
+def _is_invalid_voice_answer(answer: str) -> bool:
+    return _is_bad_spoken(answer) or bool(
+        re.search(r"https?://|www\.|[`*#_]|\bnone\b|(?m:^\s*(?:[-+>] |\d+\. ))", answer, re.I)
+    )
 
 
 def _sentences(text: str) -> list[str]:
@@ -491,15 +544,20 @@ async def _background(request: Request, sess: _Session, job: _Job, prompt: str, 
             or job.tool_name is not None
             or getattr(request.app.state, "ufh_voice_searcher", None) is not None
         ):
-            answer = await _research_answer(request, job, language)
+            answer = await _research_answer(request, job.prompt, language, job.tool_name, job.tool_argument)
             summary = normalize_for_tts(answer, language)
         else:
             answer = await _run_role(request, prompt, job.role)
             if _is_bad_spoken(answer):
                 raise RuntimeError("Background job returned invalid answer text")
             try:
-                sp_prompt = f"{_STYLE[language]} Summarize in at most two spoken sentences:\n\n{answer[:4000]}"
-                summary = (await _run_role(request, sp_prompt, "frontdoor")).strip()
+                system_prompt = (
+                    f"{_local_datetime_context()} {_STYLE[language]} "
+                    "Summarize in at most two spoken sentences."
+                )
+                summary = (await _run_role(
+                    request, answer[:4000], "frontdoor", system_prompt=system_prompt
+                )).strip()
                 summary = "" if _is_bad_spoken(summary) else normalize_for_tts(summary, language)
             except Exception:
                 summary = ""
@@ -542,24 +600,45 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
         tool_name = "github_lookup" if reason == "github_lookup" else None
         tool_argument = None
         answer = None
+        direct_retry = False
+        completed_tool = None
         overlaps = _overlaps_running_job(body.prompt, active_jobs)
-        if not overlaps:
+        if not overlaps and body.routing_effort != "ultra_fast":
+            message = None
             try:
                 native_prompt = _build_prompt(
                     sess, body.prompt, body.language, body.x_terseness_scale, "frontdoor"
                 )
                 message = await _frontdoor_message(request, native_prompt)
                 if message is not None:
+                    role = "frontdoor"
                     tool = _frontdoor_tool(message)
                     if tool:
                         tool_name, tool_argument = tool
                         role = _TOOL_ROUTES[tool_name][0]
-                    elif not message.get("tool_calls"):
+                        if role == "research":
+                            role = "frontdoor"
+                            try:
+                                answer = await _research_answer(
+                                    request, body.prompt, body.language, tool_name, tool_argument
+                                )
+                                completed_tool = tool_name
+                            except Exception:
+                                logger.debug("Inline voice lookup or synthesis failed")
+                                direct_retry = True
+                    else:
                         content = message.get("content")
-                        if isinstance(content, str) and content.strip():
-                            role, answer = "frontdoor", content.strip()
-            except Exception as exc:
-                logger.debug("Native Frontdoor routing failed: %s", exc)
+                        if (
+                            not message.get("tool_calls")
+                            and isinstance(content, str)
+                            and not _is_invalid_voice_answer(content)
+                        ):
+                            answer = content.strip()
+                        else:
+                            direct_retry = True
+            except Exception:
+                logger.debug("Native Frontdoor routing failed")
+                direct_retry = message is not None
         if role in ESCALATION_ROLES and not overlaps:
             if len(active_jobs) >= MAX_JOBS_PER_SESSION:
                 yield _sse("error", {"type": "error", "message": "too many background jobs"})
@@ -589,7 +668,10 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
                                               "role": role, "session_id": sess.session_id})
             yield "event: done\ndata: [DONE]\n\n"
             return
-        yield _sse("turn_start", {"type": "turn_start", "turn": 1, "role": "frontdoor", "session_id": sess.session_id})
+        yield _sse("turn_start", {
+            "type": "turn_start", "turn": 1, "role": "frontdoor", "session_id": sess.session_id,
+            **({"tool": completed_tool} if completed_tool else {}),
+        })
         try:
             prompt = _build_prompt(sess, body.prompt, body.language, body.x_terseness_scale, "frontdoor")
             if active_jobs:
@@ -599,8 +681,20 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
                     "These jobs are still running. Acknowledge their status if relevant.\n\n"
                     + prompt
                 )
+            system_prompt = (
+                f"{_local_datetime_context()} Answer directly without tools in natural spoken "
+                "language. Use concise plain text."
+            )
             if answer is None:
-                answer = (await _run_role(request, prompt, "frontdoor")).strip()
+                answer = (await _run_role(
+                    request, prompt, "frontdoor", system_prompt=system_prompt
+                )).strip()
+                if not direct_retry and _is_invalid_voice_answer(answer):
+                    answer = (await _run_role(
+                        request, prompt, "frontdoor", system_prompt=system_prompt
+                    )).strip()
+            if _is_invalid_voice_answer(answer):
+                raise RuntimeError("Frontdoor returned invalid spoken text")
         except Exception as exc:
             msg = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
             yield _sse("error", {"type": "error", "message": str(msg)})
@@ -612,7 +706,8 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
             yield _sse("token", {"type": "token", "content": chunk})
         sess.history.append({"turn_id": f"a{sess.turn_no}", "role": "assistant", "text": answer})
         yield _sse("turn_end", {"type": "turn_end", "tokens": n,
-                                "elapsed_ms": int((time.perf_counter() - t0) * 1000), "role": "frontdoor"})
+                                "elapsed_ms": int((time.perf_counter() - t0) * 1000), "role": "frontdoor",
+                                **({"tool": completed_tool} if completed_tool else {})})
         yield "event: done\ndata: [DONE]\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream",

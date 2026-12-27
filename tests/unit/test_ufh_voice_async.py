@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -290,7 +291,7 @@ def test_invalid_specialist_summary_uses_plain_fallback(bad):
 
 def test_searxng_filters_bing_and_blocked_domains(monkeypatch):
     monkeypatch.delenv("SEARXNG_ENGINES", raising=False)
-    clean = {"engine": "yandex", "engines": ["yandex"], "url": "https://en.wikipedia.org/wiki/Rome"}
+    clean = {"engine": "yandex", "engines": ["yandex"], "url": "https://en.wikipedia.org/wiki/Rome", "title": "Rome"}
 
     def urlopen(request, timeout):
         params = parse_qs(urlsplit(request.full_url).query)
@@ -394,6 +395,12 @@ def test_native_frontdoor_tool_dispatch(name, argument, target):
         if name is None:
             assert [data["content"] for event, data in events if event == "token"] == ["Hello there!"]
             assert not c.get("/v1/ufh/voice/jobs", params={"session_id": "native"}).json()["jobs"]
+        elif target == "research":
+            assert events[0][1]["tool"] == name
+            assert [data["content"] for event, data in events if event == "token"] == [
+                "Grounded answer."
+            ]
+            assert not c.get("/v1/ufh/voice/jobs", params={"session_id": "native"}).json()["jobs"]
         else:
             assert events[1][1]["role"] == target
             assert poll_job(c, "native")["full_answer"] == "Grounded answer."
@@ -415,6 +422,8 @@ def test_live_frontdoor_openai_request(monkeypatch):
         assert payload["model"] == "frontdoor"
         assert payload["tools"] == va.FRONTDOOR_TOOLS
         assert payload["tool_choice"] == "auto"
+        assert payload["messages"][0]["role"] == "system"
+        assert "Sunday, December 27, 2026, 14:05 UTC+02:00" in payload["messages"][0]["content"]
         assert payload["messages"][-1] == {"role": "user", "content": "Look up Rome weather."}
         return httpx.Response(200, json={"choices": [{"message": message}]})
 
@@ -425,6 +434,101 @@ def test_live_frontdoor_openai_request(monkeypatch):
     monkeypatch.setattr(va, "get_config", lambda: SimpleNamespace(
         server_urls=SimpleNamespace(frontdoor="http://localhost:8070"),
     ))
+    monkeypatch.setattr(va, "datetime", _FixedLocalDatetime)
     request = SimpleNamespace(app=FastAPI())
     result = asyncio.run(va._frontdoor_message(request, "Look up Rome weather."))
     assert va._frontdoor_tool(result) == ("web_search", "Rome weather")
+
+
+class _FixedLocalDatetime:
+    @staticmethod
+    def now():
+        local = datetime(2026, 12, 27, 14, 5, tzinfo=timezone(timedelta(hours=2)))
+        return SimpleNamespace(astimezone=lambda: local)
+
+
+def test_lookup_synthesis_injects_local_datetime_into_system_message(monkeypatch):
+    monkeypatch.setattr(va, "datetime", _FixedLocalDatetime)
+    app = FastAPI()
+    app.state.ufh_voice_searcher = lambda *args, **kwargs: [{"title": "Forecast", "snippet": "Rain."}]
+
+    def llm_call(prompt, *, role, system_prompt):
+        assert role == "frontdoor"
+        assert "Forecast: Rain." in prompt
+        assert "Sunday, December 27, 2026, 14:05 UTC+02:00" in system_prompt
+        return "Rain is expected."
+
+    app.state.llm_primitives = SimpleNamespace(llm_call=llm_call)
+    answer = asyncio.run(va._research_answer(
+        SimpleNamespace(app=app), "Weather?", "en", "web_search", "weather"
+    ))
+    assert answer == "Rain is expected."
+
+
+def test_searxng_secondary_runs_after_primary_results_are_filtered(monkeypatch):
+    monkeypatch.delenv("SEARXNG_ENGINES", raising=False)
+    requests = []
+    clean = {"engine": "wikipedia", "engines": ["wikipedia"], "url": "https://en.wikipedia.org/wiki/Rome", "title": "Rome"}
+    blocked = [
+        dict(clean, engine="bing"),
+        dict(clean, url="https://www.pornhub.com/video"),
+        dict(clean, url="https://mail.yahoo.com/spam"),
+        dict(clean, engines=["wikipedia", " Bing "]),
+        dict(clean, title=""),
+    ]
+
+    def urlopen(request, timeout):
+        params = parse_qs(urlsplit(request.full_url).query)
+        requests.append(params["engines"][0])
+        assert params["safesearch"] == ["1"]
+        results = blocked if len(requests) == 1 else [*blocked, clean, clean]
+        return io.BytesIO(json.dumps({"results": results}).encode())
+
+    monkeypatch.setattr(va, "urlopen", urlopen)
+    assert va._searxng_search("Rome") == [clean]
+    assert requests == ["google cse,yandex", "wikipedia,wikidata,duckduckgo"]
+
+
+@pytest.mark.parametrize("stage", ["first", "synthesis", "lookup_error"])
+@pytest.mark.parametrize("bad", ["", '{"answer": "leak"}'])
+@pytest.mark.parametrize("retry", ["A clean answer.", "[invalid retry]"])
+def test_native_voice_retries_once_without_tools(stage, bad, retry):
+    calls = []
+
+    def router(prompt, tools):
+        calls.append("routing")
+        assert tools == va.FRONTDOOR_TOOLS
+        if stage == "first":
+            return {"content": bad}
+        return {"tool_calls": [{"function": {
+            "name": "web_search", "arguments": '{"query":"Rome"}',
+        }}]}
+
+    def lookup(query, **kwargs):
+        calls.append("lookup")
+        if stage == "lookup_error":
+            raise RuntimeError("Lookup failed")
+        return [{"title": "Rome", "snippet": "A grounding fact."}]
+
+    def runner(prompt, role):
+        assert role == "frontdoor"
+        if "Live search results:" in prompt:
+            calls.append("synthesis")
+            return bad
+        assert "without tools" in prompt
+        assert "A grounding fact." not in prompt
+        calls.append("retry")
+        return retry
+
+    with make(runner, lookup) as c:
+        c.app.state.ufh_voice_tool_router = router
+        response = c.post("/v1/ufh/voice/converse", json={"prompt": "Look up Rome", "session_id": "retry"})
+        events = parse(response.text)
+        assert not c.get("/v1/ufh/voice/jobs", params={"session_id": "retry"}).json()["jobs"]
+    expected = {"first": [], "synthesis": ["lookup", "synthesis"], "lookup_error": ["lookup"]}
+    assert calls == ["routing", *expected[stage], "retry"]
+    if retry.startswith("["):
+        assert [event for event, _ in events] == ["turn_start", "error", "done"]
+        assert [entry["role"] for entry in va._get_session("retry").history] == ["user"]
+    else:
+        assert [data["content"] for event, data in events if event == "token"] == [retry]

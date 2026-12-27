@@ -495,3 +495,25 @@ def test_consumer_exception_keeps_session_lease_until_worker_exits(monkeypatch):
     assert store.leases.reacquire_refused
     assert store.leases.release_observations == [True]
     assert store.leases.released == [17]
+
+
+
+def test_voice_route_strips_whisper_markers_and_logs_only_transcript_lengths(monkeypatch, caplog):
+    store = _Store()
+    caplog.set_level("INFO", logger="src.api.routes.voice")
+    private = "Private spoken request mentioning [SOUND] in context."
+    with _client(monkeypatch, store) as client:
+        for marker in (" [BLANK_AUDIO] ", "(Silence)", "[SOUND]"):
+            response = client.post("/v1/voice/turn", json={"session_id": "s1", "user_request": marker})
+            assert response.status_code == 422
+            assert not store.rows
+        response = client.post("/v1/voice/turn", json={"session_id": "s1", "user_request": private})
+        assert response.status_code == 200
+        assert store.rows[0][1] == private
+    assert private not in caplog.text
+    assert [r.getMessage() for r in caplog.records if r.name == "src.api.routes.voice"] == [
+        "STT transcript chars=0",
+        "STT transcript chars=0",
+        "STT transcript chars=0",
+        f"STT transcript chars={len(private)}",
+    ]
