@@ -110,7 +110,7 @@ class VadRecorder {
         const val FRAME_SAMPLES = RATE / 50
         const val CALIBRATION_MS = 250
         const val PRE_ROLL_MS = 600
-        const val TRAILING_SILENCE_MS = 650
+        const val TRAILING_SILENCE_MS = 900
         const val MAX_TURN_MS = 30_000
         const val MIN_SPEECH_RMS = 0.012f
         fun samplesFor(ms: Int) = RATE * ms / 1000

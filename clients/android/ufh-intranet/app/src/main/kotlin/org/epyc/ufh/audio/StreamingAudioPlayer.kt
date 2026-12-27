@@ -3,8 +3,6 @@ package org.epyc.ufh.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.os.Build
-import java.io.IOException
 import kotlinx.coroutines.delay
 
 /** Streams PCM16 utterances on one track, with a retained tail for the end fade. */
@@ -12,17 +10,16 @@ class StreamingAudioPlayer(rate: Int = 24000) {
     private val minBuf = AudioTrack.getMinBufferSize(
         rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
     )
-    private val prebufferBytes = 4800
+    private val prebufferBytes = 19200
     private val fadeSamples = rate / 200 // 120 samples (5 ms) at 24 kHz
     private val fadeBytes = fadeSamples * 2
-    private val track = AudioTrack.Builder()
+    private val track: AudioTrack? = runCatching { AudioTrack.Builder()
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
         .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-        .setBufferSizeInBytes(maxOf(minBuf * 6, 48000))
-        .setTransferMode(AudioTrack.MODE_STREAM).build().apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) setStartThresholdInFrames(1)
-        }
+        .setBufferSizeInBytes(maxOf(minBuf * 8, 96000))
+        .setTransferMode(AudioTrack.MODE_STREAM).build() }.getOrNull()
+        ?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }
     private var stopped = false
     private var released = false
     private var bytesWritten = 0L
@@ -59,8 +56,9 @@ class StreamingAudioPlayer(rate: Int = 24000) {
         }
         writeFrames(ending)
         synchronized(this) {
-            if (!stopped && bytesWritten > 0 && track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play()
+            if (!stopped && bytesWritten > 0 && track != null &&
+                track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                runCatching { track?.play() }
             }
         }
     }
@@ -83,26 +81,30 @@ class StreamingAudioPlayer(rate: Int = 24000) {
     }
 
     private fun writeFrames(buffer: ByteArray) {
+        val t = track ?: return
         var offset = 0
         while (offset < buffer.size) {
-            val written = synchronized(this) {
-                if (stopped) return
-                val count = track.write(buffer, offset, buffer.size - offset, AudioTrack.WRITE_NON_BLOCKING)
-                if (count < 0 || count % 2 != 0) throw IOException("Invalid PCM16 write result ($count)")
+            if (synchronized(this) { stopped }) return
+            val count = runCatching {
+                t.write(buffer, offset, buffer.size - offset, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(-1)
+            if (count <= 0) return
+            synchronized(this) {
                 bytesWritten += count
-                if (bytesWritten >= prebufferBytes && track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    track.play()
+                if (bytesWritten >= prebufferBytes && t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { t.play() }
                 }
-                count
             }
-            if (written == 0) Thread.sleep(5)
-            offset += written
+            offset += count
         }
     }
 
     suspend fun drain() {
+        val t = track ?: return
         while (synchronized(this) {
-            !stopped && track.playbackHeadPosition.toUInt().toLong() < bytesWritten / 2
+            !stopped && runCatching {
+                t.playbackHeadPosition.toUInt().toLong() < bytesWritten / 2
+            }.getOrDefault(false)
         }) delay(10)
     }
 
@@ -112,19 +114,18 @@ class StreamingAudioPlayer(rate: Int = 24000) {
         stopped = true
         tail = ByteArray(0)
         utteranceSamples = 0
-        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
-        track.flush()
-        track.stop()
+        track?.let { t ->
+            runCatching { if (t.playState == AudioTrack.PLAYSTATE_PLAYING) t.pause() }
+            runCatching { t.flush() }
+            runCatching { t.stop() }
+        }
     }
 
     @Synchronized
     fun release() {
         if (released) return
         released = true
-        try {
-            stopAndFlush()
-        } finally {
-            track.release()
-        }
+        stopAndFlush()
+        runCatching { track?.release() }
     }
 }

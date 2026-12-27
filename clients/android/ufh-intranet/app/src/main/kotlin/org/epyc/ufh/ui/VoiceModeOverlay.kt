@@ -92,7 +92,16 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
 
     LaunchedEffect(repo, activeSessionId) {
         observerJob = coroutineContext[Job]
-        repo.observeVoiceEvents(activeSessionId, currentTurn.language)
+        while (true) {
+            try {
+                repo.observeVoiceEvents(activeSessionId, currentTurn.language)
+                break
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                kotlinx.coroutines.delay(1000)
+            }
+        }
     }
 
     fun readyUpdates() = repo.state.value.sessions.firstOrNull { it.id == activeSessionId }

@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -97,14 +98,16 @@ class SseChatClient(
                 try {
                     while (true) {
                         context.ensureActive()
-                        val url = (cfg().apiBase + Paths.UFH_VOICE_EVENTS).toHttpUrl()
-                            .newBuilder().addPathSegment(sessionId).build()
-                        val request = request(url.toString()).header("Accept", "text/event-stream").build()
                         val connectedAt = System.nanoTime()
                         try {
+                            val base = (cfg().apiBase + Paths.UFH_VOICE_EVENTS).toHttpUrlOrNull()
+                                ?: throw IOException("Invalid voice events URL")
+                            val url = base.newBuilder().addPathSegment(sessionId).build()
+                            val request = request(url.toString()).header("Accept", "text/event-stream").build()
                             http.newCall(request).consume { response ->
                                 if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
-                                response.body!!.source().readSse { data ->
+                                val source = response.body?.source() ?: throw IOException("Empty body")
+                                source.readSse { data ->
                                     context.ensureActive()
                                     if (data == "[DONE]") return@readSse false
                                     parseJson(data)?.let { parseBackgroundEvent(it, sessionId) }?.let {
@@ -113,7 +116,9 @@ class SseChatClient(
                                     true
                                 }
                             }
-                        } catch (_: IOException) {
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
                             context.ensureActive()
                         }
                         if (System.nanoTime() - connectedAt >= TimeUnit.SECONDS.toNanos(8)) backoffMs = 1000L

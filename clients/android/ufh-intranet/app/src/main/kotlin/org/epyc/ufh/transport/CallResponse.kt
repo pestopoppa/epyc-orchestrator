@@ -13,12 +13,12 @@ internal suspend fun <T> Call.consume(read: (Response) -> T): T =
         continuation.invokeOnCancellation { cancel() }
         enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                continuation.resumeWithException(e)
+                if (continuation.isActive) continuation.resumeWithException(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val result = runCatching { response.use(read) }
-                continuation.resumeWith(result)
+                if (continuation.isActive) continuation.resumeWith(result)
             }
         })
     }
