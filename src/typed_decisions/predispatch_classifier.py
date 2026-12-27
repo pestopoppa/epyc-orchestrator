@@ -830,7 +830,16 @@ DM_LORA_V3_TEMPERATURES: dict[str, float] = {
     "post_specialist": 5.4099,
 }
 DM_LORA_V3_FAST_WORKER_GATE = ("enforce", 0.80)
-_DM_LORA_V3_ENV_NAMES = {
+DM_LORA_V4_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v4-r16-f16.gguf"
+DM_LORA_V4_TEMPERATURES: dict[str, float] = {
+    "fast_worker_gate": 2.6626,
+    "route_tier": 2.6736,
+    "thinking_tier": 8.8600,
+    "post_frontdoor": 3.6283,
+    "post_specialist": 3.8813,
+}
+DM_LORA_V4_FAST_WORKER_GATE = ("enforce", 0.80)
+_DM_LORA_EDGE_ENV_NAMES = {
     "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",
     "route_tier": "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",
     "thinking_tier": "ORCHESTRATOR_DM_THINKING_TIER_TEMPERATURE",
@@ -839,30 +848,59 @@ _DM_LORA_V3_ENV_NAMES = {
 }
 
 
+def active_dm_lora_profile() -> str | None:
+    """Return the managed DM-LoRA profile selected by the launcher."""
+    profile = os.environ.get("ORCHESTRATOR_DM_LORA_PROFILE", "").strip().lower()
+    return profile if profile in ("v3", "v4") else None
+
+
 def dm_lora_v3_profile_active() -> bool:
-    """True when ORCHESTRATOR_DM_LORA_PROFILE=v3 (opt-in managed-restart profile)."""
-    return os.environ.get("ORCHESTRATOR_DM_LORA_PROFILE", "").strip().lower() == "v3"
+    """True when the rollback profile is selected."""
+    return active_dm_lora_profile() == "v3"
+
+
+def dm_lora_v4_profile_active() -> bool:
+    """True when the promoted profile is selected."""
+    return active_dm_lora_profile() == "v4"
+
+
+def active_dm_lora_temperatures() -> Mapping[str, float]:
+    if dm_lora_v4_profile_active():
+        return DM_LORA_V4_TEMPERATURES
+    if dm_lora_v3_profile_active():
+        return DM_LORA_V3_TEMPERATURES
+    return {}
+
+
+def _dm_lora_profile_env(
+    profile: str, temperatures: Mapping[str, float], gate: tuple[str, float]
+) -> dict[str, str]:
+    return {
+        "ORCHESTRATOR_DM_LORA_ENABLED": "1",
+        "ORCHESTRATOR_DM_LORA_PROFILE": profile,
+        "ORCHESTRATOR_DM_FAST_WORKER_GATE": gate[0],
+        "ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD": f"{gate[1]:.2f}",
+        **{name: str(temperatures[edge]) for edge, name in _DM_LORA_EDGE_ENV_NAMES.items()},
+    }
 
 
 def dm_lora_v3_env() -> dict[str, str]:
     """Env block a managed restart exports to pin DM-LoRA v3 calibration."""
-    env = {
-        "ORCHESTRATOR_DM_LORA_ENABLED": "1",
-        "ORCHESTRATOR_DM_LORA_PROFILE": "v3",
-        "ORCHESTRATOR_DM_FAST_WORKER_GATE": DM_LORA_V3_FAST_WORKER_GATE[0],
-        "ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD": f"{DM_LORA_V3_FAST_WORKER_GATE[1]:.2f}",
-    }
-    for edge, name in _DM_LORA_V3_ENV_NAMES.items():
-        env[name] = str(DM_LORA_V3_TEMPERATURES[edge])
-    return env
+    return _dm_lora_profile_env("v3", DM_LORA_V3_TEMPERATURES, DM_LORA_V3_FAST_WORKER_GATE)
+
+
+def dm_lora_v4_env() -> dict[str, str]:
+    """Env block a managed restart exports to pin DM-LoRA v4 calibration."""
+    return _dm_lora_profile_env("v4", DM_LORA_V4_TEMPERATURES, DM_LORA_V4_FAST_WORKER_GATE)
 
 
 def _dm_lora_edge_temperature(name: str) -> float:
     fallback = _dm_lora_temperature()
-    if dm_lora_v3_profile_active() and name not in os.environ:
-        for edge, env_name in _DM_LORA_V3_ENV_NAMES.items():
-            if env_name == name:
-                return DM_LORA_V3_TEMPERATURES[edge]
+    temperatures = active_dm_lora_temperatures()
+    for edge, env_name in _DM_LORA_EDGE_ENV_NAMES.items():
+        if env_name == name:
+            fallback = temperatures.get(edge, fallback)
+            break
     try:
         temperature = float(os.environ.get(name, fallback))
     except ValueError:

@@ -119,3 +119,17 @@ def test_nonlocal_or_nonorigin_endpoint_fails_closed():
     ):
         with pytest.raises(ValueError, match="localhost"):
             pin.listener_inode(1, url)
+
+
+def test_v4_backend_and_runtime_calibration_match():
+    from src.typed_decisions import decision_backend_pin as pin
+    from src.typed_decisions.predispatch_classifier import DM_LORA_V4_TEMPERATURES
+
+    edges = pin.KNOWLINE_PER_EDGE_SCALAR_TEMPERATURES["knowline-4b-gen5.5"]
+    assert {
+        "fast_worker_gate": edges["fast_worker_gate/decision"],
+        "route_tier": edges["pre_routing/route_tier"],
+        "thinking_tier": edges["pre_routing/thinking_tier"],
+        "post_frontdoor": edges["post_frontdoor/decision"],
+        "post_specialist": edges["post_specialist/decision"],
+    } == DM_LORA_V4_TEMPERATURES

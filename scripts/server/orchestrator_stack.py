@@ -3150,8 +3150,9 @@ def start_orchestrator(
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_EXCLUSIVE_S", "450")
     env.setdefault("ORCHESTRATOR_INFERENCE_LOCK_TIMEOUT_SHARED_S", "450")
     env.setdefault("ORCHESTRATOR_DM_LORA_TEMPERATURE", "2.12")
-    if _dm_lora_v3_adapter(AUX_SERVICES["routing_decider_priority"]) is not None:
-        env.setdefault("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
+    if (pin := _dm_lora_adapter(AUX_SERVICES["routing_decider_priority"])) is not None:
+        env["ORCHESTRATOR_DM_LORA_PROFILE"] = pin[0]
+        env.setdefault("ORCHESTRATOR_DM_LORA_ENABLED", "1")
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
     # enable the L3 textrow table extraction. Both flags default OFF in code
@@ -3311,11 +3312,27 @@ def _tts_thread_flag(service) -> dict[str, Any] | None:
     return dict(flag)
 
 
-def _dm_lora_v3_adapter(service) -> Path | None:
-    if service.name == "routing_decider_priority" and service.port == 8198:
-        adapter = _PATHS["models_dir"] / "lora/KnowLine-4B-Gen5.5-dm-counterfactual-v3-r16-f16.gguf"
-        if adapter.is_file():
-            return adapter
+def _dm_lora_adapter(service) -> tuple[str, Path] | None:
+    if service.name != "routing_decider_priority" or service.port != 8198:
+        return None
+
+    from src.typed_decisions.predispatch_classifier import (
+        DM_LORA_V3_ADAPTER,
+        DM_LORA_V4_ADAPTER,
+        dm_lora_v3_profile_active,
+    )
+
+    lora_dir = _PATHS["models_dir"] / "lora"
+    v3 = lora_dir / DM_LORA_V3_ADAPTER
+    v4 = lora_dir / DM_LORA_V4_ADAPTER
+    if dm_lora_v3_profile_active():
+        if not v3.is_file():
+            raise FileNotFoundError(f"Requested DM-LoRA v3 adapter is missing: {v3}")
+        return "v3", v3
+    if v4.is_file():
+        return "v4", v4
+    if v3.is_file():
+        return "v3", v3
     return None
 
 
@@ -3328,11 +3345,11 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     raises rather than falling back precisely so the failure is not silent.
     """
     argv = [token.replace("{python}", sys.executable) for token in service.argv]
-    if (adapter := _dm_lora_v3_adapter(service)) is not None:
+    if (pin := _dm_lora_adapter(service)) is not None:
         from scripts.server.v14_cutover_flags import _strip
 
         argv = _strip(argv, ("--lora", "--lora-scaled"))
-        argv.extend(["--lora", str(adapter)])
+        argv.extend(["--lora", str(pin[1])])
     ld_paths = list(service.ld_library_path)
     tree: Path | None = None
     if service.backend:
@@ -3390,8 +3407,8 @@ def _build_aux_env(service, ld_paths: list[str]) -> dict[str, str]:
     """Compose the launch environment for one aux service."""
     spec = service._replace(ld_library_path=tuple(ld_paths))
     env = build_service_env(spec, os.environ.copy())
-    if _dm_lora_v3_adapter(service) is not None:
-        env.setdefault("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
+    if (pin := _dm_lora_adapter(service)) is not None:
+        env["ORCHESTRATOR_DM_LORA_PROFILE"] = pin[0]
     if _tts_thread_flag(service) is not None or _tts_env_native_threads(service) is not None:
         # Remove only the historical TTS shim, never a different preload.
         preload = env.get("LD_PRELOAD", "")

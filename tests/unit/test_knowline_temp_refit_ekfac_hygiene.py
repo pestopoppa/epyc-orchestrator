@@ -7,11 +7,11 @@ MODEL = "knowline-4b-gen5.5"
 ROUTE = "pre_routing/route_tier"
 THINKING = "pre_routing/thinking_tier"
 TEMPERATURES = {
-    ROUTE: 2.29,
-    THINKING: 11.31,
-    "post_frontdoor/decision": 1.50,
-    "post_specialist/decision": 1.50,
-    "fast_worker_gate/decision": 1.50,
+    ROUTE: 2.6736,
+    THINKING: 8.8600,
+    "post_frontdoor/decision": 3.6283,
+    "post_specialist/decision": 3.8813,
+    "fast_worker_gate/decision": 2.6626,
 }
 
 
@@ -19,13 +19,13 @@ def test_pinned_temperatures_and_provenance():
     assert pin.KNOWLINE_FOLDED_NORM_TEMPERATURES[MODEL] == 1.50
     assert pin.KNOWLINE_PER_EDGE_SCALAR_TEMPERATURES[MODEL] == TEMPERATURES
     provenance = pin.KNOWLINE_PER_EDGE_TEMP_PROVENANCE
-    assert provenance["source"] == "EIR@d04dbf51a"
-    assert provenance["clusters_per_edge"] == 58
-    for edge, metrics in provenance["edges"].items():
-        if edge in (ROUTE, THINKING):
-            assert all(metrics[key][1] < metrics[key][0] for key in ("ece", "nll"))
-        else:
-            assert "exp(4.0)" in metrics["reason"]
+    assert provenance["source"] == "EIR@b50db2b5b"
+    assert provenance["artifact"] == "V141-DM-LORA-V4-T4-HOLDOUT-PROMOTE-1"
+    assert provenance["qid_count"] == 60
+    assert provenance["validation"] == "live GPU :8198 A/B"
+    assert provenance["calibration_sha256"] == (
+        "82bcaf1d0e43bb8bbb246716aefb16b29207544393bf81d60bc28e278ca8dc44"
+    )
 
 
 @pytest.mark.parametrize(("edge", "target"), TEMPERATURES.items())

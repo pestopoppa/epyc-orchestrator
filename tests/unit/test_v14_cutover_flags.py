@@ -572,8 +572,16 @@ def test_managed_8198_dm_lora_pin(monkeypatch, tmp_path):
     assert stack._resolve_aux_launch(service._replace(port=8197))[0] == list(service.argv)
     assert stack._build_aux_env(service, [])[profile] == "v3"
     assert profile not in stack._build_aux_env(service._replace(port=8197), [])
-    monkeypatch.setenv(profile, "legacy")
-    assert stack._build_aux_env(service, [])[profile] == "legacy"
+    v4 = adapter.with_name(adapter.name.replace("-v3-", "-v4-"))
+    v4.touch()
+    assert stack._resolve_aux_launch(service)[0] == [*base_argv, "--lora", str(v4)]
+    assert stack._build_aux_env(service, [])[profile] == "v4"
+    monkeypatch.setenv(profile, "v3")
+    assert stack._resolve_aux_launch(service)[0] == [*base_argv, "--lora", str(adapter)]
+    assert stack._build_aux_env(service, [])[profile] == "v3"
+    adapter.unlink()
+    with pytest.raises(FileNotFoundError, match="Requested DM-LoRA v3"):
+        stack._resolve_aux_launch(service)
 
 
 def test_permanent_paths_only():

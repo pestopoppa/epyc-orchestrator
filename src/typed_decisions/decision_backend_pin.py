@@ -68,49 +68,27 @@ KNOWLINE_FOLDED_NORM_TEMPERATURES: dict[str, float] = {
 }
 _FOLDED_TEMP_TOL = 1e-6
 
-# EIR@d04dbf51a, COLAB-KNOWLINE-LAPLACE-EKFAC-1, final_holdout (58 clusters per edge).
+# DM-LoRA v4 refit, validated on the live KnowLine GPU decision backend.
 KNOWLINE_PER_EDGE_SCALAR_TEMPERATURES: dict[str, dict[str, float]] = {
     "knowline-4b-gen5.5": {
-        "pre_routing/route_tier": 2.29,
-        "pre_routing/thinking_tier": 11.31,
-        "post_frontdoor/decision": 1.50,
-        "post_specialist/decision": 1.50,
-        "fast_worker_gate/decision": 1.50,
+        "pre_routing/route_tier": 2.6736,
+        "pre_routing/thinking_tier": 8.8600,
+        "post_frontdoor/decision": 3.6283,
+        "post_specialist/decision": 3.8813,
+        "fast_worker_gate/decision": 2.6626,
     },
 }
 KNOWLINE_PER_EDGE_TEMP_PROVENANCE = {
-    "source": "EIR@d04dbf51a",
-    "artifact": "COLAB-KNOWLINE-LAPLACE-EKFAC-1",
-    "split": "final_holdout",
-    "clusters_per_edge": 58,
-    "edges": {
-        # Metric pairs are (folded T=1.50, refitted scalar). Accuracy was unchanged.
-        "pre_routing/route_tier": {
-            "ece": (0.1660492767615067, 0.136631067339547),
-            "nll": (1.3125895223452495, 1.3113637556652775),
-            "reason": "Adopted refit with lower ECE and NLL.",
-        },
-        "pre_routing/thinking_tier": {
-            "ece": (0.2103979022246955, 0.16278927251617042),
-            "nll": (1.070741791955044, 1.0646740598178948),
-            "reason": "Adopted refit with lower ECE and NLL.",
-        },
-        "post_frontdoor/decision": {
-            "ece": (0.035726308022885435, 0.06802062938900705),
-            "nll": (0.6761479446743787, 0.6925633390347944),
-            "reason": "Retained folded T because the exp(4.0) boundary fit worsened ECE and NLL.",
-        },
-        "post_specialist/decision": {
-            "ece": (0.12264984683287805, 0.08721839333403222),
-            "nll": (0.7192114492983432, 0.6937235333410272),
-            "reason": "Retained folded T because the binary fit hit exp(4.0) at 41.38% accuracy.",
-        },
-        "fast_worker_gate/decision": {
-            "ece": (0.20946859107765942, 0.19020039752561865),
-            "nll": (0.7100045020133074, 0.693577384605718),
-            "reason": "Retained folded T because the binary fit hit exp(4.0) at 31.03% accuracy.",
-        },
-    },
+    "source": "EIR@b50db2b5b",
+    "artifact": "V141-DM-LORA-V4-T4-HOLDOUT-PROMOTE-1",
+    "calibration_path": "data/s4-colab-dm-lora-v4/validation_calibration.json",
+    "calibration_sha256": "82bcaf1d0e43bb8bbb246716aefb16b29207544393bf81d60bc28e278ca8dc44",
+    "split": "strictly excluded T4 holdout",
+    "qid_count": 60,
+    "validation": "live GPU :8198 A/B",
+    "macro_accuracy": (0.7372, 0.7955),
+    "macro_auroc": (0.7677, 0.8320),
+    "macro_nll": (0.6117, 0.4932),
 }
 
 

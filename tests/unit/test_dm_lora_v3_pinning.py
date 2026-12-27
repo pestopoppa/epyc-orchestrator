@@ -1,7 +1,8 @@
-"""Package 1.2: DM-LoRA v3 (:8198) pinned in managed restart config."""
+"""DM-LoRA v4 promotion and v3 rollback on :8198."""
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from src.typed_decisions import predispatch_classifier as pc
@@ -17,15 +18,25 @@ TEMPS = {
 }
 
 
-def _walk(o):
+V4_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v4-r16-f16.gguf"
+V4_TEMPS = {
+    "fast_worker_gate": 2.6626,
+    "route_tier": 2.6736,
+    "thinking_tier": 8.8600,
+    "post_frontdoor": 3.6283,
+    "post_specialist": 3.8813,
+}
+
+
+def _walk(o, key):
     if isinstance(o, dict):
-        if "dm_lora_v3" in o:
-            yield o["dm_lora_v3"]
+        if key in o:
+            yield o[key]
         for v in o.values():
-            yield from _walk(v)
+            yield from _walk(v, key)
     elif isinstance(o, list):
         for v in o:
-            yield from _walk(v)
+            yield from _walk(v, key)
 
 
 def test_launch_manifest_pins_lora():
@@ -37,31 +48,43 @@ def test_launch_manifest_pins_lora():
     assert servers
     argv = servers[0]["argv"]
     i = argv.index("--lora")
-    assert argv[i + 1] == "{models_dir}/lora/" + ADAPTER
-    assert "DM-LoRA v3" in servers[0]["description"]
+    assert argv[i + 1] == "{models_dir}/lora/" + V4_ADAPTER
+    assert "DM-LoRA v4" in servers[0]["description"]
 
 
-def test_registry_pins_v3():
+@pytest.mark.parametrize(
+    ("profile", "adapter", "temps", "status"),
+    [("v3", ADAPTER, TEMPS, "rollback"), ("v4", V4_ADAPTER, V4_TEMPS, "active_production")],
+)
+def test_registry_pins(profile, adapter, temps, status):
     data = yaml.safe_load((ROOT / "orchestration/model_registry.yaml").read_text())
-    pins = list(_walk(data))
-    assert len(pins) == 1
-    assert pins[0]["adapter"].endswith(ADAPTER)
-    assert pins[0]["temperatures"] == TEMPS
-    assert pins[0]["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80}
+    (pin,) = _walk(data, f"dm_lora_{profile}")
+    assert pin["adapter"].endswith(adapter)
+    assert pin["temperatures"] == temps
+    assert pin["status"] == status
+    assert pin["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80}
+    if profile == "v4":
+        assert pin["sha256"] == "fa07828779fa613f1c83e3114329e069604cd16464b821840f1cd78e9925584c"
 
 
-def test_classifier_profile(monkeypatch):
-    assert pc.DM_LORA_V3_TEMPERATURES == TEMPS
-    assert pc.DM_LORA_V3_FAST_WORKER_GATE == ("enforce", 0.80)
-    env = pc.dm_lora_v3_env()
+@pytest.mark.parametrize(
+    ("profile", "temps", "profile_env"),
+    [("v3", TEMPS, pc.dm_lora_v3_env), ("v4", V4_TEMPS, pc.dm_lora_v4_env)],
+)
+def test_classifier_profile(monkeypatch, profile, temps, profile_env):
+    env = profile_env()
+    assert env["ORCHESTRATOR_DM_LORA_PROFILE"] == profile
+    assert env["ORCHESTRATOR_DM_LORA_ENABLED"] == "1"
+    assert float(env["ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE"]) == temps["route_tier"]
     assert env["ORCHESTRATOR_DM_FAST_WORKER_GATE"] == "enforce"
     assert env["ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD"] == "0.80"
-    for k in list(env):
+    monkeypatch.delenv("ORCHESTRATOR_DM_LORA_TEMPERATURE", raising=False)
+    for k in env:
         monkeypatch.delenv(k, raising=False)
     assert pc._dm_lora_route_tier_temperature() == 2.12
-    monkeypatch.setenv("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
-    assert pc._dm_lora_route_tier_temperature() == 3.1112
-    assert pc._dm_lora_thinking_tier_temperature() == 9.78
+    monkeypatch.setenv("ORCHESTRATOR_DM_LORA_PROFILE", profile)
+    assert pc._dm_lora_route_tier_temperature() == temps["route_tier"]
+    assert pc._dm_lora_thinking_tier_temperature() == temps["thinking_tier"]
     monkeypatch.setenv("ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE", "2.0")
     assert pc._dm_lora_route_tier_temperature() == 2.0
 
@@ -79,14 +102,15 @@ def _clean(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
-def test_transition_gates_v3_profile(monkeypatch):
+@pytest.mark.parametrize(("profile", "temps"), [("v3", TEMPS), ("v4", V4_TEMPS)])
+def test_transition_gates_profile(monkeypatch, profile, temps):
     from src.typed_decisions import transition_gates as tg
 
     _clean(monkeypatch)
-    monkeypatch.setenv("ORCHESTRATOR_DM_LORA_PROFILE", "v3")
-    assert tg.post_frontdoor_temperature() == 4.3523
-    assert tg.post_specialist_temperature() == 5.4099
-    assert tg.fast_worker_gate_temperature() == 1.84
+    monkeypatch.setenv("ORCHESTRATOR_DM_LORA_PROFILE", profile)
+    assert tg.post_frontdoor_temperature() == temps["post_frontdoor"]
+    assert tg.post_specialist_temperature() == temps["post_specialist"]
+    assert tg.fast_worker_gate_temperature() == temps["fast_worker_gate"]
     assert tg.fast_worker_gate_mode() == "enforce"
     assert tg.fast_worker_gate_threshold() == 0.80
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE", "3.0")
