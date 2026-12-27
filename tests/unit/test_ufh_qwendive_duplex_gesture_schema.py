@@ -332,3 +332,24 @@ def test_tls_auth_approval_dispatch_and_disconnect(tls, seat_setup):
             assert [name for name, _ in calls] == ["key_down", "button_down", "button_up", "key_up"]
 
     asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_harness_entry_point_builds_duplex_gateway(monkeypatch):
+    from src.cua import linux_sandbox_harness as harness
+    from src.cua import qwendive_duplex_gateway as gw
+
+    seen = {}
+
+    class Fake:
+        def __init__(self, **kw):
+            seen.update(kw)
+
+    monkeypatch.setattr(gw, "QwendiveDuplexGateway", Fake)
+    built = harness.build_duplex_gateway(auth_token="t", certfile="c", keyfile="k")
+    assert isinstance(built, Fake)
+    assert seen == {
+        "auth_token": "t",
+        "certfile": "c",
+        "keyfile": "k",
+        "bind_host": "127.0.0.1",
+    }

@@ -314,3 +314,17 @@ def extract_local_document_provenance(path: str, data: bytes) -> dict[str, Any]:
         "remote_solver": False,
         "twocaptcha_enabled": TWOCAPTCHA_ENABLED,
     }
+
+
+def build_duplex_gateway(
+    *, auth_token: str, certfile: str, keyfile: str, bind_host: str = "127.0.0.1"
+) -> Any:
+    """Runtime entry point: build the loopback QwenDive duplex gateway.
+
+    Imported lazily because the gateway itself depends on this module.
+    """
+    from src.cua.qwendive_duplex_gateway import QwendiveDuplexGateway
+
+    return QwendiveDuplexGateway(
+        auth_token=auth_token, certfile=certfile, keyfile=keyfile, bind_host=bind_host
+    )
