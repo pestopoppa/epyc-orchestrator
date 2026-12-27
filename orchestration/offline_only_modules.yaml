@@ -18,6 +18,7 @@ allowed_unwired_modules:
   scripts/server/refresh_live_lineup.py: offline_tool
   scripts/server/stack_drift_check.py: cli_entrypoint  # On-demand live stack audit.
   scripts/server/stack_lifecycle_audit.py: offline_tool
+  scripts/server/ufh_remote_gateway.py: cli_entrypoint  # Loopback authenticated Tailscale Funnel gateway for UFH.
   scripts/server/uvicorn_env_parity.py: offline_tool
   scripts/server/vram_audit.py: offline_tool
   src/aggregation/llm_backend.py: offline_tool
