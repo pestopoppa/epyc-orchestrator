@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import time
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -283,3 +286,145 @@ def test_invalid_specialist_summary_uses_plain_fallback(bad):
         c.post("/v1/ufh/voice/converse", json={"prompt": "Refactor this", "session_id": "summary"})
         job = poll_job(c, "summary")
     assert job["spoken_summary"] == job["full_answer"] == "The module is ready."
+
+
+def test_searxng_filters_bing_and_blocked_domains(monkeypatch):
+    monkeypatch.delenv("SEARXNG_ENGINES", raising=False)
+    clean = {"engine": "yandex", "engines": ["yandex"], "url": "https://en.wikipedia.org/wiki/Rome"}
+
+    def urlopen(request, timeout):
+        params = parse_qs(urlsplit(request.full_url).query)
+        assert params["engines"] == ["google cse,yandex"]
+        assert params["safesearch"] == ["1"]
+        items = [
+            dict(clean, engine="bing"),
+            dict(clean, engines=["bing"]),
+            dict(clean, url="https://www.pornhub.com/video"),
+            clean,
+        ]
+        return io.BytesIO(json.dumps({"results": items}).encode())
+
+    monkeypatch.setattr(va, "urlopen", urlopen)
+    assert va._searxng_search("Rome", limit=1) == [clean]
+
+
+def test_github_lookup_enriches_top_hit(monkeypatch):
+    def urlopen(request, timeout):
+        url = urlsplit(request.full_url)
+        assert url.netloc == "api.github.com"
+        if url.path == "/search/repositories":
+            assert parse_qs(url.query) == {"q": ["epyc-root"], "per_page": ["3"]}
+            payload = {"items": [{
+                "full_name": "example/epyc-root", "html_url": "https://github.com/example/epyc-root",
+                "description": "Project coordination",
+            }]}
+        else:
+            assert url.path == "/repos/example/epyc-root/readme"
+            payload = {"content": base64.b64encode(b"Tracks project handoffs.").decode()}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(va, "urlopen", urlopen)
+    assert "Tracks project handoffs." in va._github_lookup("epyc-root")[0]["snippet"]
+
+
+def test_github_question_routes_to_grounded_synthesis():
+    def github(query, limit, timeout):
+        assert (query, limit, timeout) == ("epyc-root", 3, 6.0)
+        return [{"title": "example/epyc-root", "snippet": "Tracks project handoffs."}]
+
+    def runner(prompt, role):
+        assert role == "frontdoor"
+        assert "Live search results:" in prompt
+        assert "example/epyc-root: Tracks project handoffs." in prompt
+        return "The repository tracks project handoffs."
+
+    with make(runner) as c:
+        c.app.state.ufh_voice_github_searcher = github
+        c.post("/v1/ufh/voice/converse", json={
+            "prompt": "Tell me about the epyc-root github repo", "session_id": "github",
+        })
+        assert poll_job(c, "github")["full_answer"] == "The repository tracks project handoffs."
+
+
+@pytest.mark.parametrize("name, argument, target", [
+    ("web_search", "query", "research"),
+    ("github_lookup", "query", "research"),
+    ("delegate_specialist", "prompt", "coder_escalation"),
+    ("delegate_architect", "prompt", "architect_general"),
+    (None, None, "frontdoor"),
+])
+def test_native_frontdoor_tool_dispatch(name, argument, target):
+    calls = []
+
+    async def router(prompt, tools):
+        assert {tool["function"]["name"] for tool in tools} == {
+            "web_search", "github_lookup", "workspace_status", "delegate_specialist", "delegate_architect",
+        }
+        if name is None:
+            assert "Hello there" in prompt
+            return {"content": "Hello there!"}
+        return {"tool_calls": [{"type": "function", "id": "call_1", "function": {
+            "name": name, "arguments": json.dumps({argument: "Tool input"}),
+        }}]}
+
+    def search(kind):
+        def lookup(query, limit, timeout):
+            assert query == "Tool input"
+            calls.append(kind)
+            return [{"title": "Result", "snippet": "Grounding fact."}]
+        return lookup
+
+    def runner(prompt, role):
+        if role != "frontdoor":
+            assert "Tool input" in prompt
+            calls.append(role)
+        elif target == "research":
+            assert "Grounding fact." in prompt
+        else:
+            assert "Summarize" in prompt
+        return "Grounded answer."
+
+    with make(runner, search("web_search")) as c:
+        c.app.state.ufh_voice_tool_router = router
+        c.app.state.ufh_voice_github_searcher = search("github_lookup")
+        response = c.post("/v1/ufh/voice/converse", json={
+            "prompt": "Hello there" if name is None else "Can you help me?", "session_id": "native",
+        })
+        events = parse(response.text)
+        if name is None:
+            assert [data["content"] for event, data in events if event == "token"] == ["Hello there!"]
+            assert not c.get("/v1/ufh/voice/jobs", params={"session_id": "native"}).json()["jobs"]
+        else:
+            assert events[1][1]["role"] == target
+            assert poll_job(c, "native")["full_answer"] == "Grounded answer."
+    assert calls == ([name if target == "research" else target] if name else [])
+
+
+def test_live_frontdoor_openai_request(monkeypatch):
+    import httpx
+
+    client = httpx.AsyncClient
+    message = {"role": "assistant", "tool_calls": [{
+        "id": "call_1", "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query":"Rome weather"}'},
+    }]}
+
+    def respond(request):
+        assert str(request.url) == "http://localhost:8070/v1/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["model"] == "frontdoor"
+        assert payload["tools"] == va.FRONTDOOR_TOOLS
+        assert payload["tool_choice"] == "auto"
+        assert payload["messages"][-1] == {"role": "user", "content": "Look up Rome weather."}
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(respond), **kw),
+    )
+    monkeypatch.setattr(va, "get_config", lambda: SimpleNamespace(
+        server_urls=SimpleNamespace(frontdoor="http://localhost:8070"),
+    ))
+    request = SimpleNamespace(app=FastAPI())
+    result = asyncio.run(va._frontdoor_message(request, "Look up Rome weather."))
+    assert va._frontdoor_tool(result) == ("web_search", "Rome weather")

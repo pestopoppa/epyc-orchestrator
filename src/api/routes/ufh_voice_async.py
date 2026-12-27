@@ -9,7 +9,9 @@ per-session SSE channel (``background_ready``), a polling endpoint, or both.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
+import inspect
 import json
 import logging
 import re
@@ -19,7 +21,8 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
 from urllib.request import Request as URLRequest
 from urllib.request import urlopen
 
@@ -28,6 +31,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.api.state import get_state
+from src.config import get_config
+from src.tools.web.search import is_clean_searxng_result, searxng_query_params
 from src.voice.context_manager import InterlocutorContextManager
 from src.voice.contracts import VoiceTurn
 from src.voice.d5_routing import PromptRuleD5Policy
@@ -41,6 +46,36 @@ MAX_JOBS_PER_SESSION = 16
 MAX_REPLAY = 16
 KEEPALIVE_S = 15.0
 ESCALATION_ROLES = frozenset({"coder_escalation", "architect_general", "research"})
+
+_TOOL_ROUTES = {
+    "web_search": ("research", "query", "Look up current or factual information on the web."),
+    "github_lookup": ("research", "query", "Find a GitHub repository and read its README."),
+    "workspace_status": ("frontdoor", "", "Inspect live Beelzebub backends, AutoPilot state, and active sessions/jobs."),
+    "delegate_specialist": ("coder_escalation", "prompt", "Delegate complex code or technical work."),
+    "delegate_architect": ("architect_general", "prompt", "Delegate architecture or system design."),
+}
+FRONTDOOR_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": (
+                {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+                if not argument
+                else {
+                    "type": "object",
+                    "properties": {argument: {"type": "string"}},
+                    "required": [argument],
+                    "additionalProperties": False,
+                }
+            ),
+        },
+    }
+    for name, (_, argument, description) in _TOOL_ROUTES.items()
+]
+_GITHUB_RE = re.compile(r"\bgithub\b|github\.com/", re.I)
+
 
 _ARCHITECT_RE = re.compile(
     r"\b(architect(?:ure|ural)?|system design|design (?:a|the) system|trade-?offs?|"
@@ -77,14 +112,14 @@ _STOPWORDS = frozenset({
 
 _PREAMBLES = {
     "en": {
-        "coder_escalation": "Good one, let me bring in a specialist for that. I'll tell you as soon as it's ready.",
-        "architect_general": "That needs some careful thought, so I'm asking the architect. I'll let you know when it's done.",
-        "research": "Let me look that up for you right now. Keep talking while I check.",
+        "coder_escalation": "Checking with the specialist.",
+        "architect_general": "Asking the architect now.",
+        "research": "Checking on that now.",
     },
     "it": {
-        "coder_escalation": "Bella domanda, chiamo uno specialista. Ti avviso appena è pronto.",
-        "architect_general": "Serve un ragionamento approfondito, quindi consulto l'architetto. Ti dico appena ho fatto.",
-        "research": "Controllo subito per te. Continua pure a parlare mentre cerco.",
+        "coder_escalation": "Chiedo allo specialista.",
+        "architect_general": "Chiedo all'architetto.",
+        "research": "Controllo subito.",
     },
 }
 _STYLE = {
@@ -116,6 +151,8 @@ class _Job:
     completed_at: float | None = None
     task: asyncio.Task | None = None
     delivered: bool = False
+    tool_name: str | None = None
+    tool_argument: str | None = None
 
     def view(self) -> dict[str, Any]:
         return {
@@ -195,6 +232,8 @@ def route_turn(prompt: str, session_id: str, language: str, effort: str) -> tupl
         return "frontdoor", "ultra_fast"
     if re.fullmatch(r"how are you(?: today)?[?!.]?", prompt.strip(), re.I):
         return "frontdoor", "greeting"
+    if _GITHUB_RE.search(prompt):
+        return "research", "github_lookup"
     if _RESEARCH_RE.search(prompt):
         return "research", "factual_lookup_cue"
     try:
@@ -296,25 +335,116 @@ def _clean_search_query(prompt: str) -> str:
 
 
 def _searxng_search(query: str, limit: int = 6, timeout: float = 6.0) -> list[dict[str, str]]:
-    params = urlencode({"q": query, "format": "json"})
+    params = urlencode(searxng_query_params(query))
     request = URLRequest(
         f"http://127.0.0.1:8888/search?{params}",
         headers={"Accept": "application/json"},
     )
     with urlopen(request, timeout=timeout) as response:
         data = json.load(response)
-    return (data.get("results") or [])[:limit]
+    return [item for item in data.get("results") or [] if is_clean_searxng_result(item)][:limit]
 
 
-async def _research_answer(request: Request, question: str, language: str) -> str:
-    searcher = getattr(request.app.state, "ufh_voice_searcher", None) or _searxng_search
-    results = await asyncio.to_thread(searcher, _clean_search_query(question), limit=6, timeout=6.0)
+def _github_lookup(query: str, limit: int = 3, timeout: float = 6.0) -> list[dict[str, str]]:
+    def fetch(path: str) -> dict[str, Any]:
+        request = URLRequest(
+            f"https://api.github.com/{path}",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "epyc-orchestrator"},
+        )
+        with urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+
+    limit = min(100, max(1, limit))
+    params = urlencode({"q": query, "per_page": limit})
+    hits = (fetch(f"search/repositories?{params}").get("items") or [])[:limit]
+    results = [
+        {"title": hit["full_name"], "url": hit["html_url"], "snippet": hit.get("description") or ""}
+        for hit in hits
+    ]
+    if results:
+        try:
+            repo = quote(results[0]["title"], safe="/")
+            encoded = fetch(f"repos/{repo}/readme").get("content") or ""
+            excerpt = base64.b64decode(encoded).decode("utf-8", errors="replace").strip()[:400]
+            results[0]["snippet"] = " ".join(filter(None, (excerpt, results[0]["snippet"])))
+        except (HTTPError, OSError, ValueError) as exc:
+            logger.debug("GitHub README lookup failed: %s", exc)
+    return results
+
+
+def _github_query(question: str) -> str:
+    query = _clean_search_query(question)
+    url = re.search(r"github\.com/([\w.-]+/[\w.-]+)", query, re.I)
+    if url:
+        return f"repo:{url[1].removesuffix('.git').rstrip('.')}"
+    keywords = re.sub(r"\b(?:about|the|github|repo(?:sitory)?)\b", " ", query, flags=re.I)
+    return " ".join(keywords.split()) or query
+
+
+async def _frontdoor_message(request: Request, prompt: str) -> dict[str, Any] | None:
+    """Get an OpenAI assistant message, optionally through an injected router."""
+    state = request.app.state
+    hook = getattr(state, "ufh_voice_tool_router", None)
+    if hook is not None:
+        message = hook(prompt, FRONTDOOR_TOOLS)
+        return await message if inspect.isawaitable(message) else message
+    if getattr(state, "ufh_voice_runner", None) is not None:
+        return None
+
+    import httpx
+
+    base_url = get_config().server_urls.frontdoor.rstrip("/")
+    async with httpx.AsyncClient(timeout=6.0) as client:
+        response = await client.post(
+            f"{base_url}/v1/chat/completions",
+            json={
+                "model": "frontdoor",
+                "messages": [
+                    {"role": "system", "content": "You are a voice assistant. Use a tool when "
+                     "needed, otherwise reply conversationally. Use at most one tool per turn."},
+                    {"role": "user", "content": prompt},
+                ],
+                "tools": FRONTDOOR_TOOLS,
+                "tool_choice": "auto",
+                "parallel_tool_calls": False,
+                "max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
+        response.raise_for_status()
+        return response.json()["choices"][0]["message"]
+
+
+def _frontdoor_tool(message: dict[str, Any]) -> tuple[str, str] | None:
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        name = function.get("name")
+        if name not in _TOOL_ROUTES:
+            continue
+        arguments = json.loads(function.get("arguments") or "{}")
+        argument = arguments.get(_TOOL_ROUTES[name][1]) if isinstance(arguments, dict) else None
+        if isinstance(argument, str) and argument.strip():
+            return name, argument.strip()
+    return None
+
+
+async def _research_answer(request: Request, job: _Job, language: str) -> str:
+    question = job.prompt
+    if job.tool_name == "github_lookup":
+        searcher = getattr(request.app.state, "ufh_voice_github_searcher", None) or _github_lookup
+        query = job.tool_argument or _github_query(question)
+        limit = 3
+    else:
+        searcher = getattr(request.app.state, "ufh_voice_searcher", None) or _searxng_search
+        query = job.tool_argument or _clean_search_query(question)
+        limit = 6
+    results = await asyncio.to_thread(searcher, query, limit=limit, timeout=6.0)
     if not results:
-        raise RuntimeError("SearXNG returned no results")
+        raise RuntimeError("Lookup returned no results")
     snippets = "\n".join(
         f"{str(item.get('title') or '')[:160]}: "
         f"{str(item.get('snippet') or item.get('content') or '')[:400]}"
-        for item in results[:6]
+        for item in results[:limit]
     )
     lang_name = "Italian" if language == "it" else "English"
     prompt = (
@@ -358,9 +488,10 @@ async def _background(request: Request, sess: _Session, job: _Job, prompt: str, 
     try:
         if job.role == "research" and (
             getattr(request.app.state, "ufh_voice_runner", None) is None
+            or job.tool_name is not None
             or getattr(request.app.state, "ufh_voice_searcher", None) is not None
         ):
-            answer = await _research_answer(request, job.prompt, language)
+            answer = await _research_answer(request, job, language)
             summary = normalize_for_tts(answer, language)
         else:
             answer = await _run_role(request, prompt, job.role)
@@ -400,22 +531,48 @@ async def _background(request: Request, sess: _Session, job: _Job, prompt: str, 
 @router.post("/v1/ufh/voice/converse")
 async def voice_converse(body: VoiceConverseRequest, request: Request) -> StreamingResponse:
     sess = _get_session(body.session_id)
-    role, reason = route_turn(body.prompt, body.session_id, body.language, body.routing_effort)
+    fallback_role, reason = route_turn(body.prompt, body.session_id, body.language, body.routing_effort)
 
     async def gen():
         t0 = time.perf_counter()
         sess.turn_no += 1
         sess.history.append({"turn_id": f"u{sess.turn_no}", "role": "user", "text": body.prompt})
         active_jobs = [j for j in sess.jobs.values() if j.status == "running"]
-        if role in ESCALATION_ROLES and not _overlaps_running_job(body.prompt, active_jobs):
+        role = fallback_role
+        tool_name = "github_lookup" if reason == "github_lookup" else None
+        tool_argument = None
+        answer = None
+        overlaps = _overlaps_running_job(body.prompt, active_jobs)
+        if not overlaps:
+            try:
+                native_prompt = _build_prompt(
+                    sess, body.prompt, body.language, body.x_terseness_scale, "frontdoor"
+                )
+                message = await _frontdoor_message(request, native_prompt)
+                if message is not None:
+                    tool = _frontdoor_tool(message)
+                    if tool:
+                        tool_name, tool_argument = tool
+                        role = _TOOL_ROUTES[tool_name][0]
+                    elif not message.get("tool_calls"):
+                        content = message.get("content")
+                        if isinstance(content, str) and content.strip():
+                            role, answer = "frontdoor", content.strip()
+            except Exception as exc:
+                logger.debug("Native Frontdoor routing failed: %s", exc)
+        if role in ESCALATION_ROLES and not overlaps:
             if len(active_jobs) >= MAX_JOBS_PER_SESSION:
                 yield _sse("error", {"type": "error", "message": "too many background jobs"})
                 yield "event: done\ndata: [DONE]\n\n"
                 return
             pre = _PREAMBLES[body.language][role]
             sess.history.append({"turn_id": f"a{sess.turn_no}", "role": "assistant", "text": pre})
-            job = _Job(uuid.uuid4().hex[:12], sess.session_id, role, body.prompt)
-            prompt = _build_prompt(sess, body.prompt, body.language, body.x_terseness_scale, role)
+            job = _Job(
+                uuid.uuid4().hex[:12], sess.session_id, role, body.prompt,
+                tool_name=tool_name, tool_argument=tool_argument,
+            )
+            task_prompt = tool_argument if role != "research" and tool_argument else body.prompt
+            prompt = _build_prompt(sess, task_prompt, body.language, body.x_terseness_scale, role)
             job.task = asyncio.get_running_loop().create_task(_background(request, sess, job, prompt, body.language))
             sess.jobs[job.job_id] = job
             _JOB_INDEX[job.job_id] = sess.session_id
@@ -442,7 +599,8 @@ async def voice_converse(body: VoiceConverseRequest, request: Request) -> Stream
                     "These jobs are still running. Acknowledge their status if relevant.\n\n"
                     + prompt
                 )
-            answer = (await _run_role(request, prompt, "frontdoor")).strip()
+            if answer is None:
+                answer = (await _run_role(request, prompt, "frontdoor")).strip()
         except Exception as exc:
             msg = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
             yield _sse("error", {"type": "error", "message": str(msg)})

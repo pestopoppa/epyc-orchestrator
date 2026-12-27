@@ -11,12 +11,13 @@ Provides web search functionality with:
 from __future__ import annotations
 
 import html
+import itertools
 import json
 import logging
 import os
 import re
 from typing import Any
-from urllib.parse import quote, quote_plus, urlencode
+from urllib.parse import quote, quote_plus, urlencode, urlsplit
 
 import threading
 import time
@@ -31,6 +32,38 @@ logger = logging.getLogger(__name__)
 # Feature flag: use SearXNG as default search backend (SX-6)
 _SEARXNG_DEFAULT = os.environ.get("ORCHESTRATOR_SEARXNG_DEFAULT", "1") == "1"
 _SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://localhost:8888")
+_DEFAULT_SEARXNG_ENGINES = "google cse,yandex"
+_BLOCKED_SEARCH_DOMAINS = frozenset({
+    "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com", "redtube.com",
+    "youporn.com", "chaturbate.com", "onlyfans.com", "bloxfruitsvalues.gg",
+    "wowhead.com", "tube8.com", "spankbang.com", "rule34.xxx",
+})
+
+
+def searxng_query_params(query: str) -> dict[str, str | int]:
+    configured = os.environ.get("SEARXNG_ENGINES", _DEFAULT_SEARXNG_ENGINES)
+    engines = [name for name in (entry.strip() for entry in configured.split(","))
+               if name and name.casefold() != "bing"]
+    return {
+        "q": query,
+        "format": "json",
+        "engines": ",".join(engines) or _DEFAULT_SEARXNG_ENGINES,
+        "safesearch": 1,
+    }
+
+
+def is_clean_searxng_result(item: dict[str, Any]) -> bool:
+    if item.get("engine") == "bing" or set(item.get("engines") or []) <= {"bing"}:
+        return False
+    try:
+        host = (urlsplit(item.get("url") or "").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return bool(host) and not any(
+        host == domain or host.endswith("." + domain) for domain in _BLOCKED_SEARCH_DOMAINS
+    )
+
+
 _QUERY_STOPWORDS = {
     "about",
     "after",
@@ -193,7 +226,7 @@ def _search_searxng(
     Returns:
         List of result dicts with title, url, snippet, score, engines.
     """
-    params = {"q": query, "format": "json"}
+    params = searxng_query_params(query)
     url = f"{_SEARXNG_URL}/search?{urlencode(params)}"
 
     req = urllib.request.Request(url, headers={
@@ -220,7 +253,8 @@ def _search_searxng(
                 ", ".join(engine_names), query,
             )
 
-        results = [searxng_result(item) for item in data.get("results", [])[:max_results]]
+        clean_hits = filter(is_clean_searxng_result, data.get("results") or [])
+        results = [searxng_result(item) for item in itertools.islice(clean_hits, max(0, max_results))]
         logger.debug(
             "SearXNG search: results=%d, unresponsive=%d, query=%r",
             len(results), len(unresponsive), query,
