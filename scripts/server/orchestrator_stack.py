@@ -3617,17 +3617,21 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
         if not _verify_aux_ggml_linkage(argv[0], tree, env):
             return None
 
-    with open(log_file, "a") as log:
-        proc = subprocess.Popen(
-            spawn_prefix + argv,
-            cwd=service.cwd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+    try:
+        with open(log_file, "a") as log:
+            proc = subprocess.Popen(
+                spawn_prefix + argv,
+                cwd=service.cwd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except OSError as exc:
+        print(f"    [FAIL] {service.name} failed to launch: {exc}")
+        return None
 
     print(f"    PID: {proc.pid}")
     print(
