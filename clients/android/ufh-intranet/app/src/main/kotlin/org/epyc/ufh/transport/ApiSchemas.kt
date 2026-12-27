@@ -25,6 +25,7 @@ object SttModels {
 /** SSE event types from /chat/stream (type field) and /v1/voice/turn (event: name). */
 object SseEvents {
     const val TURN_START = "turn_start"; const val TOKEN = "token"; const val TURN_END = "turn_end"
+    const val FINAL = "final"
     const val ERROR = "error"; const val DONE = "done"
     const val VOICE_ANSWER_DELTA = "answer.delta"; const val VOICE_DONE = "done"
 }
@@ -63,6 +64,8 @@ data class ChatTurn(
 
     fun toJson(): String = JSONObject().apply {
         put("prompt", prompt) // raw text: never pre-normalized on-device (G4.6)
+        put("real_mode", true)
+        put("mock_mode", false)
         put("routing_effort", routingEffort)
         put("x_terseness_scale", terseness)
         verbosity?.let { put("x_verbosity", it) }

@@ -24,6 +24,9 @@ def test_g41_schemas_align_with_server():
     for key in ("routing_effort", "x_terseness_scale", "x_verbosity", "language", "session_id", "cancel_token"):
         assert f'"{key}"' in s
     assert "val terseness: Double = 0.0" in s
+    chat_json = s.split("data class ChatTurn(", 1)[1].split("data class VoiceTurn(", 1)[0]
+    assert 'put("real_mode", true)' in chat_json
+    assert 'put("mock_mode", false)' in chat_json
     fields = ChatRequest.model_fields
     assert {"routing_effort", "x_verbosity", "session_id", "image_base64"} <= set(fields)
     for e in ("ultra_fast", "fast", "balanced", "quality"):
@@ -36,7 +39,13 @@ def test_g41_schemas_align_with_server():
     assert 'DEFAULT_API_PORT = 8000' in _kt("transport/EndpointConfig.kt")
     for f in ("accept", "reject", "revise"):
         assert f'"{f}"' in s
-    assert '"unknown"' in _kt("transport/SseChatClient.kt")
+    sse = _kt("transport/SseChatClient.kt")
+    for marker in (
+        '"unknown"', 'SseEvents.TOKEN -> j.optString("content")',
+        'SseEvents.FINAL -> j.optString("answer")', 'parseRole(j.optString("role"))',
+        'j.optLong("elapsed_ms", -1)',
+    ):
+        assert marker in sse
 
 
 def test_g42_manifest_and_nsc():
@@ -103,8 +112,8 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
-    assert re.search(r"^\s*versionCode = 4$", deps, re.M)
-    assert re.search(r'^\s*versionName = "0\.2\.0"$', deps, re.M)
+    assert re.search(r"^\s*versionCode = 5$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.2\.1"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
     assert 'implementation("androidx.compose.material:material-icons-extended")' in deps
     assert not re.search(r':\+"|latest\.release', deps)
@@ -288,15 +297,16 @@ def test_hands_free_voice_loop_and_barge_in():
     overlay = _kt("ui/VoiceModeOverlay.kt")
     for marker in (
         "Canvas(", "animateFloatAsState", "vad.record(trigger)", "VoicePhase.Listening",
-        "VoicePhase.Thinking", "VoicePhase.Speaking", "repo.transcribe(wav, turn.language)",
-        "repo.send(turn.copy(prompt = user))", "repo.speak(reply)", "delay(250)",
+        "VoicePhase.Thinking", "VoicePhase.Speaking", "repo.transcribe(wav, voiceTurn.language)",
+        "val reply = repo.send(", 'if (voiceTurn.routingEffort == "ultra_fast") "ultra_fast" else "fast"',
+        "terseness = maxOf(voiceTurn.terseness, 1.0)", "delay(250)",
         "repo::interrupt", "DisposableEffect", "loopJob?.cancel()", "Tap orb to send now",
         "partial.collectAsState()", "MarkdownText(message.text)",
     ):
         assert marker in overlay
     vad = _kt("audio/VadRecorder.kt")
     for marker in (
-        "AudioRecord.READ_NON_BLOCKING", "CALIBRATION_MS = 250", "TRAILING_SILENCE_MS = 1300",
+        "AudioRecord.READ_NON_BLOCKING", "CALIBRATION_MS = 250", "TRAILING_SILENCE_MS = 650",
         "MAX_TURN_MS = 30_000", "maxOf(MIN_SPEECH_RMS, noiseFloor * 2.5f)",
         "record.release()", "sendNow.tryReceive()",
     ):
@@ -309,3 +319,28 @@ def test_hands_free_voice_loop_and_barge_in():
     interrupt = repo.split("fun interrupt(", 1)[1].split("fun stopPlayback(", 1)[0]
     assert "stopPlayback = { player?.stopAndFlush() }" in interrupt
     assert "cancelRequests = { job.cancel() }" in interrupt
+
+
+def test_conversational_voice_pipelines_sentences():
+    overlay = _kt("ui/VoiceModeOverlay.kt")
+    for marker in (
+        "coroutineScope {", "Channel<String>(Channel.UNLIMITED)", "val ttsJob = launch",
+        "repo.speakSentences(sentences, voiceTurn.language)", "sentences = sentences",
+        "sentences.close()", "ttsJob.join()", "sentences.cancel()",
+    ):
+        assert marker in overlay
+    assert overlay.index("val ttsJob = launch") < overlay.index("val reply = repo.send(")
+    assert overlay.index("sentences.close()") < overlay.index("ttsJob.join()")
+
+    repo = _kt("repo/ChatRepository.kt")
+    for marker in (
+        "sentences: SendChannel<String>?", "SseEvents.TOKEN -> appendAnswer(event.content)",
+        "SseEvents.FINAL -> if (!hasAnswer) appendAnswer(event.content)",
+        "SseEvents.TURN_START, SseEvents.TURN_END", "latencyMs = event.elapsedMs",
+        r"char == '.' || char == '!' || char == '?' || char == '\n'",
+        "sentenceBuffer.length >= 100 && char.isWhitespace()",
+        "sentences.trySend(sentence)", "if (state.error == null) flushSentence()",
+        "sentences: ReceiveChannel<String>", "for (sentence in sentences)",
+        "voice.speak(sentence, language)", "playback.write(buffer, count)", "launch { onStarted() }",
+    ):
+        assert marker in repo

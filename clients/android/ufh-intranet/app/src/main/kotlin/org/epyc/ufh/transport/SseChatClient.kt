@@ -40,9 +40,15 @@ class SseChatClient(
                 val data = line.removePrefix("data:").trim()
                 if (data == "[DONE]") { onEvent(StreamEvent(SseEvents.DONE)); break }
                 val j = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                val type = j.optString("type")
+                val content = when (type) {
+                    SseEvents.TOKEN -> j.optString("content")
+                    SseEvents.FINAL -> j.optString("answer")
+                    else -> j.optString("content").ifBlank { j.optString("message") }
+                }
                 onEvent(StreamEvent(
-                    j.optString("type"),
-                    j.optString("content").ifBlank { j.optString("message") },
+                    type,
+                    content,
                     parseRole(j.optString("role")),
                     j.optLong("elapsed_ms", -1).takeIf { it >= 0 },
                 ))

@@ -10,10 +10,14 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -98,7 +102,11 @@ class ChatRepository(
         _state.update { it.copy(error = message) }
     }
 
-    suspend fun send(turnIn: ChatTurn, attachment: ChatAttachment? = null): ChatMessage? {
+    suspend fun send(
+        turnIn: ChatTurn,
+        attachment: ChatAttachment? = null,
+        sentences: SendChannel<String>? = null,
+    ): ChatMessage? {
         val previous = _state.value
         if (previous.streamingId != null || (turnIn.prompt.isBlank() && attachment == null)) return null
         val sid = previous.activeId
@@ -117,6 +125,27 @@ class ChatRepository(
             }
         }
 
+        val sentenceBuffer = sentences?.let { StringBuilder() }
+        fun flushSentence() {
+            if (sentenceBuffer == null) return
+            val sentence = sentenceBuffer.toString().trim()
+            sentenceBuffer.clear()
+            if (sentence.isNotEmpty()) sentences.trySend(sentence)
+        }
+
+        var hasAnswer = false
+        fun appendAnswer(content: String) {
+            editReply { it.copy(text = it.text + content) }
+            if (content.isNotBlank()) hasAnswer = true
+            if (sentenceBuffer == null) return
+            for (char in content) {
+                sentenceBuffer.append(char)
+                if (char == '.' || char == '!' || char == '?' || char == '\n' ||
+                    (sentenceBuffer.length >= 100 && char.isWhitespace())
+                ) flushSentence()
+            }
+        }
+
         try {
             val image = attachment?.let { attach(it) }
             val turn = turnIn.copy(
@@ -130,21 +159,27 @@ class ChatRepository(
                 try {
                     client.stream(turn) { event ->
                         when (event.type) {
-                            SseEvents.TOKEN -> editReply { it.copy(text = it.text + event.content) }
-                            SseEvents.TURN_START -> editReply { it.copy(role = event.role) }
-                            SseEvents.TURN_END -> editReply { it.copy(latencyMs = event.elapsedMs) }
+                            SseEvents.TOKEN -> appendAnswer(event.content)
+                            SseEvents.FINAL -> if (!hasAnswer) appendAnswer(event.content)
+                            SseEvents.TURN_START, SseEvents.TURN_END -> editReply {
+                                it.copy(
+                                    role = event.role.takeUnless { role -> role == "unknown" } ?: it.role,
+                                    latencyMs = event.elapsedMs ?: it.latencyMs,
+                                )
+                            }
                             SseEvents.ERROR -> _state.update {
                                 if (it.streamingId == reply.id) it.copy(error = event.content.ifBlank { "Chat failed" }) else it
                             }
                         }
                     }
                     val state = _state.value
-                    return state.active.messages.lastOrNull()?.takeIf {
+                    if (state.error == null) flushSentence()
+                    return state.sessions.firstOrNull { it.id == sid }?.messages?.lastOrNull()?.takeIf {
                         it.id == reply.id && it.text.isNotBlank() && state.error == null
                     }
                 } catch (error: IOException) {
                     if (error is UnknownHostException || error is ConnectException || attempt >= MAX_RETRIES ||
-                        _state.value.active.messages.lastOrNull()?.text?.isNotEmpty() == true
+                        hasAnswer
                     ) throw error
                     delay(backoffMs(attempt++))
                 }
@@ -191,6 +226,31 @@ class ChatRepository(
         player = playback
         try {
             voice.speak(message.text, message.language, playback::write)
+            playback.drain()
+        } finally {
+            if (player === playback) player = null
+            playback.release()
+        }
+    }
+
+    suspend fun speakSentences(
+        sentences: ReceiveChannel<String>,
+        language: String,
+        onStarted: () -> Unit,
+    ) = coroutineScope {
+        val playback = StreamingAudioPlayer()
+        player = playback
+        try {
+            var started = false
+            for (sentence in sentences) {
+                voice.speak(sentence, language) { buffer, count ->
+                    playback.write(buffer, count)
+                    if (!started) {
+                        started = true
+                        launch { onStarted() }
+                    }
+                }
+            }
             playback.drain()
         } finally {
             if (player === playback) player = null

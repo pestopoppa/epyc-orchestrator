@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
@@ -43,6 +44,7 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
     var loopJob by remember { mutableStateOf<Job?>(null) }
     var manualSend by remember { mutableStateOf<Channel<Unit>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val currentTurn by rememberUpdatedState(turn)
     val rms = remember { MutableStateFlow(0f) }
     val partial = remember { MutableStateFlow("") }
     val amplitude by rms.collectAsState()
@@ -97,16 +99,36 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
             phase = VoicePhase.Thinking
             val stage = launch {
                 try {
+                    val voiceTurn = currentTurn
                     val stageContext = coroutineContext
-                    val user = repo.transcribe(wav, turn.language) {
+                    val user = repo.transcribe(wav, voiceTurn.language) {
                         if (stageContext.isActive) partial.value = it
                     }.trim()
                     partial.value = ""
                     if (user.isBlank()) return@launch
-                    val reply = repo.send(turn.copy(prompt = user)) ?: return@launch
-                    phase = VoicePhase.Speaking
-                    repo.speak(reply)
-                    delay(250)
+                    coroutineScope {
+                        val sentences = Channel<String>(Channel.UNLIMITED)
+                        try {
+                            val ttsJob = launch {
+                                repo.speakSentences(sentences, voiceTurn.language) {
+                                    phase = VoicePhase.Speaking
+                                }
+                            }
+                            val reply = repo.send(
+                                voiceTurn.copy(
+                                    prompt = user,
+                                    routingEffort = if (voiceTurn.routingEffort == "ultra_fast") "ultra_fast" else "fast",
+                                    terseness = maxOf(voiceTurn.terseness, 1.0),
+                                ),
+                                sentences = sentences,
+                            )
+                            sentences.close()
+                            ttsJob.join()
+                            if (reply != null) delay(250)
+                        } finally {
+                            sentences.cancel()
+                        }
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
