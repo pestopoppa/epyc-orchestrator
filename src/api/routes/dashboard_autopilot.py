@@ -1501,7 +1501,7 @@ def _render_pareto_response(
 
 def build_gepa_status_payload(dash_mod: Any) -> dict[str, Any]:
     """Recent GEPA progress lines + parsed trial state + sentinel completion count."""
-    AUTOPILOT_LOG = dash_mod.AUTOPILOT_LOG
+    log_path = dash_mod._resolved_autopilot_log()
     _decision_question_mix_from_row = dash_mod._decision_question_mix_from_row
     _degraded = dash_mod._degraded
     _effective_journal_trial_rows = dash_mod._effective_journal_trial_rows
@@ -1516,11 +1516,11 @@ def build_gepa_status_payload(dash_mod: Any) -> dict[str, Any]:
     # Early exits still carry the freshness envelope: a missing/unreadable
     # autopilot log is exactly the dead-producer case the envelope must report
     # (an unstamped body hides it from /api/health consumers).
-    if not AUTOPILOT_LOG.exists():
+    if not log_path.exists():
         return _stamp({"active": False, "lines": [], "state": {}}, "gepa")
     try:
-        size = AUTOPILOT_LOG.stat().st_size
-        with open(AUTOPILOT_LOG, "rb") as f:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as f:
             if size > 256 * 1024:
                 f.seek(-256 * 1024, 2)
             tail = f.read().decode("utf-8", errors="ignore")

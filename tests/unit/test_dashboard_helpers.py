@@ -69,7 +69,7 @@ def _neutralize_realized_numa_probe(monkeypatch):
 async def test_optimization_brief_is_threaded_cached_and_fails_open(monkeypatch) -> None:
     calls = 0
 
-    def build() -> dict[str, object]:
+    def build(**paths) -> dict[str, object]:
         nonlocal calls
         calls += 1
         return {"read_only": True, "checkpoint": {"trial_counter": 7}}
@@ -87,7 +87,7 @@ async def test_optimization_brief_is_threaded_cached_and_fails_open(monkeypatch)
     assert first["synthesis"]["stale"] is False
     assert second["synthesis"]["age_s"] >= 0
 
-    def fail() -> dict[str, object]:
+    def fail(**paths) -> dict[str, object]:
         raise RuntimeError("cold rebuild failed")
 
     monkeypatch.setattr(optimization_brief_module, "build_optimization_brief", fail)

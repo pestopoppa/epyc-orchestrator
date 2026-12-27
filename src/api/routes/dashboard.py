@@ -60,6 +60,7 @@ from src.api.routes.dashboard_insight_graph import (
 )
 from src.api.routes.dashboard_paths import (
     PATHS,
+    nonempty_log_mtime,
     DashboardPaths as DashboardPaths,
 )
 from src.api.routes.dashboard_region_locks import (
@@ -186,7 +187,7 @@ router = APIRouter()
 
 ORCHESTRATOR_LOG_DIR = _REPO_ROOT / "logs"
 PROGRESS_LOG_DIR = ORCHESTRATOR_LOG_DIR / "progress"
-AUTOPILOT_LOG = ORCHESTRATOR_LOG_DIR / "autopilot.log"
+AUTOPILOT_LOG = PATHS.autopilot_log
 AUTOPILOT_PHASE_PATH = _dashboard_tmp_dir() / "autopilot_phase.json"
 ORCHESTRATOR_STATE_PATH = ORCHESTRATOR_LOG_DIR / "orchestrator_state.json"
 REPO_READINESS_DIR = Path("/mnt/raid0/llm/epyc-root/data/repo_readiness")
@@ -1601,7 +1602,7 @@ async def autopilot_log_stream(request: Request, tail_bytes: int = 16384) -> Str
     Initial payload: last `tail_bytes` of the log. Subsequent: incremental
     appends, pushed within ~100ms of being written.
     """
-    log_path = AUTOPILOT_LOG
+    log_path = _resolved_autopilot_log()
 
     async def event_gen():
         try:
@@ -1861,12 +1862,13 @@ def _process_status_payload() -> dict[str, Any]:
     recent_lines: list[str] = []
     last_log_age_s: float | None = None
     log_tail_exc: Exception | None = None
-    if AUTOPILOT_LOG.exists():
+    log_path = _resolved_autopilot_log()
+    if log_path.exists():
         try:
-            mtime = AUTOPILOT_LOG.stat().st_mtime
-            last_log_age_s = time.time() - mtime
-            size = AUTOPILOT_LOG.stat().st_size
-            with open(AUTOPILOT_LOG, "rb") as f:
+            info = log_path.stat()
+            last_log_age_s = time.time() - info.st_mtime
+            size = info.st_size
+            with open(log_path, "rb") as f:
                 if size > 16 * 1024:
                     f.seek(-16 * 1024, 2)
                 tail = f.read().decode("utf-8", errors="ignore")
@@ -2037,8 +2039,15 @@ async def _optimization_brief_payload() -> dict[str, Any]:
 
         from scripts.autopilot.optimization_brief import build_optimization_brief
 
+        def build() -> dict[str, Any]:
+            return build_optimization_brief(
+                state_path=_AUTOPILOT_STATE_PATH,
+                journal_paths=_autopilot_journal_shards() or [_AUTOPILOT_JOURNAL_PATH],
+                strategy_db=_STRATEGY_STORE_PATH / "strategies.db",
+            )
+
         try:
-            payload = await asyncio.to_thread(build_optimization_brief)
+            payload = await asyncio.to_thread(build)
         except Exception as exc:
             if isinstance(cached, dict) and generated_at > 0:
                 return _optimization_brief_cache_view(
@@ -3656,21 +3665,38 @@ def _pareto_from_journal(
     )
 
 
+def _resolved_autopilot_log() -> Path:
+    if AUTOPILOT_LOG != PATHS.autopilot_log:
+        return AUTOPILOT_LOG
+    return PATHS.resolve_autopilot_log()
+
+
 def _newest_autopilot_log() -> Path | None:
     """Return the most-recently-modified autopilot stdout log, if any."""
     try:
-        candidates = []
-        if AUTOPILOT_LOG.exists():
-            candidates.append(AUTOPILOT_LOG)
-        candidates.extend(_AUTOPILOT_LOG_DIR.glob("autopilot_restart_*.log"))
-        candidates.extend(_AUTOPILOT_TMP_LOG_DIR.glob("autopilot_restart_*.log"))
-        candidates.extend(_AUTOPILOT_TMP_LOG_DIR.glob("autopilot_authority_*.log"))
-        candidates = sorted(
-            (p for p in candidates if p.exists()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+        primary = _resolved_autopilot_log()
+        if PATHS.log_override is not None:
+            return primary
+        if (PATHS.runtime_dir is not None or primary != AUTOPILOT_LOG) and (
+            nonempty_log_mtime(primary) is not None
+        ):
+            return primary
+        candidates = [
+            primary,
+            *_AUTOPILOT_LOG_DIR.glob("autopilot_restart_*.log"),
+            *_AUTOPILOT_TMP_LOG_DIR.glob("autopilot_restart_*.log"),
+            *_AUTOPILOT_TMP_LOG_DIR.glob("autopilot_authority_*.log"),
+        ]
+        newest = max(
+            (
+                (modified, path)
+                for path in candidates
+                if (modified := nonempty_log_mtime(path)) is not None
+            ),
+            default=None,
+            key=lambda item: item[0],
         )
-        return candidates[0] if candidates else None
+        return newest[1] if newest else None
     except Exception as exc:
         _record_degraded("autopilot_stdout_log", exc, logger=logger)
         return None
@@ -4728,7 +4754,7 @@ async def multiplex_stream(request: Request) -> StreamingResponse:
             "snapshot": _snapshot_payloads(),
             "structured_tap": _structured_tap_payloads(),
             "raw_tap": _tail_file_payloads(_INFERENCE_TAP_PATH, 8192),
-            "autopilot_log": _tail_file_payloads(AUTOPILOT_LOG, 16384),
+            "autopilot_log": _tail_file_payloads(_resolved_autopilot_log(), 16384),
             "planner_tap": _tail_file_payloads(
                 _PLANNER_TAP_PATH,
                 16384,

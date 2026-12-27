@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable
 
 from src.api.routes.dashboard_freshness import Source, mtime
+from src.api.routes.dashboard_paths import PATHS
 from src.api.routes.dashboard_tap import (
     _INFERENCE_TAP_EVENTS_PATH,
     _INFERENCE_TAP_PATH,
@@ -51,10 +52,10 @@ _TMP_DIR = _dashboard_tmp_dir()
 _LOG_DIR = _REPO_ROOT / "logs"
 
 AUTOPILOT_PHASE_PATH = _TMP_DIR / "autopilot_phase.json"
-AUTOPILOT_LOG_PATH = _LOG_DIR / "autopilot.log"
+AUTOPILOT_LOG_PATH = PATHS.autopilot_log
 ORCHESTRATOR_STATE_PATH = _LOG_DIR / "orchestrator_state.json"
-AUTOPILOT_STATE_PATH = _REPO_ROOT / "orchestration" / "autopilot_state.json"
-AUTOPILOT_JOURNAL_PATH = _REPO_ROOT / "orchestration" / "autopilot_journal.jsonl"
+AUTOPILOT_STATE_PATH = PATHS.autopilot_state
+AUTOPILOT_JOURNAL_PATH = PATHS.autopilot_journal
 CONTENTION_MATRIX_PATH = _REPO_ROOT / "orchestration" / "contention_matrix.yaml"
 # G1 executor watchdog status (src/runtime/gpu_window_executor.py, cron every minute).
 GPU_WINDOW_STATUS_PATH = _TMP_DIR / "gpu-window" / "mi210.json.executor-status.json"
@@ -261,7 +262,14 @@ PANELS: tuple[PanelSpec, ...] = (
         mechanism="api",
         sources=(
             SourceSpec("autopilot_phase", AUTOPILOT_PHASE_PATH, 300, 900),
-            SourceSpec("autopilot_log", AUTOPILOT_LOG_PATH, 120, 600, optional=True),
+            SourceSpec(
+                "autopilot_log",
+                AUTOPILOT_LOG_PATH,
+                120,
+                600,
+                optional=True,
+                mtime_fn=lambda: mtime(PATHS.resolve_autopilot_log()),
+            ),
         ),
     ),
     PanelSpec(
