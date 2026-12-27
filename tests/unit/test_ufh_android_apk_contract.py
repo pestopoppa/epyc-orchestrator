@@ -48,12 +48,40 @@ def test_g42_manifest_and_nsc():
     assert app.get(ANS + "networkSecurityConfig") == "@xml/network_security_config"
     n = ET.parse(PROJ / "app/src/main/res/xml/network_security_config.xml").getroot()
     assert n.find("base-config").get("cleartextTrafficPermitted") == "false"
-    doms = {d.text for d in n.find("domain-config").findall("domain")}
-    assert doms == {"localhost", "127.0.0.1", "beelzebub.local", "beelzebub.ts.net"}
+    cleartext = n.find("domain-config")
+    assert cleartext.get("cleartextTrafficPermitted") == "true"
+    domains = {d.text: d.get("includeSubdomains") for d in cleartext.findall("domain")}
+    assert domains == {
+        "localhost": "false",
+        "127.0.0.1": "false",
+        "192.168.2.121": "false",
+        "192.168.2.123": "false",
+        "beelzebub.local": "true",
+        "beelzebub.ts.net": "true",
+    }
     bad = re.compile(r"firebase|play-services|gms|crashlytics|analytics|sentry|agpl|cc-by-nc|mitnc", re.I)
     for p in PROJ.rglob("*"):
         if p.suffix in {".kt", ".kts", ".properties", ".pro", ".xml"}:
             assert not bad.search(p.read_text()), p
+
+
+def test_runtime_microphone_permission_and_window_insets():
+    screen = _kt("ui/ChatScreen.kt")
+    assert "LocalContext.current" in screen
+    assert "ActivityResultContracts.RequestPermission()" in screen
+    press = screen.split("detectTapGestures(onPress", 1)[1]
+    assert "ContextCompat.checkSelfPermission(" in press
+    assert "== PackageManager.PERMISSION_GRANTED" in press
+    denied = press.split("if (!granted)", 1)[1]
+    assert denied.index("microphonePermission.launch(Manifest.permission.RECORD_AUDIO)") < denied.index(
+        "return@press"
+    ) < denied.index("repo.pttPress()")
+    assert "Microphone permission required for push-to-talk" in screen
+    assert "Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)" in screen
+    assert "verticalScroll(rememberScrollState())" in screen
+    assert "enableEdgeToEdge()" in _kt("ui/MainActivity.kt")
+    manifest = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
+    assert manifest.find("application/activity").get(ANS + "windowSoftInputMode") == "adjustResize"
 
 
 def test_g43_gradle_and_layout():
@@ -106,6 +134,10 @@ def test_endpoint_lan_helper_semantics():
 def test_option_a_voice_transport():
     schemas = _kt("transport/ApiSchemas.kt")
     voice = _kt("transport/VoiceStreamClient.kt")
+    endpoints = _kt("transport/EndpointConfig.kt")
+    assert "DEFAULT_STT_PORT = 9000" in endpoints
+    assert "DEFAULT_TTS_PORT = 9002" in endpoints
+    assert 'TTS_SPEECH = "/v1/audio/speech"' in schemas
     assert 'STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"' in schemas
     assert 'OPTION_A = "nemotron_3_5_q8:1120"' in schemas
     assert '"/inference"' not in schemas + voice and "STT_INFERENCE" not in voice

@@ -6,6 +6,8 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">192.168.2.121</domain>
+        <domain includeSubdomains="false">192.168.2.123</domain>
         <domain includeSubdomains="true">beelzebub.local</domain>
         <domain includeSubdomains="true">beelzebub.ts.net</domain>
     </domain-config>

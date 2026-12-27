@@ -2,6 +2,7 @@ package org.epyc.ufh.ui
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import org.epyc.ufh.repo.ChatRepository
 import org.epyc.ufh.repo.DeviceTokenStore
@@ -14,6 +15,7 @@ class MainActivity : ComponentActivity() {
     private var cfg = EndpointConfig()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val tokens = DeviceTokenStore(this)
         val c = { cfg }; val t = { tokens.get() }
         val repo = ChatRepository(SseChatClient(c, t), VoiceStreamClient(c, t), AttachmentUploader(c, t),
