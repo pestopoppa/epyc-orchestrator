@@ -12,6 +12,8 @@ object Paths {
     const val VOICE_TURN = "/v1/voice/turn"
     const val UFH_FEEDBACK = "/v1/ufh/feedback"
     const val UFH_CANCEL = "/v1/ufh/cancel"
+    const val UFH_APK_LATEST = "/v1/ufh/apk/latest"
+    const val UFH_APK_DOWNLOAD = "/v1/ufh/apk/download"
     const val STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"
     const val TTS_SPEECH = "/v1/audio/speech"
 }

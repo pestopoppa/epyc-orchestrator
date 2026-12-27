@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.epyc.ufh.BuildConfig
 import org.epyc.ufh.repo.ChatRepository
 import org.epyc.ufh.transport.*
 
@@ -41,6 +42,24 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     var testing by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    var availableUpgrade by remember(cfg.host) { mutableStateOf<ApkRelease?>(null) }
+    var upgradeStatus by remember(cfg.host) { mutableStateOf<String?>(null) }
+    var upgradeError by remember(cfg.host) { mutableStateOf<String?>(null) }
+    var upgrading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(cfg.host) {
+        try {
+            val latest = AppUpdater.checkLatest(cfg)
+            if (!upgrading) {
+                availableUpgrade = latest.takeIf { it.versionCode > AppUpdater.currentVersionCode(context) }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // A manual check reports errors when the user requests an upgrade.
+        }
+    }
+
     var microphoneStatus by remember { mutableStateOf<String?>(null) }
     val microphonePermissionRequired = "Microphone permission required for push-to-talk"
     val microphonePermission = rememberLauncherForActivityResult(
@@ -59,13 +78,46 @@ fun ChatScreen(repo: ChatRepository, cfg: EndpointConfig, onCfg: (EndpointConfig
     MaterialTheme { Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AssistChip(onClick = {}, label = { Text("role: ${st.role}") })
-            Text("host: ${cfg.host}", Modifier.weight(1f))
-            TextButton(onClick = {
+            Spacer(Modifier.weight(1f))
+            TextButton(enabled = !upgrading, onClick = {
                 host = cfg.host
                 connectionStatus = null
                 showSettings = true
             }) { Text("Settings") }
+            TextButton(enabled = !upgrading, onClick = {
+                upgrading = true
+                upgradeError = null
+                upgradeStatus = "Checking for updates..."
+                scope.launch {
+                    try {
+                        val latest = AppUpdater.checkLatest(cfg)
+                        if (latest.versionCode <= AppUpdater.currentVersionCode(context)) {
+                            availableUpgrade = null
+                            upgradeStatus = "Up to date (v${BuildConfig.VERSION_NAME})"
+                        } else {
+                            availableUpgrade = latest
+                            val apk = AppUpdater.downloadAndVerify(context, cfg, latest) { status ->
+                                withContext(Dispatchers.Main) { upgradeStatus = status }
+                            }
+                            upgradeStatus = "Launching installer..."
+                            if (!AppUpdater.launchInstall(context, apk)) {
+                                upgradeStatus = "Allow 'Install unknown apps' for UFH Intranet, then tap Upgrade again"
+                            }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        upgradeStatus = null
+                        upgradeError = "Upgrade failed: ${error.message ?: error.javaClass.simpleName}"
+                    } finally {
+                        upgrading = false
+                    }
+                }
+            }) { Text(availableUpgrade?.let { "Upgrade v${it.versionName}" } ?: "Upgrade") }
         }
+        Text("host: ${cfg.host}")
+        upgradeStatus?.let { Text(it) }
+        upgradeError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row { Effort.ALL.forEach { e -> FilterChip(selected = effort == e, onClick = { effort = e }, label = { Text(e) }) } }
         Text("Terseness ${"%.1f".format(terse)}")
         Slider(value = terse, onValueChange = { terse = it }, valueRange = 0f..2f)

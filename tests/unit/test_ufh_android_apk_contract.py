@@ -41,7 +41,11 @@ def test_g41_schemas_align_with_server():
 def test_g42_manifest_and_nsc():
     m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
     perms = {p.get(ANS + "name") for p in m.findall("uses-permission")}
-    assert perms == {"android.permission.INTERNET", "android.permission.RECORD_AUDIO"}
+    assert perms == {
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.REQUEST_INSTALL_PACKAGES",
+    }
     app = m.find("application")
     assert app.get(ANS + "allowBackup") == "false"
     assert app.get(ANS + "usesCleartextTraffic") == "false"
@@ -93,8 +97,8 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
-    assert re.search(r"^\s*versionCode = 2$", deps, re.M)
-    assert re.search(r'^\s*versionName = "0\.1\.1"$', deps, re.M)
+    assert re.search(r"^\s*versionCode = 3$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.1\.2"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
     assert not re.search(r':\+"|latest\.release', deps)
     for d in ("ui", "repo", "transport", "audio"):
@@ -203,3 +207,47 @@ def test_host_settings_persist_and_test_connection():
     assert "withContext(Dispatchers.IO) { repo.testConnection(endpoint) }" in screen
     repo = _kt("repo/ChatRepository.kt")
     assert '"/v1/ufh/drawer/status"' in repo and '"Connected (200)"' in repo
+
+
+def test_lan_apk_upgrade_contract():
+    main = PROJ / "app/src/main"
+    manifest = ET.parse(main / "AndroidManifest.xml").getroot()
+    provider = manifest.find("application/provider")
+    assert provider is not None
+    assert provider.attrib == {
+        ANS + "name": "androidx.core.content.FileProvider",
+        ANS + "authorities": "${applicationId}.fileprovider",
+        ANS + "exported": "false",
+        ANS + "grantUriPermissions": "true",
+    }
+    assert provider.find("meta-data").attrib == {
+        ANS + "name": "android.support.FILE_PROVIDER_PATHS",
+        ANS + "resource": "@xml/file_paths",
+    }
+    paths = ET.parse(main / "res/xml/file_paths.xml").getroot()
+    assert paths.tag == "paths"
+    assert [(entry.tag, entry.attrib) for entry in paths] == [
+        ("cache-path", {"name": "apk", "path": "updates/"}),
+    ]
+
+    schemas = _kt("transport/ApiSchemas.kt")
+    assert 'UFH_APK_LATEST = "/v1/ufh/apk/latest"' in schemas
+    assert 'UFH_APK_DOWNLOAD = "/v1/ufh/apk/download"' in schemas
+    updater = _kt("transport/AppUpdater.kt")
+    assert "cfg.apiBase + Paths.UFH_APK_LATEST" in updater
+    assert "release.downloadPath != Paths.UFH_APK_DOWNLOAD" in updater
+    assert "followRedirects(false)" in updater
+    assert 'MessageDigest.getInstance("SHA-256")' in updater
+    assert "digest.update(buffer, 0, count)" in updater
+    mismatch = 'if (actualSha256 != release.sha256.lowercase()) throw IOException'
+    assert updater.index(mismatch) < updater.index("partial.renameTo(apk)")
+    assert "finally {" in updater and "partial.delete()" in updater
+    assert "FileProvider.getUriForFile" in updater and "FLAG_GRANT_READ_URI_PERMISSION" in updater
+    assert "canRequestPackageInstalls()" in updater and "ACTION_MANAGE_UNKNOWN_APP_SOURCES" in updater
+
+    screen = _kt("ui/ChatScreen.kt")
+    assert "LaunchedEffect(cfg.host)" in screen
+    upgrade_button = screen.split('Text("Settings")', 1)[1].split('Text("host:', 1)[0]
+    assert '?: "Upgrade"' in upgrade_button and '"Upgrade v' in upgrade_button
+    assert upgrade_button.index("AppUpdater.checkLatest") < upgrade_button.index("AppUpdater.downloadAndVerify")
+    assert upgrade_button.index("AppUpdater.downloadAndVerify") < upgrade_button.index("AppUpdater.launchInstall")
