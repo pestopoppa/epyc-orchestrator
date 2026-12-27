@@ -1165,6 +1165,57 @@ def count_escalation_approvals(
             conn.close()
 
 
+DISAGREEMENT_CAUSES: frozenset[str] = frozenset(
+    {"missing_context", "policy_ambiguity", "model_error", "infra_failure"}
+)
+RETRAINING_ELIGIBLE_DISAGREEMENT_CAUSE = "model_error"
+
+
+def validate_disagreement_cause(value: str | None) -> str | None:
+    """Strictly validate a disagreement cause. ``None`` passes through.
+
+    Matching is exact and case-sensitive: no stripping or case folding, so
+    ``" model_error"``, ``"MODEL_ERROR"`` and ``""`` all raise.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in DISAGREEMENT_CAUSES:
+        raise EscalationApprovalValidationError(
+            f"invalid disagreement_cause {value!r}; must be one of "
+            f"{sorted(DISAGREEMENT_CAUSES)}"
+        )
+    return value
+
+
+def _history_cause(record: Any) -> str | None:
+    """Latest ``disagreement_cause`` recorded in a record's outcome_history."""
+    if isinstance(record, EscalationApprovalRecord):
+        history: Any = record.outcome_history
+    elif isinstance(record, dict):
+        history = record.get("outcome_history")
+        if isinstance(history, str):
+            history = _decode_json_field(history, [])
+    else:
+        return None
+    if not isinstance(history, (list, tuple)):
+        return None
+    for entry in reversed(history):
+        if isinstance(entry, dict) and "disagreement_cause" in entry:
+            cause = entry["disagreement_cause"]
+            return cause if isinstance(cause, str) else None
+    return None
+
+
+def is_retraining_eligible_disagreement(record: Any) -> bool:
+    """Fail-closed: True only if the recorded cause is exactly ``model_error``."""
+    return _history_cause(record) == RETRAINING_ELIGIBLE_DISAGREEMENT_CAUSE
+
+
+def filter_model_error_retraining_candidates(records: Any) -> list[Any]:
+    """Keep only ``model_error`` rows as label-correction candidates."""
+    return [r for r in (records or ()) if is_retraining_eligible_disagreement(r)]
+
+
 def update_downstream_outcome(
     target: EscalationTraceStore | sqlite3.Connection | Path | str | None,
     request_id: str,
@@ -1176,6 +1227,7 @@ def update_downstream_outcome(
     escalation_id: str | None = None,
     governance_level: str | None = None,
     updated_ts_utc: str | None = None,
+    disagreement_cause: str | None = None,
 ) -> EscalationApprovalRecord:
     """Backfill ``downstream_outcome`` on an existing approval record while preserving all audit fields.
 
@@ -1200,6 +1252,7 @@ def update_downstream_outcome(
         raise EscalationApprovalValidationError(
             f"invalid governance_level: {governance_level!r}"
         )
+    norm_cause = validate_disagreement_cause(disagreement_cause)
     norm_actor = _optional_non_empty_str(actor, "actor")
     norm_note = _optional_non_empty_str(note, "note")
     ts = _optional_non_empty_str(updated_ts_utc, "updated_ts_utc") or _now_iso()
@@ -1245,6 +1298,8 @@ def update_downstream_outcome(
                 entry["actor"] = norm_actor
             if norm_note is not None:
                 entry["note"] = norm_note
+            if norm_cause is not None:
+                entry["disagreement_cause"] = norm_cause
             new_history = [*existing_history, entry]
 
             if governance_level is not None:
@@ -1491,6 +1546,7 @@ class EscalationTraceStore:
         escalation_id: str | None = None,
         governance_level: str | None = None,
         updated_ts_utc: str | None = None,
+        disagreement_cause: str | None = None,
     ) -> EscalationApprovalRecord:
         return update_downstream_outcome(
             self._conn,
@@ -1502,6 +1558,7 @@ class EscalationTraceStore:
             escalation_id=escalation_id,
             governance_level=governance_level,
             updated_ts_utc=updated_ts_utc,
+            disagreement_cause=disagreement_cause,
         )
 
 
@@ -1702,6 +1759,11 @@ def build_hg3_escalation_record(
 
 
 __all__ = [
+    "DISAGREEMENT_CAUSES",
+    "RETRAINING_ELIGIBLE_DISAGREEMENT_CAUSE",
+    "filter_model_error_retraining_candidates",
+    "is_retraining_eligible_disagreement",
+    "validate_disagreement_cause",
     "ESCALATION_APPROVAL_SCHEMA_ID",
     "ESCALATION_APPROVAL_SCHEMA_VERSION",
     "IMMUTABLE_AUDIT_FIELDS",
