@@ -12,8 +12,11 @@ import asyncio
 import logging
 import threading
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from src.api.services.routing_models import build_routing_model_bundle, project_root
 from src.autopilot_core.measurement_guards import (
@@ -344,6 +347,28 @@ def _eval_freeze_episodic(task_id: str) -> bool:
     return True
 
 
+_deferred_scoring: ContextVar[tuple[str, list[Callable[[], None]]] | None] = ContextVar(
+    "deferred_scoring", default=None
+)
+
+
+@contextmanager
+def defer_completed_task_scoring(task_id: str):
+    """Submit scoring once after a multi-step task has resolved its outcome."""
+    submissions: list[Callable[[], None]] = []
+    token = _deferred_scoring.set((task_id, submissions))
+    try:
+        yield
+    finally:
+        _deferred_scoring.reset(token)
+        if submissions:
+            submissions[-1]()
+
+
+def _submit_completed_task(state: "AppState", task_id: str) -> None:
+    _get_score_pool().submit(_do_score, state, task_id)
+
+
 def score_completed_task(
     state: "AppState",
     task_id: str,
@@ -378,7 +403,11 @@ def score_completed_task(
 
     if _eval_freeze_episodic(task_id) or quiescence.suppress_scoring(task_id):
         return
-    _get_score_pool().submit(_do_score, state, task_id)
+    deferred = _deferred_scoring.get()
+    if deferred is not None and deferred[0] == task_id:
+        deferred[1].append(partial(_submit_completed_task, state, task_id))
+        return
+    _submit_completed_task(state, task_id)
 
 
 def should_skip_background_scoring(

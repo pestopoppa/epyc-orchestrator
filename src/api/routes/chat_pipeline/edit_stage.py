@@ -7,8 +7,11 @@ other ``chat_pipeline/*_stage.py`` modules.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import json
+import logging
 import os
+import sqlite3
 import time
 from typing import Any, Callable
 
@@ -18,6 +21,9 @@ from src.api.models import ChatRequest, ChatResponse
 from src.api.routes.chat_pipeline.direct_stage import _execute_direct
 from src.features import features
 from src.repl_environment import task_root as task_root_mod
+
+
+logger = logging.getLogger(__name__)
 
 
 EDIT_OPERATIONS_SCHEMA = {
@@ -139,7 +145,9 @@ async def _execute_edit(
         _captured["resp"] = resp
         return _edit_blocks(resp.answer or "") if typed else resp.answer or ""
 
-    review_enabled = bool(features().review_before_commit_consult)
+    flags = features()
+    review_enabled = bool(flags.review_before_commit_consult)
+    measure_review = review_enabled and flags.consult_integration_metrics
     review_before_commit = None
     review_before_commit_gate = None
     if review_enabled:
@@ -154,6 +162,8 @@ async def _execute_edit(
                 skill="review_before_commit",
                 context=review_context,
                 primitives=primitives,
+                task_id=routing.task_id,
+                session_id=request.session_id,
             )
 
         review_before_commit = _review_before_commit
@@ -184,17 +194,56 @@ async def _execute_edit(
         meta = primitives.get_last_inference_meta() or {}
         return str(meta.get("completion_reason") or "")
 
-    edit_res, _raw = await asyncio.to_thread(
-        run_edit_transaction,
-        _edit_llm_call,
-        request.prompt,
-        get_task_root(),
-        None,
-        review_before_commit=review_before_commit,
-        enable_review_before_commit=review_enabled,
-        review_before_commit_gate=review_before_commit_gate,
-        get_finish_reason=_edit_finish_reason,
-    )
+    def _run_edit():
+        from src.api.services.memrl import defer_completed_task_scoring
+        from src.orchestration.consultation import resolve_consult_outcome
+
+        scoring = (
+            defer_completed_task_scoring(routing.task_id)
+            if measure_review and flags.consult_reward_head
+            else nullcontext()
+        )
+        with scoring:
+            result, _ = run_edit_transaction(
+                _edit_llm_call,
+                request.prompt,
+                get_task_root(),
+                None,
+                review_before_commit=review_before_commit,
+                enable_review_before_commit=review_enabled,
+                review_before_commit_gate=review_before_commit_gate,
+                get_finish_reason=_edit_finish_reason,
+            )
+            if measure_review:
+                scorer = getattr(state, "q_scorer", None)
+                for event in result.consult_events:
+                    if not event.get("success") or event.get("skipped"):
+                        continue
+                    try:
+                        resolve_consult_outcome(
+                            event,
+                            # The applied and checked edit is the observable adoption signal.
+                            advice_adopted_correctly=bool(
+                                result.ok
+                                and not result.rejected
+                                and (result.written or result.deleted)
+                            ),
+                            metadata={
+                                "edit_applied": result.ok,
+                                "rerun_requested": event["rerun_requested"],
+                                "parse_outcome": result.parse_outcome,
+                            },
+                            target=getattr(scorer, "consult_trace_path", None),
+                        )
+                    except (OSError, sqlite3.Error):
+                        logger.warning(
+                            "Could not persist consult outcome for %s",
+                            routing.task_id,
+                            exc_info=True,
+                        )
+            return result
+
+    edit_res = await asyncio.to_thread(_run_edit)
     answer = (
         edit_res.summary + ("\n" + edit_res.change_summary if edit_res.change_summary else "")
         if edit_res.ok
