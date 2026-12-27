@@ -112,8 +112,8 @@ def test_g43_gradle_and_layout():
         assert (PROJ / f).is_file()
     assert "org.gradle.caching=false" in (PROJ / "gradle.properties").read_text()
     deps = (PROJ / "app/build.gradle.kts").read_text()
-    assert re.search(r"^\s*versionCode = 5$", deps, re.M)
-    assert re.search(r'^\s*versionName = "0\.2\.1"$', deps, re.M)
+    assert re.search(r"^\s*versionCode = 6$", deps, re.M)
+    assert re.search(r'^\s*versionName = "0\.2\.2"$', deps, re.M)
     assert "okhttp:4.12.0" in deps and "compose-bom:2024.06.00" in deps
     assert 'implementation("androidx.compose.material:material-icons-extended")' in deps
     assert not re.search(r':\+"|latest\.release', deps)
@@ -283,6 +283,9 @@ def test_multi_session_markdown_chat_composer():
         'picker.launch(arrayOf("image/*", "application/pdf"))',
     ):
         assert marker in screen
+    theme = _kt("ui/Theme.kt")
+    assert "import androidx.compose.material3.darkColorScheme" in theme
+    assert "MaterialTheme(" in theme
     history = _kt("repo/ChatHistory.kt")
     assert 'putString("chat_history"' in history and 'getString("chat_history"' in history
     markdown = _kt("ui/MarkdownText.kt")
@@ -296,7 +299,7 @@ def test_multi_session_markdown_chat_composer():
 def test_hands_free_voice_loop_and_barge_in():
     overlay = _kt("ui/VoiceModeOverlay.kt")
     for marker in (
-        "Canvas(", "animateFloatAsState", "vad.record(trigger)", "VoicePhase.Listening",
+        "Canvas(", "animateFloatAsState", "vad.record(", "VoicePhase.Listening",
         "VoicePhase.Thinking", "VoicePhase.Speaking", "repo.transcribe(wav, voiceTurn.language)",
         "val reply = repo.send(", 'if (voiceTurn.routingEffort == "ultra_fast") "ultra_fast" else "fast"',
         "terseness = maxOf(voiceTurn.terseness, 1.0)", "delay(250)",
@@ -344,3 +347,63 @@ def test_conversational_voice_pipelines_sentences():
         "voice.speak(sentence, language)", "playback.write(buffer, count)", "launch { onStarted() }",
     ):
         assert marker in repo
+
+
+def test_dual_track_voice_wire_and_handoff():
+    schemas = _kt("transport/ApiSchemas.kt")
+    for path in ("converse", "events", "jobs"):
+        assert f'UFH_VOICE_{path.upper()} = "/v1/ufh/voice/{path}"' in schemas
+    for event in ("preamble", "escalation_started", "background_ready", "background_failed", "background_cancelled"):
+        assert f'{event.upper()} = "{event}"' in schemas
+
+    client = _kt("transport/SseChatClient.kt")
+    converse = client.split("suspend fun converseStream", 1)[1].split("suspend fun observeVoiceEvents", 1)[0]
+    assert "Paths.UFH_VOICE_CONVERSE" in converse
+    assert "response.code == 404" in converse and "if (fallback) stream(turn)" in converse
+    assert "turn.copy(verbosity = null, imageBase64 = null).toJson()" in converse
+    assert "SseEvents.ESCALATION_STARTED" in converse
+    assert converse.index("onEvent(VoiceConverseEvent(stream") < converse.index("!isHandoff &&")
+    observer = client.split("suspend fun observeVoiceEvents", 1)[1].split("suspend fun cancelVoiceJob", 1)[0]
+    for marker in (
+        "Paths.UFH_VOICE_EVENTS", "addPathSegment(sessionId)", '.header("Accept", "text/event-stream")',
+        "context.ensureActive()", "consume { response", "delay(backoffMs)", "coerceAtMost(8000L)",
+    ):
+        assert marker in observer
+    cancel = client.split("suspend fun cancelVoiceJob", 1)[1]
+    assert 'addPathSegment(jobId).addPathSegment("cancel")' in cancel
+    assert "Paths.UFH_VOICE_JOBS" in cancel and ".post(" in cancel
+    for field in ("job_id", "session_id", "spoken_summary", "full_answer", "error"):
+        assert f'optString("{field}")' in client
+
+    repo = _kt("repo/ChatRepository.kt")
+    preamble = repo.split("SseEvents.PREAMBLE ->", 1)[1].split("SseEvents.TURN_START", 1)[0]
+    assert preamble.index("appendAnswer(event.content)") < preamble.index("flushSentence()")
+    handoff = repo.split("SseEvents.ESCALATION_STARTED", 1)[1].split("handleEvent(event.stream)", 1)[0]
+    assert "handedOff = true" in handoff
+    assert "foregroundCancel.compareAndSet(cancel, null)" in handoff
+    assert "registerBackgroundJob(sid, BackgroundJob(" in handoff
+    assert "!handedOff" in repo and "client.cancelVoiceJob(jobId)" in repo
+
+
+def test_background_updates_queue_and_play():
+    repo = _kt("repo/ChatRepository.kt")
+    ready = repo.split("SseEvents.BACKGROUND_READY ->", 1)[1].split("SseEvents.BACKGROUND_FAILED ->", 1)[0]
+    assert "messages = finished.messages + ChatMessage(" in ready
+    assert "text = update.fullAnswer" in ready and "role = update.role" in ready
+    assert "readyBackgroundQueue = finished.readyBackgroundQueue + update" in ready
+    assert "activeBackgroundJobs = activeBackgroundJobs.filterNot" in repo
+    assert "if (session.hasFinished(event.jobId))" in repo
+
+    overlay = _kt("ui/VoiceModeOverlay.kt")
+    for marker in (
+        "repo.observeVoiceEvents(activeSessionId, currentTurn.language)", "voiceSessionId = activeSessionId",
+        "session.activeBackgroundJobs", "session.readyBackgroundQueue", "repo.cancelVoiceJob(activeSessionId, job.jobId)",
+        "observerJob?.cancel()", "stopVoice()", "requestedUpdate.value = update.jobId",
+        "$label thinking…", "$label ready — tap to hear", "Update from the specialist:", "Update from the architect:",
+        "Aggiornamento dallo specialista:", "Aggiornamento dall'architetto:",
+        "updateCaption = update.role to summary", "repo.speak(ChatMessage(text = summary",
+        "requestedUpdate.value != null || (!heardSpeech && readyUpdates().isNotEmpty())",
+    ):
+        assert marker in overlay
+    vad = _kt("audio/VadRecorder.kt")
+    assert vad.index("heardSpeech = true") < vad.index("if (yieldToUpdate(heardSpeech ||")

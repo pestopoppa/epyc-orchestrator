@@ -10,6 +10,9 @@ object Paths {
     const val CHAT_STREAM = "/chat/stream"
     const val DOCUMENT_UPLOAD = "/v1/documents/process/upload"
     const val VOICE_TURN = "/v1/voice/turn"
+    const val UFH_VOICE_CONVERSE = "/v1/ufh/voice/converse"
+    const val UFH_VOICE_EVENTS = "/v1/ufh/voice/events"
+    const val UFH_VOICE_JOBS = "/v1/ufh/voice/jobs"
     const val UFH_FEEDBACK = "/v1/ufh/feedback"
     const val UFH_CANCEL = "/v1/ufh/cancel"
     const val UFH_APK_LATEST = "/v1/ufh/apk/latest"
@@ -22,13 +25,33 @@ object SttModels {
     const val OPTION_A = "nemotron_3_5_q8:1120"
 }
 
-/** SSE event types from /chat/stream (type field) and /v1/voice/turn (event: name). */
+/** SSE event types from chat and UFH voice streams (type field) and /v1/voice/turn (event: name). */
 object SseEvents {
     const val TURN_START = "turn_start"; const val TOKEN = "token"; const val TURN_END = "turn_end"
+    const val PREAMBLE = "preamble"
+    const val ESCALATION_STARTED = "escalation_started"
+    const val BACKGROUND_READY = "background_ready"
+    const val BACKGROUND_FAILED = "background_failed"
+    const val BACKGROUND_CANCELLED = "background_cancelled"
     const val FINAL = "final"
     const val ERROR = "error"; const val DONE = "done"
     const val VOICE_ANSWER_DELTA = "answer.delta"; const val VOICE_DONE = "done"
 }
+
+data class VoiceConverseEvent(
+    val stream: StreamEvent,
+    val jobId: String? = null,
+    val targetRole: String? = null,
+)
+
+data class BackgroundVoiceEvent(
+    val type: String,
+    val jobId: String,
+    val role: String,
+    val spokenSummary: String = "",
+    val fullAnswer: String = "",
+    val error: String = "",
+)
 
 /** Multipart field names. Images ride /chat as image_base64; files use documents upload. */
 object MultipartFields {

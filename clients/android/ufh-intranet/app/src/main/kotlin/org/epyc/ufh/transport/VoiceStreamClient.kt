@@ -18,10 +18,6 @@ class VoiceStreamClient(
     private val token: () -> String? = { null },
     private val http: OkHttpClient = OkHttpClient.Builder().followRedirects(false).build(),
 ) {
-    @Volatile var cancelToken: String = java.util.UUID.randomUUID().toString()
-        private set
-    @Volatile var sessionId: String? = null
-
     suspend fun transcribe(
         wav: ByteArray,
         language: String = Lang.EN,
@@ -81,14 +77,18 @@ class VoiceStreamClient(
     }
 
     /** Stop local sound and calls synchronously. Server notification runs independently. */
-    fun bargeIn(stopPlayback: () -> Unit, cancelRequests: () -> Unit) {
+    fun bargeIn(
+        stopPlayback: () -> Unit,
+        cancelRequests: () -> Unit,
+        cancelTurn: () -> CancelPayload?,
+    ) {
         stopPlayback()
-        val tok = cancelToken
-        cancelToken = java.util.UUID.randomUUID().toString()
+        val payload = cancelTurn()
         cancelRequests()
+        if (payload == null) return
         val request = Request.Builder().url(cfg().apiBase + Paths.UFH_CANCEL)
             .apply { token()?.let { header("Authorization", "Bearer $it") } }
-            .post(CancelPayload(tok, sessionId).toJson().toRequestBody("application/json".toMediaType()))
+            .post(payload.toJson().toRequestBody("application/json".toMediaType()))
             .build()
         http.newCall(request).enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: IOException) = Unit

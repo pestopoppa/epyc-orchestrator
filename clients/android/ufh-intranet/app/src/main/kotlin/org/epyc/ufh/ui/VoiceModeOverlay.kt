@@ -2,6 +2,7 @@ package org.epyc.ufh.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
@@ -28,8 +30,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.epyc.ufh.audio.VadRecorder
+import org.epyc.ufh.repo.ChatMessage
 import org.epyc.ufh.repo.ChatRepository
+import org.epyc.ufh.repo.ReadyBackgroundUpdate
 import org.epyc.ufh.transport.ChatTurn
+import org.epyc.ufh.transport.Lang
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -42,58 +47,111 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
     var phase by remember { mutableStateOf(VoicePhase.Listening) }
     var stageJob by remember { mutableStateOf<Job?>(null) }
     var loopJob by remember { mutableStateOf<Job?>(null) }
+    var observerJob by remember { mutableStateOf<Job?>(null) }
+    var cancellingJobs by remember { mutableStateOf(emptySet<String>()) }
+    val scope = rememberCoroutineScope()
     var manualSend by remember { mutableStateOf<Channel<Unit>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val currentTurn by rememberUpdatedState(turn)
     val rms = remember { MutableStateFlow(0f) }
     val partial = remember { MutableStateFlow("") }
+    val requestedUpdate = remember { MutableStateFlow<String?>(null) }
+    var updateCaption by remember { mutableStateOf<Pair<String, String>?>(null) }
     val amplitude by rms.collectAsState()
     val partialText by partial.collectAsState()
     val state by repo.state.collectAsState()
-    val messages = state.active.messages
+    val session = state.active
+    val activeSessionId = session.id
+    val messages = session.messages
     val captions = rememberLazyListState()
-    val captionCount = messages.size + if (partialText.isBlank()) 0 else 1
+    val captionCount = messages.size + listOfNotNull(partialText.takeIf { it.isNotBlank() }, updateCaption).size
 
-    LaunchedEffect(captionCount, messages.lastOrNull()?.text, partialText) {
+    LaunchedEffect(captionCount, messages.lastOrNull()?.text, partialText, updateCaption) {
         if (captionCount > 0) captions.scrollToItem(0)
     }
 
     fun interrupt() {
         stageJob?.let(repo::interrupt)
-        phase = VoicePhase.Listening
     }
-    fun end() {
-        stageJob?.let(repo::interrupt)
+
+    fun stopVoice() {
+        observerJob?.cancel()
+        interrupt()
+        stageJob = null
         loopJob?.cancel()
+    }
+
+    fun end() {
+        stopVoice()
         onEnd()
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            stageJob?.takeIf { it.isActive }?.let(repo::interrupt)
-            loopJob?.cancel()
-        }
+    DisposableEffect(repo, activeSessionId) {
+        onDispose { stopVoice() }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(repo, activeSessionId) {
+        observerJob = coroutineContext[Job]
+        repo.observeVoiceEvents(activeSessionId, currentTurn.language)
+    }
+
+    fun readyUpdates() = repo.state.value.sessions.firstOrNull { it.id == activeSessionId }
+        ?.readyBackgroundQueue.orEmpty()
+
+    LaunchedEffect(repo, activeSessionId) {
         loopJob = coroutineContext[Job]
         val vad = VadRecorder()
         while (isActive) {
-            phase = VoicePhase.Listening
             rms.value = 0f
+            val ready = readyUpdates()
+            val requested = requestedUpdate.value
+            requestedUpdate.value = null
+            val update = ready.firstOrNull { it.jobId == requested } ?: ready.firstOrNull()
+            if (update != null) {
+                val summary = update.spokenText(currentTurn.language)
+                repo.dismissBackgroundUpdate(activeSessionId, update.jobId)
+                error = null
+                val stage = launch {
+                    try {
+                        phase = VoicePhase.Speaking
+                        updateCaption = update.role to summary
+                        repo.speak(ChatMessage(text = summary, role = update.role, language = currentTurn.language))
+                        delay(250)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        error = failure.message ?: "Background update playback failed"
+                    } finally {
+                        updateCaption = null
+                    }
+                }
+                stageJob = stage
+                stage.join()
+                stageJob = null
+                continue
+            }
+
+            phase = VoicePhase.Listening
             val trigger = Channel<Unit>(Channel.CONFLATED)
             manualSend = trigger
             val wav = try {
-                vad.record(trigger) { rms.value = it }
+                vad.record(
+                    trigger,
+                    yieldToUpdate = { heardSpeech ->
+                        requestedUpdate.value != null || (!heardSpeech && readyUpdates().isNotEmpty())
+                    },
+                ) { rms.value = it }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 error = "Microphone unavailable: ${failure.message}"
-                return@LaunchedEffect
+                delay(500)
+                null
             } finally {
                 manualSend = null
                 trigger.close()
             } ?: continue
+            if (requestedUpdate.value != null) continue
 
             error = null
             phase = VoicePhase.Thinking
@@ -121,6 +179,7 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                                     terseness = maxOf(voiceTurn.terseness, 1.0),
                                 ),
                                 sentences = sentences,
+                                voiceSessionId = activeSessionId,
                             )
                             sentences.close()
                             ttsJob.join()
@@ -157,6 +216,32 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
             val action = if (phase == VoicePhase.Listening) "Tap orb to send now" else "Interrupt"
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (session.activeBackgroundJobs.isNotEmpty() || session.readyBackgroundQueue.isNotEmpty()) {
+                        LazyColumn(
+                            Modifier.heightIn(max = 144.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(session.readyBackgroundQueue, key = { "ready:${it.jobId}" }) { update ->
+                                BackgroundVoicePill(update.role, ready = true) {
+                                    requestedUpdate.value = update.jobId
+                                    interrupt()
+                                }
+                            }
+                            items(session.activeBackgroundJobs, key = { "active:${it.jobId}" }) { job ->
+                                BackgroundVoicePill(job.role, ready = false, enabled = job.jobId !in cancellingJobs) {
+                                    cancellingJobs = cancellingJobs + job.jobId
+                                    scope.launch {
+                                        try {
+                                            repo.cancelVoiceJob(activeSessionId, job.jobId)
+                                        } finally {
+                                            cancellingJobs = cancellingJobs - job.jobId
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     VoiceOrb(phase, amplitude, action) {
                         if (phase == VoicePhase.Listening) manualSend?.trySend(Unit) else interrupt()
                     }
@@ -165,7 +250,7 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                         enabled = phase != VoicePhase.Listening || manualSend != null,
                         onClick = { if (phase == VoicePhase.Listening) manualSend?.trySend(Unit) else interrupt() },
                     ) { Text(action) }
-                    (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    (error ?: session.backgroundError ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             }
             LazyColumn(
@@ -175,16 +260,70 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                updateCaption?.let { (role, summary) ->
+                    item(key = "background-caption") {
+                        Text(role, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelMedium)
+                        Text(summary)
+                    }
+                }
                 if (partialText.isNotBlank()) item(key = "partial") {
                     Text("You", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelMedium)
                     Text(partialText)
                 }
                 items(messages.asReversed(), key = { it.id }) { message ->
                     if (message.text.isNotBlank()) {
-                        Text(if (message.user) "You" else "Beelzebub",
-                            color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelMedium)
+                        if (message.role == "coder_escalation" || message.role == "architect_general") {
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = CircleShape) {
+                                Text(
+                                    message.role, Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        } else {
+                            Text(
+                                if (message.user) "You" else "Beelzebub",
+                                color = MaterialTheme.colorScheme.secondary,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
                         MarkdownText(message.text)
                     }
+                }
+            }
+        }
+    }
+}
+
+private fun ReadyBackgroundUpdate.spokenText(language: String): String {
+    val architect = role == "architect_general"
+    val prefix = when {
+        language == Lang.IT && architect -> "Aggiornamento dall'architetto: "
+        language == Lang.IT -> "Aggiornamento dallo specialista: "
+        architect -> "Update from the architect: "
+        else -> "Update from the specialist: "
+    }
+    return prefix + spokenSummary
+}
+
+@Composable
+private fun BackgroundVoicePill(role: String, ready: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    val label = if (role == "architect_general") "Architect" else "Specialist"
+    val pulse by rememberInfiniteTransition(label = "Background job").animateFloat(
+        0.30f, 0.72f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "Pill pulse",
+    )
+    val color = if (ready) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+    val shape = CircleShape
+    val border = BorderStroke(1.dp, color.copy(alpha = pulse))
+    if (ready) {
+        Surface(onClick = onClick, shape = shape, color = color.copy(alpha = pulse * 0.38f), border = border) {
+            Text("$label ready — tap to hear", Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
+        }
+    } else {
+        Surface(shape = shape, color = color.copy(alpha = pulse * 0.24f), border = border) {
+            Row(Modifier.padding(start = 16.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("$label thinking…", style = MaterialTheme.typography.labelLarge)
+                IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp)) {
+                    Icon(Icons.Default.Close, "Cancel $label", Modifier.size(16.dp))
                 }
             }
         }

@@ -20,6 +20,7 @@ class VadRecorder {
     @SuppressLint("MissingPermission")
     suspend fun record(
         sendNow: ReceiveChannel<Unit>,
+        yieldToUpdate: (heardSpeech: Boolean) -> Boolean,
         onRms: (Float) -> Unit,
     ): ByteArray? = withContext(Dispatchers.IO) {
         val minBuffer = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -48,6 +49,7 @@ class VadRecorder {
                 val count = record.read(samples, 0, samples.size, AudioRecord.READ_NON_BLOCKING)
                 if (count < 0) throw IOException("Microphone read failed ($count)")
                 if (count == 0) {
+                    if (yieldToUpdate(true)) return@withContext null
                     delay(10)
                     continue
                 }
@@ -62,7 +64,8 @@ class VadRecorder {
                 val rms = (sqrt(sumSquares / count) / 32768).toFloat()
                 onRms(rms)
                 val aboveThreshold = rms > maxOf(MIN_SPEECH_RMS, noiseFloor * 2.5f)
-                if (!heardSpeech && total < samplesFor(CALIBRATION_MS)) {
+                val calibrating = total < samplesFor(CALIBRATION_MS)
+                if (calibrating) {
                     noiseFloor = (noiseFloor * total + rms * count) / (total + count)
                 } else if (!heardSpeech && !aboveThreshold) {
                     noiseFloor += (rms - noiseFloor) * 0.02f
@@ -88,6 +91,8 @@ class VadRecorder {
                     preRoll.forEach(captured::write)
                     break
                 }
+                // Arbitrate after onset detection so an automatic update cannot cut off a turn.
+                if (yieldToUpdate(heardSpeech || calibrating)) return@withContext null
                 if (quietSamples >= samplesFor(TRAILING_SILENCE_MS)) break
             }
             captured.takeIf { it.size() > 0 }?.let { PushToTalkRecorder.pcm16ToWav(it.toByteArray()) }

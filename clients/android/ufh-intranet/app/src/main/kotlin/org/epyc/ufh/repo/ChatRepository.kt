@@ -7,13 +7,16 @@ import java.net.ConnectException
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -37,9 +40,22 @@ data class ChatMessage(
     val feedback: String? = null,
 )
 
+data class BackgroundJob(val jobId: String, val role: String)
+
+data class ReadyBackgroundUpdate(
+    val jobId: String,
+    val role: String,
+    val spokenSummary: String,
+    val fullAnswer: String,
+)
+
 data class ChatSession(
     val id: String = UUID.randomUUID().toString(),
     val messages: List<ChatMessage> = emptyList(),
+    val activeBackgroundJobs: List<BackgroundJob> = emptyList(),
+    val readyBackgroundQueue: List<ReadyBackgroundUpdate> = emptyList(),
+    val finishedBackgroundJobIds: Set<String> = emptySet(),
+    val backgroundError: String? = null,
 ) {
     val title: String get() = messages.firstOrNull()?.let {
         it.text.lineSequence().first().trim().take(48).ifBlank { it.attachment.orEmpty() }
@@ -73,6 +89,7 @@ class ChatRepository(
     private val history = ChatHistory(preferences)
     private val _state = MutableStateFlow(history.load())
     val state = _state.asStateFlow()
+    private val foregroundCancel = AtomicReference<CancelPayload?>(null)
     private var player: StreamingAudioPlayer? = null
 
     fun newSession() {
@@ -106,16 +123,20 @@ class ChatRepository(
         turnIn: ChatTurn,
         attachment: ChatAttachment? = null,
         sentences: SendChannel<String>? = null,
+        voiceSessionId: String? = null,
     ): ChatMessage? {
         val previous = _state.value
         if (previous.streamingId != null || (turnIn.prompt.isBlank() && attachment == null)) return null
-        val sid = previous.activeId
+        val sid = voiceSessionId ?: previous.activeId
+        if (previous.sessions.none { it.id == sid }) return null
         val user = ChatMessage(text = turnIn.prompt, user = true, attachment = attachment?.name)
         val reply = ChatMessage(language = turnIn.language)
         _state.update { it.editSession(sid) { session ->
             session.copy(messages = session.messages + user + reply)
         }.copy(streamingId = reply.id, error = null) }
-        voice.sessionId = sid
+        val cancel = CancelPayload(UUID.randomUUID().toString(), sid)
+        foregroundCancel.set(cancel)
+        val context = currentCoroutineContext()
 
         fun editReply(edit: (ChatMessage) -> ChatMessage) {
             _state.update { state ->
@@ -146,40 +167,64 @@ class ChatRepository(
             }
         }
 
+        var voiceOutputStarted = false
+        var handedOff = false
+        fun handleEvent(event: StreamEvent) {
+            context.ensureActive()
+            when (event.type) {
+                SseEvents.TOKEN -> appendAnswer(event.content)
+                SseEvents.FINAL -> if (!hasAnswer) appendAnswer(event.content)
+                SseEvents.PREAMBLE -> {
+                    editReply { it.copy(role = "frontdoor") }
+                    appendAnswer(event.content)
+                    flushSentence()
+                }
+                SseEvents.TURN_START, SseEvents.TURN_END -> editReply {
+                    it.copy(
+                        role = event.role.takeUnless { role -> role == "unknown" } ?: it.role,
+                        latencyMs = event.elapsedMs ?: it.latencyMs,
+                    )
+                }
+                SseEvents.ERROR -> _state.update {
+                    if (it.streamingId == reply.id) it.copy(error = event.content.ifBlank { "Chat failed" }) else it
+                }
+            }
+        }
+
         try {
             val image = attachment?.let { attach(it) }
             val turn = turnIn.copy(
                 prompt = turnIn.prompt.ifBlank {
                     if (image != null) "Describe the attached image." else "Review the uploaded document: ${attachment?.name}"
                 },
-                sessionId = sid, cancelToken = voice.cancelToken, imageBase64 = image,
+                sessionId = sid, cancelToken = cancel.cancelToken, imageBase64 = image,
             )
             var attempt = 0
             while (true) {
                 try {
-                    client.stream(turn) { event ->
-                        when (event.type) {
-                            SseEvents.TOKEN -> appendAnswer(event.content)
-                            SseEvents.FINAL -> if (!hasAnswer) appendAnswer(event.content)
-                            SseEvents.TURN_START, SseEvents.TURN_END -> editReply {
-                                it.copy(
-                                    role = event.role.takeUnless { role -> role == "unknown" } ?: it.role,
-                                    latencyMs = event.elapsedMs ?: it.latencyMs,
-                                )
+                    if (voiceSessionId == null) {
+                        client.stream(turn, ::handleEvent)
+                    } else {
+                        client.converseStream(turn) { event ->
+                            context.ensureActive()
+                            voiceOutputStarted = true
+                            if (event.stream.type == SseEvents.ESCALATION_STARTED && event.jobId != null) {
+                                handedOff = true
+                                foregroundCancel.compareAndSet(cancel, null)
+                                registerBackgroundJob(sid, BackgroundJob(event.jobId, event.stream.role))
                             }
-                            SseEvents.ERROR -> _state.update {
-                                if (it.streamingId == reply.id) it.copy(error = event.content.ifBlank { "Chat failed" }) else it
-                            }
+                            handleEvent(event.stream)
                         }
                     }
                     val state = _state.value
                     if (state.error == null) flushSentence()
-                    return state.sessions.firstOrNull { it.id == sid }?.messages?.lastOrNull()?.takeIf {
-                        it.id == reply.id && it.text.isNotBlank() && state.error == null
-                    }
+                    return state.sessions.firstOrNull { it.id == sid }?.messages
+                        ?.firstOrNull { it.id == reply.id }?.takeIf {
+                            !handedOff && it.text.isNotBlank() && state.error == null
+                        }
                 } catch (error: IOException) {
                     if (error is UnknownHostException || error is ConnectException || attempt >= MAX_RETRIES ||
-                        hasAnswer
+                        hasAnswer || voiceOutputStarted
                     ) throw error
                     delay(backoffMs(attempt++))
                 }
@@ -190,6 +235,7 @@ class ChatRepository(
             reportError("Server unreachable or request failed (${error.message}). Check LAN/Tailscale and host settings.")
             return null
         } finally {
+            foregroundCancel.compareAndSet(cancel, null)
             _state.update { state ->
                 state.editSession(sid) { session ->
                     session.copy(messages = session.messages.filterNot { it.id == reply.id && it.text.isBlank() })
@@ -198,6 +244,71 @@ class ChatRepository(
             history.save(_state.value)
         }
     }
+
+    private fun registerBackgroundJob(sessionId: String, job: BackgroundJob) {
+        _state.update { it.editSession(sessionId) { session ->
+            if (session.hasFinished(job.jobId) || session.activeBackgroundJobs.any { it.jobId == job.jobId }) {
+                session
+            } else {
+                session.copy(activeBackgroundJobs = session.activeBackgroundJobs + job, backgroundError = null)
+            }
+        } }
+    }
+
+    suspend fun observeVoiceEvents(sessionId: String, language: String) {
+        client.observeVoiceEvents(sessionId) { event ->
+            val update = ReadyBackgroundUpdate(event.jobId, event.role, event.spokenSummary, event.fullAnswer)
+            _state.update { it.editSession(sessionId) { session ->
+                if (session.hasFinished(event.jobId)) return@editSession session
+                val finished = session.finishBackgroundJob(event.jobId)
+                when (event.type) {
+                    SseEvents.BACKGROUND_READY -> finished.copy(
+                        messages = finished.messages + ChatMessage(
+                            id = backgroundMessageId(event.jobId), text = update.fullAnswer,
+                            role = update.role, language = language,
+                        ),
+                        readyBackgroundQueue = finished.readyBackgroundQueue + update,
+                    )
+                    SseEvents.BACKGROUND_FAILED -> finished.copy(
+                        backgroundError = event.error.ifBlank { "Background request failed" },
+                    )
+                    SseEvents.BACKGROUND_CANCELLED -> finished
+                    else -> session
+                }
+            } }
+            if (event.type == SseEvents.BACKGROUND_READY) history.save(_state.value)
+        }
+    }
+
+    suspend fun cancelVoiceJob(sessionId: String, jobId: String) {
+        try {
+            client.cancelVoiceJob(jobId)
+            _state.update { it.editSession(sessionId) { session -> session.finishBackgroundJob(jobId) } }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IOException) {
+            _state.update { it.editSession(sessionId) { session ->
+                if (session.hasFinished(jobId)) session
+                else session.copy(backgroundError = "Could not cancel background job: ${error.message}")
+            } }
+        }
+    }
+
+    fun dismissBackgroundUpdate(sessionId: String, jobId: String) {
+        _state.update { it.editSession(sessionId) { session ->
+            session.copy(readyBackgroundQueue = session.readyBackgroundQueue.filterNot { it.jobId == jobId })
+        } }
+    }
+
+    private fun ChatSession.hasFinished(jobId: String): Boolean =
+        jobId in finishedBackgroundJobIds || messages.any { it.id == backgroundMessageId(jobId) }
+
+    private fun ChatSession.finishBackgroundJob(jobId: String) = copy(
+        activeBackgroundJobs = activeBackgroundJobs.filterNot { it.jobId == jobId },
+        finishedBackgroundJobIds = finishedBackgroundJobIds + jobId,
+    )
+
+    private fun backgroundMessageId(jobId: String) = "background:$jobId"
 
     fun testConnection(endpoint: EndpointConfig): String {
         val request = Request.Builder().url(endpoint.apiBase + "/v1/ufh/drawer/status")
@@ -263,6 +374,7 @@ class ChatRepository(
         voice.bargeIn(
             stopPlayback = { player?.stopAndFlush() },
             cancelRequests = { job.cancel() },
+            cancelTurn = { foregroundCancel.getAndSet(null) },
         )
     }
 
