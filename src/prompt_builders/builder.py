@@ -452,6 +452,11 @@ class PromptBuilder:
             # Session owner supplies observations; live files follow the stable task.
             _stable_prefix = True
             prompt.reference_code += _ct_neutralise(corvus_registry.render())
+        from src.prompt_builders.lockfile_compaction import lockfile_suffix
+
+        _lf_suffix = lockfile_suffix()  # '' unless ORCHESTRATOR_CTX_LOCKFILE_COMPACTION=1
+        if _lf_suffix:
+            prompt.reference_code += _lf_suffix
         if as_structured:
             return prompt
         # RTE-Prefix: when enabled, fixed sections render before per-turn ones

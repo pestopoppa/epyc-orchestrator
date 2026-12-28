@@ -91,6 +91,16 @@ class CorvusFileRegistry:
         self._lock = threading.RLock()
         self._audit = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
         self.cache = PrefixCacheTracker()
+        self._revisions = None  # lazy; only when ORCHESTRATOR_CTX_LOCKFILE_COMPACTION=1
+
+    def check_revision(self, path: str | Path) -> None:
+        """Default-OFF: raise REVISION_CHANGED if the file drifted since observe_read."""
+        from src.prompt_builders.lockfile_compaction import is_lockfile_compaction_enabled
+
+        if not is_lockfile_compaction_enabled() or self._revisions is None:
+            return
+        with self._lock:
+            self._revisions.check(str(self._path(path)), self._read(str(self._path(path))).content)
 
     def _path(self, path: str | Path) -> Path:
         raw = Path(path)
@@ -173,6 +183,15 @@ class CorvusFileRegistry:
     def observe_read(self, path: str | Path, observed: str | None = None) -> str:
         with self._lock:
             snapshot = self.register(path)
+            from src.prompt_builders.lockfile_compaction import (
+                RevisionCursorRegistry,
+                is_lockfile_compaction_enabled,
+            )
+
+            if is_lockfile_compaction_enabled():
+                if self._revisions is None:
+                    self._revisions = RevisionCursorRegistry()
+                self._revisions.record(snapshot.path, snapshot.content)
             record = {
                 "action": "read",
                 "path": snapshot.path,
