@@ -260,17 +260,21 @@ def test_aux_services_do_not_inherit_the_llama_omp_recipe() -> None:
     for key in ("OMP_PROC_BIND", "OMP_PLACES", "GGML_IQK"):
         if key not in base:
             assert key not in env, f"aux service inherited llama-server tuning: {key}"
-    # SCG-SPEECH-OMP-PASSIVE: these two are declared explicitly (passive), not inherited.
-    assert env["OMP_WAIT_POLICY"] == "passive" and env["KMP_BLOCKTIME"] == "0"
+    for key in ("OMP_WAIT_POLICY", "KMP_BLOCKTIME"):
+        assert env.get(key) == base.get(key)
 
 
-# ── 2026-09-24 GPU-residency change set: whisper on CPU, pinned to a declared cpuset ──
-def test_whisper_is_declared_cpu_resident_with_a_pinned_cpuset() -> None:
-    whisper = AUX_SERVICES["whisper"]
-    assert "-ng" in whisper.argv
-    assert whisper.env.get("HIP_VISIBLE_DEVICES") == "-1"
-    assert whisper.cpuset, "a CPU whisper must declare its measured-safe cpuset"
-    assert whisper.backend == "stt" and whisper.verify_ggml_linkage
+@pytest.mark.parametrize(
+    ("backend", "device", "cpuset"), [("", "1", "16-23"), ("whisper", "-1", "0-23")]
+)
+def test_stt_backend_uses_its_declared_device_and_cpuset(backend, device, cpuset) -> None:
+    from scripts.server.orchestrator_stack import _effective_aux_service
+
+    stt = _effective_aux_service(AUX_SERVICES["whisper"], backend)
+    assert stt.env == {"HIP_VISIBLE_DEVICES": device}
+    assert stt.cpuset == cpuset
+    assert ("-ng" in stt.argv) == (backend == "whisper")
+    assert stt.backend == "stt" and stt.verify_ggml_linkage
 
 
 def test_declared_cpuset_is_used_verbatim(monkeypatch) -> None:

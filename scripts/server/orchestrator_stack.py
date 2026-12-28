@@ -122,6 +122,7 @@ from scripts.server.stack_runtime import (
 )
 from scripts.server.stack_manifest import (
     AUX_SERVICES,
+    AuxService,
     DEV_MODEL,
     DEV_MODEL_PATH,
     DEFAULT_EFFECTIVE_CONTEXT_TOKENS,
@@ -3353,6 +3354,13 @@ def _dm_lora_adapter(service) -> tuple[str, Path] | None:
     return None
 
 
+def _effective_aux_service(service: AuxService, stt_backend: str = "") -> AuxService:
+    """Select the STT rollback recipe for an explicit Whisper override."""
+    if service.name == "whisper" and stt_backend.casefold() == "whisper":
+        return service.rollback_spec or service
+    return service
+
+
 def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     """Resolve a service's argv, LD_LIBRARY_PATH entries and expected ggml tree.
 
@@ -3371,14 +3379,16 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     tree: Path | None = None
     if service.backend:
         from src.registry.kernel_paths import (
-            backend_dir,
             aux_service_ld_library_path,
             server_binary,
         )
 
-        argv[0] = str(server_binary(service.backend))
         ld_paths = aux_service_ld_library_path(service.backend)
-        tree = backend_dir(service.backend)
+        tree = Path(ld_paths[0])
+        if service.linkage_library:
+            argv = [token.replace("{stt_backend_dir}", str(tree)) for token in argv]
+        else:
+            argv[0] = str(server_binary(service.backend))
     thread_flag = _tts_thread_flag(service)
     if thread_flag is not None:
         # Only a digest bound at future kernel promotion can activate this path.
@@ -3596,6 +3606,7 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
     if service is None:
         print(f"    [FAIL] unknown aux service {name!r}")
         return None
+    service = _effective_aux_service(service, os.environ.get("ORCHESTRATOR_STT_BACKEND", ""))
 
     log_file = LOG_DIR / service.log
     label = service.description or service.name
@@ -3624,8 +3635,7 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
     except (OSError, ValueError) as exc:
         print(f"    [FAIL] {service.name}: {exc}")
         return None
-    # A declared aux cpuset (whisper/tts are HIP builds with HIP hidden) gets the same
-    # ROCr affinity override as every pinned llama-server (launch_affinity.py).
+    # Pinned aux services need the same ROCr affinity override as pinned llama-server.
     apply_pinned_launch_env(env, spawn_prefix)
     # A missing LD_PRELOAD object is NOT fatal to the dynamic loader: glibc prints a
     # warning and runs the binary without it. For the CPU TTS that silently means
@@ -3648,7 +3658,8 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
         if tree is None:
             print(f"    [FAIL] {service.name} requests a linkage check but declares no backend")
             return None
-        if not _verify_aux_ggml_linkage(argv[0], tree, env):
+        target = str(tree / service.linkage_library) if service.linkage_library else argv[0]
+        if not _verify_aux_ggml_linkage(target, tree, env):
             return None
 
     try:
@@ -3728,14 +3739,7 @@ def start_sd_server(bench_force: bool = False) -> ProcessInfo | None:
 
 
 def start_whisper(bench_force: bool = False) -> ProcessInfo | None:
-    """Start the STT server on :9000.
-
-    2026-08-02 (W4): this is whisper.cpp @ production-speech-v1 on the MI210, NOT
-    the faster-whisper CTranslate2 service it replaced. That service hardcoded
-    device="cpu" and could not have been otherwise — CTranslate2 4.7.2 ships no
-    ROCm backend. See the `whisper` entry in launch_manifest.yaml for the API
-    delta this swap carries.
-    """
+    """Start the manifest-selected STT server on :9000."""
     return start_aux_service("whisper", bench_force=bench_force)
 
 

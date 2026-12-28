@@ -106,7 +106,7 @@ port_map:
   orchestrator: 8000
   document_formalizer: 9001
   sd_server: 8190          # Qwen-Image-2.1 compatibility service (CPU-only Diffusers)
-  whisper: 9000            # whisper.cpp STT (stt-20261228-0e3be1cc-speech-v2, not llama-server)
+  whisper: 9000            # Parakeet STT, with whisper.cpp CPU rollback
   tts: 9002                # qwentts.cpp TTS (tts-20261207-aca703283-speech-v2, --threads 8)
   pokka_mini_t4: 9004      # Option A pure-CPU TTS shadow (optional, Pkg 2C)
   transcribe_cpp_stt: 9005 # Option A pure-CPU STT (optional, Pkg 2C)
@@ -441,8 +441,7 @@ embedding:
     # Opt out via build_cpu_48t_cool_nodes23_command(lora_path=None). v13.1
     # (b50185a54/b11518) is double-green sealed.
     # 2026-12-12 v13 CUTOVER: Nodes 2+3 belong wholly to DS41F :8074. The single
-    # primary sits on Node 0 16-23 (clear of GPU-0 driver cores 0-15), sharing it
-    # with uvicorn :8000 (hence shared_lane: -t may be below the cpuset size).
+    # Primary shares Node 0 16-23 with uvicorn :8000 and Parakeet :9000.
     8090: {cpuset: "16-23", shared_lane: true}
     # Warm Phase-B candidate (UFH-12 D1 leading model). NOT a model switch:
     # 8096 stays warm/default-off; this only stops it landing on 0-191 when the
@@ -803,7 +802,8 @@ docker_services:
 #   optional        startup failure is non-fatal (mirrors optional_auxiliary_roles)
 #   argv            launch argv; tokens {python} {project_root} {llm_root} are expanded
 #   backend         OPTIONAL kernel backend (cpu|gpu|stt|tts). When set, argv[0] is
-#                   replaced by the backend's server binary and LD_LIBRARY_PATH is
+#                   replaced by the backend's server binary unless a linkage_library
+#                   is declared. LD_LIBRARY_PATH is
 #                   derived from src/registry/kernel_paths.py and RESOLVED AT LAUNCH,
 #                   never at import — a dangling kernel symlink must fail that one
 #                   service, not the orchestrator's import.
@@ -824,13 +824,9 @@ docker_services:
 #                     * A `backend:` declaration REQUIRES literal `true`. The loader
 #                       rejects an omitted/false/non-boolean flag before import
 #                       succeeds. Services without a backend still default to False.
-#                     * Only meaningful when argv[0] IS the ggml binary. The check
-#                       reads `ldd argv[0]`; a wrapper (`bash`, `{python}`) or a
-#                       statically-linked ggml yields ZERO libraries and the verifier
-#                       still prints PASS and exits 0. Enabling it there buys a green
-#                       light over nothing, not coverage.
-#                   Hence: on for whisper + tts, which are the only aux services whose
-#                   argv[0] is a dynamically-linked ggml binary. See notes below.
+#   linkage_library  Native library in the backend tree to verify for an interpreter
+#                   launcher. For Parakeet, {stt_backend_dir} expands to that tree.
+#   rollback_spec   Launch overrides for the explicit CPU Whisper rollback.
 #   health_path / health_timeout   readiness probe
 #   model_label     what `status` reports in the MODEL column
 #   log             log file name under LOG_DIR
@@ -878,64 +874,40 @@ aux_services:
   - name: whisper
     port: 9000
     optional: true
-    # 2026-08-02 W4 IMPLEMENTATION SWAP, NOT A NEW PORT. :9000 previously ran
-    # faster-whisper (CTranslate2 int8) via
-    # epyc-inference-research/scripts/voice/whisper_server.py, which hardcodes
-    # device="cpu" — CTranslate2 4.7.2 has no ROCm backend at all, so that service
-    # was CPU-only regardless of configuration. This entry moves :9000 onto
-    # whisper.cpp @ production-speech-v1, which is a HIP build and uses the MI210.
-    #
-    # API DELTA the operator must know about:
-    #   kept    POST /v1/audio/transcriptions  (via --inference-path)
-    #   kept    GET  /health
-    #   LOST    POST /v1/audio/translations    (whisper.cpp exposes translation as a
-    #           `translate` form field on the inference path, not a separate route)
-    #   LOST    GET  /v1/models
-    #   WAV ONLY — whisper.cpp's --convert needs ffmpeg, which is NOT installed on
-    #           this host. faster-whisper accepted arbitrary containers. Do not set
-    #           --convert until ffmpeg exists.
-    #
-    # 2026-09-24 GPU-RESIDENCY CHANGE SET: :9000 MOVES TO THE CPU (operator-directed),
-    # freeing ~2.2 GB of MI210 VRAM for architect_general's 4 slots (the :8083 27B,
-    # which serves architect_critic since the 2026-09-27 ARCHITECT SWAP). Same frozen
-    # production-speech-v1 binary and tree (`backend: stt`, linkage check unchanged);
-    # `-ng` + HIP_VISIBLE_DEVICES=-1 keep it off the GPU. Evidence and hazards:
-    # epyc-inference-research artifacts/speech_cpu_realtime_20260924/README.md.
-    #   * `-t` and `cpuset` are ONE measured pair. whisper.cpp HANGS (>60-300 s per
-    #     encode) on some layouts -- 20@0-19, 28@0-27, 24@0-31, 32@0-31, 32@24-55 --
-    #     and is healthy on others. 24@0-23 (with TTS 16@24-39) is healthy 3/3 solo and
-    #     real-time concurrently with TTS, frontdoor IDLE (STT RTF 0.20/0.24). Change
-    #     it only via scripts/voice/check_speech_layout.py, which enforces that rule.
-    #   * ⚠ A GENERATING CPU frontdoor collapses both speech servers (STT RTF 1.5-2.9,
-    #     TTS RTF 7.8-9.4): every core in 0-95 is in the frontdoor's -t 96 set. Voice
-    #     turns must reason on the GPU (the :8083 27B = architect_critic since the
-    #     2026-09-27 ARCHITECT SWAP; it was architect_general before) — voice-pipeline
-    #     requirement. architect_general is now Flash-Next on the full 0-95 CPU
-    #     instance, which collapses speech exactly like a generating frontdoor.
-    #   * cpuset is honoured exactly: the bench guard may refuse it, never re-pin it
-    #     (orchestrator_stack._aux_spawn_prefix).
-    #   * Latency: ~2 s per utterance of any length on CPU (30 s window padding) vs
-    #     0.12 s on the GPU.
-    description: whisper.cpp STT (large-v3-turbo, CPU; HIP hidden)
+    description: Parakeet TDT v3 STT (HIP GPU[1])
     backend: stt
-    argv: ["whisper-server",
-           "-m", "{llm_root}/models/whisper-ggml/ggml-large-v3-turbo.bin",
+    argv: ["{python}", "-u", "{llm_root}/kernels/scripts/parakeet_server.py",
            "--host", "127.0.0.1",
            "--port", "9000",
-           "--inference-path", "/v1/audio/transcriptions",
-           "-t", "24",
-           "-ng"]
-    cpuset: "24-47"   # v13: Node 1 (was 0-23, overlapped GPU-0 driver cores 0-15)
+           "--model", "{llm_root}/models/ggml-parakeet-tdt-0.6b-v3-f16.bin",
+           "--lib-dir", "{stt_backend_dir}",
+           "--n-threads", "8"]
+    cpuset: "16-23"  # Shared host lane with the API and embedder :8090.
     env:
-      HIP_VISIBLE_DEVICES: "-1"
-      OMP_WAIT_POLICY: "passive"
-      KMP_BLOCKTIME: "0"
-    cwd: "{llm_root}/whisper.cpp"
+      HIP_VISIBLE_DEVICES: "1"
+    cwd: "{llm_root}/kernels/scripts"
     verify_ggml_linkage: true
+    linkage_library: libparakeet.so
     health_path: /health
     health_timeout: 90
-    model_label: whisper.cpp large-v3-turbo (CPU -ng, ggml 0.18.0)
+    model_label: parakeet-tdt-0.6b-v3-f16 (HIP GPU[1], ggml 0.18.0)
     log: whisper.log
+    # ORCHESTRATOR_STT_BACKEND=whisper selects the measured CPU rollback recipe.
+    # Keep -t and cpuset paired. See scripts/voice/speech_layouts.yaml.
+    rollback_spec:
+      description: whisper.cpp STT (large-v3-turbo, CPU; HIP hidden)
+      argv: ["whisper-server",
+             "-m", "{llm_root}/models/whisper-ggml/ggml-large-v3-turbo.bin",
+             "--host", "127.0.0.1",
+             "--port", "9000",
+             "--inference-path", "/v1/audio/transcriptions",
+             "-t", "24",
+             "-ng"]
+      cpuset: "0-23"
+      env:
+        HIP_VISIBLE_DEVICES: "-1"
+      cwd: "{llm_root}/whisper.cpp"
+      model_label: whisper.cpp large-v3-turbo (CPU -ng, ggml 0.18.0)
 
   - name: tts
     port: 9002

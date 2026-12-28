@@ -327,6 +327,9 @@ class AuxService(NamedTuple):
     # Validated at LAUNCH (orchestrator_stack.start_aux_service), not at import:
     # a bad value must fail that one service, not every importer of this module.
     cpuset: str | None = None
+    # Native library to check when the launcher is an interpreter.
+    linkage_library: str | None = None
+    rollback_spec: AuxService | None = None
 
 
 _AUX_LD_MODES = ("prepend", "replace")
@@ -359,6 +362,15 @@ def _aux_service(entry: dict[str, Any]) -> AuxService:
             f"aux_services: {entry['name']!r} declares ld_library_path_mode={mode!r}; "
             f"valid: {list(_AUX_LD_MODES)}"
         )
+    rollback = entry.get("rollback_spec")
+    rollback_spec = None
+    if rollback is not None:
+        overrides = {"argv", "cwd", "cpuset", "env", "model_label", "description"}
+        if not isinstance(rollback, dict) or set(rollback) - overrides:
+            raise ValueError(f"aux_services: {entry['name']!r} has an invalid rollback_spec")
+        rollback_spec = _aux_service(
+            {**entry, **rollback, "linkage_library": None, "rollback_spec": None}
+        )
     return AuxService(
         name=str(entry["name"]),
         port=int(entry["port"]),
@@ -378,6 +390,8 @@ def _aux_service(entry: dict[str, Any]) -> AuxService:
         health_timeout=int(entry.get("health_timeout", 60)),
         smoke=entry.get("smoke") if isinstance(entry.get("smoke"), dict) else None,
         cpuset=str(entry["cpuset"]).strip() if entry.get("cpuset") not in (None, "") else None,
+        linkage_library=entry.get("linkage_library"),
+        rollback_spec=rollback_spec,
     )
 
 
@@ -570,8 +584,8 @@ def _load_embedding_placement(
       * the recipe's `threads` equals the cpuset's logical-cpu count;
       * cpusets are pairwise disjoint AFTER SMT folding (two instances on the
         two siblings of one core would contend exactly as the old layout did);
-      * no cpuset SMT-folds onto an aux service's declared cpuset (whisper.cpp
-        hangs on unmeasured layouts) or onto the GPU host lane.
+      * no cpuset SMT-folds onto an aux service's declared cpuset or the GPU host
+        lane. GPU STT can use the same explicitly shared lane as an embedder.
     """
     if declared is None:
         declared = {}
@@ -582,6 +596,7 @@ def _load_embedding_placement(
     problems: list[str] = []
     out: dict[int, EmbedderPlacement] = {}
     folded_by_port: dict[int, set[int]] = {}
+    shared_ports: set[int] = set()
     for raw_port, entry in declared.items():
         port = int(raw_port)
         if port not in recipes:
@@ -610,8 +625,10 @@ def _load_embedding_placement(
             )
             continue
         threads = int(recipes[port].get("threads", 0))
-        # shared_lane: a lane co-tenanted with the API, so -t only has to fit.
+        # A shared lane's thread count only has to fit within the cpuset.
         shared = entry.get("shared_lane") is True
+        if shared:
+            shared_ports.add(port)
         if (not 0 < threads <= len(cpus)) if shared else threads != len(cpus):
             problems.append(
                 f":{port} recipe -t {threads} but cpuset {cpuset!r} holds {len(cpus)} logical cpus"
@@ -631,9 +648,18 @@ def _load_embedding_placement(
                 )
     fenced = {"GPU host lane": GPU_HOST_LANE[0]}
     fenced.update({f"aux {name}": svc.cpuset for name, svc in aux_services.items() if svc.cpuset})
+    stt = aux_services.get("whisper")
+    gpu_stt = stt is not None and getattr(stt, "env", {}).get("HIP_VISIBLE_DEVICES", "-1") != "-1"
     for label, spec in fenced.items():
         fence = _smt_fold(_parse_cpus(spec))
         for port in ports:
+            if (
+                gpu_stt
+                and label == "aux whisper"
+                and port in shared_ports
+                and spec == out[port].cpuset
+            ):
+                continue
             shared = folded_by_port[port] & fence
             if shared:
                 problems.append(

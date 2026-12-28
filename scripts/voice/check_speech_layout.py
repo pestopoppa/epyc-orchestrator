@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check the speech aux services' declared CPU layout against scripts/voice/speech_layouts.yaml.
 
-Exit 0 when the declared (threads, cpuset) of whisper (and tts, when both are CPU-pinned)
-satisfies the acceptance rule stated in that file; non-zero with the reason otherwise.
+Check CPU STT and TTS against the measured layouts. GPU STT is exempt from the
+whisper.cpp CPU checks. An explicit CPU STT rollback must have a measured solo layout.
 Read-only: parses the launch manifest, starts nothing.
 """
 from __future__ import annotations
@@ -35,6 +35,15 @@ def declared_layouts(manifest: Path = MANIFEST) -> dict[str, dict]:
     out = {}
     for name in ("whisper", "tts"):
         entry = services.get(name) or {}
+        if name == "whisper":
+            rollback = entry.get("rollback_spec")
+            if rollback:
+                out["whisper_rollback"] = {
+                    "threads": _threads(rollback, name),
+                    "cpuset": str(rollback.get("cpuset", "")),
+                }
+            if str((entry.get("env") or {}).get("HIP_VISIBLE_DEVICES", "-1")) != "-1":
+                continue
         if entry.get("cpuset"):
             out[name] = {"threads": _threads(entry, name), "cpuset": str(entry["cpuset"])}
     return out
@@ -45,6 +54,12 @@ def check(manifest: Path = MANIFEST, layouts: Path = LAYOUTS) -> list[str]:
     decl = declared_layouts(manifest)
     problems: list[str] = []
     stt, tts = decl.get("whisper"), decl.get("tts")
+    rollback = decl.get("whisper_rollback")
+    if rollback:
+        if rollback in table.get("stt_known_bad", []):
+            problems.append(f"whisper rollback {rollback} is a KNOWN-BAD layout (encode hangs)")
+        elif rollback not in table.get("stt_solo_ok", []):
+            problems.append(f"whisper rollback {rollback} is not a measured stt_solo_ok layout")
     if stt and stt in table.get("stt_known_bad", []):
         problems.append(f"whisper {stt} is a KNOWN-BAD layout (encode hangs)")
     if stt and tts:

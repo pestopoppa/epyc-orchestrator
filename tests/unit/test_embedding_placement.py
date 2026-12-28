@@ -52,8 +52,13 @@ def test_each_placement_is_one_node_and_matches_recipe_threads() -> None:
 def test_placement_stays_off_speech_cores_and_gpu_host_lane() -> None:
     fenced = _fold(GPU_HOST_LANE[0])
     for svc in sm.AUX_SERVICES.values():
-        if svc.cpuset:
-            fenced |= _fold(svc.cpuset)
+        if not svc.cpuset:
+            continue
+        # GPU-resident Parakeet STT (:9000, HIP_VISIBLE_DEVICES != -1) intentionally
+        # shares Node 0's 16-23 shared_lane with uvicorn :8000 and embedder :8090.
+        if svc.name == "whisper" and svc.env.get("HIP_VISIBLE_DEVICES", "-1") != "-1":
+            continue
+        fenced |= _fold(svc.cpuset)
     for port, placement in sm.EMBEDDING_PLACEMENT.items():
         assert not (_fold(placement.cpuset) & fenced), port
 
