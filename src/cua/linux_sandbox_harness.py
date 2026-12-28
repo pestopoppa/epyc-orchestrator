@@ -196,25 +196,36 @@ class AtSpiLinuxCuaAdapter:
 def execute_action_plan(
     steps: Sequence[Mapping[str, Any]],
     run_step: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    event_hook: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run steps in order; stop on first failure (ZeroDive-style)."""
+    """Run steps in order; stop on first failure (ZeroDive-style).
+
+    Optional ``event_hook(kind, index, detail)`` observes rejection/completion;
+    fail-closed errors are still always re-raised.
+    """
     results: list[dict[str, Any]] = []
     for index, step in enumerate(steps):
         try:
             out = dict(run_step(step))
             ok = bool(out.get("verified", out.get("ok", False)))
-        except (CaptchaChallengeRefusedError, ForbiddenCuaToolError, StaleScreenGenerationError):
+        except (CaptchaChallengeRefusedError, ForbiddenCuaToolError, StaleScreenGenerationError) as exc:
+            if event_hook is not None:
+                event_hook("rejection", index, type(exc).__name__)
             raise
         except Exception as exc:  # noqa: BLE001 - step failure aborts the plan
             out, ok = {"error": f"{type(exc).__name__}: {exc}"}, False
         results.append({"index": index, "ok": ok, **out})
         if not ok:
+            if event_hook is not None:
+                event_hook("rejection", index, "step not verified")
             return {
                 "completed": False,
                 "failed_index": index,
                 "results": results,
                 "skipped": len(steps) - index - 1,
             }
+    if event_hook is not None:
+        event_hook("completion", len(steps), "all steps verified")
     return {"completed": True, "failed_index": None, "results": results, "skipped": 0}
 
 
@@ -328,3 +339,10 @@ def build_duplex_gateway(
     return QwendiveDuplexGateway(
         auth_token=auth_token, certfile=certfile, keyfile=keyfile, bind_host=bind_host
     )
+
+
+def build_bounded_envelope(run_step: Callable[[Mapping[str, Any]], Mapping[str, Any]], **bounds: Any) -> Any:
+    """Optional entry point: wrap ``run_step`` in a BoundedExecutionEnvelope (lazy import)."""
+    from src.cua.bounded_events_guards import BoundedExecutionEnvelope
+
+    return BoundedExecutionEnvelope(run_step, **bounds)
