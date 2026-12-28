@@ -11343,6 +11343,7 @@ def _run_loop_inner(
         root_repo=_loop_beliefs.resolve_root_repo()
     )
     belief_last_degraded_signature: str | None = None
+    belief_degraded_consecutive = 0
     log.info("Belief reader (mandatory): %s", json.dumps(belief_settings.describe()))
     state = load_state()
     multitier_enabled = (
@@ -11856,6 +11857,7 @@ def _run_loop_inner(
                 belief_ready = _belief_outcome.ready
                 belief_flags = _loop_beliefs.known_good_flags(belief_ready)
                 belief_last_degraded_signature = None
+                belief_degraded_consecutive = 0
                 try:
                     _recheck = _loop_beliefs.recovery_recheck(belief_settings, belief_ready)
                     if _recheck.get("flagged"):
@@ -11892,8 +11894,10 @@ def _run_loop_inner(
                 )
                 belief_last_degraded_signature = _degraded_signature
                 if action is None:
+                    belief_degraded_consecutive += 1
                     phase.set(
                         "belief_degraded_backoff",
+                        belief_degraded_consecutive=belief_degraded_consecutive,
                         trial_id=trial_counter,
                         idle_reason="belief ledger not current; nothing admissible to run",
                         refusal_reason=_belief_outcome.reason,

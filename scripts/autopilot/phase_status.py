@@ -795,6 +795,30 @@ def _build_outcome_progress_report(
     }
 
 
+BELIEF_BACKOFF_ESCALATE_TURNS = 3
+BELIEF_BACKOFF_ESCALATE_S = 600.0
+
+
+def _belief_backoff_blocker(payload: dict[str, Any], now: float) -> str | None:
+    """Blocker text when belief_degraded_backoff persists (>=3 turns or >600s)."""
+    if payload.get("phase") != "belief_degraded_backoff":
+        return None
+    try:
+        turns = int(payload.get("belief_degraded_consecutive") or 0)
+    except (TypeError, ValueError):
+        turns = 0
+    try:
+        elapsed = max(0.0, now - float(payload["phase_started_at"]))
+    except (KeyError, TypeError, ValueError):
+        elapsed = 0.0
+    if turns < BELIEF_BACKOFF_ESCALATE_TURNS and elapsed <= BELIEF_BACKOFF_ESCALATE_S:
+        return None
+    return (
+        f"belief_degraded_backoff: {payload.get('refusal_reason') or 'belief ledger not current'} "
+        f"({turns} consecutive turns / {elapsed / 60:.0f}m)"
+    )
+
+
 def build_phase_health_report(
     *,
     path: Path = PHASE_PATH,
@@ -859,9 +883,14 @@ def build_phase_health_report(
     # fresh heartbeat represents retrying rather than progress.
     health_escalated = bool(payload.get("health_escalated")) and not terminal_stopped
     blockers: list[str] = []
+    belief_blocker = _belief_backoff_blocker(payload, now) if not terminal_stopped else None
+    belief_escalated = belief_blocker is not None
+    health_escalated = health_escalated or belief_escalated
+    if belief_blocker:
+        blockers.append(belief_blocker)
     if pid_alive is False and not terminal_stopped:
         blockers.append(f"phase heartbeat pid is not alive: {pid}")
-    if health_escalated:
+    if bool(payload.get("health_escalated")) and not terminal_stopped:
         blockers.append(
             "orchestrator health-check escalated: "
             f"{payload.get('health_consecutive_failures')} consecutive failures "
