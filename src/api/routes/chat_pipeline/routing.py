@@ -103,6 +103,16 @@ def apply_long_doc_frontdoor_guard(
     return ["frontdoor"], f"{routing_strategy}:long_doc_frontdoor"
 
 
+def _enforce_ufh14_c1_passthrough(request: ChatRequest) -> None:
+    """UFH14-C1: 422 on multi-endpoint passthrough (no-op when flag off)."""
+    from src.scheduling import ufh14_c1_stack_policy as pol
+
+    try:
+        pol.guard_request_urls(getattr(request, "server_urls", None))
+    except pol.PolicyViolation as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 def apply_architect_queue_backpressure(
     request: ChatRequest,
     routing_decision: list,
@@ -550,6 +560,7 @@ def _route_request(
     routing_decision, routing_strategy = apply_architect_queue_backpressure(
         request, routing_decision, routing_strategy, task_id
     )
+    _enforce_ufh14_c1_passthrough(request)
 
     # TR-3.2: Trinity tri-role classification (shadow mode). Always populates
     # `assigned_role` regardless of the ROLE_AWARE_ROUTING flag — TR-4 gates

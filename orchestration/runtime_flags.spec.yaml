@@ -307,6 +307,7 @@ flags:
   untrusted_tool_text: baseline
   ure_uncertainty_escalation: baseline
   ure_uncertainty_shadow_log: baseline
+  ufh14_c1_stack_policy: baseline
   usage_root_capture: baseline
   user_modeling: baseline
   v1_chat_routing_parity: baseline

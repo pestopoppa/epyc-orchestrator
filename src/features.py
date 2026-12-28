@@ -345,6 +345,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # reference_code) in RootLMPrompt.to_string(), so successive REPL turns
     # share a longer prompt prefix and llama-server KV cache reuse pays off.
     # Default-off: behavioral change to the prompt, needs A/B validation first.
+    FeatureSpec("ufh14_c1_stack_policy", False, False, "UFH14_C1_STACK_POLICY", "UFH14-C1: enforce ratified 5-role x 6-dim stack policy, Delete-Lens guardrails and 422-by-design multi-endpoint passthrough (src/scheduling/ufh14_c1_stack_policy.py); default off"),
     FeatureSpec("prefix_stable_order", False, False, "PREFIX_STABLE_ORDER", "RTE-Prefix: put fixed prompt sections before per-turn-mutating ones so REPL turns share a longer cache prefix"),
     # RTE-PFX-3: render the root-LM "Turn N" counter as the builder prompt's LAST line
     # instead of the head of the state block, so consecutive REPL turns share the state
@@ -1225,6 +1226,7 @@ class Features:
     # share a longer llama-server KV-cache prefix. Default OFF — prompt
     # behavioral change, pending A/B validation.
     prefix_stable_order: bool = False
+    ufh14_c1_stack_policy: bool = False  # UFH14-C1 stack policy guard; default off
     dispatch_prefix_grouping: bool = False  # Role-local fan-out placement, opt-in.
     # RTE-PFX-3: root-LM Turn N counter at the prompt tail (default off).
     repl_turn_counter_tail: bool = False
