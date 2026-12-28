@@ -60,6 +60,7 @@ from email.utils import parsedate_to_datetime
 import threading
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from statistics import median
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlsplit
 
@@ -1591,6 +1592,12 @@ def _upper_median(values: list[float]) -> float:
     return sorted(values)[len(values) // 2] if values else 0.0
 
 
+def _positive_timing_ms(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 < value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
 def _compact_host_covariates(covariates: dict[str, Any]) -> dict[str, Any]:
     compact: dict[str, Any] = {}
     for key in _HOST_COVARIATE_COMPACT_KEYS:
@@ -1824,6 +1831,9 @@ def _compact_question_result(r: "QuestionResult") -> dict[str, Any]:
     }
     if question_id:
         item["question_id"] = question_id
+    for key in ("ttft_ms", "decode_ms"):
+        if (timing := _positive_timing_ms(getattr(r, key, None))) is not None:
+            item[key] = timing
     if r.host_covariates:
         compact_covariates = _compact_host_covariates(r.host_covariates)
         if compact_covariates:
@@ -3762,6 +3772,8 @@ class QuestionResult:
     eval_reconnect: EvalReconnectCost | None = None
     # EV-5: additive diagnostic process attribution; never a scorer override.
     details: dict[str, Any] = field(default_factory=dict)
+    ttft_ms: float | None = None
+    decode_ms: float | None = None
 
 
 class _EvalBatchResults(list[QuestionResult]):
@@ -6127,6 +6139,10 @@ class EvalTower:
             failure_provenance=failure_provenance,
             tokens_generated=outcome.tokens,
             elapsed_s=outcome.elapsed,
+            # Only explicit first-token telemetry measures TTFT. The non-streaming
+            # response may omit it. generation_ms excludes prefill and HTTP overhead.
+            ttft_ms=_positive_timing_ms(resp.get("ttft_ms")),
+            decode_ms=_positive_timing_ms(resp.get("generation_ms")),
             route_used=str(reported_route or ""),
             details=_routing_strategy_details(resp),
             cost_tier=_response_cost_tier(resp),
@@ -7347,9 +7363,18 @@ class EvalTower:
         # intentionally kept stable for Pareto/backward compatibility. Concurrent
         # eval fan-out has a separate aggregate throughput metric below.
         speeds = []
+        ttft_samples: list[float] = []
+        tpot_samples: list[float] = []
         for r in results:
             if r.tokens_generated > 0 and r.elapsed_s > 0 and not r.error:
                 speeds.append(r.tokens_generated / r.elapsed_s)
+            if r.error or _disposition_of(r) == DISPOSITION_INFRA_FAILED:
+                continue
+            if (ttft := _positive_timing_ms(getattr(r, "ttft_ms", None))) is not None:
+                ttft_samples.append(ttft)
+            decode = _positive_timing_ms(getattr(r, "decode_ms", None))
+            if decode is not None and r.tokens_generated > 0:
+                tpot_samples.append(decode / r.tokens_generated)
         median_request_speed = _upper_median(speeds)
         total_tokens_generated = sum(r.tokens_generated for r in results if not r.error)
         eval_wall_s = max((r.eval_wall_s for r in results), default=0.0)
@@ -7668,6 +7693,8 @@ class EvalTower:
             speed=speed,
             cost=cost,
             reliability=reliability,
+            ttft_ms=median(ttft_samples) if ttft_samples else None,
+            tpot_ms=median(tpot_samples) if tpot_samples else None,
             per_suite_quality=per_suite,
             per_suite_counts=per_suite_counts,
             routing_distribution=routing_dist,

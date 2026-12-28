@@ -227,6 +227,8 @@ def _reliability_floor() -> float:
 
 
 SPEED_PHYSICAL_CEILING_ENV = "AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS"
+TTFT_PHYSICAL_FLOOR_ENV = "AUTOPILOT_TTFT_PHYSICAL_FLOOR_MS"
+TPOT_PHYSICAL_FLOOR_ENV = "AUTOPILOT_TPOT_PHYSICAL_FLOOR_MS"
 
 
 SPEED_PHYSICAL_BOUND_FLAG_ENV = "AUTOPILOT_SPEED_PHYSICAL_BOUND"
@@ -311,9 +313,35 @@ def speed_ceiling_from_table(
     if not math.isfinite(margin) or margin < 0:
         log.warning("AP-72 ceiling table margin invalid; physicality bound stays off")
         return None
+    touched = _physicality_model_ids(result, models, aliases, bottleneck_role=bottleneck_role)
+    if not touched:
+        return None
+    conc = None
+    if len(touched) == 1:
+        try:
+            conc = int(getattr(result, "eval_concurrency", 0) or 0) or None
+        except (TypeError, ValueError):
+            conc = None
+    total = 0.0
+    for m in touched:
+        base = _model_ceiling(models[m], conc)
+        if base is None:
+            log.warning("AP-72: ceiling inputs for %r invalid; bound NOT applied (fail-open)", m)
+            return None
+        total += base
+    return total * (1.0 + margin)
+
+
+def _physicality_model_ids(
+    result: Any,
+    models: Mapping[str, Any],
+    aliases: Mapping[str, Any],
+    *,
+    bottleneck_role: str | None = None,
+) -> list[str]:
     role_to_models: dict[str, list[str]] = {}
     for mid, entry in models.items():
-        for role in (entry or {}).get("roles") or ():
+        for role in (entry.get("roles") or ()) if isinstance(entry, Mapping) else ():
             role_to_models.setdefault(str(role), []).append(str(mid))
     for role, mids in aliases.items():
         role_to_models[str(role)] = [str(m) for m in (mids or ())]
@@ -338,24 +366,67 @@ def speed_ceiling_from_table(
                 "speed physicality bound NOT applied (fail-open)",
                 label,
             )
-            return None
+            return []
         for m in mids:
             if m not in touched:
                 touched.append(m)
-    conc = None
-    if len(touched) == 1:
-        try:
-            conc = int(getattr(result, "eval_concurrency", 0) or 0) or None
-        except (TypeError, ValueError):
-            conc = None
-    total = 0.0
-    for m in touched:
-        base = _model_ceiling(models[m], conc)
-        if base is None:
-            log.warning("AP-72: ceiling inputs for %r invalid; bound NOT applied (fail-open)", m)
+    return touched
+
+
+def _positive_floor_ms(raw: Any) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _latency_floor_from_table(
+    model_ids: list[str], models: Mapping[str, Any], key: str
+) -> float | None:
+    # A mixed-model trial can contain samples from the fastest measured model.
+    floors: list[float] = []
+    for model_id in model_ids:
+        entry = models[model_id]
+        floor = _positive_floor_ms(entry.get(key)) if isinstance(entry, Mapping) else None
+        if floor is None:
             return None
-        total += base
-    return total * (1.0 + margin)
+        floors.append(floor)
+    return min(floors, default=None)
+
+
+def _physical_latency_floors(
+    result: Any, *, resolve_ttft: bool, resolve_tpot: bool
+) -> tuple[float | None, float | None]:
+    if not (resolve_ttft or resolve_tpot) or not _speed_bound_flag_on():
+        return None, None
+
+    ttft_env = os.environ.get(TTFT_PHYSICAL_FLOOR_ENV, "").strip() if resolve_ttft else ""
+    tpot_env = os.environ.get(TPOT_PHYSICAL_FLOOR_ENV, "").strip() if resolve_tpot else ""
+    ttft_floor = _positive_floor_ms(ttft_env)
+    tpot_floor = _positive_floor_ms(tpot_env)
+    table_ttft = resolve_ttft and not ttft_env
+    table_tpot = resolve_tpot and not tpot_env
+    if table_ttft or table_tpot:
+        table = _load_speed_ceiling_table() or {}
+        models = dict(table.get("models") or {})
+        current_models = table.get("c27r5_models")
+        if isinstance(current_models, Mapping):
+            for model_id, entry in current_models.items():
+                if isinstance(entry, Mapping):
+                    legacy = models.get(model_id)
+                    models[model_id] = (
+                        {**legacy, **entry} if isinstance(legacy, Mapping) else entry
+                    )
+        if models:
+            model_ids = _physicality_model_ids(result, models, table.get("role_aliases") or {})
+            if table_ttft:
+                ttft_floor = _latency_floor_from_table(model_ids, models, "ttft_floor_ms")
+            if table_tpot:
+                tpot_floor = _latency_floor_from_table(model_ids, models, "tpot_floor_ms")
+    return ttft_floor, tpot_floor
 
 
 def _speed_physical_ceiling(result: Any = None) -> float | None:
@@ -1300,6 +1371,9 @@ class EvalResult:
     # None means a legacy or manually constructed result made no count claim.
     n_questions_requested: int | None = None
     n_questions_completed: int | None = None
+    # AP-72: medians over measured question rows. None means unavailable.
+    ttft_ms: float | None = None
+    tpot_ms: float | None = None
 
     @property
     def objectives(self) -> tuple[float, float, float, float]:
@@ -2097,23 +2171,35 @@ def reliability_floor_leg(reliability: float, floor: float) -> GateLeg:
     return GateLeg()
 
 
-def speed_physicality_leg(speed: float, ceiling: float | None) -> GateLeg:
-    """AP-72: a reported speed above the declared physical bound is an invalid metric event.
-
-    Never a keep: the number is not a measurement of what the hardware can do (a harness that
-    counts tokens it did not generate, or a request set the proposer could edit, produces
-    exactly this). Inert when no ceiling is declared. Speed is a throughput leg elsewhere; this
-    one only catches the physically impossible, so it is independent of reliability suppression.
-    """
-    if ceiling is None or not math.isfinite(speed) or speed <= ceiling:
-        return GateLeg()
-    return GateLeg(
-        violations=(
+def speed_physicality_leg(
+    speed: float,
+    ceiling: float | None,
+    *,
+    ttft_ms: float | None = None,
+    tpot_ms: float | None = None,
+    ttft_floor_ms: float | None = None,
+    tpot_floor_ms: float | None = None,
+) -> GateLeg:
+    """AP-72 physical bounds over measured metrics, independent of reliability."""
+    violations: list[str] = []
+    categories: list[str] = []
+    if ceiling is not None and math.isfinite(speed) and speed > ceiling:
+        violations.append(
             f"Reported speed {speed:.1f} t/s exceeds the physical bound {ceiling:.1f} t/s — "
-            "metric event is not physical (AP-72); trial invalid, not a keep",
-        ),
-        categories=("speed_above_physical_bound",),
-    )
+            "metric event is not physical (AP-72); trial invalid, not a keep"
+        )
+        categories.append("speed_above_physical_bound")
+    for metric, measured, floor in (
+        ("ttft", ttft_ms, ttft_floor_ms),
+        ("tpot", tpot_ms, tpot_floor_ms),
+    ):
+        if floor is not None and measured is not None and math.isfinite(measured) and measured < floor:
+            violations.append(
+                f"Reported {metric.upper()} {measured:.6g} ms is below the physical floor "
+                f"{floor:.6g} ms (AP-72)"
+            )
+            categories.append(f"{metric}_below_physical_floor")
+    return GateLeg(violations=tuple(violations), categories=tuple(categories))
 
 
 def quality_rebaseline_hold_leg(resident_era: str, active_era: str | None) -> GateLeg:
@@ -2599,6 +2685,29 @@ class GateEvidence:
     active_speed_era: str | None = None
     host_throttled: bool = False
     host_triggers: tuple[str, ...] = ()
+    ttft_floor_ms: float | None = None  # None: resolve from flagged runtime configuration
+    tpot_floor_ms: float | None = None
+
+
+def _result_physicality_leg(result: Any, evidence: GateEvidence | None = None) -> GateLeg:
+    ceiling = evidence.speed_physical_ceiling if evidence is not None else None
+    ttft_floor = evidence.ttft_floor_ms if evidence is not None else None
+    tpot_floor = evidence.tpot_floor_ms if evidence is not None else None
+    ttft = getattr(result, "ttft_ms", None)
+    tpot = getattr(result, "tpot_ms", None)
+    runtime_ttft, runtime_tpot = _physical_latency_floors(
+        result,
+        resolve_ttft=ttft is not None and ttft_floor is None,
+        resolve_tpot=tpot is not None and tpot_floor is None,
+    )
+    return speed_physicality_leg(
+        result.speed,
+        ceiling if ceiling is not None else _speed_physical_ceiling(result),
+        ttft_ms=ttft,
+        tpot_ms=tpot,
+        ttft_floor_ms=ttft_floor if ttft_floor is not None else runtime_ttft,
+        tpot_floor_ms=tpot_floor if tpot_floor is not None else runtime_tpot,
+    )
 
 
 def _add(leg: GateLeg, violations: list[str], warnings: list[str], categories: list[str]) -> None:
@@ -2655,17 +2764,7 @@ def verdict_from_evidence(result: Any, evidence: GateEvidence) -> SafetyVerdict:
     reliability = reliability_floor_leg(result.reliability, floor)
     reliability_blocked = bool(reliability.violations)
     _add(reliability, violations, warnings, categories)
-    _add(
-        speed_physicality_leg(
-            result.speed,
-            evidence.speed_physical_ceiling
-            if evidence.speed_physical_ceiling is not None
-            else _speed_physical_ceiling(result),
-        ),
-        violations,
-        warnings,
-        categories,
-    )
+    _add(_result_physicality_leg(result, evidence), violations, warnings, categories)
     hold = not reliability_blocked and not quality_unmeasured and evidence.quality_rebaseline_hold
     if hold:
         _add(
@@ -3455,14 +3554,7 @@ class SafetyGate:
         reliability_blocked = bool(reliability_leg.violations)
         _add(reliability_leg, violations, warnings, categories)
 
-        # AP-72: a speed above the declared physical bound is an invalid metric event
-        # (inert unless AUTOPILOT_SPEED_PHYSICAL_CEILING_TPS is set).
-        _add(
-            speed_physicality_leg(result.speed, _speed_physical_ceiling(result)),
-            violations,
-            warnings,
-            categories,
-        )
+        _add(_result_physicality_leg(result), violations, warnings, categories)
 
         # Defect #3: eval-instrument re-baseline hold. With an active eval_quality era and a
         # resident baseline from another era, SUPPRESS the baseline-comparison legs
