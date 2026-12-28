@@ -1,9 +1,7 @@
 # Capability Registry — schema scaffold
 #
 # This file declares the full schema for the capability registry (§C.1 of
-# fable5-findings-04-impl-plan.md). One row per tunable lever. Rows are
-# ungated schema placeholders only until evidence-plane Phase 1
-# (evidence-plane-ledger.md) certifies the measurement instrument.
+# fable5-findings-04-impl-plan.md). One row per tunable lever.
 #
 # GATING RULE: do not flip `promotion_state` to `promoted` or set
 # `actionable_by` to `autopilot` until all four W4 preconditions are met:
@@ -82,10 +80,9 @@
 # notes:            (str, optional) Free-form operator notes.
 #
 # ─────────────────────────────────────────────────────────────────────────────
-# FIRST-COHORT MEMBER NAMES (commented placeholders — no live/promoted rows)
+# FIRST-COHORT MEMBER NAMES
 # ─────────────────────────────────────────────────────────────────────────────
-# The five levers from §C.3 that will form the first promotion cohort once the
-# evidence-plane ledger certifies the instrument:
+# The five levers in the first promotion cohort from §C.3:
 #
 #   moe_spec_budget        — MoE speculative budget (LLAMA_ARG_MOE_SPEC_BUDGET)
 #   per_role_enable_thinking — per-role enable_thinking chat-template toggle
@@ -93,15 +90,13 @@
 #   draft_max_p_split      — draft_max and p_split for roles with spec-dec on
 #   edit_transaction_auto_routing — edit-transaction auto-routing mode
 #
-# Each is defined as a placeholder row below.
 # ─────────────────────────────────────────────────────────────────────────────
 
 capability_registry_version: 1
 schema_status: scaffold
 gating_note: >
-  All rows are promotion_state=placeholder. Protocols below specify future
-  shadow trials. Evidence-plane Phase 1 and the edit routing A2 rollout
-  contract retain their respective requirements.
+  Edit transaction auto-routing cleared the A2 rollout gate. The other four cohort members
+  remain placeholders pending their promotion gates.
 
 capabilities:
 
@@ -268,15 +263,19 @@ capabilities:
       - coder_escalation
     evidence:
       measured: >
-        edit-transaction auto-routing is a proven protocol fix for routine coding
-        edits per multi-file-coding-completion-capability.md. Not yet an autopilot
-        lever; requires A2 contract clean-window A/B + scoped-root attestation.
-      protocol: P-AB-1
-      source: multi-file-coding-completion-capability.md
+        EIR@831e10554 and epyc-root@c556e575f record 104 paired routine edits across
+        frontdoor :8070 and coder_escalation :8083. Edit transactions passed 100/104=96.15%
+        vs 47/104=45.19% for default REPL (+50.96 pp), with 16/16 destructive edits
+        verifier-approved, 0 parse, rollback, or unsafe-path failures, and 10/10
+        adversarial probes PASS. Edit transactions were 4.56-4.91x faster. Verdict:
+        PROMOTE_CANDIDATE_TO_AUTOPILOT.
+      protocol: CJ-26-A2-V141
+      source: >-
+        EIR@831e10554:data/2026-12-28/CJ-26-EDIT-TRANSACTION-AB-V141.json and
+        epyc-root@c556e575f:handoffs/active/benchmark-suites.md
     risk: high
-    actionable_by: operator
-    external_gate: A2 clean-window A/B and scoped-root attestation
-    promotion_state: placeholder
+    actionable_by: autopilot
+    promotion_state: promoted
     kill_condition: >
       Disable auto-routing immediately if any request escapes ORCHESTRATOR_EDIT_ROOT,
       rollback fails to restore pre-state, verifier-approved quality drops by
@@ -285,10 +284,8 @@ capabilities:
     handoff: multi-file-coding-completion-capability.md
     notes: >
       The flag gates explicit force_mode="edit" and is read from the API process
-      environment. A2 still needs a scoped automatic selector and runtime
-      update path for this capability. Missing
-      ORCHESTRATOR_EDIT_TRANSACTION=1 or scoped ORCHESTRATOR_EDIT_ROOT must
-      continue to fail closed rather than falling back to REPL.
-      Seed as actionable_by=operator until A2 contract preconditions exist.
-      This lever's gate is NOT the evidence-plane ledger — it is the A2
-      clean-window A/B defined in the multi-file-coding handoff.
+      environment. CJ-26 cleared the A2 clean-window A/B and scoped-root attestation gate.
+      Missing ORCHESTRATOR_EDIT_TRANSACTION=1 or scoped ORCHESTRATOR_EDIT_ROOT must
+      continue to fail closed rather than falling back to REPL. This lever's gate is NOT
+      the evidence-plane ledger — it is the A2 clean-window A/B defined in the
+      multi-file-coding handoff.

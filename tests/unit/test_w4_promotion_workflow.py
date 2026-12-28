@@ -231,8 +231,10 @@ def _operator_ready_draft_row(**overrides: Any) -> dict[str, Any]:
 def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
     prod_before = DEFAULT_CAPABILITY_REGISTRY.read_bytes()
 
-    report1, rc1 = pw.run_promotion_pass()
-    report2, rc2 = pw.run_promotion_pass()
+    edit_id = "edit_transaction_auto_routing"
+    attestations = [_synthetic_attestation(edit_id, protocol_id="CJ-26-A2-V141")]
+    report1, rc1 = pw.run_promotion_pass(attestations=attestations)
+    report2, rc2 = pw.run_promotion_pass(attestations=attestations)
 
     assert rc1 == 0
     assert rc2 == 0
@@ -245,14 +247,14 @@ def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
     summary = report1["summary"]
     assert summary["total_evaluated"] == 5
     assert summary["qualified_count"] == 0
-    assert summary["already_promoted_count"] == 0
-    assert summary["blocked_count"] == 5
+    assert summary["already_promoted_count"] == 1
+    assert summary["blocked_count"] == 4
     assert summary["promoted_count"] == 0
     assert summary["gate_pass_counts"] == {
-        "descriptor_and_applicator_wired": 1,
+        "descriptor_and_applicator_wired": 2,
         "range_validated": 4,
         "kill_condition_written": 5,
-        "shadowed_trial_attested": 0,
+        "shadowed_trial_attested": 1,
     }
 
     rows_by_id = {row["id"]: row for row in report1["rows"]}
@@ -260,7 +262,15 @@ def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
     for row in rows_by_id.values():
         assert row["present_in_registry"] is True
         assert row["qualifies_for_promotion"] is False
+        if row["id"] == edit_id:
+            assert row["status"] == "already_promoted"
+            assert row["actionable_by"] == "autopilot"
+            assert row["promotion_state"] == "promoted"
+            assert row["all_gates_passed"] is True
+            assert row["external_gate_cleared"] is True
+            continue
         assert row["status"] == "blocked"
+        assert row["promotion_state"] == "placeholder"
         assert row["gates"]["shadowed_trial_attested"]["passed"] is False
         assert row["external_gate_cleared"] is False
 
@@ -270,7 +280,6 @@ def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
     assert moe["gates"]["range_validated"]["evidence"]["applicator_bounds_checked"][0][
         "applicator_range"
     ] == [8, 128]
-    assert rows_by_id["edit_transaction_auto_routing"]["external_gate"].startswith("A2 ")
     assert rows_by_id["ea_compaction_profiles"]["gates"]["range_validated"]["passed"] is False
 
     # per_role_enable_thinking validates ingest_long_context exclusion

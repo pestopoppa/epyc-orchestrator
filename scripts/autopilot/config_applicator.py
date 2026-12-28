@@ -130,6 +130,7 @@ HOT_SWAP_FEATURES = {
 
 # Parameters applied via env vars (require API restart)
 ENV_PARAMS = {
+    "edit_transaction": {"auto_routing": "ORCHESTRATOR_EDIT_TRANSACTION"},
     "memrl_retrieval": {
         "q_weight": "ORCHESTRATOR_MEMRL_RETRIEVAL_Q_WEIGHT",
         "min_similarity": "ORCHESTRATOR_MEMRL_RETRIEVAL_MIN_SIMILARITY",
@@ -1466,6 +1467,8 @@ class EnvRestartApplicator:
             section, param = key.split(".", 1)
             if section in ENV_PARAMS and param in ENV_PARAMS[section]:
                 env_var = ENV_PARAMS[section][param]
+                if env_var == "ORCHESTRATOR_EDIT_TRANSACTION" and isinstance(value, bool):
+                    value = int(value)
                 env_changes[env_var] = str(value)
         return env_changes
 

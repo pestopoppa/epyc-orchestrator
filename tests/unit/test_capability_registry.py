@@ -112,27 +112,26 @@ def test_repo_registry_contains_first_cohort_members() -> None:
     )
 
 
-def test_repo_registry_all_rows_are_placeholder() -> None:
-    """All rows must be promotion_state=placeholder (no live/promoted rows)."""
+def test_only_edit_transaction_is_promoted() -> None:
     caps = load_capability_registry()
-    non_placeholder = [
-        cap["id"]
+    assert [
+        cap["id"] for cap in caps if cap["promotion_state"] != "placeholder"
+    ] == ["edit_transaction_auto_routing"]
+    assert all(
+        cap["actionable_by"].startswith("gated:")
         for cap in caps
-        if cap.get("promotion_state") != "placeholder"
-    ]
-    assert not non_placeholder, (
-        f"rows must not be promoted until evidence-plane Phase 1: {non_placeholder}"
+        if cap["promotion_state"] == "placeholder"
     )
 
 
-def test_edit_transaction_auto_routing_is_operator_only_placeholder() -> None:
-    """A2 routing stays operator-owned until clean-window evidence exists."""
+def test_edit_transaction_auto_routing_has_cj26_evidence() -> None:
     caps = load_capability_registry()
-    edit_cap = next(
-        cap for cap in caps if cap["id"] == "edit_transaction_auto_routing"
-    )
-    assert edit_cap["actionable_by"] == "operator"
-    assert edit_cap["promotion_state"] == "placeholder"
+    edit_cap = next(cap for cap in caps if cap["id"] == "edit_transaction_auto_routing")
+    assert edit_cap["actionable_by"] == "autopilot"
+    assert edit_cap["promotion_state"] == "promoted"
+    assert edit_cap["evidence"]["protocol"] == "CJ-26-A2-V141"
+    assert "EIR@831e10554" in edit_cap["evidence"]["source"]
+    assert "epyc-root@c556e575f" in edit_cap["evidence"]["source"]
     assert edit_cap["risk"] == "high"
     assert isinstance(edit_cap["kill_condition"], str)
     assert edit_cap["kill_condition"].strip()

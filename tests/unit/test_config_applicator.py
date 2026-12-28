@@ -51,6 +51,16 @@ def test_ap3_restart_block_refuses_when_gpu_quiet_exclusive(
     assert _REAL_AP3_RESTART_BLOCK() is None
 
 
+@pytest.mark.parametrize(("enabled", "env_value"), [(True, "1"), (False, "0")])
+def test_edit_transaction_auto_routing_maps_to_runtime_env(
+    enabled: bool, env_value: str
+) -> None:
+    params = {"edit_transaction.auto_routing": enabled}
+    assert applicator.classify_params(params)["env_restart"] == params
+    env_changes = applicator.EnvRestartApplicator(restart=False).env_changes_for(params)
+    assert env_changes == {"ORCHESTRATOR_EDIT_TRANSACTION": env_value}
+
+
 def test_try_cheap_first_q_threshold_maps_to_live_env_alias() -> None:
     env_changes = applicator.EnvRestartApplicator(restart=False).env_changes_for(
         {"chat.try_cheap_first_q_threshold": 0.78}
