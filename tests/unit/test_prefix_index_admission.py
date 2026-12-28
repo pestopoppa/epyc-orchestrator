@@ -38,6 +38,10 @@ from src.scheduling.kv_pool_admission import SharedKVPoolAdmission
 
 URL = "http://localhost:8083"
 
+@pytest.fixture(autouse=True)
+def _fp_history_credit_opt_in(monkeypatch):
+    # KVU-15b: fp_history credit defaults OFF; these tests exercise it explicitly.
+    monkeypatch.setenv("ORCHESTRATOR_KV_FP_HISTORY_CREDIT_DISABLED_PORTS", "none")
 
 class Slots:
     """A mutable fake ``/slots`` table."""

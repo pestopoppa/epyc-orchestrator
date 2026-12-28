@@ -11,8 +11,9 @@ from src.scheduling.kv_pool_admission import (
 
 @pytest.mark.parametrize(
     ("setting", "port", "disabled"),
-    [(None, 8070, True), (None, 8083, False), ("", 8070, False),
-     ("none", 8070, False), ("8070,8083", 8070, True),
+    [(None, 8070, True), (None, 8083, True), ("", 8070, False),
+     ("none", 8070, False), ("none", 8083, False), ("8070", 8083, False),
+     ("*", 8083, True), ("8070,8083", 8070, True),
      ("8070,8083", 8083, True)],
 )
 def test_history_port_gate(monkeypatch, setting, port, disabled):
@@ -46,3 +47,18 @@ def test_disabled_history_keeps_slots_credit(monkeypatch):
     assert estimate == 1000
     assert info["cache_credit_source"] == "slots_text"
     assert info["cache_credit_unavailable"]["fp_history"] == "disabled_port"
+
+
+def test_default_grants_zero_fp_history_credit_but_records_telemetry(monkeypatch):
+    monkeypatch.delenv(KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV, raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_KV_POOL_CACHE_CREDIT_MARGIN_TOKENS", "0")
+    history = SimpleNamespace(lookup=Mock())
+    pool = SharedKVPoolAdmission(history=history, cross_process=False)
+    for port in (8070, 8083):
+        estimate, info = pool._credit(f"http://localhost:{port}", 4000, None,
+                                      {"chars": 12000}, None)
+        assert estimate == 4000
+        assert info["cache_credited_tokens"] == 0
+        assert info["prefill_tokens_est"] == 4000
+        assert info["cache_credit_unavailable"]["fp_history"] == "disabled_port"
+    history.lookup.assert_not_called()

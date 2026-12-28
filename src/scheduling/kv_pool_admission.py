@@ -201,6 +201,9 @@ _XP_STORE = ReservationStore(
 # prefix is credited (< 0 disables the credit: whole-prompt sizing).
 KV_POOL_CACHE_CREDIT_MARGIN_ENV = "ORCHESTRATOR_KV_POOL_CACHE_CREDIT_MARGIN_TOKENS"
 KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV = "ORCHESTRATOR_KV_FP_HISTORY_CREDIT_DISABLED_PORTS"
+# KVU-15b: fp_history credit is OFF on every port by default (74% miss rate, EIR@0edb998c6).
+# Env opt-in: "" / "none" = enabled everywhere; "8070,8083" = disable only those ports.
+DEFAULT_FP_HISTORY_CREDIT_DISABLED_PORTS = "*"
 DEFAULT_CACHE_CREDIT_MARGIN_TOKENS = 4096
 # Same ratio as context_limits.CONSERVATIVE_CHARS_PER_TOKEN (the estimator the
 # caller sizes the whole prompt with), so whole and suffix estimates agree.
@@ -530,14 +533,16 @@ class SharedKVPoolAdmission:
         ``facts`` carries ``matched_chars`` / ``prefix_tokens_est`` on a match,
         else ``reason``."""
         prompt_tokens = int(prompt_tokens)
-        disabled_ports = os.environ.get(KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV, "8070")
+        disabled_ports = os.environ.get(
+            KV_FP_HISTORY_CREDIT_DISABLED_PORTS_ENV, DEFAULT_FP_HISTORY_CREDIT_DISABLED_PORTS)
+        all_disabled = disabled_ports.strip() == "*"
         ports = {int(part.strip()) for part in disabled_ports.split(",")
                  if part.strip().isdigit()}
         try:
             port = urlparse(url).port
         except ValueError:
             port = None
-        if port in ports:
+        if all_disabled or port in ports:
             return prompt_tokens, {"reason": "disabled_port"}
         margin = self.cache_credit_margin()
         if margin < 0:

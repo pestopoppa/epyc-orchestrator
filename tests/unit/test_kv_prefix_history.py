@@ -39,6 +39,10 @@ HISTORY = SYSTEM + "".join(
 NEW_TURN = "<|im_start|>user\nnext: please continue.<|im_end|>\n<|im_start|>assistant\n"
 PROMPT = HISTORY + NEW_TURN
 
+@pytest.fixture(autouse=True)
+def _fp_history_credit_opt_in(monkeypatch):
+    # KVU-15b: fp_history credit defaults OFF; these tests exercise it explicitly.
+    monkeypatch.setenv("ORCHESTRATOR_KV_FP_HISTORY_CREDIT_DISABLED_PORTS", "none")
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
