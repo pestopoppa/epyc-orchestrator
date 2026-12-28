@@ -542,3 +542,14 @@ def replay_precheck(
 def replay_rejects(record: Mapping[str, Any] | None) -> bool:
     """True only for ``would_not_fire`` (the single status that skips the eval)."""
     return isinstance(record, Mapping) and record.get("status") == "would_not_fire"
+
+
+def rhe_generalization_veto(action: Mapping[str, Any]) -> dict[str, Any] | None:
+    """AP-RHE hook: ``None`` (no effect) unless ``AUTOPILOT_RHE_RUBRIC_GATE=1``; else the gate verdict."""
+    if str(os.environ.get("AUTOPILOT_RHE_RUBRIC_GATE", "0")).strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    import rhe_rubric_gate
+
+    text = " ".join(str(action.get(k, "")) for k in ("description", "content", "mutated_content", "diff"))
+    kind = surface_layer(action)[1] if "surface_layer" in globals() else "prompt"
+    return rhe_rubric_gate.evaluate_generalization_gate(text, kind="prompt" if kind == "prompt" else str(kind))

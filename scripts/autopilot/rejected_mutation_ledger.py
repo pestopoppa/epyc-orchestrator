@@ -138,6 +138,16 @@ def build_record(
     ][:20]
     if lint:
         record["interference_warnings"] = lint
+    # AP-RHE: additive, only when AUTOPILOT_RHE_RUBRIC_GATE=1 (flag-OFF record is byte-identical).
+    if str(os.environ.get("AUTOPILOT_RHE_RUBRIC_GATE", "0")).strip().lower() in {"1", "true", "yes", "on"}:
+        try:
+            import rhe_rubric_gate
+
+            gate = rhe_rubric_gate.evaluate_generalization_gate(diff)
+            record["rhe_generalization"] = {"veto": gate["veto"], "reasons": gate["reasons"]}
+            record["rhe_rubric_links"] = {"realization_id": record["diff_sha256"][:16], "rubric_ids": []}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("AP-RHE ledger hook failed: %s", exc)
     return record
 
 
