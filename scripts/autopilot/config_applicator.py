@@ -783,6 +783,96 @@ _AP3_ROLE_RESTART_BY_APPLY_KEY: dict[str, RoleRestartKnob] = {
     knob.apply_key: knob for knob in AP3_ROLE_RESTART_KNOB_SPECS.values()
 }
 
+W4_MOE_BUDGET = "LLAMA_ARG_MOE_SPEC_BUDGET"
+W4_MOE_MODEL_ROLE = "qwen4_35b_a3b_q4km_local"
+W4_DRAFT_SURFACE = (
+    "orchestration/model_registry.yaml:server_mode.<role>.draft_max,draft_p_split"
+)
+W4_MOE_KNOB = RoleRestartKnob(
+    "frontdoor_moe_spec_budget", "int", 0,
+    role="frontdoor",
+    registry_path=f"server_mode.frontdoor.recipe.env.{W4_MOE_BUDGET}",
+    lo=8,
+    hi=128,
+)
+W4_DRAFT_KNOBS = {
+    field: AP3_ROLE_RESTART_KNOB_SPECS[f"frontdoor_{field}"]
+    for field in ("draft_max", "draft_p_split")
+}
+_W4_DRAFT_RUNTIME_PATH = "roles.frontdoor.serving.launch.runtime.flags.spec"
+
+
+def w4_frontdoor_draft_spec(stack_priors_path: Path) -> dict[str, Any]:
+    """Return the active frontdoor launch spec read by the stack command builder."""
+    from src.registry.stack_priors import live_stack_role_records
+
+    try:
+        spec, _ = _resolve_dotted_parent(
+            {"roles": live_stack_role_records(stack_priors_path)},
+            f"{_W4_DRAFT_RUNTIME_PATH}.draft_max",
+        )
+    except ValueError:
+        return {}
+    if spec.get("enabled") is True and spec.get("draft_model_path"):
+        return spec
+    return {}
+
+
+def _w4_restart_overrides(
+    capability_row: dict[str, Any],
+    role: str,
+    env_overrides: dict[str, str],
+    registry_overrides: dict[str, Any],
+    registry_path: Path,
+    stack_priors_path: Path,
+) -> tuple[Path, dict[str, Any]] | None:
+    cap_id = capability_row.get("id")
+    surface = capability_row.get("surface")
+    if cap_id == "moe_spec_budget" and surface == W4_MOE_BUDGET:
+        value = env_overrides.get(W4_MOE_BUDGET)
+        if (
+            role != W4_MOE_KNOB.role
+            or registry_overrides
+            or set(env_overrides) != {W4_MOE_BUDGET}
+            or not isinstance(value, str)
+            or W4_MOE_KNOB.validate(value)
+        ):
+            raise ValueError(f"{W4_MOE_BUDGET} requires one bounded integer on frontdoor")
+        parent, leaf = _resolve_dotted_parent(
+            _load_yaml_mapping(registry_path), "server_mode.frontdoor.model_role"
+        )
+        if parent.get(leaf) != W4_MOE_MODEL_ROLE or parent.get("alias_of"):
+            raise ValueError(f"{W4_MOE_BUDGET} requires the Qwen4 frontdoor launch recipe")
+        # The launcher strips inherited LLAMA_ARG_* because argv owns the generic
+        # launch defaults. The role recipe is merged into the child environment later.
+        return registry_path, {
+            key: str(budget) for key, budget in W4_MOE_KNOB.registry_overrides(value).items()
+        }
+    if cap_id == "draft_max_p_split" and surface == W4_DRAFT_SURFACE:
+        if role != "frontdoor" or env_overrides or not registry_overrides:
+            raise ValueError("W4 draft trials require frontdoor draft registry overrides")
+        spec = w4_frontdoor_draft_spec(stack_priors_path)
+        overrides = {}
+        for field, knob in W4_DRAFT_KNOBS.items():
+            if knob.registry_path not in registry_overrides:
+                continue
+            value = registry_overrides[knob.registry_path]
+            if (
+                field not in spec
+                or (field == "draft_p_split" and spec.get("type") != "draft-tree")
+                or type(value) not in (int, float)
+                or (knob.kind == "int" and type(value) is not int)
+                or knob.validate(value)
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"invalid or inactive frontdoor {field} override: {value!r}")
+            overrides[f"{_W4_DRAFT_RUNTIME_PATH}.{field}"] = knob.coerce(value)
+        if len(overrides) != len(registry_overrides):
+            raise ValueError("unsupported W4 draft registry override")
+        # Role reload consumes the compiled launch spec without recompiling it.
+        return stack_priors_path, overrides
+    return None
+
 
 @dataclass(frozen=True)
 class _KnobFamily:
@@ -2985,6 +3075,24 @@ def execute_batched_restart_protocol(
 
     env_overrides = dict(env_overrides or {})
     registry_overrides = dict(registry_overrides or {})
+    try:
+        w4_overrides = _w4_restart_overrides(
+            capability_row or {}, role, env_overrides, registry_overrides,
+            registry_path, stack_priors_path,
+        )
+    except ValueError as exc:
+        return {"status": "error", "reason": "invalid_w4_override", "error": str(exc)}
+    if w4_overrides is not None:
+        missing_roles = set(resolve_restart_affected_roles(role, stack_priors_path=stack_priors_path))
+        missing_roles.difference_update(cleaned_affected)
+        if missing_roles:
+            return {
+                "status": "error",
+                "reason": "incomplete_w4_restart_scope",
+                "error": f"affected_roles is missing co-hosted roles: {sorted(missing_roles)}",
+            }
+        registry_path, registry_overrides = w4_overrides
+        env_overrides = {}
     prior_env = {key: os.environ.get(key) for key in env_overrides}
     prior_registry_bytes: bytes | None = None
     if registry_overrides:

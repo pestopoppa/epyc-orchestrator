@@ -1068,6 +1068,96 @@ def test_restart_role_rejects_registry_override_missing_parent_before_reload(
     assert calls == []
 
 
+@pytest.mark.parametrize("capability_id", ["moe_spec_budget", "draft_max_p_split"])
+def test_w4_batch_reaches_launch_config_and_restores_bytes(
+    capability_id: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from scripts.server.orchestrator_stack import _append_runtime_spec_args
+    from scripts.server.stack_env import build_launch_env
+    from src.registry import registry_loader
+
+    registry_path = tmp_path / "model_registry.yaml"
+    registry_before = b"""server_mode:
+  frontdoor:
+    model_role: qwen4_35b_a3b_q4km_local
+    recipe:
+      env: {}
+"""
+    registry_path.write_bytes(registry_before)
+    stack_priors_path = tmp_path / "stack_priors.yaml"
+    stack_priors_before = applicator.DEFAULT_STACK_PRIORS_PATH.read_bytes()
+    stack_priors_path.write_bytes(stack_priors_before)
+    load_server_mode = registry_loader.load_server_mode
+    monkeypatch.setattr(
+        registry_loader, "load_server_mode", lambda: load_server_mode(registry_path)
+    )
+    budget = applicator.W4_MOE_BUDGET
+    seen = []
+
+    def fake_reload(cmd, *, env, **_kwargs):
+        assert cmd[-2:] == ["reload", "frontdoor"]
+        if capability_id == "moe_spec_budget":
+            seen.append(build_launch_env("frontdoor", env).get(budget))
+        else:
+            spec = applicator.w4_frontdoor_draft_spec(stack_priors_path)
+            args = []
+            _append_runtime_spec_args(args, {"flags": {"spec": spec}}, "/unused/target.gguf")
+            seen.append(args[args.index("--spec-draft-n-max") + 1])
+
+    roles = applicator.resolve_restart_affected_roles("frontdoor", stack_priors_path=stack_priors_path)
+    result = applicator.execute_batched_restart_protocol(
+        role="frontdoor",
+        affected_roles=roles,
+        smoke_check=lambda *_args: True,
+        trial_runner=lambda _index: None,
+        n_trials=5,
+        capability_id=capability_id,
+        env_overrides={budget: "40"} if capability_id == "moe_spec_budget" else None,
+        registry_overrides=(
+            {"server_mode.frontdoor.acceleration.draft_max": 6}
+            if capability_id == "draft_max_p_split" else None
+        ),
+        registry_path=registry_path,
+        stack_priors_path=stack_priors_path,
+        pause_dispatch=False,
+        reload_runner=fake_reload,
+        wait_for_health_fn=lambda *_args, **_kwargs: True,
+    )
+    assert result["status"] == "ok", result
+    assert seen == (["40", None] if capability_id == "moe_spec_budget" else ["6", "4"])
+    assert registry_path.read_bytes() == registry_before
+    assert stack_priors_path.read_bytes() == stack_priors_before
+
+
+@pytest.mark.parametrize(
+    ("capability_id", "env", "overrides"),
+    [
+        ("moe_spec_budget", {"LLAMA_ARG_MOE_SPEC_BUDGET": "7"}, {}),
+        ("moe_spec_budget", {"LLAMA_ARG_MOE_SPEC_BUDGET": "129"}, {}),
+        ("draft_max_p_split", {}, {"server_mode.frontdoor.acceleration.draft_max": 9}),
+        ("draft_max_p_split", {}, {"server_mode.frontdoor.acceleration.draft_p_split": 0.3}),
+    ],
+)
+def test_w4_batch_rejects_out_of_range_or_inert_settings(
+    capability_id: str, env: dict, overrides: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_restart(**_kwargs):
+        pytest.fail("invalid W4 settings must fail before restart")
+
+    monkeypatch.setattr(applicator, "restart_role", unexpected_restart)
+    result = applicator.execute_batched_restart_protocol(
+        role="frontdoor",
+        affected_roles=["frontdoor"],
+        smoke_check=lambda *_args: True,
+        trial_runner=lambda _index: None,
+        n_trials=5,
+        capability_id=capability_id,
+        env_overrides=env,
+        registry_overrides=overrides,
+    )
+    assert result["reason"] == "invalid_w4_override"
+
+
 def test_apply_params_marks_env_restart_failure() -> None:
     def fail_env_params(_params, restart=True, url=applicator.ORCHESTRATOR_URL):
         return {"status": "error", "error": "reload failed"}

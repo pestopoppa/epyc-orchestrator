@@ -249,9 +249,9 @@ def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
     assert summary["blocked_count"] == 5
     assert summary["promoted_count"] == 0
     assert summary["gate_pass_counts"] == {
-        "descriptor_and_applicator_wired": 0,
-        "range_validated": 0,
-        "kill_condition_written": 1,
+        "descriptor_and_applicator_wired": 1,
+        "range_validated": 4,
+        "kill_condition_written": 5,
         "shadowed_trial_attested": 0,
     }
 
@@ -262,25 +262,27 @@ def test_real_registry_dry_run_audit_is_deterministic_and_fail_closed() -> None:
         assert row["qualifies_for_promotion"] is False
         assert row["status"] == "blocked"
         assert row["gates"]["shadowed_trial_attested"]["passed"] is False
+        assert row["external_gate_cleared"] is False
 
-    # edit_transaction_auto_routing already carries a concrete kill_condition
-    assert rows_by_id["edit_transaction_auto_routing"]["gates"]["kill_condition_written"]["passed"] is True
-    assert rows_by_id["edit_transaction_auto_routing"]["external_gate_cleared"] is True
+    moe = rows_by_id["moe_spec_budget"]
+    assert moe["roles"] == ["frontdoor"]
+    assert moe["gates"]["descriptor_and_applicator_wired"]["passed"] is True
+    assert moe["gates"]["range_validated"]["evidence"]["applicator_bounds_checked"][0][
+        "applicator_range"
+    ] == [8, 128]
+    assert rows_by_id["edit_transaction_auto_routing"]["external_gate"].startswith("A2 ")
+    assert rows_by_id["ea_compaction_profiles"]["gates"]["range_validated"]["passed"] is False
 
     # per_role_enable_thinking validates ingest_long_context exclusion
     thinking_ev = rows_by_id["per_role_enable_thinking"]["gates"]["descriptor_and_applicator_wired"]["evidence"]
     assert thinking_ev["ingest_long_context_protected"] is True
 
-    # draft_max_p_split catches missing architect_general knob AND max=64 > applicator hi=8
     draft_row = rows_by_id["draft_max_p_split"]
-    assert any(
-        "architect_general" in reason
-        for reason in draft_row["gates"]["descriptor_and_applicator_wired"]["reasons"]
-    )
-    assert any(
-        "exceeds applicator bound" in reason
-        for reason in draft_row["gates"]["range_validated"]["reasons"]
-    )
+    assert draft_row["roles"] == ["frontdoor"]
+    assert draft_row["gates"]["range_validated"]["passed"] is True
+    assert draft_row["gates"]["descriptor_and_applicator_wired"]["reasons"] == [
+        "draft_p_split requires an active draft-tree launch on frontdoor"
+    ]
 
     assert DEFAULT_CAPABILITY_REGISTRY.read_bytes() == prod_before
 
@@ -653,12 +655,30 @@ def test_apply_idempotency_and_audit_log_emission(tmp_path: Path) -> None:
     assert rec2["promoted_ids"] == []
 
 
+def test_operator_external_gate_blocks_promotion_with_all_four_gates_passed(tmp_path: Path) -> None:
+    capability = _operator_ready_edit_routing_row(
+        external_gate="A2 clean-window A/B and scoped-root attestation",
+    )
+    report, rc = pw.run_promotion_pass(
+        registry_path=_write_fixture_registry(tmp_path, [capability]),
+        capability_ids=[capability["id"]],
+        wiring=_passing_wiring(),
+        attestations=[_synthetic_attestation(capability["id"])],
+    )
+    assert rc == 0
+    row = report["rows"][0]
+    assert row["all_gates_passed"] is True
+    assert row["external_gate_cleared"] is False
+    assert row["qualifies_for_promotion"] is False
+
+
 def test_cli_dry_run_report_out_and_missing_attestation_fail(tmp_path: Path) -> None:
     report_out = tmp_path / "report.json"
     audit_log = tmp_path / "audit.jsonl"
 
     rc = pw.main(
         [
+            "--dry-run",
             "--report-out",
             str(report_out),
             "--audit-log",

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import re
 import sys
@@ -108,6 +109,7 @@ class WiringContext:
     hot_swap_features: frozenset[str] = field(default_factory=frozenset)
     env_params: dict[str, dict[str, str]] = field(default_factory=dict)
     role_restart_knobs: dict[str, Any] = field(default_factory=dict)
+    frontdoor_draft_spec: dict[str, Any] = field(default_factory=dict)
     kv_compact_params: dict[str, str] = field(default_factory=dict)
     review_plane_knobs: dict[str, Any] = field(default_factory=dict)
     numeric_surfaces: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
@@ -177,6 +179,7 @@ def load_wiring_context(
     model_descriptors_path: Path | None = DEFAULT_MODEL_DESCRIPTORS_PATH,
     model_registry_path: Path | None = DEFAULT_MODEL_REGISTRY_PATH,
     review_plane_knobs_path: Path | None = DEFAULT_REVIEW_PLANE_KNOBS_PATH,
+    stack_priors_path: Path = config_applicator.DEFAULT_STACK_PRIORS_PATH,
     known_protocols: Sequence[str] | None = None,
 ) -> WiringContext:
     """Inspect real repository descriptor and applicator wiring."""
@@ -224,6 +227,7 @@ def load_wiring_context(
             if isinstance(mapping, dict)
         },
         role_restart_knobs=role_restart_knobs,
+        frontdoor_draft_spec=config_applicator.w4_frontdoor_draft_spec(stack_priors_path),
         kv_compact_params={
             str(k): str(v)
             for k, v in getattr(config_applicator, "KV_COMPACT_PARAMS", {}).items()
@@ -296,6 +300,8 @@ def _collect_matching_knob_specs(
     surface = str(cap.get("surface") or "").strip()
     roles = [str(r).strip() for r in (cap.get("roles") or []) if str(r).strip()]
     fields = _parse_role_registry_surface(surface)
+    if cap.get("id") == "moe_spec_budget" and surface == config_applicator.W4_MOE_BUDGET:
+        return [config_applicator.W4_MOE_KNOB]
     matched: list[Any] = []
     if fields:
         field_matched: list[Any] = []
@@ -368,7 +374,18 @@ def _evaluate_descriptor_and_applicator(
             reasons.append("restart applicator lacks valid batched_restart trial_protocol")
         else:
             surface_fields = _parse_role_registry_surface(surface)
-            if kind == "env" and not surface_fields:
+            if cap_id == "moe_spec_budget" and surface == config_applicator.W4_MOE_BUDGET:
+                knob = config_applicator.W4_MOE_KNOB
+                app_row = wiring.model_registry_server_mode.get(knob.role, {})
+                recipe = app_row.get("recipe") if isinstance(app_row, Mapping) else None
+                applicator_ok = (
+                    roles == [knob.role]
+                    and isinstance(recipe, Mapping)
+                    and isinstance(recipe.get("env"), Mapping)
+                )
+                if not applicator_ok:
+                    reasons.append("W4 MoE budget requires the frontdoor launch recipe.env mapping")
+            elif kind == "env" and not surface_fields:
                 env_targets = _all_env_targets(wiring.env_params)
                 knob_env_match = any(
                     str(_knob_attr(k, "registry_path", "") or "") == surface
@@ -411,6 +428,24 @@ def _evaluate_descriptor_and_applicator(
                     reasons.extend(mismatched_pairs)
                 if not missing_pairs and not mismatched_pairs:
                     applicator_ok = True
+                    if cap_id == "draft_max_p_split" and surface == config_applicator.W4_DRAFT_SURFACE:
+                        applicator_ok = (
+                            roles == ["frontdoor"]
+                            and wiring.frontdoor_draft_spec.get("type") == "draft-tree"
+                            and all(field in wiring.frontdoor_draft_spec for field in surface_fields)
+                            and all(
+                                any(
+                                    _knob_attr(knob, "registry_path") == spec.registry_path
+                                    and _knob_attr(knob, "role") == spec.role
+                                    for knob in wiring.role_restart_knobs.values()
+                                )
+                                for spec in config_applicator.W4_DRAFT_KNOBS.values()
+                            )
+                        )
+                        if not applicator_ok:
+                            reasons.append(
+                                "draft_p_split requires an active draft-tree launch on frontdoor"
+                            )
             else:
                 reasons.append(
                     f"restart surface {surface!r} has no recognized applicator binding"
@@ -481,7 +516,17 @@ def _evaluate_descriptor_and_applicator(
                 not in _ACTIVE_SPEC_EXCLUDED
                 and bool(d["acceleration"].get("draft_compat"))
                 and "draft_max" in d["acceleration"]
-                and ("p_split" in d["acceleration"] or "draft_p_split" in d["acceleration"])
+                and (
+                    "p_split" in d["acceleration"]
+                    or "draft_p_split" in d["acceleration"]
+                    or (
+                        surface == config_applicator.W4_DRAFT_SURFACE
+                        and role == "frontdoor"
+                        and "draft_p_split" in wiring.frontdoor_draft_spec
+                        and d["acceleration"]["spec_type"] == wiring.frontdoor_draft_spec.get("type")
+                        and d["acceleration"]["draft_max"] == wiring.frontdoor_draft_spec.get("draft_max")
+                    )
+                )
                 for d in descs
             )
             if not spec_ready:
@@ -494,13 +539,18 @@ def _evaluate_descriptor_and_applicator(
             descs = wiring.descriptors_by_role.get(role, [])
             if not descs:
                 continue
-            has_moe_spec = any(
-                isinstance(d.get("acceleration"), Mapping)
-                and (
-                    "moe_spec_budget" in d["acceleration"]
-                    or "LLAMA_ARG_MOE_SPEC_BUDGET" in d["acceleration"]
+            sm = wiring.model_registry_server_mode.get(role, {})
+            has_moe_spec = (
+                role == config_applicator.W4_MOE_KNOB.role
+                and isinstance(sm, Mapping)
+                and not sm.get("alias_of")
+                and sm.get("model_role") == config_applicator.W4_MOE_MODEL_ROLE
+                and any(
+                    d.get("arch") == "qwen4exp"
+                    and isinstance(d.get("role_bindings"), Mapping)
+                    and config_applicator.W4_MOE_MODEL_ROLE in d["role_bindings"].get("roles", [])
+                    for d in descs
                 )
-                for d in descs
             )
             if not has_moe_spec:
                 descriptor_reasons.append(
@@ -579,7 +629,7 @@ def _evaluate_descriptor_and_applicator(
 
 
 def _is_real_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def _validate_range_spec(
@@ -892,11 +942,10 @@ def evaluate_capability_row(
     actionable_by = str(cap.get("actionable_by") or "").strip()
     promotion_state = str(cap.get("promotion_state") or "").strip()
 
-    external_gate: str | None = None
-    external_gate_cleared = True
+    external_gate = str(cap.get("external_gate") or "").strip() or None
     if actionable_by.startswith("gated:"):
         external_gate = actionable_by.removeprefix("gated:").strip()
-        external_gate_cleared = False
+    external_gate_cleared = external_gate is None
 
     gates = {
         "descriptor_and_applicator_wired": _evaluate_descriptor_and_applicator(
@@ -1305,7 +1354,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Path to JSON/YAML shadowed trial attestation receipts.",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Audit gates without changing the registry (default).",
+    )
+    mode.add_argument(
         "--apply",
         action="store_true",
         help="Apply qualifying operator -> autopilot flips (requires --out or --yes-modify-production).",
