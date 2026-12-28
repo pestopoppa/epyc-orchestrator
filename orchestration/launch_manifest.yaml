@@ -382,6 +382,7 @@ embedding:
     threads: 2
     slots: 4
     pooling: mean
+    kv_unified: true  # KVU-10 live rollout (:8090)
     flash_attn: false
     # 2026-09-26 UFH-12 Phase 0: private weights so the per-instance membind
     # below is REAL. Under shared mmap the GGUF's pages sit wherever the first
@@ -1155,7 +1156,7 @@ aux_services:
     verify_ggml_linkage: true
     health_path: /health
     health_timeout: 120
-    model_label: KnowLine-4B-Gen5.5 Q8_0 + DM-LoRA v4 (MI210 ROCm0 -ngl 99, priority decider)
+    model_label: KnowLine-4B-Gen5.5 Q8_0 + DM-LoRA v5 (MI210 ROCm0 -ngl 99, priority decider)
     log: routing_decider_priority.log
 
   - name: embedder_gpu
@@ -1184,6 +1185,7 @@ aux_services:
            "-t", "2", "-tb", "2",
            "--host", "127.0.0.1",
            "--port", "8099",
+           "--kv-unified",
            "--no-webui"]
     cpuset: "184-191"
     env:

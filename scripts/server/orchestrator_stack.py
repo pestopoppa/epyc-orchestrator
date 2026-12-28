@@ -1150,6 +1150,8 @@ def _build_embedding_command(port: int) -> list[str]:
     # (a membind over shared-mmap pages is accepted and does nothing).
     if recipe.get("no_mmap"):
         cmd.append("--no-mmap")
+    if recipe.get("kv_unified"):
+        cmd.append("--kv-unified")
     return cmd
 
 
@@ -3325,16 +3327,25 @@ def _dm_lora_adapter(service) -> tuple[str, Path] | None:
     from src.typed_decisions.predispatch_classifier import (
         DM_LORA_V3_ADAPTER,
         DM_LORA_V4_ADAPTER,
+        DM_LORA_V5_ADAPTER,
         dm_lora_v3_profile_active,
+        dm_lora_v4_profile_active,
     )
 
     lora_dir = _PATHS["models_dir"] / "lora"
     v3 = lora_dir / DM_LORA_V3_ADAPTER
     v4 = lora_dir / DM_LORA_V4_ADAPTER
+    v5 = lora_dir / DM_LORA_V5_ADAPTER
     if dm_lora_v3_profile_active():
         if not v3.is_file():
             raise FileNotFoundError(f"Requested DM-LoRA v3 adapter is missing: {v3}")
         return "v3", v3
+    if dm_lora_v4_profile_active():
+        if not v4.is_file():
+            raise FileNotFoundError(f"Requested DM-LoRA v4 adapter is missing: {v4}")
+        return "v4", v4
+    if v5.is_file():
+        return "v5", v5
     if v4.is_file():
         return "v4", v4
     if v3.is_file():

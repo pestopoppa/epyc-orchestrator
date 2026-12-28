@@ -67,6 +67,9 @@ PORT_KERNEL_ENV = {
         "GGML_CUDA_NO_PINNED": "1",
         "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
         "LLAMA_SNAPSLOT_CKPT": "1",
+        "GGML_IQK_MXFP4": "1",
+        "GGML_IQK_MXFP4_ZMM": "1",
+        "GGML_IQK_MXFP4_FUSE_UPGATE": "1",
     },
     8102: {"HIP_VISIBLE_DEVICES": "1", "LLAMA_SNAPSLOT_CKPT": "1"},
 }
@@ -75,7 +78,7 @@ PROVENANCE = {
     "DS41-CED.2": "EIR@683964e86 (LLAMA_DSV41_CED_TAIL=2688 -b 36864 -ub 512, bit-exact +50.6% prefill)",
     "DS41F-CACHE-HYDRATION": "EIR@520ffdbe4 (--cache-ram 16384, 1,166x warm hydration)",
     "V14-KERNEL-ENV": (
-        "v14@3be46ad2a (ggml-lever-registry.def and llama-gdn-kvbuffer.cpp). "
+        "v14.1@3c53936fc (ggml-lever-registry.def and llama-gdn-kvbuffer.cpp). "
         "Qwen3.8-27B GGUF is qwen35, an accepted GDN architecture, but "
         "llama-memory-recurrent.cpp requires CPU-only placement and F32 state. "
         "KVBuffer is omitted on :8083 and the requested :8070 setting is inert on MI210. "
@@ -222,7 +225,7 @@ def apply_v14(
     if port == 8074:
         if verify_paths and (not template_path or not Path(template_path).is_file()):
             raise V14CutoverError(f"chat template missing: {template_path!r}")
-        out = [arg for arg in out if arg != "--metrics"]
+        out = [arg for arg in out if arg not in ("--metrics", "--mmap", "--no-mmap")]
         out = _strip(out, ("--cache-ram", "--ctx-checkpoints", "--chat-template-file"))
         out = _strip(out, ("-b", "--batch-size", "-ub", "--ubatch-size"))
         out += [
@@ -237,6 +240,7 @@ def apply_v14(
             "--chat-template-file",
             str(template_path),
             "--metrics",
+            "--mmap",
         ]
         if gpu_moe_split is None and gpu_moe_layers is None:
             gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled)

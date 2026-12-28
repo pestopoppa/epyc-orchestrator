@@ -84,6 +84,7 @@ def test_8074_replaces():
         "--chat-template-file",
         m.DS41F_TEMPLATE,
         "--metrics",
+        "--mmap",
         "-tb",
         "48",
         "--threads-http",
@@ -104,6 +105,9 @@ def test_8074_replaces():
                 "GGML_CUDA_NO_PINNED": "1",
                 "LLAMA_SHARE_COMPUTE_BUFFERS": "1",
                 "LLAMA_SNAPSLOT_CKPT": "1",
+                "GGML_IQK_MXFP4": "1",
+                "GGML_IQK_MXFP4_ZMM": "1",
+                "GGML_IQK_MXFP4_FUSE_UPGATE": "1",
             },
         ),
         (
