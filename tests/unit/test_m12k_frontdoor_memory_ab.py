@@ -304,3 +304,41 @@ def test_live_stop_on_futility(tmp_path, monkeypatch, capsys):
     assert m.main([*args, "--resume"]) == 0
     assert len(seen) == 4
     assert json.loads(capsys.readouterr().out) == receipt
+
+
+def test_concurrent_pairs_preserve_order_and_stop_at_scored_look():
+    from threading import Barrier
+
+    def response(payload):
+        return {
+            "status": 503 if payload["prompt"] == "p1" else 200,
+            "text": "yes",
+            "latency_s": 0.1,
+        }
+
+    options = {"futility_looks": [4, 7], "stop_on_futility": True}
+    sequential = m.run_ab(ITEMS, response, **options)
+    first_batch = Barrier(3, timeout=5)
+    seen = {item["prompt"]: [] for item in ITEMS}
+    checkpoints = []
+
+    def sender(payload):
+        prompt = payload["prompt"]
+        seen[prompt].append("on" if payload["episodic_lookups"] else "off")
+        if prompt in {"p0", "p1", "p2"} and len(seen[prompt]) == 1:
+            first_batch.wait()
+        return response(payload)
+
+    concurrent = m.run_ab(
+        ITEMS, sender, concurrency=3, save=lambda pairs: checkpoints.append(len(pairs)), **options
+    )
+
+    assert concurrent == sequential
+    assert [pair["id"] for pair in concurrent["pairs"]] == [item["id"] for item in ITEMS[:5]]
+    assert seen == {
+        item["prompt"]: list(arms) if index < 5 else []
+        for index, (item, arms) in enumerate(zip(ITEMS, m.abba_order(len(ITEMS)), strict=True))
+    }
+    assert concurrent["futility_checks"][0]["look"] == 4
+    assert concurrent["futility_checks"][0]["verdict"] == m.ROUTING_FUTILITY
+    assert checkpoints == [3, 5]

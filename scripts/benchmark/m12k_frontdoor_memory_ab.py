@@ -19,6 +19,8 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -191,12 +193,15 @@ def run_ab(
     base_url: str = "http://localhost:8000",
     seed: int = 0,
     *,
+    concurrency: int = 1,
     completed: Sequence[dict[str, Any]] = (),
     futility_looks: Sequence[int] = DEFAULT_LOOKS,
     stop_on_futility: bool = False,
     save: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """prompts: [{id, prompt, answer}]. sender(payload)->{status,text,latency_s,cost}."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be positive")
     order = abba_order(len(prompts))
     pairs = list(completed)
     checks = []
@@ -216,9 +221,7 @@ def run_ab(
         checks.append({"look": n_scored, **counts, "verdict": ROUTING_FUTILITY if futile else "OK"})
         return futile and stop_on_futility
 
-    stopped = any(check_look(pair, index) for index, pair in enumerate(pairs, start=1))
-    start = len(prompts) if stopped else len(pairs)
-    for item, arms in zip(prompts[start:], order[start:], strict=True):
+    def run_pair(item: dict[str, Any], arms: tuple[str, str]) -> dict[str, Any]:
         res: dict[str, Any] = {}
         for arm in arms:
             payload = {
@@ -245,12 +248,32 @@ def run_ab(
                 "cost": r6(res[arm].get("cost", 0.0)),
                 **{field: res[arm].get(field) for field in ROUTING_FIELDS},
             }
-        pairs.append(pair)
-        if save is not None:
-            save(pairs)
-        if check_look(pair, len(pairs)):
-            stopped = True
-            break
+        return pair
+
+    stopped = any(check_look(pair, index) for index, pair in enumerate(pairs, start=1))
+    executor_context = (
+        ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else nullcontext()
+    )
+    with executor_context as executor:
+        while not stopped and len(pairs) < len(prompts):
+            start = len(pairs)
+            size = concurrency
+            if stop_on_futility:
+                # Each pair can contribute at most one scored result. Voids may delay the look.
+                next_look = min(
+                    (look for look in futility_looks if look > n_scored),
+                    default=n_scored + size,
+                )
+                size = min(size, next_look - n_scored)
+            if executor is None:
+                pairs.append(run_pair(prompts[start], order[start]))
+            else:
+                end = start + size
+                batch = list(executor.map(run_pair, prompts[start:end], order[start:end]))
+                pairs.extend(batch)
+            if save is not None:
+                save(pairs)
+            stopped = any(check_look(pairs[index], index + 1) for index in range(start, len(pairs)))
     summary = summarize(pairs, seed)
     summary["futility_checks"] = checks
     if stopped and summary["verdict"] == "OK":
@@ -295,18 +318,18 @@ def summarize(pairs: list[dict[str, Any]], seed: int = 0) -> dict[str, Any]:
     }
 
 
-def dry_run_fixture() -> dict[str, Any]:
+def dry_run_fixture(concurrency: int = 1) -> dict[str, Any]:
     items = [{"id": f"q{i}", "prompt": f"p{i}", "answer": "yes"} for i in range(8)]
 
     def sender(p: dict[str, Any]) -> dict[str, Any]:
         good = True
         return {"status": 200, "text": "yes" if good else "no", "latency_s": 0.1, "cost": 0.0}
 
-    return {"mode": "dry-run", **run_ab(items, sender)}
+    return {"mode": "dry-run", **run_ab(items, sender, concurrency=concurrency)}
 
 
 def write_checkpoint(path: Path, data: dict[str, Any]) -> None:
-    """Replace the checkpoint atomically after a complete pair."""
+    """Replace the checkpoint atomically after a complete batch."""
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
@@ -325,7 +348,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--prompts", help="JSON prompt list or nested UFH-13 suite")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
-    ap.add_argument("--checkpoint", type=Path, help="Save each completed pair to this file")
+    ap.add_argument("--checkpoint", type=Path, help="Save completed pairs after each batch")
+    ap.add_argument("--concurrency", type=int, default=1, help="Maximum concurrent pairs")
     ap.add_argument("--resume", action="store_true", help="Continue from --checkpoint")
     ap.add_argument("--max-items", type=int, help="Cap total pairs, including resumed pairs")
     ap.add_argument(
@@ -337,6 +361,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument("--stop-on-futility", action="store_true")
     a = ap.parse_args(argv)
+    if a.concurrency < 1:
+        ap.error("--concurrency must be positive")
     if any(look < 1 for look in a.futility_looks):
         ap.error("--futility-looks must be positive")
     if a.resume and not a.checkpoint:
@@ -355,7 +381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.checkpoint and a.checkpoint.exists() and not a.resume:
         ap.error("checkpoint already exists, use --resume")
     if a.dry_run:
-        receipt = dry_run_fixture()
+        receipt = dry_run_fixture(concurrency=a.concurrency)
         rc = 0
     else:
         import urllib.error
@@ -427,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sender,
             a.base_url,
             a.seed,
+            concurrency=a.concurrency,
             completed=completed,
             futility_looks=a.futility_looks,
             stop_on_futility=a.stop_on_futility,
