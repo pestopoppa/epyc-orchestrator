@@ -174,6 +174,7 @@ def build_purge_report(
     *,
     targets: tuple[PurgeTarget, ...] = DEFAULT_TARGETS,
     applied: bool = False,
+    purge_before_trial: int | None = None,
 ) -> dict[str, Any]:
     removable: list[dict[str, Any]] = []
     retryable: list[dict[str, Any]] = []
@@ -182,21 +183,40 @@ def build_purge_report(
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        for target in targets:
-            if _entry_matches_target(entry, target):
-                matched_keys.add(target.key)
-                removable_indices.add(index)
-                removable.append(
-                    {
-                        "index": index,
-                        "target_key": target.key,
-                        "pattern": entry.get("pattern"),
-                        "source_trial": entry.get("source_trial"),
-                        "reason": entry.get("reason", ""),
-                        "rationale": target.rationale,
-                    }
+        source_trial = entry.get("source_trial")
+        target = next((target for target in targets if _entry_matches_target(entry, target)), None)
+        if purge_before_trial is not None and purge_before_trial > 0:
+            if (
+                type(source_trial) is int
+                and 0 <= source_trial < purge_before_trial
+                and entry.get("severity") != "crash"
+            ):
+                target_key = f"era_fenced_pre_trial_{purge_before_trial}"
+                rationale = (
+                    "Automated entry from superseded instrument/kernel era "
+                    f"(source_trial < {purge_before_trial})."
                 )
-                break
+            else:
+                target_key = None
+        elif target is not None:
+            target_key = target.key
+            rationale = target.rationale
+        else:
+            target_key = None
+        if target_key is not None:
+            if target is not None:
+                matched_keys.add(target.key)
+            removable_indices.add(index)
+            removable.append(
+                {
+                    "index": index,
+                    "target_key": target_key,
+                    "pattern": entry.get("pattern"),
+                    "source_trial": source_trial,
+                    "reason": entry.get("reason", ""),
+                    "rationale": rationale,
+                }
+            )
         retry_target = retryable_reexploration_target(entry, targets=targets)
         if retry_target is not None:
             retryable.append(
@@ -237,11 +257,14 @@ def apply_purge(
     document: dict[str, Any],
     *,
     targets: tuple[PurgeTarget, ...] = DEFAULT_TARGETS,
+    purge_before_trial: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     entries = document.get("blacklist") or []
     if not isinstance(entries, list):
         raise ValueError("field 'blacklist' must be a list")
-    report = build_purge_report(entries, targets=targets, applied=True)
+    report = build_purge_report(
+        entries, targets=targets, applied=True, purge_before_trial=purge_before_trial
+    )
     remove_indices = {
         int(item["index"])
         for item in report["removable_entries"]
@@ -370,6 +393,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Required with --apply; must equal {APPROVAL_TOKEN}",
     )
     parser.add_argument("--backup-dir", type=Path, default=None)
+    parser.add_argument(
+        "--purge-before-trial",
+        type=int,
+        default=None,
+        help="With a positive cutoff, purge automated non-crash entries from earlier trials",
+    )
     parser.add_argument("--report-json", type=Path, default=None)
     parser.add_argument("--report-md", type=Path, default=None)
     parser.add_argument("--print-md", action="store_true")
@@ -391,11 +420,11 @@ def main(argv: list[str] | None = None) -> int:
         backup_dir.mkdir(parents=True, exist_ok=True)
         backup_path = backup_dir / f"{args.blacklist.name}.bak-p0_3-{_utc_stamp()}"
         backup_path.write_text(args.blacklist.read_text(encoding="utf-8"), encoding="utf-8")
-        next_document, report = apply_purge(document)
+        next_document, report = apply_purge(document, purge_before_trial=args.purge_before_trial)
         report["backup_path"] = str(backup_path)
         _write_yaml_atomic(args.blacklist, next_document)
     else:
-        report = build_purge_report(entries)
+        report = build_purge_report(entries, purge_before_trial=args.purge_before_trial)
 
     write_report(report, args.report_json, args.report_md)
     if args.print_md:

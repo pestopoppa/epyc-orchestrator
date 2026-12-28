@@ -140,3 +140,62 @@ def test_main_apply_writes_backup_and_report(tmp_path) -> None:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["applied"] is True
     assert report["backup_path"] == str(backups[0])
+
+
+def test_main_era_fenced_purge(tmp_path) -> None:
+    document = _sample_document()
+    entries = document["blacklist"]
+    entries[-1]["source_trial"] = 664
+    entries.extend(
+        [
+            {"source_trial": 0, "reason": "first automated trial"},
+            {"source_trial": 663, "reason": "last trial of the superseded era"},
+            {"source_trial": 662, "severity": "crash"},
+            {"source_trial": None},
+            {"source_trial": True},
+            {"source_trial": 3.0},
+            {"source_trial": "3"},
+        ]
+    )
+    path = tmp_path / "failure_blacklist.yaml"
+    original = yaml.safe_dump(document, sort_keys=False).encode("utf-8")
+    path.write_bytes(original)
+    report_path = tmp_path / "reports" / "report.json"
+    backup_dir = tmp_path / "backups"
+    args = [
+        "--blacklist",
+        str(path),
+        "--purge-before-trial",
+        "664",
+        "--backup-dir",
+        str(backup_dir),
+        "--report-json",
+        str(report_path),
+    ]
+
+    assert purge.main([*args, "--apply"]) == 2
+    assert path.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not report_path.exists()
+
+    assert purge.main(args) == 0
+    assert path.read_bytes() == original
+    planned = json.loads(report_path.read_text(encoding="utf-8"))
+    assert planned["applied"] is False
+    assert [item["source_trial"] for item in planned["removable_entries"]] == [655, 0, 663]
+    for item in planned["removable_entries"]:
+        assert item["target_key"] == "era_fenced_pre_trial_664"
+        assert item["rationale"] == (
+            "Automated entry from superseded instrument/kernel era (source_trial < 664)."
+        )
+
+    assert purge.main([*args, "--apply", "--approval-token", purge.APPROVAL_TOKEN]) == 0
+    remaining = entries[:1] + entries[2:7] + entries[9:]
+    assert yaml.safe_load(path.read_text(encoding="utf-8")) == {"blacklist": remaining}
+    (backup_path,) = backup_dir.glob("failure_blacklist.yaml.bak-p0_3-*")
+    assert backup_path.read_bytes() == original
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["applied"] is True
+    assert report["backup_path"] == str(backup_path)
+    assert report["entry_count_after"] == len(remaining)
+    assert report["removable_entries"] == planned["removable_entries"]
