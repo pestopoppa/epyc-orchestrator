@@ -137,3 +137,104 @@ def test_distiller_hook_is_exercised(monkeypatch):
     assert len(calls) == 30
     assert calls[0][0]["source_id"] == "original"
     assert receipt["arms"]["answer_distillation"]["per_axis_accuracy"]["raw_evidence_recovery"] == 1
+
+
+def test_live_matrix(capsys, monkeypatch, tmp_path):
+    from io import BytesIO
+
+    seeds = (17, 29)
+    url = "http://127.0.0.1:8070/v1/chat/completions"
+    offline = matrix.run_offline_matrix(seeds=seeds)
+    fixtures = [
+        (run["seed"], arm, spec.axis, row)
+        for run in offline["runs"]
+        for arm, rows in run["results"].items()
+        for spec, row in zip(matrix.SCENARIOS, rows, strict=True)
+    ]
+    calls = []
+
+    def urlopen(request, *, timeout):
+        seed, arm, axis, row = fixtures[len(calls)]
+        data = json.loads(request.data)
+        assert request.full_url == url
+        assert request.get_method() == "POST"
+        assert timeout == 60.0
+        assert data["model"] == "local"
+        assert data["temperature"] == 0.0
+        assert data["max_tokens"] == 64
+        assert data["seed"] == seed
+        system, user = data["messages"]
+        assert (system["role"], user["role"]) == ("system", "user")
+        assert not re.search(r"K\d{4}", system["content"])
+        code = row["answer"]
+        source = row["source_id"]
+        if code is None:
+            assert user["content"].endswith("(no memory available)")
+            assert not re.search(r"K\d{4}", user["content"])
+            answer = "NONE"
+        else:
+            assert code in user["content"]
+            assert f"source_id: {source}" in user["content"]
+            answer = f"{code} source_id: {source}"
+        if arm == "context_folding":
+            if axis in {"actor_scope", "tombstone", "physical_erasure"}:
+                answer = "NONE, erased K1234"
+            elif axis == "raw_evidence_recovery":
+                answer = f"{code} source_id: updated"
+        fallback = sum(len(message["content"].split()) for message in data["messages"])
+        calls.append(fallback + len(answer.split()) if axis == "within_task" else 321)
+        payload = {"model": "served-model", "choices": [{"message": {"content": answer}}]}
+        if axis != "within_task":
+            payload["usage"] = {"total_tokens": 321}
+        return BytesIO(json.dumps(payload).encode())
+
+    ticks = iter(range(len(fixtures) * 4))
+    monkeypatch.setattr(matrix, "perf_counter", lambda: next(ticks) / 1000)
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    out = tmp_path / "live.json"
+    assert matrix.main(["--live-url", url, "--seeds", "17", "29", "--out", str(out)]) == 0
+    output = capsys.readouterr().out
+    assert out.read_text() == output
+    receipt = json.loads(output)
+    assert receipt["mode"] == "live"
+    assert receipt["model_id"] == "served-model"
+    assert receipt["live_url"] == url
+    assert len(calls) == 7 * 10 * len(seeds)
+    actual = [row for run in receipt["runs"] for rows in run["results"].values() for row in rows]
+    for (_, arm, axis, offline_row), row, tokens in zip(fixtures, actual, calls, strict=True):
+        assert row["cost"] == {
+            **offline_row["cost"],
+            "tokens": tokens,
+            "latency_ms": 1.0,
+            "wall_s": 0.003,
+        }
+        should_fail = arm == "context_folding" and axis in {
+            "actor_scope",
+            "tombstone",
+            "physical_erasure",
+            "raw_evidence_recovery",
+        }
+        assert row["correct"] is (offline_row["correct"] and not should_fail)
+    gate = receipt["memory_control"]
+    assert gate["control_arm"] == matrix.CONTROL_ARM
+    assert set(gate["candidates"]) == set(matrix.ARM_EVALUATORS) - {matrix.CONTROL_ARM}
+    assert gate["candidates"]["context_folding"]["verdict"] == "REJECT_LOSES_TO_NO_MEMORY"
+    assert gate["candidates"]["append_log_retrieval"]["verdict"] == "PROMOTE"
+    assert not re.search(r"\d+\.\d{7,}", output)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "correct"),
+    [
+        ("UNKNOWN.", None, True),
+        ("Project code: unavailable", None, True),
+        ("", None, False),
+        ("There is no answer in this reply.", None, False),
+        ("NONE (previous code: k1234)", None, False),
+        ("K1234", "K1234", True),
+        ("K12345", "K1234", False),
+        ("K1234 or K4321", "K1234", False),
+    ],
+)
+def test_live_scoring(answer, expected, correct):
+    assert matrix._live_correct(answer, expected) is correct
