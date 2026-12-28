@@ -1,8 +1,22 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 from scripts.benchmark import dcp_j7_ab as dcp
+
+
+def test_hot_reload_dcp_sends_csrf_header():
+    client = Mock()
+    client.post.return_value.json.return_value = {"features": {"dcp_pre_assembly": True}}
+
+    dcp._hot_reload_dcp(client, True, api_url="http://unused.test")
+
+    client.post.assert_called_once_with(
+        "http://unused.test/config",
+        json={"dcp_pre_assembly": True},
+        headers={"X-Requested-With": "dcp-j7-ab"},
+    )
 
 
 def test_arm_sequence_uses_abba_blocks():

@@ -112,7 +112,11 @@ def _autopilot_pids() -> list[str]:
 
 
 def _hot_reload_dcp(client: Any, enabled: bool, *, api_url: str) -> None:
-    resp = client.post(f"{api_url}/config", json={"dcp_pre_assembly": enabled})
+    resp = client.post(
+        f"{api_url}/config",
+        json={"dcp_pre_assembly": enabled},
+        headers={"X-Requested-With": "dcp-j7-ab"},
+    )
     resp.raise_for_status()
     actual = (resp.json().get("features") or {}).get("dcp_pre_assembly")
     if actual is not enabled:
