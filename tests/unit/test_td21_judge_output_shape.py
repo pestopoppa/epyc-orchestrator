@@ -183,6 +183,20 @@ def test_flag_off_boolean_judge_is_prefix_match_byte_identical(orchestrator_judg
     assert len(calls) == 2
 
 
+def test_boolean_judge_prompt_rejects_boilerplate_preambles(monkeypatch):
+    def fake_request(prompt, config, **kwargs):
+        assert (
+            "Do not reward an answer merely for sharing keywords. "
+            "Return false for empty, generic, boilerplate, or incomplete reasoning preambles "
+            "(such as 'Let's solve this problem step by step.') that do not explicitly state "
+            "the substantive answer."
+        ) in prompt
+        return "false"
+
+    monkeypatch.setattr(debug_scorer, "request_llm_judge_text", fake_request)
+    assert score_answer("Let's solve this problem step by step.", "42", "llm_judge", {}) is False
+
+
 def test_flag_off_raw_branch_disables_thinking_and_omits_schema(raw_judge):
     calls, replies = raw_judge
     replies.append({"choices": [{"message": {"content": "true"}}]})
