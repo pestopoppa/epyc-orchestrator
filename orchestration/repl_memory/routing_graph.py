@@ -389,7 +389,14 @@ class BipartiteRoutingGraph:
             except Exception:
                 pass
 
+    def _check_embedding_dim(self, embedding: np.ndarray) -> None:
+        if embedding.shape != (self.embedding_dim,):
+            raise ValueError(
+                f"Expected embedding shape ({self.embedding_dim},), got {embedding.shape}"
+            )
+
     def _create_task_type(self, id: str, description: str, embedding: np.ndarray) -> None:
+        self._check_embedding_dim(embedding)
         self.conn.execute(
             "CREATE (t:TaskType {id: $id, description: $d, embedding: $emb})",
             {"id": id, "d": description, "emb": embedding.tolist()},
@@ -403,6 +410,7 @@ class BipartiteRoutingGraph:
         task_type_id: str,
         sample_count: int,
     ) -> None:
+        self._check_embedding_dim(embedding)
         self.conn.execute(
             "CREATE (q:QueryCluster {id: $id, representative_text: $text, embedding: $emb, task_type_id: $tt, sample_count: $cnt})",
             {
@@ -512,12 +520,13 @@ class BipartiteRoutingGraph:
         Args:
             role_id: Role identifier (e.g., "frontdoor", "coder_escalation")
             description: Capability description text
-            embedding: BGE-large 1024-dim embedding of description
+            embedding: Description vector at the configured embedding dimension
             port: Server port number
             tps: Tokens per second
             tier: Memory tier ("HOT" or "WARM")
             gb: VRAM usage in GB
         """
+        self._check_embedding_dim(embedding)
         # Upsert: delete if exists, then create
         try:
             self.conn.execute(
