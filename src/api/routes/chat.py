@@ -24,6 +24,7 @@ import re
 import threading
 import time
 import uuid
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator
 
@@ -275,6 +276,11 @@ def _request_solo_role(request: ChatRequest) -> str | None:
     return None
 
 
+def suppress_memory_write(http_request: Request | None) -> bool:
+    """Recognize the write-suppression opt-in for the non-streaming chat route."""
+    return http_request is not None and http_request.headers.get("x-suppress-memory-write") == "1"
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
@@ -293,6 +299,15 @@ async def chat(
     - Cache statistics in response
     - Full orchestration loop with Root LM (Phase 8)
     """
+    shared_state = state
+    if suppress_memory_write(http_request):
+        # Startup normally initializes MemRL. A cold request must not initialize
+        # the store itself, since initialization can migrate the SQLite schema.
+        if request.real_mode and features().memrl and not state._memrl_initialized:
+            raise HTTPException(status_code=503, detail="MemRL is not initialized")
+        state = copy(state)
+        state.progress_logger = None
+        state.q_scorer = None
     request = _apply_ufh_controls(_request_with_source_header(request, http_request))
     solo_role = _request_solo_role(request)
     from src.runtime.live_telemetry import emit_lifecycle_transition
@@ -334,7 +349,7 @@ async def chat(
     )
     handler_outcome = "failed"
     # Track active requests for idle-time Q-scoring (thread-safe)
-    state.increment_active()
+    shared_state.increment_active()
     cancel_event = threading.Event()
     use_disconnect_watcher = bool(request.real_mode and get_mode().watch_disconnect)
     watcher = (
@@ -503,7 +518,7 @@ async def chat(
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher
-        state.decrement_active()
+        shared_state.decrement_active()
 
 
 @router.post("/chat/reward")

@@ -1334,3 +1334,27 @@ class TestHandleChatXmasCheapFirst:
         assert result.xmas_meta is xmas_meta
         assert result.prompt_tokens == 42
         assert result.model_dump()["prompt_tokens"] == 42
+
+
+@pytest.mark.parametrize("suppress", [False, True])
+def test_chat_memory_write_suppression(suppress, monkeypatch):
+    from src.api.services import memrl
+
+    state = AppState(progress_logger=MagicMock(), q_scorer=MagicMock())
+    monkeypatch.setattr(
+        memrl, "_submit_completed_task", lambda state, task_id: memrl._do_score(state, task_id)
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[dep_app_state] = lambda: state
+    headers = {"X-Suppress-Memory-Write": "1"} if suppress else {}
+
+    with TestClient(app) as client:
+        response = client.post("/chat", json={"prompt": "Explain recursion"}, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "[MOCK] Processed prompt: Explain recursion..."
+    assert state.progress_logger.log_task_started.call_count == int(not suppress)
+    assert state.progress_logger.log_task_completed.call_count == int(not suppress)
+    assert state.q_scorer._score_task.call_count == int(not suppress)
+    assert state.active_requests == 0

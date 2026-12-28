@@ -14,6 +14,7 @@ import json
 import math
 import sqlite3
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -108,9 +109,7 @@ def episodic_snapshot(db_path: str) -> dict[str, Any]:
         try:
             rows = con.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
         except sqlite3.Error:
-            rows = con.execute(
-                "SELECT COUNT(*) FROM sqlite_master"
-            ).fetchone()[0]
+            rows = con.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0]
         finally:
             con.close()
     except sqlite3.Error:
@@ -137,16 +136,20 @@ def run_ab(
     sender: Sender,
     base_url: str = "http://localhost:8000",
     seed: int = 0,
+    *,
+    completed: Sequence[dict[str, Any]] = (),
+    save: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """prompts: [{id, prompt, answer}]. sender(payload)->{status,text,latency_s,cost}."""
     order = abba_order(len(prompts))
-    pairs: list[dict[str, Any]] = []
-    for item, arms in zip(prompts, order, strict=True):
+    pairs = list(completed)
+    for item, arms in zip(prompts[len(pairs) :], order[len(pairs) :], strict=True):
         res: dict[str, Any] = {}
         for arm in arms:
             payload = {
                 "prompt": item["prompt"],
                 "episodic_lookups": arm == "on",
+                "real_mode": True,
                 "seed": seed,
                 "_url": base_url,
             }
@@ -154,7 +157,9 @@ def run_ab(
             r = sender(payload)
             r.setdefault("latency_s", time.monotonic() - t0)
             res[arm] = r
-        unserved = any(is_unserved(int(res[a].get("status", 0)), res[a].get("text", "")) for a in res)
+        unserved = any(
+            is_unserved(int(res[a].get("status", 0)), res[a].get("text", "")) for a in res
+        )
         pair = {"id": item["id"], "order": list(arms), "voided": unserved}
         for arm in ("on", "off"):
             pair[arm] = {
@@ -165,6 +170,8 @@ def run_ab(
                 "cost": float(res[arm].get("cost", 0.0)),
             }
         pairs.append(pair)
+        if save is not None:
+            save(pairs)
     return summarize(pairs, seed)
 
 
@@ -208,6 +215,18 @@ def dry_run_fixture() -> dict[str, Any]:
     return {"mode": "dry-run", **run_ab(items, sender)}
 
 
+def write_checkpoint(path: Path, data: dict[str, Any]) -> None:
+    """Replace the checkpoint atomically after a complete pair."""
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            json.dump(data, f)
+            f.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dry-run", action="store_true")
@@ -216,11 +235,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--prompts", help="JSON list of {id,prompt,answer}")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
+    ap.add_argument("--checkpoint", type=Path, help="Save each completed pair to this file")
+    ap.add_argument("--resume", action="store_true", help="Continue from --checkpoint")
+    ap.add_argument("--max-items", type=int, help="Cap total pairs, including resumed pairs")
     a = ap.parse_args(argv)
+    if a.resume and not a.checkpoint:
+        ap.error("--resume requires --checkpoint")
+    if a.max_items is not None and a.max_items < 1:
+        ap.error("--max-items must be positive")
+    if a.dry_run and (a.checkpoint or a.max_items is not None):
+        ap.error("checkpointing and --max-items require a live run")
+    if not a.dry_run and not a.prompts:
+        ap.error("--prompts is required for a live run")
+    if a.checkpoint and any(
+        name and Path(name).resolve() == a.checkpoint.resolve()
+        for name in (a.prompts, a.out, a.episodic_db)
+    ):
+        ap.error("--checkpoint must use a separate file")
+    if a.checkpoint and a.checkpoint.exists() and not a.resume:
+        ap.error("checkpoint already exists, use --resume")
     if a.dry_run:
         receipt = dry_run_fixture()
         rc = 0
-    else:  # pragma: no cover - live path
+    else:
         import urllib.error
         import urllib.request
 
@@ -230,24 +267,68 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 3
         before = episodic_snapshot(a.episodic_db)
         prompts = json.loads(Path(a.prompts).read_text())
+        metadata = {
+            "version": 1,
+            "prompts_sha256": hashlib.sha256(
+                json.dumps(prompts, sort_keys=True).encode()
+            ).hexdigest(),
+            "seed": a.seed,
+            "base_url": a.base_url,
+            "episodic_db": str(Path(a.episodic_db).resolve()),
+            "custody": before,
+        }
+        prompts = prompts[: a.max_items]
+        completed = []
+        if a.resume:
+            try:
+                checkpoint = json.loads(a.checkpoint.read_text())
+                completed = checkpoint["pairs"]
+                if checkpoint["metadata"] != metadata:
+                    ap.error("checkpoint does not match the inputs or episodic custody snapshot")
+                if len(completed) > len(prompts) or any(
+                    pair["id"] != item["id"] or pair["order"] != list(arms)
+                    for pair, item, arms in zip(completed, prompts, abba_order(len(prompts)))
+                ):
+                    ap.error("checkpoint pairs do not match the requested run")
+            except (OSError, ValueError, TypeError, KeyError) as e:
+                ap.error(f"invalid checkpoint: {e}")
+
+        def save(pairs: list[dict[str, Any]]) -> None:
+            write_checkpoint(a.checkpoint, {"metadata": metadata, "pairs": pairs})
+
+        if a.checkpoint and not a.resume:
+            save(completed)
 
         def sender(p: dict[str, Any]) -> dict[str, Any]:
             body = json.dumps({k: v for k, v in p.items() if not k.startswith("_")}).encode()
             req = urllib.request.Request(
-                f"{a.base_url}/chat", body, {"Content-Type": "application/json"}
+                f"{a.base_url}/chat",
+                body,
+                {"Content-Type": "application/json", "X-Suppress-Memory-Write": "1"},
             )
             t0 = time.monotonic()
             try:
                 with urllib.request.urlopen(req, timeout=600) as r:  # noqa: S310
                     d = json.loads(r.read())
-                    return {"status": r.status, "text": d.get("answer", ""),
-                            "latency_s": time.monotonic() - t0, "cost": d.get("cost", 0.0)}
+                    return {
+                        "status": r.status,
+                        "text": d.get("answer", ""),
+                        "latency_s": time.monotonic() - t0,
+                        "cost": d.get("cost", 0.0),
+                    }
             except urllib.error.HTTPError as e:
                 return {"status": e.code, "text": "", "latency_s": time.monotonic() - t0}
             except OSError:
                 return {"status": 504, "text": "", "latency_s": time.monotonic() - t0}
 
-        receipt = run_ab(prompts, sender, a.base_url, a.seed)
+        receipt = run_ab(
+            prompts,
+            sender,
+            a.base_url,
+            a.seed,
+            completed=completed,
+            save=save if a.checkpoint else None,
+        )
         after = episodic_snapshot(a.episodic_db)
         receipt["custody"] = {"ok": custody_ok(before, after), "before": before, "after": after}
         rc = 0

@@ -115,3 +115,70 @@ def test_parse_health_roles_slash_grouped() -> None:
         "coder_escalation": False,
     }
     assert m.preflight(parsed) == ["coder_escalation"]
+
+
+def test_live_checkpoint_resumes_with_same_arm_order(tmp_path, monkeypatch, capsys):
+    import urllib.request
+
+    import pytest
+
+    items = tmp_path / "items.json"
+    items.write_text(json.dumps(ITEMS))
+    checkpoint = tmp_path / "checkpoint.json"
+    monkeypatch.setattr(m, "fetch_roles", lambda _: dict.fromkeys(m.REQUIRED_ROLES, True))
+    seen = []
+    interrupt_at = None
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def read(self):
+            return b'{"answer": "yes"}'
+
+    def urlopen(request, *, timeout):
+        assert request.full_url == "http://localhost:8000/chat"
+        assert request.get_header("X-suppress-memory-write") == "1"
+        body = json.loads(request.data)
+        assert body["real_mode"] is True
+        if len(seen) == interrupt_at:
+            raise KeyboardInterrupt
+        seen.append((body["prompt"], body["episodic_lookups"]))
+        return Response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    args = [
+        "--prompts",
+        str(items),
+        "--checkpoint",
+        str(checkpoint),
+        "--episodic-db",
+        str(tmp_path / "episodic.db"),
+    ]
+    assert m.main([*args, "--max-items", "3"]) == 0
+    assert json.loads(capsys.readouterr().out)["n_pairs"] == 3
+    assert len(seen) == 6
+    interrupt_at = 7
+    with pytest.raises(KeyboardInterrupt):
+        m.main([*args, "--resume", "--max-items", "5"])
+    assert len(seen) == 7
+    assert len(json.loads(checkpoint.read_text())["pairs"]) == 3
+    partial_arm = seen.pop()
+    interrupt_at = None
+    assert m.main([*args, "--resume", "--max-items", "5"]) == 0
+    assert seen[6] == partial_arm
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["n_pairs"] == receipt["n_scored"] == 5
+    assert seen == [
+        (item["prompt"], arm == "on")
+        for item, order in zip(ITEMS[:5], m.abba_order(5), strict=True)
+        for arm in order
+    ]
+    with pytest.raises(SystemExit, match="2"):
+        m.main([*args, "--resume", "--seed", "8"])
+    assert len(seen) == 10

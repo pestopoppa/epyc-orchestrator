@@ -370,9 +370,15 @@ def create_app(*, run_lifespan: bool | None = None) -> FastAPI:
     from fastapi.responses import JSONResponse
     from src.scheduling.contention_gate import ContentionDenied
 
+    from src.api.routes.chat import suppress_memory_write
+
+    def _error_progress_logger(request: Request):
+        if request.url.path == "/chat" and suppress_memory_write(request):
+            return None
+        return getattr(get_state(), "progress_logger", None)
+
     def _log_contention_denied(request: Request, exc: ContentionDenied) -> None:
-        state = get_state()
-        progress_logger = getattr(state, "progress_logger", None)
+        progress_logger = _error_progress_logger(request)
         if not progress_logger:
             return
         try:
@@ -436,7 +442,7 @@ def create_app(*, run_lifespan: bool | None = None) -> FastAPI:
                 role=role,
                 task_id=request.headers.get("x-task-id") or "",
                 failure_provenance=provenance,
-                progress_logger=getattr(state, "progress_logger", None),
+                progress_logger=_error_progress_logger(request),
             )
             return JSONResponse(
                 status_code=503,
@@ -514,7 +520,7 @@ def create_app(*, run_lifespan: bool | None = None) -> FastAPI:
                     error_kind="context_overflow",
                     role=exc.role,
                     task_id=request.headers.get("x-task-id") or "",
-                    progress_logger=getattr(state, "progress_logger", None),
+                    progress_logger=_error_progress_logger(request),
                 )
                 headers = decision.headers()
                 extra_body = {
