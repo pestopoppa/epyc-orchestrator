@@ -1,0 +1,24 @@
+# Post-v14.1 supplementary evaluations use a separate manifest to preserve
+# the era-frozen E7 core pool and its longitudinal comparisons.
+schema_version: 1
+isolates_from_e7_core: true
+suites:
+  - name: LCB-hard
+    id: livecodebench_hard
+    sources:
+      - artifacts/architect-code-eval-20260724/questions_livecodebench_hard.json
+      - livecodebench_v5_v6
+    status: active_supplementary
+    era_boundary: v14.1@3c53936fc
+  - name: BCB-hard
+    id: bigcodebench_hard
+    sources:
+      - artifacts/architect-code-eval-20260724/questions_bigcodebench_hard.json
+    status: active_supplementary
+    era_boundary: v14.1@3c53936fc
+  - name: SWE-oracle
+    id: swebench_oracle
+    sources:
+      - artifacts/architect-27b-finetunes-v8-20260726/fable-swe-tail-sealed-20260727T094334Z/authority/questions_swebench_oracle.json
+    status: deferred_docker_images_absent
+    blocker: per-instance SWE-bench Docker images absent locally
