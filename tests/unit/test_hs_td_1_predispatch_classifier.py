@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,8 +14,10 @@ import pytest
 
 from src.api import app
 from src.api.state import reset_state
+from src.config import get_config
 from src.features import Features, get_features, reset_features
-from src.typed_decisions import native, predispatch_classifier as gate
+from src.llm_primitives import LLMPrimitives
+from src.typed_decisions import native, predispatch_classifier as gate, runner
 from src.typed_decisions.types import QuestionKind
 from src.typed_decisions.predispatch_classifier import (
     HS_TD1_SCHEMA_VERSION,
@@ -99,15 +103,13 @@ def test_hs_td_1_flag_defaults_false():
     assert get_features(production=True).predispatch_risk_classifier is False
 
 
-def test_flag_off_zero_calls_and_byte_identical_responses(monkeypatch):
-    called = False
-
-    def _forbidden_client(_payload):
-        nonlocal called
-        called = True
-        raise AssertionError("classifier must not run when flag is OFF")
-
-    set_predispatch_classifier_client(_forbidden_client)
+def test_flag_off_zero_calls_and_telemetry(monkeypatch, tmp_path):
+    classify = MagicMock()
+    record = MagicMock()
+    monkeypatch.setattr(gate, "classify_predispatch_shadow", classify)
+    monkeypatch.setattr(gate, "record_predispatch_telemetry", record)
+    shadow_log = tmp_path / "hs_td1_shadow.jsonl"
+    monkeypatch.setenv("ORCHESTRATOR_HS_TD1_SHADOW_LOG", str(shadow_log))
     monkeypatch.setenv("ORCHESTRATOR_MOCK_MODE", "true")
     reset_features()
 
@@ -132,7 +134,9 @@ def test_flag_off_zero_calls_and_byte_identical_responses(monkeypatch):
     )
     assert chat_resp.status_code == 200
     assert "predispatch_classification" not in chat_resp.json()
-    assert called is False
+    classify.assert_not_called()
+    record.assert_not_called()
+    assert not shadow_log.exists()
 
 
 @pytest.mark.parametrize("risk", ["low", "medium", "high"])
@@ -285,6 +289,9 @@ def test_typed_decisions_runner_backend_and_fail_closed():
         use_typed_decisions=True,
     )
     assert res.backend == "typed_decisions"
+    assert res.telemetry()["classifier_source"] == "typed_decision"
+    primitives.llm_call.assert_called_once()
+    primitives.request_context.assert_called_once()
     assert res.risk is RiskTier.LOW
     assert res.intent is IntentCategory.READ
     assert 0.0 < res.confidence <= 1.0
@@ -299,6 +306,7 @@ def test_typed_decisions_runner_backend_and_fail_closed():
         use_typed_decisions=True,
     )
     assert res_err.is_fallback is True
+    assert res_err.telemetry()["classifier_source"] == "heuristic_fallback"
     assert res_err.risk is RiskTier.HIGH
     assert res_err.intent is IntentCategory.EXTERNAL
 
@@ -338,9 +346,10 @@ def test_flag_on_routes_emit_telemetry_without_gating(monkeypatch, tmp_path: Pat
     monkeypatch.setenv("ORCHESTRATOR_MOCK_MODE", "true")
     reset_features()
 
-    # Even when the injected client returns garbage (triggering fail-closed fallback),
-    # HS-TD-1 is non-gating and never blocks dispatch.
-    set_predispatch_classifier_client(lambda _req: "unparseable-output")
+    run = MagicMock()
+    monkeypatch.setattr(runner, "run_typed_decisions", run)
+    injected_client = MagicMock()
+    set_predispatch_classifier_client(injected_client)
 
     client = TestClient(app)
 
@@ -359,24 +368,15 @@ def test_flag_on_routes_emit_telemetry_without_gating(monkeypatch, tmp_path: Pat
     assert v1_td1["is_fallback"] is True
     assert v1_td1["gate"] is False
 
-    # Switch to valid injected client for /chat
-    set_predispatch_classifier_client(
-        lambda _req: {
-            "risk": "low",
-            "intent": "read",
-            "confidence": 0.93,
-            "rationale": "read-only question",
-        }
-    )
     chat_resp = client.post(
         "/chat",
         json={"prompt": "What is the architecture of this repo?", "real_mode": False},
     )
     assert chat_resp.status_code == 200
     chat_td1 = chat_resp.json()["predispatch_classification"]
-    assert chat_td1["risk"] == "low"
-    assert chat_td1["intent"] == "read"
-    assert chat_td1["confidence"] == pytest.approx(0.93)
+    assert chat_td1["risk"] == "high"
+    assert chat_td1["intent"] == "external"
+    assert chat_td1["confidence"] == 0.0
     assert chat_td1["gate"] is False
 
     rows = [json.loads(line) for line in shadow_log.read_text().splitlines() if line.strip()]
@@ -384,4 +384,80 @@ def test_flag_on_routes_emit_telemetry_without_gating(monkeypatch, tmp_path: Pat
     assert rows[0]["route"] == "/v1/chat/completions"
     assert rows[0]["is_fallback"] is True
     assert rows[1]["route"] == "/chat"
-    assert rows[1]["risk"] == "low"
+    for row in rows:
+        assert row["classifier_source"] == "heuristic_fallback"
+        assert row["fallback_reason"] == "RuntimeError: mock_mode"
+    run.assert_not_called()
+    injected_client.assert_not_called()
+
+
+def test_missing_primitives_fails_closed(monkeypatch):
+    run = MagicMock()
+    monkeypatch.setattr(runner, "run_typed_decisions", run)
+    result = asyncio.run(
+        gate.classify_predispatch_shadow(
+            prompt="Read README.md", context="", primitives=None, backend_pool={}, mock_mode=False
+        )
+    )
+    assert result.telemetry()["classifier_source"] == "heuristic_fallback"
+    assert result.fallback_reason == "RuntimeError: missing_primitives"
+    assert result.proposed_decision is HarnessPosture.RESTRICTIVE
+    run.assert_not_called()
+
+
+def test_shadow_classifier_timeout(monkeypatch):
+    async def stalled_worker(*args, **kwargs):
+        await asyncio.Future()
+
+    monkeypatch.setattr(gate, "_CLASSIFIER_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(gate.asyncio, "to_thread", stalled_worker)
+    result = asyncio.run(
+        gate.classify_predispatch_shadow(
+            prompt="Read README.md",
+            context="",
+            primitives=MagicMock(),
+            backend_pool={},
+            mock_mode=False,
+        )
+    )
+    assert result.telemetry()["classifier_source"] == "heuristic_fallback"
+    assert result.fallback_reason == "TimeoutError: typed decision deadline"
+    assert result.proposed_decision is HarnessPosture.RESTRICTIVE
+    assert result.gate is False
+
+
+
+def test_live_shadow_supplies_configured_endpoints_and_pool(monkeypatch):
+    startup_primitives = LLMPrimitives(mock_mode=False)
+    backend_pool = {}
+    init_backends = MagicMock()
+    monkeypatch.setattr(LLMPrimitives, "_init_caching_backends", init_backends)
+
+    def run(primitives, **kwargs):
+        assert primitives is not startup_primitives
+        assert primitives.server_urls == get_config().server_urls.as_dict()
+        assert 0 < primitives.get_request_deadline_s() - time.perf_counter() <= 5.0
+        assert kwargs["max_retries"] == 0
+        return SimpleNamespace(
+            decisions=[
+                SimpleNamespace(question_id="risk", value="low", confidence=0.8),
+                SimpleNamespace(question_id="intent", value="read", confidence=0.9),
+            ]
+        )
+
+    run_mock = MagicMock(side_effect=run)
+    monkeypatch.setattr(runner, "run_typed_decisions", run_mock)
+    result = asyncio.run(
+        gate.classify_predispatch_shadow(
+            prompt="Read README.md",
+            context="",
+            primitives=startup_primitives,
+            backend_pool=backend_pool,
+            mock_mode=False,
+        )
+    )
+    run_mock.assert_called_once()
+    init_backends.assert_called_once()
+    assert init_backends.call_args.args[2] is backend_pool
+    assert result.telemetry()["classifier_source"] == "typed_decision"
+    assert result.gate is False

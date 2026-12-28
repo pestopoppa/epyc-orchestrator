@@ -3435,11 +3435,14 @@ async def openai_chat_completions(
     predispatch_telemetry: dict[str, Any] | None = None
     if bool(getattr(f, "predispatch_risk_classifier", False)):
         from src.typed_decisions.predispatch_classifier import (
-            classify_predispatch,
+            classify_predispatch_shadow,
             record_predispatch_telemetry,
         )
 
-        _pd_result = classify_predispatch(
+        _pd_result = await classify_predispatch_shadow(
+            primitives=getattr(state, "llm_primitives", None),
+            backend_pool=getattr(state, "backend_pool", None),
+            mock_mode=f.mock_mode,
             prompt=prompt,
             context=context or "",
             tools=request.tools,

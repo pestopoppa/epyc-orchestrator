@@ -27,7 +27,9 @@ Design & safety invariants:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -47,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 HS_TD1_SCHEMA_VERSION = "hs_td1.predispatch.v1"
 ENV_HS_TD1_SHADOW_LOG = "ORCHESTRATOR_HS_TD1_SHADOW_LOG"
+_CLASSIFIER_TIMEOUT_S = 5.0
 _MAX_RATIONALE_CHARS = 256
 _MAX_PROMPT_EXCERPT_CHARS = 4096
 _MAX_CONTEXT_EXCERPT_CHARS = 2048
@@ -175,6 +178,10 @@ class PreDispatchClassification:
             "is_fallback": self.is_fallback,
             "fallback_reason": self.fallback_reason,
             "backend": self.backend,
+            "classifier_source": {
+                "typed_decisions": "typed_decision",
+                "fallback": "heuristic_fallback",
+            }.get(self.backend, self.backend),
             "gate": self.gate,
             "elapsed_ms": round(float(self.elapsed_ms), 4),
             "prompt_sha256": self.prompt_sha256,
@@ -459,6 +466,9 @@ class PreDispatchClassifier:
         harness_decision: HarnessPosture | None = None,
         primitives: Any | None = None,
         use_typed_decisions: bool = False,
+        mock_mode: bool = False,
+        backend_pool: dict | None = None,
+        deadline_s: float | None = None,
     ) -> PreDispatchClassification:
         started = time.perf_counter()
         prompt_text = str(prompt or "")
@@ -466,7 +476,23 @@ class PreDispatchClassifier:
         prompt_sha256 = hashlib.sha256(f"{prompt_text}\n{context_text}".encode("utf-8")).hexdigest()
 
         try:
-            if self._client is not None:
+            if use_typed_decisions:
+                if mock_mode or getattr(primitives, "mock_mode", False) is True:
+                    raise RuntimeError("mock_mode")
+                if primitives is None:
+                    raise RuntimeError("missing_primitives")
+                risk, intent, confidence, rationale = self._classify_via_typed_decisions(
+                    primitives=primitives,
+                    backend_pool=backend_pool,
+                    deadline_s=(
+                        deadline_s if deadline_s is not None else started + _CLASSIFIER_TIMEOUT_S
+                    ),
+                    prompt=prompt_text,
+                    context=context_text,
+                    tools=tools,
+                )
+                backend = "typed_decisions"
+            elif self._client is not None:
                 req = _build_client_request(
                     prompt=prompt_text,
                     context=context_text,
@@ -478,14 +504,6 @@ class PreDispatchClassifier:
                     raw, require_rationale=self._require_rationale
                 )
                 backend = "client"
-            elif use_typed_decisions and primitives is not None:
-                risk, intent, confidence, rationale = self._classify_via_typed_decisions(
-                    primitives=primitives,
-                    prompt=prompt_text,
-                    context=context_text,
-                    tools=tools,
-                )
-                backend = "typed_decisions"
             else:
                 risk, intent, confidence, rationale = self._heuristic.classify(
                     prompt=prompt_text,
@@ -528,11 +546,15 @@ class PreDispatchClassifier:
         self,
         *,
         primitives: Any,
+        backend_pool: dict | None,
+        deadline_s: float,
         prompt: str,
         context: str,
         tools: Sequence[Mapping[str, Any]] | None,
     ) -> tuple[RiskTier, IntentCategory, float, str]:
+        from src.config import get_config
         from src.features import features as _features
+        from src.llm_primitives import LLMPrimitives
         from src.typed_decisions.runner import run_typed_decisions
 
         questions = (
@@ -581,7 +603,35 @@ class PreDispatchClassifier:
         if bool(getattr(_features(), "typed_decisions_cpu_sidecar", False)):
             td_kwargs["question_family"] = "triage"
 
-        result = run_typed_decisions(primitives, **td_kwargs)
+        if isinstance(primitives, LLMPrimitives):
+            if not primitives.server_urls:
+                config = get_config()
+                primitives = LLMPrimitives(
+                    mock_mode=False,
+                    server_urls=config.server_urls.as_dict(),
+                    registry=primitives.registry,
+                    health_tracker=primitives.health_tracker,
+                    admission_controller=primitives.admission_controller,
+                    num_slots=config.server.num_slots,
+                    backend_pool=backend_pool,
+                )
+            primitives.begin_request()
+
+        request_context = getattr(primitives, "request_context", None)
+        scope = (
+            request_context(
+                deadline_s=deadline_s,
+                cancel_check=lambda: time.perf_counter() >= deadline_s,
+            )
+            if callable(request_context)
+            else nullcontext()
+        )
+        with scope:
+            if time.perf_counter() >= deadline_s:
+                raise TimeoutError("typed decision deadline")
+            result = run_typed_decisions(primitives, **td_kwargs)
+        if time.perf_counter() >= deadline_s:
+            raise TimeoutError("typed decision deadline")
         by_id = {d.question_id: d for d in result.decisions}
         if "risk" not in by_id or "intent" not in by_id:
             failure_detail = (
@@ -636,6 +686,9 @@ def classify_predispatch(
     classifier_client: Callable[[dict[str, Any]], Any] | None = None,
     primitives: Any | None = None,
     use_typed_decisions: bool = False,
+    mock_mode: bool = False,
+    backend_pool: dict | None = None,
+    deadline_s: float | None = None,
 ) -> PreDispatchClassification:
     """Classify one turn pre-dispatch and pair with observed harness posture."""
     client = (
@@ -655,7 +708,53 @@ def classify_predispatch(
         harness_decision=harness_decision,
         primitives=primitives,
         use_typed_decisions=use_typed_decisions,
+        mock_mode=mock_mode,
+        backend_pool=backend_pool,
+        deadline_s=deadline_s,
     )
+
+
+async def classify_predispatch_shadow(
+    *,
+    prompt: str,
+    context: str,
+    primitives: Any | None,
+    backend_pool: dict | None,
+    mock_mode: bool,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+    tool_mode: str | None = None,
+    disable_repl: bool = False,
+    tool_choice: Any = None,
+) -> PreDispatchClassification:
+    """Run the live shadow classifier with a wall-clock budget."""
+    started = time.perf_counter()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                classify_predispatch,
+                prompt=prompt,
+                context=context,
+                primitives=primitives,
+                backend_pool=backend_pool,
+                mock_mode=mock_mode,
+                tools=tools,
+                tool_mode=tool_mode,
+                disable_repl=disable_repl,
+                tool_choice=tool_choice,
+                use_typed_decisions=True,
+                deadline_s=started + _CLASSIFIER_TIMEOUT_S,
+            ),
+            timeout=_CLASSIFIER_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return _fail_closed_classification(
+            reason="TimeoutError: typed decision deadline",
+            harness_decision=observe_harness_posture(
+                tool_mode=tool_mode, disable_repl=disable_repl, tools=tools, tool_choice=tool_choice
+            ),
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            prompt_sha256=hashlib.sha256(f"{prompt}\n{context}".encode("utf-8")).hexdigest(),
+        )
 
 
 def record_predispatch_telemetry(

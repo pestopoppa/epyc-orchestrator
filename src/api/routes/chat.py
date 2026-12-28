@@ -1116,13 +1116,17 @@ async def _handle_chat(
 
     # HS-TD-1: Pre-dispatch typed risk/intent classification (non-gating, default off).
     predispatch_telemetry: dict[str, Any] | None = None
-    if features().predispatch_risk_classifier:
+    f = features()
+    if f.predispatch_risk_classifier:
         from src.typed_decisions.predispatch_classifier import (
-            classify_predispatch,
+            classify_predispatch_shadow,
             record_predispatch_telemetry,
         )
 
-        _pd_result = classify_predispatch(
+        _pd_result = await classify_predispatch_shadow(
+            primitives=getattr(state, "llm_primitives", None),
+            backend_pool=getattr(state, "backend_pool", None),
+            mock_mode=f.mock_mode or routing.use_mock,
             prompt=request.prompt,
             context=request.context or "",
             tools=None,
