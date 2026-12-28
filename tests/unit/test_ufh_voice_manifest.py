@@ -20,7 +20,8 @@ def test_no_duplicate_ports():
 def test_tts_threads():
     s = _svc("tts")
     assert s["port"] == 9002 and s["env"]["QT_CPU_THREADS"] == "4"
-    assert s["env"]["SHIM_NPROCS"] == "32"
+    assert s["tts_thread_flag"] == {"threads": 8, "binary_sha256": "86ae12cbc5aeb9eb3044b077bb662cff4876cf7bb4d18af703fe80cbbfac0925"}
+    assert "SHIM_NPROCS" not in s["env"] and "LD_PRELOAD" not in s["env"]
 
 
 def test_pokka():

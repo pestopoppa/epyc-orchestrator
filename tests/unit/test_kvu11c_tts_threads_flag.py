@@ -10,6 +10,22 @@ FLAG = "ORCHESTRATOR_TTS_NATIVE_THREADS"
 SHIM = "/mnt/raid0/llm/cache/shims/nprocs_shim.so"
 
 
+@pytest.fixture(autouse=True)
+def legacy_shim_recipe(monkeypatch):
+    """The live manifest is promoted (tts_thread_flag); these tests cover the legacy opt-in."""
+    from scripts.server.stack_manifest import _MANIFEST
+
+    entries = []
+    for entry in _MANIFEST["aux_services"]:
+        entry = dict(entry)
+        if entry["name"] == "tts":
+            entry.pop("tts_thread_flag", None)
+        entries.append(entry)
+    monkeypatch.setitem(_MANIFEST, "aux_services", entries)
+    legacy_env = {**AUX_SERVICES["tts"].env, "SHIM_NPROCS": "32", "LD_PRELOAD": SHIM}
+    monkeypatch.setitem(AUX_SERVICES, "tts", AUX_SERVICES["tts"]._replace(env=legacy_env))
+
+
 @pytest.fixture
 def binary(tmp_path, monkeypatch):
     from src.registry import kernel_paths
@@ -102,6 +118,14 @@ def test_opt_in_refuses_unusable_thread_count(env, monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     with pytest.raises(ValueError, match="SHIM_NPROCS"):
         stack._tts_env_native_threads(AUX_SERVICES["tts"]._replace(env=env))
+
+
+def test_live_manifest_declares_native_8_threads_measured_pair(monkeypatch):
+    from scripts.voice.check_speech_layout import check
+
+    monkeypatch.undo()  # drop the legacy fixture: inspect the real manifest
+    assert declared_layouts()["tts"] == {"threads": 8, "cpuset": "24-39"}
+    assert check() == []
 
 
 def test_layout_checker_parses_both_modes_and_prefers_argv():

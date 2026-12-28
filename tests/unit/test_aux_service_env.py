@@ -313,12 +313,17 @@ def test_undeclared_cpuset_keeps_the_bench_guarded_default(monkeypatch) -> None:
 
 
 # ── 2026-09-24: TTS on CPU (shim-controlled threads) + declared layouts are measured-safe ──
-def test_tts_is_declared_cpu_resident_with_shim_and_cpuset() -> None:
+def test_tts_is_declared_cpu_resident_with_native_threads_and_cpuset() -> None:
     tts = AUX_SERVICES["tts"]
     assert tts.env.get("GGML_BACKEND") == "CPU"
     assert tts.env.get("HIP_VISIBLE_DEVICES") == "-1"
-    assert tts.env.get("LD_PRELOAD", "").endswith("/nprocs_shim.so")
-    assert int(tts.env["SHIM_NPROCS"]) // 2 == 16
+    assert "LD_PRELOAD" not in tts.env and "SHIM_NPROCS" not in tts.env
+    from scripts.server import orchestrator_stack as oss
+
+    assert oss._tts_thread_flag(tts) == {
+        "threads": 8,
+        "binary_sha256": "86ae12cbc5aeb9eb3044b077bb662cff4876cf7bb4d18af703fe80cbbfac0925",
+    }
     assert tts.cpuset == "24-39"
 
 

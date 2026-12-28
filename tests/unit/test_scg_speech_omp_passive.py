@@ -28,5 +28,4 @@ def test_build_service_env_overrides_ambient(name):
 def test_tts_existing_env_intact():
     env = build_service_env(AUX_SERVICES["tts"], dict(AMBIENT))
     assert env["GGML_BACKEND"] == "CPU"
-    assert env["SHIM_NPROCS"] == "32"
-    assert env["LD_PRELOAD"].endswith("nprocs_shim.so")
+    assert "SHIM_NPROCS" not in env and "LD_PRELOAD" not in env

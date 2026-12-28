@@ -32,3 +32,6 @@ concurrent_ok:          # STT and TTS resident AND serving together, frontdoor i
   - name: main40
     stt: {threads: 24, cpuset: "0-23"}      # RTF 0.199 (11 s) / 0.243 (86.5 s)
     tts: {threads: 16, cpuset: "24-39"}     # RTF 0.593/0.606, first packet 91/311 ms
+  - name: kvu11c_native8
+    stt: {threads: 24, cpuset: "24-47"}
+    tts: {threads: 8,  cpuset: "24-39"}     # native --threads 8; provenance EIR@e1b4fee50 + live :9002 2026-12-28 PID 1707014 8T WAV 103,724 B, SHIM_MAPS_COUNT=0

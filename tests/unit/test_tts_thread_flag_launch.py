@@ -1,6 +1,5 @@
 """KVU-11c: future TTS launch preparation, with no server or inference."""
 import hashlib
-from pathlib import Path
 
 import pytest
 
@@ -9,11 +8,14 @@ from scripts.server.stack_manifest import AUX_SERVICES, _MANIFEST
 from scripts.voice.check_speech_layout import _threads
 
 
-def test_current_recipe_unchanged_and_not_opted_in():
+def test_live_manifest_promotes_native_threads_flag():
     svc = AUX_SERVICES['tts']
-    assert stack._tts_thread_flag(svc) is None
-    assert svc.env['SHIM_NPROCS'] == '32'
-    assert svc.env['LD_PRELOAD'].endswith('/nprocs_shim.so')
+    assert stack._tts_thread_flag(svc) == {
+        'threads': 8,
+        'binary_sha256': '86ae12cbc5aeb9eb3044b077bb662cff4876cf7bb4d18af703fe80cbbfac0925',
+    }
+    assert 'SHIM_NPROCS' not in svc.env
+    assert 'LD_PRELOAD' not in svc.env
     assert '--threads' not in svc.argv
 
 
