@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.parallel_step_executor import StepExecutor
+from src.proactive_delegation.paged_tail_cow import FreshnessVerifier
 
 logger = logging.getLogger(__name__)
 STABLE_PREFIX_DELIMITER = "\n<!-- stable-prefix-end -->\n"
@@ -127,6 +128,14 @@ class PrefixGroupedStepExecutor(StepExecutor):
     Existing admission, inference, prompt construction and review paths remain.
     """
 
+    def __init__(self, *args, freshness_verifier: FreshnessVerifier | None = None, **kwargs):
+        """Optionally scope each pinned dispatch with a verifier context manager.
+
+        The verifier takes the step ID and selected physical endpoint.
+        """
+        super().__init__(*args, **kwargs)
+        self._freshness_verifier = freshness_verifier
+
     async def _execute_wave(self, task_ir, wave, role_mapping, failed_steps):
         from src.backends.round_robin import RoundRobinBackend, _extract_backend_url
 
@@ -204,6 +213,12 @@ class PrefixGroupedStepExecutor(StepExecutor):
                 role: self._prefix_placements[(id(step), "url")],
             }
         async with self._prefix_placements[(id(step), "semaphore")]:
-            result = await StepExecutor._execute_step(local, task_ir, step, role)
+            if self._freshness_verifier is None:
+                result = await StepExecutor._execute_step(local, task_ir, step, role)
+            else:
+                with self._freshness_verifier(
+                    step["id"], self._prefix_placements[(id(step), "url")]
+                ):
+                    result = await StepExecutor._execute_step(local, task_ir, step, role)
         self.reviews_skipped += local.reviews_skipped
         return result
