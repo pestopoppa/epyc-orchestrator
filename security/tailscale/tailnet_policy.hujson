@@ -1,0 +1,75 @@
+// Sanitized tailnet policy (least privilege). GitOps source of truth; the CI job
+// that pushes this file must also run the "tests" block. Read-only drift checks only.
+{
+  "tagOwners": {
+    "tag:epyc-gateway": ["autogroup:admin"],
+    "tag:ufh-android": ["autogroup:admin"],
+    "tag:colab-worker": ["autogroup:admin"],
+  },
+
+  // Legacy ACLs intentionally empty: the allow-all default (*:*) is removed.
+  "acls": [],
+
+  "grants": [
+    {
+      // Android UFH -> HTTPS gateway only (Funnel/loopback-mapped :8443).
+      "src": ["tag:ufh-android"],
+      "dst": ["tag:epyc-gateway"],
+      "ip":  ["tcp:8443"],
+    },
+    {
+      // Colab training client: same single gateway port, no LAN subnet.
+      "src": ["tag:colab-worker"],
+      "dst": ["tag:epyc-gateway"],
+      "ip":  ["tcp:8443"],
+    },
+  ],
+
+  // No subnet routes are auto-approved and no exit node is offered.
+  "autoApprovers": {
+    "routes": {},
+  },
+
+  "nodeAttrs": [
+    {
+      // Funnel strictly limited to the gateway node.
+      "target": ["tag:epyc-gateway"],
+      "attr":   ["funnel"],
+    },
+  ],
+
+  /* Policy tests: positive (accept) and negative (deny) flows. */
+  "tests": [
+    {
+      "src": "tag:ufh-android",
+      "accept": ["tag:epyc-gateway:8443"],
+      "deny": [
+        "tag:epyc-gateway:22", "tag:epyc-gateway:8000", "tag:epyc-gateway:8070",
+        "tag:epyc-gateway:8074", "tag:epyc-gateway:8083", "tag:epyc-gateway:8090",
+        "tag:epyc-gateway:8099", "tag:epyc-gateway:8100", "tag:epyc-gateway:8102",
+        "tag:epyc-gateway:8197", "tag:epyc-gateway:8198", "tag:epyc-gateway:9000",
+        "tag:epyc-gateway:9002",
+        "tag:colab-worker:22",
+        "192.168.2.121:8000", "192.168.2.0/24:22",
+      ],
+    },
+    {
+      "src": "tag:colab-worker",
+      "accept": ["tag:epyc-gateway:8443"],
+      "deny": [
+        "tag:epyc-gateway:22", "tag:epyc-gateway:8000", "tag:epyc-gateway:8070",
+        "tag:epyc-gateway:8102", "tag:epyc-gateway:9000", "tag:epyc-gateway:9002",
+        "tag:ufh-android:22",
+        "192.168.2.121:9000", "192.168.2.0/24:8100",
+      ],
+    },
+    {
+      // Untagged / unknown members get nothing.
+      "src": "autogroup:member",
+      "deny": [
+        "tag:epyc-gateway:8443", "tag:epyc-gateway:22", "tag:epyc-gateway:8000",
+        "192.168.2.121:8000",
+      ],
+    },
+  ],
+}

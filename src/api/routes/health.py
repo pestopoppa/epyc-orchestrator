@@ -385,3 +385,10 @@ async def health(
         backend_probes=backend_probes or None,
         knowledge_tools=knowledge_status,
     )
+@router.get("/health/tailscale-policy")
+async def tailscale_policy_health() -> dict[str, Any]:
+    """Read-only Tailscale policy drift-hash telemetry (zero write tokens)."""
+    from src.security.tailscale_policy_audit import compute_policy_drift_health
+
+    policy_path = Path(__file__).resolve().parents[3] / "security" / "tailscale" / "tailnet_policy.hujson"
+    return compute_policy_drift_health(policy_path)
