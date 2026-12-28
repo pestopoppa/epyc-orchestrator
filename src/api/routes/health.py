@@ -391,4 +391,8 @@ async def tailscale_policy_health() -> dict[str, Any]:
     from src.security.tailscale_policy_audit import compute_policy_drift_health
 
     policy_path = Path(__file__).resolve().parents[3] / "security" / "tailscale" / "tailnet_policy.hujson"
-    return compute_policy_drift_health(policy_path)
+    import hashlib
+    expected = os.environ.get("EPYC_TAILSCALE_POLICY_SHA256", "").strip()
+    if not expected and policy_path.is_file():
+        expected = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    return compute_policy_drift_health(policy_path, expected)

@@ -58,7 +58,7 @@ def test_launch_manifest_pins_lora():
     assert servers
     argv = servers[0]["argv"]
     i = argv.index("--lora")
-    assert argv[i + 1] == "{models_dir}/lora/" + V4_ADAPTER
+    assert argv[i + 1] == "{models_dir}/lora/" + V5_ADAPTER
     assert "DM-LoRA v4" in servers[0]["description"]
 
 

@@ -1133,7 +1133,7 @@ aux_services:
     argv: ["llama-server",
            "--alias", "knowline-4b-gen5.5",
            "-m", "{models_dir}/mradermacher/KnowLine-4B-Gen5.5-GGUF/KnowLine-4B-Gen5.5.Q8_0.gguf",
-           "--lora", "{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v4-r16-f16.gguf",
+           "--lora", "{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf",
            "--host", "127.0.0.1",
            "--port", "8198",
            "--device", "ROCm0",
