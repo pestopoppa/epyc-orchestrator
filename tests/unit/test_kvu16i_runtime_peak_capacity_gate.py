@@ -10,6 +10,7 @@ def gpu_row(growth=None):
         "role": "test_gpu",
         "port": 8083,
         "on_gpu": True,
+        "device": "ROCm1",
         "vram_non_kv_gib": 38.03,
         "kv_gib": 13.69,
     }
@@ -38,6 +39,33 @@ def test_measured_runtime_peak(monkeypatch):
     gpu = manifest.serving_shape_capacity_report()["gpu"]
     assert gpu["required_gib"] == pytest.approx(59.80)
     assert gpu["fit"].ok
+
+
+def test_registry_runtime_growth_and_measured_peak(monkeypatch):
+    critic = manifest._load_master_registry()["server_mode"]["architect_critic"]
+    assert critic["port"] == 8083
+    shape = critic["serving_shape"]
+    assert shape["vram_runtime_growth_gib"] == 8.08
+    assert shape["vram_runtime_growth_evidence"].strip()
+
+    row = next(row for row in manifest.serving_shape_instances() if row["port"] == 8083)
+    assert row["role"] == "architect_critic"
+    assert row["on_gpu"]
+    assert row["vram_runtime_growth_gib"] == 8.08
+    manifest.validate_serving_shape_capacity()
+
+    original = manifest.kv_gib_for
+
+    def measured_kv_gib(role, n_ctx, kv_quant):
+        if role == "architect_critic":
+            return 13.69
+        return original(role, n_ctx, kv_quant)
+
+    monkeypatch.setattr(manifest, "kv_gib_for", measured_kv_gib)
+    gpu = manifest.serving_shape_capacity_report()["gpu"]
+    assert gpu["required_gib"] == pytest.approx(59.80)
+    assert gpu["fit"].ok
+    manifest.validate_serving_shape_capacity()
 
 
 def test_runtime_growth_rejects_lineup_over_capacity(monkeypatch):
