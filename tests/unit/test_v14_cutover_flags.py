@@ -84,7 +84,7 @@ def test_8074_replaces():
         "--chat-template-file",
         m.DS41F_TEMPLATE,
         "--metrics",
-        "--mmap",
+        "--no-mmap",
         "-tb",
         "48",
         "--threads-http",

@@ -240,7 +240,7 @@ def apply_v14(
             "--chat-template-file",
             str(template_path),
             "--metrics",
-            "--mmap",
+            "--no-mmap",
         ]
         if gpu_moe_split is None and gpu_moe_layers is None:
             gpu_moe_split = ds41f_gpu_moe_split_from_env(port, enabled=enabled)
