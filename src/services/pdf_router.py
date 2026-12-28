@@ -1440,7 +1440,7 @@ class PDFRouter:
                     f"{len(figures)} figures in {total_latency:.0f}ms"
                 )
 
-                return PDFExtractionResult(
+                fast_result = PDFExtractionResult(
                     text=text,
                     figures=figures,
                     page_count=page_count,
@@ -1450,6 +1450,8 @@ class PDFRouter:
                     ocr_required=False,
                     structured_data=structured_data,
                 )
+                self._attach_tablextract_records(fast_result, pdf_path)
+                return fast_result
 
         # Opt-in PaddleOCR-VL OCR backend; on failure continue to LightOnOCR.
         if self._paddleocr_vl_enabled():
@@ -1496,6 +1498,30 @@ class PDFRouter:
             latency_ms=total_latency,
             ocr_required=True,
         )
+
+    def _attach_tablextract_records(self, result: PDFExtractionResult, pdf_path: Path) -> None:
+        """Default-OFF tablextract hook (ORCHESTRATOR_PDFROUTER_TABLEXTRACT=1).
+
+        Only called on the born-digital fast path, so scanned/low-text docs
+        still reach LightOnOCR untouched. Pages failing the adapter's own
+        text-layer gate yield no records. Never raises; the result is left
+        byte-identical unless records were produced.
+        """
+        from src.flag_env import flag_env
+
+        if flag_env().get("ORCHESTRATOR_PDFROUTER_TABLEXTRACT", "0").strip() != "1":
+            return
+        try:
+            from src.services.tablextract_adapter import TablextractAdapter
+
+            res = TablextractAdapter.from_env(
+                dict(flag_env()), pdftotext_path=self.pdftotext_path
+            ).extract(pdf_path)
+            if res.eligible and res.records:
+                result.table_records = res.records  # type: ignore[attr-defined]
+                result.table_records_ineligible_pages = res.ineligible_pages  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.warning("tablextract hook failed closed for %s: %s", pdf_path.name, exc)
 
     def _figure_dir(self, pdf_path: Path, save_figures: bool) -> Path | None:
         if not save_figures:
