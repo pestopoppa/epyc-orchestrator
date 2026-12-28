@@ -594,43 +594,60 @@ class PreDispatchClassifier:
             },
             allow_nan=False,
         )
-        td_kwargs: dict[str, Any] = {
-            "state": state_payload,
-            "questions": questions,
-            "role": self._model,
-            "mode": "json",
-            "max_retries": 0,
-        }
-        if bool(getattr(_features(), "typed_decisions_cpu_sidecar", False)):
-            td_kwargs["question_family"] = "triage"
+        use_cpu_sidecar = bool(getattr(_features(), "typed_decisions_cpu_sidecar", False))
+        if use_cpu_sidecar and isinstance(primitives, LLMPrimitives):
+            from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
+            from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
 
-        if isinstance(primitives, LLMPrimitives):
-            if not primitives.server_urls:
-                config = get_config()
-                primitives = LLMPrimitives(
-                    mock_mode=False,
-                    server_urls=config.server_urls.as_dict(),
-                    registry=primitives.registry,
-                    health_tracker=primitives.health_tracker,
-                    admission_controller=primitives.admission_controller,
-                    num_slots=config.server.num_slots,
-                    backend_pool=backend_pool,
-                )
-            primitives.begin_request()
-
-        request_context = getattr(primitives, "request_context", None)
-        scope = (
-            request_context(
-                deadline_s=deadline_s,
-                cancel_check=lambda: time.perf_counter() >= deadline_s,
-            )
-            if callable(request_context)
-            else nullcontext()
-        )
-        with scope:
-            if time.perf_counter() >= deadline_s:
+            remaining = deadline_s - time.perf_counter()
+            if remaining <= 0:
                 raise TimeoutError("typed decision deadline")
-            result = run_typed_decisions(primitives, **td_kwargs)
+            client = PrefixCachedSidecar(KNOWLINE4B_PROFILE.resolved_url(), timeout_s=remaining)
+            result = run_typed_decisions_native(
+                client,
+                state=state_payload,
+                questions=questions,
+                role=KNOWLINE4B_PROFILE.role,
+                tokenize_fn=client.tokenize,
+            )
+        else:
+            td_kwargs: dict[str, Any] = {
+                "state": state_payload,
+                "questions": questions,
+                "role": self._model,
+                "mode": "json",
+                "max_retries": 0,
+            }
+            if use_cpu_sidecar:
+                td_kwargs["question_family"] = "triage"
+
+            if isinstance(primitives, LLMPrimitives):
+                if not primitives.server_urls:
+                    config = get_config()
+                    primitives = LLMPrimitives(
+                        mock_mode=False,
+                        server_urls=config.server_urls.as_dict(),
+                        registry=primitives.registry,
+                        health_tracker=primitives.health_tracker,
+                        admission_controller=primitives.admission_controller,
+                        num_slots=config.server.num_slots,
+                        backend_pool=backend_pool,
+                    )
+                primitives.begin_request()
+
+            request_context = getattr(primitives, "request_context", None)
+            scope = (
+                request_context(
+                    deadline_s=deadline_s,
+                    cancel_check=lambda: time.perf_counter() >= deadline_s,
+                )
+                if callable(request_context)
+                else nullcontext()
+            )
+            with scope:
+                if time.perf_counter() >= deadline_s:
+                    raise TimeoutError("typed decision deadline")
+                result = run_typed_decisions(primitives, **td_kwargs)
         if time.perf_counter() >= deadline_s:
             raise TimeoutError("typed decision deadline")
         by_id = {d.question_id: d for d in result.decisions}
