@@ -15,7 +15,9 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+from src.trace.validity_filter import Timestamp, filter_records_as_of
 
 logger = logging.getLogger(__name__)
 
@@ -438,6 +440,23 @@ def ensure_decision_envelope_schema(conn: sqlite3.Connection) -> sqlite3.Connect
     conn.executescript(_DECISION_ENVELOPE_SCHEMA)
     conn.commit()
     return conn
+
+
+def decision_envelope_rows_as_of(
+    conn: sqlite3.Connection,
+    as_of_ts: Timestamp | None = None,
+    *,
+    order_by: str = "sequence_no",
+    validity_filter: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Read the whole lineage in one SQLite snapshot before caller selection."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(decision_envelope)")}
+    safe_order = order_by if order_by in columns else "sequence_no"
+    cur = conn.execute(f'SELECT * FROM decision_envelope ORDER BY "{safe_order}", id')
+    names = [column[0] for column in cur.description]
+    return filter_records_as_of(
+        (dict(zip(names, row)) for row in cur), as_of_ts, enabled=validity_filter
+    )
 
 
 _EVENT_PAIRING_INDEX = (

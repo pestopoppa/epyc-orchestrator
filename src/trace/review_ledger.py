@@ -64,10 +64,12 @@ from src.trace.store import (
     Event,
     EventCategory,
     EventSource,
+    decision_envelope_rows_as_of,
     detail_to_json,
     ensure_decision_envelope_schema,
     ensure_review_ledger_schema,
 )
+from src.trace.validity_filter import Timestamp, validity_filter_enabled
 
 # --------------------------------------------------------------------------- #
 # Versioning / RA-10 stamp
@@ -1174,10 +1176,19 @@ def _decode_envelope_row(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def get_decision_envelope(
-    conn: sqlite3.Connection, decision_event_id: str
+    conn: sqlite3.Connection,
+    decision_event_id: str,
+    *,
+    as_of_ts: Timestamp | None = None,
+    validity_filter: bool | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch the (latest, by sequence_no) envelope for a ``decision_event_id``."""
+    """Fetch the latest envelope for a decision ID, optionally active as of a cutoff."""
     ensure_decision_envelope_schema(conn)
+    if as_of_ts is not None and validity_filter_enabled(validity_filter):
+        for row in reversed(decision_envelope_rows_as_of(conn, as_of_ts, validity_filter=True)):
+            if row["decision_event_id"] == decision_event_id:
+                return _decode_envelope_row(row)
+        return None
     cur = conn.execute(
         "SELECT * FROM decision_envelope WHERE decision_event_id = ? "
         "ORDER BY sequence_no DESC, id DESC LIMIT 1",
@@ -1193,16 +1204,25 @@ def iter_decision_envelopes(
     *,
     task_id: str | None = None,
     order_by: str = "sequence_no",
+    as_of_ts: Timestamp | None = None,
+    validity_filter: bool | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield decoded envelope rows, optionally filtered by ``task_id``."""
+    """Yield decoded envelope rows, optionally scoped by task and validity cutoff."""
     ensure_decision_envelope_schema(conn)
+    safe_order = order_by if order_by in _ENVELOPE_COLUMNS or order_by == "id" else "sequence_no"
+    if as_of_ts is not None and validity_filter_enabled(validity_filter):
+        for row in decision_envelope_rows_as_of(
+            conn, as_of_ts, order_by=safe_order, validity_filter=True
+        ):
+            if task_id is None or row["task_id"] == task_id:
+                yield _decode_envelope_row(row)
+        return
     clauses: list[str] = []
     params: list[Any] = []
     if task_id is not None:
         clauses.append("task_id = ?")
         params.append(task_id)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    safe_order = order_by if order_by in _ENVELOPE_COLUMNS or order_by == "id" else "sequence_no"
     cur = conn.execute(
         f"SELECT * FROM decision_envelope {where} ORDER BY {safe_order}, id", params
     )
