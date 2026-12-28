@@ -1913,6 +1913,7 @@ def build_server_command(
         eval_batch_frontdoor_mode=eval_batch_frontdoor_mode,
         gpu_shadow_lane_mode=gpu_shadow_lane_mode,
     )
+    integrity_role = prior_role
     if vision_mode:
         cmd = _build_vision_command(port, vision_type, numa_instance)
     elif embedding_mode:
@@ -1930,6 +1931,7 @@ def build_server_command(
             raise ValueError(f"Unknown worker type: {worker_type}")
         if worker_type == "fast":
             cmd = _build_worker_fast_command(port, model_path)
+            integrity_role = "worker_fast"
         else:
             cmd = _build_worker_general_command(port, model_path, binary_override, numa_instance)
     elif dev_mode:
@@ -1967,7 +1969,7 @@ def build_server_command(
     _refuse_gpu_ubatch_above_mmid_ceiling(prior_role or "server", cmd)
     # SEC-ART-2/4: the FINAL argv is checked against the registry's GGUF sha256 pins and the served
     # chat-template pin before anything can reach subprocess.Popen. Raises ArtifactIntegrityError.
-    _verify_artifact_integrity(cmd, prior_role, prior_flags)
+    _verify_artifact_integrity(cmd, integrity_role, prior_flags)
     # Serving-profile contract: GPU-only 27B, GPU draft-mtp p_min=0.00, no legacy llama.cpp/build{-hip}/bin.
     # Fail-closed (ServingContractError) before the argv can reach subprocess.Popen.
     # Imported lazily: the import-closure clone tests copy a fixed file list that predates the guard.
@@ -2037,7 +2039,7 @@ def _verify_artifact_integrity(
 ) -> list[str]:
     """Refuse a launch whose GGUF or served chat template does not match its registry pin.
 
-    Template-less launches (``prior_role`` None: embedders, ``worker_fast``, dev) get the GGUF check only.
+    Template-less launches (``prior_role`` None: embedders and dev) get the GGUF check only.
     Under pytest the check is skipped unless ``ARTIFACT_INTEGRITY_ENFORCE_IN_TESTS=1``, so unit tests that
     build commands for fixture roles never hash or stat live weights.
     """
@@ -2049,6 +2051,10 @@ def _verify_artifact_integrity(
     from src.registry import artifact_integrity as _ai
 
     pin = (prior_flags or {}).get("served_template_sha256")
+    if prior_role == "worker_fast":
+        # The fast worker uses the launch manifest and has no compiled priors.
+        row = (_ai.load_registry().get("server_mode") or {}).get(prior_role) or {}
+        pin = (row.get("chat_template") or {}).get("served_template_sha256")
     return _ai.verify_launch_argv(
         cmd,
         role=prior_role,

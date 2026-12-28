@@ -27,7 +27,7 @@ runtime_defaults:
   model_base_path: /mnt/raid0/llm/models
   artifact_integrity:
     pins_strict: false
-    template_pins_strict: false
+    template_pins_strict: true
   binaries:
     base_dir: /mnt/raid0/llm/kernels/production/cpu
     gpu_base_dir: /mnt/raid0/llm/kernels/production/gpu
@@ -7540,6 +7540,9 @@ champion_kernel_profiles:
         vision_escalation:
           alias_of: worker_vision
 server_mode:
+  worker_fast:
+    chat_template:
+      served_template_sha256: f05bf4b967dc993bdc7a2fe6e43759ee218eb0eb340d68b063e1c4f8ad148176
   frontdoor:
     no_mmap: true
     url: http://localhost:8070
