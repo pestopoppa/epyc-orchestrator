@@ -7,6 +7,8 @@ and src/proactive_delegation/review_service.py (34% coverage).
 import json
 from unittest.mock import Mock
 
+import pytest
+
 
 from src.proactive_delegation.delegator import ProactiveDelegator
 from src.roles import Role
@@ -245,6 +247,48 @@ class TestDelegateWorkflow:
 
         assert len(result.subtask_results) == 2
         assert result.all_approved is True
+
+    @pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "wave"])
+    async def test_worker_task_brief_dispatch(self, features_override, parallel):
+        primitives = Mock()
+        primitives.llm_call.return_value = "Task completed"
+        delegator = ProactiveDelegator(Mock(), primitives)
+        delegator.review_service.review = Mock(
+            return_value=Mock(decision=ReviewDecision.APPROVE, approved_output="Task completed")
+        )
+        steps = [
+            {"id": "S1", "actor": "worker", "action": "Write code"},
+            {"id": "S2", "actor": "worker", "action": "Write tests", "depends_on": ["S1"]},
+        ]
+        task_ir = {
+            "task_id": "brief-test",
+            "objective": "Update café tests",
+            "plan": {"steps": steps},
+        }
+
+        async def dispatched_prompts(enabled):
+            features_override(parallel_execution=parallel, worker_task_brief=enabled)
+            primitives.llm_call.reset_mock()
+            result = await delegator.delegate(task_ir)
+            assert result.all_approved
+            prompts = [call.args[0].encode("utf-8") for call in primitives.llm_call.call_args_list]
+            assert len(prompts) == 2
+            return prompts
+
+        original = await dispatched_prompts(True)
+        steps[0]["worker_task_brief"] = {
+            "where": ["repo:src/example.py"],
+            "approach": "Update the tests.",
+            "acceptance": "pytest tests",
+        }
+        steps[1]["worker_task_brief"] = {"where": ["invalid"]}
+        assert await dispatched_prompts(False) == original
+
+        with_brief, invalid_brief = await dispatched_prompts(True)
+        prefix, suffix = with_brief.split(b"\n\n## WORKER TASK BRIEF\n", 1)
+        assert prefix == original[0]
+        assert b"## ACCEPTANCE\npytest tests" in suffix
+        assert invalid_brief == original[1]
 
     async def test_delegate_canonicalizes_worker_explore_actor(self, features_override):
         """Test worker_explore delegates through the live worker_general path."""

@@ -181,6 +181,10 @@
                 "items": { "type": "string" },
                 "description": "Expected output artifacts"
               },
+              "worker_task_brief": {
+                "type": "object",
+                "description": "Optional worker task brief validated by the dispatcher before prompt attachment"
+              },
               "run_gates": {
                 "type": "boolean",
                 "default": false,

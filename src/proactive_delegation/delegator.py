@@ -38,6 +38,7 @@ from dataclasses import dataclass, fields
 from enum import Enum
 from typing import Any, TYPE_CHECKING
 
+from src.proactive_delegation.worker_task_brief import append_step_worker_task_brief
 from src.roles import Role, chain_name_to_role
 from src.security.control_tokens import neutralise_control_tokens
 from src.proactive_delegation.types import (
@@ -633,7 +634,9 @@ class ProactiveDelegator:
         # RD-10b: gated out of per-subtask review → single AS-TOOL call, accepted.
         if not review_enabled:
             try:
-                raw = self.primitives.llm_call(prompt, role=role, n_tokens=1024)
+                raw = self.primitives.llm_call(
+                    append_step_worker_task_brief(prompt, step), role=role, n_tokens=1024
+                )
             except Exception as e:
                 exc = StepExecutionError(subtask_id, role, cause=e)
                 logger.warning("%s", exc, exc_info=True)
@@ -676,7 +679,7 @@ class ProactiveDelegator:
             try:
                 current_output = self._output_extractor(
                     self.primitives.llm_call(
-                        prompt_with_feedback,
+                        append_step_worker_task_brief(prompt_with_feedback, step),
                         role=role,
                         n_tokens=1024,
                     )

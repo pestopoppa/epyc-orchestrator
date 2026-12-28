@@ -304,6 +304,18 @@ def render_worker_task_brief_block(brief: WorkerTaskBrief) -> str:
     )
 
 
+def append_step_worker_task_brief(prompt: str, step: Mapping[str, Any]) -> str:
+    """Validate the optional TaskIR brief and append it to the complete worker prompt."""
+    raw_brief = step.get("worker_task_brief")
+    if raw_brief is None or not is_worker_task_brief_enabled():
+        return prompt
+    try:
+        brief = WorkerTaskBrief.from_dict(raw_brief)
+    except ValueError:
+        return prompt
+    return attach_worker_task_brief_to_prompt(prompt, prompt, brief, enabled=True)
+
+
 def attach_worker_task_brief_to_prompt(
     stable_prefix: str,
     task_prompt: str,

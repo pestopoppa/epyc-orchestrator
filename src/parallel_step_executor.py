@@ -411,6 +411,7 @@ class StepExecutor:
             SubtaskResult with output and success status.
         """
         from src.proactive_delegation import SubtaskResult, ReviewDecision
+        from src.proactive_delegation.worker_task_brief import append_step_worker_task_brief
 
         step_id = step["id"]
 
@@ -437,7 +438,7 @@ class StepExecutor:
         try:
             output = await asyncio.to_thread(
                 self.primitives.llm_call,
-                prompt,
+                append_step_worker_task_brief(prompt, step),
                 role=role,
                 n_tokens=1024,
                 persona=persona,
