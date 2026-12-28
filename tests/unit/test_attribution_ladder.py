@@ -168,3 +168,97 @@ def test_extract_json_and_local_only_client():
     OpenAICompatJudge.local(8080, "m")  # constructing never contacts the server
     with pytest.raises(ValueError):
         OpenAICompatJudge("http://10.0.0.5:8080/v1", "m")
+
+
+# ------------------------------------------------------------------ HIL-17 facade / adapter (spec ladder)
+import importlib.util  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from src.trace import attribution_ladder as AL  # noqa: E402
+from src.trace.attribution.judge import JudgeSpec  # noqa: E402
+
+_ROOT = Path(__file__).resolve().parents[2]
+_TINY = _ROOT / "tests" / "fixtures" / "attribution" / "whowhen_pro_tiny.jsonl"
+
+
+def test_spec_ladder_agreement_skips_adjudicator():
+    adj = ScriptedJudge(lambda req: pytest.fail("adjudicator must not run"))
+    res = AL.run_ladder_spec(traj(8, error_at=3), judge(localize=5, target=5), adjudicator=adj)
+    assert res.predictions == {"rung0_l2": 3, "rung1_whole": 5, "rung2_bisect": 5, "rung3_adjudicate": None}
+    assert (res.final_step, res.decided_by) == (5, "rung1+rung2")
+    assert not res.rungs["rung3_adjudicate"].ran and not adj.calls
+    t = res.tokens()
+    assert t["rung0_l2"]["calls"] == 0 and t["rung1_whole"]["calls"] == 1 and t["rung2_bisect"]["calls"] == 3
+    assert t["rung3_adjudicate"]["calls"] == 0 and res.total_tokens().total == 4 * 110
+
+
+def test_spec_ladder_disagreement_invokes_adjudicator():
+    adj = judge(adjudicate=min)
+    res = AL.run_ladder_spec(traj(8), judge(localize=2, target=6), adjudicator=adj)
+    assert (res.final_step, res.decided_by) == (2, "rung3")
+    assert res.rungs["rung3_adjudicate"].tokens.calls == 1 == len(adj.calls) - 0
+    assert res.tokens()["rung3_adjudicate"]["prompt_tokens"] == 100
+
+
+def _multi(steps_by_temp):
+    def responder(req):
+        return json.dumps({"steps": [{"step": s} for s in steps_by_temp(req)]})
+    return ScriptedJudge(responder, 50, 5)
+
+
+def test_k5_two_family_vote_share_and_ndcg_beats_random():
+    t = traj(10)
+    fam_a = JudgeSpec("qwen-q4", _multi(lambda r: [3, 4] if r.temperature == 0 else [3]), "qwen", True)
+    fam_b = JudgeSpec("llama-q4", _multi(lambda r: [3, 7] if r.temperature == 0 else [3, 7]), "llama", True)
+    res = AL.aggregate_case("c", t, [fam_a, fam_b], {3: 1.0, 4: 0.5})
+    assert res.vote_share == {3: 1.0, 7: 0.5}
+    assert res.tokens_ksample.calls == 10 and res.tokens_temp0.calls == 1
+    assert res.per_family["qwen-q4"]["quantised"] is True
+    assert res.ndcg["ksample_exp"] > res.ndcg["random_expected_exp"]
+    assert AL.rank_by_vote({5: 0.4, 2: 0.4, 9: 0.8}) == [9, 2, 5]  # tie -> lower step first
+
+
+def test_random_baseline_seeded_and_rank_metrics():
+    assert AL.random_ranking([4, 1, 3, 2], 7) == AL.random_ranking([3, 2, 1, 4], 7)
+    assert sorted(AL.random_ranking([4, 1, 3, 2], 7)) == [1, 2, 3, 4]
+    m = AL.rank_metrics([3, 1, 2], {3: 1.0})
+    assert (m["top1"], m["top3"], round(m["ndcg@5"], 6)) == (1.0, 1.0, 1.0)
+    m = AL.rank_metrics([1, 2, 3, 4], {3: 1.0})
+    assert (m["top1"], m["top3"]) == (0.0, 1.0) and m["ndcg@5"] < 1.0
+
+
+def test_whowhen_pro_loader_validates_and_records_quant(tmp_path):
+    meta = {"model": "qwen", "quantised": True, "quant": "Q4_K_M"}
+    cases, info = AL.load_whowhen_pro_json(_TINY, judge_meta=meta)
+    assert cases and info["judge"] == meta and info["loaded"] == len(cases) and len(info["sha256"]) == 64
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps([{"id": "x", "framework": "alfagent"}]))
+    with pytest.raises(ValueError, match="missing"):
+        AL.load_whowhen_pro_json(bad)
+    row = json.loads(_TINY.read_text().splitlines()[0])
+    dup = tmp_path / "dup.json"
+    dup.write_text(json.dumps([row, row]))
+    with pytest.raises(ValueError, match="duplicate"):
+        AL.load_whowhen_pro_json(dup)
+    with pytest.raises(ValueError, match="quantised"):
+        AL.load_whowhen_pro_json(_TINY, judge_meta={"model": "q"})
+
+
+def test_agentdebugx_adapter_round_trip(tmp_path, capsys):
+    spec = importlib.util.spec_from_file_location("adx_adapter", _ROOT / "scripts/trace/agentdebugx_adapter.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    rec = {"trace": {"trace_id": "t1", "task_key": "k", "outcome": "fail", "steps": [
+        {"idx": 0, "kind": "tool_call", "tool": "read_file", "observation": "ok", "error": False},
+        {"idx": 1, "kind": "tool_call", "tool": "read_file", "observation": "boom", "error": True}]},
+        "attribution": [1]}
+    src, out = tmp_path / "in.json", tmp_path / "out.jsonl"
+    src.write_text(json.dumps([rec]))
+    assert mod.main(["--input", str(src), "--output", str(out), "--dry-run"]) == 0
+    assert not out.exists()
+    assert mod.main(["--input", str(src), "--output", str(out)]) == 0
+    summ = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summ["overlap"][0]["rule_steps"] == [1] and summ["mean_jaccard"] == 1.0
+    back = AgentTrajectory.from_dict(json.loads(out.read_text()))
+    assert back.trace_id == "t1" and back.step_indices() == [0, 1]
+    assert mod.rnd({"a": 0.123456789}) == {"a": 0.123457}
