@@ -129,7 +129,9 @@ def test_8074_replaces():
         (8102, {"HIP_VISIBLE_DEVICES": "1", "LLAMA_SNAPSLOT_CKPT": "1"}),
     ],
 )
-def test_enabled_env_copy(port, overrides):
+def test_enabled_env_copy(port, overrides, monkeypatch, tmp_path):
+    monkeypatch.delenv(m.GATESIGHT_8083_MODEL_ENV, raising=False)
+    monkeypatch.setattr(m, "SPECIALIST_27B_GATESIGHT_MODEL", str(tmp_path / "missing.bin"))
     base = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
     omp = {"OMP_PROC_BIND": "close", "OMP_WAIT_POLICY": "active", "OMP_PLACES": "cores"}
     held_off = {
@@ -592,3 +594,24 @@ def test_permanent_paths_only():
     assert "/tmp/colab_results/" not in SCRIPT.read_text()
     assert m.FRONTDOOR_CDOPD_LORA.startswith("/mnt/raid0/llm/models/lora/")
     assert m.FRONTDOOR_DF2_FT1_W4_DRAFT.startswith("/mnt/raid0/llm/models/gufo-org/")
+
+
+@pytest.mark.parametrize("port", [8083, 8070, 8074])
+def test_gatesight_model_env(port, monkeypatch, tmp_path):
+    model = tmp_path / "gatesight.bin"
+    model.touch()
+    monkeypatch.delenv(m.GATESIGHT_8083_MODEL_ENV, raising=False)
+    monkeypatch.setattr(m, "SPECIALIST_27B_GATESIGHT_MODEL", str(model))
+    env = m.apply_v14_env({"LLAMA_GATESIGHT_MODEL": "inherited"}, port, enabled=True)
+    assert env.get("LLAMA_GATESIGHT_MODEL") == (str(model) if port == 8083 else None)
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [{}, {"LLAMA_MMAP_EVICT_LAST_USE": "1"}, {"LLAMA_DUMP_POST_ROPE_KQ_DIR": "/dump"}],
+)
+def test_gatesight_override_and_conflicts(conflict, monkeypatch, tmp_path):
+    override = str(tmp_path / "unprobed.bin")
+    monkeypatch.setenv(m.GATESIGHT_8083_MODEL_ENV, override)
+    env = m.apply_v14_env(conflict, 8083, enabled=True)
+    assert env.get("LLAMA_GATESIGHT_MODEL") == (None if conflict else override)

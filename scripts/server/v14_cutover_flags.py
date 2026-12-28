@@ -36,6 +36,10 @@ FRONTDOOR_DF2_FT1_W4_DRAFT = (
 )
 SPECIALIST_27B_MODEL = "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+SPECIALIST_27B_GATESIGHT_MODEL = (
+    "/mnt/raid0/llm/models/adapters/gatesight_qwen38_27b/gatesight_qwen38_27b.bin"
+)
+GATESIGHT_8083_MODEL_ENV = "ORCHESTRATOR_V14_GATESIGHT_8083_MODEL"
 DRAFT_MODEL_FLAGS = ("-md", "--model-draft", "--spec-draft-model")
 _TENSOR_OVERRIDE_FLAGS = ("-ot", "--override-tensor")
 _EXPERT_TENSOR_PATTERN = r"\.ffn_(up|down|gate|gate_up)_(ch|)exps"
@@ -395,12 +399,22 @@ def apply_v14_env(
 ) -> dict[str, str]:
     """Return a copy with the opted-in port's v14 kernel environment."""
     out = dict(env)
+    out.pop("LLAMA_GATESIGHT_MODEL", None)
     if enabled is None:
         enabled = _env_enabled()
     if enabled and port in PORT_KERNEL_ENV:
         for key in OPT_IN_HELD_OFF_ENVS:
             out.pop(key, None)
         out.update(PORT_KERNEL_ENV[port])
+        if (
+            port == 8083
+            and out.get("LLAMA_MMAP_EVICT_LAST_USE") != "1"
+            and "LLAMA_DUMP_POST_ROPE_KQ_DIR" not in out
+        ):
+            override = env.get(GATESIGHT_8083_MODEL_ENV, os.environ.get(GATESIGHT_8083_MODEL_ENV))
+            path = override or SPECIALIST_27B_GATESIGHT_MODEL
+            if override or Path(path).is_file():
+                out["LLAMA_GATESIGHT_MODEL"] = path
         if port == 8074:
             for key in DS41F_UNSET_OMP_ENV:
                 out.pop(key, None)

@@ -32,7 +32,7 @@ from typing import Any
 
 import httpx
 
-from src.backends import serving_calls
+from src.backends import gatesight_compact, serving_calls
 from src.backends.llama_wire import (
     build_chat_payload,
     extract_spec_decode_telemetry,
@@ -597,6 +597,8 @@ class LlamaServerBackend(ModelBackend):
         else:
             self.config = ServerConfig(base_url=base_url)
 
+        self._gatesight_port = gatesight_compact.is_specialist_url(self.config.base_url)
+
         # Create httpx client with connection pooling for ~6x latency reduction
         # Connection pool keeps persistent connections to reduce per-request overhead
         self.client = httpx.Client(
@@ -741,6 +743,10 @@ class LlamaServerBackend(ModelBackend):
 
         # Build request payload
         payload = self._build_payload(role_config, request)
+        if self._gatesight_port:
+            gatesight_compact.compact_before_request(
+                self.config.base_url, payload.get("id_slot"), self.client
+            )
 
         try:
             http_start = time.perf_counter()
@@ -1205,6 +1211,10 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        if self._gatesight_port:
+            gatesight_compact.compact_before_request(
+                self.config.base_url, payload.get("id_slot"), self.client
+            )
         from src.features import features
 
         if chat_payload is None and features().stable_head_system_message:
@@ -1498,6 +1508,10 @@ class LlamaServerBackend(ModelBackend):
             )
 
         payload = self._build_payload(role_config, request)
+        if self._gatesight_port:
+            gatesight_compact.compact_before_request(
+                self.config.base_url, payload.get("id_slot"), self.client
+            )
         payload["stream"] = True
 
         # The inference caller binds this context only when preemption is enabled.
@@ -1982,6 +1996,10 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        if self._gatesight_port:
+            gatesight_compact.compact_before_request(
+                self.config.base_url, payload.get("id_slot"), self.client
+            )
         from src.features import features
 
         if chat_payload is None and features().stable_head_system_message:
