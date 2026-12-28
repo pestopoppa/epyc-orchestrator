@@ -2722,8 +2722,22 @@ champion_kernel_profiles:
           - none
           - -t
           - '48'
-          dm_lora_v4:
+          dm_lora_v5:
             status: active_production
+            adapter: "{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf"
+            sha256: 53fedcc3d2676848388bc6c23d32d2976f04f094520f6bb84783c294303737da
+            receipt: EIR@64a67c4f9:data/s4-colab-dm-lora-v5/validation_calibration.json
+            temperatures:
+              fast_worker_gate: 2.2670
+              route_tier: 3.6400
+              thinking_tier: 8.3049
+              post_frontdoor: 3.1743
+              post_specialist: 4.3088
+            fast_worker_gate: {mode: enforce, tau: 0.75}
+            post_specialist_threshold: 0.68
+            rollback: "Set ORCHESTRATOR_DM_LORA_PROFILE=v4 before a managed restart."
+          dm_lora_v4:
+            status: rollback
             adapter: "{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v4-r16-f16.gguf"
             sha256: fa07828779fa613f1c83e3114329e069604cd16464b821840f1cd78e9925584c
             receipt: EIR@b50db2b5b:data/s4-colab-dm-lora-v4/validation_calibration.json

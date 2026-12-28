@@ -958,6 +958,16 @@ DM_LORA_V4_TEMPERATURES: dict[str, float] = {
 # tau 0.75: live :8198 60-QID T4 holdout A/B = 0.00pp regression (T4-60=0.9333,
 # S31=0.8710, AUROC=0.9152, NLL=0.1996); single-fact sensitivity 0% -> 100%.
 DM_LORA_V4_FAST_WORKER_GATE = ("enforce", 0.75)
+DM_LORA_V5_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf"
+DM_LORA_V5_TEMPERATURES: dict[str, float] = {
+    "fast_worker_gate": 2.2670,
+    "route_tier": 3.6400,
+    "thinking_tier": 8.3049,
+    "post_frontdoor": 3.1743,
+    "post_specialist": 4.3088,
+}
+DM_LORA_V5_FAST_WORKER_GATE = ("enforce", 0.75)
+DM_LORA_V5_POST_SPECIALIST_THRESHOLD = 0.68
 _DM_LORA_EDGE_ENV_NAMES = {
     "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",
     "route_tier": "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",
@@ -970,7 +980,7 @@ _DM_LORA_EDGE_ENV_NAMES = {
 def active_dm_lora_profile() -> str | None:
     """Return the managed DM-LoRA profile selected by the launcher."""
     profile = os.environ.get("ORCHESTRATOR_DM_LORA_PROFILE", "").strip().lower()
-    return profile if profile in ("v3", "v4") else None
+    return profile if profile in ("v3", "v4", "v5") else None
 
 
 def dm_lora_v3_profile_active() -> bool:
@@ -979,11 +989,18 @@ def dm_lora_v3_profile_active() -> bool:
 
 
 def dm_lora_v4_profile_active() -> bool:
-    """True when the promoted profile is selected."""
+    """True when the v4 rollback profile is selected."""
     return active_dm_lora_profile() == "v4"
 
 
+def dm_lora_v5_profile_active() -> bool:
+    """True when the v5 profile is selected."""
+    return active_dm_lora_profile() == "v5"
+
+
 def active_dm_lora_temperatures() -> Mapping[str, float]:
+    if dm_lora_v5_profile_active():
+        return DM_LORA_V5_TEMPERATURES
     if dm_lora_v4_profile_active():
         return DM_LORA_V4_TEMPERATURES
     if dm_lora_v3_profile_active():
@@ -1011,6 +1028,13 @@ def dm_lora_v3_env() -> dict[str, str]:
 def dm_lora_v4_env() -> dict[str, str]:
     """Env block a managed restart exports to pin DM-LoRA v4 calibration."""
     return _dm_lora_profile_env("v4", DM_LORA_V4_TEMPERATURES, DM_LORA_V4_FAST_WORKER_GATE)
+
+
+def dm_lora_v5_env() -> dict[str, str]:
+    """Env block a managed restart exports to pin DM-LoRA v5 calibration."""
+    env = _dm_lora_profile_env("v5", DM_LORA_V5_TEMPERATURES, DM_LORA_V5_FAST_WORKER_GATE)
+    env["ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD"] = f"{DM_LORA_V5_POST_SPECIALIST_THRESHOLD:.2f}"
+    return env
 
 
 def _dm_lora_edge_temperature(name: str) -> float:

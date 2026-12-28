@@ -12,10 +12,13 @@ from typing import Any
 from src.typed_decisions.predispatch_classifier import (
     DM_LORA_V3_FAST_WORKER_GATE,
     DM_LORA_V4_FAST_WORKER_GATE,
+    DM_LORA_V5_FAST_WORKER_GATE,
+    DM_LORA_V5_POST_SPECIALIST_THRESHOLD,
     active_dm_lora_temperatures,
     calibrate_probs_temperature,
     dm_lora_v3_profile_active,
     dm_lora_v4_profile_active,
+    dm_lora_v5_profile_active,
 )
 from src.typed_decisions.types import Question, QuestionKind
 
@@ -91,6 +94,8 @@ def post_specialist_gate_mode() -> str:
 
 
 def _fast_worker_gate_defaults() -> tuple[str, float]:
+    if dm_lora_v5_profile_active():
+        return DM_LORA_V5_FAST_WORKER_GATE
     if dm_lora_v4_profile_active():
         return DM_LORA_V4_FAST_WORKER_GATE
     if dm_lora_v3_profile_active():
@@ -121,7 +126,8 @@ def post_frontdoor_threshold() -> float:
 
 
 def post_specialist_threshold() -> float:
-    return _float_env("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", 0.78, 0.05, 0.99)
+    default = DM_LORA_V5_POST_SPECIALIST_THRESHOLD if dm_lora_v5_profile_active() else 0.78
+    return _float_env("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", default, 0.05, 0.99)
 
 
 def post_frontdoor_arch_threshold() -> float:
