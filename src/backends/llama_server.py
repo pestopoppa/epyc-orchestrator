@@ -16,11 +16,16 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
+import socket
 import threading
 import time
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +60,8 @@ from src.registry_loader import RoleConfig
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 logger = logging.getLogger(__name__)
+
+_kv_caller = ContextVar("kv_preemption_caller", default=None)
 
 
 # Logit probe output file (append-only JSONL)
@@ -427,6 +434,133 @@ def _repair_stream_tool_calls(calls: list[dict[str, Any]]) -> list[dict[str, Any
     from src.backends.dsml_tool_repair import repair_dsml_tool_calls
 
     return repair_dsml_tool_calls([c for c in calls if isinstance(c, dict)])
+
+
+class _NativeCompletionAttempt:
+    """Own a dedicated HTTP/1.1 connection and its native task observation."""
+
+    def __init__(self, caller, config: ServerConfig):
+        self.caller = caller
+        self.config = config
+        self.socket = None
+        self.closed = threading.Event()
+        self.cancelled = threading.Event()
+        self.task_id = None
+        self.slot_id = None
+        self.receipt = None
+        self.drained_slot = None
+
+    @contextmanager
+    def stream(self, payload, timeout):
+        from src.scheduling.kv_preemption import AttemptPreempted
+
+        payload["return_progress"] = True
+        payload["timings_per_token"] = True
+        try:
+            with httpx.Client(
+                base_url=self.config.base_url,
+                transport=httpx.HTTPTransport(retries=self.config.retry_count),
+                headers={"Connection": "close"},
+            ) as client:
+                with client.stream("POST", "/completion", json=payload, timeout=timeout) as response:
+                    network = response.extensions.get("network_stream")
+                    if network is not None:
+                        self.socket = network.get_extra_info("socket")
+                    yield response
+        finally:
+            self.closed.set()
+            if self.cancelled.is_set():
+                raise AttemptPreempted("native HTTP completion cancelled")
+
+    def observe(self, data) -> None:
+        # Native fork timings bind the slot and task to this SSE response.
+        if (
+            self.task_id is not None
+            or self.caller.output_committed
+            or not isinstance(self.socket, socket.socket)
+        ):
+            return
+        if data.get("stop") or not isinstance(timings := data.get("timings"), dict):
+            return
+        task_id, slot_id = timings.get("id_task"), timings.get("id_slot")
+        if type(task_id) is not int or task_id < 0 or type(slot_id) is not int or slot_id < 0:
+            return
+        if data.get("id_slot", slot_id) != slot_id:
+            return
+
+        from src.scheduling.kv_preemption import NativeAttemptCallbacks
+
+        self.task_id, self.slot_id = task_id, slot_id
+        save = os.getenv("ORCHESTRATOR_KV_PREEMPTION_SLOT_SAVE") == "1"
+        self.caller.register(NativeAttemptCallbacks(
+            server_task_id=str(task_id),
+            cancel_and_drain=self.cancel_and_drain,
+            verify_drain=self.verify_drain,
+            slot_id=slot_id,
+            save_filename=f"kvu5-{self.caller.request_id}-{task_id}.bin" if save else None,
+            save=self.save if save else None,
+        ))
+
+    async def save(self, slot_id: int, filename: str) -> None:
+        async with asyncio.timeout(0.5), httpx.AsyncClient(
+            base_url=self.config.base_url, trust_env=False,
+        ) as client:
+            async with client.stream(
+                "POST", f"/slots/{slot_id}?action=save", json={"filename": filename},
+            ) as response:
+                response.raise_for_status()
+
+    async def cancel_and_drain(self, command):
+        from src.scheduling.kv_preemption import NativeDrainWitness
+
+        if self.receipt is not None and self.receipt.cancel_nonce == command.nonce:
+            return self.receipt
+        if command.server_task_id != str(self.task_id):
+            raise ValueError("cancellation does not match the HTTP task")
+        self.cancelled.set()
+        # Wake the synchronous reader and let its context close httpcore state.
+        with suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RDWR)
+
+        async with asyncio.timeout(3), httpx.AsyncClient(
+            base_url=self.config.base_url, trust_env=False,
+        ) as client:
+            while not self.closed.is_set():
+                await asyncio.sleep(0.01)
+            while True:
+                response = await client.get("/slots", headers={"Cache-Control": "no-cache"})
+                response.raise_for_status()
+                slots = response.json()
+                if not isinstance(slots, list):
+                    raise ValueError("invalid native slot snapshot")
+                for slot in slots:
+                    if self._is_drained_slot(slot):
+                        self.drained_slot = slot
+                        self.receipt = NativeDrainWitness(
+                            command.victim.attempt_id, command.victim.server_url,
+                            command.server_task_id, command.nonce, "terminal",
+                            hashlib.sha256(command.nonce.encode() + response.content).hexdigest(),
+                        )
+                        return self.receipt
+                await asyncio.sleep(0.02)
+
+    def _is_drained_slot(self, slot) -> bool:
+        return (
+            isinstance(slot, dict)
+            and type(slot.get("id")) is int
+            and slot["id"] == self.slot_id
+            and type(slot.get("id_task")) is int
+            and slot["id_task"] == self.task_id
+            and slot.get("is_processing") is False
+        )
+
+    def verify_drain(self, witness) -> bool:
+        return (
+            self.cancelled.is_set()
+            and self.closed.is_set()
+            and self.receipt is witness
+            and self._is_drained_slot(self.drained_slot)
+        )
 
 
 class LlamaServerBackend(ModelBackend):
@@ -1366,6 +1500,20 @@ class LlamaServerBackend(ModelBackend):
         payload = self._build_payload(role_config, request)
         payload["stream"] = True
 
+        # The inference caller binds this context only when preemption is enabled.
+        # CachingBackend may copy the request and discard dynamic bind attributes.
+        native_attempt = None
+        caller = _kv_caller.get()
+        if (
+            caller is not None
+            and caller.ticket is not None
+            and caller.attempt is None
+            and not caller.output_committed
+            and isinstance(payload["prompt"], str)
+            and caller.server_url.rstrip("/") == self.config.base_url.rstrip("/")
+        ):
+            native_attempt = _NativeCompletionAttempt(caller, self.config)
+
         try:
             http_start = time.perf_counter()
 
@@ -1379,12 +1527,13 @@ class LlamaServerBackend(ModelBackend):
                 payload.get("id_slot", "NONE"),
             )
 
-            with self.client.stream(
-                "POST",
-                "/completion",
-                json=payload,
-                timeout=_stream_timeout,
-            ) as response:
+            if native_attempt is None:
+                stream = self.client.stream(
+                    "POST", "/completion", json=payload, timeout=_stream_timeout,
+                )
+            else:
+                stream = native_attempt.stream(payload, _stream_timeout)
+            with stream as response:
                 # The FIRST error of a stream is sent as a plain (non-SSE)
                 # error response with its own status (server-context.cpp:4506-4519).
                 overflow = _overflow_from_error_response(response)
@@ -1428,8 +1577,15 @@ class LlamaServerBackend(ModelBackend):
                             role_config.name, "llama-server", data.get("error"), time.time() - start_time
                         )
 
+                    if native_attempt is not None:
+                        native_attempt.observe(data)
                     content = data.get("content", "")
                     if content:
+                        if (
+                            native_attempt is not None
+                            and not native_attempt.caller.output_committed
+                        ):
+                            native_attempt.caller.commit()
                         if first_token_ms <= 0.0:
                             first_token_ms = (time.perf_counter() - http_start) * 1000
                         stream_chunks += 1
@@ -1480,6 +1636,8 @@ class LlamaServerBackend(ModelBackend):
                             completion_reason = "context_limit"
                         break
 
+            if native_attempt is not None and not native_attempt.caller.output_committed:
+                native_attempt.caller.commit()
             http_elapsed_ms = (time.perf_counter() - http_start) * 1000
             elapsed = time.time() - start_time
 

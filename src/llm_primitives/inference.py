@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from src.solo_isolation import STRICT_SOLO_LITERAL_ROLES, get_strict_solo_role
 from src.backends import serving_calls
+from src.backends.llama_server import _kv_caller
 from src.exceptions import (
     AdmissionDenied,
     BackendCircuitOpenError,
@@ -27,9 +28,6 @@ from .call_helpers import AdmissionLease, ChunkObserver
 from .phase_sampler import PhaseSamplerConfig, PhaseSamplerState, apply_phase_sampler_payload
 
 log = logging.getLogger(__name__)
-
-
-_kv_caller = contextvars.ContextVar("kv_preemption_caller", default=None)
 
 
 def _with_kv_preemption(fn):
