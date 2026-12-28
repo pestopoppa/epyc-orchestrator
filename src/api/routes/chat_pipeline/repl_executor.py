@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from src.solo_isolation import get_strict_solo_role, is_strict_solo_forced
+from src.api.dependencies import get_or_init_session_store
 from src.api.models import ChatRequest, ChatResponse
 from src.api.models.responses import wave_ai_telemetry
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
@@ -32,6 +33,7 @@ from src.api.routes.chat_pipeline.telemetry import (
     work_completion_meta,
 )
 from src.api.services.memrl import failure_disposition_meta, score_completed_task
+from src.api.state import AppState
 from src.graph import run_task, GraphConfig, TaskDeps, TaskState
 from src.llm_primitives import LLMPrimitives
 from src.constants import TOOL_OUTPUT_MATCH_LEN
@@ -346,8 +348,12 @@ async def _execute_repl(
     whole duration and fences its checkpoint write with the lease token.
     """
     session_id = getattr(request, "session_id", None)
-    session_store = getattr(state, "session_store", None)
-    manager = getattr(session_store, "leases", None) if session_id else None
+    manager = None
+    if session_id:
+        session_store = getattr(state, "session_store", None)
+        if session_store is None and isinstance(state, AppState):
+            session_store = get_or_init_session_store(state)
+        manager = getattr(session_store, "leases", None)
     if not isinstance(manager, SessionLeaseManager):
         return await _execute_repl_body(
             request, routing, primitives, state, start_time, initial_role, None

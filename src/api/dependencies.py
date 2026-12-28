@@ -21,15 +21,16 @@ Usage in tests:
 
 from __future__ import annotations
 
+import logging
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 
-from src.api.state import get_state
+from src.api.state import AppState, get_state
 
 if TYPE_CHECKING:
     from src.api.health_tracker import BackendHealthTracker
-    from src.api.state import AppState
     from src.gate_runner import GateRunner
     from src.features import Features
     from src.services.document_preprocessor import DocumentPreprocessor
@@ -136,13 +137,20 @@ def dep_vision_video_processor() -> "VideoProcessor":
 # ── Session management ────────────────────────────────────────────────────
 
 
+_session_store_lock = Lock()
+
+
+def get_or_init_session_store(state: AppState) -> "SQLiteSessionStore":
+    """Resolve the store on the state owned by the caller."""
+    with _session_store_lock:
+        if state.session_store is None:
+            from src.session import SQLiteSessionStore
+
+            state.session_store = SQLiteSessionStore()
+            logging.getLogger(__name__).info("Initialized SQLiteSessionStore")
+        return state.session_store
+
+
 def dep_session_store() -> "SQLiteSessionStore":
     """Get or lazily initialize the session store."""
-    state = get_state()
-    if state.session_store is None:
-        from src.session import SQLiteSessionStore
-        import logging
-
-        state.session_store = SQLiteSessionStore()
-        logging.getLogger(__name__).info("Initialized SQLiteSessionStore")
-    return state.session_store
+    return get_or_init_session_store(get_state())

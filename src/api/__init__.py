@@ -22,6 +22,7 @@ from fastapi.exceptions import ResponseValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.features import features
+from src.api.dependencies import dep_app_state, dep_session_store, get_or_init_session_store
 from src.api.state import get_state, AppState as AppState
 from src.api.routes import create_api_router
 from src.api.services.memrl import (
@@ -52,7 +53,7 @@ async def lifespan(app: FastAPI):
     """Manage application lifespan.
 
     Initialization order:
-    1. Load feature flags from environment
+    1. Initialize the session store and load feature flags from environment
     2. Load optional module imports based on features
     3. Load registry (YAML parsing only)
     4. Initialize core components (LLM primitives, gate runner)
@@ -61,6 +62,9 @@ async def lifespan(app: FastAPI):
     7. Start background tasks if MemRL enabled
     """
     state = get_state()
+    # Explicit dependency overrides own session storage for their app.
+    if not {dep_app_state, dep_session_store}.intersection(app.dependency_overrides):
+        get_or_init_session_store(state)
     f = features()
     _configure_binding_router(state, f.binding_routing)
 
