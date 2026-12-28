@@ -3,7 +3,7 @@
 #
 # This file is compiled at every `orchestrator_stack.py start` from the master
 # master registry materialized from research origin/main:orchestration/model_registry.yaml
-# with drafter selection from /mnt/raid0/llm/tmp/v14_1_cutover_prep_20261228/eo_staged_wt/orchestration/stack_topology.yaml
+# with drafter selection from /mnt/raid0/llm/tmp/eo_pins_strict_EdOJo7/orchestration/stack_topology.yaml
 # by src/registry/registry_compiler.py.
 #
 # Runtime stack truth lives in the MASTER registry. The next start detects master
@@ -12,8 +12,8 @@
 # To temporarily skip the compile (e.g. during a master schema change), set
 # ORCHESTRATOR_REGISTRY_NO_COMPILE=1.
 #
-# Compiled at: 2026-12-28T15:54:43+00:00
-# Cache key:   91e483949fbcc9fa...
+# Compiled at: 2026-12-28T16:07:44+00:00
+# Cache key:   17425419d80221a9...
 # Active roles: architect_critic, architect_general, coder_escalation, embedder, embedder_bge_m3, embedder_granite_97m_r2, embedder_multilingual_e5_base, frontdoor, ingest_long_context, toolrunner, vision_escalation, worker, worker_explore, worker_fast, worker_general, worker_math, worker_summarize, worker_vision
 # =============================================================================
 
@@ -26,7 +26,7 @@ runtime_defaults:
   numa_policy: interleave=all
   model_base_path: /mnt/raid0/llm/models
   artifact_integrity:
-    pins_strict: false
+    pins_strict: true
     template_pins_strict: true
   binaries:
     base_dir: /mnt/raid0/llm/kernels/production/cpu
