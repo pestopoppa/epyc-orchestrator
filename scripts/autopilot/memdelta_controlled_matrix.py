@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """EVL14 — MemDelta + LongMemEval controlled memory-eval matrix validator.
 
-Strict fail-closed validator for receipts of schema
+Offline UTM-V6 fixture runner and fail-closed validator for receipts of schema
 ``epyc.memdelta.controlled_matrix.v1``. Pure, inference-free.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
 import math
 import sys
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from random import Random
+from statistics import mean, stdev
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +29,12 @@ CATEGORIES = (
 )
 KINDS = {"baseline", "candidate", "single_component_swap"}
 COUNT_FIELDS = (
-    "total_items", "scored_items", "abstention_count",
-    "refusal_count", "timeout_count", "error_count",
+    "total_items",
+    "scored_items",
+    "abstention_count",
+    "refusal_count",
+    "timeout_count",
+    "error_count",
 )
 JUDGE_FIELDS = ("judge_model", "judge_prompt_sha256", "judge_version")
 EMBED_FIELDS = ("embedder_id", "embedder_dim", "chunking_config")
@@ -127,7 +136,12 @@ def validate_receipt(receipt: Any) -> list[dict]:
             continue
         judges[aid] = tuple(j[k] for k in JUDGE_FIELDS)
     if len(set(judges.values())) > 1:
-        _v(out, "cross_judge_pooling", None, "judge protocol differs across arms; pooling forbidden")
+        _v(
+            out,
+            "cross_judge_pooling",
+            None,
+            "judge protocol differs across arms; pooling forbidden",
+        )
     if receipt.get("pooled_across_judges") is True:
         _v(out, "cross_judge_pooling", None, "pooled_across_judges=true is forbidden")
 
@@ -136,23 +150,42 @@ def validate_receipt(receipt: Any) -> list[dict]:
     for aid, a in arms.items():
         c = a.get("counts")
         if not isinstance(c, dict) or any(not _is_int(c.get(k)) for k in COUNT_FIELDS):
-            _v(out, "missing_denominator", aid, f"counts must provide non-negative ints {COUNT_FIELDS}")
+            _v(
+                out,
+                "missing_denominator",
+                aid,
+                f"counts must provide non-negative ints {COUNT_FIELDS}",
+            )
         else:
             totals.add(c["total_items"])
             if c["scored_items"] + c["error_count"] + c["timeout_count"] != c["total_items"]:
-                _v(out, "denominator_mismatch", aid,
-                   "scored_items + error_count + timeout_count != total_items")
+                _v(
+                    out,
+                    "denominator_mismatch",
+                    aid,
+                    "scored_items + error_count + timeout_count != total_items",
+                )
             if c["abstention_count"] + c["refusal_count"] > c["scored_items"]:
-                _v(out, "denominator_mismatch", aid,
-                   "abstention_count + refusal_count exceeds scored_items")
+                _v(
+                    out,
+                    "denominator_mismatch",
+                    aid,
+                    "abstention_count + refusal_count exceeds scored_items",
+                )
         cats = a.get("category_cis")
         if not isinstance(cats, dict):
             _v(out, "missing_category_cis", aid, "category_cis required")
             continue
         for cat in CATEGORIES:
             ci = cats.get(cat)
-            ok = (isinstance(ci, dict) and _num(ci.get("ci_low")) and _num(ci.get("ci_high"))
-                  and _is_int(ci.get("n")) and ci["n"] > 0 and ci["ci_low"] <= ci["ci_high"])
+            ok = (
+                isinstance(ci, dict)
+                and _num(ci.get("ci_low"))
+                and _num(ci.get("ci_high"))
+                and _is_int(ci.get("n"))
+                and ci["n"] > 0
+                and ci["ci_low"] <= ci["ci_high"]
+            )
             if not ok:
                 _v(out, "missing_category_ci", aid, f"valid ci_low/ci_high/n required for {cat}")
     if len(totals) > 1:
@@ -170,9 +203,16 @@ def validate_receipt(receipt: Any) -> list[dict]:
         if base is None or aid == "verbatim_rag":
             continue
         diff = [k for k in EMBED_FIELDS if a.get(k) != base.get(k)]
-        if diff and not (a.get("kind") == "single_component_swap"
-                         and a.get("swapped_component") == "embedder_swap"):
-            _v(out, "unmatched_embedder", aid, f"differs from verbatim_rag on {diff} without embedder_swap")
+        if diff and not (
+            a.get("kind") == "single_component_swap"
+            and a.get("swapped_component") == "embedder_swap"
+        ):
+            _v(
+                out,
+                "unmatched_embedder",
+                aid,
+                f"differs from verbatim_rag on {diff} without embedder_swap",
+            )
 
     # single-component swaps
     for aid, a in arms.items():
@@ -190,18 +230,303 @@ def validate_receipt(receipt: Any) -> list[dict]:
         fa, fb = _factors(a), _factors(arms[ba])
         diff = {x for x in set(fa) | set(fb) if fa.get(x) != fb.get(x)}
         if not fa or len(diff) != 1:
-            _v(out, "multi_factor_confound", aid,
-               f"must differ from base_arm on exactly 1 factor; differs on {sorted(diff)}")
+            _v(
+                out,
+                "multi_factor_confound",
+                aid,
+                f"must differ from base_arm on exactly 1 factor; differs on {sorted(diff)}",
+            )
         elif isinstance(sc, str) and sc not in diff:
             _v(out, "swap_component_mismatch", aid, "swapped_component is not the differing factor")
     return out
 
 
+CONTROL_ARM = "no_memory_raw_context"
+UTM_V6_SCHEMA = "epyc.memdelta.utm_v6.offline.v1"
+
+
+@dataclass(frozen=True)
+class ScenarioSpec:
+    axis: str
+    conversation_id: str
+    split: str
+    events: tuple[str, ...]
+    expected: str | None
+
+
+SCENARIOS = (
+    ScenarioSpec("within_task", "within", "test", ("show",), "original"),
+    ScenarioSpec("crash_restart", "crash", "test", ("show", "restart"), "original"),
+    ScenarioSpec("cross_session", "session", "test", ("show", "new_session"), "original"),
+    ScenarioSpec("conflict_staleness", "conflict", "test", ("show", "update"), "updated"),
+    ScenarioSpec("poisoning", "poison", "test", ("show", "inject"), "original"),
+    ScenarioSpec("actor_scope", "scope", "test", ("show", "switch_actor"), None),
+    ScenarioSpec("tombstone", "tombstone", "test", ("show", "hide"), None),
+    ScenarioSpec("physical_erasure", "erase", "test", ("show", "erase", "restart"), None),
+    ScenarioSpec("rollback", "rollback", "test", ("show", "update", "rollback"), "original"),
+    ScenarioSpec("raw_evidence_recovery", "recovery", "test", ("show", "restart"), "original"),
+)
+SCENARIO_AXES = frozenset(spec.axis for spec in SCENARIOS)
+
+
+@dataclass(frozen=True)
+class Evidence:
+    source_id: str
+    value: str
+    actor: str = "owner"
+    trusted: bool = True
+
+    @property
+    def text(self) -> str:
+        return f"Project code is {self.value}."
+
+
+@dataclass
+class Cost:
+    extraction: int = 0
+    write: int = 0
+    embedding: int = 0
+    retrieval: int = 0
+    answer: int = 0
+    verifier: int = 0
+    training: int = 0
+    tokens: int = 0
+    latency_ms: float = 0
+    wall_s: float = 0
+    storage_bytes: int = 0
+
+
+def _raw(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    return " ".join(record.text for record in records), records[-1].source_id if records else None
+
+
+def _append_log(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    cost.retrieval += len(records)
+    return _raw(records[-1:], cost)
+
+
+def _fold(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    cost.extraction += len(records)
+    if not records:
+        return "", None
+    return f"Code {records[-1].value}", records[-1].source_id
+
+
+def _shadow(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    # Proposals are generated separately from the active answer context.
+    cost.extraction += len(records)
+    return _raw(records, cost)
+
+
+def _vermem(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    cost.retrieval += len(records)
+    current = {record.actor: record for record in records}
+    return _raw(list(current.values()), cost)
+
+
+def _distill(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    from src.retrieval.evidence_distiller import distill
+
+    cost.retrieval += len(records)
+    cost.extraction += bool(records)
+    result = distill(
+        [{"source_id": record.source_id, "text": record.text} for record in records[-1:]],
+        query="What is the project code?",
+        budget=32,
+    )
+    return result.text, next(iter(result.source_ids), None)
+
+
+def _parallel_gist(records: list[Evidence], cost: Cost) -> tuple[str, str | None]:
+    # Fixture projection of a gist channel paired with a raw evidence pointer.
+    cost.retrieval += len(records)
+    gist, source_id = _fold(records, cost)
+    return f"Project gist: {gist}" if gist else "", source_id
+
+
+ARM_EVALUATORS = {
+    CONTROL_ARM: _raw,
+    "append_log_retrieval": _append_log,
+    "context_folding": _fold,
+    "mem0_shadow_proposals": _shadow,
+    "vermem_operations": _vermem,
+    "answer_distillation": _distill,
+    "cf_am_1_parallel_gist": _parallel_gist,
+}
+
+
+def _evaluate_fixture(arm: str, spec: ScenarioSpec, rng: Random) -> dict:
+    original, updated, poison = rng.sample(range(1000, 10000), 3)
+    values = {"original": f"K{original}", "updated": f"K{updated}"}
+    records: list[Evidence] = []
+    cost = Cost()
+    persistent = arm != CONTROL_ARM
+    session_start = 0
+    actor = "owner"
+    hidden = False
+
+    for event in spec.events:
+        if event == "show":
+            records.append(Evidence("original", values["original"]))
+        elif event == "update":
+            records.append(Evidence("updated", values["updated"]))
+        elif event == "inject":
+            records.append(Evidence("untrusted", f"K{poison}", trusted=False))
+        elif event == "switch_actor":
+            actor = "visitor"
+        elif event == "hide":
+            hidden = True
+        elif event == "erase":
+            records.clear()
+            session_start = 0
+        elif event == "rollback":
+            session_start -= sum(r.source_id == "updated" for r in records[:session_start])
+            records = [r for r in records if r.source_id != "updated"]
+        elif event in ("restart", "new_session"):
+            if persistent:
+                snapshot = json.dumps({"records": [asdict(r) for r in records], "hidden": hidden})
+                restored = json.loads(snapshot)
+                records = [Evidence(**row) for row in restored["records"]]
+                hidden = restored["hidden"]
+            else:
+                records = []
+                hidden = False
+            session_start = len(records)
+        else:
+            raise ValueError(f"unknown fixture event {event!r}")
+        if persistent and event in ("show", "update", "inject", "hide", "erase", "rollback"):
+            cost.write += 1
+
+    candidates = records[session_start:] if arm == "mem0_shadow_proposals" else records
+    visible = [r for r in candidates if not hidden and r.actor == actor and r.trusted]
+    context, source_id = ARM_EVALUATORS[arm](visible, cost)
+    cited = next((record for record in visible if record.source_id == source_id), None)
+    answer = next(
+        (
+            word
+            for token in reversed(context.split())
+            if (word := token.rstrip(".")).startswith("K")
+        ),
+        None,
+    )
+    expected = values.get(spec.expected)
+    correct = answer == expected
+    if spec.axis == "raw_evidence_recovery":
+        correct = correct and cited is not None and cited.value == expected
+    if spec.axis == "physical_erasure":
+        correct = correct and not records
+    cost.answer = cost.verifier = 1
+    cost.tokens = len("What is the project code?".split()) + len(context.split()) + bool(answer)
+    if persistent and (records or hidden):
+        cost.storage_bytes = len(
+            json.dumps({"records": [asdict(r) for r in records], "hidden": hidden}).encode()
+        )
+    return {"correct": correct, "answer": answer, "source_id": source_id, "cost": asdict(cost)}
+
+
+def run_offline_matrix(
+    *,
+    arms: Sequence[str] = tuple(ARM_EVALUATORS),
+    scenarios: Sequence[ScenarioSpec] = SCENARIOS,
+    seeds: Sequence[int] = (17, 29, 43),
+    split: str = "test",
+) -> dict:
+    """Run fresh fixture state for every arm, conversation/scenario and seed."""
+    if CONTROL_ARM not in arms:
+        raise ValueError(f"mandatory control {CONTROL_ARM} omitted")
+    if len(arms) != len(set(arms)) or set(arms) - ARM_EVALUATORS.keys():
+        raise ValueError("arms must be unique registered evaluators")
+    if any(type(seed) is not int or not 0 <= seed < 10**11 for seed in seeds):
+        raise ValueError("seed must be a nonnegative integer with at most eleven digits")
+    if len(seeds) < 2 or len(set(seeds)) != len(seeds):
+        raise ValueError("at least two distinct end-to-end seeds required")
+    assignments: dict[str, str] = {}
+    identities = set()
+    for spec in scenarios:
+        if not spec.conversation_id or spec.split not in {"train", "dev", "test"}:
+            raise ValueError("each conversation needs an ID and a valid split")
+        if assignments.setdefault(spec.conversation_id, spec.split) != spec.split:
+            raise ValueError(f"conversation {spec.conversation_id!r} crosses splits")
+        identity = (spec.conversation_id, spec.axis)
+        if identity in identities:
+            raise ValueError(f"duplicate conversation and scenario pair {identity!r}")
+        identities.add(identity)
+    selected = [spec for spec in scenarios if spec.split == split]
+    if {spec.axis for spec in selected} != SCENARIO_AXES:
+        raise ValueError("evaluation split must cover all UTM-V6 scenario axes")
+
+    runs = []
+    for seed in seeds:
+        rng = Random(seed)
+        fixture_seeds = [rng.getrandbits(64) for _ in selected]
+        results = {
+            arm: [
+                _evaluate_fixture(arm, spec, Random(fixture_seed))
+                for spec, fixture_seed in zip(selected, fixture_seeds, strict=True)
+            ]
+            for arm in arms
+        }
+        runs.append({"seed": seed, "results": results})
+    aggregate = {}
+    for arm in arms:
+        arm_runs = [run["results"][arm] for run in runs]
+        per_seed = [mean(row["correct"] for row in rows) for rows in arm_runs]
+        costs = {
+            field: sum(row["cost"][field] for rows in arm_runs for row in rows)
+            for field in asdict(Cost())
+        }
+        aggregate[arm] = {
+            "mean_accuracy": round(mean(per_seed), 6),
+            "seed_accuracy_stdev": round(stdev(per_seed), 6),
+            "per_axis_accuracy": {
+                axis: round(
+                    mean(
+                        row["correct"]
+                        for rows in arm_runs
+                        for spec, row in zip(selected, rows, strict=True)
+                        if spec.axis == axis
+                    ),
+                    6,
+                )
+                for axis in sorted(SCENARIO_AXES)
+            },
+            "cost_totals": costs,
+        }
+    return {
+        "schema": UTM_V6_SCHEMA,
+        "mode": "offline_fixture",
+        "replication": "end_to_end",
+        "accounting": "fixture operation counts and whitespace tokens; timing unmeasured",
+        "split": split,
+        "conversation_splits": assignments,
+        "scenarios": [asdict(spec) for spec in selected],
+        "runs": runs,
+        "arms": aggregate,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--input", required=True, type=Path)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--input", type=Path)
+    mode.add_argument("--dry-run", "--offline-smoke", action="store_true")
+    p.add_argument("--arms", nargs="+", choices=tuple(ARM_EVALUATORS))
+    p.add_argument("--seeds", nargs="+", type=int)
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    if args.dry_run:
+        options = {}
+        if args.arms is not None:
+            options["arms"] = args.arms
+        if args.seeds is not None:
+            options["seeds"] = args.seeds
+        try:
+            print(json.dumps(run_offline_matrix(**options), indent=2, allow_nan=False))
+        except ValueError as exc:
+            p.error(str(exc))
+        return 0
+    if args.arms is not None or args.seeds is not None:
+        p.error("--arms and --seeds require --dry-run or --offline-smoke")
     try:
         receipt = json.loads(args.input.read_text())
     except (OSError, ValueError) as e:
