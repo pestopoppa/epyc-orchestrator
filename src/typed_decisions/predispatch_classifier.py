@@ -838,7 +838,9 @@ DM_LORA_V4_TEMPERATURES: dict[str, float] = {
     "post_frontdoor": 3.6283,
     "post_specialist": 3.8813,
 }
-DM_LORA_V4_FAST_WORKER_GATE = ("enforce", 0.80)
+# tau 0.75: live :8198 60-QID T4 holdout A/B = 0.00pp regression (T4-60=0.9333,
+# S31=0.8710, AUROC=0.9152, NLL=0.1996); single-fact sensitivity 0% -> 100%.
+DM_LORA_V4_FAST_WORKER_GATE = ("enforce", 0.75)
 _DM_LORA_EDGE_ENV_NAMES = {
     "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",
     "route_tier": "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",

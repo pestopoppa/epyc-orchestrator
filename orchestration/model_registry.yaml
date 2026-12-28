@@ -2733,7 +2733,7 @@ champion_kernel_profiles:
               thinking_tier: 8.8600
               post_frontdoor: 3.6283
               post_specialist: 3.8813
-            fast_worker_gate: {mode: enforce, tau: 0.80}
+            fast_worker_gate: {mode: enforce, tau: 0.75}
             rollback: "Set ORCHESTRATOR_DM_LORA_PROFILE=v3 before a managed restart."
           dm_lora_v3:
             status: rollback

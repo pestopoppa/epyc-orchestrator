@@ -62,7 +62,8 @@ def test_registry_pins(profile, adapter, temps, status):
     assert pin["adapter"].endswith(adapter)
     assert pin["temperatures"] == temps
     assert pin["status"] == status
-    assert pin["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80}
+    if profile == "v3":
+        assert pin["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80}
     if profile == "v4":
         assert pin["sha256"] == "fa07828779fa613f1c83e3114329e069604cd16464b821840f1cd78e9925584c"
 
@@ -72,12 +73,13 @@ def test_registry_pins(profile, adapter, temps, status):
     [("v3", TEMPS, pc.dm_lora_v3_env), ("v4", V4_TEMPS, pc.dm_lora_v4_env)],
 )
 def test_classifier_profile(monkeypatch, profile, temps, profile_env):
+    tau = "0.75" if profile == "v4" else "0.80"
     env = profile_env()
     assert env["ORCHESTRATOR_DM_LORA_PROFILE"] == profile
     assert env["ORCHESTRATOR_DM_LORA_ENABLED"] == "1"
     assert float(env["ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE"]) == temps["route_tier"]
     assert env["ORCHESTRATOR_DM_FAST_WORKER_GATE"] == "enforce"
-    assert env["ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD"] == "0.80"
+    assert env["ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD"] == tau
     monkeypatch.delenv("ORCHESTRATOR_DM_LORA_TEMPERATURE", raising=False)
     for k in env:
         monkeypatch.delenv(k, raising=False)
@@ -112,7 +114,7 @@ def test_transition_gates_profile(monkeypatch, profile, temps):
     assert tg.post_specialist_temperature() == temps["post_specialist"]
     assert tg.fast_worker_gate_temperature() == temps["fast_worker_gate"]
     assert tg.fast_worker_gate_mode() == "enforce"
-    assert tg.fast_worker_gate_threshold() == 0.80
+    assert tg.fast_worker_gate_threshold() == (0.75 if profile == "v4" else 0.80)
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_TEMPERATURE", "3.0")
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "shadow")
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "0.9")
@@ -130,3 +132,8 @@ def test_transition_gates_legacy_unchanged(monkeypatch):
     assert tg.fast_worker_gate_temperature() == 2.12
     assert tg.fast_worker_gate_mode() == "off"
     assert tg.fast_worker_gate_threshold() == 0.85
+
+
+def test_v4_gate_tau_075_v3_rollback_untouched():
+    assert pc.DM_LORA_V4_FAST_WORKER_GATE == ("enforce", 0.75)
+    assert pc.DM_LORA_V3_FAST_WORKER_GATE == ("enforce", 0.80)
