@@ -12,10 +12,12 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import sys
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,17 @@ REQUIRED_ROLES = ("frontdoor", "architect_general", "architect_critic", "coder_e
 UNSERVED_STATUS = frozenset({429, 500, 502, 503, 504})
 FUTILITY_VOID_FRACTION = 0.10
 FUTILITY_REASON = "FUTILITY_UNSERVED_ROUTING"
+ROUTING_FUTILITY = "FUTILITY_NO_ROUTING_DIVERGENCE"
+DEFAULT_LOOKS = (100, 200, 300)
+ROUTING_FIELDS = ("routed_to", "routing_strategy", "mode", "tokens_generated")
+MC_LETTER = re.compile(r"[A-J]", re.IGNORECASE | re.ASCII)
+MC_EXPLICIT = re.compile(
+    r"\\boxed\s*\{\s*([A-J])\s*\}|"
+    r"\b(?:answer(?:\s+is\b\s*[:=]?\s*|\s*[:=]\s*|\s+)(?:option\s+)?|option\s+)"
+    r"\*{0,2}(?:\(([A-J])\)|([A-J])(?=\s*[.):,;!*]|\s*$))",
+    re.IGNORECASE | re.ASCII,
+)
+MC_LEADING = re.compile(r"^(?:\(([A-J])\)|([A-J])[.):])(?:\s|$)", re.IGNORECASE | re.ASCII)
 DEFAULT_DB = "/mnt/raid0/llm/epyc-orchestrator/orchestration/repl_memory/sessions/episodic.db"
 
 Sender = Callable[[dict[str, Any]], dict[str, Any]]
@@ -31,6 +44,45 @@ Sender = Callable[[dict[str, Any]], dict[str, Any]]
 
 def r6(x: float | None) -> float | None:
     return None if x is None else round(float(x), 6)
+
+
+def rounded_json(data: Any) -> Any:
+    if isinstance(data, float):
+        return r6(data)
+    if isinstance(data, dict):
+        return {key: rounded_json(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [rounded_json(value) for value in data]
+    return data
+
+
+def extract_mc_letter(text: str) -> str | None:
+    text = text.strip().strip("*").strip()
+    if MC_LETTER.fullmatch(text):
+        return text.upper()
+    explicit = {letter.upper() for match in MC_EXPLICIT.findall(text) for letter in match if letter}
+    if explicit:
+        return next(iter(explicit)) if len(explicit) == 1 else None
+    match = MC_LEADING.match(text)
+    return (match[1] or match[2]).upper() if match else None
+
+
+def is_correct(item: dict[str, Any], text: str) -> bool:
+    answer = str(item["answer"]).strip()
+    if item.get("scoring_method") == "multiple_choice" or MC_LETTER.fullmatch(answer):
+        return extract_mc_letter(text) == answer.upper()
+    return answer.lower() in text.lower()
+
+
+def load_prompts(path: Path) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text())
+    if isinstance(data, list):
+        return data
+    return [
+        {**item, "answer": item["expected"], "suite": suite}
+        for suite, items in data["suites"].items()
+        for item in items
+    ]
 
 
 def is_unserved(status: int, text: str) -> bool:
@@ -118,12 +170,14 @@ def episodic_snapshot(db_path: str) -> dict[str, Any]:
     with p.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
+    wal_stat = wal.stat() if wal.exists() else None
     return {
         "exists": True,
         "rows": rows,
         "sha256": h.hexdigest(),
-        "wal_mtime": wal.stat().st_mtime if wal.exists() else None,
-        "wal_size": wal.stat().st_size if wal.exists() else None,
+        "wal_mtime": wal_stat.st_mtime if wal_stat else None,
+        "wal_mtime_ns": wal_stat.st_mtime_ns if wal_stat else None,
+        "wal_size": wal_stat.st_size if wal_stat else None,
     }
 
 
@@ -138,12 +192,33 @@ def run_ab(
     seed: int = 0,
     *,
     completed: Sequence[dict[str, Any]] = (),
+    futility_looks: Sequence[int] = DEFAULT_LOOKS,
+    stop_on_futility: bool = False,
     save: Callable[[list[dict[str, Any]]], None] | None = None,
 ) -> dict[str, Any]:
     """prompts: [{id, prompt, answer}]. sender(payload)->{status,text,latency_s,cost}."""
     order = abba_order(len(prompts))
     pairs = list(completed)
-    for item, arms in zip(prompts[len(pairs) :], order[len(pairs) :], strict=True):
+    checks = []
+    n_scored = 0
+
+    def check_look(pair: dict[str, Any], prefix_length: int) -> bool:
+        nonlocal n_scored
+        if pair["voided"]:
+            return False
+        n_scored += 1
+        if n_scored not in futility_looks:
+            return False
+        summary = summarize(pairs[:prefix_length], seed)
+        keys = ("routing_divergences", "discordant_on_only", "discordant_off_only")
+        counts = {key: summary[key] for key in keys}
+        futile = not any(counts.values())
+        checks.append({"look": n_scored, **counts, "verdict": ROUTING_FUTILITY if futile else "OK"})
+        return futile and stop_on_futility
+
+    stopped = any(check_look(pair, index) for index, pair in enumerate(pairs, start=1))
+    start = len(prompts) if stopped else len(pairs)
+    for item, arms in zip(prompts[start:], order[start:], strict=True):
         res: dict[str, Any] = {}
         for arm in arms:
             payload = {
@@ -161,18 +236,26 @@ def run_ab(
             is_unserved(int(res[a].get("status", 0)), res[a].get("text", "")) for a in res
         )
         pair = {"id": item["id"], "order": list(arms), "voided": unserved}
+        if "suite" in item:
+            pair["suite"] = item["suite"]
         for arm in ("on", "off"):
             pair[arm] = {
-                "correct": None
-                if unserved
-                else str(item["answer"]).strip().lower() in str(res[arm].get("text", "")).lower(),
-                "latency_s": float(res[arm].get("latency_s", 0.0)),
-                "cost": float(res[arm].get("cost", 0.0)),
+                "correct": None if unserved else is_correct(item, str(res[arm].get("text", ""))),
+                "latency_s": r6(res[arm].get("latency_s", 0.0)),
+                "cost": r6(res[arm].get("cost", 0.0)),
+                **{field: res[arm].get(field) for field in ROUTING_FIELDS},
             }
         pairs.append(pair)
         if save is not None:
             save(pairs)
-    return summarize(pairs, seed)
+        if check_look(pair, len(pairs)):
+            stopped = True
+            break
+    summary = summarize(pairs, seed)
+    summary["futility_checks"] = checks
+    if stopped and summary["verdict"] == "OK":
+        summary["verdict"] = ROUTING_FUTILITY
+    return summary
 
 
 def summarize(pairs: list[dict[str, Any]], seed: int = 0) -> dict[str, Any]:
@@ -198,6 +281,13 @@ def summarize(pairs: list[dict[str, Any]], seed: int = 0) -> dict[str, Any]:
         "verdict": FUTILITY_REASON if futile else "OK",
         "discordant_on_only": b,
         "discordant_off_only": c,
+        "routing_divergences": sum(
+            p["on"].get("routed_to") != p["off"].get("routed_to") for p in scored
+        ),
+        "role_counts": {
+            arm: dict(Counter(p[arm]["routed_to"] for p in scored if p[arm].get("routed_to")))
+            for arm in ("on", "off")
+        },
         "mcnemar_p": None if futile else r6(mcnemar_exact(b, c)),
         "arms": arms,
         "seed": seed,
@@ -220,7 +310,7 @@ def write_checkpoint(path: Path, data: dict[str, Any]) -> None:
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
         temp = Path(f.name)
         try:
-            json.dump(data, f)
+            json.dump(rounded_json(data), f)
             f.close()
             temp.replace(path)
         finally:
@@ -232,13 +322,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--base-url", default="http://localhost:8000")
     ap.add_argument("--episodic-db", default=DEFAULT_DB)
-    ap.add_argument("--prompts", help="JSON list of {id,prompt,answer}")
+    ap.add_argument("--prompts", help="JSON prompt list or nested UFH-13 suite")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
     ap.add_argument("--checkpoint", type=Path, help="Save each completed pair to this file")
     ap.add_argument("--resume", action="store_true", help="Continue from --checkpoint")
     ap.add_argument("--max-items", type=int, help="Cap total pairs, including resumed pairs")
+    ap.add_argument(
+        "--futility-looks",
+        type=int,
+        nargs="+",
+        default=DEFAULT_LOOKS,
+        help="Scored pair counts for interim routing futility checks",
+    )
+    ap.add_argument("--stop-on-futility", action="store_true")
     a = ap.parse_args(argv)
+    if any(look < 1 for look in a.futility_looks):
+        ap.error("--futility-looks must be positive")
     if a.resume and not a.checkpoint:
         ap.error("--resume requires --checkpoint")
     if a.max_items is not None and a.max_items < 1:
@@ -266,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"verdict": "PREFLIGHT_FAIL", "missing_roles": missing}))
             return 3
         before = episodic_snapshot(a.episodic_db)
-        prompts = json.loads(Path(a.prompts).read_text())
+        prompts = load_prompts(Path(a.prompts))
         metadata = {
             "version": 1,
             "prompts_sha256": hashlib.sha256(
@@ -283,7 +383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 checkpoint = json.loads(a.checkpoint.read_text())
                 completed = checkpoint["pairs"]
-                if checkpoint["metadata"] != metadata:
+                if checkpoint["metadata"] != rounded_json(metadata):
                     ap.error("checkpoint does not match the inputs or episodic custody snapshot")
                 if len(completed) > len(prompts) or any(
                     pair["id"] != item["id"] or pair["order"] != list(arms)
@@ -315,6 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "text": d.get("answer", ""),
                         "latency_s": time.monotonic() - t0,
                         "cost": d.get("cost", 0.0),
+                        **{field: d.get(field) for field in ROUTING_FIELDS},
                     }
             except urllib.error.HTTPError as e:
                 return {"status": e.code, "text": "", "latency_s": time.monotonic() - t0}
@@ -327,6 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             a.base_url,
             a.seed,
             completed=completed,
+            futility_looks=a.futility_looks,
+            stop_on_futility=a.stop_on_futility,
             save=save if a.checkpoint else None,
         )
         after = episodic_snapshot(a.episodic_db)
@@ -337,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rc = 4
         elif receipt["verdict"] == FUTILITY_REASON:
             rc = 3
-    text = json.dumps(receipt, indent=2, sort_keys=True)
+    text = json.dumps(rounded_json(receipt), indent=2, sort_keys=True)
     if a.out:
         Path(a.out).write_text(text)
     else:

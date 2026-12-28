@@ -182,3 +182,125 @@ def test_live_checkpoint_resumes_with_same_arm_order(tmp_path, monkeypatch, caps
     with pytest.raises(SystemExit, match="2"):
         m.main([*args, "--resume", "--seed", "8"])
     assert len(seen) == 10
+
+
+def test_mc_letter_extraction_and_scoring():
+    for text in (
+        " b ",
+        "Answer: B",
+        "The answer is option B.",
+        "Option (b)",
+        r"\boxed{B}",
+        "B. Explanation",
+    ):
+        assert m.extract_mc_letter(text) == "B"
+        assert m.is_correct({"answer": "b"}, text)
+    for text in (
+        "This is probably correct.",
+        "A bird flew away.",
+        "The answer is better.",
+        "AB",
+        "AnswerB",
+        "Answer: A",
+    ):
+        assert not m.is_correct({"answer": "B", "scoring_method": "multiple_choice"}, text)
+    assert m.is_correct({"answer": "YES"}, "The answer is yes.")
+
+
+def test_load_nested_suite(tmp_path):
+    path = tmp_path / "suite.json"
+    first = {"id": "m2", "prompt": "p1", "expected": "J", "scoring_method": "multiple_choice"}
+    second = {"id": "m1", "prompt": "p2", "expected": "B"}
+    third = {"id": "g1", "prompt": "p3", "expected": "A"}
+    path.write_text(json.dumps({"suites": {"mmlu_pro": [first, second], "gpqa": [third]}}))
+    items = m.load_prompts(path)
+    assert items == [
+        dict(first, answer="J", suite="mmlu_pro"),
+        dict(second, answer="B", suite="mmlu_pro"),
+        dict(third, answer="A", suite="gpqa"),
+    ]
+    receipt = m.run_ab(items, lambda _: {"status": 200, "text": "J"})
+    assert [pair["suite"] for pair in receipt["pairs"]] == ["mmlu_pro", "mmlu_pro", "gpqa"]
+    assert [pair["on"]["correct"] for pair in receipt["pairs"]] == [True, False, False]
+
+
+def test_routing_summary_counts_scored_pairs():
+    def sender(payload):
+        return {
+            "status": 502 if payload["prompt"] == "p2" else 200,
+            "text": "yes",
+            "routed_to": "architect" if payload["episodic_lookups"] else "frontdoor",
+            "routing_strategy": "cascade",
+            "mode": "direct",
+            "tokens_generated": 17,
+            "latency_s": 0.123456789,
+            "cost": 0.123456789,
+        }
+
+    receipt = m.run_ab(ITEMS[:3], sender, futility_looks=[2], stop_on_futility=True)
+    assert receipt["n_pairs"] == 3
+    assert receipt["routing_divergences"] == 2
+    assert receipt["role_counts"] == {"on": {"architect": 2}, "off": {"frontdoor": 2}}
+    assert receipt["futility_checks"][0]["verdict"] == "OK"
+    assert receipt["pairs"][0]["on"] == {
+        "correct": True,
+        "routed_to": "architect",
+        "routing_strategy": "cascade",
+        "mode": "direct",
+        "tokens_generated": 17,
+        "latency_s": 0.123457,
+        "cost": 0.123457,
+    }
+
+
+def test_live_stop_on_futility(tmp_path, monkeypatch, capsys):
+    import urllib.request
+    from io import BytesIO
+
+    items = tmp_path / "items.json"
+    items.write_text(json.dumps(ITEMS))
+    monkeypatch.setattr(m, "fetch_roles", lambda _: dict.fromkeys(m.REQUIRED_ROLES, True))
+    seen = []
+
+    def urlopen(request, *, timeout):
+        seen.append(json.loads(request.data))
+        response = BytesIO(
+            b'{"answer":"yes","routed_to":"frontdoor","routing_strategy":"cascade",'
+            b'"mode":"direct","tokens_generated":17,"cost":0.123456789}'
+        )
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    args = [
+        "--prompts",
+        str(items),
+        "--episodic-db",
+        str(tmp_path / "absent.db"),
+        "--checkpoint",
+        str(tmp_path / "checkpoint.json"),
+        "--futility-looks",
+        "2",
+        "4",
+        "--stop-on-futility",
+    ]
+    assert m.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert len(seen) == 4
+    assert receipt["n_pairs"] == 2
+    assert receipt["custody"]["ok"]
+    assert receipt["verdict"] == "FUTILITY_NO_ROUTING_DIVERGENCE"
+    assert receipt["futility_checks"] == [
+        {
+            "look": 2,
+            "routing_divergences": 0,
+            "discordant_on_only": 0,
+            "discordant_off_only": 0,
+            "verdict": receipt["verdict"],
+        }
+    ]
+    assert receipt["pairs"][0]["on"]["tokens_generated"] == 17
+    assert receipt["pairs"][0]["off"]["cost"] == 0.123457
+    assert m.main([*args, "--resume"]) == 0
+    assert len(seen) == 4
+    assert json.loads(capsys.readouterr().out) == receipt
