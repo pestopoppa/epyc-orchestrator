@@ -14,9 +14,12 @@ import logging
 import re
 import shutil
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from time import time
+from typing import Any, TypedDict
 
 import yaml
 
@@ -41,6 +44,7 @@ try:  # bare-module and package import both work, matching this module's callers
     )
     from state_ownership import (  # noqa: F401
         DaemonOwnedStateWriteError,
+        HALT_LATCH_MARKER_FIELDS,
         enforce_state_write,
         record_write as _record_state_ownership_write,
     )
@@ -57,6 +61,7 @@ except ImportError:  # pragma: no cover - package-relative fallback
     )
     from scripts.autopilot.state_ownership import (  # type: ignore[no-redef]  # noqa: F401
         DaemonOwnedStateWriteError,
+        HALT_LATCH_MARKER_FIELDS,
         enforce_state_write,
         record_write as _record_state_ownership_write,
     )
@@ -78,6 +83,7 @@ NON_EXPIRING_BLACKLIST_SEVERITIES = {"crash", "corruption"}
 # 70 = EX_SOFTWARE per sysexits.h. Distinguishes config/state failure from
 # normal-exit (0) or signal-exit (>=128). Tests assert this exact code.
 EXIT_CORRUPT_STATE = 70
+_DISPATCH_RECORDS = "dispatch_records"
 
 
 def _print_corrupt_state_message(
@@ -161,12 +167,132 @@ def save_state(state_path: Path, state: dict[str, Any]) -> None:
     ``state_ownership`` for why the check keys on the kernel-attested lock holder
     instead of on anything the caller says about itself.
     """
+    # Legacy callers can hold a snapshot from before a dispatch checkpoint.
+    # Only the dispatch APIs update this namespace.
+    try:
+        disk_state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        disk_state = None
+    if isinstance(disk_state, dict) and _DISPATCH_RECORDS in disk_state:
+        state = {**state, _DISPATCH_RECORDS: disk_state[_DISPATCH_RECORDS]}
+    _write_state(state_path, state)
+
+
+def _write_state(state_path: Path, state: dict[str, Any]) -> None:
     enforce_state_write(state_path, state)
     atomic_write_json(state_path, state, indent=2, default=str, fsync=True)
     # Baseline for the victim-side detector: what THIS process last committed.
     # Without it "disk differs from memory" cannot separate the daemon's own
     # pending change from a third party's committed one.
     _record_state_ownership_write(state_path, state)
+
+
+class DispatchRecord(TypedDict):
+    job_id: str
+    session_id: str
+    attempt: int
+    completed_steps: list[str]
+    output_dedup_keys: list[str]
+    last_progress_ts: float
+    compact_context: bool
+
+
+class DispatchBlockedError(RuntimeError):
+    """The current pause or halt latch prevents dispatch."""
+
+
+class StaleDispatchAttemptError(RuntimeError):
+    """The dispatch intent has advanced since the caller observed it."""
+
+
+@contextmanager
+def _locked_dispatch_state(state_path: Path) -> Iterator[dict[str, Any]]:
+    with state_write_lock(state_path) as acquired:
+        if not acquired:
+            raise TimeoutError("could not lock autopilot dispatch state")
+        yield load_state(state_path, dict)
+
+
+def get_resumable_session(state_path: Path, job_id: str) -> DispatchRecord | None:
+    """Read the job's last persisted dispatch record, including while paused."""
+    return load_state(state_path, dict).get(_DISPATCH_RECORDS, {}).get(job_id)
+
+
+def record_dispatch_intent(
+    state_path: Path,
+    job_id: str,
+    session_id: str,
+    *,
+    retry_from: int | None = None,
+    compact_context: bool = False,
+    on_recorded: Callable[[DispatchRecord], None] | None = None,
+) -> DispatchRecord:
+    """Persist an intent, then optionally launch work under the admission lock.
+
+    The first intent sets the session identity. Replay reuses it and its attempt.
+    An explicit retry advances only the attempt the caller observed.
+    The callback must launch and return promptly, with work and checkpoints
+    occurring outside the state lock.
+    """
+    with _locked_dispatch_state(state_path) as state:
+        if (
+            state.get("paused")
+            or state.get(PAUSE_OWNER_FIELD) == "autopilot_halt"
+            or any(field in state for field in HALT_LATCH_MARKER_FIELDS)
+        ):
+            raise DispatchBlockedError("autopilot is paused or halted")
+
+        records = state.setdefault(_DISPATCH_RECORDS, {})
+        record = records.get(job_id)
+        if retry_from is not None and (record is None or record["attempt"] != retry_from):
+            raise StaleDispatchAttemptError(f"attempt changed for {job_id}")
+        if record is None:
+            record = records[job_id] = DispatchRecord(
+                job_id=job_id,
+                session_id=session_id,
+                attempt=1,
+                completed_steps=[],
+                output_dedup_keys=[],
+                last_progress_ts=time(),
+                compact_context=False,
+            )
+            _write_state(state_path, state)
+        elif retry_from is not None:
+            record["attempt"] += 1
+            record["compact_context"] = compact_context
+            _write_state(state_path, state)
+        if on_recorded is not None:
+            on_recorded(record)
+        return record
+
+
+def mark_dispatch_progress(state_path: Path, job_id: str) -> None:
+    """Checkpoint a worker heartbeat or output progress in wall-clock time."""
+    with _locked_dispatch_state(state_path) as state:
+        record = state[_DISPATCH_RECORDS][job_id]
+        record["last_progress_ts"] = max(time(), record["last_progress_ts"])
+        _write_state(state_path, state)
+
+
+def mark_step_completed(
+    state_path: Path, job_id: str, step: str, *, output_dedup_key: str | None = None
+) -> None:
+    """Atomically checkpoint a completed step and its optional effect receipt."""
+    with _locked_dispatch_state(state_path) as state:
+        record = state[_DISPATCH_RECORDS][job_id]
+        if step in record["completed_steps"]:
+            return
+        record["completed_steps"].append(step)
+        if output_dedup_key is not None and output_dedup_key not in record["output_dedup_keys"]:
+            record["output_dedup_keys"].append(output_dedup_key)
+        record["last_progress_ts"] = max(time(), record["last_progress_ts"])
+        _write_state(state_path, state)
+
+
+def has_committed_output(state_path: Path, job_id: str, output_dedup_key: str) -> bool:
+    """Check for a durable effect receipt in this job."""
+    record = get_resumable_session(state_path, job_id)
+    return record is not None and output_dedup_key in record["output_dedup_keys"]
 
 
 def claim_dispatch_pause_state(
