@@ -244,7 +244,7 @@ def propose_shadow_typed_arguments(
 ) -> ShadowArgumentProposal:
     """Observe a typed proposal; never return arguments for foreground dispatch.
 
-    ``exactness_critical_only`` (TD-29.M3, default off; ``None`` defers to the
+    ``exactness_critical_only`` (TD-29.M3, default on; ``None`` defers to the
     ``TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY`` env var) restricts selection to
     ``EXACTNESS_CRITICAL_TOOLS``; other tools abstain with zero typed-decision calls.
     """
@@ -529,7 +529,7 @@ _EXACTNESS_ONLY_ENV = "TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY"
 
 
 def _exactness_critical_only_env() -> bool:
-    return os.environ.get(_EXACTNESS_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+    return os.environ.get(_EXACTNESS_ONLY_ENV, "1").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def is_exactness_critical_tool(tool_name: str) -> bool:

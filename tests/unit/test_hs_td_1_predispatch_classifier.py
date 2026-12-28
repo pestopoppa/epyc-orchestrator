@@ -291,6 +291,8 @@ def test_typed_decisions_runner_backend_and_fail_closed():
     assert res.backend == "typed_decisions"
     assert res.telemetry()["classifier_source"] == "typed_decision"
     primitives.llm_call.assert_called_once()
+    assert primitives.llm_call.call_args.kwargs["role"] == "worker_fast"
+    assert "json_schema" in primitives.llm_call.call_args.kwargs
     primitives.request_context.assert_called_once()
     assert res.risk is RiskTier.LOW
     assert res.intent is IntentCategory.READ
@@ -438,6 +440,7 @@ def test_live_shadow_supplies_configured_endpoints_and_pool(monkeypatch):
         assert primitives.server_urls == get_config().server_urls.as_dict()
         assert 0 < primitives.get_request_deadline_s() - time.perf_counter() <= 5.0
         assert kwargs["max_retries"] == 0
+        assert kwargs["role"] == "worker_fast"
         return SimpleNamespace(
             decisions=[
                 SimpleNamespace(question_id="risk", value="low", confidence=0.8),

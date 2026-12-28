@@ -448,11 +448,12 @@ class PreDispatchClassifier:
         *,
         classifier_client: Callable[[dict[str, Any]], Any] | None = None,
         heuristic_classifier: OfflineHeuristicClassifier | None = None,
-        model: str = "worker_general",
+        model: str = "worker_fast",
         require_rationale: bool = False,
     ) -> None:
         self._client = classifier_client
         self._heuristic = heuristic_classifier or OfflineHeuristicClassifier()
+        # worker_fast uses /completion, bypassing the Qwen chat-template autoparser.
         self._model = model
         self._require_rationale = require_rationale
 

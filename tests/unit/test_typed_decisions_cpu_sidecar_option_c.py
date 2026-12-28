@@ -650,6 +650,7 @@ class TestEntryPoint4PreparedActionAndToolArgs:
             role="worker",
             state="deploy safely",
             mode="json",
+            exactness_critical_only=False,
         )
         assert prop.status == "proposed"
         assert prop.proposed == {"mode": "safe", "dry_run": True}
@@ -689,8 +690,11 @@ class TestEntryPoint4PreparedActionAndToolArgs:
         assert jp.tool == "deploy"
         assert prim_joint.calls[0]["role"] == ROLE_DOMAIN
 
-    def test_context_typed_tool_arguments_routes_to_elephant1_when_enabled(self):
+    def test_context_typed_tool_arguments_routes_to_elephant1_when_enabled(self, monkeypatch):
         from src.repl_environment.context import _ContextMixin
+        from src.typed_decisions import native
+
+        monkeypatch.setattr(native, "_resolve_tokenize_fn", lambda *_: None)
 
         class _FakeEnv(_ContextMixin):
             def __init__(self, primitives: Any):

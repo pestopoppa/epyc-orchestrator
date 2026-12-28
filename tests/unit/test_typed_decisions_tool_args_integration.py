@@ -87,7 +87,9 @@ _REGISTRY_PARAMETERS: dict[str, Any] = {
 
 
 @pytest.fixture
-def enabled():
+def enabled(monkeypatch):
+    # The dispatch fixtures exercise a synthetic, non-critical deploy tool.
+    monkeypatch.setenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", "0")
     set_features(Features(typed_decisions_tool_args=True))
     try:
         yield
@@ -753,6 +755,7 @@ def test_shadow_preserves_unmappable_optional_fields_on_original_td4_cohort():
             state=case.state,
             role=ROLE,
             mode="json",
+            exactness_critical_only=False,
         )
         assert proposal.status == "proposed", (case.case_id, proposal.reason)
         assert proposal.proposed == original
@@ -769,6 +772,7 @@ def test_shadow_required_unmappable_declines_without_model_call():
         primitives=primitives,
         state=STATE,
         role=ROLE,
+        exactness_critical_only=False,
     )
     assert result.status == "abstained"
     assert result.reason == "required_argument_unmappable"
@@ -786,6 +790,7 @@ def test_shadow_full_validation_rejects_extra_and_constraint_violations():
         primitives=_FakePrimitives(response),
         state=STATE,
         role=ROLE,
+        exactness_critical_only=False,
     )
     assert result.status == "abstained"
     assert result.proposed is None
@@ -807,6 +812,7 @@ def test_shadow_full_validation_rejects_extra_and_constraint_violations():
         primitives=_FakePrimitives(_shadow_response(questions, {"count": 1})),
         state=STATE,
         role=ROLE,
+        exactness_critical_only=False,
     )
     assert result.status == "abstained"
     assert result.proposed is None
@@ -1191,13 +1197,14 @@ def test_exactness_only_selects_critical_tools_with_value_only_json(tool_name):
     assert "confidence" not in prompt and "probabilities" not in prompt
 
 
-@pytest.mark.parametrize("via_env", [False, True])
-def test_exactness_only_skips_non_critical_tools_with_zero_calls(monkeypatch, via_env):
+@pytest.mark.parametrize("setting", ["default", "env", "explicit"])
+def test_exactness_only_skips_non_critical_tools_with_zero_calls(monkeypatch, setting):
     primitives = _FakePrimitives()
     kwargs = {}
-    if via_env:
+    monkeypatch.delenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", raising=False)
+    if setting == "env":
         monkeypatch.setenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", "1")
-    else:
+    elif setting == "explicit":
         kwargs["exactness_critical_only"] = True
     proposal = integration.propose_shadow_typed_arguments(
         tool_name="peek",
@@ -1214,8 +1221,8 @@ def test_exactness_only_skips_non_critical_tools_with_zero_calls(monkeypatch, vi
     assert primitives.calls == []
 
 
-def test_exactness_only_default_off_keeps_non_critical_tools(monkeypatch):
-    monkeypatch.delenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", raising=False)
+def test_exactness_only_env_opt_out_keeps_non_critical_tools(monkeypatch):
+    monkeypatch.setenv("TYPED_DECISIONS_EXACTNESS_CRITICAL_ONLY", "0")
     questions = _questions(_FULLY_MAPPABLE, "peek")
     primitives = _FakePrimitives(_shadow_response(questions, {"mode": "safe", "dry_run": True}))
     proposal = integration.propose_shadow_typed_arguments(
