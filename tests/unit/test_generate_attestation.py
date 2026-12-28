@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from scripts.attest import generate_attestation as attest
+from src.features import RUNTIME_FLAGS_ENV, get_features
 
 
 def test_parse_process_args_for_llama_server() -> None:
@@ -155,6 +156,29 @@ def test_llama_resolution_detects_cross_tree_mismatch() -> None:
 
     assert status["expected_tree"] == "/mnt/raid0/llm/ik_llama.cpp"
     assert status["issues"] == ["libllama.so_tree_mismatch:/mnt/raid0/llm/llama.cpp"]
+
+
+def test_declared_mode_values_match_worker_feature_flags(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(os, "environ", {RUNTIME_FLAGS_ENV: str(tmp_path / "flags.json")})
+    declared = attest.load_declared_feature_env()
+    env = declared["env"]
+    assert env["ORCHESTRATOR_TOOL_SELECTOR"] == "embed"
+    assert env["ORCHESTRATOR_REPL_TURN_MEMORY"] == "4"
+    assert env["ORCHESTRATOR_CODEMODE_PROMPT"] == "v2"
+    os.environ.update(env)
+    worker_flags = get_features().summary()
+
+    flags, _ = attest._feature_flags_from_env(env)
+    assert flags == worker_flags
+    assert all(
+        worker_flags[name]
+        for name in ("tool_selector", "repl_turn_memory", "codemode_prompt_v2")
+    )
+
+    monkeypatch.setattr(attest, "read_environ", lambda _pid, _root: env)
+    monkeypatch.setattr(attest, "_fetch_json", lambda _url: {"pid": 101, "flags": worker_flags})
+    report = attest.collect_feature_flags(polls=1)
+    assert report["intent_diffs"] == []
 
 
 def test_collect_feature_flags_detects_worker_drift(monkeypatch, tmp_path: Path) -> None:

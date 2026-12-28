@@ -447,10 +447,15 @@ def _feature_flags_from_env(env: dict[str, str]) -> tuple[dict[str, bool], dict[
     sources: dict[str, str] = {}
     defaults = {spec.name: spec.default_test for spec in _FEATURE_REGISTRY}
     for spec in _FEATURE_REGISTRY:
-        env_key = f"{ENV_PREFIX}{spec.env_var}"
+        legacy_env_key = f"{ENV_PREFIX}{spec.env_var}"
+        env_key = spec.env_name or legacy_env_key
         feature_env_key = f"{FEATURE_ENV_PREFIX}{spec.env_var}"
         if env_key in env:
-            parsed = _env_bool(env.get(env_key))
+            parsed = (
+                spec.env_parse(env[env_key])
+                if spec.env_parse is not None
+                else _env_bool(env.get(legacy_env_key))
+            )
             flags[spec.name] = defaults[spec.name] if parsed is None else parsed
             sources[spec.name] = env_key
         elif feature_env_key in env:
