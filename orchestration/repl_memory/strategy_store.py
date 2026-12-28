@@ -23,7 +23,7 @@ consumed by ``knowledge_distiller`` (AP-29).
 
 from __future__ import annotations
 
-from src.embedding_dims import resolve_store_embedding_dim
+from src.embedding_dims import EG2_SERVED_DIM, resolve_store_embedding_dim
 import hashlib
 import json
 import logging
@@ -322,8 +322,11 @@ class StrategyStore:
         self._owns_embedder = False
         if self._embedder is None:
             try:
-                from orchestration.repl_memory.embedder import TaskEmbedder
-                self._embedder = TaskEmbedder()
+                from orchestration.repl_memory.embedder import EmbeddingConfig, TaskEmbedder
+
+                # The migration marker can select EG2 without an environment flag.
+                truncate_dim = EG2_SERVED_DIM if self.embedding_dim == EG2_SERVED_DIM else None
+                self._embedder = TaskEmbedder(EmbeddingConfig(truncate_dim=truncate_dim))
                 self._owns_embedder = True
             except Exception as e:
                 logger.warning("Could not create TaskEmbedder: %s", e)
