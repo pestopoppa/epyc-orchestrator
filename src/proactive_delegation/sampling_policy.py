@@ -30,7 +30,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from src.autopilot_core.protected_actions import classify_protected_action
-from src.proactive_delegation.complexity import classify_task_complexity
+from src.proactive_delegation.complexity import classify_task_complexity, has_thinking_trigger
 from src.proactive_delegation.types import ComplexitySignals, TaskComplexity
 
 HARD_MAX_AGENTS_CEILING = 4
@@ -185,8 +185,10 @@ def is_critical_or_escalated(
     if signals is not None:
         if signals.architect_requested:
             reasons.append("signals:architect_requested")
-        if signals.thinking_requested:
-            reasons.append("signals:thinking_requested")
+    if (signals is not None and signals.thinking_requested) or has_thinking_trigger(
+        str(task.get("objective") or "")
+    ):
+        reasons.append("signals:thinking_requested")
 
     ctx = action_context or sub.get("action_context") or task.get("action_context")
     if ctx is not None:
@@ -399,7 +401,7 @@ def evaluate_review_sampling_policy(
         )
 
     # 2. Global per-subtask review switch
-    if not base.per_subtask_review_enabled:
+    if not base.per_subtask_review_enabled and not crit_or_esc:
         return ReviewSamplingDecision(
             should_review=False,
             review_tier=ReviewTier.SKIP,

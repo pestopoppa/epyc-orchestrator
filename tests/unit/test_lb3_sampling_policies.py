@@ -508,8 +508,8 @@ class TestPolicyInteractions:
         assert res.all_approved is True
         # Reminder injected on steps 1 and 2 even though per-subtask reviews were sampled out
         assert rev_svc.reminder_calls == [1, 2]
-        assert prims.calls[1]["prompt"].startswith("REMINDER@1")
-        assert prims.calls[2]["prompt"].startswith("REMINDER@2")
+        assert prims.calls[1]["prompt"].endswith("\n\nREMINDER@1")
+        assert prims.calls[2]["prompt"].endswith("\n\nREMINDER@2")
         assert [d["reminder_substituted"] for d in res.sampling_decisions] == [
             False,
             True,
@@ -519,7 +519,7 @@ class TestPolicyInteractions:
         assert len(rev_svc.calls) == 1
         assert rev_svc.calls[0]["subtask"]["id"] == "__final_aggregate__"
 
-    def test_config_manifest_and_defaults_preserve_existing_behavior(self, monkeypatch):
+    def test_config_manifest_and_lb3_compatibility_overrides(self, monkeypatch):
         for var in (
             "ORCHESTRATOR_DELEGATION_REVIEW_SAMPLE_RATE",
             "ORCHESTRATOR_DELEGATION_REVIEW_SAMPLING_SEED",
@@ -530,7 +530,9 @@ class TestPolicyInteractions:
         ):
             monkeypatch.delenv(var, raising=False)
 
-        assert ReviewPlaneKnobs.from_config() == ReviewPlaneKnobs()
+        assert ReviewPlaneKnobs().review_sample_rate == 1.0
+        monkeypatch.setenv("ORCHESTRATOR_DELEGATION_REVIEW_SAMPLE_RATE", "1.0")
+        monkeypatch.setenv("ORCHESTRATOR_DELEGATION_SINGLE_A1_REVIEW_ENABLED", "0")
         dcfg = DelegationConfig()
         assert dcfg.review_sample_rate == 1.0
         assert dcfg.quick_mode_tiering_enabled is False

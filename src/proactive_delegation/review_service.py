@@ -486,6 +486,10 @@ class AggregationService:
         return json.dumps(structured, indent=2)
 
 
+def _single_pass_no_repair(*args: Any, **kwargs: Any) -> str:
+    raise RuntimeError("LB-4 single-pass review disables model-based parse repair")
+
+
 class ArchitectReviewService:
     """Service for architect to review specialist outputs.
 
@@ -626,6 +630,7 @@ Rules:
         architect_role: str | None = None,
         *,
         reviewer_role: "str | None" = None,
+        single_a1: bool = False,
         warn_only: bool | None = None,
         trace_sink: "Callable[[Any], None] | None" = None,
         trace_db_path: "str | None" = None,
@@ -640,6 +645,7 @@ Rules:
                 config-level reviewer binding resolves it (``resolve_reviewer_role``);
                 the default binding is ``architect_general`` so behavior is unchanged.
             reviewer_role: Optional binding override forwarded to the resolver.
+            single_a1: Use the LB-4 frontdoor reviewer with one grading call.
             warn_only: RD-5 shadow-downgrade of would-be blocking decisions. ``None``
                 reads ``REVIEW_DECISION_WARN_ONLY`` (default ON), mirroring safety_gate.
             trace_sink: TM-3 test seam — a callable receiving each ``Event`` instead of
@@ -653,7 +659,10 @@ Rules:
         cfg = get_config()
         deleg_cfg = cfg.delegation
         # RD-1: config-level reviewer role binding (default → architect_general).
-        if architect_role is None:
+        self.single_a1 = single_a1
+        if single_a1:
+            architect_role = "frontdoor"
+        elif architect_role is None:
             from src.roles import resolve_reviewer_role
 
             architect_role = str(resolve_reviewer_role(override=reviewer_role, config=cfg))
@@ -724,13 +733,17 @@ Rules:
         schema-constrained) that a thinking block would consume. A no-op wrapper while
         ``thinking_roles_chat_lane`` is off.
         """
+        from contextlib import nullcontext
+
         from src.chat_completions_roles import thinking_off
+        from src.solo_isolation import strict_solo_scope
 
         # CT-12.3c: reviewer prompts embed candidate output / task text (untrusted).
         from src.security.control_tokens import neutralise_llm_args
 
         args, kwargs = neutralise_llm_args(args, kwargs)
-        with thinking_off():
+        role_scope = strict_solo_scope("frontdoor") if self.single_a1 else nullcontext()
+        with thinking_off(), role_scope:
             return self.primitives.llm_call(*args, **kwargs)
 
     @property
@@ -941,7 +954,7 @@ Rules:
             sampling_metadata=sampling_metadata,
         )
         k = min(self.review_majority_k, max(1, math.floor(self.review_token_multiplier)))
-        if k <= 1:
+        if self.single_a1 or k <= 1:
             return self._review_once(spec, subtask, output, **kwargs)
         first = self._review_once(spec, subtask, output, **kwargs)
         # RPK-NEAR-BAND: a far-band first pass (score farther than the width from the
@@ -1063,8 +1076,12 @@ Rules:
             outcome = parse_with_repair(
                 response,
                 schema=REVIEW_ABBREV_SCHEMA,
-                complete=primitives_completer(
-                    self.primitives, self.architect_role, n_tokens=self.max_review_tokens
+                complete=(
+                    _single_pass_no_repair
+                    if self.single_a1
+                    else primitives_completer(
+                        self.primitives, self.architect_role, n_tokens=self.max_review_tokens
+                    )
                 ),
                 site="review_service.review",
                 # TD-21.34: `s`(core)/`f`(eedback)/`c`(hanges) must come from

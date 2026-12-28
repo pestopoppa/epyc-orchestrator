@@ -1398,9 +1398,14 @@ class DelegationConfig:
     review_near_band_width: float = field(
         default_factory=lambda: _review_plane_float("REVIEW_NEAR_BAND_WIDTH", 0.5, 0.0, 0.5)
     )
-    # LB-3 sampling, quick_mode tiering, and fan-out effort-scaling knobs
+    # LB-4 promoted reviewer policy, with LB-3 tuning knobs below.
+    single_a1_review_enabled: bool = field(
+        default_factory=lambda: _env_bool_rp(
+            "ORCHESTRATOR_DELEGATION_SINGLE_A1_REVIEW_ENABLED", True
+        )
+    )
     review_sample_rate: float = field(
-        default_factory=lambda: _review_plane_float("REVIEW_SAMPLE_RATE", 1.0, 0.0, 1.0)
+        default_factory=lambda: _review_plane_float("REVIEW_SAMPLE_RATE", 0.25, 0.0, 1.0)
     )
     review_sampling_seed: int = field(
         default_factory=lambda: _review_plane_int("REVIEW_SAMPLING_SEED", 0, 0, 2**31 - 1)

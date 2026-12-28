@@ -10,9 +10,8 @@ description: >
   extra governance fields required by RD-11 (default, proposed, dtype,
   restart_cost, provenance, enforcement_seam, application).
 
-  ALL declared defaults preserve current behavior byte-for-byte. `proposed`
-  values are the LB-2 targets and are PROPOSED / observation-grade — none may
-  gate an enforce-mode flip on its own (blocked on H-LB LB-6 budget gate).
+  The v14.2 default promotes LB-4 k25_A1. Other proposed values remain
+  observation-grade and may not gate an enforce-mode flip on their own.
 
 # ── How this file is wired (RPK-SURFACE, 2026-11-24) ────────────────────────
 # This file IS loaded: scripts/autopilot/config_applicator.py
@@ -34,7 +33,7 @@ description: >
 # The delegator reads ReviewPlaneKnobs.from_config()
 # (src/proactive_delegation/delegator.py): per-field values on
 # get_config().delegation (or a nested `review_plane` section), else the
-# behavior-preserving default. Absent a trial, defaults apply (unchanged).
+# constructor default. Absent a trial, runtime configuration supplies the defaults.
 merge_point:
   consumer: scripts/autopilot/config_applicator.py::apply_params
   delegator_reader: src/proactive_delegation/delegator.py::ReviewPlaneKnobs.from_config
@@ -42,6 +41,16 @@ merge_point:
   config_attr: get_config().delegation.review_plane
 
 tuning_surface_class: 1  # control-plane governance (H8 AP-1)
+
+promoted_profile:
+  name: k25_A1
+  version: v14.2
+  sampling_rate: 0.25
+  reviewer_pass_mode: single_a1
+  reviewer_role: frontdoor  # A1, Qwen4-35B-A3B on :8070 in the benchmark
+  multi_reviewer_enabled: false  # LB-7 NO-GO, A1+A3 fell 7.08 pp vs A1
+  zero_gemma: true
+  provenance: LB-4 GO (EIR@cc8287028), G=2.51, +3.33 pp at 13.3% cost
 
 knobs:
   # ── RD-10b — complexity-gated per-subtask review placement ──────────────
@@ -234,12 +243,12 @@ knobs:
     param_type: float
     low: 0.0
     high: 1.0
-    default: 1.0      # 100% sampled (current behavior)
-    proposed: 0.25    # deterministic hash-seeded k% review sampling
+    default: 0.25     # v14.2 k25_A1
+    proposed: 0.25
     restart_cost: none
     application: runtime
     enforcement_seam: ProactiveDelegator.evaluate_step_review_policy
-    provenance: LB-3 sampling policy (proposed)
+    provenance: LB-4 k25_A1 GO (EIR@cc8287028)
 
   - name: review_plane.review_sampling_seed
     dtype: int

@@ -110,7 +110,7 @@ def _identity_output_extractor(raw: str) -> str:
 class ReviewPlaneKnobs:
     """Control-plane tuning knobs (RD-11 / LB-5) consumed by the delegator loop.
 
-    EVERY default preserves current behavior byte-for-byte:
+    Direct construction uses the legacy defaults:
 
     * ``per_subtask_review_enabled=True`` + ``review_trigger_complexity_threshold=0``
       → every subtask is reviewed (current behavior); the single final-aggregate
@@ -166,16 +166,15 @@ class ReviewPlaneKnobs:
     quick_mode_max_complexity: int = 2
     fanout_effort_scaling_enabled: bool = False
     fanout_max_calls_ceiling: int = 24
+    single_a1_review_enabled: bool = False
 
     @classmethod
     def from_config(cls) -> "ReviewPlaneKnobs":
         """Merge point for the autopilot (AP-1).
 
-        Reads per-field overrides from ``get_config().delegation`` when present.
-        Until the autopilot lands those fields on the delegation config (or a
-        dedicated ``review_plane`` section), every field is absent → the
-        behavior-preserving defaults above apply. Any failure falls back to
-        defaults so delegator construction never breaks.
+        Reads runtime values from `get_config().delegation`, with nested
+        `review_plane` values taking precedence when present. Missing values
+        fall back to the direct-construction defaults.
         """
         knobs = cls()
         try:
@@ -227,12 +226,13 @@ class ProactiveDelegator:
         self.primitives = primitives
         self.progress_logger = progress_logger
         self.hybrid_router = hybrid_router
-        self.review_service = ArchitectReviewService(primitives)
         self.aggregation_service = AggregationService()
         self.skip_complexity_check = skip_complexity_check
-        # RD-10/RD-11 control-plane knobs. Default knobs preserve current behavior
-        # (see ReviewPlaneKnobs); from_config() is the autopilot (AP-1) merge point.
+        # Explicit knobs support legacy callers. Runtime config selects the LB-4 policy.
         self._review_knobs = review_knobs or ReviewPlaneKnobs.from_config()
+        self.review_service = ArchitectReviewService(
+            primitives, single_a1=self._review_knobs.single_a1_review_enabled
+        )
         # An explicit constructor max_iterations wins; else the review-plane knob (default 3).
         self.iteration_context = IterationContext(
             max_iterations=(
@@ -457,8 +457,12 @@ class ProactiveDelegator:
             )
             if getattr(executor, "sampling_decisions", None):
                 result.sampling_decisions.extend(executor.sampling_decisions)
-            if getattr(executor, "reviews_skipped", 0):
-                skipped_any = True
+            if self._review_knobs.single_a1_review_enabled:
+                skipped_any = any(
+                    self._needs_aggregate_review(decision) for decision in result.sampling_decisions
+                )
+            else:
+                skipped_any = bool(getattr(executor, "reviews_skipped", 0))
             for sr in subtask_results:
                 result.subtask_results.append(sr)
                 if sr.role not in result.roles_used:
@@ -494,7 +498,9 @@ class ProactiveDelegator:
                     review_enabled = self._should_review_subtask(step)
                     quick_mode = False
                     sampling_meta = None
-                if not review_enabled:
+                if not review_enabled and (
+                    sampling_meta is None or self._needs_aggregate_review(sampling_meta)
+                ):
                     skipped_any = True
                 subtask_result = await self._execute_with_review(
                     task_ir,
@@ -552,9 +558,8 @@ class ProactiveDelegator:
             strategy="concatenate",
         )
 
-        # RD-10b: single final-aggregate review when the complexity/sampling gate routed
-        # one or more subtasks around per-subtask review. Dormant by default
-        # (skipped_any stays False under default knobs → this block never runs).
+        # RD-10b: aggregate review covers steps deferred by review placement.
+        # LB-4 sampling skips do not trigger this fallback.
         aggregate_rejected = False
         if (
             skipped_any
@@ -739,7 +744,11 @@ class ProactiveDelegator:
             # the SAME output (no regeneration); after N, one re-review that must return
             # approve or reject. N=0 (default) -> unchanged (treated like request_changes).
             budget = self._review_knobs.request_evidence_round_budget
-            if budget > 0 and review.decision == ReviewDecision.REQUEST_EVIDENCE:
+            if (
+                budget > 0
+                and not self._review_knobs.single_a1_review_enabled
+                and review.decision == ReviewDecision.REQUEST_EVIDENCE
+            ):
                 for _ in range(budget):
                     review = self.review_service.review(**review_kwargs)
                     if review.decision != ReviewDecision.REQUEST_EVIDENCE:
@@ -900,11 +909,17 @@ class ProactiveDelegator:
             return role.value
         return target.value
 
+    def _needs_aggregate_review(self, decision: dict[str, Any]) -> bool:
+        if self._review_knobs.single_a1_review_enabled:
+            return decision["reason"] in {"per_subtask_disabled", "complexity_below_threshold"}
+        return not decision["should_review"]
+
     def _sampling_policy_active(self) -> bool:
-        """True when LB-3 k% sampling or quick_mode tiering is enabled."""
+        """True when LB-4, k% sampling, or quick_mode tiering is enabled."""
         knobs = self._review_knobs
         return (
-            knobs.review_sample_rate < 1.0
+            knobs.single_a1_review_enabled
+            or knobs.review_sample_rate < 1.0
             or knobs.quick_mode_tiering_enabled
         )
 
