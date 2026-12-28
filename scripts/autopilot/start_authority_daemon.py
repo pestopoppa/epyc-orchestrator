@@ -141,8 +141,8 @@ AUTHORITY_ENV: dict[str, str] = {
     #   * AUTOPILOT_AP55_PROMOTION_GATE "shadow" -> "enforce"
     #   * AUTOPILOT_AP55_SEED_RERUN     "0"      -> "1"
     # and restart AutoPilot through this wrapper. The flip takes effect at restart only.
-    "AUTOPILOT_AP55_PROMOTION_GATE": "shadow",
-    "AUTOPILOT_AP55_SEED_RERUN": "0",
+    "AUTOPILOT_AP55_PROMOTION_GATE": "enforce",
+    "AUTOPILOT_AP55_SEED_RERUN": "1",
     # DP-4 = (A), operator 2026-10-21 (root vidya-belief-substrate-program.md
     # VB-AP-SPINUP-AP3-SCOPED): during the belief-kernel trial the AP3 role-restart gate
     # runs SCOPED -- only the `spec_draft` and `kv_profile` knob families on

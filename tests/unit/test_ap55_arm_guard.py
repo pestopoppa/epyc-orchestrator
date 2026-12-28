@@ -154,12 +154,12 @@ def test_validate_arm_config_fail_closed_refusals(env: dict[str, str], expected_
     assert any(v.startswith(expected_prefix) for v in report.violations)
 
 
-def test_authority_daemon_pins_currently_pinned_shadow():
+def test_authority_daemon_pins_armed_enforce():
     pins = guard.inspect_authority_daemon_pins()
-    assert pins["pins"]["AUTOPILOT_AP55_PROMOTION_GATE"] == "shadow"
-    assert pins["pins"]["AUTOPILOT_AP55_SEED_RERUN"] == "0"
+    assert pins["pins"]["AUTOPILOT_AP55_PROMOTION_GATE"] == "enforce"
+    assert pins["pins"]["AUTOPILOT_AP55_SEED_RERUN"] == "1"
     assert pins["config_validation"]["valid"] is True
-    assert pins["config_validation"]["posture"] == "pinned_shadow"
+    assert pins["config_validation"]["posture"] == "armed_enforce"
 
 
 # ── 2. Seed re-run budget & churn guardrail ──────────────────────────────────
