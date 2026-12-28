@@ -1,6 +1,27 @@
 """TD-31: prefix-stable ordering is enforced on the real prompt builder; per-kind rollup."""
+
+import json
+from unittest.mock import Mock, patch
+
+import httpx
+import pytest
+
+from src.backends.llama_server import LlamaServerBackend, ServerConfig, _apply_pinned_slot
+from src.inference.prefix_cache import CachingBackend
+from src.llm_primitives import LLMPrimitives
+from src.model_server import InferenceRequest, InferenceResult
+from src.registry_loader import (
+    AccelerationConfig,
+    MemoryConfig,
+    ModelConfig,
+    PerformanceMetrics,
+    RoleConfig,
+)
+from src.typed_decisions.call_recorder import record_llm_calls
 from src.typed_decisions.prefill_metrics import (
-    prefix_ordering_violations, rollup_by_kind, shared_prefix_chars,
+    prefix_ordering_violations,
+    rollup_by_kind,
+    shared_prefix_chars,
 )
 from src.typed_decisions.runner import _build_prompt, run_typed_decisions
 from src.typed_decisions.schema import build_response_schema
@@ -39,22 +60,6 @@ def test_rollup_keeps_unknown_unknown_and_splits_by_kind():
     out = rollup_by_kind(calls)
     assert out["choice"]["prefix_reuse_rate"] == 80 / 200 and out["choice"]["prompt_ms_total"] == 40.0
     assert out["noul"]["prefix_reuse_rate"] is None and out["noul"]["cache_n_total"] is None
-
-
-# --- TD-29.M0a: server-reported prefill tokens through llama_server -> inference -> recorder ---
-import json
-from unittest.mock import Mock, patch
-
-import httpx
-import pytest
-
-from src.backends.llama_server import LlamaServerBackend, ServerConfig
-from src.llm_primitives import LLMPrimitives
-from src.model_server import InferenceRequest
-from src.registry_loader import (
-    AccelerationConfig, MemoryConfig, ModelConfig, PerformanceMetrics, RoleConfig,
-)
-from src.typed_decisions.call_recorder import record_llm_calls
 
 
 def _role_config():
@@ -197,3 +202,45 @@ def test_native_pinning_fails_explicitly():
             Mock(), state="state", questions=[_q("ready?")], role="worker",
             mode="native", pin_slot=True,
         )
+
+
+@pytest.mark.parametrize("pin_slot", [False, True])
+def test_runner_pinning_reaches_real_primitives_backend(pin_slot, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_PREFIX_ROUTER_PIN_SLOTS", "0")
+    monkeypatch.setenv("ORCHESTRATOR_PREFIX_INDEX_PIN", "off")
+
+    class Backend:
+        def infer(self, role_config, request):
+            self.request = request
+            return InferenceResult(
+                role=request.role,
+                success=True,
+                output='{"answers":{"q1":{"noul":true}}}',
+                tokens_generated=1,
+                generation_speed=1.0,
+                elapsed_time=1.0,
+            )
+
+    backend = Backend()
+    primitives = LLMPrimitives(mock_mode=False)
+    primitives._backends["test_role"] = CachingBackend(backend)
+
+    result = run_typed_decisions(
+        primitives,
+        state="state",
+        questions=[_q("ready?")],
+        role="test_role",
+        value_only=True,
+        pin_slot=pin_slot,
+        max_retries=0,
+    )
+
+    assert not result.failures
+    assert len(result.decisions) == 1
+    assert backend.request.pin_slot is pin_slot
+    assert backend.request.slot_id == (0 if pin_slot else None)
+    payload = {}
+    _apply_pinned_slot(payload, backend.request)
+    assert payload == ({"id_slot": 0} if pin_slot else {})
+    if pin_slot:
+        assert backend.request.cache_prompt is True

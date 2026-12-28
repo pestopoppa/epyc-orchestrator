@@ -920,6 +920,7 @@ class InferenceMixin:
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         disable_repetition_guard: bool = False,
+        pin_slot: bool = False,
     ) -> str:
         """Make a real inference call via CachingBackend or legacy ModelServer.
 
@@ -1046,6 +1047,7 @@ class InferenceMixin:
                     n_probs=n_probs,
                     post_sampling_probs=post_sampling_probs,
                     on_chunk=on_chunk,
+                    **({"pin_slot": True} if pin_slot else {}),
                     **(
                         {"disable_repetition_guard": True}
                         if disable_repetition_guard is True
@@ -1066,6 +1068,7 @@ class InferenceMixin:
             n_probs=n_probs,
             post_sampling_probs=post_sampling_probs,
             on_chunk=on_chunk,
+            **({"pin_slot": True} if pin_slot else {}),
             **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
         )
 
@@ -1085,6 +1088,7 @@ class InferenceMixin:
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         disable_repetition_guard: bool = False,
+        pin_slot: bool = False,
     ) -> str:
         """Internal real call implementation (no concurrency gating)."""
         on_chunk = self._resolve_chunk_sink(on_chunk)
@@ -1098,6 +1102,7 @@ class InferenceMixin:
             and get_strict_solo_role() not in STRICT_SOLO_LITERAL_ROLES
             and _get_features().content_cache
             and disable_repetition_guard is not True
+            and not pin_slot
             and stop_sequences is None
             and n_probs is None
             and _request_chat_payload(self) is None
@@ -1204,6 +1209,7 @@ class InferenceMixin:
                 n_probs=n_probs,
                 post_sampling_probs=post_sampling_probs,
                 on_chunk=_forward_chunk if on_chunk is not None else None,
+                **({"pin_slot": True} if pin_slot else {}),
                 **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
             )
 
@@ -1495,6 +1501,7 @@ class InferenceMixin:
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         disable_repetition_guard: bool = False,
+        pin_slot: bool = False,
     ) -> str:
         """Execute a single inference call against one role's backend."""
         on_chunk = self._resolve_chunk_sink(on_chunk)
@@ -1516,6 +1523,7 @@ class InferenceMixin:
                 n_probs=n_probs,
                 post_sampling_probs=post_sampling_probs,
                 on_chunk=on_chunk,
+                **({"pin_slot": True} if pin_slot else {}),
                 **({"disable_repetition_guard": True} if disable_repetition_guard is True else {}),
             )
 
@@ -1539,6 +1547,7 @@ class InferenceMixin:
         post_sampling_probs: bool = False,
         on_chunk: Callable[[str], None] | None = None,
         disable_repetition_guard: bool = False,
+        pin_slot: bool = False,
     ) -> str:
         """Call a CachingBackend with RadixAttention prefix caching.
 
@@ -1606,7 +1615,9 @@ class InferenceMixin:
             n_tokens=n_tokens,
             timeout=role_timeout,
             stop_sequences=stop_sequences,
-            cache_prompt=self.cache_prompt,
+            cache_prompt=True if pin_slot else self.cache_prompt,
+            slot_id=0 if pin_slot else None,
+            pin_slot=pin_slot,
             temperature=temperature,
             seed=seed,
             top_p=top_p,

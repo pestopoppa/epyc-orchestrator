@@ -1074,6 +1074,8 @@ class LLMPrimitives(
         reasoning_effort: str | int | None = None,
         reasoning_budget_tokens: int | None = None,
         system_prompt: str | None = None,
+        *,
+        pin_slot: bool = False,
     ) -> str:
         """Call a sub-LM with optional context slice.
 
@@ -1092,6 +1094,7 @@ class LLMPrimitives(
                 before the user prompt.
             json_schema: Optional JSON schema to constrain output structure.
             grammar: Optional GBNF grammar for constrained generation.
+            pin_slot: Opt in to backend slot pinning and prompt caching (default slot 0).
             temperature: Optional explicit decode temperature override.
             seed: Optional explicit deterministic decode seed.
             top_p: Optional explicit nucleus sampling override.
@@ -1159,6 +1162,8 @@ class LLMPrimitives(
                 sampling_kwargs["disable_repetition_guard"] = True
             if post_sampling_probs:
                 sampling_kwargs["post_sampling_probs"] = True
+            if pin_slot:
+                sampling_kwargs["pin_slot"] = True
             from src.backends.repl_thinking_budget import (
                 DS41F_ROLES,
                 split_orphan_think,
@@ -1356,6 +1361,7 @@ class LLMPrimitives(
         on_chunk: Callable[[str], None] | None = None,
         raise_parked_errors: bool = False,
         disable_repetition_guard: bool = False,
+        pin_slot: bool = False,
     ) -> str:
         """Internal implementation of llm_call (after recursion check)."""
         start_time = time.perf_counter()
@@ -1438,6 +1444,8 @@ class LLMPrimitives(
                     sampling_kwargs["disable_repetition_guard"] = True
                 if post_sampling_probs:
                     sampling_kwargs["post_sampling_probs"] = True
+                if pin_slot:
+                    sampling_kwargs["pin_slot"] = True
                 result = self._real_call(
                     full_prompt,
                     role_for_call,
