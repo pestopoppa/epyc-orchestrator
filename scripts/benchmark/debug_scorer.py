@@ -1977,6 +1977,7 @@ def request_llm_judge_text(
                 "messages": [{"role": "user", "content": judge_prompt}],
                 "max_tokens": int(max_tokens),
                 "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
             # TD-21.10: this branch sent NO schema at all before this flag —
             # the orchestrator branch above already constrained its reply,

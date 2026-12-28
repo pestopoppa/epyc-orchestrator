@@ -183,15 +183,7 @@ def test_flag_off_boolean_judge_is_prefix_match_byte_identical(orchestrator_judg
     assert len(calls) == 2
 
 
-def test_flag_off_raw_branch_never_sends_schema_identical_request(raw_judge):
-    """TD-21.10: the explicit identical-request test for the raw branch.
-
-    This is the one branch this change touches even at flag-OFF time (the
-    orchestrator branch's payload was already covered and unchanged — see
-    `test_debug_scorer_nugget_judge_transport.py`), so it gets its own
-    identical-request pin: no `response_format` key appears on the wire
-    regardless of what `output_schema` the caller supplies.
-    """
+def test_flag_off_raw_branch_disables_thinking_and_omits_schema(raw_judge):
     calls, replies = raw_judge
     replies.append({"choices": [{"message": {"content": "true"}}]})
     text = request_llm_judge_text(
@@ -208,6 +200,7 @@ def test_flag_off_raw_branch_never_sends_schema_identical_request(raw_judge):
         "messages": [{"role": "user", "content": "P"}],
         "max_tokens": 8,
         "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
 
 
@@ -238,7 +231,7 @@ def test_flag_on_boolean_judge_unparseable_raises_scoring_unavailable_not_answer
     assert not isinstance(exc.value, debug_scorer.AnswerParseError)
 
 
-def test_flag_on_raw_branch_sends_response_format_schema(raw_judge):
+def test_flag_on_raw_branch_disables_thinking_and_sends_schema(raw_judge):
     debug_scorer.CONSTRAIN_JUDGE_OUTPUT = True
     calls, replies = raw_judge
     replies.append({"choices": [{"message": {"content": "true"}}]})
@@ -249,6 +242,7 @@ def test_flag_on_raw_branch_sends_response_format_schema(raw_judge):
         output_schema={"type": "boolean"},
     )
     body = calls[0]["json"]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert body["response_format"] == {
         "type": "json_schema",
         "json_schema": {"name": "llm_judge_verdict", "schema": {"type": "boolean"}},
