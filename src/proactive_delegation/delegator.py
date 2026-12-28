@@ -31,6 +31,7 @@ The delegator exposes a call-site for a plan-reminder helper that the
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from collections.abc import Callable
@@ -347,6 +348,16 @@ class ProactiveDelegator:
     async def delegate(self, task_ir: dict[str, Any]) -> AggregatedResult:
         """Execute proactive delegation workflow."""
         task_id = task_ir.get("task_id", str(uuid.uuid4()))
+        if os.getenv("ORCHESTRATOR_SWARM_RELAY_DOV", "0") == "1":
+            from src.proactive_delegation.swarm_relay_dov import delegation_write_guard
+
+            with delegation_write_guard(task_id, task_ir.get("plan", {}).get("steps", [])) as serial:
+                return await self._delegate(task_ir, task_id, serial=serial)
+        return await self._delegate(task_ir, task_id)
+
+    async def _delegate(
+        self, task_ir: dict[str, Any], task_id: str, *, serial: bool = False
+    ) -> AggregatedResult:
         objective = task_ir.get("objective", "")
 
         # Log start
@@ -389,7 +400,7 @@ class ProactiveDelegator:
             planned_agents = max(
                 1,
                 min(len(steps), int(requested_parallel))
-                if (_get_features().parallel_execution and len(steps) > 1)
+                if (not serial and _get_features().parallel_execution and len(steps) > 1)
                 else 1,
             )
             validation = validate_fanout_allocation(
@@ -409,7 +420,7 @@ class ProactiveDelegator:
                 result.all_approved = False
                 return result
 
-        if _get_features().parallel_execution and len(steps) > 1:
+        if not serial and _get_features().parallel_execution and len(steps) > 1:
             from src.parallel_step_executor import compute_waves, StepExecutor
 
             used_parallel = True
