@@ -595,6 +595,13 @@ async def orchestrator_chat(
     ):
         return f"Error: timeout_s must be an integer from 1 to {_MAX_MCP_CHAT_TIMEOUT_S} seconds"
 
+    from src.api.hs19_interface_contract import mcp_planning_error
+    from src.features import features
+
+    hs19_on = features().hs19_interface_contract
+    if hs19_on and (error := mcp_planning_error(force_role, force_mode)):
+        return error
+
     payload: dict = {
         "prompt": prompt,
         "real_mode": True,
@@ -608,7 +615,8 @@ async def orchestrator_chat(
         payload["force_role"] = force_role
     if force_mode:
         payload["force_mode"] = force_mode
-    if session_id:
+    # Keep shell session IDs out of the REPL checkpoint namespace under HS-19.
+    if session_id and not hs19_on:
         payload["session_id"] = session_id
 
     if ctx is not None:

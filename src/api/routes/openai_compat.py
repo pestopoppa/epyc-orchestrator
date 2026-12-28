@@ -27,6 +27,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 from src.api.dependencies import dep_app_state, dep_session_store
+from src.api.hs19_interface_contract import ROLE_OVERRIDE_FIELDS as _ROLE_OVERRIDE_FIELDS
+from src.api.hs19_interface_contract import enforce_v1_contract
 from src.api.models import (
     OpenAIChatRequest,
     OpenAIChatResponse,
@@ -1615,12 +1617,6 @@ _COMPATIBILITY_ALIAS_ROLES: dict[str, Role] = {
     "worker": Role.WORKER_GENERAL,
 }
 
-# The explicit role-override fields, highest precedence first (HS-OD-3).
-# `x_force_model` is the deprecated alias of `x_force_role`; the request model
-# already refused the two-different-values case with a 422.
-_ROLE_OVERRIDE_FIELDS = ("x_force_role", "x_force_model", "x_orchestrator_role")
-
-
 def _canonical_role_name(role: str) -> str:
     canonical = normalize_ingress_role(role)
     if isinstance(canonical, Role):
@@ -2213,6 +2209,7 @@ async def _evaluate_v1_backpressure(
     http_request: Request,
     state: AppState,
     chat_id: str,
+    server_owned_budget: bool = False,
 ) -> tuple[dict[str, Any] | None, str, JSONResponse | None]:
     """Evaluate HS-OD-9 pre-dispatch queue backpressure; return ``(telemetry, backend_url, bounce_response)``."""
     resolved_backend_url = ""
@@ -2236,7 +2233,7 @@ async def _evaluate_v1_backpressure(
         resolved_backend_url = ""
 
     wait_budget_s: float | None = None
-    raw_budget_ms = http_request.headers.get("x-wait-budget-ms")
+    raw_budget_ms = None if server_owned_budget else http_request.headers.get("x-wait-budget-ms")
     if raw_budget_ms is not None:
         try:
             parsed_ms = float(raw_budget_ms)
@@ -3317,6 +3314,13 @@ async def openai_chat_completions(
     - Configure ~/.aider.conf.yml with openai-api-base: http://localhost:8000/v1
     - Aider will use this endpoint for all LLM calls
     """
+    from src.features import features
+
+    f = features()
+    hs19_on = f.hs19_interface_contract
+    if hs19_on:
+        request = await enforce_v1_contract(request, http_request, allow_eval_pins=f.hs19_eval_pins)
+
     control_response = _maybe_handle_v1_control_packet(request, http_request)
     if control_response is not None:
         return control_response
@@ -3395,11 +3399,8 @@ async def openai_chat_completions(
     created = int(time.time())
     cancel_event = threading.Event()
 
-    from src.features import features
-
-    f = features()
     use_real_mode = state.registry is not None and not f.mock_mode
-    parity_on = bool(getattr(f, "v1_chat_routing_parity", False))
+    parity_on = not hs19_on and bool(getattr(f, "v1_chat_routing_parity", False))
 
     role, disable_repl, parity_decision = await _resolve_v1_role(
         request=request,
@@ -3459,9 +3460,10 @@ async def openai_chat_completions(
             progress_logger=getattr(state, "progress_logger", None),
         )
 
-    dynamic_bp_enabled = bool(getattr(f, "dynamic_queue_backpressure", False))
+    dynamic_bp_enabled = hs19_on or bool(getattr(f, "dynamic_queue_backpressure", False))
     bp_telemetry, resolved_backend_url, bounce_response = await _evaluate_v1_backpressure(
         dynamic_bp_enabled=dynamic_bp_enabled,
+        server_owned_budget=hs19_on,
         use_real_mode=use_real_mode,
         resolved_role_name=resolved_role_name,
         http_request=http_request,

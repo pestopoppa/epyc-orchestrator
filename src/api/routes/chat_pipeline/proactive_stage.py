@@ -421,7 +421,8 @@ async def _execute_proactive(
     - Architect already selected (avoids double-entry with _execute_delegated)
     - Plan parsing fails or produces < 2 steps
     """
-    if features().dispatch_plan or features().dispatch_gate_shadow:
+    feats = features()
+    if not feats.hs19_interface_contract and (feats.dispatch_plan or feats.dispatch_gate_shadow):
         # HS-19d: strictly flag-guarded; flags off never reaches this branch (byte-identical).
         dispatched = await _execute_dispatch(request, routing, primitives, state, start_time)
         if dispatched is not None:

@@ -137,6 +137,8 @@ flags:
   helpfulness_scoring: baseline
   hierarchical_speculation: baseline
   history_append_only: baseline
+  hs19_eval_pins: baseline
+  hs19_interface_contract: baseline
   http_post_guard: baseline
   ingest_triviality_guard: baseline
   injection_scanning: baseline

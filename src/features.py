@@ -282,6 +282,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("dispatch_gate_shadow", False, False, "DISPATCH_GATE_SHADOW", "HS-19d P3a: record the dispatch.mode gate decision on /chat; changes nothing"),
     FeatureSpec("dispatch_plan", False, False, "DISPATCH_PLAN", "HS-19d P3b: front door A live (gate -> plan -> size -> select -> aggregate); needs dispatch_scheduler"),
     FeatureSpec("dispatch_scout", False, False, "DISPATCH_SCOUT", "HS-19d P3c: route the gate's scout decision through stage 6.8 scouts"),
+    FeatureSpec("hs19_interface_contract", False, False, "HS19_INTERFACE_CONTRACT", "HS-19 dual-door harness boundary with isolated REPLs and server-owned backpressure"),
+    FeatureSpec("hs19_eval_pins", False, False, "HS19_EVAL_PINS", "Allow eval role pins under HS-19 when X-Orchestrator-Eval is explicitly set"),
     FeatureSpec("v1_subagent_link", False, False, "V1_SUBAGENT_LINK", "HS-19a stage 1: record harness subagent parent/child links on /v1 (tap + session log); never changes model selection"),
     # TE-1 (UFH-13) / HS-4 P4 subset: let a /v1 frontdoor answer take /chat's own
     # post-answer escalation hooks (quality escalation to coder_escalation and the
@@ -1131,6 +1133,8 @@ class Features:
     dispatch_gate_shadow: bool = False  # HS-19d P3a: record the dispatch gate decision only; default off
     dispatch_plan: bool = False  # HS-19d P3b: stage 2 dispatch live on /chat; default off
     dispatch_scout: bool = False  # HS-19d P3c: gate scout decision -> stage 6.8; default off
+    hs19_interface_contract: bool = False
+    hs19_eval_pins: bool = False
     v1_subagent_link: bool = False  # HS-19a stage 1: record /v1 subagent parent links (tap + session log); default off
     v1_escalation: bool = False  # TE-1: opt-in /v1 frontdoor escalation via /chat's post-answer hooks (explicit x_escalation); default off
     thinking_roles_chat_lane: bool = False  # RI-23: thinking-on roles on /v1/chat/completions (kwargs + reasoning_content); default off
