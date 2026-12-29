@@ -335,12 +335,11 @@ def _restore_stripped_answer_stop(answer: str) -> str:
     return answer
 
 
+# :8083 roles (coder_escalation/architect_critic) excluded: live A/B NO-GO (2.15x checkpoint round-trip tax).
 _DIRECT_DET_ROLES = frozenset(
     {
         "frontdoor",
-        "coder_escalation",
         "architect_general",
-        "architect_critic",
         "worker_general",
         "worker_math",
         "worker_explore",

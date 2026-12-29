@@ -262,6 +262,7 @@ role_launch_meta:
     mode: default
   # architect_critic — a dense 27B Q8 on MI210 (ROCm0), port 8083, HOSTS
   # coder_escalation as an alias on its :8083 process.
+  # 2026-12-29: :8083 now serves bartowski/orcarouter_Qwen3.8-27B-Uncensored-Q8_0 (sha256 99bdffce...5ddb7); rollback anchor /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
   # Model: Qwen3.6-27B from 2026-08-01, Qwen3.8-27B-Q8_0 since 2026-08-20; served
   # as architect_general until the 2026-09-27 swap.
   architect_critic:

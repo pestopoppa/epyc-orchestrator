@@ -474,6 +474,71 @@ def _aggregate(values: list[Any], operation: str, field: str | None) -> Any:
     raise ValueError(f"Unknown JSON aggregate: {operation}")
 
 
+_JQ_HINT = (
+    "json_query args: data (JSON text|list|dict, required), path, filter "
+    "(dict or 'k == \"a\"' / 'x > 1'), filter_key, filter_eq, sort_by, descending, "
+    "aggregate (count|sum|mean|min|max|distinct), field"
+)
+_JQ_ALIASES = {
+    "op": "aggregate",
+    "agg": "aggregate",
+    "key": "field",
+    "where": "filter",
+    "query": "path",
+    "json_path": "path",
+}
+_JQ_CMP = re.compile(r"^\s*([A-Za-z_][\w.\-]*)\s*(==|!=|>=|<=|=|>|<)\s*(.+?)\s*$")
+_JQ_OPS = {
+    "==": lambda a, b: _json_equal(a, b),
+    "=": lambda a, b: _json_equal(a, b),
+    "!=": lambda a, b: not _json_equal(a, b),
+    ">": lambda a, b: a > b,
+    "<": lambda a, b: a < b,
+    ">=": lambda a, b: a >= b,
+    "<=": lambda a, b: a <= b,
+}
+
+
+def _jq_literal(text: str) -> Any:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _jq_conditions(spec: Any) -> list[tuple[str, str, Any]]:
+    """Parse a dict or simple comparison string into (key, op, value); never evals."""
+    if isinstance(spec, str):
+        match = _JQ_CMP.match(spec)
+        if not match:
+            raise ValueError("bad filter")
+        return [(match[1], match[2], _jq_literal(match[3]))]
+    if isinstance(spec, dict) and spec:
+        out = []
+        for key, cond in spec.items():
+            if isinstance(cond, dict) and cond and all(op in _JQ_OPS for op in cond):
+                out.extend((key, op, val) for op, val in cond.items())
+            else:
+                out.append((key, "==", cond))
+        return out
+    raise ValueError("bad filter")
+
+
+def _jq_match(row: dict, conditions: list[tuple[str, str, Any]]) -> bool:
+    for key, op, want in conditions:
+        if key not in row:
+            return False
+        have = row[key]
+        if op in (">", "<", ">=", "<="):
+            if any(type(v) not in (int, float) for v in (have, want)):
+                return False
+        if not _JQ_OPS[op](have, want):
+            return False
+    return True
+
+
 def json_query(
     data: str | dict | list,
     path: str | None = None,
@@ -483,8 +548,27 @@ def json_query(
     descending: bool = False,
     aggregate: str | None = None,
     field: str | None = None,
+    filter: Any = None,  # noqa: A002 - model-facing parameter name
+    **aliases: Any,
 ) -> dict[str, Any]:
     """Select a path, filter and sort rows, then optionally aggregate selected values."""
+    local = {"path": path, "aggregate": aggregate, "field": field, "filter": filter}
+    for name, value in aliases.items():
+        target = _JQ_ALIASES.get(name)
+        if target is None:
+            raise ValueError(f"Unknown argument '{name}'. {_JQ_HINT}")
+        if local[target] is None:
+            local[target] = value
+    path, aggregate, field, filter = (local[k] for k in ("path", "aggregate", "field", "filter"))
+    try:
+        return _json_query(
+            data, path, filter_key, filter_eq, sort_by, descending, aggregate, field, filter
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError(f"{str(exc)[:160]}. {_JQ_HINT}") from None
+
+
+def _json_query(data, path, filter_key, filter_eq, sort_by, descending, aggregate, field, flt):
     if isinstance(data, (dict, list)):
         data = _bounded_json(data, _MAX_JSON_BYTES, byte_limit=True)
     if not isinstance(data, str):
@@ -503,7 +587,8 @@ def json_query(
         raise ValueError("descending must be a boolean")
     if path:
         value = _extract_path(value, path)
-    if filter_key is not None or sort_by is not None:
+    conditions = _jq_conditions(flt) if flt is not None else []
+    if filter_key is not None or sort_by is not None or conditions:
         if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
             raise ValueError("Filtering and sorting require an array of objects")
         if filter_key is not None:
@@ -512,6 +597,8 @@ def json_query(
                 for row in value
                 if filter_key in row and _json_equal(row[filter_key], filter_eq)
             ]
+        if conditions:
+            value = [row for row in value if _jq_match(row, conditions)]
         if sort_by is not None:
             value = sorted(value, key=lambda row: row[sort_by], reverse=descending)
     if aggregate is not None:
@@ -613,11 +700,12 @@ def build_default_worker_fast_registry(include_symbolic: bool = True) -> Determi
             ),
             DeterministicToolSpec(
                 "json_query",
-                "Extract a JSON path, filter/sort rows, or aggregate values. For aggregate='sum'|'mean'|'min'|'max'|'distinct' on a list of objects, ALWAYS pass field='<key>' (e.g. field='amount'); use filter_key and filter_eq to filter rows first.",
+                "Query JSON: data (text/list/dict), optional path, filter, sort_by, aggregate (+field). Example: data='[{\"k\":\"a\",\"v\":3}]', filter='k == \"a\"', aggregate='sum', field='v'. filter is a dict ({k: v} or {k: {\">\": 1}}) or 'x > 1'. Aggregates on object lists need field.",
                 _schema(
                     {
                         "data": {"type": ["string", "object", "array"]},
                         "path": string,
+                        "filter": {"type": ["string", "object"]},
                         "filter_key": string,
                         "filter_eq": {},
                         "sort_by": string,

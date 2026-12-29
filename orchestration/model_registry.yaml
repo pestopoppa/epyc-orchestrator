@@ -7694,8 +7694,8 @@ server_mode:
       yet measured for the coder suite. Former Qwen2.5-Coder-32B-Q4 was preserved as qwen25_coder_32b_q4km (deprecated, GGUF deleted 2026-11-02).'
     benchmark_date: null
     benchmark_score: null
-    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
-    model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    model: /mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf
+    model_path: /mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf
     kv_quant:
       k: q8_0
       v: q4_0
@@ -7867,7 +7867,7 @@ server_mode:
     shared_with:
     - coder_escalation
     agent_file_compression_operating_point: none
-    model: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+    model: /mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf
     memory_gb: 30.5
     tier: hot
     acceleration:

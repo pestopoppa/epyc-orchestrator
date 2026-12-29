@@ -409,3 +409,32 @@ def test_run_deterministic_fail_open_on_tool_error_and_wrong_pack_tool():
     assert run_worker_fast_deterministic_tools(req, _Prims([_tool(bad)]), "direct") is None
     off_pack = _tc("math_eval", {"expr": "1+1"})  # not offered for a datetime prompt
     assert run_worker_fast_deterministic_tools(req, _Prims([_tool(off_pack)]), "direct") is None
+
+
+ROWS = [{"k": "a", "v": 3, "x": 0}, {"k": "b", "v": 4, "x": 2}, {"k": "a", "v": 5, "x": 3}]
+
+
+def test_json_query_dict_and_list_data_and_string_filters():
+    import json as _json
+
+    assert json_query(ROWS, filter="k == 'a'", aggregate="sum", field="v") == {"value": 8}
+    assert json_query(_json.dumps(ROWS), filter="x > 1", aggregate="count") == {"value": 2}
+    assert json_query(ROWS, filter="k=a", aggregate="count") == {"value": 2}
+    assert json_query(ROWS, filter={"x": {">": 1}}, aggregate="count") == {"value": 2}
+    assert json_query(ROWS, filter={"k": "b"}, aggregate="count") == {"value": 1}
+    assert json_query({"d": ROWS}, path="d", filter="x >= 2", aggregate="count") == {"value": 2}
+
+
+def test_json_query_alias_kwargs(registry):
+    reply = registry.dispatch(
+        "json_query", {"data": ROWS, "where": "k == 'a'", "op": "sum", "key": "v"}
+    )
+    assert reply["ok"] and reply["result"] == {"value": 8}
+    assert json_query({"d": [1, 2]}, query="d", agg="count") == {"value": 2}
+
+
+def test_json_query_crisp_error_hint(registry):
+    reply = registry.dispatch("json_query", {"data": ROWS, "bogus": 1})
+    assert reply["ok"] is False and "aggregate (count|sum" in reply["error"]
+    reply = registry.dispatch("json_query", {"data": ROWS, "filter": "nonsense"})
+    assert reply["ok"] is False and "json_query args:" in reply["error"]

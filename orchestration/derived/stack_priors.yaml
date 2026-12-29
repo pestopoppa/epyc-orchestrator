@@ -123,7 +123,7 @@ roles:
         modes:
         - default
         requirements:
-          model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+          model_path: /mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf
           draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp
@@ -480,7 +480,7 @@ roles:
         modes:
         - default
         requirements:
-          model_path: /mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf
+          model_path: /mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf
           draft_model_path: /mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
         runtime:
           binary_family: llama.cpp

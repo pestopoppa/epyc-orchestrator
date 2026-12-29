@@ -145,3 +145,14 @@ def test_direct_stage_seam(monkeypatch):
     assert out is None and calls
     out, calls, _ = _seam(monkeypatch, False, {"answer": "3"})
     assert out is None and not calls
+
+
+def test_8083_roles_excluded_from_direct_det_but_keep_registry():
+    from src.api.routes.chat_pipeline.direct_stage import _DIRECT_DET_ROLES
+
+    assert "coder_escalation" not in _DIRECT_DET_ROLES
+    assert "architect_critic" not in _DIRECT_DET_ROLES
+    assert {"frontdoor", "architect_general", "worker_general", "worker_math",
+            "worker_explore", "worker_coder"} == set(_DIRECT_DET_ROLES)
+    # read-only ToolRegistry access is a separate path and still covers :8083 roles
+    assert "coder_escalation" in ROLES and "architect_critic" in ROLES
