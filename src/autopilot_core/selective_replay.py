@@ -6,6 +6,7 @@ None / eligible=False so the caller runs a FULL eval.
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -70,6 +71,81 @@ def _role(row: Mapping[str, Any]) -> str:
     return str(row.get("route") or row.get("routed_role") or row.get("role") or "")
 
 
+def _trajectory(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read journal evidence from the row or details, rejecting conflicting records.
+
+    Legacy route-only records are supported. A recorded multi-step trajectory
+    needs both hashes, and tool use needs role and observation evidence.
+    """
+    route = _role(row)
+    if not route:
+        return None
+    role_keys = ("descendant_roles", "delegated_roles", "tool_roles", "role_history")
+    hash_keys = ("fork_state_hash", "message_prefix_hash")
+    evidence: dict[str, Any] = {}
+    details = row.get("details")
+    for source in (row, details if isinstance(details, Mapping) else {}):
+        for key in (*role_keys, *hash_keys, "tools_used", "tool_observations"):
+            if key not in source:
+                continue
+            value = source[key]
+            if key in role_keys:
+                containers = (
+                    (list, tuple) if key == "role_history" else (list, tuple, set, frozenset)
+                )
+                if not isinstance(value, containers) or any(
+                    not isinstance(role, str) or not role.strip() for role in value
+                ):
+                    return None
+                value = tuple(value) if key == "role_history" else tuple(sorted(set(value)))
+            elif key in hash_keys:
+                if not isinstance(value, str) or not value.strip():
+                    return None
+            elif key == "tools_used":
+                if type(value) is not int or value < 0:
+                    return None
+            else:
+                if not isinstance(value, (list, tuple)):
+                    return None
+                try:
+                    value = tuple(
+                        json.dumps(item, sort_keys=True, allow_nan=False) for item in value
+                    )
+                except (TypeError, ValueError, RecursionError):
+                    return None
+            if key in evidence and evidence[key] != value:
+                return None
+            evidence[key] = value
+
+    history = evidence.get("role_history", ())
+    descendants = (
+        set(evidence.get("descendant_roles", ()))
+        | set(evidence.get("delegated_roles", ()))
+        | (set(history) - {route})
+    )
+    tool_roles = evidence.get("tool_roles", ())
+    observations = evidence.get("tool_observations", ())
+    tools_used = evidence.get("tools_used", len(observations))
+    if (tools_used or tool_roles or observations) and (
+        not tool_roles or not observations or tools_used != len(observations)
+    ):
+        return None
+    fork_state, prefix = (evidence.get(key) for key in hash_keys)
+    if (descendants or len(history) > 1 or tools_used or fork_state or prefix) and not (
+        fork_state and prefix
+    ):
+        return None
+    return {
+        "route": route,
+        "descendant_roles": tuple(sorted(descendants)),
+        "role_history": history if history != (route,) else (),
+        "tool_roles": tool_roles,
+        "tool_observations": observations,
+        "fork_state_hash": fork_state,
+        "message_prefix_hash": prefix,
+    }
+
+
 def _errored(row: Mapping[str, Any]) -> bool:
     disp = str(row.get("disposition") or "")
     return bool(
@@ -98,8 +174,15 @@ def _is_audit(row: Mapping[str, Any]) -> bool:
 
 
 def _fail(reason: str) -> dict[str, Any]:
-    return {"eligible": False, "reason": reason, "replay_qids": [], "reused_qids": [],
-            "canary_qids": [], "affected_qids": [], "expected_savings_frac": 0.0}
+    return {
+        "eligible": False,
+        "reason": reason,
+        "replay_qids": [],
+        "reused_qids": [],
+        "canary_qids": [],
+        "affected_qids": [],
+        "expected_savings_frac": 0.0,
+    }
 
 
 def plan_selective_replay(
@@ -124,6 +207,7 @@ def plan_selective_replay(
                 COMPARABLE,
                 compare_infra_fingerprints,
             )
+
             cmp = compare_infra_fingerprints(candidate_fingerprint, baseline_fingerprint)
             comparable = cmp.get("status") == COMPARABLE
         except Exception:
@@ -136,24 +220,35 @@ def plan_selective_replay(
         return _fail("insufficient_savings")
     affected: list[str] = []
     untouched: list[str] = []
+    trajectories: dict[str, dict[str, Any]] = {}
     for q in qids:
         b = base.get(q)
         if b is None or _errored(b) or _is_audit(b) or _correct(b) is None:
             affected.append(q)
-        elif not _role(b) or _role(b) in roles:
+            continue
+        trajectory = _trajectory(b)
+        if trajectory is None or roles.intersection(
+            (trajectory["route"], *trajectory["descendant_roles"], *trajectory["tool_roles"])
+        ):
             affected.append(q)
         else:
             untouched.append(q)
+            trajectories[q] = trajectory
     if len(untouched) < MIN_UNTOUCHED or len(untouched) <= canary_n:
         return _fail("insufficient_savings")
     canary = sorted(random.Random(seed).sample(untouched, max(1, int(canary_n))))
     cset = set(canary)
     reused = [q for q in untouched if q not in cset]
     return {
-        "eligible": True, "reason": "ok",
-        "replay_qids": affected + canary, "affected_qids": affected,
-        "canary_qids": canary, "reused_qids": reused, "untouched_qids": untouched,
+        "eligible": True,
+        "reason": "ok",
+        "replay_qids": affected + canary,
+        "affected_qids": affected,
+        "canary_qids": canary,
+        "reused_qids": reused,
+        "untouched_qids": untouched,
         "expected_savings_frac": len(reused) / len(qids),
+        "baseline_trajectories": trajectories,
     }
 
 
@@ -169,15 +264,30 @@ def merge_selective_replay_results(
     diverged: list[str] = []
     for q in canary_qids:
         r, b = rep.get(q), base.get(q)
-        if (r is None or b is None or _correct(r) != _correct(b)
-                or _errored(r) != _errored(b) or _role(r) != _role(b)):
+        baseline_trajectory = _trajectory(b) if b is not None else None
+        if (
+            r is None
+            or b is None
+            or _correct(r) != _correct(b)
+            or _errored(r) != _errored(b)
+            or baseline_trajectory is None
+            or _trajectory(r) != baseline_trajectory
+        ):
             diverged.append(q)
     if diverged:
-        return {"canary_ok": False, "diverged_qids": diverged, "merged": [],
-                "rerun_qids": list(reused_qids)}
-    if any(q not in base for q in reused_qids):
-        return {"canary_ok": False, "diverged_qids": [], "merged": [],
-                "rerun_qids": list(reused_qids)}
+        return {
+            "canary_ok": False,
+            "diverged_qids": diverged,
+            "merged": [],
+            "rerun_qids": list(reused_qids),
+        }
+    if any(q not in base or _trajectory(base[q]) is None for q in reused_qids):
+        return {
+            "canary_ok": False,
+            "diverged_qids": [],
+            "merged": [],
+            "rerun_qids": list(reused_qids),
+        }
     merged = [dict(r) for r in rep.values()]
     merged += [{**base[q], "selective_reused": True} for q in reused_qids]
     return {"canary_ok": True, "diverged_qids": [], "merged": merged, "rerun_qids": []}
