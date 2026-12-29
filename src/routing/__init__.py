@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from src.routing.aragog_ablation import (
+    CallOption,
+    WorkflowTrace,
+    audit_role_ladder,
+    compare_wal,
+)
 from src.routing.cache_affinity import (
     DEFAULT_LIVE_SLOT_PORTS,
     DEFAULT_LIVE_SLOT_URLS,
@@ -60,6 +66,7 @@ from src.routing.decoupled_utility import (
     rank_roles_by_utility,
     rebind_undispatched_nodes,
     remaining_deadline_budget_pressure,
+    select_aragog_role,
 )
 from src.routing.reasoning_action import (
     EFFORT_ORDER,
@@ -127,7 +134,12 @@ __all__ = [
     "kv_occupancy_ratio",
     "rank_roles_by_utility",
     "rebind_undispatched_nodes",
+    "CallOption",
+    "WorkflowTrace",
+    "audit_role_ladder",
+    "compare_wal",
     "remaining_deadline_budget_pressure",
+    "select_aragog_role",
     "MAX_SLOT_PROBE_TIMEOUT_S",
     "DEFAULT_SLOT_CACHE_TTL_S",
     "DEFAULT_LIVE_SLOT_PORTS",

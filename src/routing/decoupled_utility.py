@@ -26,7 +26,7 @@ __all__ = [
     "LoadRegimeProfile", "RegimeSwitchDecision", "RoleSpeedProfile", "UtilityScore", "classify_load_regime",
     "compute_expected_utility", "decoupled_cost_utility_enabled", "get_regime_profile",
     "kv_occupancy_ratio", "rank_roles_by_utility", "rebind_undispatched_nodes",
-    "remaining_deadline_budget_pressure",
+    "remaining_deadline_budget_pressure", "select_aragog_role",
 ]
 
 _TIERS = ("gpu0", "gpu1", "cpu", "other")
@@ -625,3 +625,54 @@ def rank_roles_by_utility(
         for r, c in capabilities.items()
     ]
     return sorted(scores, key=lambda s: (s.slo_violated, -s.utility, s.role))
+
+
+def select_aragog_role(
+    capabilities: Mapping[str, CapabilityEstimate],
+    *,
+    prompt_tokens: int,
+    cost_model: HardwareCostModel,
+    slot_snapshots_by_role: Mapping[str, Sequence[SlotPrefixSnapshot]] | None = None,
+    epsilon: float = 0.02,
+    enabled: bool = False,
+    deadline_ema_ms: float | None = None,
+    clock: Callable[[], float] = time.perf_counter,
+) -> str | None:
+    """Choose from the accuracy-equivalent roles using caller-supplied TD-33 snapshots.
+
+    The first-stage queue EMA, when supplied, caps time spent routing. Missing
+    live estimates or a spent routing budget fall back to the strongest role.
+    """
+    started = clock() if enabled and deadline_ema_ms is not None else None
+    strongest = min(capabilities, key=lambda r: (-capabilities[r].p_success, r), default=None)
+    if not enabled or strongest is None:
+        return strongest
+    if not 0 <= epsilon <= 1:
+        raise ValueError("epsilon must be in [0, 1]")
+    if deadline_ema_ms is not None and (
+        not math.isfinite(deadline_ema_ms) or deadline_ema_ms < 0
+    ):
+        raise ValueError("deadline_ema_ms must be finite and nonnegative")
+
+    threshold = capabilities[strongest].p_success - epsilon
+    candidates = []
+    for role, snapshots in (slot_snapshots_by_role or {}).items():
+        if started is not None and (clock() - started) * 1000 >= deadline_ema_ms:
+            return strongest
+        capability = capabilities.get(role)
+        if capability is None or capability.p_success < threshold or not snapshots:
+            continue
+        if role not in cost_model.profiles:
+            continue
+        latency = cost_model.expected_latency_ms(
+            role,
+            prompt_tokens,
+            capability.expected_output_tokens,
+            slot_snapshots=snapshots,
+            expected_tool_ms=capability.expected_tool_ms,
+        )
+        if math.isfinite(latency.total_latency_ms):
+            candidates.append((latency.total_latency_ms, -capability.p_success, role))
+    if started is not None and (clock() - started) * 1000 >= deadline_ema_ms:
+        return strongest
+    return min(candidates)[2] if candidates else strongest
