@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import math
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from statistics import mean
@@ -27,6 +28,7 @@ __all__ = [
     "compute_expected_utility", "decoupled_cost_utility_enabled", "get_regime_profile",
     "kv_occupancy_ratio", "rank_roles_by_utility", "rebind_undispatched_nodes",
     "remaining_deadline_budget_pressure", "select_aragog_role",
+    "RoleTierLatencyCell", "RoleTierLatencyDB", "evaluate_latency_db_mae",
 ]
 
 _TIERS = ("gpu0", "gpu1", "cpu", "other")
@@ -130,8 +132,126 @@ def _snap_matches(profile: RoleSpeedProfile, snap: SlotPrefixSnapshot) -> bool:
     return _PORT_TIER.get(port or -1, "other") == profile.hardware_tier
 
 
+@dataclass(frozen=True)
+class RoleTierLatencyCell:
+    """Phase latencies in milliseconds at the database's reference token counts."""
+
+    role: str
+    tier: str
+    concurrency: int
+    prefill_p50_ms: float
+    decode_p50_ms: float
+    prefill_p95_ms: float | None = None
+    decode_p95_ms: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.role or self.tier not in _TIERS:
+            raise ValueError("expected a role and known hardware tier")
+        if type(self.concurrency) is not int or not 1 <= self.concurrency <= 8:
+            raise ValueError("concurrency must be an integer from 1 to 8")
+        for median, tail in (
+            (self.prefill_p50_ms, self.prefill_p95_ms),
+            (self.decode_p50_ms, self.decode_p95_ms),
+        ):
+            if not math.isfinite(median) or median < 0:
+                raise ValueError("P50 latency must be finite and nonnegative")
+            if tail is not None and (not math.isfinite(tail) or tail < median):
+                raise ValueError("P95 latency must be finite and at least P50")
+        if (self.prefill_p95_ms is None) != (self.decode_p95_ms is None):
+            raise ValueError("P95 must be supplied for both phases or neither")
+
+    def phases(self) -> tuple[float, float]:
+        if self.prefill_p95_ms is not None and self.decode_p95_ms is not None:
+            return self.prefill_p95_ms, self.decode_p95_ms
+        return self.prefill_p50_ms, self.decode_p50_ms
+
+
+class RoleTierLatencyDB:
+    """Versioned measurements with interpolation between observed depths and no extrapolation."""
+
+    def __init__(
+        self,
+        cells: Iterable[RoleTierLatencyCell],
+        *,
+        reference_prompt_tokens: int,
+        reference_decode_tokens: int,
+    ) -> None:
+        for count in (reference_prompt_tokens, reference_decode_tokens):
+            if type(count) is not int or count <= 0:
+                raise ValueError("reference token counts must be positive integers")
+        self.reference_prompt_tokens = reference_prompt_tokens
+        self.reference_decode_tokens = reference_decode_tokens
+        self._cells: dict[tuple[str, str, int], RoleTierLatencyCell] = {}
+        self._depths: dict[tuple[str, str], list[int]] = {}
+        for cell in sorted(cells, key=lambda cell: cell.concurrency):
+            key = (cell.role, cell.tier, cell.concurrency)
+            if key in self._cells:
+                raise ValueError(f"duplicate latency cell {key!r}")
+            depths = self._depths.setdefault((cell.role, cell.tier), [])
+            if depths:
+                previous = self._cells[cell.role, cell.tier, depths[-1]]
+                if any(
+                    a > b
+                    for a, b in zip(
+                        (previous.prefill_p50_ms, previous.decode_p50_ms, *previous.phases()),
+                        (cell.prefill_p50_ms, cell.decode_p50_ms, *cell.phases()),
+                        strict=True,
+                    )
+                ):
+                    raise ValueError(f"latency must be monotonic at {key!r}")
+            self._cells[key] = cell
+            depths.append(cell.concurrency)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "version": 1,
+                "reference_prompt_tokens": self.reference_prompt_tokens,
+                "reference_decode_tokens": self.reference_decode_tokens,
+                "cells": [asdict(cell) for cell in self._cells.values()],
+            },
+            allow_nan=False,
+        )
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> RoleTierLatencyDB:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if data["version"] != 1:
+            raise ValueError("unsupported role-tier latency database version")
+        return cls(
+            (RoleTierLatencyCell(**cell) for cell in data["cells"]),
+            reference_prompt_tokens=data["reference_prompt_tokens"],
+            reference_decode_tokens=data["reference_decode_tokens"],
+        )
+
+    def interpolate(
+        self, role: str, tier: str, concurrency: float,
+    ) -> tuple[float, float] | None:
+        """Return prefill and decode at reference scale, preferring P95 over P50."""
+        if not 1 <= concurrency <= 8:
+            return None
+        depths = self._depths.get((role, tier), [])
+        idx = bisect_left(depths, concurrency)
+        if idx < len(depths) and depths[idx] == concurrency:
+            return self._cells[role, tier, depths[idx]].phases()
+        if idx == 0 or idx == len(depths):
+            return None
+        low, high = depths[idx - 1], depths[idx]
+        fraction = (concurrency - low) / (high - low)
+        low_prefill, low_decode = self._cells[role, tier, low].phases()
+        high_prefill, high_decode = self._cells[role, tier, high].phases()
+        return (
+            low_prefill + fraction * (high_prefill - low_prefill),
+            low_decode + fraction * (high_decode - low_decode),
+        )
+
+
 class HardwareCostModel:
-    def __init__(self, profiles: Mapping[str, RoleSpeedProfile] | None = None) -> None:
+    def __init__(
+        self, profiles: Mapping[str, RoleSpeedProfile] | None = None,
+        latency_db: RoleTierLatencyDB | None = None,
+    ) -> None:
+        self.latency_db = latency_db
         self.profiles: dict[str, RoleSpeedProfile] = dict(profiles or DEFAULT_ROLE_SPEED_PROFILES)
 
     @classmethod
@@ -158,7 +278,7 @@ class HardwareCostModel:
     def with_role(self, role: str, **changes: Any) -> HardwareCostModel:
         p = dict(self.profiles)
         p[role] = replace(p[role], **changes)
-        return HardwareCostModel(p)
+        return HardwareCostModel(p, latency_db=self.latency_db)
 
     def _profile(self, role: str) -> RoleSpeedProfile:
         p = self.profiles.get(role)
@@ -171,6 +291,7 @@ class HardwareCostModel:
         slot_snapshot: SlotPrefixSnapshot | None = None,
         slot_snapshots: Sequence[SlotPrefixSnapshot] | None = None,
         prefix_hit_tokens: int = 0, expected_tool_ms: float = 0.0,
+        latency_db: RoleTierLatencyDB | None = None,
     ) -> LatencyBreakdown:
         p = self._profile(role)
         prompt = max(0, int(prompt_tokens))
@@ -188,7 +309,13 @@ class HardwareCostModel:
         busy = sum(1 for s in snaps if s.is_processing)
         total = max(p.total_slots, len(snaps))
         queue = 0.0
-        if busy >= total:
+        db = self.latency_db if latency_db is None else latency_db
+        measured = db.interpolate(role, p.hardware_tier, 1 + busy) if db is not None else None
+        if db is not None and measured is not None:
+            effective_prompt = cold + warm / p.kvpcspl2_reload_speedup
+            prefill = measured[0] * (effective_prompt / db.reference_prompt_tokens)
+            decode = measured[1] * (max(0.0, float(expected_output_tokens)) / db.reference_decode_tokens)
+        elif busy >= total:
             queue = (busy - total + 1) / total * (prefill + decode)
         tool = max(0.0, float(expected_tool_ms))
         return LatencyBreakdown(
@@ -198,6 +325,30 @@ class HardwareCostModel:
 
     def estimate_latency_ms(self, *args: Any, **kwargs: Any) -> float:
         return self.expected_latency_ms(*args, **kwargs).total_latency_ms
+
+
+def evaluate_latency_db_mae(
+    traces: Iterable[Mapping[str, Any]],
+    cost_model_db: HardwareCostModel,
+    cost_model_linear: HardwareCostModel,
+) -> dict[str, float]:
+    """Compare MAE in ms against observed P95 total latency on held-out traces.
+
+    Each trace contains observed_p95_ms and keyword arguments for expected_latency_ms.
+    At least one trace is required.
+    """
+    db_errors = []
+    linear_errors = []
+    for trace in traces:
+        inputs = dict(trace)
+        observed = inputs.pop("observed_p95_ms")
+        if not math.isfinite(observed) or observed < 0:
+            raise ValueError("observed_p95_ms must be finite and nonnegative")
+        db_errors.append(abs(cost_model_db.expected_latency_ms(**inputs).total_latency_ms - observed))
+        linear_errors.append(abs(cost_model_linear.expected_latency_ms(**inputs).total_latency_ms - observed))
+    if not db_errors:
+        raise ValueError("at least one held-out trace is required")
+    return {"db_mae_ms": mean(db_errors), "linear_mae_ms": mean(linear_errors)}
 
 
 class LoadRegime(str, Enum):
