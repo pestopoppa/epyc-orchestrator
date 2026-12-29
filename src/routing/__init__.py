@@ -26,6 +26,19 @@ from src.routing.cache_affinity import (
     score_server_slot_affinity,
     select_warmest_slot,
 )
+from src.routing.cascade_routing import (
+    GammaMixPolicy,
+    RoleOption,
+    StageSample,
+    StopCalibration,
+    calibrate_gamma_mix,
+    calibrate_stop,
+    cascade_routing_enabled,
+    emit_propensity,
+    fold_split,
+    replay_stopping,
+    should_continue,
+)
 from src.routing.decoupled_utility import (
     DEFAULT_LOAD_REGIME_PROFILES,
     DEFAULT_ROLE_SPEED_PROFILES,
@@ -81,6 +94,17 @@ from src.routing.uncertainty_escalation import (
 __all__ = [
     "DEFAULT_LOAD_REGIME_PROFILES",
     "DEFAULT_ROLE_SPEED_PROFILES",
+    "GammaMixPolicy",
+    "RoleOption",
+    "StageSample",
+    "StopCalibration",
+    "calibrate_gamma_mix",
+    "calibrate_stop",
+    "cascade_routing_enabled",
+    "emit_propensity",
+    "fold_split",
+    "replay_stopping",
+    "should_continue",
     "CapabilityEstimate",
     "HardwareCostModel",
     "LatencyBreakdown",
