@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 from src.routing.cache_affinity import (
+    DEFAULT_LIVE_SLOT_PORTS,
+    DEFAULT_LIVE_SLOT_URLS,
+    DEFAULT_SLOT_CACHE_TTL_S,
+    MAX_SLOT_PROBE_TIMEOUT_S,
     CacheAffinityEstimate,
+    LiveSlotPrefixTelemetry,
     PrefixSlotRegistry,
     ServerSlotKey,
     SessionStickinessState,
+    SlotPrefixSnapshot,
     StickinessDecision,
+    WarmSlotMatch,
     cache_affinity_stickiness_enabled,
     evaluate_session_stickiness,
     load_kv_slot_retention_policy,
     normalize_server_url,
     prefix_digest,
+    rank_candidate_roles_by_slot_affinity,
     resolve_server_slot,
+    score_live_slot_affinity,
     score_server_slot_affinity,
+    select_warmest_slot,
 )
 from src.routing.reasoning_action import (
     EFFORT_ORDER,
@@ -52,6 +62,16 @@ from src.routing.uncertainty_escalation import (
 )
 
 __all__ = [
+    "MAX_SLOT_PROBE_TIMEOUT_S",
+    "DEFAULT_SLOT_CACHE_TTL_S",
+    "DEFAULT_LIVE_SLOT_PORTS",
+    "DEFAULT_LIVE_SLOT_URLS",
+    "SlotPrefixSnapshot",
+    "WarmSlotMatch",
+    "LiveSlotPrefixTelemetry",
+    "select_warmest_slot",
+    "score_live_slot_affinity",
+    "rank_candidate_roles_by_slot_affinity",
     "CacheAffinityEstimate",
     "CalibrationCertificate",
     "CalibrationReport",
