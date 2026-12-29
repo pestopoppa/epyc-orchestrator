@@ -270,6 +270,15 @@ class SidecarProfile:
     def resolved_url(self, environ: Mapping[str, str] | None = None) -> str:
         env = os.environ if environ is None else environ
         raw = str(env.get(self.url_env, "") or "").strip() if self.url_env else ""
+        if not raw and self.role in (ROLE_DOMAIN, ROLE_PRIORITY):
+            from src.typed_decisions.mobius_client import (
+                BACKEND_MOBIUS_LLAMACPP,
+                ENV_DM_BACKEND,
+                resolve_mobius_dm_url,
+            )
+
+            if str(env.get(ENV_DM_BACKEND, "") or "").strip().lower() == BACKEND_MOBIUS_LLAMACPP:
+                return resolve_mobius_dm_url(env)
         return (raw or self.default_url).rstrip("/")
 
     def to_metadata_dict(self, *, environ: Mapping[str, str] | None = None) -> dict[str, Any]:

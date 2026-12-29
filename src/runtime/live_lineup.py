@@ -218,14 +218,35 @@ def _declared(registry_path: Path, manifest_path: Path) -> list[tuple[int, str, 
     return out
 
 
+_MOBIUS_PORT = 8198
+_MOBIUS_RETIRED_PORT = 8197
+_MOBIUS_ROLES = ("routing_decider_priority", "routing_decider_domain")
+
+
+def _is_mobius_2to1(ports_info: dict[int, dict[str, Any]]) -> bool:
+    """Mobius 2-to-1: opt-in env, or :8197 absent while :8198 serves mobius-1-flash."""
+    from src.typed_decisions.mobius_client import mobius_llamacpp_backend_active
+
+    live = str((ports_info.get(_MOBIUS_PORT) or {}).get("model_id") or "").lower()
+    if live.startswith("mobius-1-flash") and _MOBIUS_RETIRED_PORT not in ports_info:
+        return True
+    return mobius_llamacpp_backend_active() and _MOBIUS_RETIRED_PORT not in ports_info
+
+
 def compute_drift(
     ports_info: dict[int, dict[str, Any]], registry_path: Path, manifest_path: Path
 ) -> list[dict[str, Any]]:
+    mobius = _is_mobius_2to1(ports_info)
     groups: dict[tuple[int, str, str], list[str]] = {}
     display_exp: dict[tuple[int, str, str], str] = {}
     for port, role, exp, src in _declared(registry_path, manifest_path):
         live = (ports_info.get(port) or {}).get("model_id") or ""
         if not live or not exp or live.lower() == exp.lower():
+            continue
+        if mobius and (
+            port == _MOBIUS_RETIRED_PORT
+            or (port == _MOBIUS_PORT and live.lower().startswith("mobius-1-flash"))
+        ):
             continue
         key = (port, exp.lower(), src)
         display_exp.setdefault(key, exp)
@@ -349,6 +370,11 @@ def build_live_lineup(
             "log_path": proc.get("log_path"), "roles": roles,
         }
         info[port] = ports_out[str(port)]
+    mobius = _is_mobius_2to1(info)
+    if mobius and str(_MOBIUS_PORT) in ports_out:
+        ports_out[str(_MOBIUS_PORT)]["roles"] = sorted(
+            set(ports_out[str(_MOBIUS_PORT)]["roles"]) | set(_MOBIUS_ROLES)
+        )
     port_tps: dict[int, dict[str, Any]] = {}
     for r, p in port_map.items():
         if str(p) in ports_out and r in tps:
@@ -359,10 +385,15 @@ def build_live_lineup(
         ports_out[str(p)]["live_decode_tps"] = pt["median_tps"]
         ports_out[str(p)]["live_decode_samples"] = pt["samples"]
     roles_out: dict[str, Any] = {}
+    port_map = dict(port_map)
+    if mobius and str(_MOBIUS_PORT) in ports_out:
+        for r in _MOBIUS_ROLES:
+            port_map[r] = _MOBIUS_PORT
     for r, p in port_map.items():
         if str(p) in ports_out and r not in _EXCLUDED_ROLES:
             t = tps.get(r) or port_tps.get(p) or {}
             roles_out[r] = {
+                **({"shared_2to1": True} if mobius and r == "routing_decider_domain" else {}),
                 "port": p, "model_id": ports_out[str(p)]["model_id"],
                 "live_decode_tps": t.get("median_tps"), "live_decode_samples": t.get("samples", 0),
                 "live_decode_inherited": r not in tps and bool(t),
@@ -375,6 +406,7 @@ def build_live_lineup(
         "progress_dir": str(progress_dir),
         "status": "drift" if drift else "ok", "drift_count": len(drift), "drift": drift,
         "ports": ports_out, "roles": roles_out,
+        **({"dm_backend": "mobius_llamacpp", "retired_ports": [_MOBIUS_RETIRED_PORT]} if mobius else {}),
     }
 
 

@@ -16,11 +16,20 @@ from src.typed_decisions.predispatch_classifier import (
     DM_LORA_V4_FAST_WORKER_GATE,
     DM_LORA_V5_FAST_WORKER_GATE,
     DM_LORA_V5_POST_SPECIALIST_THRESHOLD,
+    DM_LORA_V6_FAST_WORKER_GATE,
     active_dm_lora_temperatures,
     calibrate_probs_temperature,
     dm_lora_v3_profile_active,
     dm_lora_v4_profile_active,
     dm_lora_v5_profile_active,
+    dm_lora_v6_profile_active,
+)
+from src.typed_decisions.mobius_client import (
+    MOBIUS_FLASH_V6_FAST_WORKER_GATE,
+    MOBIUS_FLASH_V6_POST_SPECIALIST_THRESHOLD,
+    MobiusDecisionClient,
+    mobius_llamacpp_backend_active,
+    resolve_mobius_dm_url,
 )
 from src.typed_decisions.types import Question, QuestionKind
 
@@ -94,6 +103,10 @@ def post_specialist_gate_mode() -> str:
 
 
 def _fast_worker_gate_defaults() -> tuple[str, float]:
+    if mobius_llamacpp_backend_active():
+        return MOBIUS_FLASH_V6_FAST_WORKER_GATE
+    if dm_lora_v6_profile_active():
+        return DM_LORA_V6_FAST_WORKER_GATE
     if dm_lora_v5_profile_active():
         return DM_LORA_V5_FAST_WORKER_GATE
     if dm_lora_v4_profile_active():
@@ -161,7 +174,10 @@ def post_frontdoor_threshold() -> float:
 
 
 def post_specialist_threshold() -> float:
-    default = DM_LORA_V5_POST_SPECIALIST_THRESHOLD if dm_lora_v5_profile_active() else 0.78
+    if mobius_llamacpp_backend_active():
+        default = MOBIUS_FLASH_V6_POST_SPECIALIST_THRESHOLD
+    else:
+        default = DM_LORA_V5_POST_SPECIALIST_THRESHOLD if dm_lora_v5_profile_active() else 0.78
     return _float_env("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", default, 0.05, 0.99)
 
 
@@ -325,6 +341,25 @@ def _run_gate(
         from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
 
         q0 = questions[0]
+        if client is None and mobius_llamacpp_backend_active():
+            mc = MobiusDecisionClient(resolve_mobius_dm_url(), timeout_s=timeout_s)
+            res = mc.decide_raw(state_json, questions, True, {q0.id: temperature})[q0.id]
+            raw = res.raw_probabilities.get(esc_label, 0.0)
+            p = res.calibrated_probabilities.get(esc_label, 0.0)
+            esc = p >= threshold
+            return TransitionGateResult(
+                edge=edge,
+                mode=mode,
+                decision=esc_label if esc else safe_label,
+                should_escalate=esc,
+                p_escalate=p,
+                raw_p_escalate=raw,
+                threshold=threshold,
+                temperature=temperature,
+                elapsed_ms=(time.monotonic() - started) * 1000.0,
+                reason="threshold_met" if esc else "below_threshold",
+            )
+
         if client is None and esc_label in q0.options:
             prompt = _render_binary_native_prompt(state_json, q0)
             lps = _query_direct_binary_logprobs(

@@ -40,6 +40,9 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ELEPHANT1_PROFILE": "src.typed_decisions.sidecar_profiles",
     "EulerLoopSpec": "src.typed_decisions.sidecar_profiles",
     "KNOWLINE4B_PROFILE": "src.typed_decisions.sidecar_profiles",
+    "MobiusDecisionClient": "src.typed_decisions.mobius_client",
+    "active_dm_backend": "src.typed_decisions.mobius_client",
+    "mobius_llamacpp_backend_active": "src.typed_decisions.mobius_client",
     "OPTION_C_PROFILES": "src.typed_decisions.sidecar_profiles",
     "ParseFailure": "src.typed_decisions.types",
     "QUESTION_FAMILY_TO_ROLE": "src.typed_decisions.sidecar_profiles",
@@ -71,6 +74,9 @@ _LAZY_EXPORTS: dict[str, str] = {
 }
 
 if TYPE_CHECKING:  # pragma: no cover - static analysis only
+    from src.typed_decisions.mobius_client import MobiusDecisionClient
+    from src.typed_decisions.mobius_client import active_dm_backend
+    from src.typed_decisions.mobius_client import mobius_llamacpp_backend_active
     from src.typed_decisions.native import run_typed_decisions_native
     from src.typed_decisions.runner import run_typed_decisions
     from src.typed_decisions.self_check import SelfCheckInput
@@ -111,6 +117,7 @@ __all__ = [
     "ELEPHANT1_PROFILE",
     "EulerLoopSpec",
     "KNOWLINE4B_PROFILE",
+    "MobiusDecisionClient",
     "OPTION_C_PROFILES",
     "ParseFailure",
     "QUESTION_FAMILY_TO_ROLE",
@@ -124,11 +131,13 @@ __all__ = [
     "SelfCheckVerdict",
     "SidecarProfile",
     "SidecarRouteResolution",
+    "active_dm_backend",
     "build_primitives_self_check_checker",
     "build_self_check_question",
     "cpu_sidecar_enabled",
     "get_sidecar_profile",
     "load_self_check_jsonl",
+    "mobius_llamacpp_backend_active",
     "offline_heuristic_self_check",
     "option_c_summary",
     "per_turn_self_check_enabled",

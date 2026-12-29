@@ -157,6 +157,10 @@ def start_tts(*a, **kw):
     return _orchestrator_stack().start_tts(*a, **kw)
 
 
+def is_aux_service_retired(name: str) -> bool:
+    return _orchestrator_stack().is_aux_service_retired(name)
+
+
 def start_aux_service(*a, **kw):
     return _orchestrator_stack().start_aux_service(*a, **kw)
 
@@ -2287,6 +2291,8 @@ def _cmd_start_impl(args: argparse.Namespace) -> int:
                 )
                 if preserved:
                     state[service.name] = preserved
+            elif is_aux_service_retired(service.name):
+                print(f"  Skipping {service.name}: retired by ORCHESTRATOR_DM_BACKEND=mobius_llamacpp")
             else:
                 starter = globals().get(f"start_{service.name}")
                 info = (

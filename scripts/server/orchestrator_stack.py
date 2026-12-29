@@ -3174,6 +3174,9 @@ def start_orchestrator(
     if (pin := _dm_lora_adapter(AUX_SERVICES["routing_decider_priority"])) is not None:
         env["ORCHESTRATOR_DM_LORA_PROFILE"] = pin[0]
         env.setdefault("ORCHESTRATOR_DM_LORA_ENABLED", "1")
+    for _name in ("ORCHESTRATOR_DM_BACKEND", "ORCHESTRATOR_MOBIUS_A2_ADAPTED"):
+        if os.environ.get(_name):
+            env[_name] = os.environ[_name]
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
     # enable the L3 textrow table extraction. Both flags default OFF in code
@@ -3197,6 +3200,11 @@ def start_orchestrator(
         "ORCHESTRATOR_TYPED_DECISIONS_PRIORITY_URL",
         f"http://127.0.0.1:{AUX_SERVICES['routing_decider_priority'].port}",
     )
+    if os.environ.get("ORCHESTRATOR_DM_BACKEND", "").strip().lower() == "mobius_llamacpp":
+        _mobius_url = f"http://127.0.0.1:{AUX_SERVICES['routing_decider_priority'].port}"
+        env["ORCHESTRATOR_TYPED_DECISIONS_DOMAIN_URL"] = _mobius_url
+        env["ORCHESTRATOR_TYPED_DECISIONS_PRIORITY_URL"] = _mobius_url
+        env["ORCHESTRATOR_MOBIUS_DM_URL"] = _mobius_url
 
     # Write the fleet-startup marker BEFORE Popen. uvicorn forks workers
     # AFTER its own startup (each worker imports the app independently),
@@ -3333,7 +3341,26 @@ def _tts_thread_flag(service) -> dict[str, Any] | None:
     return dict(flag)
 
 
+def is_aux_service_retired(name: str) -> bool:
+    """True only when the Mobius 2-to-1 backend folds :8197 onto :8198."""
+    from src.typed_decisions.mobius_client import mobius_llamacpp_backend_active
+
+    return mobius_llamacpp_backend_active() and name == "routing_decider_domain"
+
+
+def _mobius_launch_active(service) -> bool:
+    from src.typed_decisions.mobius_client import mobius_llamacpp_backend_active
+
+    return (
+        mobius_llamacpp_backend_active()
+        and service.name == "routing_decider_priority"
+        and service.port == 8198
+    )
+
+
 def _dm_lora_adapter(service) -> tuple[str, Path] | None:
+    if _mobius_launch_active(service):
+        return None
     if service.name != "routing_decider_priority" or service.port != 8198:
         return None
 
@@ -3389,7 +3416,31 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
     raises rather than falling back precisely so the failure is not silent.
     """
     argv = [token.replace("{python}", sys.executable) for token in service.argv]
-    if (pin := _dm_lora_adapter(service)) is not None:
+    if _mobius_launch_active(service):
+        from scripts.server.v14_cutover_flags import _strip
+        from src.registry.registry_validator import assert_zero_gemma_role
+        from src.typed_decisions.mobius_client import resolve_mobius_artifact_paths
+
+        model, lora = resolve_mobius_artifact_paths(str(_PATHS["models_dir"]))
+        # ZeroGemmaViolationError is preserved: fail closed on any Gemma ref.
+        assert_zero_gemma_role(service.name, model)
+        assert_zero_gemma_role(service.name, lora)
+        argv = _strip(
+            argv,
+            (
+                "-m",
+                "--model",
+                "--lora",
+                "--lora-scaled",
+                "--alias",
+                "-c",
+                "--ctx-size",
+                "--ctx-checkpoints",
+                "--checkpoint-min-step",
+            ),
+        )
+        argv.extend(["-m", model, "--lora", lora, "--alias", "mobius-1-flash", "-c", "8192"])
+    elif (pin := _dm_lora_adapter(service)) is not None:
         from scripts.server.v14_cutover_flags import _strip
 
         argv = _strip(argv, ("--lora", "--lora-scaled"))
@@ -3453,7 +3504,9 @@ def _build_aux_env(service, ld_paths: list[str]) -> dict[str, str]:
     """Compose the launch environment for one aux service."""
     spec = service._replace(ld_library_path=tuple(ld_paths))
     env = build_service_env(spec, os.environ.copy())
-    if (pin := _dm_lora_adapter(service)) is not None:
+    if _mobius_launch_active(service):
+        env.pop("LLAMA_QWEN35_EULER_LOOP", None)
+    elif (pin := _dm_lora_adapter(service)) is not None:
         env["ORCHESTRATOR_DM_LORA_PROFILE"] = pin[0]
     if _tts_thread_flag(service) is not None or _tts_env_native_threads(service) is not None:
         # Remove only the historical TTS shim, never a different preload.
@@ -3624,6 +3677,12 @@ def start_aux_service(name: str, bench_force: bool = False) -> ProcessInfo | Non
     service = AUX_SERVICES.get(name)
     if service is None:
         print(f"    [FAIL] unknown aux service {name!r}")
+        return None
+    if is_aux_service_retired(name):
+        print(
+            f"  Skipping {name}: retired by ORCHESTRATOR_DM_BACKEND=mobius_llamacpp "
+            "(served by routing_decider_priority on :8198)"
+        )
         return None
     service = _effective_aux_service(service, os.environ.get("ORCHESTRATOR_STT_BACKEND", ""))
 

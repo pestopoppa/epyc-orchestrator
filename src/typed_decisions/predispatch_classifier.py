@@ -595,7 +595,21 @@ class PreDispatchClassifier:
             allow_nan=False,
         )
         use_cpu_sidecar = bool(getattr(_features(), "typed_decisions_cpu_sidecar", False))
-        if use_cpu_sidecar and isinstance(primitives, LLMPrimitives):
+        from src.typed_decisions.mobius_client import (
+            MobiusDecisionClient,
+            mobius_llamacpp_backend_active,
+            resolve_mobius_adapted_flag,
+            resolve_mobius_dm_url,
+        )
+
+        if use_cpu_sidecar and mobius_llamacpp_backend_active():
+            remaining = deadline_s - time.perf_counter()
+            if remaining <= 0:
+                raise TimeoutError("typed decision deadline")
+            result = MobiusDecisionClient(resolve_mobius_dm_url(), timeout_s=remaining).decide(
+                state_payload, questions, resolve_mobius_adapted_flag("triage")
+            )
+        elif use_cpu_sidecar and isinstance(primitives, LLMPrimitives):
             from src.typed_decisions.native import PrefixCachedSidecar, run_typed_decisions_native
             from src.typed_decisions.sidecar_profiles import KNOWLINE4B_PROFILE
 
@@ -1014,7 +1028,17 @@ def dm_lora_v6_profile_active() -> bool:
     return active_dm_lora_profile() == "v6"
 
 
+def active_mobius_temperatures() -> Mapping[str, float]:
+    from src.typed_decisions.mobius_client import mobius_temperatures
+
+    return mobius_temperatures()
+
+
 def active_dm_lora_temperatures() -> Mapping[str, float]:
+    from src.typed_decisions.mobius_client import mobius_llamacpp_backend_active
+
+    if mobius_llamacpp_backend_active():
+        return active_mobius_temperatures()
     if dm_lora_v6_profile_active():
         return DM_LORA_V6_TEMPERATURES
     if dm_lora_v5_profile_active():
@@ -1403,25 +1427,45 @@ def run_pre_routing_gate(
                     else:
                         payload.pop("memrl_priors", None)
                 state = json.dumps(payload, **json_kwargs)
+            from src.typed_decisions.mobius_client import (
+                MobiusDecisionClient,
+                mobius_a2_adapted_enabled,
+                mobius_llamacpp_backend_active,
+                mobius_temperatures,
+                resolve_mobius_dm_url,
+            )
+
+            use_mobius = mobius_llamacpp_backend_active()
             decisions = []
             calls = 0
             for profile in (KNOWLINE4B_PROFILE, ELEPHANT1_PROFILE):
                 remaining = timeout_s - (time.monotonic() - started)
                 if remaining <= 0:
                     raise TimeoutError("decision gate deadline")
-                client = PrefixCachedSidecar(profile.resolved_url(), timeout_s=remaining)
-                result = run_typed_decisions_native(
-                    client,
-                    state=state,
-                    questions=questions,
-                    role=profile.role,
-                    tokenize_fn=client.tokenize,
-                    **(
-                        {"header": False}
-                        if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled()
-                        else {}
-                    ),
-                )
+                if use_mobius:
+                    mtemps = mobius_temperatures()
+                    result = MobiusDecisionClient(
+                        resolve_mobius_dm_url(), timeout_s=remaining
+                    ).decide(
+                        state,
+                        questions,
+                        True if profile is KNOWLINE4B_PROFILE else mobius_a2_adapted_enabled(),
+                        {q.id: mtemps.get(q.id, 1.0) for q in questions},
+                    )
+                else:
+                    client = PrefixCachedSidecar(profile.resolved_url(), timeout_s=remaining)
+                    result = run_typed_decisions_native(
+                        client,
+                        state=state,
+                        questions=questions,
+                        role=profile.role,
+                        tokenize_fn=client.tokenize,
+                        **(
+                            {"header": False}
+                            if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled()
+                            else {}
+                        ),
+                    )
                 if result.failures:
                     raise ValueError("native decision failure")
                 values = {d.question_id: d.value for d in result.decisions}
@@ -1474,7 +1518,7 @@ def run_pre_routing_gate(
                 }
                 if confidence is not None:
                     catalogue["confidence"] = confidence
-                if profile is KNOWLINE4B_PROFILE and _dm_lora_enabled():
+                if profile is KNOWLINE4B_PROFILE and (_dm_lora_enabled() or use_mobius):
                     catalogue["dm_lora_enabled"] = True
                     catalogue["dm_lora_temperature"] = _dm_lora_temperature()
                     if isinstance(probabilities, Mapping) and probabilities:

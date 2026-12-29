@@ -2722,6 +2722,27 @@ champion_kernel_profiles:
           - none
           - -t
           - '48'
+          mobius_llamacpp_2to1:
+            status: opt_in_default_off
+            enable_env: ORCHESTRATOR_DM_BACKEND=mobius_llamacpp
+            rollback: unset ORCHESTRATOR_DM_BACKEND (or llama_chat); legacy :8197/:8198 untouched
+            port: 8198
+            retires_aux_service: routing_decider_domain
+            endpoint: /v1/mobius/decide
+            model: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-Q4_K_M.gguf'
+            lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf'
+            a1_adapted: true
+            a2_adapted_env: ORCHESTRATOR_MOBIUS_A2_ADAPTED
+            temperatures:
+              fast_worker_gate: 2.0302
+              route_tier: 2.8723
+              thinking_tier: 5.7692
+              post_frontdoor: 3.4691
+              post_specialist: 4.8664
+            fast_worker_gate:
+              mode: enforce
+              threshold: 0.78
+            post_specialist_threshold: 0.68
           dm_lora_v5:
             status: active_production
             adapter: '{models_dir}/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf'
