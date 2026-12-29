@@ -223,6 +223,37 @@ def test_three_tier_tool_capture_and_real_verifier(monkeypatch, reject_worker):
     ] == {"decision": "no"}
 
 
+@pytest.mark.parametrize(
+    ("role_override", "expected_role"),
+    [
+        ({}, "coder_escalation"),
+        ({"executing_specialist": "coder_escalation"}, "coder_escalation"),
+        ({"executing_specialist": "architect_general"}, "architect_general"),
+        ({"executing_specialist": "frontdoor"}, "coder_escalation"),
+    ],
+)
+def test_post_specialist_feature_invariant_to_grader_verdict(role_override, expected_role):
+    item = {"qid": "fixture", "prompt": "Evaluate 2 + 2.", "expected": "4", **role_override}
+    results = capture.synthetic_results([item])[0]
+    results["worker_fast"]["passed"] = False
+    results["frontdoor"]["passed"] = False
+    results["coder_escalation"]["thinking_tokens"] = 512
+    results["coder_escalation"]["passed"] = False
+    (failed,) = (
+        row for row in capture.training_rows(item, results) if row["edge"] == "post_specialist"
+    )
+    results["coder_escalation"]["passed"] = True
+    (passed,) = (
+        row for row in capture.training_rows(item, results) if row["edge"] == "post_specialist"
+    )
+
+    assert failed["features"] == passed["features"]
+    assert passed["features"]["specialist"] == expected_role
+    assert failed["task_id"] == passed["task_id"] == f"fixture:{expected_role}"
+    assert failed["labels"]["decision"] == "reinvestigate"
+    assert passed["labels"]["decision"] == "finalize"
+
+
 def test_tool_turn_limit_and_unoffered_tool():
     requests = []
     executions = []

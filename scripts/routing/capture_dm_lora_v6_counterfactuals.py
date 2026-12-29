@@ -642,12 +642,15 @@ def training_rows(item, results=None):
     thinking = "concise" if thought is None or thought else "none"
     if thought is not None and thought >= 256:
         thinking = "deep"
-    specialist_role = "architect_general" if route == "architect_consult" else "coder_escalation"
+    oracle_specialist = "architect_general" if route == "architect_consult" else "coder_escalation"
+    executing_specialist = item.get("executing_specialist")
+    if executing_specialist not in ("coder_escalation", "architect_general"):
+        executing_specialist = "coder_escalation"
     metadata = {
         "group_key": qid,
         "question_id": qid,
         "tier": int(item.get("tier", 2)),
-        "oracle_role": specialist_role if oracle == "coder_escalation" else oracle or "frontdoor",
+        "oracle_role": oracle_specialist if oracle == "coder_escalation" else oracle or "frontdoor",
         "role_attribution": {role: "solo" for role in (*ROLES, "architect_general")},
     }
 
@@ -682,10 +685,10 @@ def training_rows(item, results=None):
                 "request": request,
                 "candidate_answer": window(specialist["answer"], 400),
                 "answer_chars": len(specialist["answer"]),
-                "specialist": specialist_role,
+                "specialist": executing_specialist,
             },
             {"decision": "finalize" if specialist["passed"] else "reinvestigate"},
-            ":" + specialist_role,
+            ":" + executing_specialist,
         ),
     ]
 
