@@ -3341,6 +3341,8 @@ def _dm_lora_adapter(service) -> tuple[str, Path] | None:
         DM_LORA_V3_ADAPTER,
         DM_LORA_V4_ADAPTER,
         DM_LORA_V5_ADAPTER,
+        DM_LORA_V6_ADAPTER,
+        dm_lora_v6_profile_active,
         dm_lora_v3_profile_active,
         dm_lora_v4_profile_active,
     )
@@ -3349,6 +3351,11 @@ def _dm_lora_adapter(service) -> tuple[str, Path] | None:
     v3 = lora_dir / DM_LORA_V3_ADAPTER
     v4 = lora_dir / DM_LORA_V4_ADAPTER
     v5 = lora_dir / DM_LORA_V5_ADAPTER
+    if dm_lora_v6_profile_active():
+        v6 = lora_dir / DM_LORA_V6_ADAPTER
+        if not v6.is_file():
+            raise FileNotFoundError(f"Requested DM-LoRA v6 adapter is missing: {v6}")
+        return "v6", v6
     if dm_lora_v3_profile_active():
         if not v3.is_file():
             raise FileNotFoundError(f"Requested DM-LoRA v3 adapter is missing: {v3}")

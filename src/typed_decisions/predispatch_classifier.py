@@ -969,6 +969,16 @@ DM_LORA_V5_TEMPERATURES: dict[str, float] = {
 }
 DM_LORA_V5_FAST_WORKER_GATE = ("enforce", DM_FAST_WORKER_DEFAULT_THRESHOLD)
 DM_LORA_V5_POST_SPECIALIST_THRESHOLD = 0.68
+# v6 is opt-in only (ORCHESTRATOR_DM_LORA_PROFILE=v6); v5 stays the default.
+DM_LORA_V6_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v6-r16-f16.gguf"
+DM_LORA_V6_TEMPERATURES: dict[str, float] = {
+    "fast_worker_gate": 2.0302,
+    "route_tier": 2.8723,
+    "thinking_tier": 5.7692,
+    "post_frontdoor": 3.4691,
+    "post_specialist": 4.8664,
+}
+DM_LORA_V6_FAST_WORKER_GATE = ("enforce", DM_FAST_WORKER_DEFAULT_THRESHOLD)
 _DM_LORA_EDGE_ENV_NAMES = {
     "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",
     "route_tier": "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",
@@ -981,7 +991,7 @@ _DM_LORA_EDGE_ENV_NAMES = {
 def active_dm_lora_profile() -> str | None:
     """Return the managed DM-LoRA profile selected by the launcher."""
     profile = os.environ.get("ORCHESTRATOR_DM_LORA_PROFILE", "").strip().lower()
-    return profile if profile in ("v3", "v4", "v5") else None
+    return profile if profile in ("v3", "v4", "v5", "v6") else None
 
 
 def dm_lora_v3_profile_active() -> bool:
@@ -999,7 +1009,14 @@ def dm_lora_v5_profile_active() -> bool:
     return active_dm_lora_profile() == "v5"
 
 
+def dm_lora_v6_profile_active() -> bool:
+    """True only when ORCHESTRATOR_DM_LORA_PROFILE=v6."""
+    return active_dm_lora_profile() == "v6"
+
+
 def active_dm_lora_temperatures() -> Mapping[str, float]:
+    if dm_lora_v6_profile_active():
+        return DM_LORA_V6_TEMPERATURES
     if dm_lora_v5_profile_active():
         return DM_LORA_V5_TEMPERATURES
     if dm_lora_v4_profile_active():
@@ -1036,6 +1053,11 @@ def dm_lora_v5_env() -> dict[str, str]:
     env = _dm_lora_profile_env("v5", DM_LORA_V5_TEMPERATURES, DM_LORA_V5_FAST_WORKER_GATE)
     env["ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD"] = f"{DM_LORA_V5_POST_SPECIALIST_THRESHOLD:.2f}"
     return env
+
+
+def dm_lora_v6_env() -> dict[str, str]:
+    """Env block pinning opt-in DM-LoRA v6 calibration."""
+    return _dm_lora_profile_env("v6", DM_LORA_V6_TEMPERATURES, DM_LORA_V6_FAST_WORKER_GATE)
 
 
 def _dm_lora_edge_temperature(name: str) -> float:
