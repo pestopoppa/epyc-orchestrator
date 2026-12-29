@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -789,6 +792,53 @@ def select_best_gpu_arm(
     )
 
 
+KV_TIME_SLOT_S = 0.5
+
+
+@dataclass(frozen=True)
+class KvGrowthProfile:
+    """Historical decode rate and modal request latency for a serving role."""
+
+    decode_tps: float
+    modal_latency_s: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.decode_tps) or self.decode_tps < 0:
+            raise ValueError("decode_tps must be finite and nonnegative")
+        if not math.isfinite(self.modal_latency_s) or self.modal_latency_s <= 0:
+            raise ValueError("modal_latency_s must be finite and positive")
+
+
+@dataclass(frozen=True)
+class _KvGrowth:
+    profile: KvGrowthProfile
+    prompt_tokens: int
+    start_s: float
+
+    def tokens_at(self, elapsed_s: float) -> int:
+        return self.prompt_tokens + math.ceil(self.profile.decode_tps * elapsed_s)
+
+
+def _peak_kv_bytes(slots: Sequence[ActiveGpuSlot], now: float, bytes_per_token: int) -> int:
+    static_bytes = sum(slot.kv_bytes for slot in slots if slot.growth is None)
+    projected = [
+        (slot.growth, now - slot.growth.start_s) for slot in slots if slot.growth is not None
+    ]
+    horizon = max((growth.profile.modal_latency_s - age for growth, age in projected), default=0.0)
+    peak = static_bytes
+    for index in range(math.ceil(horizon / KV_TIME_SLOT_S)):
+        start = index * KV_TIME_SLOT_S
+        end = start + KV_TIME_SLOT_S
+        # Charge each request's maximum growth within the slot, including partial slots.
+        occupied = sum(
+            growth.tokens_at(min(age + end, growth.profile.modal_latency_s))
+            for growth, age in projected
+            if age + start < growth.profile.modal_latency_s
+        )
+        peak = max(peak, static_bytes + occupied * bytes_per_token)
+    return peak
+
+
 @dataclass(frozen=True)
 class ActiveGpuSlot:
     """One active request reservation counted against GPU VRAM and HBM bandwidth."""
@@ -798,6 +848,7 @@ class ActiveGpuSlot:
     budget_tokens: int
     kv_bytes: int
     np_ceiling: int
+    growth: _KvGrowth | None = None
 
 
 @dataclass(frozen=True)
@@ -830,19 +881,30 @@ class AdmissionDecision:
 
 
 class GpuConcurrencyAdmissionController:
-    """Tracks active ``Sigma(budget_i * kv_bytes_per_token)`` against VRAM and BW ceilings."""
+    """Track GPU KV reservations against VRAM and bandwidth limits.
+
+    Opt-in time-slot admission uses the role profile and request prompt size when
+    both are available. Each profile ends at its modeled latency, while actual
+    slot ownership and concurrency accounting last until release.
+    """
 
     def __init__(
         self,
         catalog: Mapping[str, GpuServingSurface] | None = None,
         *,
         registry_path: Path | str | None = None,
+        timeslot_kv_enabled: bool = False,
+        role_kv_profiles: Mapping[str, KvGrowthProfile] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         base = (
             dict(catalog)
             if catalog is not None
             else load_gpu_serving_catalog_from_registry(registry_path)
         )
+        self._timeslot_kv_enabled = timeslot_kv_enabled
+        self._role_kv_profiles = dict(role_kv_profiles or {})
+        self._clock = clock
         self._catalog: dict[str, GpuServingSurface] = base
         self._lock = threading.RLock()
         self._slots: dict[str, dict[str, ActiveGpuSlot]] = {}
@@ -919,6 +981,7 @@ class GpuConcurrencyAdmissionController:
         acquire: bool = False,
         slot_id: str | None = None,
         enabled: bool | None = None,
+        prompt_tokens: int | None = None,
     ) -> AdmissionDecision:
         """Evaluate GPU admission for a request with ``reasoning_budget_tokens``."""
         budget = max(0, int(reasoning_budget_tokens))
@@ -982,7 +1045,28 @@ class GpuConcurrencyAdmissionController:
             active_kv_bytes = sum(s.kv_bytes for s in live_slots)
             active_kv_gib = round(active_kv_bytes / _GIB_BYTES, 6)
             req_kv_bytes = budget * surface.kv_bytes_per_token
+            candidate_growth = None
+            active_peak_bytes = active_kv_bytes
             projected_kv_bytes = active_kv_bytes + req_kv_bytes
+            if self._timeslot_kv_enabled:
+                now = self._clock()
+                profile = self._role_kv_profiles.get(surface.role)
+                if profile is not None and prompt_tokens is not None:
+                    if prompt_tokens < 0:
+                        raise ValueError("prompt_tokens must be nonnegative")
+                    candidate_growth = _KvGrowth(profile, prompt_tokens, now)
+                    req_kv_bytes = (
+                        candidate_growth.tokens_at(profile.modal_latency_s)
+                        * surface.kv_bytes_per_token
+                    )
+                candidate = ActiveGpuSlot(
+                    "", surface.model_id, budget, req_kv_bytes, np_ceiling, candidate_growth
+                )
+                projected_kv_bytes = _peak_kv_bytes(
+                    [*live_slots, candidate], now, surface.kv_bytes_per_token
+                )
+                if candidate_growth is None:
+                    active_peak_bytes = projected_kv_bytes - req_kv_bytes
             projected_kv_gib = round(projected_kv_bytes / _GIB_BYTES, 6)
 
             effective_np_ceiling = min([np_ceiling, *(s.np_ceiling for s in live_slots)])
@@ -1046,22 +1130,27 @@ class GpuConcurrencyAdmissionController:
                 )
 
             # 3. Dual capacity check: BOTH VRAM cap AND bandwidth-collapse ceiling.
-            vram_exceeded = projected_kv_gib > surface.vram_cap_gib
-            bw_exceeded = projected_kv_gib > surface.bw_collapse_budget_gib
+            comparison_gib = (
+                projected_kv_bytes / _GIB_BYTES if self._timeslot_kv_enabled else projected_kv_gib
+            )
+            vram_exceeded = comparison_gib > surface.vram_cap_gib
+            bw_exceeded = comparison_gib > surface.bw_collapse_budget_gib
             if vram_exceeded or bw_exceeded:
                 constraint = "vram_cap" if vram_exceeded else "bw_collapse"
                 effective_cap_gib = min(surface.vram_cap_gib, surface.bw_collapse_budget_gib)
-                remaining_bytes = max(0, int(effective_cap_gib * _GIB_BYTES) - active_kv_bytes)
+                remaining_bytes = max(0, int(effective_cap_gib * _GIB_BYTES) - active_peak_bytes)
                 shed_tokens = remaining_bytes // surface.kv_bytes_per_token
                 min_floor = max(1, int(min_budget_tokens))
                 if (
                     allow_budget_shed
+                    # A smaller reasoning grant cannot change the measured growth profile.
+                    and candidate_growth is None
                     and shed_tokens >= min_floor
                     and shed_tokens < budget
                     and projected_slots <= surface.np_ceiling(shed_tokens)
                 ):
                     shed_kv_bytes = shed_tokens * surface.kv_bytes_per_token
-                    shed_proj_gib = round((active_kv_bytes + shed_kv_bytes) / _GIB_BYTES, 6)
+                    shed_proj_gib = round((active_peak_bytes + shed_kv_bytes) / _GIB_BYTES, 6)
                     reserved_id: str | None = None
                     if acquire:
                         reserved_id = slot_id or f"gpu-{uuid.uuid4().hex[:12]}"
@@ -1136,6 +1225,7 @@ class GpuConcurrencyAdmissionController:
                     budget_tokens=budget,
                     kv_bytes=req_kv_bytes,
                     np_ceiling=np_ceiling,
+                    growth=candidate_growth,
                 )
             return AdmissionDecision(
                 action=ACTION_ADMIT,
@@ -1169,6 +1259,7 @@ class GpuConcurrencyAdmissionController:
         min_budget_tokens: int = 1024,
         prefer_cpu_fallback: bool = True,
         enabled: bool | None = None,
+        prompt_tokens: int | None = None,
     ) -> AdmissionDecision:
         """Evaluate and, if admitted, reserve an active slot until ``release_slot``."""
         return self.evaluate_admission(
@@ -1181,6 +1272,7 @@ class GpuConcurrencyAdmissionController:
             acquire=True,
             slot_id=slot_id,
             enabled=enabled,
+            prompt_tokens=prompt_tokens,
         )
 
 
@@ -1216,6 +1308,7 @@ def evaluate_gpu_concurrency_admission(
     slot_id: str | None = None,
     controller: GpuConcurrencyAdmissionController | None = None,
     enabled: bool | None = None,
+    prompt_tokens: int | None = None,
 ) -> AdmissionDecision:
     """Thin routing/admission hook; unconditional ADMIT pass-through when flag is off."""
     budget = 8192 if reasoning_budget_tokens is None else max(0, int(reasoning_budget_tokens))
@@ -1230,6 +1323,7 @@ def evaluate_gpu_concurrency_admission(
         acquire=acquire,
         slot_id=slot_id,
         enabled=enabled,
+        prompt_tokens=prompt_tokens,
     )
 
 
@@ -1239,6 +1333,7 @@ __all__ = [
     "ACTION_ROUTE_CPU",
     "ACTION_SHED_BUDGET",
     "ActiveGpuSlot",
+    "KvGrowthProfile",
     "AdmissionDecision",
     "DEFAULT_MODEL_REGISTRY_PATH",
     "GpuArmCandidateEval",

@@ -13,6 +13,8 @@ Policies compared (all host-side, no inference):
   * ``tandem``    - WSPT (uncached tokens / weight) ordering with aging cap and
     undiscounted full-context accounting of paused (tool-waiting) programs.
   * ``none``      - admit everything (collapse reference).
+  * ``srpt`` / ``wasserstein_mds`` - historical role remaining-latency priority
+    with Tandem's full-context accounting and aging cap.
 """
 
 from __future__ import annotations
@@ -21,18 +23,63 @@ import heapq
 import math
 import os
 import random
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from src.inference.barter_slot_valuation import ToolWaitHistogram
 
 ENV_FLAG = "ORCHESTRATOR_SESSION_ADMISSION_GATE"
-POLICIES = ("none", "rampmeter", "salt", "tandem")
+KAIROS_POLICIES = ("srpt", "wasserstein_mds")
+POLICIES = ("none", "rampmeter", "salt", "tandem", *KAIROS_POLICIES)
 ADMIT, QUEUED, REJECT = "admit", "queued", "reject"
 
 
 def gate_enabled() -> bool:
     return os.environ.get(ENV_FLAG, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _wasserstein(left: list[float], right: list[float]) -> float:
+    """Integrate the difference between two empirical quantile functions."""
+    i = j = lower = 0
+    n, m = len(left), len(right)
+    distance = 0.0
+    while i < n and j < m:
+        left_end, right_end = (i + 1) * m, (j + 1) * n
+        upper = min(left_end, right_end)
+        distance += (upper - lower) / (n * m) * abs(left[i] - right[j])
+        i += left_end == upper
+        j += right_end == upper
+        lower = upper
+    return distance
+
+
+def _remaining_scores(
+    policy: str, role_durations_s: Mapping[str, Sequence[float]]
+) -> dict[str, float]:
+    roles = sorted(role_durations_s)
+    samples = [sorted(role_durations_s[role]) for role in roles]
+    if any(not row or any(not math.isfinite(x) or x < 0 for x in row) for row in samples):
+        raise ValueError("each role needs finite, nonnegative duration samples")
+    if policy == "srpt":
+        return {role: sum(row) / len(row) for role, row in zip(roles, samples)}
+    if not roles:
+        return {}
+
+    import numpy as np
+
+    distributions = [[0.0], *samples]
+    distances = np.zeros((len(distributions), len(distributions)))
+    for i, left in enumerate(distributions):
+        for j in range(i):
+            distances[i, j] = distances[j, i] = _wasserstein(left, distributions[j])
+    squared = distances**2
+    means = squared.mean(axis=0)
+    gram = -0.5 * (squared - means[:, None] - means[None, :] + means.mean())
+    values, vectors = np.linalg.eigh(gram)
+    coordinates = vectors[:, -1] * math.sqrt(max(float(values[-1]), 0.0))
+    return dict(zip(roles, map(float, abs(coordinates[1:] - coordinates[0]))))
 
 
 @dataclass(slots=True)
@@ -63,10 +110,15 @@ class Waiting:
     uncached: int
     arrival_s: float
     weight: float = 1.0
+    application_start_s: float | None = None
 
 
 class SessionAdmissionGate:
-    """Policy-pluggable session gate. All state is explicit; clock is passed in."""
+    """Policy-pluggable session gate. All state is explicit; clock is passed in.
+
+    Kairos policies use historical remaining workflow durations by role.
+    A role without history queues behind scored roles until the aging cap.
+    """
 
     def __init__(
         self,
@@ -83,11 +135,15 @@ class SessionAdmissionGate:
         aging_cap_s: float = 60.0,
         role_weights: dict[str, float] | None = None,
         histogram: ToolWaitHistogram | None = None,
+        role_durations_s: Mapping[str, Sequence[float]] | None = None,
     ) -> None:
         if policy not in POLICIES:
             raise ValueError(f"unknown policy {policy!r}")
         self.pool = int(pool_tokens)
         self.policy = policy
+        self._priority_scores = (
+            _remaining_scores(policy, role_durations_s or {}) if policy in KAIROS_POLICIES else {}
+        )
         self.expected_turns = expected_turns
         self.growth = growth_per_turn
         self.headroom = headroom
@@ -173,16 +229,16 @@ class SessionAdmissionGate:
         if self.policy == "rampmeter":
             need = w.first_prompt + self._remaining_growth(-1)
             return self.rampmeter_demand(now) + need <= cap
-        if self.policy == "tandem":
+        if self.policy == "tandem" or self.policy in KAIROS_POLICIES:
             return self.tandem_demand() + w.first_prompt <= cap
         return len(self.live) < self.salt_window(w.first_prompt)
 
     def submit(
         self, sid: str, now: float, first_prompt: int, *, role: str = "interactive",
-        cached_prefix: int = 0, retry: bool = False,
+        cached_prefix: int = 0, retry: bool = False, application_start_s: float | None = None,
     ) -> Decision:
         w = Waiting(sid, role, first_prompt, max(first_prompt - cached_prefix, 0), now,
-                    self.role_weights.get(role, 1.0))
+                    self.role_weights.get(role, 1.0), application_start_s)
         if self.policy == "salt":
             if self._fits(w, now):
                 self._admit(w)
@@ -197,12 +253,19 @@ class SessionAdmissionGate:
         return Decision(QUEUED)
 
     def _order(self, now: float) -> list[Waiting]:
-        if self.policy != "tandem":
+        if self.policy != "tandem" and self.policy not in KAIROS_POLICIES:
             return sorted(self.waiting, key=lambda w: w.arrival_s)  # FCFS
         aged = [w for w in self.waiting if now - w.arrival_s >= self.aging_cap_s]
         rest = [w for w in self.waiting if now - w.arrival_s < self.aging_cap_s]
         aged.sort(key=lambda w: w.arrival_s)
-        rest.sort(key=lambda w: (w.uncached / w.weight, w.arrival_s))
+        if self.policy in KAIROS_POLICIES:
+            rest.sort(key=lambda w: (
+                self._priority_scores.get(w.role, math.inf),
+                w.application_start_s if w.application_start_s is not None else w.arrival_s,
+                w.arrival_s,
+            ))
+        else:
+            rest.sort(key=lambda w: (w.uncached / w.weight, w.arrival_s))
         return aged + rest
 
     def release_waiting(self, now: float) -> list[str]:
@@ -254,6 +317,7 @@ class TraceSession:
     turns: list[Turn]
     role: str = "interactive"
     cached_prefix: int = 0
+    application_start_s: float | None = None
 
     @property
     def duration_s(self) -> float:
@@ -293,7 +357,7 @@ def synthetic_burst_trace(
 
 def load_trace_jsonl(path: str) -> list[TraceSession]:
     """Load recorded sessions: one JSON object per line
-    ``{session_id, arrival_s, role?, cached_prefix?, turns:[{prompt_tokens, service_s, tool?, tool_wait_s?}]}``."""
+    ``{session_id, arrival_s, role?, cached_prefix?, application_start_s?, turns:[{prompt_tokens, service_s, tool?, tool_wait_s?}]}``."""
     import json
 
     out = []
@@ -306,7 +370,9 @@ def load_trace_jsonl(path: str) -> list[TraceSession]:
                 str(d["session_id"]), float(d["arrival_s"]),
                 [Turn(int(t["prompt_tokens"]), float(t["service_s"]), t.get("tool"),
                       float(t.get("tool_wait_s", 0.0))) for t in d["turns"]],
-                d.get("role", "interactive"), int(d.get("cached_prefix", 0))))
+                d.get("role", "interactive"), int(d.get("cached_prefix", 0)),
+                float(d["application_start_s"]) if d.get("application_start_s") is not None else None,
+            ))
     out.sort(key=lambda s: (s.arrival_s, s.sid))
     return out
 
@@ -331,6 +397,10 @@ def replay(
     admit_at: dict[str, float] = {}
     rejected: set[str] = set()
     done: set[str] = set()
+    workflow_latencies: list[float] = []
+    # LRU context residency model. Reloads incur no modeled latency.
+    resident: dict[str, int] = {}
+    resident_tokens = evictions = 0
     retries: dict[str, int] = {}
     over_s = peak = 0.0
     last_t = trace[0].arrival_s if trace else 0.0
@@ -353,10 +423,12 @@ def replay(
         s = by_id[sid]
         if kind in ("arrive", "retry"):
             d = gate.submit(sid, t, s.turns[0].prompt_tokens, role=s.role,
-                            cached_prefix=s.cached_prefix, retry=kind == "retry")
-            if d.verdict == ADMIT:
-                start(sid, t)
-            elif d.verdict == REJECT:
+                            cached_prefix=s.cached_prefix, retry=kind == "retry",
+                            application_start_s=s.application_start_s)
+            for admitted_sid in gate.live:
+                if admitted_sid not in admit_at:
+                    start(admitted_sid, t)
+            if d.verdict == REJECT:
                 retries[sid] = retries.get(sid, 0) + 1
                 if retries[sid] > max_retries:
                     rejected.add(sid)
@@ -365,6 +437,12 @@ def replay(
         elif kind == "turn":
             turn = s.turns[k]
             gate.on_turn_start(sid, turn.prompt_tokens, t)
+            resident_tokens -= resident.pop(sid, 0)
+            resident[sid] = turn.prompt_tokens
+            resident_tokens += turn.prompt_tokens
+            while resident_tokens > pool_tokens:
+                resident_tokens -= resident.pop(next(iter(resident)))
+                evictions += 1
             t_end = t + turn.service_s
             if turn.tool and k + 1 < len(s.turns):
                 push(t_end, "tool", sid, k)
@@ -379,6 +457,9 @@ def replay(
         elif kind == "end":
             gate.on_end(sid, t)
             done.add(sid)
+            resident_tokens -= resident.pop(sid, 0)
+            app_start = s.application_start_s if s.application_start_s is not None else s.arrival_s
+            workflow_latencies.append(t - app_start)
         if kind in ("end", "arrive", "retry", "tool", "turn"):
             for r in gate.release_waiting(t):
                 start(r, t)
@@ -386,7 +467,7 @@ def replay(
     span = max(last_t - (trace[0].arrival_s if trace else 0.0), 1e-9)
     delays = sorted(admit_at[x] - by_id[x].arrival_s for x in admit_at)
     bounds_ok = True
-    cap = gate.aging_cap_s if policy == "tandem" else 0.0
+    cap = gate.aging_cap_s if policy in ("tandem", *KAIROS_POLICIES) else 0.0
     for x, a in admit_at.items():
         si = by_id[x]
         b = cap + sum(o.duration_s for o in trace
@@ -398,7 +479,17 @@ def replay(
     def pct(p: float) -> float:
         return delays[min(int(p * len(delays)), len(delays) - 1)] if delays else 0.0
 
+    workflow_latencies.sort()
+
+    def workflow_pct(p: float) -> float | None:
+        if not workflow_latencies:
+            return None
+        return workflow_latencies[math.ceil(p * len(workflow_latencies)) - 1]
+
     return {
+        "workflow_latency_p50_s": workflow_pct(0.50),
+        "workflow_latency_p95_s": workflow_pct(0.95),
+        "kv_evictions": evictions,
         "policy": policy, "sessions": len(trace), "admitted": len(admit_at),
         "completed": len(done), "rejected": len(rejected),
         "rejected_share": len(rejected) / max(len(trace), 1),
@@ -416,3 +507,61 @@ def hash_idx(sid: str) -> int:
 
 def compare_policies(trace: list[TraceSession], pool_tokens: int, **kw: Any) -> dict[str, dict[str, Any]]:
     return {p: replay(trace, p, pool_tokens, **kw) for p in POLICIES}
+
+
+def kairos_verdict(candidate: Mapping[str, Any], baseline: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply the predeclared threshold; partial runs are ineligible."""
+    baseline_p95 = baseline["workflow_latency_p95_s"]
+    candidate_p95 = candidate["workflow_latency_p95_s"]
+    reduction = None
+    if baseline_p95 is not None and baseline_p95 > 0 and candidate_p95 is not None:
+        reduction = 1 - candidate_p95 / baseline_p95
+    eviction_delta = candidate["kv_evictions"] - baseline["kv_evictions"]
+    comparable = (
+        candidate["livelock_free"]
+        and baseline["livelock_free"]
+        and candidate["completed"] == baseline["completed"] == baseline["sessions"]
+        and candidate["sessions"] == baseline["sessions"]
+    )
+    adopt = (
+        comparable
+        and reduction is not None
+        and candidate_p95 <= baseline_p95 * 0.90
+        and eviction_delta <= 0
+    )
+    return {
+        "verdict": "adopt" if adopt else "stop",
+        "p95_reduction": reduction,
+        "kv_eviction_delta": eviction_delta,
+        "comparable": comparable,
+    }
+
+
+def replay_kairos_burst(
+    trace: list[TraceSession],
+    historical_trace: list[TraceSession],
+    pool_tokens: int,
+    **gate_kw: Any,
+) -> dict[str, Any]:
+    """Compare six policies on a frozen WAL export loaded with load_trace_jsonl.
+
+    Historical sessions provide role-duration samples separately from the burst.
+    The receipt compares each Kairos arm against each incumbent.
+    """
+    durations: dict[str, list[float]] = defaultdict(list)
+    for session in historical_trace:
+        durations[session.role].append(session.duration_s)
+    if not durations:
+        raise ValueError("historical WAL duration samples are required")
+    results = compare_policies(trace, pool_tokens, role_durations_s=durations, **gate_kw)
+    return {
+        "policies": results,
+        "verdicts": {
+            policy: {
+                baseline: kairos_verdict(results[policy], results[baseline])
+                for baseline in POLICIES
+                if baseline not in KAIROS_POLICIES
+            }
+            for policy in KAIROS_POLICIES
+        },
+    }
