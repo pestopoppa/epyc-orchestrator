@@ -114,6 +114,7 @@ allowed_unwired_modules:
   src/services/qwen_image_server.py: cli_entrypoint
   src/session/msgboard_sqlite.py: offline_tool
   src/skill_hub_interop.py: offline_tool
+  src/telemetry/wal_sink.py: offline_tool
   src/test_time/deepconf.py: offline_tool
   src/tool_output_compressor_mcp.py: cli_entrypoint
   src/tools/decker_cirrus_rrf.py: offline_tool
