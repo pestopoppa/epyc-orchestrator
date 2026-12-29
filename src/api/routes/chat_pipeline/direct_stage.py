@@ -339,7 +339,6 @@ def _restore_stripped_answer_stop(answer: str) -> str:
 _DIRECT_DET_ROLES = frozenset(
     {
         "frontdoor",
-        "architect_general",
         "worker_general",
         "worker_math",
         "worker_explore",

@@ -29,7 +29,7 @@ def _tc(name, args):
 
 
 def _flag(on):
-    return patch("src.features.features", return_value=SimpleNamespace(direct_deterministic_tools=on))
+    return patch("src.features.features", return_value=SimpleNamespace(architect_deterministic_tools=on))
 
 
 def test_flag_off_no_hint_no_helper():
@@ -134,3 +134,16 @@ def test_prompt_template_untouched():
         capture_output=True, text=True,
     ).stdout
     assert out.strip() == ""
+
+
+def test_direct_flag_alone_leaves_architect_on_legacy_path():
+    ns = SimpleNamespace(direct_deterministic_tools=True, architect_deterministic_tools=False)
+    with patch("src.features.features", return_value=ns), \
+            patch.object(cd, "_try_architect_deterministic_tools") as h, \
+            patch.object(cd, "register_deterministic_tools", create=True) as reg, \
+            patch.object(cd, "REPLEnvironment", side_effect=RuntimeError("legacy")) as r:
+        with pytest.raises(RuntimeError, match="legacy"):
+            cd._run_architect_decision("P", "solve x**2-4=0 for x", _prims([]), "architect_general", None)
+        h.assert_not_called()
+        reg.assert_not_called()
+        assert r.called

@@ -398,7 +398,7 @@ def _run_architect_decision(
     try:
         from src.features import features as _features
 
-        if _features().direct_deterministic_tools and not synthesis:
+        if _features().architect_deterministic_tools and not synthesis:
             from src.tools.worker_fast_tools import (
                 build_deterministic_tool_prompt_hint,
                 register_deterministic_tools,
