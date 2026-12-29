@@ -89,6 +89,8 @@ allowed_unwired_modules:
   src/routing/embedding_text_normalizer.py: offline_tool
   src/routing/lrc1_routing_policy.py: cli_entrypoint
   src/routing/np_budget_surface.py: p2_inventory_pending
+  src/routing/sla_ucb_replay.py: offline_tool
+  src/routing/vectraflow_contract.py: offline_tool
   src/routing/vram_bandwidth_admission.py: offline_tool
   src/runtime/bwrap_isolation.py: offline_tool
   src/runtime/cgroup_pids_guard.py: offline_tool
@@ -105,16 +107,19 @@ allowed_unwired_modules:
   src/runtime/trailing_work_witness.py: cli_entrypoint
   src/scout_search.py: offline_tool
   src/security/datafilter_prep.py: offline_tool
+  src/security/defense_replay_eval.py: offline_tool
   src/security/fixedpoint_int8_guard.py: offline_tool
   src/services/lightonocr_llama_server.py: cli_entrypoint
   src/services/lightonocr_server.py: cli_entrypoint
   src/services/qwen_image_server.py: cli_entrypoint
+  src/session/msgboard_sqlite.py: offline_tool
   src/skill_hub_interop.py: offline_tool
   src/test_time/deepconf.py: offline_tool
   src/tool_output_compressor_mcp.py: cli_entrypoint
   src/tools/decker_cirrus_rrf.py: offline_tool
   src/tools/diversity/verbalized_sampling.py: offline_tool
   src/tools/flashcua_ril.py: offline_tool
+  src/tools/symbolic_math.py: offline_tool
   src/tools/vision/analyze.py: offline_tool
   src/trace/replay/graph_harness.py: offline_tool
   src/typed_decisions/bench.py: offline_tool
@@ -131,7 +136,6 @@ allowed_unwired_modules:
   src/typed_decisions/paired_distributional_readout.py: cli_entrypoint
   src/typed_decisions/routing_counterfactual.py: cli_entrypoint
   src/user_modeling/write_audit.py: cli_entrypoint
-
 # Exact legacy template paths only. GGUF and other model artifacts cannot be exempted.
 allowed_tmp_paths:
   /mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja: Legacy DS41F v14 cutover template pinned by DS41F_TEMPLATE_SHA256.
