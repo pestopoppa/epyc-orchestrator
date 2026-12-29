@@ -22,7 +22,7 @@ def _enabled(base_url: str) -> bool:
         is_specialist_url(base_url)
         and "8083"
         in map(str.strip, os.getenv("ORCHESTRATOR_GATESIGHT_ALLOWED_PORTS", "8083").split(","))
-        and os.getenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1") == "1"
+        and os.getenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "0") == "1"
     )
 
 

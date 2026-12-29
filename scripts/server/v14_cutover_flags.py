@@ -39,6 +39,7 @@ SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
 SPECIALIST_27B_GATESIGHT_MODEL = (
     "/mnt/raid0/llm/models/adapters/gatesight_qwen38_27b/gatesight_qwen38_27b.bin"
 )
+ENABLE_GATESIGHT_8083_ENV = "ORCHESTRATOR_V14_ENABLE_GATESIGHT_8083"
 GATESIGHT_8083_MODEL_ENV = "ORCHESTRATOR_V14_GATESIGHT_8083_MODEL"
 DRAFT_MODEL_FLAGS = ("-md", "--model-draft", "--spec-draft-model")
 _TENSOR_OVERRIDE_FLAGS = ("-ot", "--override-tensor")
@@ -406,8 +407,11 @@ def apply_v14_env(
         for key in OPT_IN_HELD_OFF_ENVS:
             out.pop(key, None)
         out.update(PORT_KERNEL_ENV[port])
+        # S1 2026-12-29: GateSight cb_eval disables HIP Graphs and drops DFlash2 decode
+        # speed by 74.4% (105.79 -> 27.09 t/s). Keep opt-in until the v14.2.1 prefill-only fix.
         if (
             port == 8083
+            and env.get(ENABLE_GATESIGHT_8083_ENV, os.environ.get(ENABLE_GATESIGHT_8083_ENV)) == "1"
             and out.get("LLAMA_MMAP_EVICT_LAST_USE") != "1"
             and "LLAMA_DUMP_POST_ROPE_KQ_DIR" not in out
         ):

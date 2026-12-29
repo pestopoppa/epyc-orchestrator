@@ -14,7 +14,9 @@ def clean_gatesight_env(monkeypatch):
         monkeypatch.delenv(f"ORCHESTRATOR_GATESIGHT_{suffix}", raising=False)
 
 
-def test_compacts_at_threshold():
+def test_compacts_at_threshold(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
+
     def handle(request):
         assert request.method == "POST"
         assert str(request.url) == f"{BASE_URL}/slots/2?action=compact"
@@ -26,30 +28,37 @@ def test_compacts_at_threshold():
 
 
 @pytest.mark.parametrize(
-    ("port", "tokens", "settings"),
+    ("port", "tokens", "settings", "reason"),
     [
-        (8083, 32767, {}),
-        (8070, 32768, {"ALLOWED_PORTS": "8070,8083"}),
-        (8074, 32768, {"ALLOWED_PORTS": "8074"}),
-        (8083, 32768, {"ALLOWED_PORTS": "8070"}),
-        (8083, 32768, {"KV_COMPACT": "0"}),
-        (8083, 32768, {"COMPACT_MIN_TOKENS": "40000"}),
+        (8083, 32768, {}, "disabled_or_disallowed"),
+        (8070, 32768, {}, "disabled_or_disallowed"),
+        (8083, 32767, {"KV_COMPACT": "1"}, "below_threshold"),
+        (8070, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8070,8083"}, "disabled_or_disallowed"),
+        (8074, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8074"}, "disabled_or_disallowed"),
+        (8083, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8070"}, "disabled_or_disallowed"),
+        (8083, 32768, {"KV_COMPACT": "0"}, "disabled_or_disallowed"),
+        (8083, 32768, {"KV_COMPACT": "1", "COMPACT_MIN_TOKENS": "40000"}, "below_threshold"),
     ],
 )
-def test_skips_compaction(port, tokens, settings, monkeypatch):
+def test_skips_compaction(port, tokens, settings, reason, monkeypatch):
     for key, value in settings.items():
         monkeypatch.setenv(f"ORCHESTRATOR_GATESIGHT_{key}", value)
 
     def unexpected(request):
         pytest.fail(f"unexpected HTTP request: {request.url}")
 
-    with httpx.Client(transport=httpx.MockTransport(unexpected)) as client:
-        result = maybe_compact_slot(f"http://localhost:{port}", 0, tokens, client=client)
-    assert result["status"] == "skipped"
+    url = f"http://localhost:{port}"
+    with httpx.Client(base_url=url, transport=httpx.MockTransport(unexpected)) as client:
+        result = maybe_compact_slot(url, 0, tokens, client=client)
+        if reason == "disabled_or_disallowed":
+            compact_before_request(url, 0, client)
+    assert result == {"status": "skipped", "reason": reason}
 
 
 @pytest.mark.parametrize("status_code", [400, 500, None])
-def test_fails_open(status_code):
+def test_fails_open(status_code, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
+
     def handle(request):
         if status_code is None:
             raise httpx.ReadTimeout("test timeout", request=request)
@@ -63,6 +72,7 @@ def test_fails_open(status_code):
 
 @pytest.mark.parametrize("busy", [False, True])
 def test_pre_request_uses_idle_slot_and_context_threshold(busy, monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
     monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_COMPACT_KEEP_RATIO", "0.6")
     methods = []
 
@@ -94,6 +104,7 @@ def test_backend_preflight_only_on_specialist(port, monkeypatch):
         RoleConfig,
     )
 
+    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
     role = RoleConfig(
         name="test_role",
         tier="C",

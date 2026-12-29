@@ -130,6 +130,7 @@ def test_8074_replaces():
     ],
 )
 def test_enabled_env_copy(port, overrides, monkeypatch, tmp_path):
+    monkeypatch.delenv(m.ENABLE_GATESIGHT_8083_ENV, raising=False)
     monkeypatch.delenv(m.GATESIGHT_8083_MODEL_ENV, raising=False)
     monkeypatch.setattr(m, "SPECIALIST_27B_GATESIGHT_MODEL", str(tmp_path / "missing.bin"))
     base = {"LLAMA_DSV41_CED_TAIL": "512", "OTHER": "value"}
@@ -597,13 +598,20 @@ def test_permanent_paths_only():
 
 
 @pytest.mark.parametrize("port", [8083, 8070, 8074])
-def test_gatesight_model_env(port, monkeypatch, tmp_path):
+@pytest.mark.parametrize("opt_in", [None, "0", "1"])
+def test_gatesight_model_env(port, opt_in, monkeypatch, tmp_path):
     model = tmp_path / "gatesight.bin"
     model.touch()
+    monkeypatch.delenv(m.ENABLE_GATESIGHT_8083_ENV, raising=False)
     monkeypatch.delenv(m.GATESIGHT_8083_MODEL_ENV, raising=False)
     monkeypatch.setattr(m, "SPECIALIST_27B_GATESIGHT_MODEL", str(model))
+    if opt_in is not None:
+        monkeypatch.setenv(m.ENABLE_GATESIGHT_8083_ENV, opt_in)
     env = m.apply_v14_env({"LLAMA_GATESIGHT_MODEL": "inherited"}, port, enabled=True)
-    assert env.get("LLAMA_GATESIGHT_MODEL") == (str(model) if port == 8083 else None)
+    if port == 8083 and opt_in == "1":
+        assert env["LLAMA_GATESIGHT_MODEL"] == str(model)
+    else:
+        assert "LLAMA_GATESIGHT_MODEL" not in env
 
 
 @pytest.mark.parametrize(
@@ -613,5 +621,5 @@ def test_gatesight_model_env(port, monkeypatch, tmp_path):
 def test_gatesight_override_and_conflicts(conflict, monkeypatch, tmp_path):
     override = str(tmp_path / "unprobed.bin")
     monkeypatch.setenv(m.GATESIGHT_8083_MODEL_ENV, override)
-    env = m.apply_v14_env(conflict, 8083, enabled=True)
+    env = m.apply_v14_env({**conflict, m.ENABLE_GATESIGHT_8083_ENV: "1"}, 8083, enabled=True)
     assert env.get("LLAMA_GATESIGHT_MODEL") == (None if conflict else override)
