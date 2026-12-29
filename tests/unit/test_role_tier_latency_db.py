@@ -104,3 +104,16 @@ def test_lower_held_out_p95_mae(anchors):
     )
     assert errors["db_mae_ms"] == pytest.approx(45)
     assert errors["db_mae_ms"] < errors["linear_mae_ms"]
+
+
+def test_committed_v1423_role_tier_latency_db_loads_and_interpolates():
+    from pathlib import Path
+
+    db_path = Path(__file__).resolve().parents[2] / "orchestration" / "v1423_role_tier_latency_db.json"
+    db = RoleTierLatencyDB.from_json_file(db_path)
+    assert db.interpolate("worker_fast", "gpu1", 3) is not None
+    assert db.interpolate("worker_fast", "gpu0", 3) is not None
+    assert db.interpolate("frontdoor", "gpu0", 6) is not None
+    assert db.interpolate("coder_escalation", "gpu1", 3) is not None
+    assert db.interpolate("architect_general", "cpu", 3) is not None
+    assert db.interpolate("architect_general", "cpu", 8) is None
