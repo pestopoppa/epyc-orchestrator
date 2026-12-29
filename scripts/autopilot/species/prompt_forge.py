@@ -958,6 +958,21 @@ class PromptForge:
             mutation.safety_valid = False
             mutation.safety_reason = gate_reason
 
+    @staticmethod
+    def halve_candidates(candidates, evaluate, *, eta: int = 2, patience: int | None = None,
+                         enabled: bool | None = None):
+        """Opt-in in-chunk successive halving; flag off -> evaluate all at budget 1, pick best."""
+        try:
+            from .search_efficiency import enabled as _en, successive_halving
+        except ImportError:
+            from scripts.autopilot.species.search_efficiency import enabled as _en, successive_halving
+        if not _en(enabled):
+            scored = [(float(evaluate(c, 1)), -i, c) for i, c in enumerate(candidates)]
+            best = max(scored, key=lambda t: (t[0], t[1])) if scored else None
+            return {"winner": best[2] if best else None, "best_score": best[0] if best else None,
+                    "evals": len(scored), "rungs": [], "early_stopped": False}
+        return successive_halving(candidates, evaluate, eta=eta, patience=patience)
+
     def _propose_via_gepa(
         self,
         target_file: str,

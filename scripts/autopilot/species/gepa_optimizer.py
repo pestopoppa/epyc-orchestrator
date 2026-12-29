@@ -512,10 +512,41 @@ class BestOfNEngine(OmniEngine):
         *,
         ceiling: float = 1.0,
         floor: float = 0.0,
+        halving_eta: int | None = None,
+        patience: int | None = None,
     ) -> None:
         self.sampler, self.n, self.ceiling, self.floor = sampler, n, ceiling, floor
+        self.halving_eta, self.patience = halving_eta, patience  # default-off
+
+    def _run_halving(self, task, evaluate, slots):
+        from .search_efficiency import successive_halving
+        cands = [task.seed if i == 0 else self.sampler(task, i) for i in range(self.n)]
+        log_: list[dict] = []
+        exhausted = False
+
+        def ev(cand, budget):
+            nonlocal exhausted
+            if exhausted:
+                return float("-inf")
+            try:
+                with slots.reserve(1) as commit:
+                    sc = float(evaluate(cand))
+                    commit(1)
+            except RuntimeError:
+                exhausted = True
+                return float("-inf")
+            log_.append({"i": len(log_), "candidate": cand, "score": sc, "budget": budget})
+            return sc
+
+        res = successive_halving(cands, ev, eta=self.halving_eta, patience=self.patience)
+        bs = res["best_score"] if res["best_score"] is not None else float("-inf")
+        return OmniResult(res["winner"] if res["winner"] is not None else task.seed, bs, log_,
+                          {"engine": self.name, "halving_eta": self.halving_eta}, len(log_),
+                          _saturation(bs, self.ceiling, self.floor, exhausted))
 
     def run(self, task, evaluate, slots):
+        if self.halving_eta:
+            return self._run_halving(task, evaluate, slots)
         best, best_score, log_, exhausted = task.seed, None, [], False
         for i in range(self.n):
             cand = task.seed if i == 0 else self.sampler(task, i)

@@ -386,6 +386,25 @@ class NumericSwarm:
             log.error("Optuna not installed. Run: pip install optuna")
             raise
 
+    # ── Default-off search-efficiency hooks (AP-BOUTE-COGNIFY-SEARCH-EFFICIENCY-1) ──
+    @staticmethod
+    def reparameterize_thresholds(fractions, role_scores):
+        from . import search_efficiency as se
+        return se.reparameterize_thresholds(fractions, role_scores)
+
+    @staticmethod
+    def transform_outcome(quality: float, latency: float):
+        from . import search_efficiency as se
+        return se.transform_outcome(quality, latency)
+
+    def adaseek_prescreen(self, surface, evaluate, incumbent, *, enabled=None, **kw):
+        """Prune low-sensitivity params; flag off -> all params kept, no evals."""
+        from . import search_efficiency as se
+        specs = SURFACES[surface]
+        if not se.enabled(enabled):
+            return {"ranked": [], "kept": [s.name for s in specs], "pruned": []}
+        return se.adaseek_prescreen(specs, evaluate, incumbent, **kw)
+
     def _get_study(self, surface: str) -> Any:
         """Get or create an Optuna study for a surface."""
         if surface in self._studies:
