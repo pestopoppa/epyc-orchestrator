@@ -3174,8 +3174,14 @@ def start_orchestrator(
     if (pin := _dm_lora_adapter(AUX_SERVICES["routing_decider_priority"])) is not None:
         env["ORCHESTRATOR_DM_LORA_PROFILE"] = pin[0]
         env.setdefault("ORCHESTRATOR_DM_LORA_ENABLED", "1")
-    for _name in ("ORCHESTRATOR_DM_BACKEND", "ORCHESTRATOR_MOBIUS_A2_ADAPTED"):
-        if os.environ.get(_name):
+    for _name in (
+        "ORCHESTRATOR_DM_BACKEND",
+        "ORCHESTRATOR_MOBIUS_A2_ADAPTED",
+        "ORCHESTRATOR_MOBIUS_CALIBRATION_PATH",
+        "ORCHESTRATOR_MOBIUS_ABSTENTION_MAX_P",
+        "ORCHESTRATOR_MOBIUS_ABSTENTION_MAX_P_JSON",
+    ):
+        if _name in os.environ:
             env[_name] = os.environ[_name]
     # STACKCHG-OCR-LIGHTON-20261117 (operator-approved intent 2026-11-17): route
     # needs_ocr PDFs to the LightOnOCR-2-1B-bbox llama-server aux service and
@@ -3437,9 +3443,14 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
                 "--ctx-size",
                 "--ctx-checkpoints",
                 "--checkpoint-min-step",
+                "-b",
+                "--batch-size",
+                "-ub",
+                "--ubatch-size",
             ),
         )
-        argv.extend(["-m", model, "--lora", lora, "--alias", "mobius-1-flash", "-c", "8192"])
+        argv.extend(["-m", model, "--lora", lora, "--alias", "mobius-1-flash"])
+        argv.extend(["-c", "8192", "-b", "2048", "-ub", "2048"])
     elif (pin := _dm_lora_adapter(service)) is not None:
         from scripts.server.v14_cutover_flags import _strip
 

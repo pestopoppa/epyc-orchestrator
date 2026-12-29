@@ -15,6 +15,7 @@ import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from src.typed_decisions.types import Decision, DecisionResult, Question
@@ -27,10 +28,14 @@ ENV_MOBIUS_A2_ADAPTED = "ORCHESTRATOR_MOBIUS_A2_ADAPTED"
 ENV_MOBIUS_MODEL_PATH = "ORCHESTRATOR_MOBIUS_MODEL_PATH"
 ENV_MOBIUS_LORA_PATH = "ORCHESTRATOR_MOBIUS_LORA_PATH"
 ENV_MOBIUS_TEMPERATURES_JSON = "ORCHESTRATOR_MOBIUS_TEMPERATURES_JSON"
+ENV_MOBIUS_CALIBRATION_PATH = "ORCHESTRATOR_MOBIUS_CALIBRATION_PATH"
+ENV_MOBIUS_ABSTENTION_MAX_P_JSON = "ORCHESTRATOR_MOBIUS_ABSTENTION_MAX_P_JSON"
+ENV_MOBIUS_ABSTENTION_MAX_P = "ORCHESTRATOR_MOBIUS_ABSTENTION_MAX_P"
 DEFAULT_MOBIUS_DM_URL = "http://127.0.0.1:8198"
 MOBIUS_DECIDE_PATH = "/v1/mobius/decide"
 
-MOBIUS_FLASH_MODEL_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-Q4_K_M.gguf"
+MOBIUS_FLASH_MODEL_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
+MOBIUS_FLASH_LORA_V6_1_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V6_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf"
 
 # Calibrated per-head temperatures from S4 COLAB-MOBIUS-FLASH-DMLORA-V6-1
@@ -115,22 +120,84 @@ def resolve_mobius_artifact_paths(
         models_root, MOBIUS_FLASH_MODEL_RELPATH
     )
     lora = str(env.get(ENV_MOBIUS_LORA_PATH, "") or "").strip() or os.path.join(
-        models_root, MOBIUS_FLASH_LORA_V6_RELPATH
+        models_root, MOBIUS_FLASH_LORA_V6_1_RELPATH
     )
     return model, lora
 
 
+def _finite_config_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _temperature(value: Any) -> float | None:
+    number = _finite_config_float(value)
+    return min(10.0, max(0.25, number)) if number is not None else None
+
+
+def _parse_abstention_thresholds(value: Any) -> dict[str, float]:
+    entries = value if isinstance(value, dict) else {"*": value}
+    return {
+        head: threshold
+        for head, raw in entries.items()
+        if (threshold := _finite_config_float(raw)) is not None and 0 < threshold <= 1
+    }
+
+
+def load_mobius_calibration(path: str | Path) -> tuple[dict[str, float], dict[str, float]]:
+    """Read per-head temperatures and maxP thresholds from a calibration file."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(data, dict):
+        return {}, {}
+
+    temperatures: dict[str, float] = {}
+    if isinstance(entries := data.get("temperatures"), dict):
+        for head, value in entries.items():
+            if (temperature := _temperature(value)) is not None:
+                temperatures[head] = temperature
+    thresholds = _parse_abstention_thresholds(data.get("abstention_max_p_threshold"))
+    if isinstance(entries := data.get("abstention_max_p_thresholds"), dict):
+        thresholds.update(_parse_abstention_thresholds(entries))
+    if isinstance(per_head := data.get("per_head"), dict):
+        for head, entry in per_head.items():
+            if not isinstance(entry, dict):
+                continue
+            if (temperature := _temperature(entry.get("temperature"))) is not None:
+                temperatures[head] = temperature
+            thresholds.update(
+                _parse_abstention_thresholds({head: entry.get("abstention_max_p_threshold")})
+            )
+    return temperatures, thresholds
+
+
+def mobius_abstention_thresholds(environ: Mapping[str, str] | None = None) -> dict[str, float]:
+    """Resolve maxP thresholds from the calibration file and environment."""
+    env = os.environ if environ is None else environ
+    path = env.get(ENV_MOBIUS_CALIBRATION_PATH)
+    thresholds = load_mobius_calibration(path)[1] if path else {}
+    if raw_json := env.get(ENV_MOBIUS_ABSTENTION_MAX_P_JSON):
+        try:
+            thresholds.update(_parse_abstention_thresholds(json.loads(raw_json)))
+        except ValueError:
+            pass
+    thresholds.update(_parse_abstention_thresholds(env.get(ENV_MOBIUS_ABSTENTION_MAX_P)))
+    return thresholds
+
+
 def mobius_temperatures(environ: Mapping[str, str] | None = None) -> dict[str, float]:
-    """Calibrated per-head temperatures (defaults < JSON env < per-edge env)."""
+    """Resolve temperatures from defaults, calibration, JSON env, and per-edge env."""
     env = os.environ if environ is None else environ
     temps = dict(MOBIUS_FLASH_V6_TEMPERATURES)
-
-    def _ok(v: Any) -> float | None:
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            return None
-        return min(10.0, max(0.25, f)) if math.isfinite(f) else None
+    if path := env.get(ENV_MOBIUS_CALIBRATION_PATH):
+        temps.update(load_mobius_calibration(path)[0])
 
     raw_json = str(env.get(ENV_MOBIUS_TEMPERATURES_JSON, "") or "").strip()
     if raw_json:
@@ -140,11 +207,11 @@ def mobius_temperatures(environ: Mapping[str, str] | None = None) -> dict[str, f
             parsed = {}
         if isinstance(parsed, dict):
             for edge, v in parsed.items():
-                f = _ok(v)
-                if f is not None and edge in temps:
+                f = _temperature(v)
+                if f is not None:
                     temps[edge] = f
     for edge, name in _TEMPERATURE_ENV_NAMES.items():
-        f = _ok(env.get(name)) if env.get(name) not in (None, "") else None
+        f = _temperature(env.get(name))
         if f is not None:
             temps[edge] = f
     return temps
@@ -177,6 +244,8 @@ class MobiusQuestionResult:
     logits: dict[str, float] | None = None
     temperature: float = 1.0
     latency_ms: float | None = None
+    abstained_by_max_p: bool = False
+    abstention_threshold: float | None = None
 
 
 # Public alias: decide() returns the standard typed-decision result.
@@ -242,8 +311,14 @@ class MobiusDecisionClient:
         questions: Sequence[Question],
         adapted: bool,
         temperatures: Mapping[str, float] | None = None,
+        *,
+        abstention_thresholds: Mapping[str, float] | None = None,
+        abstention_label: str = "unknown",
     ) -> dict[str, MobiusQuestionResult]:
         temps = {str(k): float(v) for k, v in (temperatures or {}).items()}
+        thresholds = mobius_abstention_thresholds()
+        if abstention_thresholds is not None:
+            thresholds.update(abstention_thresholds)
         payload = {
             "state": state,
             "questions": [
@@ -281,6 +356,15 @@ class MobiusDecisionClient:
                 answer = max(raw, key=lambda k: raw[k])
             if answer not in options:
                 raise MobiusDecisionError(f"answer {answer!r} not in options for {q.id!r}")
+            threshold = thresholds.get(q.id, thresholds.get("*"))
+            abstained = (
+                threshold is not None
+                and 0 < threshold <= 1
+                and abstention_label in options
+                and max(cal.values()) < threshold
+            )
+            if abstained:
+                answer = abstention_label
             lat = item.get("latency_ms")
             out[q.id] = MobiusQuestionResult(
                 question_id=q.id,
@@ -290,6 +374,8 @@ class MobiusDecisionClient:
                 logits=logits,
                 temperature=temp,
                 latency_ms=_finite(lat) if lat is not None else None,
+                abstained_by_max_p=abstained,
+                abstention_threshold=threshold if abstained else None,
             )
         return out
 
@@ -299,9 +385,19 @@ class MobiusDecisionClient:
         questions: Sequence[Question],
         adapted: bool,
         temperatures: Mapping[str, float] | None = None,
+        *,
+        abstention_thresholds: Mapping[str, float] | None = None,
+        abstention_label: str = "unknown",
     ) -> RunResult:
         started = time.monotonic()
-        raw = self.decide_raw(state, questions, adapted, temperatures)
+        raw = self.decide_raw(
+            state,
+            questions,
+            adapted,
+            temperatures,
+            abstention_thresholds=abstention_thresholds,
+            abstention_label=abstention_label,
+        )
         decisions = tuple(
             Decision(
                 question_id=q.id,
@@ -333,5 +429,7 @@ __all__ = [
     "mobius_a2_adapted_enabled",
     "resolve_mobius_adapted_flag",
     "resolve_mobius_dm_url",
+    "load_mobius_calibration",
+    "mobius_abstention_thresholds",
     "mobius_temperatures",
 ]

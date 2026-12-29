@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +50,9 @@ def _clean(monkeypatch):
         "ORCHESTRATOR_DM_LORA_PROFILE", "ORCHESTRATOR_MOBIUS_TEMPERATURES_JSON",
         "ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", "ORCHESTRATOR_DM_FAST_WORKER_GATE",
         "ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE",
+        mc.ENV_MOBIUS_CALIBRATION_PATH,
+        mc.ENV_MOBIUS_ABSTENTION_MAX_P,
+        mc.ENV_MOBIUS_ABSTENTION_MAX_P_JSON,
     ):
         monkeypatch.delenv(n, raising=False)
 
@@ -131,6 +136,74 @@ def test_decide_returns_decisions():
 def test_fail_closed(body, status, bad):
     with pytest.raises(MobiusDecisionError):
         _client(body, status, bad).decide_raw("S", [Q], True)
+
+
+def test_max_p_abstains_using_calibrated_probabilities(monkeypatch):
+    question = replace(Q, options=(*Q.options, "unknown"))
+    client = _client({"results": {Q.id: {"logits": [0.0, 2.0, 0.0]}}})
+    monkeypatch.setenv(mc.ENV_MOBIUS_ABSTENTION_MAX_P_JSON, '{"decision": 0.5}')
+    kwargs = {"temperatures": {Q.id: 2.0}, "abstention_thresholds": {Q.id: 0.7}}
+
+    raw = client.decide_raw("S", [question], True, **kwargs)[Q.id]
+    assert max(raw.calibrated_probabilities.values()) < 0.7 < max(raw.raw_probabilities.values())
+    assert raw.answer == "unknown"
+    assert raw.abstained_by_max_p is True
+    assert raw.abstention_threshold == 0.7
+    assert client.decide("S", [question], True, **kwargs).decisions[0].value == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("options", "probabilities", "threshold"),
+    [
+        (("yes", "no", "unknown"), [0.625, 0.25, 0.125], 0.625),
+        (("yes", "no", "unknown"), [0.625, 0.25, 0.125], 0.5),
+        (("yes", "no"), [0.6, 0.4], 0.7),
+    ],
+)
+def test_max_p_keeps_argmax(options, probabilities, threshold):
+    question = replace(Q, options=options)
+    client = _client({"results": {Q.id: {"probabilities": probabilities}}})
+    raw = client.decide_raw(
+        "S", [question], True, abstention_thresholds={"*": threshold}
+    )[Q.id]
+    assert raw.answer == "yes"
+    assert raw.abstained_by_max_p is False
+
+
+def test_calibration_file_and_environment_precedence(monkeypatch, tmp_path):
+    path = tmp_path / "validation_calibration.json"
+    path.write_text(
+        json.dumps(
+            {
+                "temperatures": {"route_tier": 2.5},
+                "abstention_max_p_threshold": 0.65,
+                "abstention_max_p_thresholds": {"route_tier": 0.7, "invalid": 2},
+                "per_head": {
+                    "thinking_tier": {"temperature": 3.0, "abstention_max_p_threshold": 0.75}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(mc.ENV_MOBIUS_CALIBRATION_PATH, str(path))
+
+    assert mc.mobius_temperatures()["route_tier"] == 2.5
+    assert mc.mobius_temperatures()["thinking_tier"] == 3.0
+    assert mc.mobius_abstention_thresholds() == {
+        "*": 0.65,
+        "route_tier": 0.7,
+        "thinking_tier": 0.75,
+    }
+
+    monkeypatch.setenv(mc.ENV_MOBIUS_TEMPERATURES_JSON, '{"route_tier": 3.5}')
+    monkeypatch.setenv(mc.ENV_MOBIUS_ABSTENTION_MAX_P_JSON, '{"route_tier": 0.8, "*": 0.85}')
+    monkeypatch.setenv(mc.ENV_MOBIUS_ABSTENTION_MAX_P, "0.9")
+    assert mc.mobius_temperatures()["route_tier"] == 3.5
+    assert mc.mobius_abstention_thresholds() == {
+        "*": 0.9,
+        "route_tier": 0.8,
+        "thinking_tier": 0.75,
+    }
 
 
 def test_temperature_overrides(monkeypatch):
@@ -263,15 +336,21 @@ def test_stack_retirement_only_when_active(monkeypatch):
     assert st.start_aux_service("routing_decider_domain") is None
 
 
-def test_stack_launch_mobius_and_legacy(monkeypatch, tmp_path):
+def test_stack_launch_mobius_and_legacy(monkeypatch):
     st = _stack()
     svc = st.AUX_SERVICES["routing_decider_priority"]
     legacy_argv, _, _ = st._resolve_aux_launch(svc)
     assert "KnowLine" in " ".join(legacy_argv)
     monkeypatch.setenv("ORCHESTRATOR_DM_BACKEND", "mobius_llamacpp")
+    svc = svc._replace(argv=(*svc.argv, "--batch-size=512", "--ubatch-size", "256"))
     argv, _, _ = st._resolve_aux_launch(svc)
-    assert argv[argv.index("-m") + 1].endswith("mobius-1-flash-Q4_K_M.gguf")
-    assert argv[argv.index("--lora") + 1].endswith("mobius-1-flash-dm-v6-lora-f16.gguf")
+    assert argv[argv.index("-m") + 1].endswith("mobius-1-flash-BF16.gguf")
+    assert argv[argv.index("--lora") + 1].endswith("mobius-1-flash-dm-v6.1-lora-f16.gguf")
+    for flag, value in (("-c", "8192"), ("-b", "2048"), ("-ub", "2048")):
+        assert argv.count(flag) == 1
+        assert argv[argv.index(flag) + 1] == value
+    assert "--batch-size=512" not in argv
+    assert "--ubatch-size" not in argv
     assert "KnowLine" not in " ".join(argv)
     env = st._build_aux_env(svc, [])
     assert "LLAMA_QWEN35_EULER_LOOP" not in env
