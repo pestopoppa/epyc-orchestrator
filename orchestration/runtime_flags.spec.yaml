@@ -325,6 +325,8 @@ flags:
   worker_fast_format_rescue: baseline # 30-Day Audit P0.2, production enabled
   worker_fast_repl_batch: baseline # 30-Day Audit P0.2, production enabled
   worker_fast_routing: baseline # 30-Day Audit P0.2, production enabled
+  worker_fast_deterministic_tools: baseline
+  worker_fast_symbolic_tools: baseline
   worker_fast_tier0_verify: baseline
   worker_fast_tool_compress: baseline # 30-Day Audit P0.2, production enabled
   worker_task_brief: baseline

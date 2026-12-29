@@ -235,6 +235,8 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("worker_fast_escalation_brief", False, True, "WORKER_FAST_ESCALATION_BRIEF", "Wave CM: worker_fast distills case brief for escalation"),
     FeatureSpec("worker_fast_format_rescue", False, True, "WORKER_FAST_FORMAT_RESCUE", "Wave CM: worker_fast extracts answer from truncated/malformed output"),
     FeatureSpec("worker_fast_tool_compress", False, True, "WORKER_FAST_TOOL_COMPRESS", "Wave CM: worker_fast semantic compression of tool output"),
+    FeatureSpec("worker_fast_deterministic_tools", False, False, "WORKER_FAST_DETERMINISTIC_TOOLS", "Opt-in extensible deterministic tool registry + 1-2 turn tool loop for worker_fast (:8102) with fail-open fallback to frontdoor; default off"),
+    FeatureSpec("worker_fast_symbolic_tools", False, False, "WORKER_FAST_SYMBOLIC_TOOLS", "Opt-in deterministic SymPy/Python-math tool loop for worker_fast (:8102), max 2 tool turns with fail-open fallback to frontdoor; default off"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
     FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
     # Output spill
@@ -1125,6 +1127,8 @@ class Features:
     worker_fast_escalation_brief: bool = False  # Wave CM
     worker_fast_format_rescue: bool = False  # Wave CM
     worker_fast_tool_compress: bool = False  # Wave CM
+    worker_fast_deterministic_tools: bool = False  # extensible deterministic tool registry on worker_fast
+    worker_fast_symbolic_tools: bool = False  # deterministic SymPy/Python-math tool loop on worker_fast
 
     # Claude Code Local Integration (CC Local)
     claude_code_mcp_chat: bool = False  # MCP tools for delegating chat to running orchestrator

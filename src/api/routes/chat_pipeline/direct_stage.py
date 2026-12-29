@@ -709,8 +709,46 @@ def _execute_direct_with_budget(
             except Exception:
                 log.debug("DM fast worker gate failed open", exc_info=True)
 
+        symbolic_attempted = False
+        try:
+            from src.features import features as _sym_features
+
+            _ff = _sym_features()
+            _det = bool(_ff.worker_fast_deterministic_tools)
+            if (_det or _ff.worker_fast_symbolic_tools) and verified is None and not (
+                dm_worker_attempted or has_unsupported or is_code_task or is_debug_task or code_impact_audit
+            ):
+                from src.api.routes.worker_fast_symbolic import (
+                    is_deterministic_tools_eligible,
+                    run_worker_fast_deterministic_tools,
+                )
+
+                _packs = None if _det else ("symbolic",)
+                if is_deterministic_tools_eligible(request.prompt, request.context or "", _packs) and (
+                    is_fast_worker_feature_ready("worker_fast_routing")
+                ):
+                    symbolic_attempted = True
+                    sym = run_worker_fast_deterministic_tools(
+                        request,
+                        primitives,
+                        routing.routing_strategy,
+                        max_tokens=default_tokens,
+                        packs=_packs,
+                    )
+                    gate_tel = getattr(routing, "uncertainty_gate", None) or {}
+                    gate_tel["dm_fast_worker_symbolic"] = {
+                        "accepted": sym is not None,
+                        "tool_calls_used": (sym or {}).get("tool_calls_used", 0),
+                    }
+                    routing.uncertainty_gate = gate_tel
+                    if sym is not None:
+                        verified = sym
+        except Exception:
+            log.debug("worker_fast symbolic seam failed open", exc_info=True)
+
         if not (
             dm_worker_attempted
+            or symbolic_attempted
             or is_code_task
             or is_debug_task
             or is_mcq
