@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sweep candidate thresholds over a propensity JSONL log; print IPS/SnIPS/DR JSON."""
+"""Audit support and estimate binary route value for candidate thresholds."""
 
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
     ev = OffPolicyEvaluator(load_records(a.log), clip=a.clip, n_boot=a.n_boot, seed=a.seed)
-    print(json.dumps({"results": [ev.evaluate(t) for t in a.taus]}, indent=2))
+    if any(not 0 <= tau <= 1 for tau in a.taus):
+        ap.error("--taus must contain probabilities in [0, 1]")
+    print(json.dumps({"results": [ev.evaluate(t) for t in a.taus]}, indent=2, allow_nan=False))
     return 0
 
 
