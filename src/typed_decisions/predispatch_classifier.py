@@ -1617,5 +1617,17 @@ def run_pre_routing_gate(
     except queue.Empty:
         result = fallback_result("timeout")
     result["decision_model_elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
+    try:  # default-off, fail-open ARC shadow receipt; never mutates route
+        from src.routing.decoupled_utility import CapabilityEstimate, decoupled_cost_utility_enabled
+        if decoupled_cost_utility_enabled() and isinstance(result.get("decision_model_gate"), dict):
+            from src.routing.arc_shadow_contract import emit_arc_utility_shadow_receipt as _arc
+            _g = result["decision_model_gate"]
+            _r = str(_g.get("role") or "frontdoor")
+            _rc = _arc(phase="predispatch", decision_id=f"predispatch:{id(result)}", requested_role=_r, selected_role=_r,
+                       executing_role=_r, prompt_tokens=len(prompt) // 4, capabilities={_r: CapabilityEstimate(1.0)})
+            if _rc is not None:
+                _g["arc_utility_shadow"] = _rc.to_dict()
+    except Exception:  # noqa: BLE001
+        pass
     result["decision_model_telemetry"] = build_decision_model_telemetry(result)
     return result

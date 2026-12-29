@@ -333,6 +333,15 @@ def _run_gate(
     started = time.monotonic()
     if temperature is None:
         temperature = dm_lora_temperature()
+    try:  # default-off, fail-open ARC shadow receipt; never mutates the gate decision
+        from src.routing.decoupled_utility import CapabilityEstimate, decoupled_cost_utility_enabled
+        if decoupled_cost_utility_enabled():
+            from src.routing.arc_shadow_contract import emit_arc_utility_shadow_receipt as _arc
+            _arc(phase=f"transition:{edge}", decision_id=f"{edge}:{id(state)}", requested_role="frontdoor",
+                 selected_role="frontdoor", executing_role="frontdoor", prompt_tokens=len(str(state)) // 4,
+                 capabilities={"frontdoor": CapabilityEstimate(1.0)})
+    except Exception:  # noqa: BLE001
+        pass
     state_json = json.dumps(
         {k: v for k, v in state.items() if v is not None}, sort_keys=True, separators=(",", ":")
     )
