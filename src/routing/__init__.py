@@ -26,6 +26,23 @@ from src.routing.cache_affinity import (
     score_server_slot_affinity,
     select_warmest_slot,
 )
+from src.routing.decoupled_utility import (
+    DEFAULT_LOAD_REGIME_PROFILES,
+    DEFAULT_ROLE_SPEED_PROFILES,
+    CapabilityEstimate,
+    HardwareCostModel,
+    LatencyBreakdown,
+    LoadRegime,
+    LoadRegimeClassifier,
+    LoadRegimeProfile,
+    RoleSpeedProfile,
+    UtilityScore,
+    classify_load_regime,
+    compute_expected_utility,
+    decoupled_cost_utility_enabled,
+    get_regime_profile,
+    rank_roles_by_utility,
+)
 from src.routing.reasoning_action import (
     EFFORT_ORDER,
     FAIL_CLOSED_DEFAULT_EFFORTS,
@@ -62,6 +79,21 @@ from src.routing.uncertainty_escalation import (
 )
 
 __all__ = [
+    "DEFAULT_LOAD_REGIME_PROFILES",
+    "DEFAULT_ROLE_SPEED_PROFILES",
+    "CapabilityEstimate",
+    "HardwareCostModel",
+    "LatencyBreakdown",
+    "LoadRegime",
+    "LoadRegimeClassifier",
+    "LoadRegimeProfile",
+    "RoleSpeedProfile",
+    "UtilityScore",
+    "classify_load_regime",
+    "compute_expected_utility",
+    "decoupled_cost_utility_enabled",
+    "get_regime_profile",
+    "rank_roles_by_utility",
     "MAX_SLOT_PROBE_TIMEOUT_S",
     "DEFAULT_SLOT_CACHE_TTL_S",
     "DEFAULT_LIVE_SLOT_PORTS",
