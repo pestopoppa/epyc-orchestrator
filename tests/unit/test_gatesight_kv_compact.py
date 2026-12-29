@@ -14,9 +14,7 @@ def clean_gatesight_env(monkeypatch):
         monkeypatch.delenv(f"ORCHESTRATOR_GATESIGHT_{suffix}", raising=False)
 
 
-def test_compacts_at_threshold(monkeypatch):
-    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
-
+def test_compacts_at_threshold_by_default():
     def handle(request):
         assert request.method == "POST"
         assert str(request.url) == f"{BASE_URL}/slots/2?action=compact"
@@ -30,9 +28,8 @@ def test_compacts_at_threshold(monkeypatch):
 @pytest.mark.parametrize(
     ("port", "tokens", "settings", "reason"),
     [
-        (8083, 32768, {}, "disabled_or_disallowed"),
         (8070, 32768, {}, "disabled_or_disallowed"),
-        (8083, 32767, {"KV_COMPACT": "1"}, "below_threshold"),
+        (8083, 32767, {}, "below_threshold"),
         (8070, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8070,8083"}, "disabled_or_disallowed"),
         (8074, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8074"}, "disabled_or_disallowed"),
         (8083, 32768, {"KV_COMPACT": "1", "ALLOWED_PORTS": "8070"}, "disabled_or_disallowed"),
@@ -92,7 +89,7 @@ def test_pre_request_uses_idle_slot_and_context_threshold(busy, monkeypatch):
     assert methods == (["GET"] if busy else ["GET", "POST"])
 
 
-@pytest.mark.parametrize("port", [8083, 8070, 8074])
+@pytest.mark.parametrize("port", [8083, 8070, 8072, 8074, 8102, 9000])
 def test_backend_preflight_only_on_specialist(port, monkeypatch):
     from src.backends.llama_server import LlamaServerBackend
     from src.model_server import InferenceRequest
@@ -104,7 +101,6 @@ def test_backend_preflight_only_on_specialist(port, monkeypatch):
         RoleConfig,
     )
 
-    monkeypatch.setenv("ORCHESTRATOR_GATESIGHT_KV_COMPACT", "1")
     role = RoleConfig(
         name="test_role",
         tier="C",

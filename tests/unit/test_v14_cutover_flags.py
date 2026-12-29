@@ -600,18 +600,18 @@ def test_permanent_paths_only():
     assert m.FRONTDOOR_DF2_FT1_W4_DRAFT.startswith("/mnt/raid0/llm/models/gufo-org/")
 
 
-@pytest.mark.parametrize("port", [8083, 8070, 8074])
-@pytest.mark.parametrize("opt_in", [None, "0", "1"])
-def test_gatesight_model_env(port, opt_in, monkeypatch, tmp_path):
+@pytest.mark.parametrize("port", [8083, 8070, 8072, 8074, 8102, 9000])
+@pytest.mark.parametrize("setting", [None, "0", "1"])
+def test_gatesight_model_env(port, setting, monkeypatch, tmp_path):
     model = tmp_path / "gatesight.bin"
     model.touch()
     monkeypatch.delenv(m.ENABLE_GATESIGHT_8083_ENV, raising=False)
     monkeypatch.delenv(m.GATESIGHT_8083_MODEL_ENV, raising=False)
     monkeypatch.setattr(m, "SPECIALIST_27B_GATESIGHT_MODEL", str(model))
-    if opt_in is not None:
-        monkeypatch.setenv(m.ENABLE_GATESIGHT_8083_ENV, opt_in)
+    if setting is not None:
+        monkeypatch.setenv(m.ENABLE_GATESIGHT_8083_ENV, setting)
     env = m.apply_v14_env({"LLAMA_GATESIGHT_MODEL": "inherited"}, port, enabled=True)
-    if port == 8083 and opt_in == "1":
+    if port == 8083 and setting != "0":
         assert env["LLAMA_GATESIGHT_MODEL"] == str(model)
     else:
         assert "LLAMA_GATESIGHT_MODEL" not in env
