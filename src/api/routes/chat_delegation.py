@@ -310,6 +310,55 @@ def _delegation_error(reason: str, detail: str, elapsed_s: float) -> str:
 
 
 @closes_lanes
+def _try_architect_deterministic_tools(
+    question: str,
+    context: str,
+    primitives: "LLMPrimitives",
+    architect_role: str,
+    packs: tuple,
+    arch_repl: Any,
+    telemetry: dict | None = None,
+) -> tuple | None:
+    """Opt-in <=2-turn read-only Pack 1/2 tool loop; None = fail open to legacy."""
+    try:
+        if not callable(getattr(primitives, "chat_completion_call", None)):
+            return None
+        from types import SimpleNamespace
+
+        from src.api.routes.worker_fast_symbolic import run_role_deterministic_tools
+
+        deadline = primitives.get_request_deadline_s()
+        remaining = (
+            deadline - time.perf_counter() if isinstance(deadline, (int, float)) else 600.0
+        )
+        # Clean tool result -> format on GPU critic instead of a slow CPU turn.
+        offload = _should_offload_aturn_to_critic(
+            architect_role, 1, "tool-ok", remaining
+        ) or _gpu_fast_synthesis_available(architect_role, remaining)
+        role = "architect_critic" if offload else architect_role
+        res = run_role_deterministic_tools(
+            SimpleNamespace(prompt=question, context=context or ""),
+            primitives,
+            "architect",
+            role=role,
+            max_tokens=1024,
+            packs=packs,
+        )
+        if not res or not res.get("answer"):
+            return None
+        answer = res["answer"]
+        if re.search(r"<delegate\b|^\s*I\|", answer, re.MULTILINE):
+            return None  # delegation directives take the normal path
+        meta = {"aturn_critic_offload": True, "role": role} if offload else None
+        if isinstance(telemetry, dict):
+            telemetry["deterministic_tools"] = {"role": role, "offload": offload}
+        calls = int(res.get("tool_calls_used", 0))
+        return f"D|{answer}", 1, getattr(arch_repl, "_tool_invocations", 0) + calls, meta
+    except Exception:
+        log.debug("architect deterministic tools failed open", exc_info=True)
+        return None
+
+
 def _run_architect_decision(
     prompt_text: str,
     question: str,
@@ -345,6 +394,33 @@ def _run_architect_decision(
     system_prompt = None
     if isinstance(prompt_text, tuple):
         system_prompt, prompt_text = prompt_text
+    _det_packs: tuple = ()
+    try:
+        from src.features import features as _features
+
+        if _features().direct_deterministic_tools and not synthesis:
+            from src.tools.worker_fast_tools import (
+                build_deterministic_tool_prompt_hint,
+                register_deterministic_tools,
+                select_packs_for_prompt,
+            )
+
+            _det_packs = tuple(select_packs_for_prompt(question, ""))
+            if _det_packs:
+                if tool_registry is not None:
+                    register_deterministic_tools(tool_registry)
+                _hint = build_deterministic_tool_prompt_hint(question, "", packs=_det_packs)
+                if _hint:
+                    prompt_text = f"{prompt_text}\n\n{_hint}"
+    except Exception:
+        log.debug("architect deterministic tools setup failed open", exc_info=True)
+        _det_packs = ()
+    if _det_packs:
+        _det = _try_architect_deterministic_tools(
+            question, "", primitives, architect_role, _det_packs, arch_repl, telemetry
+        )
+        if _det is not None:
+            return _det
     arch_response = None
     arch_last_output = ""
     raw = ""
