@@ -63,3 +63,6 @@ object SensitiveSurfaceFilter {
     /** Hard refusal check for free-form intents/plans (CAPTCHA never reaches the network). */
     fun isCaptchaText(s: String): Boolean = s.lowercase().let { t -> CAPTCHA_MARKERS.any { t.contains(it) } }
 }
+
+fun SensitiveSurfaceFilter.evaluate(snapshot: CuaSnapshot): FilterDecision =
+    evaluate(snapshot.generation.packageName, snapshot.flagSecure, snapshot.nodes)

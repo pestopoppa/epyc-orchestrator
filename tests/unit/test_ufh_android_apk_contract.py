@@ -449,16 +449,46 @@ def test_cua_phase1_read_only_sense_contract():
     assert meta.get(ANS + "name") == "android.accessibilityservice"
     assert meta.get(ANS + "resource") == "@xml/ufh_accessibility_service_config"
     cfg = ET.parse(PROJ / "app/src/main/res/xml/ufh_accessibility_service_config.xml").getroot()
-    assert cfg.get(ANS + "canPerformGestures") == "false"
+    assert cfg.get(ANS + "canPerformGestures") == "true"  # Phase 2 guarded
     assert cfg.get(ANS + "canRetrieveWindowContent") == "true"
     cua = sorted((KT / "cua").glob("*.kt"))
     names = {f.name for f in cua}
     assert {"CuaSnapshot.kt", "SensitiveSurfaceFilter.kt", "GhostHighlightOverlay.kt",
             "SkyfallAxMatcher.kt", "UfhAccessibilityService.kt"} <= names
     for f in cua + [KT / "ui/VoiceModeOverlay.kt"]:
+        if f.name == "AccessibilityActionDispatcher.kt":
+            continue
         assert not re.search(r"dispatchGesture|performAction|performGlobalAction", f.read_text()), f
     assert "FLAG_NOT_TOUCHABLE" in (KT / "cua/GhostHighlightOverlay.kt").read_text()
     s = _kt("transport/ApiSchemas.kt")
     assert "/v1/cua/android/plan" in s and "AndroidCuaPlanRequest" in s and "AndroidCuaPlanResponse" in s
     gradle = (PROJ / "app/build.gradle.kts").read_text()
     assert not re.search(r"firebase|play-services|analytics|crashlytics", gradle, re.I)
+
+
+def test_cua_phase2_guarded_exec_contract():
+    m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
+    perms = {p.get(ANS + "name") for p in m.findall("uses-permission") if p.get(TNS + "node") != "remove"}
+    assert len(perms) == 3 and "android.permission.SYSTEM_ALERT_WINDOW" not in perms
+    cfg = ET.parse(PROJ / "app/src/main/res/xml/ufh_accessibility_service_config.xml").getroot()
+    assert cfg.get(ANS + "canPerformGestures") == "true"
+    assert cfg.get(ANS + "canTakeScreenshot") == "true"
+    ex = (KT / "cua/GuardedActionExecutor.kt").read_text()
+    for sym in ("StaleScreenGenerationError", "EmergencyStopAbortedError", "AllowlistBlockedError",
+                "ConfirmationRequiredError", "allowlistedPackages", "isHalted()", "SensitiveSurfaceFilter.evaluate"):
+        assert sym in ex, sym
+    assert "emptySet()" in ex
+    assert "TYPE_ACCESSIBILITY_OVERLAY" in (KT / "cua/EmergencyStopOverlay.kt").read_text()
+    assert "AtomicBoolean" in (KT / "cua/EmergencyStopOverlay.kt").read_text()
+    sc = (KT / "cua/StagedConfirmationClient.kt").read_text()
+    assert "voice" in sc and "button" in sc and "replayed" in sc and "expired" in sc
+    fb = (KT / "cua/OptionalScreenshotFallback.kt").read_text()
+    assert "optInEnabled: Boolean = false" in fb and "VERSION_CODES.R" in fb and "720" in fb
+    s = _kt("transport/ApiSchemas.kt")
+    assert "/v1/cua/android/confirm" in s and "/v1/cua/android/screenshot-fallback" in s
+    for sym in ("AndroidCuaConfirmRequest", "AndroidCuaScreenshotFallbackResponse", "allowlistedPackages",
+                "confirmationNonce", "requiresConfirmation"):
+        assert sym in s, sym
+    svc = (KT / "cua/UfhAccessibilityService.kt").read_text()
+    assert "EmergencyStopOverlay" in svc and "GuardedActionExecutor" in svc
+    assert "Phase 2" in svc

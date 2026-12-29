@@ -50,7 +50,7 @@ data class ScreenGeneration(val packageName: String, val windowId: Int, val tree
     }
 }
 
-data class CuaSnapshot(val generation: ScreenGeneration, val nodes: List<CuaNode>) {
+data class CuaSnapshot(val generation: ScreenGeneration, val nodes: List<CuaNode>, val flagSecure: Boolean = false) {
     fun toJson(): JSONObject = JSONObject().put("generation", generation.toJson())
         .put("nodes", JSONArray().apply { nodes.forEach { put(it.toJson()) } })
 }

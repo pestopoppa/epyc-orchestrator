@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ufh_accessibility_description">Read-only screen sensing and highlight preview. Never taps or types.</string>
+    <string name="ufh_accessibility_description">Screen sensing and guarded actions. Acts only on apps you allowlist, asks before Send, Delete, Pay and similar, and has an always-visible stop button.</string>
 </resources>

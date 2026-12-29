@@ -16,6 +16,8 @@ object Paths {
     const val UFH_FEEDBACK = "/v1/ufh/feedback"
     const val UFH_CANCEL = "/v1/ufh/cancel"
     const val CUA_ANDROID_PLAN = "/v1/cua/android/plan"
+    const val CUA_ANDROID_CONFIRM = "/v1/cua/android/confirm"
+    const val CUA_ANDROID_SCREENSHOT_FALLBACK = "/v1/cua/android/screenshot-fallback"
     const val UFH_APK_LATEST = "/v1/ufh/apk/latest"
     const val UFH_APK_DOWNLOAD = "/v1/ufh/apk/download"
     const val STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"
@@ -138,16 +140,22 @@ data class AndroidCuaPlanRequest(
     val snapshot: org.epyc.ufh.cua.CuaSnapshot,
     val sessionId: String? = null,
     val dryRun: Boolean = true,
+    val allowlistedPackages: List<String> = emptyList(),
+    val executionMode: String = "dry_run",
 ) {
-    init { require(dryRun) { "Phase 1 is dry-run only" } }
     fun toJson(): String = JSONObject().put("intent", intent).put("snapshot", snapshot.toJson())
-        .put("dry_run", dryRun).apply { sessionId?.let { put("session_id", it) } }.toString()
+        .put("dry_run", dryRun).put("allowlisted_packages", org.json.JSONArray(allowlistedPackages))
+        .put("execution_mode", executionMode).apply { sessionId?.let { put("session_id", it) } }.toString()
 }
 
 data class AndroidCuaPlanResponse(
     val action: String, val targetNodeId: String?, val bounds: List<Int>?, val label: String,
     val confidence: Double, val refused: Boolean = false, val reason: String = "",
     val status: String = "", val rilToken: String? = null, val fastPath: Boolean = false,
+    val allowlistChecked: Boolean = false, val requiresConfirmation: Boolean = false,
+    val confirmationProposalId: String? = null, val confirmationNonce: String? = null,
+    val confirmationSignature: String? = null, val confirmationExpiresAt: Long = 0L,
+    val confirmationSummary: String = "",
 ) {
     companion object {
         fun parse(json: String): AndroidCuaPlanResponse {
@@ -169,7 +177,54 @@ data class AndroidCuaPlanResponse(
                 confidence = j.optDouble("confidence", if (statusStr == "planned") 1.0 else 0.0),
                 refused = refusedFlag, reason = reasonStr,
                 status = statusStr, rilToken = ril, fastPath = j.optBoolean("fast_path", false),
+                allowlistChecked = j.optBoolean("allowlist_checked", false),
+                requiresConfirmation = j.optBoolean("requires_confirmation", false),
+                confirmationProposalId = j.optString("confirmation_proposal_id").ifEmpty { null },
+                confirmationNonce = j.optString("confirmation_nonce").ifEmpty { null },
+                confirmationSignature = j.optString("confirmation_signature").ifEmpty { null },
+                confirmationExpiresAt = j.optDouble("confirmation_expires_at", 0.0).toLong(),
+                confirmationSummary = j.optString("confirmation_summary"),
             )
+        }
+    }
+}
+
+/** POST /v1/cua/android/confirm (single-use HMAC proposal approval; approvalChannel = "button" | "voice"). */
+data class AndroidCuaConfirmRequest(
+    val proposalId: String,
+    val nonce: String,
+    val signature: String,
+    val approvalChannel: String,
+    val approved: Boolean = true,
+    val currentGeneration: org.epyc.ufh.cua.ScreenGeneration? = null,
+    val emergencyStopped: Boolean = false,
+) {
+    init { require(approvalChannel == "button" || approvalChannel == "voice") }
+    fun toJson(): String = JSONObject().put("proposal_id", proposalId).put("nonce", nonce)
+        .put("signature", signature).put("approval_channel", approvalChannel)
+        .put("approved", approved).put("emergency_stopped", emergencyStopped)
+        .apply { currentGeneration?.let { put("current_generation", it.toJson()) } }.toString()
+}
+
+data class AndroidCuaConfirmResponse(val approved: Boolean, val reason: String = "") {
+    companion object {
+        fun parse(json: String): AndroidCuaConfirmResponse = JSONObject(json).let {
+            AndroidCuaConfirmResponse(it.optBoolean("approved", false), it.optString("reason"))
+        }
+    }
+}
+
+/** POST /v1/cua/android/screenshot-fallback (opt-in, Android 11+, only for zero-AX-label safe screens). */
+data class AndroidCuaScreenshotFallbackRequest(val snapshot: org.epyc.ufh.cua.CuaSnapshot, val width: Int, val height: Int, val optIn: Boolean) {
+    fun toJson(): String = JSONObject().put("snapshot", snapshot.toJson())
+        .put("screen_generation", snapshot.generation.toJson())
+        .put("width", width).put("height", height).put("opt_in_enabled", optIn).toString()
+}
+
+data class AndroidCuaScreenshotFallbackResponse(val accepted: Boolean, val reason: String = "") {
+    companion object {
+        fun parse(json: String): AndroidCuaScreenshotFallbackResponse = JSONObject(json).let {
+            AndroidCuaScreenshotFallbackResponse(it.optBoolean("accepted", false), it.optString("reason"))
         }
     }
 }

@@ -268,6 +268,7 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                             val intent = partialText.ifBlank { messages.lastOrNull { it.user }?.text.orEmpty() }
                             CuaSenseDryRun.preview(intent)
                         }) { Text("Preview on screen (dry run)") }
+                        TextButton(onClick = { CuaSenseDryRun.emergencyStop() }) { Text("Stop agent actions") }
                     }
                     (error ?: session.backgroundError ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }

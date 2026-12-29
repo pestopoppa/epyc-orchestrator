@@ -6,15 +6,29 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.atomic.AtomicLong
 
-/** Phase 1: opt-in, READ-ONLY sense + ghost-highlight dry run. Never dispatches input of any kind. */
+/** Phase 2: opt-in sense + guarded execution (allowlist, stale-generation, e-stop pill, staged confirmation). */
 class UfhAccessibilityService : AccessibilityService() {
     private var overlay: GhostHighlightOverlay? = null
     private val seq = AtomicLong(0)
+    private var stopOverlay: EmergencyStopOverlay? = null
+    val stopController = EmergencyStopController()
+    val confirmations = StagedConfirmationClient()
+    val screenshotFallback = OptionalScreenshotFallback(optInEnabled = false)
+    private var dispatcher: AccessibilityActionDispatcher? = null
+    val executor: GuardedActionExecutor by lazy {
+        GuardedActionExecutor({ latest }, AccessibilityActionDispatcher(this, stopController).also { dispatcher = it },
+            stopController, confirmations)
+    }
+
+    /** User-managed allowlist (empty = nothing may be driven). */
+    fun setAllowlist(pkgs: Set<String>) { executor.allowlistedPackages = pkgs }
+    fun setScreenshotFallbackOptIn(on: Boolean) { screenshotFallback.optInEnabled = on }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         overlay = GhostHighlightOverlay(this)
         instance = this
+        stopOverlay = EmergencyStopOverlay(this, stopController).also { it.show() }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -25,10 +39,11 @@ class UfhAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() { overlay?.hide() }
+    override fun onInterrupt() { stopController.halt(); overlay?.hide() }
 
     override fun onDestroy() {
         overlay?.hide()
+        stopOverlay?.hide()
         if (instance === this) instance = null
         super.onDestroy()
     }

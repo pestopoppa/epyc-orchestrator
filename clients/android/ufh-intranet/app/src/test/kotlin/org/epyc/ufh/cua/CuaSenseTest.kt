@@ -65,8 +65,8 @@ class CuaSenseTest {
         val dir = File("src/main/kotlin/org/epyc/ufh/cua")
         val files = dir.listFiles { f -> f.extension == "kt" }!!
         assertTrue(files.size >= 5)
-        for (f in files) for (tok in listOf("dispatchGesture", "performAction", "performGlobalAction"))
+        for (f in files.filter { it.name != "AccessibilityActionDispatcher.kt" }) for (tok in listOf("dispatchGesture", "performAction", "performGlobalAction"))
             assertFalse("$tok in ${f.name}", f.readText().contains(tok))
-        assertTrue(File("src/main/res/xml/ufh_accessibility_service_config.xml").readText().contains("canPerformGestures=\"false\""))
+        assertTrue(File("src/main/res/xml/ufh_accessibility_service_config.xml").readText().contains("canPerformGestures=\"true\""))
     }
 }
