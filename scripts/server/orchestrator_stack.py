@@ -1808,7 +1808,8 @@ def _build_role_command(
         _append_runtime_serving_flags(cmd, flags)
         _append_runtime_spec_args(cmd, runtime, model_path)
         reasoning = flags.get("reasoning")
-        if isinstance(reasoning, str) and reasoning:
+        # Frontdoor thinking is controlled per request on the shared server.
+        if isinstance(reasoning, str) and reasoning and (port != 8070 or reasoning != "off"):
             cmd.extend(["--reasoning", reasoning])
         # `device`, emitted exactly as _build_vision_command emits it. This builder
         # read flash_attn, jinja, reasoning, override_kv and the whole spec block

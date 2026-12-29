@@ -76,7 +76,7 @@ def test_registry_pins(profile, adapter, temps, status):
     assert pin["adapter"].endswith(adapter)
     assert pin["temperatures"] == temps
     assert pin["status"] == status
-    assert pin["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80 if profile == "v3" else 0.75}
+    assert pin["fast_worker_gate"] == {"mode": "enforce", "tau": 0.80 if profile == "v3" else 0.95}
     if profile == "v5":
         assert pin["post_specialist_threshold"] == 0.68
     if profile == "v4":
@@ -92,7 +92,7 @@ def test_registry_pins(profile, adapter, temps, status):
     ],
 )
 def test_classifier_profile(monkeypatch, profile, temps, profile_env):
-    tau = "0.80" if profile == "v3" else "0.75"
+    tau = "0.80" if profile == "v3" else "0.95"
     env = profile_env()
     assert env["ORCHESTRATOR_DM_LORA_PROFILE"] == profile
     assert env["ORCHESTRATOR_DM_LORA_ENABLED"] == "1"
@@ -137,8 +137,8 @@ def test_transition_gates_profile(monkeypatch, profile, temps):
     assert tg.post_specialist_temperature() == temps["post_specialist"]
     assert tg.fast_worker_gate_temperature() == temps["fast_worker_gate"]
     assert tg.fast_worker_gate_mode() == "enforce"
-    assert tg._fast_worker_gate_defaults() == ("enforce", 0.80 if profile == "v3" else 0.75)
-    assert tg.fast_worker_gate_threshold() == (0.80 if profile == "v3" else 0.75)
+    assert tg._fast_worker_gate_defaults() == ("enforce", 0.80 if profile == "v3" else 0.95)
+    assert tg.fast_worker_gate_threshold() == (0.80 if profile == "v3" else 0.95)
     assert tg.post_specialist_threshold() == (0.68 if profile == "v5" else 0.78)
     monkeypatch.setenv("ORCHESTRATOR_DM_POST_SPECIALIST_THRESHOLD", "0.72")
     assert tg.post_specialist_threshold() == 0.72
@@ -158,12 +158,12 @@ def test_transition_gates_legacy_unchanged(monkeypatch):
     assert tg.post_specialist_temperature() == 2.12
     assert tg.fast_worker_gate_temperature() == 2.12
     assert tg.fast_worker_gate_mode() == "off"
-    assert tg.fast_worker_gate_threshold() == 0.85
+    assert tg.fast_worker_gate_threshold() == 0.95
     assert tg.post_specialist_threshold() == 0.78
 
 
-def test_v4_gate_tau_075_v3_rollback_untouched():
-    assert pc.DM_LORA_V4_FAST_WORKER_GATE == ("enforce", 0.75)
+def test_v4_gate_threshold_and_v3_rollback():
+    assert pc.DM_LORA_V4_FAST_WORKER_GATE == ("enforce", 0.95)
     assert pc.DM_LORA_V3_FAST_WORKER_GATE == ("enforce", 0.80)
 
 

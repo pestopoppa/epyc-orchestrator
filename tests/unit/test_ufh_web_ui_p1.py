@@ -353,8 +353,9 @@ def test_stream_uses_live_app_state_when_starlette_state_has_no_backend(monkeypa
     class Prims:
         server_urls = {"frontdoor": "http://h:8070"}
 
-        def llm_call(self, prompt, role, on_chunk):
+        def llm_call(self, prompt, role, on_chunk, *, enable_thinking):
             assert role == "frontdoor"
+            assert enable_thinking is False
             on_chunk(prompt.upper())
 
     monkeypatch.delenv("ORCHESTRATOR_UFH_LORA_PORTS", raising=False)

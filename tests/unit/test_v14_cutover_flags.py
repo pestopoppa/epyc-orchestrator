@@ -277,6 +277,9 @@ def test_8074_rejects_invalid_gpu_split(monkeypatch, value):
 def test_8070_dedup():
     a = [
         "s",
+        "--reasoning",
+        "off",
+        "--reasoning=off",
         "-ot",
         "per_layer_token_embd=GPU",
         "--override-tensor=per_layer_token_embd=GPU",

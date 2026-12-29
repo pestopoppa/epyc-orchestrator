@@ -41,7 +41,7 @@ def test_edge_temperature(monkeypatch, getter, env):
 
 
 def test_fast_gate_state_and_positive_key(monkeypatch):
-    query = Mock(return_value=(4.0, 0.0))
+    query = Mock(return_value=(6.0, 0.0))
     monkeypatch.setattr(gates, "_query_direct_binary_logprobs", query)
     monkeypatch.delenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", raising=False)
     assert gates.evaluate_fast_worker_gate(request_text="question") is None
@@ -52,7 +52,7 @@ def test_fast_gate_state_and_positive_key(monkeypatch):
     assert result.mode == "shadow"
     assert result.should_escalate and result.decision == "yes"
     assert result.temperature == 2
-    assert result.p_escalate == pytest.approx(1 / (1 + math.exp(-2)))
+    assert result.p_escalate == pytest.approx(1 / (1 + math.exp(-3)))
     prompt = query.call_args.args[1]
     state = next(line for line in prompt.splitlines() if line.startswith("{"))
     assert json.loads(state) == {
@@ -151,7 +151,7 @@ def test_direct_fast_worker(
     )
     evaluate = Mock(
         return_value=gates.TransitionGateResult(
-            "fast_worker_gate", mode, "yes", True, 0.95, 0.99, 0.85, 2.12, 1, "threshold_met"
+            "fast_worker_gate", mode, "yes", True, 0.95, 0.99, 0.95, 2.12, 1, "threshold_met"
         )
     )
     monkeypatch.setattr(gates, "evaluate_fast_worker_gate", evaluate)
@@ -253,7 +253,7 @@ def test_fast_gate_controls(monkeypatch):
     for name in ("GATE", "THRESHOLD", "MAX_CHARS"):
         monkeypatch.delenv(f"ORCHESTRATOR_DM_FAST_WORKER_{name}", raising=False)
     assert gates.fast_worker_gate_mode() == "off"
-    assert gates.fast_worker_gate_threshold() == 0.85
+    assert gates.fast_worker_gate_threshold() == 0.95
     assert gates.fast_worker_gate_max_chars() == 12000
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "invalid")
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "1")

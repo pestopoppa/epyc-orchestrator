@@ -75,7 +75,8 @@ class _Primitives:
         assert isinstance(kwargs.get("deadline_s"), float)
         yield
 
-    def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+    def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
+        assert enable_thinking is False
         on_chunk("Hello ")
         on_chunk("there.")
         return "Hello there."
@@ -159,7 +160,7 @@ def test_voice_response_verbatim_preserves_literal_values_before_emitting(monkey
     class CapturingPrimitives(_Primitives):
         prompt = ""
 
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             type(self).prompt = prompt
             on_chunk("The release is ")
             on_chunk("v10.2.")
@@ -186,7 +187,7 @@ def test_voice_response_verbatim_preserves_literal_values_before_emitting(monkey
 
 def test_display_goal_emits_a_nonspoken_payload_and_persists_it_separately(monkeypatch):
     class DisplayPrimitives(_Primitives):
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             on_chunk("```sh\nrun --flag\n```\n")
             return "```sh\nrun --flag\n```\n"
 
@@ -216,7 +217,7 @@ def test_spoken_profile_can_emit_exact_parallel_display_payload(monkeypatch):
     class StructuredPrimitives(_Primitives):
         prompt = ""
 
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             type(self).prompt = prompt
             on_chunk(structured_answer)
             return structured_answer
@@ -249,7 +250,7 @@ def test_spoken_profile_can_emit_exact_parallel_display_payload(monkeypatch):
 
 def test_missing_protected_value_fails_closed_without_emitting_or_persisting_answer(monkeypatch):
     class OmittingPrimitives(_Primitives):
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             on_chunk("The release is ready.")
             return "The release is ready."
 
@@ -286,7 +287,7 @@ def test_voice_route_refuses_header_identity_mismatch_before_write(monkeypatch):
 
 def test_voice_route_does_not_persist_partial_answer_on_generation_failure(monkeypatch):
     class FailingPrimitives(_Primitives):
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             on_chunk("partial")
             raise RuntimeError("synthetic backend failure")
 
@@ -309,7 +310,7 @@ def test_voice_timeout_uses_timeout_event_and_deadline(monkeypatch):
     worker_finished = threading.Event()
 
     class TimedOutPrimitives(_Primitives):
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             on_chunk("partial")
             worker_finished.set()
             raise TimeoutError("synthetic request deadline")
@@ -473,7 +474,7 @@ def test_consumer_exception_keeps_session_lease_until_worker_exits(monkeypatch):
     store.leases.worker_finished = worker_finished
 
     class SlowPrefixPrimitivesWithDrain(_Primitives):
-        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+        def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
             on_chunk(" " * 4097)
             try:
                 store.leases.acquire(

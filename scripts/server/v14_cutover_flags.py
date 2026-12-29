@@ -309,6 +309,7 @@ def apply_v14(
             out = _strip(out, (*DRAFT_MODEL_FLAGS, "--spec-type"))
             out += ["-md", str(ds41f_draft_path), "--spec-type", "draft-dflash"]
     elif port == 8070:
+        out = _strip(out, ("--reasoning",), value_pattern=re.compile("off"))
         quant_token = isinstance(ple_path, str) and re.fullmatch(
             r"(?:I?Q[0-9]+(?:_[A-Z0-9]+)+|BF16|F16|F32)", ple_path, re.IGNORECASE
         )

@@ -2735,7 +2735,7 @@ champion_kernel_profiles:
               post_specialist: 4.3088
             fast_worker_gate:
               mode: enforce
-              tau: 0.75
+              tau: 0.95
             post_specialist_threshold: 0.68
             rollback: Set ORCHESTRATOR_DM_LORA_PROFILE=v4 before a managed restart.
           dm_lora_v4:
@@ -2751,7 +2751,7 @@ champion_kernel_profiles:
               post_specialist: 3.8813
             fast_worker_gate:
               mode: enforce
-              tau: 0.75
+              tau: 0.95
             rollback: Set ORCHESTRATOR_DM_LORA_PROFILE=v3 before a managed restart.
           dm_lora_v3:
             status: rollback

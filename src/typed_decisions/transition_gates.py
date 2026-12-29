@@ -6,10 +6,12 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 import time
 from typing import Any
 
 from src.typed_decisions.predispatch_classifier import (
+    DM_FAST_WORKER_DEFAULT_THRESHOLD,
     DM_LORA_V3_FAST_WORKER_GATE,
     DM_LORA_V4_FAST_WORKER_GATE,
     DM_LORA_V5_FAST_WORKER_GATE,
@@ -68,6 +70,18 @@ FAST_WORKER_GATE_QUESTIONS: tuple[Question, ...] = (
 )
 
 _MODES = ("off", "shadow", "enforce")
+_FAST_WORKER_COMPLEX_REQUEST = re.compile(
+    r"\b(?:hotpotqa|(?:multi|cross)[\s_-]+(?:hop|document|passage|source|step)s?"
+    r"|long[\s_-]+context|complex\s+reasoning|step[\s_-]+by[\s_-]+step"
+    r"|(?:multiple|both|across|following)\s+(?:the\s+)?(?:documents|passages|sources)"
+    r"|prove|derive|solve|calculate|math(?:ematics|ematical)?|arithmetic"
+    r"|theorems?|equations?|integrals?|derivatives?"
+    r"|implement|debug|source code|code snippets?|programming|algorithms?"
+    r"|(?:write|generate|fix)\s+(?:\w+\s+){0,3}(?:code|function|program|script))\b"
+    r"|\b(?:document|passage|source)\s+(?:[2-9]|[1-9][0-9]+)\s*:"
+    r"|```|\\\[|\$[^$\n]+\$",
+    re.IGNORECASE,
+)
 
 
 def _mode(name: str, default: str = "off") -> str:
@@ -100,7 +114,7 @@ def _fast_worker_gate_defaults() -> tuple[str, float]:
         return DM_LORA_V4_FAST_WORKER_GATE
     if dm_lora_v3_profile_active():
         return DM_LORA_V3_FAST_WORKER_GATE
-    return "off", 0.85
+    return "off", DM_FAST_WORKER_DEFAULT_THRESHOLD
 
 
 def fast_worker_gate_mode() -> str:
@@ -119,6 +133,14 @@ def fast_worker_gate_max_chars() -> int:
     except ValueError:
         value = 12000
     return min(32768, max(512, value))
+
+
+def fast_worker_input_block_reason(prompt: str, context: str = "") -> str | None:
+    if len(prompt) + len(context) >= 1500:
+        return "long_context"
+    if _FAST_WORKER_COMPLEX_REQUEST.search(f"{prompt}\n{context}"):
+        return "complex_request"
+    return None
 
 
 def post_frontdoor_threshold() -> float:
@@ -460,6 +482,21 @@ def evaluate_fast_worker_gate(
     mode = fast_worker_gate_mode()
     if mode == "off":
         return None
+    threshold = fast_worker_gate_threshold()
+    temperature = fast_worker_gate_temperature()
+    if reason := fast_worker_input_block_reason(request_text, context_text):
+        return TransitionGateResult(
+            edge="fast_worker_gate",
+            mode=mode,
+            decision="no",
+            should_escalate=False,
+            p_escalate=0.0,
+            raw_p_escalate=0.0,
+            threshold=threshold,
+            temperature=temperature,
+            elapsed_ms=0.0,
+            reason=reason,
+        )
     state = {
         "request": _head_tail(request_text, 800),
         "context": _head_tail(context_text or "", 200),
@@ -471,8 +508,8 @@ def evaluate_fast_worker_gate(
         state=state,
         esc_label="yes",
         safe_label="no",
-        threshold=fast_worker_gate_threshold(),
-        temperature=fast_worker_gate_temperature(),
+        threshold=threshold,
+        temperature=temperature,
         timeout_s=timeout_s,
         client=client,
     )

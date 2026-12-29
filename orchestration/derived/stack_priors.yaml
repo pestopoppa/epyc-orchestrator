@@ -817,7 +817,7 @@ roles:
             ctx_checkpoints: 32
             chat_template_file: null
             served_template_sha256: fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f
-            reasoning: 'off'
+            reasoning: null
             override_kv: []
             spec:
               enabled: true

@@ -166,7 +166,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     # MemRL Distillation
     FeatureSpec("routing_classifier", False, False, "ROUTING_CLASSIFIER", "ColBERT-Zero routing classifier"),
     FeatureSpec("skillbank_failure_contrastive", False, False, "SKILLBANK_FAILURE_CONTRASTIVE", "SkillBank failure-contrastive delta-skills, BM25 drift retrieval, stale-skill decay/quarantine", env_on="1", env_off="0"),
-    FeatureSpec("skillbank", False, False, "SKILLBANK", "SkillRL experience distillation", ("memrl",)),
+    FeatureSpec("skillbank", False, True, "SKILLBANK", "SkillRL experience distillation", ("memrl",)),
     FeatureSpec("jepa_swm_retrieval", False, False, "JEPA_SWM_RETRIEVAL", "JEPA SWM latent-energy reranking for SkillBank retrieval"),
     # Phase 4: Input formalizer
     FeatureSpec("input_formalizer", False, True, "INPUT_FORMALIZER", "MathSmith-8B formal spec extraction"),

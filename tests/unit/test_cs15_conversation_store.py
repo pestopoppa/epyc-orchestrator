@@ -492,7 +492,7 @@ class _CapturingVoicePrimitives:
     def request_context(self, **kwargs):
         yield
 
-    def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk):
+    def llm_call(self, prompt, *, role, n_tokens, skip_suffix, on_chunk, enable_thinking):
         type(self).prompts.append(prompt)
         reply = type(self).replies.pop(0) if type(self).replies else "Acknowledged."
         on_chunk(reply)

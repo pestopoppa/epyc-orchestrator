@@ -279,6 +279,7 @@ def _default_orchestrator_stream_provider(request: Request, body: UFHStreamReque
                     prims.llm_call(
                         prompt,
                         role="frontdoor",
+                        enable_thinking=False,
                         on_chunk=lambda c: loop.call_soon_threadsafe(queue.put_nowait, c),
                     )
                     probe_holder.update(probe)

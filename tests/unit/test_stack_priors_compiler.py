@@ -1287,7 +1287,8 @@ def test_launch_runtime_record_canonicalizes_worker_explore_kv_types() -> None:
 
 
 @pytest.mark.usefixtures("_declared_backend_metadata")
-def test_launch_runtime_record_derives_reasoning_off_from_thinking_prior() -> None:
+@pytest.mark.parametrize(("port", "reasoning"), [(8070, None), (9070, "off")])
+def test_launch_runtime_record_derives_reasoning_off_from_thinking_prior(port, reasoning) -> None:
     runtime = _launch_runtime_record(
         role="frontdoor",
         descriptor={
@@ -1299,7 +1300,7 @@ def test_launch_runtime_record_derives_reasoning_off_from_thinking_prior() -> No
                 },
             },
         },
-        server_cfg={},
+        server_cfg={"port": port},
         role_cfg={},
         launch_cfg={
             "effective_context_tokens": 8192,
@@ -1312,7 +1313,7 @@ def test_launch_runtime_record_derives_reasoning_off_from_thinking_prior() -> No
         },
     )
 
-    assert runtime["flags"]["reasoning"] == "off"
+    assert runtime["flags"]["reasoning"] == reasoning
 
 
 @pytest.mark.usefixtures("_declared_backend_metadata")

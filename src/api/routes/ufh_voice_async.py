@@ -315,7 +315,9 @@ async def _run_role(
 
     def work() -> None:
         try:
-            kwargs = {"system_prompt": system_prompt} if system_prompt else {}
+            kwargs: dict[str, Any] = {"system_prompt": system_prompt} if system_prompt else {}
+            if role == "frontdoor":
+                kwargs["enable_thinking"] = False
             r = prims.llm_call(prompt, role=role, **kwargs)
             value = getattr(r, "text", r)
             loop.call_soon_threadsafe(fut.set_result, str(value) if value is not None else "")

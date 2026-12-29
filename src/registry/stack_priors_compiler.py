@@ -1872,6 +1872,18 @@ def _build_launch_flags_record(
     checkpoint_min_step = _runtime_flag_int_prior(
         inputs.server_cfg, inputs.role_cfg, key="checkpoint_min_step"
     )
+    reasoning = _runtime_reasoning_prior(
+        inputs.server_cfg,
+        inputs.role_cfg,
+        inputs.descriptor,
+        mode=inputs.mode,
+        worker_type=inputs.worker_type,
+        vision_type=inputs.vision_type,
+        vision_escalation_reasoning=vision_escalation_reasoning,
+    )
+    # The :8070 server can serve both thinking and no-think requests.
+    if reasoning == "off" and inputs.role == "frontdoor" and (inputs.server_cfg or {}).get("port") == 8070:
+        reasoning = None
     return {
         "flash_attn": True,
         "jinja": bool(
@@ -1910,15 +1922,7 @@ def _build_launch_flags_record(
             is not None
             else {}
         ),
-        "reasoning": _runtime_reasoning_prior(
-            inputs.server_cfg,
-            inputs.role_cfg,
-            inputs.descriptor,
-            mode=inputs.mode,
-            worker_type=inputs.worker_type,
-            vision_type=inputs.vision_type,
-            vision_escalation_reasoning=vision_escalation_reasoning,
-        ),
+        "reasoning": reasoning,
         "override_kv": override_kv,
         "spec": spec,
     }

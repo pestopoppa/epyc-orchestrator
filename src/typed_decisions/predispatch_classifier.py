@@ -957,7 +957,8 @@ DM_LORA_V4_TEMPERATURES: dict[str, float] = {
 }
 # tau 0.75: live :8198 60-QID T4 holdout A/B = 0.00pp regression (T4-60=0.9333,
 # S31=0.8710, AUROC=0.9152, NLL=0.1996); single-fact sensitivity 0% -> 100%.
-DM_LORA_V4_FAST_WORKER_GATE = ("enforce", 0.75)
+DM_FAST_WORKER_DEFAULT_THRESHOLD = 0.95
+DM_LORA_V4_FAST_WORKER_GATE = ("enforce", DM_FAST_WORKER_DEFAULT_THRESHOLD)
 DM_LORA_V5_ADAPTER = "KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf"
 DM_LORA_V5_TEMPERATURES: dict[str, float] = {
     "fast_worker_gate": 2.2670,
@@ -966,7 +967,7 @@ DM_LORA_V5_TEMPERATURES: dict[str, float] = {
     "post_frontdoor": 3.1743,
     "post_specialist": 4.3088,
 }
-DM_LORA_V5_FAST_WORKER_GATE = ("enforce", 0.75)
+DM_LORA_V5_FAST_WORKER_GATE = ("enforce", DM_FAST_WORKER_DEFAULT_THRESHOLD)
 DM_LORA_V5_POST_SPECIALIST_THRESHOLD = 0.68
 _DM_LORA_EDGE_ENV_NAMES = {
     "fast_worker_gate": "ORCHESTRATOR_DM_FAST_WORKER_TEMPERATURE",

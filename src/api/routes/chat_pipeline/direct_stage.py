@@ -622,6 +622,7 @@ def _execute_direct_with_budget(
             evaluate_fast_worker_gate,
             fast_worker_gate_max_chars,
             fast_worker_gate_mode,
+            fast_worker_input_block_reason,
         )
 
         verified = None
@@ -683,7 +684,14 @@ def _execute_direct_with_budget(
             except Exception:
                 log.debug("DM fast worker gate failed open", exc_info=True)
 
-        if not (dm_worker_attempted or is_code_task or is_debug_task or is_mcq or code_impact_audit):
+        if not (
+            dm_worker_attempted
+            or is_code_task
+            or is_debug_task
+            or is_mcq
+            or code_impact_audit
+            or fast_worker_input_block_reason(request.prompt, request.context or "")
+        ):
             verified = try_worker_fast_tier0(
                 request, primitives, routing.routing_strategy, max_tokens=default_tokens
             )

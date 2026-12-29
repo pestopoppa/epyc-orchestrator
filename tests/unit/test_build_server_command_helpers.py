@@ -1207,9 +1207,12 @@ def test_build_role_command_prefers_stack_prior_runtime(
     assert "--flash-attn" not in cmd
 
 
+@pytest.mark.parametrize(("port", "reasoning"), [(8070, None), (9070, "off")])
 def test_build_role_command_omits_md_for_embedded_nextn_stack_prior(
     tmp_path: Path,
     monkeypatch,
+    port,
+    reasoning,
 ) -> None:
     model_path = "/prior/qwen-mtp.gguf"
     runtime = {
@@ -1255,13 +1258,16 @@ def test_build_role_command_omits_md_for_embedded_nextn_stack_prior(
         acceleration=SimpleNamespace(type="none", experts=None, draft_role=None),
     )
 
-    cmd = oss._build_role_command(role, port=9070)
+    cmd = oss._build_role_command(role, port=port, prepare_runtime_dirs=False)
 
+    assert _flag_value(cmd, "--reasoning") == reasoning
     assert _flag_value(cmd, "-m") == model_path
     assert "-md" not in cmd
     assert _flag_value(cmd, "--spec-type") == "draft-mtp"
     assert _flag_value(cmd, "--spec-draft-n-max") == "4"
-    assert _command_runtime_signature(cmd) == _stack_prior_runtime_signature(runtime)
+    expected = _stack_prior_runtime_signature(runtime)
+    expected["flags"]["reasoning"] = reasoning
+    assert _command_runtime_signature(cmd) == expected
 
 
 def test_eval_batch_frontdoor_command_uses_declared_serving_shape(monkeypatch) -> None:

@@ -409,6 +409,7 @@ async def voice_turn(
                     n_tokens=voice_target.max_tokens,
                     skip_suffix=True,
                     on_chunk=sink,
+                    enable_thinking=False,
                 )
 
         try:

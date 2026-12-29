@@ -420,6 +420,7 @@ def test_live_frontdoor_openai_request(monkeypatch):
         assert str(request.url) == "http://localhost:8070/v1/chat/completions"
         payload = json.loads(request.content)
         assert payload["model"] == "frontdoor"
+        assert payload["chat_template_kwargs"]["enable_thinking"] is False
         assert payload["tools"] == va.FRONTDOOR_TOOLS
         assert payload["tool_choice"] == "auto"
         assert payload["messages"][0]["role"] == "system"
@@ -452,8 +453,9 @@ def test_lookup_synthesis_injects_local_datetime_into_system_message(monkeypatch
     app = FastAPI()
     app.state.ufh_voice_searcher = lambda *args, **kwargs: [{"title": "Forecast", "snippet": "Rain."}]
 
-    def llm_call(prompt, *, role, system_prompt):
+    def llm_call(prompt, *, role, system_prompt, enable_thinking):
         assert role == "frontdoor"
+        assert enable_thinking is False
         assert "Forecast: Rain." in prompt
         assert "Sunday, December 27, 2026, 14:05 UTC+02:00" in system_prompt
         return "Rain is expected."
