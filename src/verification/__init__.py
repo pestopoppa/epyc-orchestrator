@@ -34,6 +34,16 @@ from src.verification.patch_verifier import (
     parse_unified_diff,
     verify_patch,
 )
+from src.verification.sherlock_vulnerability import (
+    NodeRec,
+    WorkflowRec,
+    inject_faults,
+    receipt_json,
+    run_benchmark,
+    sherlock_verdict,
+    spec_verify_verdict,
+    synthetic_wal,
+)
 
 __all__ = [
     "verify_patch",
@@ -58,4 +68,13 @@ __all__ = [
     "DeterministicCheck",
     "deterministic_cascade_enabled",
     "verify_deterministic_cascade",
+    # RTG-SHERLOCK-VULNERABILITY-AND-SPEC-VERIFY-1 offline WAL replay/shadow simulator
+    "NodeRec",
+    "WorkflowRec",
+    "synthetic_wal",
+    "inject_faults",
+    "sherlock_verdict",
+    "spec_verify_verdict",
+    "run_benchmark",
+    "receipt_json",
 ]
