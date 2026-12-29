@@ -14,6 +14,7 @@ import sys
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from importlib import import_module
 from pathlib import Path
 from random import Random
 from statistics import mean, stdev
@@ -677,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--input", type=Path)
     mode.add_argument("--dry-run", "--offline-smoke", action="store_true")
     mode.add_argument("--live-url")
+    mode.add_argument("--provgauge-input", type=Path, help="audit a frozen memory evidence export")
+    p.add_argument("--provgauge-adapter", help="module:attribute identifying pinned audit adapters")
     p.add_argument("--model", default="local")
     p.add_argument("--timeout", type=float, default=60.0)
     p.add_argument("--out", type=Path)
@@ -684,6 +687,31 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seeds", nargs="+", type=int)
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
+    if args.provgauge_input is not None:
+        from scripts.autopilot.memdelta_provgauge import (
+            Adapters,
+            audit_export,
+            write_reports,
+        )
+
+        if not args.provgauge_adapter or args.out is None or args.out.suffix != ".json":
+            p.error("--provgauge-input requires --provgauge-adapter and --out ending in .json")
+        if args.arms is not None or args.seeds is not None:
+            p.error("set the case set and seed in the ProvGauge export")
+        module, separator, attribute = args.provgauge_adapter.partition(":")
+        if not separator or not module or not attribute:
+            p.error("--provgauge-adapter must be module:attribute")
+        try:
+            adapters = getattr(import_module(module), attribute)
+            if not isinstance(adapters, Adapters):
+                raise ValueError("the adapter attribute must be a ProvGauge Adapters instance")
+            report = audit_export(args.provgauge_input, adapters)
+            print(json.dumps(write_reports(report, args.out), sort_keys=True))
+        except (OSError, ValueError, ImportError, AttributeError, KeyError, TypeError) as exc:
+            p.error(str(exc))
+        return 0
+    if args.provgauge_adapter is not None:
+        p.error("--provgauge-adapter requires --provgauge-input")
     if args.dry_run or args.live_url is not None:
         options = {}
         if args.arms is not None:
