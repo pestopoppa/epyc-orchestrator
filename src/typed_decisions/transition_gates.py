@@ -70,20 +70,6 @@ FAST_WORKER_GATE_QUESTIONS: tuple[Question, ...] = (
 )
 
 _MODES = ("off", "shadow", "enforce")
-_FAST_WORKER_COMPLEX_REQUEST = re.compile(
-    r"\b(?:hotpotqa|(?:multi|cross)[\s_-]+(?:hop|document|passage|source|step)s?"
-    r"|long[\s_-]+context|complex\s+reasoning|step[\s_-]+by[\s_-]+step"
-    r"|(?:multiple|both|across|following)\s+(?:the\s+)?(?:documents|passages|sources)"
-    r"|prove|derive|solve|calculate|math(?:ematics|ematical)?|arithmetic"
-    r"|theorems?|equations?|integrals?|derivatives?"
-    r"|implement|debug|source code|code snippets?|programming|algorithms?"
-    r"|(?:write|generate|fix)\s+(?:\w+\s+){0,3}(?:code|function|program|script))\b"
-    r"|\b(?:document|passage|source)\s+(?:[2-9]|[1-9][0-9]+)\s*:"
-    r"|```|\\\[|\$[^$\n]+\$",
-    re.IGNORECASE,
-)
-
-
 def _mode(name: str, default: str = "off") -> str:
     raw = os.environ.get(name, default).strip().lower()
     return raw if raw in _MODES else "off"
@@ -135,11 +121,38 @@ def fast_worker_gate_max_chars() -> int:
     return min(32768, max(512, value))
 
 
+_FAST_WORKER_CODE_TASK = re.compile(
+    r"```|^\s*(?:def|class)\s+\w+|^\s*(?:import\s+\w+|from\s+[\w.]+\s+import\b)"
+    r"|\bcode[\s_-]+verifier\b"
+    r"|\bwhat\s+does\s+the\s+following\s+(?:\w+\s+){0,3}code\s+(?:print|output|return)"
+    r"|\bimplement\s+(?:\w+\s+){0,6}(?:algorithm|heap|tree|graph|trie|cache|sort|search|parser|"
+    r"compiler|function|class|solution)\b"
+    r"|\b(?:dataframe|pandas|numpy)\b|\bunit\s+tests?\b|\btracebacks?\b|\bstack\s+traces?\b"
+    r"|\bstd(?:in|out)\b|\bstandard\s+(?:input|output)\b|\btime\s+limit\b"
+    r"|\b(?:write|generate|fix)\s+(?:\w+\s+){0,3}(?:code|function|program|script)\b"
+    r"|\bdijkstra\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FAST_WORKER_MULTIDOC = re.compile(
+    r"\b(?:document|passage|source)\s+(?:[2-9]|[1-9][0-9]+)\s*:"
+    r"|\bhotpotqa\b|\b(?:multi|cross)[\s_-]+(?:hop|document|passage|source)s?\b",
+    re.IGNORECASE,
+)
+_FAST_WORKER_HEADING = re.compile(r"^\s{0,3}#{2,3}\s+\S", re.MULTILINE)
+
+
 def fast_worker_input_block_reason(prompt: str, context: str = "") -> str | None:
-    if len(prompt) + len(context) >= 1500:
-        return "long_context"
-    if _FAST_WORKER_COMPLEX_REQUEST.search(f"{prompt}\n{context}"):
-        return "complex_request"
+    """Surgical block: coding tasks and multi-document/multi-hop bridge tasks only.
+
+    Single-passage long context and math stay eligible for the 1.2B fast worker.
+    """
+    text = f"{prompt}\n{context}"
+    if _FAST_WORKER_CODE_TASK.search(text):
+        return "code_task"
+    if _FAST_WORKER_MULTIDOC.search(text):
+        return "multi_document"
+    if len(prompt) + len(context) >= 2000 and len(_FAST_WORKER_HEADING.findall(text)) >= 2:
+        return "multi_document"
     return None
 
 
@@ -394,6 +407,7 @@ def evaluate_post_frontdoor_gate(
     timeout_s: float = 1.5,
     client: Any = None,
     routing_effort: str | None = None,
+    confidence: float | None = None,
 ) -> TransitionGateResult | None:
     from src.routing.effort_controller import apply_threshold_delta, resolve_effort_profile
 
@@ -413,6 +427,8 @@ def evaluate_post_frontdoor_gate(
         "factual_risk_band": factual_risk_band,
         "active_requests": active_requests,
     }
+    if confidence is not None:
+        state["confidence"] = confidence
     return _run_gate(
         edge="post_frontdoor",
         mode=mode,
@@ -500,6 +516,8 @@ def evaluate_fast_worker_gate(
     state = {
         "request": _head_tail(request_text, 800),
         "context": _head_tail(context_text or "", 200),
+        "request_chars": len(request_text),
+        "context_chars": len(context_text or ""),
     }
     return _run_gate(
         edge="fast_worker_gate",

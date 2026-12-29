@@ -79,6 +79,7 @@ def test_degraded_fallback_is_narrow_when_priors_missing(monkeypatch):
         str(Role.WORKER_MATH),
         str(Role.WORKER_SUMMARIZE),
         str(Role.TOOLRUNNER),
+        "worker_fast",  # always chat-completions (native ChatML)
     }
 
 
@@ -119,6 +120,7 @@ def test_degraded_fallback_preserves_manifest_order_and_alias_policy(monkeypatch
         str(Role.CODER_ESCALATION),
         str(Role.FRONTDOOR),
         str(Role.TOOLRUNNER),
+        "worker_fast",  # always chat-completions (native ChatML)
     }
 
 

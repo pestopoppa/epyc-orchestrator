@@ -7,6 +7,7 @@ removed by RI-18c: its pre-registered DROP verdict.)
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -613,13 +614,16 @@ def _execute_direct_with_budget(
 
     if str(initial_role) == "frontdoor" and get_strict_solo_role() is None:
         from src.api.routes.worker_fast_tier0 import (
-            _TRANSPORT_ERRORS,
             _UNSUPPORTED_FIELDS,
+            dm_fast_worker_confidence,
             try_worker_fast_tier0,
+            verify_dm_fast_worker_draft,
         )
         from src.api.routes.worker_fast_routing import is_fast_worker_feature_ready
         from src.typed_decisions.transition_gates import (
             evaluate_fast_worker_gate,
+            evaluate_post_frontdoor_gate,
+            post_frontdoor_gate_mode,
             fast_worker_gate_max_chars,
             fast_worker_gate_mode,
             fast_worker_input_block_reason,
@@ -659,28 +663,49 @@ def _execute_direct_with_budget(
                             else request.prompt
                         )
                         sink = getattr(primitives, "chunk_sink", None)
+                        fw_kwargs: dict = {"role": "worker_fast", "n_tokens": min(default_tokens, 2048)}
+                        try:
+                            _params = inspect.signature(primitives.llm_call).parameters
+                            _var_kw = any(p.kind == p.VAR_KEYWORD for p in _params.values())
+                        except (TypeError, ValueError):
+                            _params, _var_kw = {}, False
+                        if "n_probs" in _params or _var_kw:
+                            fw_kwargs["n_probs"] = 2
+                        if "skip_suffix" in _params or _var_kw:
+                            fw_kwargs["skip_suffix"] = True
                         with sink(None) if callable(sink) else nullcontext():
-                            draft = primitives.llm_call(
-                                fw_prompt,
-                                role="worker_fast",
-                                n_tokens=min(default_tokens, 2048),
-                            )
+                            draft = primitives.llm_call(fw_prompt, **fw_kwargs)
                         read_meta = getattr(primitives, "get_last_inference_meta", None)
                         meta = read_meta() if callable(read_meta) else None
                         meta = meta if isinstance(meta, dict) else {}
-                        if (
-                            isinstance(draft, str)
-                            and draft.strip()
-                            and not draft.lstrip().startswith("[ERROR")
-                            and meta.get("completion_reason") not in _TRANSPORT_ERRORS
-                            and meta.get("role", "worker_fast") == "worker_fast"
-                            and not meta.get("usage_censored")
-                        ):
+                        accepted, reject_reason = verify_dm_fast_worker_draft(
+                            request.prompt, request.context or "", draft, meta
+                        )
+                        conf = dm_fast_worker_confidence(meta)
+                        if accepted and post_frontdoor_gate_mode() == "enforce":
+                            try:
+                                pf_res = evaluate_post_frontdoor_gate(
+                                    request_text=request.prompt,
+                                    candidate_answer=draft,
+                                    confidence=conf,
+                                )
+                                if pf_res is not None and pf_res.should_escalate:
+                                    accepted, reject_reason = False, "post_frontdoor_escalate"
+                            except Exception:
+                                log.debug("DM fast worker post gate failed open", exc_info=True)
+                        if accepted:
                             verified = {
                                 "answer": draft,
                                 "role": "worker_fast",
                                 "routing_strategy": f"{routing.routing_strategy}:dm_fast_worker_gate",
                             }
+                        else:
+                            gate_telemetry["dm_fast_worker_post_check"] = {
+                                "accepted": False,
+                                "reason": reject_reason,
+                                "confidence": conf,
+                            }
+                            verified = None
             except Exception:
                 log.debug("DM fast worker gate failed open", exc_info=True)
 
@@ -730,7 +755,6 @@ def _execute_direct_with_budget(
             should_use_consultation_cascade,
         )
 
-        import inspect
 
         from src.backends.repl_thinking_budget import budget_scope
 

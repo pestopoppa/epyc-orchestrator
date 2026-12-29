@@ -27,25 +27,44 @@ def test_fast_worker_default_threshold_and_override(monkeypatch):
     monkeypatch.setattr(gates, "_query_direct_binary_logprobs", Mock(return_value=(2, 0)))
 
     result = gates.evaluate_fast_worker_gate(request_text="Say hello.")
-    assert result.threshold == 0.95
-    assert not result.should_escalate
+    assert result.threshold == 0.78
+    assert result.should_escalate  # p=0.88 >= 0.78
 
-    monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "0.75")
-    assert gates.evaluate_fast_worker_gate(request_text="Say hello.").should_escalate
+    monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "0.95")
+    assert not gates.evaluate_fast_worker_gate(request_text="Say hello.").should_escalate
+
+
+def test_fast_worker_gate_state_has_real_scale(monkeypatch):
+    monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "enforce")
+    seen = {}
+
+    def fake_run(**kw):
+        seen.update(kw["state"])
+
+    monkeypatch.setattr(gates, "_run_gate", fake_run)
+    gates.evaluate_fast_worker_gate(request_text="x" * 900, context_text="y" * 300)
+    assert seen["request_chars"] == 900 and seen["context_chars"] == 300
 
 
 @pytest.mark.parametrize(
     ("prompt", "context", "reason"),
     [
-        ("x" * 1500, "", "long_context"),
-        ("Summarize", "x" * 1491, "long_context"),
-        ("Answer the multi-hop question.", "", "complex_request"),
-        ("Compare the claims.", "Document 1: rain\nDocument 2: snow", "complex_request"),
-        ("Solve for x.", "", "complex_request"),
-        ("Write a Python function.", "", "complex_request"),
+        ("Answer the multi-hop question.", "", "multi_document"),
+        ("Compare the claims.", "Document 1: rain\nDocument 2: snow", "multi_document"),
+        ("Bridge question.", "## A\n" + "x" * 1000 + "\n## B\n" + "y" * 1000, "multi_document"),
+        ("Write a Python function.", "", "code_task"),
+        ("Dijkstra shortest path:\n```python\nprint(1)\n```", "", "code_task"),
+        ("As a code verifier, judge this.", "", "code_task"),
+        ("What does the following Python code print?", "", "code_task"),
+        ("Implement an LRU cache.", "", "code_task"),
+        ("Fix the pandas DataFrame groupby.", "", "code_task"),
+        ("Why this traceback?", "", "code_task"),
+        ("Read from stdin within the time limit.", "", "code_task"),
+        ("def f(x):\n    return x", "", "code_task"),
+        ("import os\nWhat now?", "", "code_task"),
     ],
 )
-def test_complex_input_skips_fast_worker_classifier(monkeypatch, prompt, context, reason):
+def test_coding_and_multidoc_skip_fast_worker_classifier(monkeypatch, prompt, context, reason):
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "enforce")
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "0.05")
     query = Mock(return_value=(20, 0))
@@ -55,6 +74,21 @@ def test_complex_input_skips_fast_worker_classifier(monkeypatch, prompt, context
     assert result.decision == "no" and not result.should_escalate
     assert result.reason == reason
     query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "context"),
+    [
+        ("What is the magic number?", "filler sentence. " * 150 + "The magic number is 42."),
+        ("x" * 1600, ""),
+        ("Solve for x: 3x + 2 = 11. Calculate step by step.", ""),
+        ("Natalia sold 48 clips in April and half as many in May. How many in total? Calculate.", ""),
+        ("Summarize", "x" * 3000),
+        ("Question", "## Only heading\n" + "x" * 2500),
+    ],
+)
+def test_single_passage_and_math_stay_fast_worker_eligible(prompt, context):
+    assert gates.fast_worker_input_block_reason(prompt, context) is None
 
 
 def test_skillbank_uses_production_default_only(monkeypatch, tmp_path):

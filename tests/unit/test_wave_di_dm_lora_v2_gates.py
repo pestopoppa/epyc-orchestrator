@@ -58,6 +58,8 @@ def test_fast_gate_state_and_positive_key(monkeypatch):
     assert json.loads(state) == {
         "request": "x" * 400 + " ... " + "x" * 400,
         "context": "y" * 100 + " ... " + "y" * 100,
+        "request_chars": 801,
+        "context_chars": 201,
     }
     assert "A = yes | B = no" in prompt
     assert prompt.endswith("\ndecision: ")
@@ -151,7 +153,7 @@ def test_direct_fast_worker(
     )
     evaluate = Mock(
         return_value=gates.TransitionGateResult(
-            "fast_worker_gate", mode, "yes", True, 0.95, 0.99, 0.95, 2.12, 1, "threshold_met"
+            "fast_worker_gate", mode, "yes", True, 0.95, 0.99, 0.78, 2.12, 1, "threshold_met"
         )
     )
     monkeypatch.setattr(gates, "evaluate_fast_worker_gate", evaluate)
@@ -171,7 +173,8 @@ def test_direct_fast_worker(
         assert routing.uncertainty_gate["dm_fast_worker_gate"]["mode"] == mode
     if attempted:
         assert mock_llm_primitives.llm_call.call_args_list[0] == call(
-            f"{request.context}\n\n{request.prompt}", role="worker_fast", n_tokens=32
+            f"{request.context}\n\n{request.prompt}", role="worker_fast", n_tokens=32,
+            n_probs=2, skip_suffix=True,
         )
     if accepted:
         assert response.routed_to == "worker_fast"
@@ -181,6 +184,87 @@ def test_direct_fast_worker(
     else:
         assert response.routed_to == "frontdoor"
         assert response.answer == "Frontdoor answer"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "draft", "meta", "reason"),
+    [
+        ("Describe rainfall.", "Rain falls", {"completion_reason": "length"}, "truncated:length"),
+        ("Describe rainfall.", "Rain falls", {"confidence": 0.3}, "low_confidence"),
+        ("Answer in <answer>...</answer> tags.", "Rain falls", {}, "missing_answer_tags"),
+        ("Give the final number after ####.", "It is 4", {}, "missing_hash_marker"),
+        ("Describe rainfall.", "Rain falls", {"role": "frontdoor"}, "redirected_role"),
+        ("Describe rainfall.", "Rain falls", {"usage_censored": True}, "usage_censored"),
+        ("Describe rainfall.", "Rain falls", "PF_ESCALATE", "post_frontdoor_escalate"),
+    ],
+)
+def test_direct_fast_worker_post_check_falls_back(
+    monkeypatch, mock_llm_primitives, mock_app_state, prompt, draft, meta, reason
+):
+    monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "enforce")
+    monkeypatch.setattr(
+        "src.api.routes.worker_fast_routing.is_fast_worker_feature_ready", lambda _f: True
+    )
+    monkeypatch.setattr(direct_stage, "uncertainty_gate_mode", lambda: "off")
+    monkeypatch.setattr(direct_stage, "_should_formalize", lambda p: (False, None))
+    monkeypatch.setattr(direct_stage, "score_completed_task", Mock())
+    monkeypatch.setattr(worker_fast_tier0, "try_worker_fast_tier0", Mock(return_value=None))
+    monkeypatch.setattr(
+        "src.proactive_delegation.consultation_cascade.should_use_consultation_cascade",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        gates,
+        "evaluate_fast_worker_gate",
+        Mock(
+            return_value=gates.TransitionGateResult(
+                "fast_worker_gate", "enforce", "yes", True, 0.95, 0.99, 0.78, 2.12, 1, "threshold_met"
+            )
+        ),
+    )
+    if meta == "PF_ESCALATE":
+        meta = {}
+        monkeypatch.setenv("ORCHESTRATOR_DM_POST_FRONTDOOR_GATE", "enforce")
+        monkeypatch.setattr(
+            gates,
+            "evaluate_post_frontdoor_gate",
+            Mock(
+                return_value=gates.TransitionGateResult(
+                    "post_frontdoor", "enforce", "yes", True, 0.9, 0.9, 0.62, 2.0, 1, "threshold_met"
+                )
+            ),
+        )
+    mock_llm_primitives.llm_call.side_effect = [draft, "Frontdoor answer"]
+    mock_llm_primitives.get_last_inference_meta.return_value = meta
+    routing = RoutingResult("direct", {}, False, routing_strategy="unit")
+    request = ChatRequest(prompt=prompt, context="Background", max_tokens=32)
+    response = direct_stage._execute_direct(
+        request, routing, mock_llm_primitives, mock_app_state, time.perf_counter(), "frontdoor"
+    )
+    assert response.routed_to == "frontdoor" and response.answer == "Frontdoor answer"
+    check = routing.uncertainty_gate["dm_fast_worker_post_check"]
+    assert check["accepted"] is False and check["reason"].startswith(reason)
+
+
+def test_verify_dm_fast_worker_draft_accepts_and_uses_logprobs():
+    v = worker_fast_tier0.verify_dm_fast_worker_draft
+    assert v("Describe rainfall.", "", "Rain falls", {"confidence": 0.9}) == (True, "ok")
+    ok, why = v(
+        "Describe rainfall.", "", "x",
+        {"completion_probabilities": [{"logprob": -2.0, "top_logprobs": []}]},
+    )
+    assert not ok and why.startswith("low_confidence")
+    assert not v("Write exactly 3 words.", "", "one two", {})[0]
+
+
+def test_worker_fast_routes_via_chat_completions(monkeypatch):
+    from src import chat_completions_roles as cc
+
+    monkeypatch.delenv(cc.ENV_VAR, raising=False)
+    assert "worker_fast" in cc.static_chat_completions_roles()
+    assert "worker_fast" in cc.chat_completions_roles()
+    monkeypatch.setenv(cc.ENV_VAR, "frontdoor")
+    assert "worker_fast" not in cc.static_chat_completions_roles()
 
 
 def test_evaluator_renders_and_replays_predicted_key(monkeypatch):
@@ -253,7 +337,7 @@ def test_fast_gate_controls(monkeypatch):
     for name in ("GATE", "THRESHOLD", "MAX_CHARS"):
         monkeypatch.delenv(f"ORCHESTRATOR_DM_FAST_WORKER_{name}", raising=False)
     assert gates.fast_worker_gate_mode() == "off"
-    assert gates.fast_worker_gate_threshold() == 0.95
+    assert gates.fast_worker_gate_threshold() == 0.78
     assert gates.fast_worker_gate_max_chars() == 12000
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_GATE", "invalid")
     monkeypatch.setenv("ORCHESTRATOR_DM_FAST_WORKER_THRESHOLD", "1")

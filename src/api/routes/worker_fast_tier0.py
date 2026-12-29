@@ -252,3 +252,70 @@ def try_worker_fast_tier0(
     except Exception:
         log.debug("worker_fast Tier-0 failed open", exc_info=True)
     return None
+
+
+def _dm_fast_worker_min_confidence() -> float:
+    try:
+        value = float(os.environ.get("ORCHESTRATOR_DM_FAST_WORKER_MIN_CONFIDENCE", "0.60"))
+    except ValueError:
+        return 0.60
+    return value if math.isfinite(value) else 0.60
+
+
+def dm_fast_worker_confidence(meta: dict) -> float | None:
+    """Token confidence from meta['confidence'] or exp(mean_logprob) of completion_probabilities."""
+    confidence = meta.get("confidence")
+    if confidence is None and (rows := meta.get("completion_probabilities")):
+        mean = summarize_completion_probabilities(rows, tail_window=len(rows)).mean_logprob
+        confidence = math.exp(mean) if mean is not None else None
+    try:
+        return float(confidence) if confidence is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def verify_dm_fast_worker_draft(
+    prompt: str,
+    context: str,
+    draft: str,
+    meta: dict | None,
+    *,
+    min_confidence: float | None = None,
+) -> tuple[bool, str]:
+    """Post-generation check of a DM-gated worker_fast draft. Returns (accepted, reason)."""
+    meta = meta if isinstance(meta, dict) else {}
+    if min_confidence is None:
+        min_confidence = _dm_fast_worker_min_confidence()
+    if not isinstance(draft, str) or not draft.strip():
+        return False, "empty_draft"
+    if draft.lstrip().startswith("[ERROR"):
+        return False, "error_response"
+    reason = meta.get("completion_reason")
+    if reason in _TRANSPORT_ERRORS:
+        return False, f"transport_error:{reason}"
+    if reason in _TRUNCATED:
+        return False, f"truncated:{reason}"
+    if meta.get("role", "worker_fast") != "worker_fast":
+        return False, "redirected_role"
+    if meta.get("usage_censored"):
+        return False, "usage_censored"
+    confidence = dm_fast_worker_confidence(meta)
+    if confidence is not None and math.isfinite(confidence) and confidence < min_confidence:
+        return False, f"low_confidence:{confidence:.3f}"
+    task = f"{prompt}\n{context or ''}"
+    if "<answer>" in task and "</answer>" in task and not ("<answer>" in draft and "</answer>" in draft):
+        return False, "missing_answer_tags"
+    if "####" in task and "####" not in draft:
+        return False, "missing_hash_marker"
+    constraints = parse_verifiable_constraints(prompt, context or "")
+    if constraints:
+        ok, why = verify_tier0_output(
+            draft,
+            constraints,
+            confidence=confidence,
+            min_confidence=min_confidence,
+            completion_reason=reason,
+        )
+        if not ok:
+            return False, f"tier0:{why}"
+    return True, "ok"

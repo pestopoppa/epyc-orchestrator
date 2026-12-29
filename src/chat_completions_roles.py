@@ -44,6 +44,11 @@ except Exception:  # pragma: no cover - catastrophic import fallback
 
 ENV_VAR = "ORCHESTRATOR_USE_CHAT_COMPLETIONS_ROLES"
 
+# worker_fast (LFM2.5-1.2B-Instruct) needs its native GGUF ChatML template; raw /completion
+# leaves it un-templated. Admitted by default (backend routing + chat.py template-skip both
+# read static_chat_completions_roles); an explicit env override wins.
+ALWAYS_CHAT_COMPLETIONS_ROLES = frozenset({"worker_fast"})
+
 
 def _live_chat_completions_roles() -> set[str]:
     """Return live roles that the generated priors mark as chat-completions users."""
@@ -65,6 +70,8 @@ def _live_chat_completions_roles() -> set[str]:
             and acceleration.get("enable_thinking") is False
         ):
             roles.add(role)
+    if roles:
+        roles |= ALWAYS_CHAT_COMPLETIONS_ROLES
     return roles
 
 
@@ -112,7 +119,7 @@ def _degraded_chat_completions_roles() -> set[str]:
             elif mode == "worker_pool" and meta.get("worker_type") == "explore":
                 roles.add(role_value)
 
-    return roles
+    return roles | ALWAYS_CHAT_COMPLETIONS_ROLES
 
 
 def static_chat_completions_roles() -> set[str]:
