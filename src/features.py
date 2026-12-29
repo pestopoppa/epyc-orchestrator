@@ -700,6 +700,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("explicit_giveup_tool", False, False, "EXPLICIT_GIVEUP_TOOL", "HARNESS-EXPLICIT-GIVEUP-TOOL-1: expose explicit give_up structured-abstention tool that hands a typed artifact to architect_critic via escalation (default off)", env_on="1", env_off="0"),
     FeatureSpec("scaffold_then_nothink_composite", False, False, "SCAFFOLD_THEN_NOTHINK_COMPOSITE", "T1.1/T1.2: scaffold-then-nothink composite executor (scaffold reasoner -> control-token neutralisation -> nothink beneficiary with single combined monotonic wall-clock timing; default off)", env_on="1", env_off="0"),
     # Debug/Development
+    FeatureSpec("routing_propensity_log", False, False, "ROUTING_PROPENSITY_LOG", "RTG-PROPENSITY-IPS-OPE-1: boundary-band exploration propensity JSONL logging for IPS/DR off-policy routing evaluation (default off)", env_on="1", env_off="0"),
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
 
@@ -1371,6 +1372,7 @@ class Features:
     worker_task_brief: bool = False  # WORKER-TASK-BRIEF: typed task brief after stable prefix + bounded acceptance runner (default off)
     gpu_np_budget_admission: bool = False  # TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget surface (default off)
     explicit_giveup_tool: bool = False  # HARNESS-EXPLICIT-GIVEUP-TOOL-1: explicit give_up tool (default off)
+    routing_propensity_log: bool = False  # RTG-PROPENSITY-IPS-OPE-1: boundary propensity logging (default off)
     scaffold_then_nothink_composite: bool = False  # T1.1/T1.2: scaffold-then-nothink composite executor (default off)
 
     # Debug/Development
