@@ -77,6 +77,7 @@ def test_compile_merges_same_model_roles(tmp_path: Path) -> None:
                         "architecture": "qwen35moe",
                         "size_gb": 37,
                         "ctx_max": 131072,
+                        "ctx_model_max": 131072,
                         "n_layer": 64,
                         "attention_layers": 16,
                     },
@@ -91,6 +92,7 @@ def test_compile_merges_same_model_roles(tmp_path: Path) -> None:
                         "architecture": "qwen35moe",
                         "size_gb": 37,
                         "ctx_max": 131072,
+                        "ctx_model_max": 131072,
                     },
                     "performance": {"coder_suite": "29/30 (97%)"},
                     "acceleration": {"type": "none", "lookup": False},
@@ -103,6 +105,7 @@ def test_compile_merges_same_model_roles(tmp_path: Path) -> None:
                         "architecture": "qwen35moe",
                         "size_gb": 37,
                         "ctx_max": 131072,
+                        "ctx_model_max": 131072,
                     },
                     "performance": {"long_context": "27/27 (100%)"},
                     "acceleration": {"type": "none", "lookup": False},
@@ -167,6 +170,7 @@ def test_compile_projects_quality_score_as_overall_quality(tmp_path: Path) -> No
                         "architecture": "qwen35moe",
                         "size_gb": 69,
                         "ctx_max": 16384,
+                        "ctx_model_max": 16384,
                     },
                     "performance": {"quality_score": "2.57/3", "baseline_tps": 5.3},
                     "acceleration": {
@@ -220,6 +224,7 @@ def test_compile_accepts_structured_thinking_control_evidence(tmp_path: Path) ->
                         "architecture": "ssm_moe_hybrid",
                         "size_gb": 45,
                         "ctx_max": 262144,
+                        "ctx_model_max": 262144,
                     },
                     "performance": {
                         "long_context_quality": "25/27 (93%)",
@@ -288,6 +293,7 @@ def test_compile_merges_shared_alias_mismatch_into_runtime_model(tmp_path: Path)
                         "architecture": "gemma4",
                         "size_gb": 16,
                         "ctx_max": 16384,
+                        "ctx_model_max": 16384,
                     },
                     "performance": {"quality_pct": 90, "baseline_tps": 44.7},
                     "acceleration": {"type": "speculative_decoding", "spec_type": "mtp"},
@@ -300,6 +306,7 @@ def test_compile_merges_shared_alias_mismatch_into_runtime_model(tmp_path: Path)
                         "architecture": "dense",
                         "size_gb": 4.4,
                         "ctx_max": 32768,
+                        "ctx_model_max": 32768,
                     },
                     "performance": {"quality_pct": 88, "baseline_tps": 12.4},
                     "acceleration": {"type": "none", "lookup": False},
@@ -444,6 +451,7 @@ def test_compile_enriches_context_and_thinking_from_research_registry(tmp_path: 
                         "path": "/mnt/raid0/llm/models/Qwen_Qwen3.6-35B-A3B-Q8_0.gguf",
                         "quant": "Q8_0",
                         "max_context": 262144,
+                        "ctx_model_max": 262144,
                         "disable_thinking": True,
                     }
                 }
@@ -478,6 +486,7 @@ def test_compile_uses_role_endpoint_for_dedicated_vision_role(tmp_path: Path) ->
                         "architecture": "dense",
                         "size_gb": 4.4,
                         "ctx_max": 32768,
+                        "ctx_model_max": 32768,
                         "mmproj_path": "/models/mmproj.gguf",
                     },
                     "candidate_roles": ["vision"],
@@ -680,6 +689,7 @@ def test_compile_preserves_benchmark_only_server_model_role(tmp_path: Path) -> N
         "Missing enable_thinking compatibility evidence",
         "Missing quality suite_vector evidence",
         "Missing structured ctx_max",
+        "Missing structured ctx_model_max",
     ]
 
 
@@ -810,3 +820,47 @@ def test_compile_records_null_ctx_model_max_when_no_native_evidence(
     # The field is present in the contract even with no native evidence.
     assert "ctx_model_max" in model
     assert model["ctx_model_max"] is None
+
+
+def test_missing_ctx_model_max_is_known_gap_and_blocks_strict_compile(tmp_path: Path) -> None:
+    lean_path = _write_yaml(
+        tmp_path / "lean.yaml",
+        {
+            "server_mode": {
+                "frontdoor": {
+                    "port": 8070,
+                    "model": "Qwen_Qwen3.6-35B-A3B-Q8_0.gguf",
+                    "model_role": "frontdoor",
+                }
+            },
+            "roles": {
+                "frontdoor": {
+                    "model": {
+                        "name": "Qwen3.6-35B-A3B-Q8_0",
+                        "quant": "Q8_0",
+                        "ctx_max": 16384,
+                    }
+                }
+            },
+        },
+    )
+    compiled = compile_model_descriptors(
+        lean_registry_path=lean_path, research_registry_path=None, allow_incomplete=True
+    )
+    assert "Missing structured ctx_model_max" in compiled["models"][0]["known_gaps"]
+    with pytest.raises(DescriptorCompileError, match="ctx_model_max"):
+        compile_model_descriptors(
+            lean_registry_path=lean_path, research_registry_path=None, allow_incomplete=False
+        )
+
+
+def test_live_registry_models_all_have_ctx_model_max() -> None:
+    compiled = compile_model_descriptors(
+        lean_registry_path=Path("orchestration/model_registry.yaml"),
+        research_registry_path=None,
+        allow_incomplete=True,
+    )
+    assert compiled["models"]
+    for model in compiled["models"]:
+        assert model["ctx_model_max"] is not None, model["model_id"]
+        assert "Missing structured ctx_model_max" not in model["known_gaps"], model["model_id"]

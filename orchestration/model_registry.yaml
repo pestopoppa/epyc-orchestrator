@@ -324,6 +324,7 @@ worker_pool:
       threads: 16
       slots: 16
       ctx: 131072
+      ctx_model_max: 128000
       context_length: 131072
       memory_gb: 1.0
       task_types:
@@ -7815,6 +7816,7 @@ server_mode:
       size_gb: 17.3
       architecture: qwen3vlmoe
       ctx_max: 262144
+      ctx_model_max: 262144
     previous_model: Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf
     memory_gb: 18.3
     vram_mb: 21049
@@ -8139,6 +8141,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: false
@@ -8203,6 +8206,7 @@ roles:
       size_gb: 27.05
       architecture: qwen35
       ctx_max: 262144
+      ctx_model_max: 262144
       use_chat_api: true
       disable_thinking: false
       reasoning: auto
@@ -8298,6 +8302,7 @@ roles:
       attention_layers: 10
       mtp_capable: true
       ctx_max: 1048576
+      ctx_model_max: 1048576
       shared_gguf_with: frontdoor
       use_chat_api: true
       disable_thinking: false
@@ -8370,6 +8375,7 @@ roles:
       quant: AD-MXFP4
       architecture: deepseek41
       ctx_max: 1048576
+      ctx_model_max: 1048576
       split_count: 10
       use_chat_api: true
       size_gb: 403.3
@@ -8426,6 +8432,7 @@ roles:
       size_gb: 27.05
       architecture: qwen35
       ctx_max: 262144
+      ctx_model_max: 262144
       use_chat_api: true
       disable_thinking: false
       reasoning: auto
@@ -8527,6 +8534,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: false
@@ -8595,6 +8603,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: false
@@ -8667,6 +8676,7 @@ roles:
       experts_total: 128
       experts_used: 8
       ctx_max: 262144
+      ctx_model_max: 262144
       previous_model: Qwen2.5-VL-7B-Instruct-Q4_K_M (swapped 2026-07-31; MMMU-250 63.6% vs 52.4%, +11.2 pp, paired exact McNemar p=0.0011)
     thinking_control:
       mode: native_no_thinking_toggle
@@ -8761,6 +8771,7 @@ roles:
       architecture: qwen3vlmoe
       experts_used: 8
       ctx_max: 262144
+      ctx_model_max: 262144
       shared_gguf_with: worker_vision
     thinking_control:
       mode: native_no_thinking_toggle
@@ -8829,6 +8840,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: false
@@ -8902,6 +8914,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: false
@@ -8975,6 +8988,7 @@ roles:
       quant: Q8_0
       size_gb: 27.05
       architecture: qwen35
+      ctx_model_max: 262144
       mtp_capable: true
     artifact_status:
       download: present
@@ -9081,6 +9095,7 @@ roles:
       size_gb: 30.64
       architecture: qwen4exp
       ctx_max: 1048576
+      ctx_model_max: 1048576
       mtp_capable: true
       use_chat_api: true
       disable_thinking: true
@@ -9111,6 +9126,7 @@ roles:
       quant: AD-MXFP4
       architecture: deepseek41
       ctx_max: 1048576
+      ctx_model_max: 1048576
       split_count: 10
       use_chat_api: true
       size_gb: 403.3

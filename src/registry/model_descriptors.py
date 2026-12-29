@@ -1122,6 +1122,8 @@ def _descriptor_gaps(descriptor: dict[str, Any]) -> list[str]:
             gaps.append("Missing enable_thinking compatibility evidence")
     if descriptor["ctx_max"] is None:
         gaps.append("Missing structured ctx_max")
+    if descriptor.get("ctx_model_max") is None:
+        gaps.append("Missing structured ctx_model_max")
     return gaps
 
 
