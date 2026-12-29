@@ -27,7 +27,14 @@ __all__ = [
 ]
 
 _TIERS = ("gpu0", "gpu1", "cpu", "other")
-_PORT_TIER = {8070: "gpu0", 8083: "gpu1", 8074: "cpu", 8102: "cpu"}
+_PORT_TIER = {8070: "gpu0", 8102: "gpu0", 8083: "gpu1", 8074: "cpu"}
+_ROLE_PORT = {
+    "frontdoor": 8070,
+    "worker_fast": 8102,
+    "coder_escalation": 8083,
+    "architect_critic": 8083,
+    "architect_general": 8074,
+}
 
 
 def decoupled_cost_utility_enabled() -> bool:
@@ -71,12 +78,12 @@ class RoleSpeedProfile:
 
 
 DEFAULT_ROLE_SPEED_PROFILES: Mapping[str, RoleSpeedProfile] = {
-    # Real EPYC 9655 + dual MI210 (v14.2.2) steady-state priors (overridden by live_lineup.json).
-    "worker_fast": RoleSpeedProfile("worker_fast", 2500.0, 110.0, 30.0, 12.77, 16, "cpu"),
-    "frontdoor": RoleSpeedProfile("frontdoor", 2200.0, 194.6, 40.0, 12.77, 4, "gpu0"),
-    "coder_escalation": RoleSpeedProfile("coder_escalation", 1400.0, 78.0, 50.0, 12.77, 4, "gpu1"),
-    "architect_critic": RoleSpeedProfile("architect_critic", 1400.0, 78.0, 50.0, 12.77, 4, "gpu1"),
-    "architect_general": RoleSpeedProfile("architect_general", 160.0, 15.4, 80.0, 12.77, 4, "cpu"),
+    # Real EPYC 9655 + dual MI210 (v14.2.2/v14.2.3) steady-state priors (overridden by live_lineup.json).
+    "worker_fast": RoleSpeedProfile("worker_fast", 3000.0, 436.0, 25.0, 12.77, 16, "gpu0"),
+    "frontdoor": RoleSpeedProfile("frontdoor", 2200.0, 280.0, 40.0, 12.77, 4, "gpu0"),
+    "coder_escalation": RoleSpeedProfile("coder_escalation", 1600.0, 194.6, 50.0, 12.77, 4, "gpu1"),
+    "architect_critic": RoleSpeedProfile("architect_critic", 1600.0, 194.6, 50.0, 12.77, 4, "gpu1"),
+    "architect_general": RoleSpeedProfile("architect_general", 160.0, 15.4, 80.0, 4.57, 4, "cpu"),
 }
 
 
@@ -114,6 +121,9 @@ def _snap_matches(profile: RoleSpeedProfile, snap: SlotPrefixSnapshot) -> bool:
         port = urlparse(snap.server_url).port
     except ValueError:
         return False
+    expected_port = _ROLE_PORT.get(profile.role)
+    if expected_port is not None and port is not None:
+        return port == expected_port
     return _PORT_TIER.get(port or -1, "other") == profile.hardware_tier
 
 

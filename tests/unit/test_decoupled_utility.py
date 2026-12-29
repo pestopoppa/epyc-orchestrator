@@ -125,3 +125,18 @@ def test_profile_overrides_bounded():
     p = get_regime_profile(LoadRegime.BALANCED, {"lambda_ms_scale": 1e9, "architect_threshold_delta": -9, "bogus": 1})
     assert p.lambda_ms_scale == 4.0 and p.architect_threshold_delta == -0.5
     assert get_regime_profile(LoadRegime.BALANCED, {"lambda_ms_scale": float("nan")}).lambda_ms_scale == 1.0
+
+
+def test_calibrated_priors_and_port_isolation_gpu0():
+    profs = du.DEFAULT_ROLE_SPEED_PROFILES
+    assert profs["worker_fast"].decode_tps == 436.0 and profs["worker_fast"].hardware_tier == "gpu0"
+    assert profs["frontdoor"].decode_tps == 280.0 and profs["frontdoor"].hardware_tier == "gpu0"
+    assert profs["coder_escalation"].decode_tps == 194.6 and profs["coder_escalation"].hardware_tier == "gpu1"
+    assert profs["architect_critic"].decode_tps == 194.6 and profs["architect_critic"].hardware_tier == "gpu1"
+    assert profs["architect_general"].decode_tps == 15.4 and profs["architect_general"].kvpcspl2_reload_speedup == 4.57
+    m = HardwareCostModel()
+    busy_8070 = [snap(8070, True, i=k) for k in range(4)]
+    wf = m.expected_latency_ms("worker_fast", 500, 100, slot_snapshots=busy_8070)
+    fd = m.expected_latency_ms("frontdoor", 500, 100, slot_snapshots=busy_8070)
+    assert wf.busy_slots == 0 and wf.queue_wait_ms == 0.0
+    assert fd.busy_slots == 4 and fd.queue_wait_ms > 0.0
