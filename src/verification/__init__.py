@@ -8,6 +8,15 @@ hook contract consumed by Wave-2 B1.
 
 from __future__ import annotations
 
+from src.verification.deterministic_cascade import (
+    DEFAULT_CHECKS,
+    CascadeDecision,
+    CascadeVerdict,
+    CheckResult,
+    DeterministicCheck,
+    deterministic_cascade_enabled,
+    verify_deterministic_cascade,
+)
 from src.verification.patch_pre_gate import (
     ESCALATE_ON_VERDICT,
     PreGateSignal,
@@ -41,4 +50,12 @@ __all__ = [
     "should_escalate_patch",
     "PreGateSignal",
     "ESCALATE_ON_VERDICT",
+    # RTG-DET-VERIFIER-FIRST-CASCADE-1 sub-10ms deterministic cascade
+    "CascadeDecision",
+    "CascadeVerdict",
+    "CheckResult",
+    "DEFAULT_CHECKS",
+    "DeterministicCheck",
+    "deterministic_cascade_enabled",
+    "verify_deterministic_cascade",
 ]

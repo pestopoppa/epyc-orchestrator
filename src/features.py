@@ -239,6 +239,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("direct_deterministic_tools", False, False, "DIRECT_DETERMINISTIC_TOOLS", "Opt-in fast 1-2 turn deterministic tool loop (Pack 1 symbolic + Pack 2 text/datetime/json) for frontdoor and specialist roles in direct_stage with fail-open fallback; default off"),
     FeatureSpec("architect_deterministic_tools", False, False, "ARCHITECT_DETERMINISTIC_TOOLS", "Opt-in Pack 1/2 deterministic JSON tool loop in architect_general (:8074) delegation; default off per 2026-12-29 A/B NO-GO"),
     FeatureSpec("worker_fast_symbolic_tools", False, False, "WORKER_FAST_SYMBOLIC_TOOLS", "Opt-in deterministic SymPy/Python-math tool loop for worker_fast (:8102), max 2 tool turns with fail-open fallback to frontdoor; default off"),
+    FeatureSpec("det_verifier_cascade", False, False, "DET_VERIFIER_CASCADE", "RTG-DET-VERIFIER-FIRST-CASCADE-1: sub-10ms AST/JSON/arithmetic/format deterministic verifier cascade pre-filter; default off"),
     # TOC-SP-6: chronological per-task trajectory artifact (also needs ORCHESTRATOR_TRAJECTORY_ARTIFACT_DIR)
     FeatureSpec("trajectory_artifact", False, True, "TRAJECTORY_ARTIFACT", "Write a per-task chronological trajectory-artifact JSONL (TOC-SP-6)"),
     # Output spill
@@ -1134,6 +1135,7 @@ class Features:
     direct_deterministic_tools: bool = False  # deterministic tool loop for frontdoor/specialists in direct_stage
     architect_deterministic_tools: bool = False  # opt-in JSON tool loop in architect_general (:8074); A/B NO-GO
     worker_fast_symbolic_tools: bool = False  # deterministic SymPy/Python-math tool loop on worker_fast
+    det_verifier_cascade: bool = False  # RTG-DET-VERIFIER-FIRST-CASCADE-1 sub-10ms deterministic verifier cascade; default off
 
     # Claude Code Local Integration (CC Local)
     claude_code_mcp_chat: bool = False  # MCP tools for delegating chat to running orchestrator
