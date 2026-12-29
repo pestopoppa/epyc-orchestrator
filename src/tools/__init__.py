@@ -65,4 +65,12 @@ def register_all_tools(registry: ToolRegistry) -> int:
     except ImportError as e:
         logger.debug("Compute tools not available: %s", e)
 
+    # Deterministic Pack 1 + Pack 2 tools (read-only, all worker/orchestrator roles)
+    try:
+        from src.tools.worker_fast_tools import register_deterministic_tools
+
+        count += register_deterministic_tools(registry)
+    except ImportError as e:
+        logger.debug("Deterministic tools not available: %s", e)
+
     return count

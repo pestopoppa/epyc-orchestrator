@@ -725,3 +725,99 @@ def select_packs_for_prompt(prompt: str, context: str = "") -> tuple[str, ...]:
     ):
         packs.insert(0, "symbolic")
     return tuple(packs)
+
+
+_PACK_CATEGORY = {"symbolic": "MATH", "text_structure": "DATA", "datetime": "DATA", "json_data": "DATA"}
+
+
+def _make_registry_handler(det: DeterministicToolRegistry, name: str) -> Callable[..., Any]:
+    def handler(**kwargs: Any) -> Any:
+        out = det.dispatch(name, kwargs)
+        if not out.get("ok"):
+            raise ValueError(out.get("error") or "deterministic tool failed")
+        return out["result"]
+
+    handler.__name__ = f"deterministic_{name}"
+    return handler
+
+
+def register_deterministic_tools(
+    registry: Any, det_registry: DeterministicToolRegistry | None = None
+) -> int:
+    """Register Pack 1 + Pack 2 deterministic tools as read-only ToolRegistry tools.
+
+    Idempotent: names already registered are skipped. Grants least-privilege
+    access (this tool only) to the shared worker/orchestrator role set.
+    Returns the number of newly registered tools.
+    """
+    from src.tool_registry import SideEffect, Tool, ToolCategory
+    from src.tools.compute import WORKER_COMPUTE_ROLES, grant_compute_permissions
+
+    det = det_registry or build_default_worker_fast_registry(include_symbolic=True)
+    count = 0
+    for spec in det.list_specs():
+        if spec.network:
+            continue
+        if spec.name not in registry._tools:  # noqa: SLF001
+            props = spec.schema.get("properties", {}) or {}
+            required = set(spec.schema.get("required", []) or [])
+            params = {
+                k: {**(v if isinstance(v, dict) else {}), "required": k in required}
+                for k, v in props.items()
+            }
+            registry.register_tool(
+                Tool(
+                    name=spec.name,
+                    description=spec.description,
+                    category=getattr(ToolCategory, _PACK_CATEGORY.get(spec.pack, "DATA")),
+                    parameters=params,
+                    handler=_make_registry_handler(det, spec.name),
+                    side_effects=[SideEffect.READ_ONLY.value],
+                    destructive=False,
+                    allowed_callers=["direct", "chain"],
+                ),
+                update=True,
+            )
+            count += 1
+        grant_compute_permissions(
+            registry, roles=(*WORKER_COMPUTE_ROLES, "worker_coder"), tool_name=spec.name
+        )
+    return count
+
+
+_HINT_USAGE = {
+    "math_eval": "exact arithmetic expression",
+    "symbolic_solve": "solve equations exactly",
+    "symbolic_transform": "simplify/expand/factor/diff/integrate",
+    "python_math": "exact number theory/combinatorics",
+    "text_stats_regex": "exact char/word/line/regex counts",
+    "datetime_calc": "exact date/weekday/timezone math",
+    "json_query": "query/aggregate JSON data",
+}
+
+
+def build_deterministic_tool_prompt_hint(
+    prompt: str,
+    context: str = "",
+    *,
+    packs: Iterable[str] | None = None,
+    dm_decision: str | None = None,
+    registry: DeterministicToolRegistry | None = None,
+) -> str:
+    """Compact hint naming ONLY tools of matching packs; "" when nothing matches."""
+    selected = select_packs_for_prompt(prompt or "", context or "")
+    if packs is not None:
+        allowed = set(packs)
+        selected = tuple(p for p in selected if p in allowed)
+    if not selected:
+        return ""
+    det = registry or build_default_worker_fast_registry(include_symbolic=True)
+    lines = []
+    for spec in det.list_specs(selected):
+        lines.append(f"- {spec.name}: {_HINT_USAGE.get(spec.name, spec.description.split('.')[0])}")
+    if not lines:
+        return ""
+    head = "Exact deterministic tools available; call them instead of computing by hand"
+    if dm_decision:
+        head += f" (DM: {dm_decision})"
+    return head + ":\n" + "\n".join(lines)

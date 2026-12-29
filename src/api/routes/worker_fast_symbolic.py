@@ -12,10 +12,16 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from src.api.routes.worker_fast_tier0 import verify_dm_fast_worker_draft
-from src.tools.worker_fast_tools import build_default_worker_fast_registry, select_packs_for_prompt
+from src.tools.worker_fast_tools import (
+    DeterministicToolRegistry,
+    build_default_worker_fast_registry,
+    build_deterministic_tool_prompt_hint,
+    select_packs_for_prompt,
+)
 
 log = logging.getLogger(__name__)
 
@@ -61,16 +67,18 @@ def _tool_call_fields(tc: dict[str, Any]) -> tuple[str, str, Any]:
     return str(tc.get("id") or f"call_{name}"), name, args
 
 
-def run_worker_fast_symbolic(
+def run_role_deterministic_tools(
     request,
     primitives,
     routing_strategy,
     *,
-    max_tokens: int = 1024,
+    role: str,
+    max_tokens: int,
+    packs: Sequence[str] | None = None,
+    registry: DeterministicToolRegistry | None = None,
     max_tool_turns: int = 2,
-    packs: tuple[str, ...] | None = None,
-) -> dict | None:
-    """Run the bounded tool loop. Returns a verified dict or None (fall back).
+) -> dict[str, Any] | None:
+    """Run the bounded (<=2 turn) tool loop for any role. Dict or None (fail open).
 
     ``packs`` restricts the selected packs (e.g. ``("symbolic",)`` for the alias flag).
     """
@@ -84,13 +92,19 @@ def run_worker_fast_symbolic(
             selected = tuple(p for p in selected if p in packs)
         if not selected:
             return None
-        registry = build_default_worker_fast_registry(include_symbolic=True)
+        urls = getattr(primitives, "server_urls", None)
+        if isinstance(urls, dict) and urls and role not in urls:
+            return None
+        registry = registry or build_default_worker_fast_registry(include_symbolic=True)
         schemas = registry.openai_schemas(selected)
         if not schemas:
             return None
+        hint = build_deterministic_tool_prompt_hint(
+            request.prompt, context, packs=selected, registry=registry
+        )
         user = f"{context}\n\n{request.prompt}" if context else request.prompt
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _SYSTEM},
+            {"role": "system", "content": _SYSTEM + "\n" + hint},
             {"role": "user", "content": user},
         ]
         tool_turns = 0
@@ -98,7 +112,7 @@ def run_worker_fast_symbolic(
         while True:
             resp = call(
                 messages,
-                role="worker_fast",
+                role=role,
                 tools=schemas,
                 n_tokens=min(max_tokens, 1024),
                 temperature=0.0,
@@ -164,13 +178,35 @@ def run_worker_fast_symbolic(
                 return None
             return {
                 "answer": answer,
-                "role": "worker_fast",
-                "routing_strategy": f"{routing_strategy}:dm_fast_worker_symbolic_tools",
+                "role": role,
+                "routing_strategy": f"{routing_strategy}:"
+                + ("dm_fast_worker_symbolic_tools" if role == "worker_fast" else f"{role}_deterministic_tools"),
                 "tool_calls_used": calls_used,
             }
     except Exception:
-        log.debug("worker_fast symbolic loop failed closed", exc_info=True)
+        log.debug("deterministic tool loop failed open", exc_info=True)
         return None
+
+
+def run_worker_fast_symbolic(
+    request,
+    primitives,
+    routing_strategy,
+    *,
+    max_tokens: int = 1024,
+    max_tool_turns: int = 2,
+    packs: tuple[str, ...] | None = None,
+) -> dict | None:
+    """worker_fast entry point; delegates to the shared role-agnostic loop."""
+    return run_role_deterministic_tools(
+        request,
+        primitives,
+        routing_strategy,
+        role="worker_fast",
+        max_tokens=max_tokens,
+        packs=packs,
+        max_tool_turns=max_tool_turns,
+    )
 
 
 run_worker_fast_deterministic_tools = run_worker_fast_symbolic

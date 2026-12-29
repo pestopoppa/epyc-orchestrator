@@ -335,6 +335,50 @@ def _restore_stripped_answer_stop(answer: str) -> str:
     return answer
 
 
+_DIRECT_DET_ROLES = frozenset(
+    {
+        "frontdoor",
+        "coder_escalation",
+        "architect_general",
+        "architect_critic",
+        "worker_general",
+        "worker_math",
+        "worker_explore",
+        "worker_coder",
+    }
+)
+
+
+def _try_direct_deterministic_tools(request, primitives, routing, role: str, n_tokens: int):
+    """Opt-in deterministic tool loop; returns answer text or None (fail open)."""
+    try:
+        from src.features import features as _features
+
+        if not _features().direct_deterministic_tools:
+            return None
+        from src.api.routes.worker_fast_symbolic import (
+            is_deterministic_tools_eligible,
+            run_role_deterministic_tools,
+        )
+
+        if not is_deterministic_tools_eligible(request.prompt, request.context or ""):
+            return None
+        res = run_role_deterministic_tools(
+            request, primitives, routing.routing_strategy, role=str(role), max_tokens=n_tokens
+        )
+        gate = getattr(routing, "uncertainty_gate", None) or {}
+        gate["direct_deterministic_tools"] = {
+            "role": role,
+            "accepted": res is not None,
+            "tool_calls_used": (res or {}).get("tool_calls_used", 0),
+        }
+        routing.uncertainty_gate = gate
+        return res["answer"] if res else None
+    except Exception:
+        log.debug("direct deterministic tools failed open", exc_info=True)
+        return None
+
+
 def _execute_direct(
     request: ChatRequest,
     routing: RoutingResult,
@@ -587,16 +631,27 @@ def _execute_direct_with_budget(
             )
         if tokens_before_direct is None:
             tokens_before_direct = int(getattr(primitives, "total_tokens_generated", 0) or 0)
-        with controls:
-            output = primitives.llm_call(
-                prompt_override if prompt_override is not None else direct_prompt,
-                role=str(initial_role),
-                n_tokens=n_tokens,
-                skip_suffix=True,
-                stop_sequences=stop_seqs,
-                json_schema=request.output_schema,
-                n_probs=effective_n_probs,
+        output = None
+        if (
+            prompt_override is None
+            and not is_mcq
+            and request.output_schema is None
+            and str(initial_role) in _DIRECT_DET_ROLES
+        ):
+            output = _try_direct_deterministic_tools(
+                request, primitives, routing, str(initial_role), n_tokens
             )
+        with controls:
+            if output is None:
+                output = primitives.llm_call(
+                    prompt_override if prompt_override is not None else direct_prompt,
+                    role=str(initial_role),
+                    n_tokens=n_tokens,
+                    skip_suffix=True,
+                    stop_sequences=stop_seqs,
+                    json_schema=request.output_schema,
+                    n_probs=effective_n_probs,
+                )
         if hasattr(primitives, "get_last_inference_meta"):
             _m = primitives.get_last_inference_meta() or {}
             if _m.get("completion_probabilities"):
