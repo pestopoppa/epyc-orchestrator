@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.epyc.ufh.audio.VadRecorder
+import org.epyc.ufh.cua.CuaSenseDryRun
 import org.epyc.ufh.repo.ChatMessage
 import org.epyc.ufh.repo.ChatRepository
 import org.epyc.ufh.repo.ReadyBackgroundUpdate
@@ -262,6 +263,12 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                         enabled = phase != VoicePhase.Listening || manualSend != null,
                         onClick = { if (phase == VoicePhase.Listening) manualSend?.trySend(Unit) else interrupt() },
                     ) { Text(action) }
+                    if (CuaSenseDryRun.isAvailable()) {
+                        TextButton(onClick = {
+                            val intent = partialText.ifBlank { messages.lastOrNull { it.user }?.text.orEmpty() }
+                            CuaSenseDryRun.preview(intent)
+                        }) { Text("Preview on screen (dry run)") }
+                    }
                     (error ?: session.backgroundError ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compact desktop actions and a private, scripted framebuffer replay.
+"""Compact desktop and Android actions and a private desktop framebuffer replay.
 
 Frames are [cx,y] (left click), [bx,y] (middle click), [rx,y] (right click),
 [mx,y] (move), [t"text"], [k"combo"], and [wms]. Strings use JSON escaping.
@@ -454,3 +454,126 @@ def measure_ril_vs_json_token_savings(
     if not ril_counts or min(min(ril_counts), min(json_counts)) <= 0:
         raise ValueError("Expected actions and nonempty tokenizer outputs")
     return RilTokenSavings(tuple(ril_counts), tuple(json_counts))
+
+
+ANDROID_RIL_MAX_COORDINATE = 65535
+ANDROID_RIL_MAX_NODE_ID = 2**63 - 1
+ANDROID_RIL_MAX_TEXT = 4096
+ANDROID_RIL_MAX_APP = 255
+
+_ANDROID_RIL_SCHEMAS = {
+    "tap": ("at", ("x", "y")),
+    "long_press": ("al", ("x", "y", "duration_ms")),
+    "swipe": ("as", ("x1", "y1", "x2", "y2", "duration_ms")),
+    "set_text": ("ax", ("node_id", "text")),
+    "back": ("ab", ()),
+    "home": ("ah", ()),
+    "recents": ("ar", ()),
+    "open_app": ("ao", ("package_or_name",)),
+}
+_ANDROID_RIL_OPCODES = {
+    opcode: (kind, fields) for kind, (opcode, fields) in _ANDROID_RIL_SCHEMAS.items()
+}
+
+
+def tap(x: int, y: int) -> dict:
+    return {"kind": "tap", "x": x, "y": y}
+
+
+def long_press(x: int, y: int, duration_ms: int = 600) -> dict:
+    return {"kind": "long_press", "x": x, "y": y, "duration_ms": duration_ms}
+
+
+def swipe(x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> dict:
+    return {
+        "kind": "swipe",
+        "x1": x1,
+        "y1": y1,
+        "x2": x2,
+        "y2": y2,
+        "duration_ms": duration_ms,
+    }
+
+
+def set_text(node_id: int | str, text: str) -> dict:
+    return {"kind": "set_text", "node_id": node_id, "text": text}
+
+
+def back() -> dict:
+    return {"kind": "back"}
+
+
+def home() -> dict:
+    return {"kind": "home"}
+
+
+def recents() -> dict:
+    return {"kind": "recents"}
+
+
+def open_app(package_or_name: str) -> dict:
+    return {"kind": "open_app", "package_or_name": package_or_name}
+
+
+def _validate_android_ril_arg(field: str, value: object) -> None:
+    if field == "duration_ms":
+        valid = type(value) is int and 1 <= value <= 10000
+    elif field == "node_id" and type(value) is int:
+        valid = 0 <= value <= ANDROID_RIL_MAX_NODE_ID
+    elif field in {"node_id", "package_or_name"}:
+        valid = (
+            type(value) is str
+            and len(value) <= ANDROID_RIL_MAX_APP
+            and bool(value.strip())
+            and not re.search(r"[\x00-\x1f\x7f-\x9f]", value)
+        )
+    elif field == "text":
+        valid = type(value) is str and len(value) <= ANDROID_RIL_MAX_TEXT
+    else:
+        valid = type(value) is int and 0 <= value <= ANDROID_RIL_MAX_COORDINATE
+    if not valid:
+        raise RilParseError(f"Invalid Android RIL {field}")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeError as exc:
+            raise RilParseError(f"Invalid Unicode in Android RIL {field}") from exc
+
+
+def encode_android_ril_action(action: dict) -> str:
+    """Encode a single mobile frame such as [at12,34] with JSON-escaped arguments."""
+    kind = action.get("kind") if isinstance(action, dict) else None
+    if not isinstance(kind, str) or kind not in _ANDROID_RIL_SCHEMAS:
+        raise RilParseError("Unknown Android RIL action")
+    opcode, fields = _ANDROID_RIL_SCHEMAS[kind]
+    if action.keys() != {"kind", *fields}:
+        raise RilParseError("Unexpected or missing Android RIL action fields")
+    for field in fields:
+        _validate_android_ril_arg(field, action[field])
+    if kind == "swipe" and (action["x1"], action["y1"]) == (action["x2"], action["y2"]):
+        raise RilParseError("Android RIL swipe needs distinct endpoints")
+    payload = ",".join(json.dumps(action[field], ensure_ascii=False) for field in fields)
+    return f"[{opcode}{payload}]"
+
+
+def decode_android_ril_action(token: str) -> dict:
+    """Decode one canonical mobile frame and enforce the action schema and limits."""
+    if (
+        not isinstance(token, str)
+        or not 4 <= len(token) <= _MAX_FRAME
+        or token[0] != "["
+        or token[-1] != "]"
+        or token[1:3] not in _ANDROID_RIL_OPCODES
+    ):
+        raise RilParseError("Invalid Android RIL frame")
+    kind, fields = _ANDROID_RIL_OPCODES[token[1:3]]
+    try:
+        values = json.loads(f"[{token[3:-1]}]")
+    except (ValueError, RecursionError) as exc:
+        raise RilParseError("Malformed Android RIL arguments") from exc
+    if len(values) != len(fields):
+        raise RilParseError("Incorrect number of Android RIL arguments")
+    action = {"kind": kind, **dict(zip(fields, values, strict=True))}
+    if encode_android_ril_action(action) != token:
+        raise RilParseError("Noncanonical Android RIL frame")
+    return action

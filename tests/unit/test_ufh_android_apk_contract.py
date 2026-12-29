@@ -80,6 +80,8 @@ def test_g42_manifest_and_nsc():
     for p in PROJ.rglob("*"):
         if {"build", ".gradle"} & set(p.relative_to(PROJ).parts):
             continue
+        if p.name in {"SensitiveSurfaceFilter.kt", "CuaSenseTest.kt"}:  # on-device denylist legitimately names blocked packages
+            continue
         if p.suffix in {".kt", ".kts", ".properties", ".pro", ".xml"}:
             assert not bad.search(p.read_text()), p
 
@@ -433,3 +435,30 @@ def test_background_updates_queue_and_play():
         assert marker in overlay
     vad = _kt("audio/VadRecorder.kt")
     assert vad.index("heardSpeech = true") < vad.index("if (yieldToUpdate(heardSpeech ||")
+
+
+def test_cua_phase1_read_only_sense_contract():
+    m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
+    perms = {p.get(ANS + "name") for p in m.findall("uses-permission") if p.get(TNS + "node") != "remove"}
+    assert len(perms) == 3  # zero added permissions
+    svc = [s for s in m.find("application").findall("service")
+           if s.get(ANS + "name") == "org.epyc.ufh.cua.UfhAccessibilityService"]
+    assert len(svc) == 1
+    assert svc[0].get(ANS + "permission") == "android.permission.BIND_ACCESSIBILITY_SERVICE"
+    meta = svc[0].find("meta-data")
+    assert meta.get(ANS + "name") == "android.accessibilityservice"
+    assert meta.get(ANS + "resource") == "@xml/ufh_accessibility_service_config"
+    cfg = ET.parse(PROJ / "app/src/main/res/xml/ufh_accessibility_service_config.xml").getroot()
+    assert cfg.get(ANS + "canPerformGestures") == "false"
+    assert cfg.get(ANS + "canRetrieveWindowContent") == "true"
+    cua = sorted((KT / "cua").glob("*.kt"))
+    names = {f.name for f in cua}
+    assert {"CuaSnapshot.kt", "SensitiveSurfaceFilter.kt", "GhostHighlightOverlay.kt",
+            "SkyfallAxMatcher.kt", "UfhAccessibilityService.kt"} <= names
+    for f in cua + [KT / "ui/VoiceModeOverlay.kt"]:
+        assert not re.search(r"dispatchGesture|performAction|performGlobalAction", f.read_text()), f
+    assert "FLAG_NOT_TOUCHABLE" in (KT / "cua/GhostHighlightOverlay.kt").read_text()
+    s = _kt("transport/ApiSchemas.kt")
+    assert "/v1/cua/android/plan" in s and "AndroidCuaPlanRequest" in s and "AndroidCuaPlanResponse" in s
+    gradle = (PROJ / "app/build.gradle.kts").read_text()
+    assert not re.search(r"firebase|play-services|analytics|crashlytics", gradle, re.I)

@@ -8,6 +8,7 @@ from fastapi import APIRouter
 
 from src.api.routes.health import router as health_router
 from src.api.routes.chat import router as chat_router
+from src.api.routes.cua_android import router as cua_android_router
 from src.api.routes.gates import router as gates_router
 from src.api.routes.stats import router as stats_router
 from src.api.routes.openai_compat import router as openai_router
@@ -43,6 +44,7 @@ def create_api_router() -> APIRouter:
     router.include_router(openai_router, prefix="/v1", tags=["openai"])
     router.include_router(anthropic_router, prefix="/v1", tags=["anthropic"])  # default-OFF at request time
     router.include_router(voice_router, prefix="/v1", tags=["voice"])
+    router.include_router(cua_android_router, prefix="/v1", tags=["cua"])
     # UFH14-B6: raw OpenAI passthrough for one role, behind the admission gate.
     router.include_router(passthrough_router, prefix="/v1", tags=["passthrough"])
     # Tier-2 coherence judge (typed decision; localhost only).
@@ -73,6 +75,7 @@ __all__ = [
     "create_api_router",
     "health_router",
     "chat_router",
+    "cua_android_router",
     "gates_router",
     "stats_router",
     "openai_router",

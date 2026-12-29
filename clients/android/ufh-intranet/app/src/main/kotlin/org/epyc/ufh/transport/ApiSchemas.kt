@@ -15,6 +15,7 @@ object Paths {
     const val UFH_VOICE_JOBS = "/v1/ufh/voice/jobs"
     const val UFH_FEEDBACK = "/v1/ufh/feedback"
     const val UFH_CANCEL = "/v1/ufh/cancel"
+    const val CUA_ANDROID_PLAN = "/v1/cua/android/plan"
     const val UFH_APK_LATEST = "/v1/ufh/apk/latest"
     const val UFH_APK_DOWNLOAD = "/v1/ufh/apk/download"
     const val STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"
@@ -129,4 +130,46 @@ data class FeedbackPayload(
 data class CancelPayload(val cancelToken: String, val sessionId: String? = null) {
     fun toJson(): String = JSONObject().put("cancel_token", cancelToken)
         .apply { sessionId?.let { put("session_id", it) } }.toString()
+}
+
+/** POST /v1/cua/android/plan (Phase 1: dry-run only; snapshot already passed SensitiveSurfaceFilter). */
+data class AndroidCuaPlanRequest(
+    val intent: String,
+    val snapshot: org.epyc.ufh.cua.CuaSnapshot,
+    val sessionId: String? = null,
+    val dryRun: Boolean = true,
+) {
+    init { require(dryRun) { "Phase 1 is dry-run only" } }
+    fun toJson(): String = JSONObject().put("intent", intent).put("snapshot", snapshot.toJson())
+        .put("dry_run", dryRun).apply { sessionId?.let { put("session_id", it) } }.toString()
+}
+
+data class AndroidCuaPlanResponse(
+    val action: String, val targetNodeId: String?, val bounds: List<Int>?, val label: String,
+    val confidence: Double, val refused: Boolean = false, val reason: String = "",
+    val status: String = "", val rilToken: String? = null, val fastPath: Boolean = false,
+) {
+    companion object {
+        fun parse(json: String): AndroidCuaPlanResponse {
+            val j = JSONObject(json)
+            val tbObj = j.optJSONObject("target_bounds")
+            val bArr = j.optJSONArray("bounds") ?: tbObj?.optJSONArray("bbox")
+            val b = bArr?.let { a -> List(a.length()) { a.getInt(it) } }
+                ?: tbObj?.let { listOf(it.optInt("left"), it.optInt("top"), it.optInt("right"), it.optInt("bottom")) }
+            val actionObj = j.optJSONObject("action")
+            val actionStr = actionObj?.optString("kind") ?: j.optString("action")
+            val statusStr = j.optString("status")
+            val nodeId = j.optString("matched_node_id").ifEmpty { j.optString("target_node_id") }.ifEmpty { null }
+            val refusedFlag = j.optBoolean("refused", false) || statusStr == "blocked"
+            val reasonStr = j.optString("blocked_reason").ifEmpty { j.optString("reason") }
+            val ril = j.optString("ril_token").ifEmpty { null }
+            return AndroidCuaPlanResponse(
+                action = actionStr, targetNodeId = nodeId,
+                bounds = b, label = j.optString("label").ifEmpty { ril ?: actionStr },
+                confidence = j.optDouble("confidence", if (statusStr == "planned") 1.0 else 0.0),
+                refused = refusedFlag, reason = reasonStr,
+                status = statusStr, rilToken = ril, fastPath = j.optBoolean("fast_path", false),
+            )
+        }
+    }
 }
