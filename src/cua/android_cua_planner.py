@@ -688,6 +688,29 @@ class AndroidCuaConfirmationService:
             self._pending[proposal_id] = _PendingConfirmation(manager, generation, callback)
         return callback
 
+    def invalidate_session(self, session_id: str) -> int:
+        """Discard and revoke every confirmation staged for this session."""
+        from src.api.a2ui_preference_capture import NonceError
+
+        with self._lock:
+            proposal_ids = [
+                key
+                for key, pending in self._pending.items()
+                if pending.callback.session_id == session_id
+            ]
+            for proposal_id in proposal_ids:
+                pending = self._pending.pop(proposal_id)
+                pending.manager.discard()
+                callback = pending.callback
+                try:
+                    self._authority.verify_and_consume(
+                        callback, session_id, proposal_id, callback.component_id
+                    )
+                except NonceError:
+                    # An expired or already consumed callback is already unusable.
+                    pass
+            return len(proposal_ids)
+
     def confirm_android_cua_action(
         self, req: AndroidCuaConfirmRequest
     ) -> AndroidCuaConfirmResponse:

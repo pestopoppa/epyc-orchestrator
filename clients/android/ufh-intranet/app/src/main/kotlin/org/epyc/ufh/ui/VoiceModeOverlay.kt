@@ -71,7 +71,10 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
         if (captionCount > 0) captions.scrollToItem(0)
     }
 
+    var duplexOn by remember { mutableStateOf(false) }
+
     fun interrupt() {
+        if (duplexOn) org.epyc.ufh.cua.CuaDuplexController.current?.onSpokenInterruption("interrupt", "barge_in")
         stageJob?.let(repo::interrupt)
     }
 
@@ -149,6 +152,9 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                     trigger,
                     yieldToUpdate = { heardSpeech ->
                         requestedUpdate.value != null || (!heardSpeech && readyUpdates().isNotEmpty())
+                    },
+                    onSpeechStart = {
+                        if (duplexOn) org.epyc.ufh.cua.CuaDuplexController.current?.onSpokenInterruption("", "barge_in")
                     },
                 ) { rms.value = it }
             } catch (cancelled: CancellationException) {
@@ -264,6 +270,10 @@ internal fun VoiceModeOverlay(repo: ChatRepository, turn: ChatTurn, onEnd: () ->
                         onClick = { if (phase == VoicePhase.Listening) manualSend?.trySend(Unit) else interrupt() },
                     ) { Text(action) }
                     if (CuaSenseDryRun.isAvailable()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = duplexOn, onCheckedChange = { duplexOn = it })
+                            Text("Continuous hands-free duplex (opt-in, LAN only)")
+                        }
                         TextButton(onClick = {
                             val intent = partialText.ifBlank { messages.lastOrNull { it.user }?.text.orEmpty() }
                             CuaSenseDryRun.preview(intent)

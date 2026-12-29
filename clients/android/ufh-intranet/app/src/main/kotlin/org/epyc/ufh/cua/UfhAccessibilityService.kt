@@ -15,6 +15,9 @@ class UfhAccessibilityService : AccessibilityService() {
     val confirmations = StagedConfirmationClient()
     val screenshotFallback = OptionalScreenshotFallback(optInEnabled = false)
     private var dispatcher: AccessibilityActionDispatcher? = null
+    /** Phase 3 opt-in duplex listener; null/false = no incremental forwarding. */
+    @Volatile var duplexListener: ((CuaSnapshot) -> Unit)? = null
+    @Volatile var duplexOptIn: Boolean = false
     val executor: GuardedActionExecutor by lazy {
         GuardedActionExecutor({ latest }, AccessibilityActionDispatcher(this, stopController).also { dispatcher = it },
             stopController, confirmations)
@@ -62,7 +65,10 @@ class UfhAccessibilityService : AccessibilityService() {
             return null
         }
         val gen = ScreenGeneration.of(pkg, root!!.windowId, nodes, seq.incrementAndGet())
-        return CuaSnapshot(gen, nodes).also { latest = it; latestBlock = decision }
+        return CuaSnapshot(gen, nodes).also {
+            latest = it; latestBlock = decision
+            if (duplexOptIn) duplexListener?.invoke(it)
+        }
     }
 
     /** Dry-run: match intent against the latest snapshot and draw a ghost box. */

@@ -15,7 +15,11 @@ data class GuardedAction(
     val text: String = "", val packageName: String = "",
 )
 
-interface ActionDispatcher { fun dispatch(action: GuardedAction): Boolean }
+interface ActionDispatcher {
+    fun dispatch(action: GuardedAction): Boolean
+    /** Cancel in-flight gesture state; true if a touch was active. */
+    fun releaseActiveTouch(): Boolean = false
+}
 
 class GuardedActionExecutor(
     private val live: () -> CuaSnapshot?,

@@ -39,6 +39,14 @@ class StagedConfirmationClient(
     /** Spend a receipt exactly once. */
     @Synchronized fun consume(r: ConfirmationReceipt): Boolean = consumedNonces.add(r.nonce)
 
+    /** Barge-in: drop every pending proposal and mark its nonce spent so stale nonces cannot be replayed. */
+    @Synchronized fun invalidateAll(): Int {
+        val n = proposals.size
+        proposals.values.forEach { usedNonces.add(it.nonce); consumedNonces.add(it.nonce) }
+        proposals.clear()
+        return n
+    }
+
     @Synchronized fun isSpent(r: ConfirmationReceipt): Boolean = r.nonce in consumedNonces
 
     companion object {

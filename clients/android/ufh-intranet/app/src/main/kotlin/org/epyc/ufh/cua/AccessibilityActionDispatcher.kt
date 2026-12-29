@@ -15,6 +15,10 @@ class AccessibilityActionDispatcher(
     private val service: AccessibilityService,
     private val stop: EmergencyStopController,
 ) : ActionDispatcher {
+    @Volatile private var touchActive = false
+
+    override fun releaseActiveTouch(): Boolean { val was = touchActive; touchActive = false; return was }
+
     override fun dispatch(action: GuardedAction): Boolean {
         if (stop.isHalted()) return false
         return when (action.kind) {
@@ -42,7 +46,12 @@ class AccessibilityActionDispatcher(
         val p = Path().apply { moveTo(x1.toFloat(), y1.toFloat()); if (x1 != x2 || y1 != y2) lineTo(x2.toFloat(), y2.toFloat()) }
         val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, durMs)).build()
         // Halt blocks all further dispatches; an in-flight stroke lasts at most 600ms.
-        return service.dispatchGesture(g, null, null)
+        touchActive = true
+        val cb = object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { touchActive = false }
+            override fun onCancelled(d: GestureDescription?) { touchActive = false }
+        }
+        return service.dispatchGesture(g, cb, null).also { if (!it) touchActive = false }
     }
 
     private fun findNode(path: String?): AccessibilityNodeInfo? {

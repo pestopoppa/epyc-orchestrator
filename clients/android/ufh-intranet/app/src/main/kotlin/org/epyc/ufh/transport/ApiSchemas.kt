@@ -18,6 +18,11 @@ object Paths {
     const val CUA_ANDROID_PLAN = "/v1/cua/android/plan"
     const val CUA_ANDROID_CONFIRM = "/v1/cua/android/confirm"
     const val CUA_ANDROID_SCREENSHOT_FALLBACK = "/v1/cua/android/screenshot-fallback"
+    const val CUA_ANDROID_DUPLEX_SESSION = "/v1/cua/android/duplex/session"
+    const val CUA_ANDROID_DUPLEX_DELTA = "/v1/cua/android/duplex/delta"
+    const val CUA_ANDROID_DUPLEX_INTERRUPT = "/v1/cua/android/duplex/interrupt"
+    const val CUA_ANDROID_DUPLEX_EVENTS = "/v1/cua/android/duplex/events"
+    const val CUA_ANDROID_DUPLEX_CLOSE = "/v1/cua/android/duplex/close"
     const val UFH_APK_LATEST = "/v1/ufh/apk/latest"
     const val UFH_APK_DOWNLOAD = "/v1/ufh/apk/download"
     const val STT_TRANSCRIPTIONS = "/v1/audio/transcriptions"
@@ -228,3 +233,27 @@ data class AndroidCuaScreenshotFallbackResponse(val accepted: Boolean, val reaso
         }
     }
 }
+
+/** Phase 3 duplex (opt-in; default OFF). */
+data class AndroidCuaDuplexSessionRequest(
+    val optInEnabled: Boolean = false, val mode: String = "barge_in",
+    val maxSteps: Int = 25, val idleTimeoutS: Int = 120,
+) {
+    fun toJson(): String = JSONObject().put("opt_in_enabled", optInEnabled).put("mode", mode)
+        .put("max_steps", maxSteps).put("idle_timeout_s", idleTimeoutS).toString()
+}
+
+data class AndroidCuaDuplexDeltaRequest(val sessionId: String, val reqId: String, val delta: org.epyc.ufh.cua.AxTreeDelta) {
+    fun toJson(): String = JSONObject().put("session_id", sessionId).put("req_id", reqId)
+        .put("prev_tree_sha256", delta.prevTreeSha256 ?: JSONObject.NULL)
+        .put("snapshot", delta.snapshot?.toJson() ?: JSONObject.NULL)
+        .put("added_node_ids", JSONArray(delta.addedNodeIds)).put("removed_node_ids", JSONArray(delta.removedNodeIds))
+        .put("changed_node_ids", JSONArray(delta.changedNodeIds)).toString()
+}
+
+data class AndroidCuaDuplexInterruptRequest(val sessionId: String, val reqId: String?, val transcript: String, val mode: String = "barge_in") {
+    fun toJson(): String = JSONObject().put("session_id", sessionId).put("req_id", reqId ?: JSONObject.NULL)
+        .put("transcript", transcript).put("mode", mode).toString()
+}
+
+typealias CuaEvent = org.epyc.ufh.cua.CuaEvent

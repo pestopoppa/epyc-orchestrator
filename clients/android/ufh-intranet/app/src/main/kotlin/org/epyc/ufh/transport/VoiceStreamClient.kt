@@ -82,6 +82,15 @@ class VoiceStreamClient(
         }
     }
 
+    /** Opt-in Phase 3 duplex SSE request (LAN/Tailscale hosts only; caller must check opt-in). */
+    fun duplexEventsRequest(sessionId: String): Request? {
+        val base = cfg().apiBase
+        if (!org.epyc.ufh.cua.CuaDuplexController.isLanOrTailscaleHost(base)) return null
+        return Request.Builder().url(base + Paths.CUA_ANDROID_DUPLEX_EVENTS + "?session_id=" + sessionId)
+            .header("Accept", "text/event-stream")
+            .apply { token()?.let { header("Authorization", "Bearer $it") } }.build()
+    }
+
     /** Stop local sound and calls synchronously. Server notification runs independently. */
     fun bargeIn(
         stopPlayback: () -> Unit,

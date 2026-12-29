@@ -492,3 +492,26 @@ def test_cua_phase2_guarded_exec_contract():
     svc = (KT / "cua/UfhAccessibilityService.kt").read_text()
     assert "EmergencyStopOverlay" in svc and "GuardedActionExecutor" in svc
     assert "Phase 2" in svc
+
+
+def test_cua_phase3_duplex_contract():
+    m = ET.parse(PROJ / "app/src/main/AndroidManifest.xml").getroot()
+    perms = {p.get(ANS + "name") for p in m.findall("uses-permission") if p.get(TNS + "node") != "remove"}
+    assert len(perms) == 3
+    d = (KT / "cua/CuaDuplexController.kt").read_text()
+    assert "optInEnabled: Boolean = false" in d and "isLanOrTailscaleHost" in d
+    for sym in ("cancelledReqIds", "releaseActiveTouch()", "invalidateAll()", "barge_in_cancelled",
+                "live_steering_applied", "turn_queued", "100", "ts.net", "MAX_IDLE_MS = 600_000L", "MAX_STEPS = 100"):
+        assert sym in d, sym
+    mon = (KT / "cua/ReactiveAxGuardMonitor.kt").read_text()
+    for sym in ("dialog_appeared", "screen_unchanged", "step_ceiling_hit", "idle_timeout_hit", "wall_timeout_hit"):
+        assert sym in mon, sym
+    assert "SensitiveSurfaceFilter.evaluate" in (KT / "cua/AxTreeDeltaEncoder.kt").read_text()
+    assert "fun invalidateAll()" in (KT / "cua/StagedConfirmationClient.kt").read_text()
+    assert "fun releaseActiveTouch()" in (KT / "cua/AccessibilityActionDispatcher.kt").read_text()
+    s = _kt("transport/ApiSchemas.kt")
+    for p in ("session", "delta", "interrupt", "events", "close"):
+        assert f"/v1/cua/android/duplex/{p}" in s
+    assert "CuaDuplexController" in (KT / "ui/VoiceModeOverlay.kt").read_text()
+    assert "mutableStateOf(false)" in (KT / "ui/VoiceModeOverlay.kt").read_text()
+    assert "com.android.settings" not in d + mon

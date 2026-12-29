@@ -21,6 +21,7 @@ class VadRecorder {
     suspend fun record(
         sendNow: ReceiveChannel<Unit>,
         yieldToUpdate: (heardSpeech: Boolean) -> Boolean,
+        onSpeechStart: () -> Unit = {},
         onRms: (Float) -> Unit,
     ): ByteArray? = withContext(Dispatchers.IO) {
         val minBuffer = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -71,6 +72,7 @@ class VadRecorder {
                     noiseFloor += (rms - noiseFloor) * 0.02f
                 } else if (!heardSpeech) {
                     heardSpeech = true
+                    onSpeechStart()
                     preRoll.forEach(captured::write)
                     preRoll.clear()
                 }
