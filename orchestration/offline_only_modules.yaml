@@ -137,5 +137,4 @@ allowed_unwired_modules:
   src/typed_decisions/routing_counterfactual.py: cli_entrypoint
   src/user_modeling/write_audit.py: cli_entrypoint
 # Exact legacy template paths only. GGUF and other model artifacts cannot be exempted.
-allowed_tmp_paths:
-  /mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja: Legacy DS41F v14 cutover template pinned by DS41F_TEMPLATE_SHA256.
+allowed_tmp_paths: {}

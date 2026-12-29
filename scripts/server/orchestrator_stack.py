@@ -1974,6 +1974,8 @@ def build_server_command(
     # SEC-ART-2/4: the FINAL argv is checked against the registry's GGUF sha256 pins and the served
     # chat-template pin before anything can reach subprocess.Popen. Raises ArtifactIntegrityError.
     _verify_artifact_integrity(cmd, integrity_role, prior_flags)
+    # zero_gemma (review_plane_knobs.yaml): fail closed on any non-embedder Gemma model.
+    _assert_zero_gemma_launch(cmd, "embedder" if embedding_mode else (integrity_role or getattr(role_config, "name", None) or "server"))
     # Serving-profile contract: GPU-only 27B, GPU draft-mtp p_min=0.00, no legacy llama.cpp/build{-hip}/bin.
     # Fail-closed (ServingContractError) before the argv can reach subprocess.Popen.
     # Imported lazily: the import-closure clone tests copy a fixed file list that predates the guard.
@@ -2036,6 +2038,15 @@ def maybe_wrap_region_lock(
     return _guard.wrap_command_with_region_lock(
         cmd, surface=surface, numa_binding=numa_binding, threads=threads, role=role
     )
+
+
+def _assert_zero_gemma_launch(cmd: list[str], role: str) -> None:
+    """Refuse to launch a Gemma model for a non-embedder role while zero_gemma is on."""
+    from src.registry.registry_validator import assert_zero_gemma_role
+
+    for flag in ("-m", "--model"):
+        if flag in cmd and cmd.index(flag) + 1 < len(cmd):
+            assert_zero_gemma_role(role, cmd[cmd.index(flag) + 1])
 
 
 def _verify_artifact_integrity(

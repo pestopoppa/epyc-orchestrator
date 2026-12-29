@@ -1077,8 +1077,51 @@ def validate_knob_params(params: dict[str, Any]) -> str | None:
 def load_review_plane_knob_manifest(
     path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load the W2c numeric-surface manifest, overlaying built-in knob specs."""
+    """Load the W2c numeric-surface manifest, overlaying built-in knob specs.
+
+    Fail-closed zero_gemma check: raises ZeroGemmaViolationError if the manifest's
+    promoted profile pins a Gemma model on a non-embedder review/judge role.
+    """
+    status = review_plane_zero_gemma_status(path)
+    if status["violations"]:
+        from src.registry.registry_validator import ZeroGemmaViolationError
+
+        raise ZeroGemmaViolationError("; ".join(status["violations"]))
     return _load_knob_manifest(_REVIEW_PLANE_FAMILY, path)
+
+
+def review_plane_zero_gemma_status(path: Path | None = None) -> dict[str, Any]:
+    """Expose zero_gemma policy + any violating review/judge role/model in the manifest."""
+    from src.registry.registry_validator import (
+        ZeroGemmaViolationError,
+        assert_zero_gemma_role,
+        load_zero_gemma_policy,
+    )
+
+    resolved = path or _REVIEW_PLANE_FAMILY.default_manifest
+    enabled = load_zero_gemma_policy(resolved if resolved.exists() else None)
+    violations: list[str] = []
+    try:
+        raw = _load_yaml_mapping(resolved) if resolved.exists() else {}
+    except Exception:  # noqa: BLE001
+        raw = {}
+    profile = raw.get("promoted_profile") if isinstance(raw, dict) else None
+    if isinstance(profile, dict):
+        role = str(profile.get("reviewer_role") or "reviewer")
+        pairs: list[tuple[str, Any]] = [
+            (role, profile.get(k))
+            for k in ("reviewer_model", "reviewer_model_path", "judge_model", "model")
+        ]
+        pairs += [(str(r), m) for r, m in (profile.get("review_roles") or {}).items()] if isinstance(
+            profile.get("review_roles"), dict
+        ) else []
+        for r, ref in pairs:
+            if isinstance(ref, str):
+                try:
+                    assert_zero_gemma_role(r, ref, zero_gemma_enabled=enabled)
+                except ZeroGemmaViolationError as exc:
+                    violations.append(str(exc))
+    return {"zero_gemma": enabled, "violations": violations}
 
 
 def load_axa3_policy_knob_manifest(

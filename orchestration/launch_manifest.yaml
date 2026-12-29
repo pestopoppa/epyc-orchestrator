@@ -74,16 +74,16 @@ port_map:
   # 2026-09-27 ARCHITECT SWAP (operator-decided): same :8083 process, whose host
   # label is now architect_critic (was architect_general).
   coder_escalation: 8083   # Alias -> architect_critic shared Qwen3.8-27B GPU server (host was architect_general until 2026-09-27; Qwen3.6-27B until 2026-08-20)
-  worker_summarize: 8070   # Alias -> frontdoor shared Qwen3.6 server (its ONLY alias now)
-  worker_general: 8070     # Alias -> frontdoor shared Qwen3.6-35B-A3B server (gemma4 retired 2026-09-22; halves 8080/8180)
+  worker_summarize: 8070   # Alias -> frontdoor shared Qwen4-35B-A3B server (its ONLY alias now)
+  worker_general: 8070     # Alias -> frontdoor shared Qwen4-35B-A3B server (gemma4 retired 2026-09-22; halves 8080/8180)
   worker_explore: 8070     # Alias -> frontdoor (legacy name; pre-2026-03-19)
   worker_math: 8070        # Alias -> frontdoor, shares the 35B-A3B server
   toolrunner: 8070         # Alias -> frontdoor, shares the 35B-A3B server
   worker_vision: 8086      # Dedicated VL server — Qwen3-VL-30B-A3B Q4_K_M on MI210 (2026-08-01)
   vision_escalation: 8086  # Alias -> worker_vision, SAME process (was :8087 own 7B server)
-  eval_batch_frontdoor: 18070  # Warm eval-batch Qwen3.6 frontdoor lane (-np 2)
-  worker_coder: 8102       # Fast coding worker semantic role (1.5B backend) — DEPRECATED (worker_pool)
-  worker_fast: 8102        # Fast worker (1.5B, WARM, 4 slots) — DEPRECATED (worker_pool)
+  eval_batch_frontdoor: 18070  # Warm eval-batch Qwen4 frontdoor lane (-np 2)
+  worker_coder: 8102       # Fast coding worker semantic role (LFM2.5-1.2B-Instruct backend, ACTIVE, -np 16)
+  worker_fast: 8102        # Fast worker (LFM2.5-1.2B-Instruct, WARM, 16 slots, -np 16, ACTIVE)
   # Specialists (no pre-warm — already multi-instance or too large for quarters)
   # 2026-09-27 ARCHITECT SWAP (operator-decided): the labels swapped over
   # unchanged processes. architect_general = Qwen3.8-Flash-Next UD-IQ4_XS on the
@@ -298,7 +298,7 @@ role_launch_meta:
     no_numa: true
     port: 8098
   # ---- WARM tier (optional, --include-warm) ----
-  # 2026-05-06: worker_pool deprecated in registry; warm 1.5B worker retained as inert.
+  # 2026-05-06: worker_pool deprecated in registry; warm LFM2.5-1.2B-Instruct worker (-np 16) is ACTIVE on :8102.
   worker_fast:
     tier: warm
     mode: worker_pool
@@ -329,7 +329,7 @@ models:
   embedding_model_path: "{models_dir}/embeddinggemma-2-BF16.gguf"
 
   # Worker pool models (FIXED paths to existing files)
-  # NOTE: worker_coder uses the fast 1.5B worker backend on port 8102.
+  # NOTE: worker_coder uses the fast LFM2.5-1.2B worker backend on port 8102.
   worker_pool:
     # gemma4-26B-A4B Q4_K_M MTP — swapped 2026-05-08 from Qwen3-Coder-30B-A3B Q4_K_M.
     # +18pp on tool_compliance (96% vs 78%), +6pp on full suite (90% vs 84%),

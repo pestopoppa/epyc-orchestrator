@@ -20,7 +20,7 @@ DS41F_UNSET_OMP_ENV = ("OMP_PROC_BIND", "OMP_WAIT_POLICY", "OMP_PLACES")
 DS41F_GPU_MOE_SPLIT_ENV = "ORCHESTRATOR_V14_DS41F_GPU_MOE_SPLIT"
 DS41F_DEFAULT_GPU_MOE_SPLIT = (0, 0)  # Live 2026-12-26 rocm-smi: 1 routed MoE block is ~6.6 GiB; (0,0) keeps all dense/attn+KV on ROCm0+ROCm1 with ~6.9/9.5 GiB free (>=4.5 GiB policy)
 DS41F_TEMPLATE = (
-    "/mnt/raid0/llm/tmp/autopilot-e23-runtime/orchestration/templates/ds41f_1214_candidate_v2.jinja"
+    "/mnt/raid0/llm/models/chat-templates/sha256/60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9adc6477e13.jinja"
 )
 DS41F_CED_TAIL = "2688"
 DS41F_CACHE_RAM = "16384"

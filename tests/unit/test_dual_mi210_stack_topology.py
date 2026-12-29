@@ -69,7 +69,7 @@ def test_cpu_architect_target_only():
     doc = registry()
     row = doc["server_mode"]["architect_general"]
     assert "DeepSeek-V4.1-Flash-1214-AD-MXFP4-00001-of-00010.gguf" in row["model_path"]
-    assert row["chat_template_file"].endswith("deepseek-v41-flash-epyc-v2.jinja")
+    assert row["chat_template_file"].endswith("60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9adc6477e13.jinja")
     assert row["device"] == "none"
     assert numa.NUMA_INSTANCE_SHAPES["architect_general"] == ("CPU_48T_COOL_NODES23",)
     cfg = numa.NUMA_CONFIG["architect_general"]

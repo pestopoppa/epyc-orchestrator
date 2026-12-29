@@ -91,7 +91,8 @@ def test_8074_replaces():
         "8",
     ]
     assert m.DS41F_DEFAULT_GPU_MOE_SPLIT == (0, 0)
-    assert Path(m.DS41F_TEMPLATE).name == "ds41f_1214_candidate_v2.jinja"
+    assert m.DS41F_TEMPLATE.startswith("/mnt/raid0/llm/models/chat-templates/sha256/")
+    assert Path(m.DS41F_TEMPLATE).stem == m.DS41F_TEMPLATE_SHA256
 
 
 @pytest.mark.parametrize(

@@ -56,6 +56,7 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import yaml
@@ -765,6 +766,97 @@ def check_template_date_pins(registry: dict[str, Any]) -> tuple[list[str], list[
     return malformed, warnings
 
 
+# ---------------------------------------------------------------------------
+# zero_gemma runtime guard (orchestration/review_plane_knobs.yaml promoted_profile)
+# ---------------------------------------------------------------------------
+class ZeroGemmaViolationError(ValueError):
+    """A non-embedder role resolves to a Gemma model while zero_gemma is on."""
+
+
+_GEMMA_RE = re.compile(r"gemma", re.IGNORECASE)
+_EMBEDDINGGEMMA_RE = re.compile(r"embeddinggemma(?:[-_]?2)?(?:[-_]?300m)?", re.IGNORECASE)
+_REVIEW_PLANE_KNOBS_PATH = _REPO_ROOT / "orchestration" / "review_plane_knobs.yaml"
+
+
+def is_gemma_model_ref(text: str | None) -> bool:
+    """True if a model name/path/family string mentions Gemma (case-insensitive)."""
+    return bool(text) and _GEMMA_RE.search(str(text)) is not None
+
+
+def is_embedder_gemma_exempt(role: str, model_ref: str | None = None) -> bool:
+    """Only embedder / embedder_gpu / embedder_* roles running embeddinggemma* are exempt."""
+    r = (role or "").strip().lower()
+    if not (r == "embedder" or r.startswith("embedder_")):
+        return False
+    if not model_ref:
+        return True
+    name = Path(str(model_ref)).name
+    return _EMBEDDINGGEMMA_RE.search(name) is not None and "embeddinggemma" in name.lower()
+
+
+def load_zero_gemma_policy(knobs_path: Path | None = None) -> bool:
+    """Read zero_gemma from review_plane_knobs.yaml; fail closed (True) if absent/unreadable."""
+    path = Path(knobs_path) if knobs_path else _REVIEW_PLANE_KNOBS_PATH
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        value = (doc.get("promoted_profile") or {}).get("zero_gemma", doc.get("zero_gemma", True))
+    except (OSError, yaml.YAMLError, AttributeError):
+        return True
+    return bool(value)
+
+
+def assert_zero_gemma_role(
+    role: str,
+    model_ref: str | None,
+    *,
+    zero_gemma_enabled: bool | None = None,
+    knobs_path: Path | None = None,
+) -> None:
+    """Raise ZeroGemmaViolationError if a non-exempt role resolves to a Gemma model."""
+    enabled = load_zero_gemma_policy(knobs_path) if zero_gemma_enabled is None else zero_gemma_enabled
+    if enabled and is_gemma_model_ref(model_ref) and not is_embedder_gemma_exempt(role, model_ref):
+        raise ZeroGemmaViolationError(
+            f"zero_gemma violation: role {role!r} resolves to Gemma model {model_ref!r}"
+        )
+
+
+def check_zero_gemma_roles(
+    roles: Mapping[str, Any],
+    *,
+    zero_gemma_enabled: bool | None = None,
+    knobs_path: Path | None = None,
+) -> list[str]:
+    """Check {role: model_ref | {model_path/path/model_id/...}} entries; return error strings."""
+    enabled = load_zero_gemma_policy(knobs_path) if zero_gemma_enabled is None else zero_gemma_enabled
+    errors: list[str] = []
+    if not enabled:
+        return errors
+    for role, cfg in (roles or {}).items():
+        refs: list[str] = []
+        if isinstance(cfg, str):
+            refs = [cfg]
+        elif isinstance(cfg, Mapping):
+            for k in ("model_path", "path", "model_id", "model", "gguf", "name"):
+                v = cfg.get(k)
+                if isinstance(v, str):
+                    refs.append(v)
+        for ref in refs:
+            try:
+                assert_zero_gemma_role(str(role), ref, zero_gemma_enabled=True)
+            except ZeroGemmaViolationError as exc:
+                errors.append(str(exc))
+    return errors
+
+
+def _check_zero_gemma(registry: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    for section in ("roles", "server_mode"):
+        block = registry.get(section)
+        if isinstance(block, dict):
+            errs += [f"zero_gemma ({section}): {e}" for e in check_zero_gemma_roles(block)]
+    return errs
+
+
 def validate_all(
     registry_path: str | Path, *, strict_artifact_pins: bool | None = None
 ) -> list[str]:
@@ -788,6 +880,7 @@ def validate_all(
     errors += _check_numa_ports_vs_topology(registry)
     errors += _check_drafter_selection(registry)
     errors += _check_gpu_only_roles(registry)
+    errors += _check_zero_gemma(registry)
     from src.registry import artifact_integrity as _ai
     from src.registry.artifact_review import check_uploader_review
 

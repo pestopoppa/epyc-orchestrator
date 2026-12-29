@@ -371,8 +371,8 @@ roles:
             image_min_tokens: null
             cache_ram: 16384
             ctx_checkpoints: 32
-            chat_template_file: /mnt/raid0/llm/models/chat-templates/deepseek-v41-flash-epyc-v2.jinja
-            served_template_sha256: dcf6621008a145d36d13471dc1d19d76b1d98eabc15b3bd7684a209f0d8b19a8
+            chat_template_file: /mnt/raid0/llm/models/chat-templates/sha256/60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9adc6477e13.jinja
+            served_template_sha256: 60aced6fb4e8fe488eb1f2ba2454e6c815e3a58208611d541586f9adc6477e13
             reasoning: null
             override_kv: []
             spec:
