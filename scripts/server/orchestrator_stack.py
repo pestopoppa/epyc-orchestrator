@@ -3450,7 +3450,8 @@ def _resolve_aux_launch(service) -> tuple[list[str], list[str], Path | None]:
             ),
         )
         argv.extend(["-m", model, "--lora", lora, "--alias", "mobius-1-flash"])
-        argv.extend(["-c", "8192", "-b", "2048", "-ub", "2048"])
+        # S1 v14.2.3 Assay Stage 1-4: mobius-flash auto-sizes n_ubatch=n_ctx; -c 4096 saves 1.04 GiB VRAM & -14% latency.
+        argv.extend(["-c", "4096"])
     elif (pin := _dm_lora_adapter(service)) is not None:
         from scripts.server.v14_cutover_flags import _strip
 

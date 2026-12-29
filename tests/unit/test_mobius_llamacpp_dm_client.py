@@ -346,9 +346,9 @@ def test_stack_launch_mobius_and_legacy(monkeypatch):
     argv, _, _ = st._resolve_aux_launch(svc)
     assert argv[argv.index("-m") + 1].endswith("mobius-1-flash-BF16.gguf")
     assert argv[argv.index("--lora") + 1].endswith("mobius-1-flash-dm-v6.1-lora-f16.gguf")
-    for flag, value in (("-c", "8192"), ("-b", "2048"), ("-ub", "2048")):
-        assert argv.count(flag) == 1
-        assert argv[argv.index(flag) + 1] == value
+    assert argv.count("-c") == 1 and argv[argv.index("-c") + 1] == "4096"
+    for redundant in ("-b", "--batch-size", "-ub", "--ubatch-size"):
+        assert redundant not in argv
     assert "--batch-size=512" not in argv
     assert "--ubatch-size" not in argv
     assert "KnowLine" not in " ".join(argv)

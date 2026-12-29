@@ -2734,7 +2734,7 @@ champion_kernel_profiles:
             model_sha256: b463c94b223f2c8569e02a7a1906798ec122dfa29bf5bd552665d5f90245ac1f
             lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf'
             rollback_lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf'
-            cli_flags: ["-c", "8192", "-b", "2048", "-ub", "2048"]
+            cli_flags: ["-c", "4096"]
             rollback_lora_sha256: 89288f887b7d40d897734066c264bbc5129391c4fd81b88b17a77c8ad572de61
             receipt: EIR@14d4da206:data/mobius_flash_dmlora_v6/eval_receipt.json
             a1_adapted: true
