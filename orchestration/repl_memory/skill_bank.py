@@ -503,6 +503,33 @@ class SkillBank:
             logger.debug("Stored skill %s: %s", skill.id, skill.title)
             return skill.id
 
+    def admit_bundle(
+        self,
+        bundle: Any,
+        embedding: Optional[np.ndarray] = None,
+        *,
+        trusted_key: Optional[bytes] = None,
+        require_signature: bool = False,
+    ) -> Any:
+        """Pre-install admission gate (fail closed); additive, ``store`` is unchanged.
+
+        Returns the AdmissionDecision; the skill is stored only when admitted.
+        """
+        from src.security.skillspector_admission import evaluate_bundle
+
+        decision = evaluate_bundle(bundle, trusted_key=trusted_key, require_signature=require_signature)
+        if decision.admitted:
+            c = bundle["card"]
+            self.store(
+                Skill(id=c["id"], title=c["title"], skill_type=c["skill_type"],
+                      principle=c["principle"], when_to_apply=c["when_to_apply"],
+                      task_types=list(c["task_types"])),
+                embedding,
+            )
+        else:
+            logger.warning("SkillBank admission rejected: %s", decision.reasons)
+        return decision
+
     def run_executable_hook(self, skill_id: str, hook: str, *args: Any) -> Any:
         """Run pre()/post() of an executable skill in the restricted sandbox (flag-gated)."""
         from .swm_lite import SandboxError, run_skill_hook
