@@ -134,7 +134,7 @@ def test_fail_closed(body, status, bad):
 
 
 def test_temperature_overrides(monkeypatch):
-    assert mc.mobius_temperatures()["route_tier"] == 2.8723
+    assert mc.mobius_temperatures()["route_tier"] == 1.2240
     monkeypatch.setenv("ORCHESTRATOR_MOBIUS_TEMPERATURES_JSON", '{"route_tier": 3.5}')
     assert mc.mobius_temperatures()["route_tier"] == 3.5
     monkeypatch.setenv("ORCHESTRATOR_DM_ROUTE_TIER_TEMPERATURE", "4.0")
@@ -147,7 +147,7 @@ def test_transition_gate_mobius_exact_and_fail_open(monkeypatch):
     monkeypatch.setenv("ORCHESTRATOR_DM_BACKEND", "mobius_llamacpp")
     assert tg._fast_worker_gate_defaults() == ("enforce", 0.78)
     assert tg.post_specialist_threshold() == 0.68
-    assert tg.post_specialist_temperature() == 4.8664
+    assert tg.post_specialist_temperature() == 2.1504
     sink = []
 
     def post(url, json=None, timeout=None):
@@ -224,7 +224,7 @@ def test_pre_routing_gate_two_pass_single_port(monkeypatch):
     assert out["decision_model_used"] is True
     assert len(calls) == 2  # borderline simple_worker (0.55 < tiebreak) -> A2 tiebreak
     assert calls[0][0] is True and calls[1][0] is False
-    assert calls[0][1]["route_tier"] == 2.8723
+    assert calls[0][1]["route_tier"] == 1.2240
     assert {c["role"] for c in out["decision_model_gate"]["catalogues"]} == {
         "routing_decider_priority", "routing_decider_domain"}
     assert "elephant_invoked" in out["decision_model_telemetry"]

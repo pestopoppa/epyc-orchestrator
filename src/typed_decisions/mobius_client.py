@@ -33,12 +33,14 @@ MOBIUS_DECIDE_PATH = "/v1/mobius/decide"
 MOBIUS_FLASH_MODEL_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-Q4_K_M.gguf"
 MOBIUS_FLASH_LORA_V6_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf"
 
+# Calibrated per-head temperatures from S4 COLAB-MOBIUS-FLASH-DMLORA-V6-1
+# (EIR@14d4da206, validation_calibration.json, 437 val rows; hardneg 100% / 0 unsafe).
 MOBIUS_FLASH_V6_TEMPERATURES: dict[str, float] = {
-    "fast_worker_gate": 2.0302,
-    "route_tier": 2.8723,
-    "thinking_tier": 5.7692,
-    "post_frontdoor": 3.4691,
-    "post_specialist": 4.8664,
+    "fast_worker_gate": 1.6406,
+    "route_tier": 1.2240,
+    "thinking_tier": 1.2619,
+    "post_frontdoor": 1.6384,
+    "post_specialist": 2.1504,
 }
 MOBIUS_FLASH_V6_FAST_WORKER_GATE = ("enforce", 0.78)
 MOBIUS_FLASH_V6_POST_SPECIALIST_THRESHOLD = 0.68

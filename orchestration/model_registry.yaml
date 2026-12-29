@@ -2731,15 +2731,18 @@ champion_kernel_profiles:
             retires_aux_service: routing_decider_domain
             endpoint: /v1/mobius/decide
             model: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-Q4_K_M.gguf'
+            model_sha256: 1afc9c1f0b31919629ea0e85b36f4159127de8feb8c3d329f112851336ecef8a
             lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf'
+            lora_sha256: 89288f887b7d40d897734066c264bbc5129391c4fd81b88b17a77c8ad572de61
+            receipt: EIR@14d4da206:data/mobius_flash_dmlora_v6/eval_receipt.json
             a1_adapted: true
             a2_adapted_env: ORCHESTRATOR_MOBIUS_A2_ADAPTED
             temperatures:
-              fast_worker_gate: 2.0302
-              route_tier: 2.8723
-              thinking_tier: 5.7692
-              post_frontdoor: 3.4691
-              post_specialist: 4.8664
+              fast_worker_gate: 1.6406
+              route_tier: 1.2240
+              thinking_tier: 1.2619
+              post_frontdoor: 1.6384
+              post_specialist: 2.1504
             fast_worker_gate:
               mode: enforce
               threshold: 0.78
