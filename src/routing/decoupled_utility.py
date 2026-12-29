@@ -9,21 +9,24 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
+from statistics import mean
 from typing import Any
 from urllib.parse import urlparse
 
 from src.routing.cache_affinity import SlotPrefixSnapshot
 
 __all__ = [
-    "DEFAULT_LOAD_REGIME_PROFILES", "DEFAULT_ROLE_SPEED_PROFILES", "CapabilityEstimate",
+    "DEFAULT_LOAD_REGIME_PROFILES", "DEFAULT_ROLE_SPEED_PROFILES", "CapabilityEstimate", "DualLambdaController",
     "HardwareCostModel", "LatencyBreakdown", "LoadRegime", "LoadRegimeClassifier",
-    "LoadRegimeProfile", "RoleSpeedProfile", "UtilityScore", "classify_load_regime",
+    "LoadRegimeProfile", "RegimeSwitchDecision", "RoleSpeedProfile", "UtilityScore", "classify_load_regime",
     "compute_expected_utility", "decoupled_cost_utility_enabled", "get_regime_profile",
-    "rank_roles_by_utility",
+    "kv_occupancy_ratio", "rank_roles_by_utility", "rebind_undispatched_nodes",
+    "remaining_deadline_budget_pressure",
 ]
 
 _TIERS = ("gpu0", "gpu1", "cpu", "other")
@@ -213,22 +216,24 @@ class LoadRegimeProfile:
     specialist_threshold_delta: float = 0.0
     architect_threshold_delta: float = 0.0
     lambda_ms_scale: float = 1.0
+    dominant_model: str = ""
+    estimated_quality: float = 1.0
 
     def __post_init__(self) -> None:
         for n in ("fast_worker_admission_delta", "specialist_threshold_delta",
-                  "architect_threshold_delta", "lambda_ms_scale"):
+                  "architect_threshold_delta", "lambda_ms_scale", "estimated_quality"):
             if not math.isfinite(getattr(self, n)):
                 raise ValueError(f"{n} must be finite")
 
 
 _L = LoadRegime
 DEFAULT_LOAD_REGIME_PROFILES: Mapping[LoadRegime, LoadRegimeProfile] = {
-    _L.BALANCED: LoadRegimeProfile(_L.BALANCED),
-    _L.GPU0_HOT: LoadRegimeProfile(_L.GPU0_HOT, -0.10, 0.0, 0.0, 1.25),
-    _L.GPU1_HOT: LoadRegimeProfile(_L.GPU1_HOT, 0.0, 0.10, 0.0, 1.15),
-    _L.BOTH_GPUS_HOT: LoadRegimeProfile(_L.BOTH_GPUS_HOT, -0.05, 0.10, 0.10, 1.5),
-    _L.CPU_IDLE: LoadRegimeProfile(_L.CPU_IDLE, 0.0, 0.0, -0.05, 1.0),
-    _L.CPU_SATURATED: LoadRegimeProfile(_L.CPU_SATURATED, 0.0, 0.0, 0.15, 1.1),
+    _L.BALANCED: LoadRegimeProfile(_L.BALANCED, dominant_model="frontdoor"),
+    _L.GPU0_HOT: LoadRegimeProfile(_L.GPU0_HOT, -0.10, 0.0, 0.0, 1.25, "coder_escalation", 0.98),
+    _L.GPU1_HOT: LoadRegimeProfile(_L.GPU1_HOT, 0.0, 0.10, 0.0, 1.15, "frontdoor", 0.95),
+    _L.BOTH_GPUS_HOT: LoadRegimeProfile(_L.BOTH_GPUS_HOT, -0.05, 0.10, 0.10, 1.5, "architect_general", 0.85),
+    _L.CPU_IDLE: LoadRegimeProfile(_L.CPU_IDLE, 0.0, 0.0, -0.05, 1.0, "architect_general"),
+    _L.CPU_SATURATED: LoadRegimeProfile(_L.CPU_SATURATED, 0.0, 0.0, 0.15, 1.1, "coder_escalation", 0.97),
 }
 _DELTA_BOUND = 0.5
 _SCALE_BOUNDS = (0.25, 4.0)
@@ -257,8 +262,28 @@ def get_regime_profile(regime: LoadRegime, overrides: Mapping[str, float] | None
     return replace(base, **changes)
 
 
+def kv_occupancy_ratio(raw: str | Mapping[str, Any] | float | None) -> float | None:
+    """Return measured KV-cell occupancy, or None when telemetry is invalid."""
+    try:
+        if isinstance(raw, str):
+            from src.backends.context_limits import parse_kv_cell_metrics
+
+            raw = parse_kv_cell_metrics(raw)
+        if isinstance(raw, Mapping):
+            used, size = raw.get("used"), raw.get("size")
+            if type(used) is int and type(size) is int and size > 0 and 0 <= used <= size:
+                return used / size
+        elif isinstance(raw, (float, int)) and not isinstance(raw, bool) and 0 <= raw <= 1:
+            return float(raw)
+    except Exception:  # noqa: BLE001 - malformed telemetry is optional
+        return None
+    return None
+
+
 def _tier_utils(
-    snapshots: Iterable[SlotPrefixSnapshot] | None, tier_loads: Mapping[str, Any] | None,
+    slot_snapshots: Iterable[SlotPrefixSnapshot] | None = None,
+    tier_loads: Mapping[str, Any] | None = None,
+    kv_metrics_by_tier: Mapping[str | int, Any] | None = None,
 ) -> dict[str, float]:
     out: dict[str, float] = {}
     if tier_loads:
@@ -274,27 +299,59 @@ def _tier_utils(
                 continue
             if total > 0:
                 out[str(tier)] = (busy + queue) / total
-        return out
-    agg: dict[str, list[int]] = {}
-    for s in snapshots or ():
-        try:
-            port = urlparse(s.server_url).port
-        except ValueError:
+    else:
+        agg: dict[str, list[int]] = {}
+        for s in slot_snapshots or ():
+            try:
+                port = urlparse(s.server_url).port
+            except ValueError:
+                continue
+            tier = _PORT_TIER.get(port or -1)
+            if tier is None:
+                continue
+            counts = agg.setdefault(tier, [0, 0])
+            counts[0] += 1 if s.is_processing else 0
+            counts[1] += 1
+        out = {tier: busy / total for tier, (busy, total) in agg.items()}
+    for key, raw in (kv_metrics_by_tier or {}).items():
+        tier = str(key)
+        if tier not in _TIERS:
+            try:
+                port = int(tier) if tier.isdecimal() else urlparse(tier).port
+            except ValueError:
+                continue
+            tier = _PORT_TIER.get(port or -1, "")
+        if not tier:
             continue
-        t = _PORT_TIER.get(port or -1)
-        if t is None:
-            continue
-        a = agg.setdefault(t, [0, 0])
-        a[0] += 1 if s.is_processing else 0
-        a[1] += 1
-    return {t: b / n for t, (b, n) in agg.items() if n > 0}
+        ratio = kv_occupancy_ratio(raw)
+        if ratio is not None:
+            out[tier] = max(ratio, out.get(tier, ratio))
+    return out
+
+
+@dataclass(frozen=True)
+class RegimeSwitchDecision:
+    """Describe the active regime and the estimated quality drop of its candidate."""
+
+    regime: LoadRegime
+    previous_regime: LoadRegime
+    candidate_regime: LoadRegime
+    switched: bool
+    blocked_reason: str | None
+    dominant_model: str
+    estimated_quality_drop: float
 
 
 class LoadRegimeClassifier:
-    """Stateful classifier with enter/exit hysteresis per tier."""
+    """Stateful classifier with enter/exit hysteresis and optional switch guards."""
 
-    def __init__(self, enter_high_util: float = 0.75, exit_high_util: float = 0.55,
-                 cpu_idle_util: float = 0.15, cpu_exit_idle_util: float = 0.35) -> None:
+    def __init__(
+        self, enter_high_util: float = 0.75, exit_high_util: float = 0.55,
+        cpu_idle_util: float = 0.15, cpu_exit_idle_util: float = 0.35, *,
+        min_dwell_s: float = 0.0, max_quality_drop: float | None = None,
+        clock: Callable[[], float] | None = None,
+        profiles: Mapping[LoadRegime, LoadRegimeProfile] | None = None,
+    ) -> None:
         if not (0 <= exit_high_util <= enter_high_util <= 1.5 and 0 <= cpu_idle_util <= cpu_exit_idle_util):
             raise ValueError("invalid hysteresis thresholds")
         self.enter, self.exit = enter_high_util, exit_high_util
@@ -302,15 +359,75 @@ class LoadRegimeClassifier:
         self._hot = {"gpu0": False, "gpu1": False, "cpu": False}
         self._cpu_idle = False
         self.regime = LoadRegime.BALANCED
+        self._min_dwell_s = min_dwell_s
+        self._max_quality_drop = max_quality_drop
+        self._clock = time.perf_counter if clock is None else clock
+        self._profiles = {**DEFAULT_LOAD_REGIME_PROFILES, **(profiles or {})}
+        self._guards_configured = min_dwell_s > 0 or max_quality_drop is not None or bool(profiles)
+        self._last_switch_s: float | None = None
 
-    def classify(self, snapshots: Iterable[SlotPrefixSnapshot] | None = None, *,
-                 tier_loads: Mapping[str, Any] | None = None) -> LoadRegime:
+    def classify(
+        self, snapshots: Iterable[SlotPrefixSnapshot] | None = None, *,
+        tier_loads: Mapping[str, Any] | None = None,
+        kv_metrics_by_tier: Mapping[str | int, Any] | None = None,
+        dispatched: bool = False, now_s: float | None = None,
+    ) -> LoadRegime:
+        # Preserve raw regime classification for legacy callers with the flag off.
+        return self.classify_with_guard(
+            snapshots, tier_loads=tier_loads, kv_metrics_by_tier=kv_metrics_by_tier,
+            dispatched=dispatched, now_s=now_s,
+            allow_congested_dominant=not (self._guards_configured or decoupled_cost_utility_enabled()),
+        ).regime
+
+    def classify_with_guard(
+        self, slot_snapshots: Iterable[SlotPrefixSnapshot] | None = None, *,
+        tier_loads: Mapping[str, Any] | None = None,
+        kv_metrics_by_tier: Mapping[str | int, Any] | None = None,
+        dispatched: bool = False, now_s: float | None = None,
+        max_quality_drop: float | None = None, allow_congested_dominant: bool = False,
+    ) -> RegimeSwitchDecision:
+        previous = self.regime
+        current_profile = self._profiles[previous]
+        if dispatched:
+            return RegimeSwitchDecision(
+                previous, previous, previous, False, "dispatched_in_flight",
+                current_profile.dominant_model, 0.0,
+            )
         try:
-            utils = _tier_utils(snapshots, tier_loads)
+            utils = _tier_utils(slot_snapshots, tier_loads, kv_metrics_by_tier)
         except Exception:  # noqa: BLE001 - fail open
             utils = {}
+        candidate = self._candidate_regime(utils)
+        profile = self._profiles[candidate]
+        drop = max(0.0, current_profile.estimated_quality - profile.estimated_quality)
+        blocked_reason = None
+        if candidate != previous:
+            now = self._clock() if now_s is None else now_s
+            tier = _PORT_TIER.get(_ROLE_PORT.get(profile.dominant_model, -1), "")
+            util = utils.get(tier)
+            tolerance = self._max_quality_drop if max_quality_drop is None else max_quality_drop
+            if (
+                self._min_dwell_s > 0 and self._last_switch_s is not None
+                and now - self._last_switch_s < self._min_dwell_s
+            ):
+                blocked_reason = "min_dwell_time"
+            elif not allow_congested_dominant and util is not None and util >= self.enter:
+                blocked_reason = "dominant_model_congested"
+            elif tolerance is not None and drop > tolerance and not math.isclose(drop, tolerance):
+                blocked_reason = "quality_drop_exceeded"
+            else:
+                self.regime = candidate
+                self._last_switch_s = now
+        return RegimeSwitchDecision(
+            self.regime, previous, candidate, self.regime != previous, blocked_reason,
+            self._profiles[self.regime].dominant_model, drop,
+        )
+
+    def _candidate_regime(self, utils: Mapping[str, float]) -> LoadRegime:
         if not utils:
-            return self._set(LoadRegime.BALANCED, reset=True)
+            self._hot = dict.fromkeys(self._hot, False)
+            self._cpu_idle = False
+            return LoadRegime.BALANCED
         for tier in self._hot:
             u = utils.get(tier)
             if u is None:
@@ -321,31 +438,116 @@ class LoadRegimeClassifier:
             self._cpu_idle = (cu < self.idle_out) if self._cpu_idle else (cu <= self.idle_in)
         g0, g1 = self._hot["gpu0"], self._hot["gpu1"]
         if g0 and g1:
-            r = LoadRegime.BOTH_GPUS_HOT
-        elif g0:
-            r = LoadRegime.GPU0_HOT
-        elif g1:
-            r = LoadRegime.GPU1_HOT
-        elif self._hot["cpu"]:
-            r = LoadRegime.CPU_SATURATED
-        elif self._cpu_idle and cu is not None:
-            r = LoadRegime.CPU_IDLE
-        else:
-            r = LoadRegime.BALANCED
-        return self._set(r)
-
-    def _set(self, r: LoadRegime, reset: bool = False) -> LoadRegime:
-        if reset:
-            self._hot = dict.fromkeys(self._hot, False)
-            self._cpu_idle = False
-        self.regime = r
-        return r
+            return LoadRegime.BOTH_GPUS_HOT
+        if g0:
+            return LoadRegime.GPU0_HOT
+        if g1:
+            return LoadRegime.GPU1_HOT
+        if self._hot["cpu"]:
+            return LoadRegime.CPU_SATURATED
+        if self._cpu_idle and cu is not None:
+            return LoadRegime.CPU_IDLE
+        return LoadRegime.BALANCED
 
 
 def classify_load_regime(snapshots: Iterable[SlotPrefixSnapshot] | None = None, *,
                          tier_loads: Mapping[str, Any] | None = None,
+                         kv_metrics_by_tier: Mapping[str | int, Any] | None = None,
                          classifier: LoadRegimeClassifier | None = None) -> LoadRegime:
-    return (classifier or LoadRegimeClassifier()).classify(snapshots, tier_loads=tier_loads)
+    classifier = classifier or LoadRegimeClassifier()
+    if kv_metrics_by_tier is None:
+        return classifier.classify(snapshots, tier_loads=tier_loads)
+    return classifier.classify(snapshots, tier_loads=tier_loads, kv_metrics_by_tier=kv_metrics_by_tier)
+
+
+def rebind_undispatched_nodes(nodes: Sequence[Mapping[str, Any]], new_role: str) -> list[dict[str, Any]]:
+    """Copy nodes and change the role of pending work only."""
+    return [dict(node) if node.get("dispatched", False) else dict(node, role=new_role) for node in nodes]
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _request_deadline_s(deadline_s: float | None, primitives: Any | None) -> float | None:
+    if deadline_s is None and primitives is not None:
+        try:
+            getter = getattr(primitives, "get_request_deadline_s", None)
+            if callable(getter):
+                deadline_s = getter()
+        except Exception:  # noqa: BLE001 - deadline telemetry is optional
+            return None
+    return _finite_float(deadline_s)
+
+
+def remaining_deadline_budget_pressure(
+    *, deadline_s: float | None = None, primitives: Any | None = None,
+    now_s: float | None = None, reference_s: float = 300.0,
+) -> tuple[float | None, float]:
+    """Return the log-scaled remaining budget and its latency price multiplier."""
+    deadline = _request_deadline_s(deadline_s, primitives)
+    if deadline is None:
+        return None, 1.0
+    now = time.perf_counter() if now_s is None else _finite_float(now_s)
+    reference = _finite_float(reference_s)
+    if now is None or reference is None:
+        return None, 1.0
+    remaining = max(0.0, deadline - now)
+    budget = min(1.0, math.log(max(remaining, 1.0)) / math.log(max(reference, 2.0)))
+    scale = min(4.0, 1.0 / max(budget, 0.25)) if remaining < reference else 1.0
+    return round(budget, 6), round(scale, 6)
+
+
+class DualLambdaController:
+    """Adjust latency pricing with clipped dual ascent on realized cost."""
+
+    def __init__(
+        self, *, lambda_0: float = 0.2, eta: float = 0.001, lambda_min: float = 0.0,
+        lambda_max: float = 1.0, target_cost: float = 1.0,
+    ) -> None:
+        if not (
+            all(math.isfinite(v) for v in (lambda_0, eta, lambda_min, lambda_max))
+            and eta >= 0 and 0 <= lambda_min <= lambda_max
+        ):
+            raise ValueError("invalid dual ascent parameters")
+        self._eta = eta
+        self._lambda_min = float(lambda_min)
+        self._lambda_max = float(lambda_max)
+        self._target_cost = target_cost
+        self._value = float(min(lambda_max, max(lambda_min, lambda_0)))
+
+    @property
+    def value(self) -> float:
+        return self._value
+
+    def update(self, realized_cost: float, *, target_cost: float | None = None) -> float:
+        cost = _finite_float(realized_cost)
+        target = _finite_float(self._target_cost if target_cost is None else target_cost)
+        if cost is None or cost < 0 or target is None or target <= 0 or self._eta == 0:
+            return self.value
+        new_value = self.value + self._eta * (cost / target - 1.0)
+        self._value = min(self._lambda_max, max(self._lambda_min, new_value))
+        return self.value
+
+    def update_from_wal_records(
+        self, records: Iterable[Mapping[str, Any]], *, cost_key: str = "latency_ms",
+        budget_ms: float = 3000.0,
+    ) -> float:
+        """Apply one update using batch mean cost normalized by the WAL budget."""
+        budget = _finite_float(budget_ms)
+        if budget is None or budget <= 0:
+            return self.value
+        costs: list[float] = []
+        for record in records:
+            cost = _finite_float(record.get(cost_key)) if isinstance(record, Mapping) else None
+            if cost is None or cost < 0:
+                return self.value
+            costs.append(cost)
+        return self.update(mean(costs) / budget) if costs else self.value
 
 
 @dataclass(frozen=True)
@@ -359,6 +561,8 @@ class UtilityScore:
     slo_violated: bool
     regime: LoadRegime | None
     breakdown: LatencyBreakdown | None = field(default=None, compare=False)
+    budget_b_k: float | None = field(default=None, compare=False, repr=False)
+    effective_lambda_ms: float = field(default=0.0, compare=False, repr=False)
 
 
 def compute_expected_utility(
@@ -367,8 +571,17 @@ def compute_expected_utility(
     max_latency_ms: float | None = None, slot_snapshot: SlotPrefixSnapshot | None = None,
     slot_snapshots: Sequence[SlotPrefixSnapshot] | None = None, prefix_hit_tokens: int = 0,
     regime_profile: LoadRegimeProfile | None = None,
+    deadline_s: float | None = None, primitives: Any | None = None, now_s: float | None = None,
+    dual_controller: DualLambdaController | None = None,
 ) -> UtilityScore:
+    """Price latency by regime, deadline pressure, and one plus the dual value."""
+    budget, deadline_scale = remaining_deadline_budget_pressure(
+        deadline_s=deadline_s, primitives=primitives, now_s=now_s,
+    )
     lam = lambda_ms * (regime_profile.lambda_ms_scale if regime_profile else 1.0)
+    lam *= deadline_scale
+    if dual_controller is not None:
+        lam *= 1.0 + dual_controller.value
     bd = cost_model.expected_latency_ms(
         role, prompt_tokens, capability.expected_output_tokens, slot_snapshot=slot_snapshot,
         slot_snapshots=slot_snapshots, prefix_hit_tokens=prefix_hit_tokens,
@@ -380,6 +593,7 @@ def compute_expected_utility(
         role, capability.p_success - lat_cost - esc_cost, capability.p_success, bd.total_latency_ms,
         lat_cost, esc_cost, max_latency_ms is not None and bd.total_latency_ms > max_latency_ms,
         regime_profile.regime if regime_profile else None, bd,
+        budget_b_k=budget, effective_lambda_ms=lam,
     )
 
 
@@ -389,18 +603,24 @@ def rank_roles_by_utility(
     slot_snapshots_by_role: Mapping[str, Sequence[SlotPrefixSnapshot]] | None = None,
     prefix_hits_by_role: Mapping[str, int] | None = None,
     regime_profile: LoadRegimeProfile | None = None, enabled: bool | None = None,
+    deadline_s: float | None = None, primitives: Any | None = None, now_s: float | None = None,
+    dual_controller: DualLambdaController | None = None,
 ) -> list[UtilityScore]:
     on = decoupled_cost_utility_enabled() if enabled is None else bool(enabled)
     if not on:
         order = sorted(capabilities, key=lambda r: (-capabilities[r].p_success, r))
         return [UtilityScore(r, capabilities[r].p_success, capabilities[r].p_success, 0.0, 0.0, 0.0, False, None)
                 for r in order]
+    deadline_s = _request_deadline_s(deadline_s, primitives)
+    if deadline_s is not None and now_s is None:
+        now_s = time.perf_counter()
     scores = [
         compute_expected_utility(
             r, c, prompt_tokens=prompt_tokens, cost_model=cost_model, lambda_ms=lambda_ms,
             escalation_penalty_ms=escalation_penalty_ms, max_latency_ms=max_latency_ms,
             slot_snapshots=(slot_snapshots_by_role or {}).get(r),
             prefix_hit_tokens=int((prefix_hits_by_role or {}).get(r, 0)), regime_profile=regime_profile,
+            deadline_s=deadline_s, now_s=now_s, dual_controller=dual_controller,
         )
         for r, c in capabilities.items()
     ]
