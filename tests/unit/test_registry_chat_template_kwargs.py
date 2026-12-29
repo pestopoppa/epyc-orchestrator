@@ -23,7 +23,7 @@ def test_chat_template_kwargs_for_role_reads_server_mode():
     # under architect_critic, and architect_general (Flash-Next, :8074) carries
     # Flash-Next's own enable_thinking=false (its critic-era declaration).
     assert rl.chat_template_kwargs_for_role("frontdoor") == {
-        "enable_thinking": False,
+        "enable_thinking": True,
         "preserve_thinking": True,
     }
     assert rl.chat_template_kwargs_for_role("coder_escalation") == _ARCHITECT_THINKING

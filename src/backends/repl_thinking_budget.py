@@ -220,6 +220,8 @@ ARCHITECT_CAP_ENV = "ORCHESTRATOR_ARCHITECT_THINKING_CAP_TOKENS"
 DEFAULT_CAP_ENABLED_ENV = "ORCHESTRATOR_THINKING_DEFAULT_CAP_ENABLED"
 DEFAULT_ROLE_THINKING_CAP = 1536
 DEFAULT_ARCHITECT_THINKING_CAP = 2048
+FRONTDOOR_CAP_ENV = "ORCHESTRATOR_FRONTDOOR_THINKING_CAP_TOKENS"
+DEFAULT_FRONTDOOR_THINKING_CAP = 3072
 
 
 def _default_thinking_cap(role_name: str | None) -> int:
@@ -232,6 +234,8 @@ def _default_thinking_cap(role_name: str | None) -> int:
         return 0  # legacy call shape: stay a no-op
     if role_name in FAST_NO_THINK_ROLES:
         return 0
+    if role_name == "frontdoor":
+        return max(0, env_int(FRONTDOOR_CAP_ENV, DEFAULT_FRONTDOOR_THINKING_CAP))
     if role_name and role_name.startswith("architect"):
         return max(0, env_int(ARCHITECT_CAP_ENV, DEFAULT_ARCHITECT_THINKING_CAP))
     return generic if generic > 0 else DEFAULT_ROLE_THINKING_CAP
@@ -350,9 +354,12 @@ def is_thinking_exhausted(
 
 
 # -- TOC-CMP-11: per-role enable_thinking / reasoning_budget_tokens defaults ---------------
+# 2026-12-29 (v14.2.1 T2/T3 recovery): Qwen4-35B-A3B (:8070 frontdoor) is a native thinking
+# model that collapses to 2-token guesses when enable_thinking=False (T#1954 83.6%->60.0%).
+# frontdoor now thinks by default with bounded answer headroom; voice/UFH fast-paths pass
+# explicit enable_thinking=False and strict grammar/json_schema calls stay thinking-off.
 FAST_NO_THINK_ROLES = frozenset(
     {
-        "frontdoor",
         "worker",
         "worker_summarize",
         "worker_general",
@@ -361,7 +368,9 @@ FAST_NO_THINK_ROLES = frozenset(
         "toolrunner",
     }
 )
-SPECIALIST_THINK_ROLES = frozenset({"coder_escalation", "architect_critic", "architect_general"})
+SPECIALIST_THINK_ROLES = frozenset(
+    {"frontdoor", "coder_escalation", "architect_critic", "architect_general"}
+)
 SPECIALIST_ROLE_BUDGET = 16384
 MIN_REASONING_BUDGET = 64
 # DS41F (architect_general, deepseek-v41-flash-epyc-v1.jinja): enable_thinking=False + budget 0 on a

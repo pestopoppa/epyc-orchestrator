@@ -7588,7 +7588,7 @@ server_mode:
       vram_non_kv_gib: 48.0
       kv_geometry_source: 'Conservative f16 bound including QSA indexer: 10 full-attention layers * (2048 KV + 768 indexer) bytes; q8/q4 retain upper bound until measured.'
     chat_template_kwargs:
-      enable_thinking: false
+      enable_thinking: true
     model_role: qwen4_35b_a3b_q4km_local
     shared_with:
     - worker_summarize
@@ -7736,7 +7736,7 @@ server_mode:
     model: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
     model_path: /mnt/raid0/llm/models/ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
     chat_template_kwargs:
-      enable_thinking: false
+      enable_thinking: true
     memory_gb: 0
     tier: hot
     previous_model: gemma-4-26B-A4B-it-ORIG-Q4_K_M.gguf
@@ -8120,7 +8120,7 @@ roles:
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
-      disable_thinking: true
+      disable_thinking: false
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
       hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
@@ -8508,7 +8508,7 @@ roles:
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
-      disable_thinking: true
+      disable_thinking: false
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
       hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
@@ -8576,7 +8576,7 @@ roles:
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
-      disable_thinking: true
+      disable_thinking: false
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
       hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
@@ -8810,7 +8810,7 @@ roles:
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
-      disable_thinking: true
+      disable_thinking: false
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
       hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c
@@ -8883,7 +8883,7 @@ roles:
       ctx_max: 1048576
       mtp_capable: true
       use_chat_api: true
-      disable_thinking: true
+      disable_thinking: false
       hf_repo: ggml-org/Qwen4-35B-A3B-GGUF
       hf_revision: 06c1bf24df22f0045948928730f4ac8169a81f30
       sha256: 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c

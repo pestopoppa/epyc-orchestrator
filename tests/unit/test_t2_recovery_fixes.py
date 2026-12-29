@@ -73,3 +73,98 @@ def test_voice_interlocutor_frontdoor_call_disables_thinking():
 
     assert asyncio.run(ufh_voice_async._run_role(request, "Hi", "frontdoor")) == "Hello."
     llm_call.assert_called_once_with("Hi", role="frontdoor", enable_thinking=False)
+
+
+def test_frontdoor_chat_template_kwargs_thinking_on_no_reasoning_effort():
+    from src.registry.registry_loader import chat_template_kwargs_for_role
+
+    assert chat_template_kwargs_for_role("frontdoor") == {
+        "enable_thinking": True,
+        "preserve_thinking": True,
+    }
+
+
+def test_frontdoor_wire_kwargs_default_on_and_per_request_off():
+    from src.backends.llama_server import _chat_template_kwargs
+    from src.model_server import InferenceRequest
+
+    cfg = SimpleNamespace(name="frontdoor")
+    default = _chat_template_kwargs(cfg, InferenceRequest(role="frontdoor", prompt="x"))
+    assert default["enable_thinking"] is True
+    off = _chat_template_kwargs(
+        cfg,
+        InferenceRequest(
+            role="frontdoor", prompt="x", chat_template_kwargs={"enable_thinking": False}
+        ),
+    )
+    assert off["enable_thinking"] is False
+    assert off["preserve_thinking"] is True
+
+
+def test_frontdoor_payload_end_to_end_thinking_on_and_voice_off():
+    from src.backends.llama_server import _chat_template_kwargs
+    from src.backends.llama_wire.payloads import build_chat_payload
+    from src.backends.repl_thinking_budget import thinking_controls_scope
+    from src.model_server import InferenceRequest
+
+    cfg = SimpleNamespace(name="frontdoor")
+
+    def _noop_sampling(p, rc, req):
+        return None
+
+    def _apply_schema(p, req):
+        if getattr(req, "json_schema", None):
+            p["json_schema"] = req.json_schema
+
+    # 1. Default frontdoor call -> enable_thinking=True + bounded headroom budget (3072 on 4096)
+    req_default = InferenceRequest(role="frontdoor", prompt="Solve 2+2", n_tokens=4096)
+    payload, _, _ = build_chat_payload(
+        cfg,
+        req_default,
+        base_url="http://localhost:8070",
+        stream=False,
+        apply_sampling=_noop_sampling,
+        apply_schema=_apply_schema,
+        chat_payload_fn=lambda _r: None,
+        cache_prompt_fn=lambda _r: True,
+        apply_pinned_slot_fn=lambda _p, _r: None,
+        chat_template_kwargs_fn=_chat_template_kwargs,
+    )
+    assert payload["chat_template_kwargs"]["enable_thinking"] is True
+    assert payload["reasoning_budget_tokens"] == 3072
+
+    # 2. Voice / UFH fast-path (thinking_controls_scope enable_thinking=False) -> thinking OFF
+    with thinking_controls_scope(enable_thinking=False):
+        payload_voice, _, _ = build_chat_payload(
+            cfg,
+            req_default,
+            base_url="http://localhost:8070",
+            stream=False,
+            apply_sampling=_noop_sampling,
+            apply_schema=_apply_schema,
+            chat_payload_fn=lambda _r: None,
+            cache_prompt_fn=lambda _r: True,
+            apply_pinned_slot_fn=lambda _p, _r: None,
+            chat_template_kwargs_fn=_chat_template_kwargs,
+        )
+    assert payload_voice["chat_template_kwargs"]["enable_thinking"] is False
+    assert "reasoning_budget_tokens" not in payload_voice
+
+    # 3. Strict json_schema call on frontdoor -> thinking OFF
+    req_strict = InferenceRequest(
+        role="frontdoor", prompt="Return JSON", n_tokens=1024, json_schema={"type": "object"}
+    )
+    payload_strict, _, _ = build_chat_payload(
+        cfg,
+        req_strict,
+        base_url="http://localhost:8070",
+        stream=False,
+        apply_sampling=_noop_sampling,
+        apply_schema=_apply_schema,
+        chat_payload_fn=lambda _r: None,
+        cache_prompt_fn=lambda _r: True,
+        apply_pinned_slot_fn=lambda _p, _r: None,
+        chat_template_kwargs_fn=_chat_template_kwargs,
+    )
+    assert payload_strict["chat_template_kwargs"]["enable_thinking"] is False
+    assert "reasoning_budget_tokens" not in payload_strict

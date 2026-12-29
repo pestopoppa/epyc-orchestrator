@@ -1584,7 +1584,11 @@ class InferenceMixin:
         from src.chat_completions_roles import current_chat_template_kwargs_override
 
         ctk_override = current_chat_template_kwargs_override()
-        from src.backends.repl_thinking_budget import current_budget
+        from src.backends.repl_thinking_budget import current_budget, current_thinking_controls
+
+        _explicit_think = current_thinking_controls().get("enable_thinking")
+        if isinstance(_explicit_think, bool):
+            ctk_override = {**(ctk_override or {}), "enable_thinking": _explicit_think}
 
         thinking_budget = current_budget()
         reasoning_kwargs = {}

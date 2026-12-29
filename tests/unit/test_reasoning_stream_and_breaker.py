@@ -80,7 +80,7 @@ def _payload(**kw: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "role", ["frontdoor", "worker_summarize", "worker", "worker_general", "worker_explore",
+    "role", ["worker_summarize", "worker", "worker_general", "worker_explore",
              "worker_math", "toolrunner"],
 )
 def test_fast_roles_default_thinking_off(role):
@@ -103,7 +103,7 @@ def test_explicit_caller_enable_thinking_wins():
     assert payload["chat_template_kwargs"]["enable_thinking"] is True
 
 
-@pytest.mark.parametrize("role", ["coder_escalation", "architect_critic", "architect_general"])
+@pytest.mark.parametrize("role", ["frontdoor", "coder_escalation", "architect_critic", "architect_general"])
 @pytest.mark.parametrize("max_tokens", [32, 64, 300, 1024, 4096, 100000])
 def test_specialist_budget_leaves_headroom(role, max_tokens):
     payload = _payload(max_tokens=max_tokens)
