@@ -971,7 +971,8 @@ class PromptForge:
             best = max(scored, key=lambda t: (t[0], t[1])) if scored else None
             return {"winner": best[2] if best else None, "best_score": best[0] if best else None,
                     "evals": len(scored), "rungs": [], "early_stopped": False}
-        return successive_halving(candidates, evaluate, eta=eta, patience=patience)
+        return successive_halving(candidates, evaluate, eta=eta,
+                                  patience=2 if patience is None else patience)
 
     def _propose_via_gepa(
         self,

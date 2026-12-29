@@ -43,6 +43,7 @@ SURFACES: dict[str, list[ParamSpec]] = {
     "dm.lora_temperature": [ParamSpec("dm.lora_temperature", 1.0, 4.0, "float")],  # Default 2.12
     "dm.post_frontdoor_threshold": [ParamSpec("dm.post_frontdoor_threshold", 0.4, 0.85, "float")],  # Default 0.62
     "dm.post_specialist_threshold": [ParamSpec("dm.post_specialist_threshold", 0.45, 0.9, "float")],  # Default 0.78
+    "dm.fast_worker_threshold": [ParamSpec("dm.fast_worker_threshold", 0.55, 0.96, "float")],  # Default 0.78
     "dm.post_specialist_max_busy": [ParamSpec("dm.post_specialist_max_busy", 1, 4, "int")],  # Default 3
     "dm.post_frontdoor_arch_threshold": [ParamSpec("dm.post_frontdoor_arch_threshold", 0.70, 0.99, "float")],  # Default 0.99
     "pandora_voi.cost_g": [ParamSpec("pandora_voi.cost_g", 0.005, 0.2, "float")],  # Default 0.025
@@ -375,6 +376,7 @@ class NumericSwarm:
         self.seed = seed
         self.epoch_label = _study_name_token(epoch_label)
         self._studies: dict[str, Any] = {}
+        self._prescreen: dict[str, dict[str, Any]] = {}
         self._import_optuna()
 
     def _import_optuna(self) -> None:
@@ -404,6 +406,12 @@ class NumericSwarm:
         if not se.enabled(enabled):
             return {"ranked": [], "kept": [s.name for s in specs], "pruned": []}
         return se.adaseek_prescreen(specs, evaluate, incumbent, **kw)
+
+    def configure_prescreen(self, surface: str, result: dict[str, Any],
+                            incumbent: dict[str, float]) -> None:
+        """Cache an adaseek_prescreen result; pruned params are frozen at incumbent when enabled."""
+        self._prescreen[surface] = {"pruned": list(result.get("pruned", [])),
+                                    "incumbent": dict(incumbent)}
 
     def _get_study(self, surface: str) -> Any:
         """Get or create an Optuna study for a surface."""
@@ -436,7 +444,8 @@ class NumericSwarm:
         self._flush_pending(study)
         return study
 
-    def suggest_trial(self, surface: str) -> dict[str, Any]:
+    def suggest_trial(self, surface: str,
+                      role_scores: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Suggest a new trial for a parameter surface.
 
         Returns dict of param_name → value.
@@ -448,7 +457,13 @@ class NumericSwarm:
         trial = study.ask()
 
         params = {}
+        from . import search_efficiency as se
+        se_on = se.enabled()
+        pre = getattr(self, "_prescreen", {}).get(surface) if se_on else None
         for spec in SURFACES[surface]:
+            if pre and spec.name in pre["pruned"] and spec.name in pre["incumbent"]:
+                params[spec.name] = pre["incumbent"][spec.name]
+                continue
             if spec.param_type == "int":
                 val = trial.suggest_int(spec.name, int(spec.low), int(spec.high))
             elif spec.log_scale:
@@ -456,6 +471,11 @@ class NumericSwarm:
             else:
                 val = trial.suggest_float(spec.name, spec.low, spec.high)
             params[spec.name] = val
+
+        if se_on and role_scores:
+            # Suggested values for role-keyed params are load fractions -> raw thresholds.
+            fr = {k: min(max(float(params[k]), 0.0), 1.0) for k in role_scores if k in params}
+            params.update(se.reparameterize_thresholds(fr, {k: role_scores[k] for k in fr}))
 
         log.info("Trial %d for surface '%s': %s", trial.number, surface, params)
         return {"trial_number": trial.number, "params": params, "surface": surface}
@@ -491,8 +511,27 @@ class NumericSwarm:
                       overage_cap_pairs: list[tuple[float, float]] | None = None,
                       outcome_class: str | None = None,
                       cost_tier_observed_count: int,
-                      reliability_observed_count: int) -> None:
+                      reliability_observed_count: int,
+                      latency: float | None = None,
+                      quality_scale: float = 3.0) -> None:
         """Tell native objectives with qualified cost/reliability provenance."""
+        from . import search_efficiency as se
+        extra_attrs: dict[str, Any] = {}
+        if se.enabled() and len(objectives) == 4 and all(math.isfinite(v) for v in objectives):
+            raw_q, raw_speed = float(objectives[0]), float(objectives[1])
+            q_scale = float(quality_scale) if quality_scale > 0 else 3.0
+            eff_latency = latency if latency is not None else (1.0 / max(raw_speed, 1e-6))
+            q_logit, lat_log = se.transform_outcome(raw_q / q_scale, eff_latency)
+            # Study directions are all "maximize": axis 0 = logit(quality / scale),
+            # axis 1 = -log(latency) (== +log(speed) when latency is derived from speed).
+            objectives = (q_logit, -lat_log, objectives[2], objectives[3])
+            extra_attrs = {
+                "se_logit_quality": q_logit,
+                "se_log_latency": lat_log,
+                "se_raw_quality": raw_q,
+                "se_raw_speed": raw_speed,
+                "se_quality_scale": q_scale,
+            }
         if len(objectives) != 4 or not all(math.isfinite(v) for v in objectives):
             raise ValueError("objectives must contain four finite values")
         if (type(cost_tier_observed_count) is not int or cost_tier_observed_count <= 0
@@ -515,7 +554,8 @@ class NumericSwarm:
             "cost_tier_observed_count": cost_tier_observed_count,
             "reliability_observed_count": reliability_observed_count,
             "cost_source": "reported_cost_tier_estimate",
-            "outcome_class": outcome_class or ("slo_miss" if total else "ok")})
+            "outcome_class": outcome_class or ("slo_miss" if total else "ok"),
+            **extra_attrs})
         study.tell(trial_number, list(objectives))
         self._flush_pending(study)
 

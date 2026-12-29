@@ -518,7 +518,15 @@ class BestOfNEngine(OmniEngine):
         self.sampler, self.n, self.ceiling, self.floor = sampler, n, ceiling, floor
         self.halving_eta, self.patience = halving_eta, patience  # default-off
 
-    def _run_halving(self, task, evaluate, slots):
+    def _effective_halving(self) -> tuple[int | None, int | None]:
+        """Flag-on + eta unset (None) -> eta=2, patience=2; explicit 0 disables."""
+        if self.halving_eta is None:
+            from .search_efficiency import enabled
+            if enabled():
+                return 2, (2 if self.patience is None else self.patience)
+        return self.halving_eta, self.patience
+
+    def _run_halving(self, task, evaluate, slots, eta=None, patience=None):
         from .search_efficiency import successive_halving
         cands = [task.seed if i == 0 else self.sampler(task, i) for i in range(self.n)]
         log_: list[dict] = []
@@ -538,15 +546,17 @@ class BestOfNEngine(OmniEngine):
             log_.append({"i": len(log_), "candidate": cand, "score": sc, "budget": budget})
             return sc
 
-        res = successive_halving(cands, ev, eta=self.halving_eta, patience=self.patience)
+        res = successive_halving(cands, ev, eta=eta or self.halving_eta,
+                                 patience=patience if eta else self.patience)
         bs = res["best_score"] if res["best_score"] is not None else float("-inf")
         return OmniResult(res["winner"] if res["winner"] is not None else task.seed, bs, log_,
-                          {"engine": self.name, "halving_eta": self.halving_eta}, len(log_),
+                          {"engine": self.name, "halving_eta": eta or self.halving_eta}, len(log_),
                           _saturation(bs, self.ceiling, self.floor, exhausted))
 
     def run(self, task, evaluate, slots):
-        if self.halving_eta:
-            return self._run_halving(task, evaluate, slots)
+        eta, pat = self._effective_halving()
+        if eta:
+            return self._run_halving(task, evaluate, slots, eta, pat)
         best, best_score, log_, exhausted = task.seed, None, [], False
         for i in range(self.n):
             cand = task.seed if i == 0 else self.sampler(task, i)
