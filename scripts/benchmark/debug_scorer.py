@@ -712,13 +712,27 @@ def _score_exact_match(answer: str, expected: str, config: dict[str, Any]) -> bo
     def _norm(s: str) -> str:
         return s.strip().lower().rstrip(".") if normalize else s
 
+    unwrap_call_wrapper = (
+        config.get("unwrap_call_wrapper")
+        or config.get("suite") == "cruxeval"
+        or str(config.get("question_id", "")).startswith("cruxeval_")
+    )
+    expected_literals = _cruxeval_literal_key(expected) if unwrap_call_wrapper else None
+    numeric_expected = not unwrap_call_wrapper and _em_decimal(expected_norm) is not None
+
     def _matches(candidate: str) -> bool:
         candidates = (
-            _cruxeval_unwrap_candidates(candidate)
-            if config.get("unwrap_call_wrapper")
-            else (candidate,)
+            _cruxeval_unwrap_candidates(candidate) if unwrap_call_wrapper else (candidate,)
         )
-        return any(_em_value_matches(_norm(value), expected_norm) for value in candidates)
+        if expected_literals is not None:
+            return any(_cruxeval_literal_key(value) == expected_literals for value in candidates)
+        if any(_em_value_matches(_norm(value), expected_norm) for value in candidates):
+            return True
+        if numeric_expected and len(candidate) <= 80:
+            phrase = _EM_NUMERIC_PHRASE.fullmatch(_norm(candidate))
+            if phrase:
+                return _em_value_matches(phrase["number"], expected_norm)
+        return False
 
     if len(structured) > 1:
         verdicts = {_matches(c) for c in structured}
@@ -730,7 +744,7 @@ def _score_exact_match(answer: str, expected: str, config: dict[str, Any]) -> bo
     # Fallback: vision models wrap OCR results in prose like
     #   'The text in the image is "iRaeenlc".' or 'The image contains the text: iRaeenlc'
     # Try extracting quoted text or text after colon from the full answer.
-    if not matched and normalize:
+    if not matched and normalize and expected_literals is None:
         answer_lower = _final_answer_region(answer).lower()
         # Check quoted: "answer" or 'answer'
         for q in ('"', "'", "“"):
@@ -796,6 +810,15 @@ _EM_NUMBER_WORDS = {
 
 
 _DECIMAL_LITERAL = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+# Admit one number in a direct answer or quantity, excluding ranges, negations,
+# expressions, and arbitrary prose that merely mentions the expected number.
+_EM_NUMERIC_PHRASE = re.compile(
+    r"(?:(?:the\s+)?(?:final\s+)?answer\s*(?:is\s+|:\s*))?"
+    r"(?P<number>[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"(?:\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|"
+    r"millimeters?|centimeters?|meters?|kilometers?|inches|feet|miles?|"
+    r"grams?|kilograms?|pounds?|ounces?|liters?|milliliters?|dollars?|cents?))?"
+)
 # float64 carries ~15.95 significant decimal digits; a literal with MORE significant
 # digits than this is a float rendering (0.30000000000000004), not a stated value.
 _FLOAT64_SIG_DIGITS = 16
@@ -856,6 +879,28 @@ def _cruxeval_unwrap_candidates(extracted: str) -> list[str]:
     if _balanced_parens(inner):
         candidates.append(inner[1:-1].strip())
     return candidates
+
+
+def _literal_type_key(value: Any) -> Any:
+    """Keep Python's cross-type equality from matching nested literals."""
+    if isinstance(value, (tuple, list)):
+        return type(value), tuple(map(_literal_type_key, value))
+    if isinstance(value, dict):
+        return dict, frozenset(
+            (_literal_type_key(key), _literal_type_key(item)) for key, item in value.items()
+        )
+    if isinstance(value, set):
+        return set, frozenset(map(_literal_type_key, value))
+    return type(value), value
+
+
+def _cruxeval_literal_key(text: str) -> Any:
+    try:
+        # A newline before the closing parenthesis prevents a trailing comment
+        # from consuming it. The extra comma makes a single argument a tuple.
+        return _literal_type_key(ast.literal_eval(f"({text.strip().removesuffix(',')}\n,)"))
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return None
 
 
 def _em_value_matches(extracted: str, expected_norm: str) -> bool:

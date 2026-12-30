@@ -5954,6 +5954,10 @@ class EvalTower:
         expected = outcome.expected
         scoring_method = outcome.scoring_method
         scoring_config = dict(outcome.scoring_config)
+        if q.get("suite") and "suite" not in scoring_config:
+            scoring_config["suite"] = q["suite"]
+        if q.get("id") and "question_id" not in scoring_config:
+            scoring_config["question_id"] = q["id"]
         eval_batch_id = str(q.get("_eval_batch_id") or "").strip()
         if eval_batch_id:
             # Internal scorer lifecycle metadata. debug_scorer forwards this to
