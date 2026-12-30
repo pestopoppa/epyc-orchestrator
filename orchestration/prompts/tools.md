@@ -3,6 +3,7 @@ artifacts: dict — store results between turns
 peek(n, file_path=None) → first n chars of context/file
 grep(pattern, file_path=None) → regex matches in context/file
 llm_call(prompt, role='worker') → sub-LM call (keep prompt short)
+llm_call(prompt, role="worker_fast", json_schema=...) / llm_batch(prompts, role="worker_fast", json_schema=...) → fast 300+ tok/s microtasks, schema-constrained JSON
 escalate(reason, target_role=None) → hand off to higher tier
 fetch_report(report_id, offset=0, max_chars=2400) → fetch persisted delegation report chunk
 FINAL(value) → signal task completion with your computed result (REQUIRED)

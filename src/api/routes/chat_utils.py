@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import re
 import threading
@@ -457,6 +458,54 @@ def _should_formalize(prompt: str) -> tuple[bool, str]:
     return False, ""
 
 
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _check_format_part(answer: str, part: str) -> bool | None:
+    """Tri-state deterministic check of one constraint: True/False/None(unknown)."""
+    part = part.strip().lower()
+    text = answer.strip()
+    if m := re.fullmatch(r"exactly (\d+) words", part):
+        return len(text.split()) == int(m.group(1))
+    if m := re.fullmatch(r"at most (\d+) words", part):
+        return len(text.split()) <= int(m.group(1))
+    if part == "json format":
+        body = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+        try:
+            json.loads(body)
+            return True
+        except ValueError:
+            return False
+    if part == "numbered list":
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        return bool(lines) and all(re.match(r"\s*\d+[.)]\s+\S", ln) for ln in lines)
+    if part == "bullet list":
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        return bool(lines) and all(re.match(r"\s*[-*\u2022]\s+\S", ln) for ln in lines)
+    if part == "uppercase":
+        return text == text.upper()
+    if part == "lowercase":
+        return text == text.lower()
+    if part == "one sentence":
+        return len(re.findall(r"[.!?](?:\s|$)", text)) <= 1 and "\n" not in text
+    return None
+
+
+def _format_spec_verdict(answer: str, format_spec: str) -> bool | None:
+    """False if any part fails, True if all parts verified, else None (unverifiable)."""
+    verdicts = [_check_format_part(answer, p) for p in format_spec.split(";") if p.strip()]
+    if not verdicts:
+        return None
+    if any(v is False for v in verdicts):
+        return False
+    return True if all(v is True for v in verdicts) else None
+
+
+def _satisfies_format_spec(answer: str, format_spec: str) -> bool:
+    """True only when the answer deterministically satisfies every constraint."""
+    return _format_spec_verdict(answer, format_spec) is True
+
+
 def _formalize_output(
     answer: str,
     prompt: str,
@@ -477,6 +526,9 @@ def _formalize_output(
     Returns:
         Reformatted answer, or original if formalization fails.
     """
+    if _satisfies_format_spec(answer, format_spec):
+        log.info("Answer already satisfies format spec; skipping formalizer")
+        return answer
     formalizer_prompt = build_formalizer_prompt(answer, prompt, format_spec)
     try:
         from src.api.routes.worker_fast_routing import llm_call_with_fast_worker_fallback
@@ -496,6 +548,14 @@ def _formalize_output(
             log.warning("Output formalization returned an in-band error; preserving answer")
             return answer
         if reformatted and len(reformatted) > 5:
+            # Revalidate before adopting: reject rewrites that break a checkable
+            # (non-JSON) constraint or silently drop numbers from the answer.
+            if _format_spec_verdict(reformatted, format_spec) is False and "json" not in format_spec.lower():
+                log.warning("Formalizer rewrite fails format spec; preserving answer")
+                return answer
+            if set(_NUM_RE.findall(answer)) - set(_NUM_RE.findall(reformatted)):
+                log.warning("Formalizer rewrite dropped numbers; preserving answer")
+                return answer
             log.info(f"Formalized output for constraint: {format_spec}")
             return reformatted
         return answer

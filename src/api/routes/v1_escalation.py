@@ -76,6 +76,7 @@ to ``x_orchestrator_metadata.escalation`` (with ``x_show_routing``).
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
@@ -540,6 +541,29 @@ def _finish_strict_capture(plan: V1EscalationPlan | None, *, request_id: str,
         plan.strict_capture = None
 
 
+def build_escalation_delta_envelope(
+    original_prompt: str,
+    *,
+    attempted_role: str,
+    failure_reason: str,
+    prior_answer: str = "",
+    observation: str = "",
+) -> str:
+    """Prefix the original prompt with a bounded (<=600 char) typed failure delta."""
+    from src.routing.delegation_handoff_fidelity import Obs2ActRecord
+
+    obs = tuple(o for o in (observation, f"prior answer: {prior_answer}" if prior_answer else "") if o)
+    delta = Obs2ActRecord(
+        goal=f"retry after {attempted_role} attempt failed",
+        key_observations=obs,
+        decision=f"failure: {failure_reason}",
+        verification_outcome="failed",
+    ).render(max_items=2, max_chars=140)
+    if len(delta) > 600:
+        delta = delta[:599] + "…"
+    return f"[Prior attempt delta]\n{delta}\n[/Prior attempt delta]\n\n{original_prompt}"
+
+
 def escalate_answer(
     plan: V1EscalationPlan | None,
     *,
@@ -638,9 +662,15 @@ def _escalate_answer(
                     except Exception as exc:
                         log.debug("HG5 strict before-snapshot failed: %s", type(exc).__name__)
                         plan.strict_capture["step_before"] = {key: None for key in ("calls", "prompt_tokens", "completion_tokens", "prompt_ms", "generation_ms")}
+                escalation_prompt = direct_prompt
+                if os.environ.get("ORCH_OBS2ACT_HANDOFF", "0").lower() in ("1", "true", "yes", "on"):
+                    escalation_prompt = build_escalation_delta_envelope(
+                        direct_prompt, attempted_role=role, failure_reason=str(trigger),
+                        prior_answer=answer,
+                    )
                 new_answer, new_role = chat_stages._quality_escalate(
                     answer,
-                    direct_prompt,
+                    escalation_prompt,
                     primitives,
                     role,
                     allow_escalation=True,

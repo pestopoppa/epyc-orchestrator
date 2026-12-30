@@ -23,6 +23,32 @@ def append_obs2act_record(state: TaskState, record: Obs2ActRecord) -> None:
         state.workspace_state["obs2act_records"] = [*records, asdict(record)][-OBS2ACT_MAX_RECORDS:]
 
 
+def record_obs2act(
+    state: TaskState,
+    goal: str,
+    *,
+    observations: tuple[str, ...] | list[str] = (),
+    decision: str = "",
+    actions: tuple[str, ...] | list[str] = (),
+    verification_outcome: str = "",
+) -> bool:
+    """Idempotently record a bounded Obs2Act handoff; returns True if appended."""
+    if not obs2act_enabled() or not goal:
+        return False
+    record = Obs2ActRecord(
+        goal=goal[:240],
+        key_observations=tuple(str(o)[:240] for o in observations)[:5],
+        decision=decision[:240],
+        actions=tuple(str(a)[:240] for a in actions)[:5],
+        verification_outcome=verification_outcome[:240],
+    )
+    existing = state.workspace_state.get("obs2act_records", [])
+    if asdict(record) in existing:
+        return False
+    append_obs2act_record(state, record)
+    return True
+
+
 def _workspace_prompt_block(state: TaskState) -> str:
     """Build a compact workspace block to keep specialists aligned."""
     ws = state.workspace_state or {}
