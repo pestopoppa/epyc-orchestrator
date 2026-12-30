@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from src.solo_isolation import get_strict_solo_role
 from src.api.models import ChatRequest, ChatResponse
 from src.api.models.responses import wave_ai_telemetry
+from src.api.routes.chat_pipeline.factual_search_fallback import maybe_search_fallback
 from src.api.routes.chat_pipeline.finish_reason import finish_reason_fields
 from src.api.routes.chat_utils import (
     QWEN_STOP,
@@ -1564,6 +1565,12 @@ def _execute_direct_with_budget(
         task_id=routing.task_id,
     )
 
+    from src.features import features as _fsf_features
+
+    answer, _fsf_fired = maybe_search_fallback(
+        request, answer, primitives, initial_role, enabled=_fsf_features().factual_search_fallback
+    )
+
     if cascade_result and cascade_result.resolved_by != str(initial_role):
         cascade_result.resolved_by = str(initial_role)
         cascade_result.role_history.append(str(initial_role))
@@ -1629,7 +1636,8 @@ def _execute_direct_with_budget(
         mode="direct",
         tokens_generated=primitives.total_tokens_generated,
         formalization_applied=routing.formalization_applied,
-        tools_used=0,
+        tools_used=1 if _fsf_fired else 0,
+        tools_called=["web_search"] if _fsf_fired else [],
         prompt_eval_ms=primitives.total_prompt_eval_ms,
         generation_ms=primitives.total_generation_ms,
         predicted_tps=primitives._last_predicted_tps,

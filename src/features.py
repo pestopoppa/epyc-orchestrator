@@ -138,6 +138,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("tts_it_normalize", True, True, "TTS_IT_NORMALIZE", "Italian TTS text normalizer (numbers, units, pH) on the live voice path"),
     FeatureSpec("tts_it_respell", True, True, "TTS_IT_RESPELL", "Italian TTS stress/proper-noun respelling on the live voice path"),
     # Core Features
+    FeatureSpec("factual_search_fallback", False, True, "FACTUAL_SEARCH_FALLBACK", "web_search + one synthesis call when a niche-factual direct answer abstains or has low completion confidence"),
     FeatureSpec("repl", True, True, "REPL", "REPL execution environment"),
     FeatureSpec("caching", False, True, "CACHING", "Response caching with prefix routing"),
     # Phase 2: Structured Delimiters
@@ -944,6 +945,7 @@ class Features:
 
     tts_it_normalize: bool = True  # CS-8.L4: Italian-only TTS number/unit/acronym normalizer, live path.
     tts_it_respell: bool = True  # CS-8.L4: Italian-only stress/proper-noun respelling, live path.
+    factual_search_fallback: bool = False  # Niche-factual abstention/low-confidence -> web_search + synth (prod default on).
 
     # Core Features (usually enabled)
     repl: bool = True

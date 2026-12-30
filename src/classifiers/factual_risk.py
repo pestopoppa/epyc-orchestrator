@@ -142,6 +142,28 @@ def is_closed_book_niche_factual(prompt: str, context: str = "") -> bool:
     )
 
 
+_ANSWER_TAG_RE = re.compile(r"<answer>(.*?)</answer>", re.IGNORECASE | re.DOTALL)
+_ABSTENTION_RE = re.compile(
+    r"\b(?:i\s+don'?t\s+know|i\s+do\s+not\s+know|cannot\s+determine|can'?t\s+determine|"
+    r"unable\s+to\s+(?:verify|determine|confirm|find)|(?:i'?m|i\s+am)\s+not\s+sure|not\s+sure|"
+    r"no\s+(?:reliable\s+)?information|cannot\s+(?:verify|confirm)|unknown)\b",
+    re.IGNORECASE,
+)
+
+
+def is_abstention_answer(answer: str) -> bool:
+    """True when a short answer is an explicit abstention (``<answer>`` tags stripped)."""
+    text = (answer or "").strip()
+    if not text or text.startswith("[ERROR"):
+        return False
+    tagged = _ANSWER_TAG_RE.findall(text)
+    if tagged:
+        text = tagged[-1].strip()
+    if len(text) > 300:
+        return False
+    return bool(_ABSTENTION_RE.search(text))
+
+
 @dataclass
 class FactualRiskResult:
     """Result from factual-risk assessment.
