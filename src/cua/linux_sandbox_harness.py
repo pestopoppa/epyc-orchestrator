@@ -346,3 +346,15 @@ def build_bounded_envelope(run_step: Callable[[Mapping[str, Any]], Mapping[str, 
     from src.cua.bounded_events_guards import BoundedExecutionEnvelope
 
     return BoundedExecutionEnvelope(run_step, **bounds)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy re-export of stateful fork / M+N manifest primitives (avoids import cycle)."""
+    from src.cua import stateful_fork_sandbox as _s
+
+    if name in {
+        "StatefulSandbox", "SandboxSnapshot", "WorkspaceManifest", "ImageLayer",
+        "capture_branch", "ReadOnlyMountError", "ManifestDigestError", "StaleForkGenerationError",
+    }:
+        return getattr(_s, name)
+    raise AttributeError(name)

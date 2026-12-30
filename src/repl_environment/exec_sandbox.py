@@ -372,3 +372,10 @@ def shim_failure_note(returncode: int, stderr: str) -> str | None:
     if returncode == 126 and "kernel enforcement failed" in (stderr or ""):
         return (stderr or "").strip().splitlines()[-1][:300]
     return None
+
+
+def new_stateful_sandbox(manifest: Any = None) -> Any:
+    """Deterministic checkpoint/restore/fork workspace (lazy import)."""
+    from src.cua.stateful_fork_sandbox import StatefulSandbox
+
+    return StatefulSandbox(manifest=manifest)
