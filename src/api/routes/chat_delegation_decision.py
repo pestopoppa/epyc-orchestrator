@@ -452,6 +452,15 @@ def _parse_architect_decision(response: str, *, strict: bool = False) -> dict | 
     native = _parse_native_architect_decision(response)
     if native is not None:
         return native
+    if "delegate_compute" in response:
+        from src.api.routes.chat_delegation_compute import (
+            compute_decision,
+            parse_delegate_compute,
+        )
+
+        _call = parse_delegate_compute(response)
+        if _call is not None:
+            return compute_decision(_call)
     text = _strip_think(response).strip()
     if not text:
         if strict or response.strip():

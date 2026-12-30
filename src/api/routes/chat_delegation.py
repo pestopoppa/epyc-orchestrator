@@ -2560,6 +2560,20 @@ def _architect_delegated_answer_inner(run: _DelegationRun) -> tuple[str, dict]:
         )
         delegate_mode = decision["delegate_mode"]
 
+        # Typed delegate_compute: worker_fast/frontdoor pass through (not vision, so
+        # _sanitize_delegate_role leaves them); enforce hop cap and attach telemetry.
+        if decision.get("compute_kind"):
+            from src.api.routes.chat_delegation_compute import MAX_COMPUTE_HOPS
+
+            _hops = int(stats.get("compute_hops", 0))
+            if _hops >= MAX_COMPUTE_HOPS:
+                stats["break_reason"] = "compute_hop_cap"
+                break
+            stats["compute_hops"] = _hops + 1
+            stats.setdefault("compute_calls", []).append(
+                {"kind": decision["compute_kind"], "target": delegate_to}
+            )
+
         # ── Loop guard 1: Semantic dedup ──
         # Hash brief + delegate_to as combined key. Architect rephrasing
         # the same brief to a different target still gets caught because

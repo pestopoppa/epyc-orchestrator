@@ -704,6 +704,7 @@ _FEATURE_REGISTRY: tuple[FeatureSpec, ...] = (
     FeatureSpec("scaffold_then_nothink_composite", False, False, "SCAFFOLD_THEN_NOTHINK_COMPOSITE", "T1.1/T1.2: scaffold-then-nothink composite executor (scaffold reasoner -> control-token neutralisation -> nothink beneficiary with single combined monotonic wall-clock timing; default off)", env_on="1", env_off="0"),
     # Debug/Development
     FeatureSpec("routing_propensity_log", False, False, "ROUTING_PROPENSITY_LOG", "RTG-PROPENSITY-IPS-OPE-1: boundary-band exploration propensity JSONL logging for IPS/DR off-policy routing evaluation (default off)", env_on="1", env_off="0"),
+    FeatureSpec("architect_typed_delegate_compute", False, False, "ARCHITECT_TYPED_DELEGATE_COMPUTE", "Architect single typed delegate_compute tool -> worker_fast/frontdoor/coder_escalation; suppresses local CPU REPL instruction (default off)", env_on="1", env_off="0"),
     FeatureSpec("mock_mode", True, False, "MOCK_MODE", "Mock mode for safety"),
 )
 
@@ -1379,6 +1380,7 @@ class Features:
     gpu_np_budget_admission: bool = False  # TB-6-ROUTER: GPU concurrency admission & np x reasoning_budget surface (default off)
     explicit_giveup_tool: bool = False  # HARNESS-EXPLICIT-GIVEUP-TOOL-1: explicit give_up tool (default off)
     routing_propensity_log: bool = False  # RTG-PROPENSITY-IPS-OPE-1: boundary propensity logging (default off)
+    architect_typed_delegate_compute: bool = False  # Architect typed delegate_compute tool (default off)
     scaffold_then_nothink_composite: bool = False  # T1.1/T1.2: scaffold-then-nothink composite executor (default off)
 
     # Debug/Development

@@ -212,6 +212,47 @@ def _apply_ceiling(text: str, ceiling: int | None, what: str) -> str:
     return f"{text[:ceiling]}\n[... {dropped} characters of the {what} omitted by the safety ceiling ...]"
 
 
+def _typed_delegate_compute_on() -> bool:
+    try:
+        from src.features import features
+
+        return bool(getattr(features(), "architect_typed_delegate_compute", False))
+    except Exception:
+        return False
+
+
+def _inject_delegate_compute(prompt: str) -> str:
+    """Replace the local-REPL instructions with the compact delegate_compute contract."""
+    from src.api.routes.chat_delegation_compute import format_delegate_compute_tool_spec
+
+    _drop_markers = (
+        "compute in REPL",
+        "fenced ```python block",
+        "For symbolic/numeric checks use",
+    )
+    lines = [
+        ln
+        for ln in prompt.split("\n")
+        if not ln.startswith("REPL:") and not any(m in ln for m in _drop_markers)
+    ]
+    out = "\n".join(lines)
+    out = out.replace(
+        "reply with one decision (<answer> or <delegate>).",
+        "reply with one decision (<answer>, <delegate_compute>, or <delegate>).",
+    )
+    out = out.replace(
+        "CRITICAL: For lightweight computation, emit Python first and wait for its result. "
+        "Otherwise output the verified <answer> or <delegate> decision.",
+        "CRITICAL: Output <delegate_compute>{...}</delegate_compute> for off-CPU verification, "
+        "or the verified <answer> / <delegate> decision.",
+    )
+    marker = "\nOUTPUT FORMAT:"
+    block = "\n" + format_delegate_compute_tool_spec() + "\n"
+    if marker in out:
+        return out.replace(marker, block + marker, 1)
+    return block + out
+
+
 def build_architect_investigate_prompt(
     question: str,
     context: str = "",
@@ -262,15 +303,16 @@ def build_architect_investigate_prompt(
         return system, user
 
     # CT-12.3c: question and evidence bundle are untrusted.
-    return _ct_neutralise(
-        resolve_prompt(
-            "architect_investigate",
-            _ARCHITECT_INVESTIGATE_FALLBACK,
-            context_section=context_section,
-            valid_roles_section=_architect_investigate_valid_roles_section(),
-            question=_apply_ceiling(question, question_ceiling, "question"),
-        )
+    rendered = resolve_prompt(
+        "architect_investigate",
+        _ARCHITECT_INVESTIGATE_FALLBACK,
+        context_section=context_section,
+        valid_roles_section=_architect_investigate_valid_roles_section(),
+        question=_apply_ceiling(question, question_ceiling, "question"),
     )
+    if _typed_delegate_compute_on():
+        rendered = _inject_delegate_compute(rendered)
+    return _ct_neutralise(rendered)
 
 
 def _specialist_clearly_failed(report: str) -> bool:
