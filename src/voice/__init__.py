@@ -80,6 +80,12 @@ from src.voice.routing_config import (
     load_voice_routing_config,
     resolve_voice_cognition_target,
 )
+from src.voice.tinyasr_adapter import (
+    TinyASRDecodeResult,
+    TinyASRPinConfig,
+    TinyASRTranscriber,
+    TinyASRUnavailableError,
+)
 from src.voice.vad import (
     DEFAULT_FRAME_SAMPLES,
     DEFAULT_HESITATION_GRACE_MS,
@@ -165,6 +171,10 @@ __all__ = [
     "SileroFrameVadAdapter",
     "SileroVadWeightAudit",
     "SileroVadWeightPin",
+    "TinyASRDecodeResult",
+    "TinyASRPinConfig",
+    "TinyASRTranscriber",
+    "TinyASRUnavailableError",
     "TurnBoundaryEvent",
     "TurnDetector",
     "VOICE_COGNITION_TARGET_ENV",

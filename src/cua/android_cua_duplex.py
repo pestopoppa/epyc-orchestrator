@@ -56,9 +56,30 @@ def is_lan_or_tailscale_host(host: str) -> bool:
     return any(addr in network for network in _LAN_NETWORKS)
 
 
+class DuFlexRuleProfile(_Contract):
+    """Use canonical modes, with interrupt taking precedence over step-in and wait."""
+
+    interrupt_policy: _InterruptMode | None = None
+    step_in_policy: _InterruptMode | None = None
+    wait_policy: _InterruptMode | None = None
+
+    @model_validator(mode="after")
+    def require_policy(self) -> DuFlexRuleProfile:
+        if not (self.interrupt_policy or self.step_in_policy or self.wait_policy):
+            raise ValueError("declare at least one DuFlex policy")
+        return self
+
+    def resolve(self) -> _InterruptMode:
+        return self.interrupt_policy or self.step_in_policy or self.wait_policy or "barge_in"
+
+
+DuFlexProfile = DuFlexRuleProfile
+
+
 class AndroidCuaDuplexSessionRequest(_Contract):
     opt_in_enabled: StrictBool = False
     mode: _InterruptMode = "barge_in"
+    profile: DuFlexProfile | None = None
     client_host: str | None = None
     allowlisted_packages: tuple[str, ...] = ()
     max_steps: int = Field(default=25, ge=1, le=100)
@@ -115,7 +136,7 @@ class AndroidCuaDuplexDeltaResponse(_Contract):
 class AndroidCuaDuplexInterruptRequest(_Contract):
     session_id: _Id
     req_id: _Id
-    mode: _InterruptMode
+    mode: _InterruptMode | None = None
     transcript: _Text = Field(default="", validation_alias=AliasChoices("transcript", "utterance"))
 
 
@@ -168,6 +189,7 @@ class _Session:
     guards: ReactiveGuardRegistry
     created_ts: float
     last_activity_ts: float
+    profile_mode: _InterruptMode | None = None
     lock: Lock = field(default_factory=Lock)
     cancelled_req_ids: set[str] = field(default_factory=set)
     pending_queue: deque[str] = field(default_factory=lambda: deque(maxlen=32))
@@ -205,7 +227,12 @@ class AndroidCuaDuplexController:
         session_id = uuid4().hex
         now = self._clock()
         session = _Session(
-            session_id, req, ReactiveGuardRegistry.with_builtins(req.stuck_threshold), now, now
+            session_id,
+            req,
+            ReactiveGuardRegistry.with_builtins(req.stuck_threshold),
+            now,
+            now,
+            profile_mode=req.profile.resolve() if req.profile else None,
         )
         self._emit(session, "session_opened")
         with self._lock:
@@ -389,7 +416,8 @@ class AndroidCuaDuplexController:
             if reason := self._check_limits(session, req.req_id):
                 return AndroidCuaDuplexInterruptResponse(ok=False, reason=reason)
             session.last_activity_ts = self._clock()
-            if req.mode == "turn_queue":
+            mode = session.profile_mode or req.mode or session.limits.mode
+            if mode == "turn_queue":
                 if len(session.queued_turns) == session.queued_turns.maxlen:
                     return AndroidCuaDuplexInterruptResponse(ok=False, reason="turn_queue_full")
                 session.queued_turns.append(req.transcript)
@@ -398,12 +426,12 @@ class AndroidCuaDuplexController:
                 )
                 return AndroidCuaDuplexInterruptResponse()
             self._cancel_active(session)
-            if req.mode == "barge_in":
+            if mode == "barge_in":
                 session.cancelled_req_ids.add(req.req_id)
             released = session.active_touch_req_id is not None
             invalidated = self._clear_work(session)
             event_type = "barge_in_cancelled"
-            if req.mode == "live_steering":
+            if mode == "live_steering":
                 session.steering_utterance = req.transcript
                 event_type = "live_steering_applied"
             self._emit(
