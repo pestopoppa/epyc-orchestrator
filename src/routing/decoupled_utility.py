@@ -29,7 +29,41 @@ __all__ = [
     "kv_occupancy_ratio", "rank_roles_by_utility", "rebind_undispatched_nodes",
     "remaining_deadline_budget_pressure", "select_aragog_role",
     "RoleTierLatencyCell", "RoleTierLatencyDB", "evaluate_latency_db_mae",
+    "ENV_R2ROUTER_PCHIP", "PCHIP_COMPLIANT_ROLE_EFFORTS", "BudgetQualityCurve",
+    "pchip_effort_compliant", "r2router_pchip_enabled", "rank_role_budget_pairs",
 ]
+
+ENV_R2ROUTER_PCHIP = "ORCHESTRATOR_R2ROUTER_PCHIP"
+
+# Empirically verified >=75% length-compliant (role, effort) pairs on v14.2.3/v14.2.2
+# (EIR@97fa382a6: data/r2router_length_compliance_20261230/receipt.json).
+# Explicitly excludes frontdoor:medium (66/66 template HTTP error), coder_escalation:low/medium
+# (62.7%/51.5%), and architect_general:low (56.0%, -22.6pp quality drop).
+PCHIP_COMPLIANT_ROLE_EFFORTS: Mapping[str, frozenset[str]] = {
+    "worker_fast": frozenset({"off"}),
+    "frontdoor": frozenset({"off", "low"}),
+    "coder_escalation": frozenset({"off"}),
+    "architect_general": frozenset({"off"}),
+}
+
+
+def pchip_effort_compliant(
+    role: str,
+    effort: str | None = None,
+    allowlist: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
+    """Return True iff (role, effort) is empirically certified >=75% budget-compliant."""
+    eff = "off" if effort is None else str(effort).strip().lower()
+    allowed = (PCHIP_COMPLIANT_ROLE_EFFORTS if allowlist is None else allowlist).get(role)
+    return bool(allowed and eff in allowed)
+
+
+def r2router_pchip_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Default-off flag for joint (role, output-budget) ranking via PCHIP curves."""
+    import os
+
+    raw = (env if env is not None else os.environ).get(ENV_R2ROUTER_PCHIP, "")
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 _TIERS = ("gpu0", "gpu1", "cpu", "other")
 _PORT_TIER = {8070: "gpu0", 8102: "gpu0", 8083: "gpu1", 8074: "cpu"}
@@ -93,11 +127,101 @@ DEFAULT_ROLE_SPEED_PROFILES: Mapping[str, RoleSpeedProfile] = {
 
 
 @dataclass(frozen=True)
+class BudgetQualityCurve:
+    """Fritsch-Carlson monotone cubic Hermite (PCHIP) quality-vs-output-budget curve."""
+
+    budgets: tuple[int, ...]
+    qualities: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        b = tuple(int(x) for x in self.budgets)
+        q = tuple(float(x) for x in self.qualities)
+        if len(b) < 2 or len(b) != len(q):
+            raise ValueError("need >=2 budgets with matching qualities")
+        if b[0] <= 0 or any(b[i] >= b[i + 1] for i in range(len(b) - 1)):
+            raise ValueError("budgets must be positive and strictly increasing")
+        if any((not math.isfinite(x)) or x < 0.0 or x > 1.0 for x in q):
+            raise ValueError("qualities must be finite in [0, 1]")
+        object.__setattr__(self, "budgets", b)
+        object.__setattr__(self, "qualities", q)
+
+    def _slopes(self) -> list[float]:
+        x, y = self.budgets, self.qualities
+        n = len(x)
+        h = [x[i + 1] - x[i] for i in range(n - 1)]
+        d = [(y[i + 1] - y[i]) / h[i] for i in range(n - 1)]
+        if n == 2:
+            return [d[0], d[0]]
+        m = [0.0] * n
+        for i in range(1, n - 1):
+            if d[i - 1] * d[i] > 0:
+                w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+                m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+
+        def _end(h0: float, h1: float, d0: float, d1: float) -> float:
+            v = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+            if v * d0 <= 0:
+                return 0.0
+            if d0 * d1 <= 0 and abs(v) > 3 * abs(d0):
+                return 3 * d0
+            return v
+
+        m[0] = _end(h[0], h[1], d[0], d[1])
+        m[-1] = _end(h[-1], h[-2], d[-1], d[-2])
+        return m
+
+    def evaluate(self, budget: float) -> float:
+        x, y = self.budgets, self.qualities
+        t = float(budget)
+        if math.isnan(t) or t <= x[0]:
+            return _clamp01(y[0])
+        if t >= x[-1]:
+            return _clamp01(y[-1])
+        i = bisect_left(x, t)
+        if x[i] == t:
+            return _clamp01(y[i])
+        i -= 1
+        m = self._slopes()
+        h = x[i + 1] - x[i]
+        s = (t - x[i]) / h
+        h00 = (1 + 2 * s) * (1 - s) ** 2
+        h10 = s * (1 - s) ** 2
+        h01 = s * s * (3 - 2 * s)
+        h11 = s * s * (s - 1)
+        v = h00 * y[i] + h10 * h * m[i] + h01 * y[i + 1] + h11 * h * m[i + 1]
+        return _clamp01(v)
+
+    @classmethod
+    def from_probe_cells(
+        cls, cells: Iterable[Mapping[str, Any]], anchors: Sequence[int] = (50, 100, 200, 500, 1000, 2000),
+    ) -> BudgetQualityCurve:
+        """Build a curve from probe cells ({budget, mean_quality[, n]}); missing 2000 anchor
+        is extrapolated conservatively as the quality at the largest measured budget."""
+        acc: dict[int, list[tuple[float, float]]] = {}
+        for c in cells:
+            q = c.get("mean_quality", c.get("quality"))
+            if q is None:
+                continue
+            acc.setdefault(int(c["budget"]), []).append((float(q), max(1.0, float(c.get("n", 1)))))
+        pts = {b: sum(q * w for q, w in v) / sum(w for _, w in v) for b, v in acc.items()}
+        if not pts:
+            raise ValueError("no usable probe cells")
+        top = max(pts)
+        for a in anchors:
+            if a not in pts and a > top:
+                pts[a] = pts[top]
+        bs = sorted(b for b in pts if b in set(anchors) or b in acc)
+        return cls(tuple(bs), tuple(_clamp01(pts[b]) for b in bs))
+
+
+@dataclass(frozen=True)
 class CapabilityEstimate:
     p_success: float
     expected_output_tokens: float = 0.0
     p_escalation: float = 0.0
     expected_tool_ms: float = 0.0
+    budget_quality_curve: BudgetQualityCurve | None = None
+    certified_efforts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "p_success", _clamp01(self.p_success))
@@ -714,6 +838,8 @@ class UtilityScore:
     breakdown: LatencyBreakdown | None = field(default=None, compare=False)
     budget_b_k: float | None = field(default=None, compare=False, repr=False)
     effective_lambda_ms: float = field(default=0.0, compare=False, repr=False)
+    selected_budget_tokens: int | None = field(default=None, compare=False, repr=False)
+    selected_effort: str | None = field(default=None, compare=False, repr=False)
 
 
 def compute_expected_utility(
@@ -756,8 +882,27 @@ def rank_roles_by_utility(
     regime_profile: LoadRegimeProfile | None = None, enabled: bool | None = None,
     deadline_s: float | None = None, primitives: Any | None = None, now_s: float | None = None,
     dual_controller: DualLambdaController | None = None,
+    candidate_budgets: Sequence[int] | None = None, pchip_enabled: bool | None = None,
+    effort_by_role: Mapping[str, str] | None = None,
+    compliance_allowlist: Mapping[str, frozenset[str]] | None = None,
 ) -> list[UtilityScore]:
     on = decoupled_cost_utility_enabled() if enabled is None else bool(enabled)
+    pchip = r2router_pchip_enabled() if pchip_enabled is None else bool(pchip_enabled)
+    if on and pchip and candidate_budgets is not None and any(
+        c.budget_quality_curve is not None for c in capabilities.values()
+    ):
+        pairs = rank_role_budget_pairs(
+            capabilities, prompt_tokens=prompt_tokens, cost_model=cost_model, lambda_ms=lambda_ms,
+            escalation_penalty_ms=escalation_penalty_ms, max_latency_ms=max_latency_ms,
+            slot_snapshots_by_role=slot_snapshots_by_role, prefix_hits_by_role=prefix_hits_by_role,
+            regime_profile=regime_profile, deadline_s=deadline_s, primitives=primitives, now_s=now_s,
+            dual_controller=dual_controller, candidate_budgets=candidate_budgets,
+            effort_by_role=effort_by_role, compliance_allowlist=compliance_allowlist,
+        )
+        best: dict[str, UtilityScore] = {}
+        for sc in pairs:  # pairs are ranked; first per role wins
+            best.setdefault(sc.role, sc)
+        return sorted(best.values(), key=lambda s: (s.slo_violated, -s.utility, s.role))
     if not on:
         order = sorted(capabilities, key=lambda r: (-capabilities[r].p_success, r))
         return [UtilityScore(r, capabilities[r].p_success, capabilities[r].p_success, 0.0, 0.0, 0.0, False, None)
@@ -776,6 +921,53 @@ def rank_roles_by_utility(
         for r, c in capabilities.items()
     ]
     return sorted(scores, key=lambda s: (s.slo_violated, -s.utility, s.role))
+
+
+def rank_role_budget_pairs(
+    capabilities: Mapping[str, CapabilityEstimate], *, prompt_tokens: int, cost_model: HardwareCostModel,
+    lambda_ms: float = 0.0001, escalation_penalty_ms: float = 3000.0, max_latency_ms: float | None = None,
+    slot_snapshots_by_role: Mapping[str, Sequence[SlotPrefixSnapshot]] | None = None,
+    prefix_hits_by_role: Mapping[str, int] | None = None,
+    regime_profile: LoadRegimeProfile | None = None,
+    deadline_s: float | None = None, primitives: Any | None = None, now_s: float | None = None,
+    dual_controller: DualLambdaController | None = None,
+    candidate_budgets: Sequence[int] | None = None,
+    effort_by_role: Mapping[str, str] | None = None,
+    compliance_allowlist: Mapping[str, frozenset[str]] | None = None,
+) -> list[UtilityScore]:
+    """All compliant (role, budget) UtilityScores ranked best-first.
+
+    Roles without a curve OR with a non-compliant (role, effort) outside ``compliance_allowlist``
+    fall back to one unbudgeted scalar entry (never emitting soft-budget pairs for non-compliant efforts).
+    """
+    deadline_s = _request_deadline_s(deadline_s, primitives)
+    if deadline_s is not None and now_s is None:
+        now_s = time.perf_counter()
+    out: list[UtilityScore] = []
+    for r, c in capabilities.items():
+        curve = c.budget_quality_curve
+        eff = (effort_by_role or {}).get(r, "off")
+        eff_ok = pchip_effort_compliant(r, eff, compliance_allowlist)
+        budgets: Sequence[int | None] = [None]
+        if curve is not None and eff_ok:
+            budgets = list(candidate_budgets) if candidate_budgets is not None else list(curve.budgets)
+        for b in budgets:
+            cap = c if b is None or curve is None else replace(
+                c, p_success=curve.evaluate(b), expected_output_tokens=float(b),
+            )
+            sc = compute_expected_utility(
+                r, cap, prompt_tokens=prompt_tokens, cost_model=cost_model, lambda_ms=lambda_ms,
+                escalation_penalty_ms=escalation_penalty_ms, max_latency_ms=max_latency_ms,
+                slot_snapshots=(slot_snapshots_by_role or {}).get(r),
+                prefix_hit_tokens=int((prefix_hits_by_role or {}).get(r, 0)), regime_profile=regime_profile,
+                deadline_s=deadline_s, now_s=now_s, dual_controller=dual_controller,
+            )
+            out.append(replace(
+                sc,
+                selected_budget_tokens=None if b is None else int(b),
+                selected_effort=(eff if b is not None else None),
+            ))
+    return sorted(out, key=lambda s: (s.slo_violated, -s.utility, s.role, s.selected_budget_tokens or 0))
 
 
 def select_aragog_role(
