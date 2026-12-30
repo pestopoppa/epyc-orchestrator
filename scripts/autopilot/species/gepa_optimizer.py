@@ -22,12 +22,15 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    from scripts.autopilot.autoclimb_rubric_evolution import Edit, Judge, Rubric
 
 log = logging.getLogger("autopilot.gepa")
 DEFAULT_SCRATCH_BASE = Path(__file__).resolve().parents[3] / "tmp" / "gepa_prompt_roots"
@@ -228,6 +231,30 @@ class GEPAPromptOptimizer:
         )
         self.reflection_lm_url = reflection_lm_url or os.environ.get(
             "ORCHESTRATOR_GEPA_REFLECTION_URL", "http://localhost:8082/v1"
+        )
+
+    @staticmethod
+    def run_offline_autoclimb_rubric_round(
+        rubric: Rubric,
+        samples: Iterable[Mapping],
+        propose: Callable[[Rubric, list[dict]], Sequence[Edit]],
+        judges: Mapping[str, tuple[str, Judge]],
+        heldout: Sequence[Mapping],
+        *,
+        frozen_actor_sha: str,
+        live_trial_active: bool = False,
+    ) -> tuple[Rubric, dict]:
+        """Evaluate a rubric candidate offline using caller-supplied callbacks."""
+        from scripts.autopilot.autoclimb_rubric_evolution import evolve_offline
+
+        return evolve_offline(
+            rubric,
+            samples,
+            propose,
+            judges,
+            heldout,
+            frozen_actor_sha=frozen_actor_sha,
+            live_trial_active=live_trial_active,
         )
 
     def run(
