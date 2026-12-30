@@ -249,7 +249,10 @@ class StructuralLab:
         if checkpoint_path is None:
             checkpoint_path = CHECKPOINT_DIR / "production_best"
             if not checkpoint_path.exists():
-                return {"status": "error", "error": "No production_best checkpoint"}
+                error = "No production_best checkpoint"
+                if checkpoint_path.is_symlink():
+                    error += f" (dangling symlink -> {checkpoint_path.readlink()})"
+                return {"status": "error", "error": error}
 
         if checkpoint_path.is_symlink():
             checkpoint_path = checkpoint_path.resolve()

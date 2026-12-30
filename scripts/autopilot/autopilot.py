@@ -9704,6 +9704,17 @@ class TrialSelection:
             or self.seq_candidate_replay_context is not None
         )
 
+    def clear_multitier_context(self, state: dict[str, Any]) -> None:
+        self.multitier_validation_context = None
+        state.pop("_multitier_candidate_validation", None)
+        state.pop("_pending_t2_baseline_outcomes", None)
+
+    def clear_seq_context(self, state: dict[str, Any]) -> None:
+        self.seq_fresh_eval_context = None
+        self.seq_baseline_draw_reference = None
+        self.seq_candidate_replay_context = None
+        state.pop("_seq_promotion_candidate_replay", None)
+
 
 def _select_preplanner_forced(
     *,
@@ -10394,6 +10405,7 @@ def _apply_post_planner_policies(
     if selection.action and selection.action.get("rotation_anchor"):
         return None
     action, rationale = selection.action, selection.rationale
+    seq_action = action
     if not selection.seq_due_bypassed_planner:
         selection.critic_repeat_skip = _critic_rejected_signature_skip(action, state)
 
@@ -10419,6 +10431,8 @@ def _apply_post_planner_policies(
                     enabled=gate.use_sequential,
                 )
             )
+            if selection.seq_baseline_draw_reference is not None:
+                seq_action = action
         if not selection.seq_forced:
             action, rationale = _replace_w8_candidate_generation_deferral(
                 action,
@@ -10500,6 +10514,11 @@ def _apply_post_planner_policies(
                         "seq_gate_preflight_reason": seq_gate_preflight.get("reason"),
                     },
                 )
+    # Keep validation metadata tied to the action that staged it.
+    if action != selection.action and selection.multitier_validation_context is not None:
+        selection.clear_multitier_context(state)
+    if action != seq_action:
+        selection.clear_seq_context(state)
     selection.action, selection.rationale = action, rationale
     return halt
 
@@ -12192,10 +12211,6 @@ def _run_loop_inner(
             phase=phase,
         )
         action, rationale = selection.action, selection.rationale
-        seq_fresh_eval_context = selection.seq_fresh_eval_context
-        seq_baseline_draw_reference = selection.seq_baseline_draw_reference
-        seq_candidate_replay_context = selection.seq_candidate_replay_context
-        multitier_validation_context = selection.multitier_validation_context
         seq_gate_preflight = selection.seq_gate_preflight
         seq_due_bypassed_planner = selection.seq_due_bypassed_planner
         critic_repeat_skip = selection.critic_repeat_skip
@@ -12218,6 +12233,7 @@ def _run_loop_inner(
                 pre_dispatch_skip.reason,
             )
         else:
+            pre_blacklist_action = action
             action, rationale = _replace_blacklisted_w8_candidate_action(
                 action,
                 blacklist,
@@ -12231,6 +12247,10 @@ def _run_loop_inner(
                 rationale,
                 reason_label="pre-dispatch",
             )
+            if action != pre_blacklist_action:
+                if selection.multitier_validation_context is not None:
+                    selection.clear_multitier_context(state)
+                selection.clear_seq_context(state)
             blocked_reason = check_blacklist(action, blacklist)
             if blocked_reason:
                 retry_meta = _p0_3_retryable_blacklist_match(action, blacklist)
@@ -12266,6 +12286,10 @@ def _run_loop_inner(
                         trial_counter, pre_dispatch_skip.reason, action, belief_premise_ids
                     )
 
+        seq_fresh_eval_context = selection.seq_fresh_eval_context
+        seq_baseline_draw_reference = selection.seq_baseline_draw_reference
+        seq_candidate_replay_context = selection.seq_candidate_replay_context
+        multitier_validation_context = selection.multitier_validation_context
         if belief_seed_review is not None:
             _record_belief_degraded_dispatch(
                 belief_settings,

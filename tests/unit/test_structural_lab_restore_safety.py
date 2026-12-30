@@ -27,6 +27,17 @@ def isolated(tmp_path, monkeypatch):
     return lab, sessions
 
 
+def test_restore_reports_dangling_production_best_target(isolated):
+    lab, _ = isolated
+    sl.CHECKPOINT_DIR.mkdir()
+    (sl.CHECKPOINT_DIR / "production_best").symlink_to("missing-checkpoint")
+
+    assert lab.restore_checkpoint() == {
+        "status": "error",
+        "error": "No production_best checkpoint (dangling symlink -> missing-checkpoint)",
+    }
+
+
 @pytest.mark.parametrize("marker", ['{"dim": 1024}', None, "{invalid"])
 def test_incompatible_restore_leaves_all_files_untouched(isolated, tmp_path, monkeypatch, marker):
     lab, sessions = isolated
