@@ -17,8 +17,9 @@ Based on: SkillRL (Xia et al., arXiv:2602.08234, Feb 2026)
 from __future__ import annotations
 
 import logging
+import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -251,6 +252,8 @@ class EvolutionMonitor:
     def run_evolution_cycle(
         self,
         outcome_tracker: Optional["OutcomeTracker"] = None,
+        *,
+        evaluated_replacements: dict[str, EvaluatedReplacement] | None = None,
     ) -> EvolutionReport:
         """
         Run one evolution cycle across all active skills.
@@ -258,6 +261,8 @@ class EvolutionMonitor:
         Args:
             outcome_tracker: Optional tracker providing per-skill effectiveness
                 scores. If None, uses retrieval_count heuristics only.
+            evaluated_replacements: Opt-in candidate revisions keyed by parent skill ID.
+                A submitted replacement takes precedence over confidence evolution.
 
         Returns:
             EvolutionReport with cycle statistics
@@ -269,6 +274,11 @@ class EvolutionMonitor:
 
         for skill in skills:
             report.skills_evaluated += 1
+            if evaluated_replacements is not None and skill.id in evaluated_replacements:
+                if self._promote_replacement(skill, evaluated_replacements[skill.id]):
+                    report.skills_promoted += 1
+                continue
+
             self._observe_skill(skill, "confidence", skill.confidence)
             self._observe_skill(skill, "deprecated", skill.deprecated)
 
@@ -326,6 +336,30 @@ class EvolutionMonitor:
             report.skills_stale,
         )
         return report
+
+    def _promote_replacement(self, parent: Skill, evaluation: EvaluatedReplacement) -> bool:
+        candidate = evaluation.candidate
+        if candidate.id != parent.id or candidate.revision != parent.revision + 1:
+            return False
+        retained, decision = promote_skill_if_validated(
+            parent, candidate, evaluation.parent_eval, evaluation.candidate_eval
+        )
+        if not decision.promote:
+            return False
+
+        # Serialize the revision check and write with other SkillBank writers.
+        with self.skill_bank._lock:
+            current = self.skill_bank.get_by_id(parent.id)
+            if current is None or current.deprecated or current.revision != parent.revision:
+                return False
+            promoted = replace(
+                retained, embedding_idx=current.embedding_idx, created_at=current.created_at,
+                updated_at=datetime.now(),
+            )
+            self.skill_bank.store(promoted)
+        self._observe_skill(promoted, "confidence", promoted.confidence)
+        self._observe_skill(promoted, "deprecated", promoted.deprecated)
+        return True
 
     def _heuristic_effectiveness(self, skill: Skill) -> float:
         """
@@ -435,3 +469,57 @@ class OutcomeTracker:
             sid: self.get_skill_effectiveness(sid)
             for sid in self._outcomes
         }
+
+
+# ---------------------------------------------------------------------------
+# Replace-only-if-validated promotion gate
+# ---------------------------------------------------------------------------
+@dataclass
+class CandidateEval:
+    sandbox_clean: bool
+    fixes_triggering_failure: bool = False
+    success_rate: float = 0.0
+    turns: float = 0.0
+    tokens: float = 0.0
+
+
+@dataclass(frozen=True)
+class EvaluatedReplacement:
+    """Sandbox and replay results for a candidate and its preceding revision."""
+
+    candidate: Skill
+    parent_eval: CandidateEval
+    candidate_eval: CandidateEval
+
+
+@dataclass
+class PromotionDecision:
+    promote: bool
+    reason: str  # structured rejection/acceptance code
+    retained: str  # "candidate" | "parent"
+
+
+def validate_promotion(
+    parent: CandidateEval, candidate: CandidateEval, tolerance: float = 0.0
+) -> PromotionDecision:
+    """Require clean execution, non-inferior success, and a fix or efficiency gain."""
+    if not candidate.sandbox_clean:
+        return PromotionDecision(False, "sandbox_unclean", "parent")
+    metrics = (parent.success_rate, parent.turns, parent.tokens,
+               candidate.success_rate, candidate.turns, candidate.tokens, tolerance)
+    if not all(math.isfinite(metric) for metric in metrics):
+        return PromotionDecision(False, "non_finite_metrics", "parent")
+    if parent.success_rate != 0.0 and candidate.success_rate < parent.success_rate - tolerance:
+        return PromotionDecision(False, "success_inferior", "parent")
+    if candidate.fixes_triggering_failure:
+        return PromotionDecision(True, "fixes_triggering_failure", "candidate")
+    if candidate.turns < parent.turns or candidate.tokens < parent.tokens:
+        return PromotionDecision(True, "efficiency_gain_non_inferior", "candidate")
+    return PromotionDecision(False, "no_improvement", "parent")
+
+
+def promote_skill_if_validated(
+    parent: Skill, candidate: Skill, parent_eval: CandidateEval, cand_eval: CandidateEval
+) -> tuple[Skill, PromotionDecision]:
+    d = validate_promotion(parent_eval, cand_eval)
+    return (candidate if d.promote else parent), d

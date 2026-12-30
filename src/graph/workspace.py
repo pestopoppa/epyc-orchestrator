@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
 from src.graph.state import TaskState
 from src.roles import Role
+from src.routing.delegation_handoff_fidelity import (
+    OBS2ACT_MAX_RECORDS,
+    Obs2ActRecord,
+    obs2act_enabled,
+    render_obs2act_handoff,
+)
+
+
+def append_obs2act_record(state: TaskState, record: Obs2ActRecord) -> None:
+    """Append a completed subtask handoff to the checkpointable shared workspace."""
+    if obs2act_enabled():
+        records = state.workspace_state.get("obs2act_records", [])
+        state.workspace_state["obs2act_records"] = [*records, asdict(record)][-OBS2ACT_MAX_RECORDS:]
 
 
 def _workspace_prompt_block(state: TaskState) -> str:
@@ -42,6 +56,9 @@ def _workspace_prompt_block(state: TaskState) -> str:
                 lines.append(f"  {line}")
     if state.anti_pattern_warning:
         lines.append(f"- warning: {state.anti_pattern_warning[:240]}")
+    if obs2act_enabled() and (records := ws.get("obs2act_records")):
+        lines.append("[Subtask Handoffs]")
+        lines.append(render_obs2act_handoff(Obs2ActRecord(**record) for record in records))
     return "\n".join(lines)
 
 

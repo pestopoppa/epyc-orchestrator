@@ -23,6 +23,7 @@ Pure, deterministic, dependency-free; no runtime wiring (zero-compute).
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -38,6 +39,10 @@ __all__ = [
     "detect_truncation",
     "validate_handoff_packet",
     "check_handoff_fidelity",
+    "Obs2ActRecord",
+    "obs2act_enabled",
+    "render_obs2act_handoff",
+    "handoff_token_cut",
 ]
 
 # ── Patterns ─────────────────────────────────────────────────────────────
@@ -449,3 +454,54 @@ def check_handoff_fidelity(
         handle_only=handle_only,
         char_ratio=ratio,
     )
+
+
+# ---------------------------------------------------------------------------
+# Obs2Act typed per-subtask handoff records (ORCH-OBS2ACT-HANDOFF-AND-SKILL-PROMOTE-GATE-1)
+# ---------------------------------------------------------------------------
+OBS2ACT_MAX_RECORDS = 8
+
+
+def obs2act_enabled() -> bool:
+    """Default-off feature flag."""
+    return os.environ.get("ORCH_OBS2ACT_HANDOFF", "0").lower() in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class Obs2ActRecord:
+    goal: str
+    key_observations: tuple[str, ...] = ()
+    decision: str = ""
+    actions: tuple[str, ...] = ()
+    verification_outcome: str = ""
+
+    def render(self, max_items: int = 5, max_chars: int = 160) -> str:
+        def clip(s: str) -> str:
+            s = " ".join(str(s).split())
+            return s if len(s) <= max_chars else s[: max_chars - 1] + "…"
+
+        lines = [f"GOAL: {clip(self.goal)}"]
+        lines += [f"OBS: {clip(o)}" for o in self.key_observations[:max_items]]
+        if self.decision:
+            lines.append(f"DECISION: {clip(self.decision)}")
+        lines += [f"ACT: {clip(a)}" for a in self.actions[:max_items]]
+        if self.verification_outcome:
+            lines.append(f"VERIFY: {clip(self.verification_outcome)}")
+        return "\n".join(lines)
+
+
+def render_obs2act_handoff(
+    records: Iterable[Obs2ActRecord], max_records: int = OBS2ACT_MAX_RECORDS, max_chars: int = 2000
+) -> str:
+    """Bounded compact rendering passed downstream instead of raw transcripts
+    (delegation and CUA duplex episodes)."""
+    out = "\n---\n".join(r.render() for r in list(records)[-max_records:])
+    return out if len(out) <= max_chars else out[: max_chars - 1] + "…"
+
+
+def handoff_token_cut(raw_transcript: str, records: Iterable[Obs2ActRecord]) -> float:
+    """Fraction of whitespace-tokens removed vs raw transcript (replay fixture metric)."""
+    raw = len(raw_transcript.split())
+    if raw == 0:
+        return 0.0
+    return 1.0 - len(render_obs2act_handoff(records).split()) / raw
