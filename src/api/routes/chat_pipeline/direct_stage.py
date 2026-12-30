@@ -42,7 +42,16 @@ from src.classifiers.code_prompt_intent import (
     _is_read_only_analysis_prompt,
     _strict_compaction_limit,
 )
-from src.classifiers.compaction_entities import format_compaction_hint
+from src.classifiers.compaction_entities import (
+    build_compaction_repair_prompt,
+    check_compaction_output,
+    format_compaction_hint,
+    select_best_compaction,
+)
+from src.classifiers.inline_patch_verifier import (
+    build_patch_repair_prompt,
+    verify_and_repair_inline_patch,
+)
 from src.env_parsing import env_bool, env_int
 from src.llm_primitives import LLMPrimitives
 from src.prompt_builders.code_utils import is_raw_tool_call_leak
@@ -495,6 +504,9 @@ def _execute_direct_with_budget(
             default_tokens = 4096
     if is_debug_task and generic_followups and not is_mcq:
         default_tokens = max(default_tokens, _CODE_MAX_TOKENS)
+    if compaction_limit:
+        # Never let the server hard-clip a short summary mid-word.
+        default_tokens = max(512, compaction_limit[0] * 2)
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
         default_tokens = (
@@ -614,14 +626,20 @@ def _execute_direct_with_budget(
 
     tokens_before_direct: int | None = None
 
-    def direct_call(n_tokens: int, prompt_override: str | None = None) -> str:
+    def direct_call(
+        n_tokens: int, prompt_override: str | None = None, force_thinking_off: bool = False
+    ) -> str:
         nonlocal tokens_before_direct
         nonlocal direct_called, primary_direct_meta
         direct_called = True
-        if inline_patch:
-            budget = min(2560, n_tokens * 5 // 12)
+        if force_thinking_off:
+            controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
+        elif inline_patch:
+            budget = min(2048, n_tokens // 3)
             controls = thinking_controls_scope(
-                enable_thinking=None if budget else False, reasoning_budget_tokens=budget
+                enable_thinking=None if budget else False,
+                reasoning_effort="low",
+                reasoning_budget_tokens=budget,
             )
         elif compaction_limit:
             controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
@@ -975,6 +993,38 @@ def _execute_direct_with_budget(
                 direct_prompt = prepend_initial_analysis(cascade_call, direct_prompt)
             answer = direct_call(default_tokens)
         answer = answer.strip("\r\n") if inline_patch else answer.strip()
+        if (
+            compaction_limit
+            and get_strict_solo_role() is None
+            and not answer.lstrip().startswith("[ERROR")
+        ):
+            try:
+                _limit, _unit = compaction_limit
+                _meta = primitives.get_last_inference_meta() or {}
+                _src = f"{request.prompt}\n{request.context or ''}"
+                _chk = check_compaction_output(
+                    answer, _src, _limit, _unit, completion_reason=_meta.get("completion_reason")
+                )
+                if not (_chk.within_budget and not _chk.missing_anchors and not _chk.truncated_tail):
+                    _dl = primitives.get_request_deadline_s()
+                    if _dl is None or _dl - time.perf_counter() >= 15.0:
+                        _retry = direct_call(
+                            default_tokens,
+                            build_compaction_repair_prompt(direct_prompt, answer, _chk),
+                            force_thinking_off=True,
+                        ).strip()
+                        _rmeta = primitives.get_last_inference_meta() or {}
+                        answer = select_best_compaction(
+                            answer,
+                            _retry,
+                            _src,
+                            _limit,
+                            _unit,
+                            orig_completion_reason=_meta.get("completion_reason"),
+                            retry_completion_reason=_rmeta.get("completion_reason"),
+                        )
+            except Exception:
+                log.debug("Direct compaction repair failed open", exc_info=True)
     except Exception as e:
         err_text = str(e).lower()
         if "lock timeout" in err_text or "cancelled" in err_text or "deadline exceeded" in err_text:
@@ -1025,27 +1075,30 @@ def _execute_direct_with_budget(
             answer = f"[ERROR: Direct LLM call failed after retry: {e2}]"
     else:
         if inline_patch and get_strict_solo_role() is None and not answer.lstrip().startswith("[ERROR"):
-            from src.graph.answer_resolution import _looks_like_plan_narration
-
             try:
-                meta = primitives.get_last_inference_meta() or {}
-                if (
-                    ("--- " not in answer and _looks_like_plan_narration(answer))
-                    or (
-                        meta.get("completion_reason") == "length"
-                        and not ("--- " in answer and "+++ " in answer)
-                    )
-                ):
-                    patch_retried = True
-                    retried = direct_call(
-                        default_tokens,
-                        direct_prompt + "\n\nTools are unavailable; output ONLY the unified diff "
-                        "patch based on the provided context.",
-                    ).strip("\r\n")
-                    if retried.strip() and not retried.lstrip().startswith("[ERROR"):
-                        answer = retried
+                vr = verify_and_repair_inline_patch(answer, request.prompt, request.context)
+                if vr.verified:
+                    if vr.repaired:
+                        answer = vr.normalized_answer
+                else:
+                    deadline = primitives.get_request_deadline_s()
+                    if deadline is None or deadline - time.perf_counter() >= 20.0:
+                        patch_retried = True
+                        retried = direct_call(
+                            default_tokens,
+                            build_patch_repair_prompt(direct_prompt, vr.reason, answer),
+                            force_thinking_off=True,
+                        ).strip("\r\n")
+                        if retried.strip() and not retried.lstrip().startswith("[ERROR"):
+                            rvr = verify_and_repair_inline_patch(
+                                retried, request.prompt, request.context
+                            )
+                            if rvr.verified:
+                                answer = rvr.normalized_answer
+                            elif rvr.has_diff and not vr.has_diff:
+                                answer = retried
             except Exception:
-                log.debug("Direct inline patch retry failed open", exc_info=True)
+                log.debug("Direct inline patch verification failed open", exc_info=True)
 
     can_continue = generic_followups or (
         inline_patch and not patch_retried and "--- " in answer and "+++ " in answer

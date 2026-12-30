@@ -219,7 +219,7 @@ def _requests_external_action(directive: str) -> bool:
 
 def _is_inline_patch_prompt(prompt: str, context: str | None = None) -> bool:
     """Recognize requests to generate a patch from supplied source."""
-    directive = _FENCED_BLOCK_RE.sub("\n", prompt)
+    directive = _directive_without_context(prompt)
     if not _has_affirmative_match(_PATCH_REQUEST_RE, directive) or _requests_external_action(
         directive
     ):
@@ -241,7 +241,7 @@ def _is_inline_patch_prompt(prompt: str, context: str | None = None) -> bool:
 
 
 def _strict_compaction_limit(prompt: str) -> tuple[int, str] | None:
-    directive = _FENCED_BLOCK_RE.sub("\n", prompt)
+    directive = _directive_without_context(prompt)
     match = _OUTPUT_LIMIT_RE.search(directive)
     if (
         match

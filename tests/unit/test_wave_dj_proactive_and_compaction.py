@@ -66,7 +66,7 @@ def test_anchor_limits_and_empty():
 
 def test_hint():
     h = format_compaction_hint(60, "token", _TEXT)
-    assert "150 characters" in h and "60 tokens" in h
+    assert "192 characters" in h and "60 tokens" in h
     assert "Key verbatim literals" in h and "/workspace/src/app.py" in h
     assert "within 40 words" in format_compaction_hint(40, "word", "")
     assert "Key verbatim" not in format_compaction_hint(40, "word", "")

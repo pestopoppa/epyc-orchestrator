@@ -125,13 +125,15 @@ def direct(monkeypatch, mock_llm_primitives, mock_app_state):
 def test_inline_patch_budget_and_same_role_retry(direct, role, first_reply):
     response, calls = direct(_PATCH_PROMPT, role, [first_reply, (_PATCH, "stop")])
     assert len(calls) == 2
-    for prompt, kwargs, controls in calls:
+    for prompt, kwargs, _controls in calls:
         assert kwargs["role"] == role
         assert kwargs["n_tokens"] == 6144
-        assert controls["reasoning_budget_tokens"] == 2560
         assert "in a ```diff block" in prompt
         assert "ONLY valid Python code" not in prompt
-    assert "Tools are unavailable; output ONLY the unified diff patch" in calls[1][0]
+    assert calls[0][2]["reasoning_budget_tokens"] == 2048
+    assert calls[0][2]["reasoning_effort"] == "low"
+    assert calls[1][2] == {"enable_thinking": False, "reasoning_budget_tokens": 0}
+    assert "Output ONLY a valid ```diff block" in calls[1][0]
     assert response.answer == _PATCH
 
 
@@ -201,13 +203,15 @@ def route(monkeypatch):
 def test_compaction_routes_to_frontdoor_and_direct(direct, route):
     assert route(_COMPACTION, "coder_escalation") == (["frontdoor"], "strict_budget_compaction")
     assert chat_routing._should_use_direct(_COMPACTION, "log data\n" * 1000)
-    _, calls = direct(_COMPACTION, "frontdoor", [("command exited with code 7", "stop")])
+    _, calls = direct(
+        _COMPACTION, "frontdoor", [("/workspace/src/app.py: command exited with code 7", "stop")]
+    )
     assert len(calls) == 1
     text, _, controls = calls[0]
     assert "plain text lines only" in text
     assert "file paths verbatim" in text
     assert "hashes" in text and '"exited with code N" verbatim' in text
-    assert "at most 150 characters" in text
+    assert "at most 192 characters" in text
     assert controls == {"enable_thinking": False, "reasoning_budget_tokens": 0}
 
 

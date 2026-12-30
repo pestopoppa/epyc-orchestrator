@@ -12702,6 +12702,7 @@ def _run_loop_inner(
                     species_name=species_name,
                     timestamp=trial_journal_ts,
                     memory_count=memory_count,
+                    core_rotation_index=_active_core_rotation_index(state, trial_counter),
                 )
                 log.info(
                     "Trial %d: Pareto representative admission %s (T%d fp=%s n=%d) "
