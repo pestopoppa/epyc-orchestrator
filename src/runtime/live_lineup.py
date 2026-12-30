@@ -207,12 +207,20 @@ def _declared(registry_path: Path, manifest_path: Path) -> list[tuple[int, str, 
         mp = (rec or {}).get("model_path")
         if mp:
             out.append((int(p), f"embedder_{p}", canonical_model_id(str(mp)), "launch_manifest.yaml"))
+    sm = reg.get("server_mode") or {}
     for role, rdef in (reg.get("roles") or {}).items():
         port = port_map.get(role)
         model = (rdef or {}).get("model") if isinstance(rdef, dict) else None
         if not isinstance(port, int) or not isinstance(model, dict):
             continue
         mp = model.get("path") or model.get("name")
+        sm_role = sm.get(role) if isinstance(sm, dict) else None
+        if isinstance(sm_role, dict):
+            for k in ("model", "model_path"):
+                v = sm_role.get(k)
+                if isinstance(v, str) and v.strip():
+                    mp = v.strip()
+                    break
         if mp:
             out.append((port, role, canonical_model_id(str(mp)), "model_registry.yaml"))
     return out

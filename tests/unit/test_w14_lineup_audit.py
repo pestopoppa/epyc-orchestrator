@@ -365,3 +365,20 @@ def test_real_checkout_read_only_smoke() -> None:
         "RESOLVED_EXPECTED_DOWN",
         "RESOLVED_CONSUMED",
     }
+
+
+def test_server_mode_model_overrides_role_model_in_compute_drift(tmp_path: Path) -> None:
+    import yaml
+
+    from src.runtime.live_lineup import compute_drift
+
+    reg = tmp_path / "reg.yaml"
+    man = tmp_path / "man.yaml"
+    man.write_text(yaml.safe_dump({"port_map": {"coder_escalation": 8083}}))
+    reg.write_text(yaml.safe_dump({
+        "roles": {"coder_escalation": {"model": {"path": "old/Old-Model-Q4.gguf"}}},
+        "server_mode": {"coder_escalation": {"model": "/m/x/promoted-Model-Q8_0.gguf"}},
+    }))
+    assert compute_drift({8083: {"model_id": "promoted-Model-Q8_0"}}, reg, man) == []
+    d = compute_drift({8083: {"model_id": "Old-Model-Q4"}}, reg, man)
+    assert len(d) == 1 and d[0]["expected_model"] == "promoted-Model-Q8_0"
