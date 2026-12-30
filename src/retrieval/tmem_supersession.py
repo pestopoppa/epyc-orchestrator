@@ -41,6 +41,8 @@ class Fact:
     step: int
     superseded_by: Optional[str] = None
     confirmations: int = 0
+    cardinality: Optional[str] = None  # None=undeclared (open-world); 'single'|'multi' if declared
+    session_id: Optional[str] = None
 
 
 @dataclass
@@ -63,7 +65,9 @@ def _disjoint(a: Fact, b: Fact) -> bool:
 class ScopedSlotLineageStore:
     """Wraps a CompressiveRuleStore; the wrapped store holds the live text rules."""
 
-    def __init__(self, rule_store: Any = None, byte_budget: int = 1 << 20):
+    def __init__(self, rule_store: Any = None, byte_budget: int = 1 << 20, registry: Any = None):
+        # registry: optional DeclaredSlotRegistry (duck-typed .resolve(pred)->(canonical, spec|None)).
+        self.registry = registry
         if rule_store is None:
             from orchestration.repl_memory.skill_evolution import CompressiveRuleStore
 
@@ -88,11 +92,16 @@ class ScopedSlotLineageStore:
         valid_to: Optional[float] = None,
         step: int = 0,
         compatible: Optional[Callable[[str, str], bool]] = None,
+        session_id: Optional[str] = None,
     ) -> Link:
         val = _norm(value)
+        card: Optional[str] = None
+        if self.registry is not None:
+            predicate, spec = self.registry.resolve(predicate)
+            card = spec.cardinality if spec is not None else None
         self._n += 1
         new = Fact(f"f{self._n}", _norm(entity), _norm(predicate), _norm(fact_type),
-                   _norm(scope), val, valid_from, valid_to, step)
+                   _norm(scope), val, valid_from, valid_to, step, cardinality=card, session_id=session_id)
         same_slot = [f for f in self.facts if (f.entity, f.predicate, f.fact_type) == (
             new.entity, new.predicate, new.fact_type)]
         for f in same_slot:
@@ -103,6 +112,14 @@ class ScopedSlotLineageStore:
                 lk = Link(CONFIRM, f.fact_id)
                 self.links.append(lk)
                 return lk
+        if card == "multi":  # declared list slot: distinct values coexist, never overwritten
+            self.facts.append(new)
+            window = "open" if valid_to is None else f"{valid_from}-{valid_to}"
+            self.rule_store.update(self.slot_key(new.entity, new.predicate, new.fact_type, new.scope, window)
+                                   + "|" + val, val, step)
+            lk = Link(COEXIST, new.fact_id, None)
+            self.links.append(lk)
+            return lk
         live = next((f for f in reversed(same_slot)
                      if f.scope == new.scope and f.superseded_by is None
                      and f.valid_to is None and not _disjoint(f, new)), None)

@@ -76,6 +76,11 @@ class MemoryWriteRecord:
     model_pin: Mapping[str, str]
     source_event_ids: tuple[str, ...] = ()
     schema: str = SCHEMA_VERSION
+    # Optional declared-slot metadata (P9a); None => open-world, digest unchanged.
+    declared_slot: str | None = None
+    cardinality: str | None = None  # 'single' | 'multi'
+    rollback_prior_value: str | None = None
+    rollback_prior_record_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.op not in OPS:
@@ -88,6 +93,8 @@ class MemoryWriteRecord:
             raise MemoryWriteRecordError("catalogue id and version required")
         if self.op != "NOOP" and not self.source_event_ids:
             raise MemoryWriteRecordError("non-NOOP operations must cite source events")
+        if self.cardinality not in (None, "single", "multi"):
+            raise MemoryWriteRecordError("cardinality must be 'single', 'multi' or None")
         ids = [a.question_id for a in self.answers]
         if len(set(ids)) != len(ids):
             raise MemoryWriteRecordError("duplicate question ids")
@@ -101,6 +108,10 @@ class MemoryWriteRecord:
             "answers": [[a.question_id, a.value, dict(sorted(a.probabilities.items()))] for a in self.answers],
             "sources": list(self.source_event_ids),
         }
+        if self.declared_slot is not None or self.cardinality is not None or self.rollback_prior_value is not None \
+                or self.rollback_prior_record_id is not None:
+            payload["slot"] = [self.declared_slot, self.cardinality, self.rollback_prior_value,
+                               self.rollback_prior_record_id]
         return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
