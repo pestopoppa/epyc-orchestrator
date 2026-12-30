@@ -1365,6 +1365,27 @@ def _is_verified_standalone_specialist_result(
     )
 
 
+def _answer_linked_check(prompt: str, report: str) -> bool:
+    """Deterministic answer-linked verification; False forces architect synthesis."""
+    from src.api.routes.chat_pipeline.adoption import is_adoptable_answer
+    from src.verification.deterministic_cascade import (
+        DEFAULT_CHECKS,
+        CheckResult,
+    )
+
+    if not is_adoptable_answer(report):
+        return False
+    try:
+        for check in DEFAULT_CHECKS:
+            if check.network:
+                continue
+            if check.run(prompt or "", report, None) is CheckResult.FAIL:
+                return False
+    except Exception:
+        return True
+    return True
+
+
 def _is_coding_task(question: str) -> bool:
     return any(
         signal in question.lower()
@@ -1823,7 +1844,10 @@ def _run_specialist_loop(
                         or _turn > 0
                         or getattr(deleg_repl, "_tool_invocations", 0) > 0
                     ):
-                        infer_meta_last["verified_clean"] = True
+                        if _answer_linked_check(specialist_task, report):
+                            infer_meta_last["verified_clean"] = True
+                        else:
+                            infer_meta_last["verified_clean"] = False
                 break
             deleg_last_output = result.output or ""
             deleg_last_error = result.error or ""

@@ -31,6 +31,7 @@ The delegator exposes a call-site for a plan-reminder helper that the
 from __future__ import annotations
 
 import logging
+from src.api.routes.chat_pipeline.adoption import is_adoptable_answer
 import os
 import time
 import uuid
@@ -663,11 +664,14 @@ class ProactiveDelegator:
                     success=False,
                     error=str(exc),
                 )
+            _out = self._output_extractor(raw)
+            _ok = is_adoptable_answer(_out)
             return SubtaskResult(
                 subtask_id=subtask_id,
                 role=role,
-                output=self._output_extractor(raw),
-                success=True,
+                output=_out,
+                success=_ok,
+                error="" if _ok else "unreviewed specialist output not adoptable",
             )
 
         # Iteration loop

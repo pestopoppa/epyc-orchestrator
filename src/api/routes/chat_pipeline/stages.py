@@ -16,6 +16,7 @@ This file retains:
 from __future__ import annotations
 
 import logging
+from src.api.routes.chat_pipeline.adoption import adopt_upgrade, is_adoptable_answer
 import re
 
 from src.graph.answer_resolution import repl_early_stop_predicate as _repl_early_stop
@@ -147,6 +148,11 @@ def _quality_escalate(
             normalized_escalated = escalated.strip()
             if force and normalized_escalated.startswith("[ERROR"):
                 raise RuntimeError("forced consultant returned an in-band error")
+            adopted, producer, ok = adopt_upgrade(
+                answer, initial_role, normalized_escalated, candidate
+            )
+            if ok or is_adoptable_answer(answer):
+                return adopted, producer
             if normalized_escalated:
                 return normalized_escalated, candidate
             return answer, initial_role

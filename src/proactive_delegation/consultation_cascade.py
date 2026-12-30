@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from src.api.routes.chat_pipeline.adoption import adopt_upgrade
 import logging
 import os
 import re
@@ -256,8 +257,8 @@ def run_tier2_first_consultation(
         t3_start = time.perf_counter()
         history.append("architect_general")
         try:
-            answer = architect_call(f"{arch_prompt}\n\n[Original Prompt]\n{prompt}")
-            role = "architect_general"
+            arch_out = architect_call(f"{arch_prompt}\n\n[Original Prompt]\n{prompt}")
+            answer, role, _ = adopt_upgrade(t2_out, role, arch_out, "architect_general")
         except Exception:
             if not t2_out:
                 raise
