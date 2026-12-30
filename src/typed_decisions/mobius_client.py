@@ -35,19 +35,27 @@ DEFAULT_MOBIUS_DM_URL = "http://127.0.0.1:8198"
 MOBIUS_DECIDE_PATH = "/v1/mobius/decide"
 
 MOBIUS_FLASH_MODEL_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
+MOBIUS_FLASH_LORA_V5_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V6_1_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V6_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf"
 
-# Calibrated per-head temperatures from S4 COLAB-MOBIUS-FLASH-DMLORA-V6.1
-# (EIR@edf49fef8, validation_calibration.json, 437 val rows, abstention_max_p_threshold=0.63).
-MOBIUS_FLASH_V6_TEMPERATURES: dict[str, float] = {
+# Calibrated per-head temperatures from proven S4 COLAB-MOBIUS-FLASH-DMLORA-V5-1
+# (validation_calibration.json, 437 val rows; MI210 T4 gate 82.48% GO, Option 2 production pin).
+MOBIUS_FLASH_V5_TEMPERATURES: dict[str, float] = {
+    "fast_worker_gate": 1.4360,
+    "route_tier": 1.1221,
+    "thinking_tier": 1.1570,
+    "post_frontdoor": 1.5701,
+    "post_specialist": 1.8171,
+}
+MOBIUS_FLASH_V6_TEMPERATURES = MOBIUS_FLASH_V5_TEMPERATURES
+MOBIUS_FLASH_V6_1_TEMPERATURES = {
     "fast_worker_gate": 1.3804,
     "route_tier": 1.1723,
     "thinking_tier": 1.2171,
     "post_frontdoor": 1.6739,
     "post_specialist": 1.8507,
 }
-MOBIUS_FLASH_V6_1_TEMPERATURES = MOBIUS_FLASH_V6_TEMPERATURES
 MOBIUS_FLASH_V6_1_ABSTENTION_MAX_P_THRESHOLD = 0.63
 MOBIUS_FLASH_V6_FAST_WORKER_GATE = ("enforce", 0.78)
 MOBIUS_FLASH_V6_POST_SPECIALIST_THRESHOLD = 0.68
@@ -122,7 +130,7 @@ def resolve_mobius_artifact_paths(
         models_root, MOBIUS_FLASH_MODEL_RELPATH
     )
     lora = str(env.get(ENV_MOBIUS_LORA_PATH, "") or "").strip() or os.path.join(
-        models_root, MOBIUS_FLASH_LORA_V6_1_RELPATH
+        models_root, MOBIUS_FLASH_LORA_V5_RELPATH
     )
     return model, lora
 

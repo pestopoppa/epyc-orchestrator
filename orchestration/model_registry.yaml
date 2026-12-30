@@ -2732,21 +2732,22 @@ champion_kernel_profiles:
             endpoint: /v1/mobius/decide
             model: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-BF16.gguf'
             model_sha256: b463c94b223f2c8569e02a7a1906798ec122dfa29bf5bd552665d5f90245ac1f
-            lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf'
-            lora_sha256: dd4f226c07c6337be456cc3f46afbf539c9fbb8fc78d924e12985f2bf0731dce
-            rollback_lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf'
+            lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf'
+            lora_sha256: 2578832d9c5a17574f05f17692aaa0e65ab3a12adfb3b8d5ba6afc8b63728df5
+            experimental_v6_lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf'
+            experimental_v6_lora_sha256: 89288f887b7d40d897734066c264bbc5129391c4fd81b88b17a77c8ad572de61
+            experimental_v6_1_lora: '{models_dir}/mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf'
+            experimental_v6_1_lora_sha256: dd4f226c07c6337be456cc3f46afbf539c9fbb8fc78d924e12985f2bf0731dce
             cli_flags: ["-c", "4096"]
-            rollback_lora_sha256: 89288f887b7d40d897734066c264bbc5129391c4fd81b88b17a77c8ad572de61
-            receipt: EIR@edf49fef8:data/mobius_flash_dmlora_v6_1/validation_calibration.json
+            receipt: /mnt/raid0/llm/artifacts/mobius_flash_dmlora_v5/validation_calibration.json
             a1_adapted: true
             a2_adapted_env: ORCHESTRATOR_MOBIUS_A2_ADAPTED
-            abstention_max_p_threshold: 0.63
             temperatures:
-              fast_worker_gate: 1.3804
-              route_tier: 1.1723
-              thinking_tier: 1.2171
-              post_frontdoor: 1.6739
-              post_specialist: 1.8507
+              fast_worker_gate: 1.4360
+              route_tier: 1.1221
+              thinking_tier: 1.1570
+              post_frontdoor: 1.5701
+              post_specialist: 1.8171
             fast_worker_gate:
               mode: enforce
               threshold: 0.78
