@@ -896,7 +896,7 @@ def _explicit_final_only() -> bool:
 _REPL_TOOL_NAMES = frozenset({
     "CALL", "TOOL", "list_dir", "list_tools", "search_tools", "describe_tool", "read_file", "peek",
     "file_info", "grep", "find_files", "run_shell", "run_python_code", "web_search", "web_fetch",
-    "SCRIPT", "find_scripts",
+    "SCRIPT", "find_scripts", "web_research",
 })
 
 
@@ -905,10 +905,16 @@ def _is_repl_tool_call(line: str) -> bool:
         tree = ast.parse(line)
     except SyntaxError:
         return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
+    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.Expr, ast.Assign)):
         return False
-    v = tree.body[0].value
-    return isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id in _REPL_TOOL_NAMES
+    return any(
+        isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id in _REPL_TOOL_NAMES)
+            or (isinstance(node.func, ast.Attribute) and node.func.attr in ("call", "CALL", "TOOL"))
+        )
+        for node in ast.walk(tree.body[0])
+    )
 
 
 def _is_final_answer_value(line: str) -> bool:

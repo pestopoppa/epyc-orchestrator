@@ -69,7 +69,23 @@ _MCQ_RE = re.compile(
     r"(?:^|\n)\s*\(?[A-J]\s*[).\]]",
     re.MULTILINE,
 )
+_STRUCTURED_OUTPUT_RE = re.compile(
+    r"\b(?:solution\s*=|checkpoint_indices\b|Q1\b[\s\S]*?\bQ2\b"
+    r"|(?:return|respond|output|emit|provide|produce|give|answer|format)\b[^\n.!?]*\bJSON\b"
+    r"|JSON\s+(?:schema|object|array|output|format)\b"
+    r"|(?:object|array|dict(?:ionary)?)\s+schema\b"
+    r"|schema\s*[:=]\s*[\[{])",
+    re.IGNORECASE,
+)
+_TOOL_CALL_LEAK_RE = re.compile(
+    r"<tool_call\b[^>]*>.*?</tool_call\s*>|<function\s*=[^>]+>.*?</function\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _MCQ_MAX_TOKENS = 2048
+
+
+def _is_mcq_prompt(prompt: str) -> bool:
+    return not _STRUCTURED_OUTPUT_RE.search(prompt) and bool(_MCQ_RE.search(prompt))
 
 
 def _enrich_escalation_prompt_with_brief(
@@ -277,7 +293,7 @@ def _concise_lookup_hint(prompt: str) -> str:
     code_span = prompt if len(prompt) <= 2000 else tail
     if _DEBUG_TASK_RE.search(code_span) or _CODE_TASK_RE.search(code_span):
         return ""
-    if _MCQ_RE.search(tail) and len(re.findall(r"(?:^|\n)\s*\(?[A-J]\s*[).\]]", tail)) >= 2:
+    if _is_mcq_prompt(prompt) and len(_MCQ_RE.findall(tail)) >= 2:
         if (
             len(prompt) > 4000
             and len(re.findall(r"(?:^|\n)\s*Question\s+\d+\b", prompt, re.IGNORECASE)) >= 2
@@ -435,7 +451,7 @@ def _execute_direct_with_budget(
     compaction_limit = _strict_compaction_limit(request.prompt)
     code_impact_audit = _is_code_impact_audit_prompt(request.prompt, request.context or "")
     generic_followups = not (inline_patch or compaction_limit)
-    is_mcq = generic_followups and not code_impact_audit and bool(_MCQ_RE.search(request.prompt))
+    is_mcq = generic_followups and not code_impact_audit and _is_mcq_prompt(request.prompt)
     mcq_tokens = _MCQ_MAX_TOKENS
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
     is_ds41f = str(initial_role) in DS41F_ROLES
@@ -1517,6 +1533,10 @@ def _execute_direct_with_budget(
     if answer and not answer.startswith("[ERROR"):
         answer = _truncate_looped_answer(answer, direct_prompt)
         answer = _restore_stripped_answer_stop(answer)
+        # Direct completions have no native tool-call channel.
+        cleaned = _TOOL_CALL_LEAK_RE.sub("", answer)
+        if cleaned != answer and cleaned.strip():
+            answer = cleaned.strip()
 
     # 2026-05-23: previously stripped gemma-4 `<|channel>thought` markers
     # here as a stop-gap for /completion-routed gemma-4 output. That fix

@@ -712,13 +712,20 @@ def _score_exact_match(answer: str, expected: str, config: dict[str, Any]) -> bo
     def _norm(s: str) -> str:
         return s.strip().lower().rstrip(".") if normalize else s
 
+    def _matches(candidate: str) -> bool:
+        candidates = (
+            _cruxeval_unwrap_candidates(candidate)
+            if config.get("unwrap_call_wrapper")
+            else (candidate,)
+        )
+        return any(_em_value_matches(_norm(value), expected_norm) for value in candidates)
+
     if len(structured) > 1:
-        verdicts = {_em_value_matches(_norm(c), expected_norm) for c in structured}
+        verdicts = {_matches(c) for c in structured}
         if len(verdicts) > 1:
             # Conflicting committed finals (one agrees with gold, another does not).
             return False
-    extracted = _norm(extracted)
-    matched = _em_value_matches(extracted, expected_norm)
+    matched = _matches(extracted)
 
     # Fallback: vision models wrap OCR results in prose like
     #   'The text in the image is "iRaeenlc".' or 'The image contains the text: iRaeenlc'
@@ -811,6 +818,44 @@ def _em_sig_digits(s: str) -> int:
     mantissa = re.split(r"[eE]", s.replace(",", "").strip().lstrip("+-"))[0]
     digits = mantissa.replace(".", "").lstrip("0")
     return len(digits)
+
+
+def _balanced_parens(text: str) -> bool:
+    """Check that the opening parenthesis closes at the end of the string."""
+    if not text.startswith("(") or not text.endswith(")"):
+        return False
+    depth = 0
+    quote = None
+    escaped = False
+    for index, char in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index == len(text) - 1
+    return False
+
+
+def _cruxeval_unwrap_candidates(extracted: str) -> list[str]:
+    candidates = [extracted]
+    inner = extracted.strip()
+    call = re.match(r"f\s*(?=\()", inner)
+    if call and _balanced_parens(inner[call.end() :]):
+        inner = inner[call.end() + 1 : -1].strip()
+        candidates.append(inner)
+    if _balanced_parens(inner):
+        candidates.append(inner[1:-1].strip())
+    return candidates
 
 
 def _em_value_matches(extracted: str, expected_norm: str) -> bool:
@@ -1820,8 +1865,8 @@ def _score_llm_judge(answer: str, expected: str, config: dict[str, Any]) -> bool
     # reduced summaries/tables to one trailing row, making the judge answer a
     # different question than the benchmark asked. A boxed mathematical answer
     # remains a useful compact specialization when present.
-    boxed = re.findall(r"\\boxed\{(.+?)\}", answer, re.DOTALL)
-    candidate = boxed[-1].strip() if boxed else answer.strip()
+    boxed = _extract_boxed_answer(answer)
+    candidate = boxed or answer.strip()
 
     judge_prompt = (
         "You are a strict semantic answer judge. Decide whether the candidate "
@@ -2301,12 +2346,8 @@ def _score_structural_exact_match(answer: str, expected: str, config: dict[str, 
       1. Final-answer extraction: take the text after the LAST ``solution =``
          marker (the suite's final-answer anchor — the B7 last-occurrence
          convention; models echo the format instruction earlier, so the real
-         answer is last). No marker ⇒ the model did not follow the required
-         output format ⇒ a model-side parse failure (TD-21.13): ``False``
-         today (``EXCLUDE_UNPARSEABLE_ANSWERS`` default OFF, unchanged from
-         the original "task failure, not scorer-unavailability" call), or
-         routed through the ``AnswerParseError``/EXCLUDED path once that
-         flag is ratified on. See ``_unparseable_answer``.
+         answer is last). Without a marker, accept a complete JSON object
+         or array, optionally in a JSON code fence.
       2. Parse a leading JSON / Python-literal value (balanced-bracket scan for
          containers, quoted-string scan, scalar fallback — never raises).
       3. Recursively canonicalize BOTH sides: dict keys sorted; list order
@@ -2327,13 +2368,17 @@ def _score_structural_exact_match(answer: str, expected: str, config: dict[str, 
     gold_canon = _coerce_structural_gold(expected)
     tail = _extract_solution_tail(answer)
     if tail is None:
-        return _unparseable_answer(
-            "structural_exact_match",
-            "no 'solution = ' marker found in the model's answer",
-            config=config,
-        )
-    predicted = _canonicalize_structural(_parse_leading_structural_value(tail))
-    return predicted == gold_canon
+        value = _parse_bare_json(answer)
+        if value is None:
+            return _unparseable_answer(
+                "structural_exact_match",
+                "no 'solution = ' marker or complete JSON object/array found",
+                config=config,
+            )
+    else:
+        value = _parse_leading_structural_value(tail)
+    return _canonicalize_structural(value) == gold_canon
+
 
 
 # ── Helpers ────────────────────────────────────────────────────────────
@@ -2708,6 +2753,18 @@ def _extract_solution_tail(response: str) -> str | None:
         return None
     tail = response[matches[-1].end() :]
     return tail.strip() or None
+
+
+def _parse_bare_json(answer: str) -> list | dict | None:
+    text = answer.strip()
+    fenced = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", text, re.IGNORECASE | re.DOTALL)
+    if fenced:
+        text = fenced[1]
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, (list, dict)) else None
 
 
 def _parse_leading_structural_value(text: str) -> Any:

@@ -283,7 +283,9 @@ class CRUXEvalAdapter(BaseAdapter):
             f"input was provided.\n\n"
             f"```python\n{code}\n```\n\n"
             f"Output: `{output_val}`\n\n"
-            f"Give the exact input value inside <answer></answer> tags."
+            "Give only bare comma-separated argument values inside <answer></answer> tags. "
+            "Omit the f(...) wrapper and name= keywords. Use outer tuple parentheses only "
+            "for a single tuple argument. For f(1, 'a') answer <answer>1, 'a'</answer>."
         )
 
         return {
@@ -299,6 +301,7 @@ class CRUXEvalAdapter(BaseAdapter):
             "scoring_config": {
                 "extract_pattern": r"<answer>(.*?)</answer>",
                 "normalize": True,
+                "unwrap_call_wrapper": True,
             },
         }
 
