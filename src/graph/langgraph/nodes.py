@@ -21,6 +21,7 @@ from langchain_core.runnables import RunnableConfig
 
 from src.roles import Role
 from src.graph.state import TaskDeps, TaskState
+from src.graph.nodes import _handle_model_escalation, _next_escalation_role
 from src.graph.decision_gates import (
     _admit_early_abort_escalation,
     _check_coder_escalation_patch_pre_gate,
@@ -211,6 +212,16 @@ def _apply_lg_transition(
     terminal: bool = False,
     use_escalation_role_helper: bool = False,
 ) -> dict[str, Any]:
+    if escalate_to is not None:
+        requested = _handle_model_escalation(
+            ctx, artifacts, escalate_to, log_escalation=_log_escalation
+        )
+        if requested is not None:
+            return _state_update(task_state, select_start_lg_node(str(requested)), snap)
+        target = _next_escalation_role(task_state, escalate_to)
+        if target != escalate_to:
+            escalate_to, escalate_node = target, "architect"
+
     decision = decide_after_turn(
         ctx,
         output,
@@ -276,37 +287,6 @@ async def coder_node(state: dict[str, Any], config: RunnableConfig) -> dict[str,
         return limited
 
     output, error, is_final, artifacts = await _execute_turn(ctx, task_state.current_role)
-    task_state.artifacts.update(artifacts)
-
-    # Model-initiated escalation
-    if artifacts.get("_escalation_requested"):
-        artifacts.pop("_escalation_target", None)
-        reason = artifacts.pop("_escalation_reason", "Model requested")
-        artifacts.pop("_escalation_requested", None)
-        already_logged = bool(artifacts.pop("_escalation_handoff_logged", False))
-        task_state.escalation_count += 1
-        task_state.consecutive_failures = 0
-        from_role = str(task_state.current_role)
-        _record_escalation_role(task_state, Role.ARCHITECT_GENERAL)
-        if not already_logged:
-            from src.orchestration.ask_telemetry import (
-                ask_telemetry_enabled,
-                emit_escalate_handoff,
-            )
-
-            if ask_telemetry_enabled():
-                emit_escalate_handoff(
-                    progress_logger=getattr(ctx.deps, "progress_logger", None),
-                    task_id=task_state.task_id,
-                    from_role=from_role,
-                    target_role=str(Role.ARCHITECT_GENERAL),
-                    reason=str(reason),
-                    source="graph_handoff",
-                    primitives=getattr(ctx.deps, "primitives", None),
-                )
-        _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Model-initiated: {reason}")
-        return _state_update(task_state, "architect", snap)
-
     return _apply_lg_transition(
         ctx, task_state, snap, output, error, is_final, artifacts,
         self_node="coder",

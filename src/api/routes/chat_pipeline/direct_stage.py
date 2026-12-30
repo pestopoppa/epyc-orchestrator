@@ -43,7 +43,7 @@ from src.classifiers.code_prompt_intent import (
     _strict_compaction_limit,
 )
 from src.classifiers.compaction_entities import format_compaction_hint
-from src.env_parsing import env_int
+from src.env_parsing import env_bool, env_int
 from src.llm_primitives import LLMPrimitives
 from src.prompt_builders.code_utils import is_raw_tool_call_leak
 from src.roles import Role
@@ -54,6 +54,7 @@ from src.routing.uncertainty_gate import (
 )
 from src.backends.repl_thinking_budget import (
     DS41F_ROLES,
+    current_generation_cap,
     ds41f_reasoning_effort,
     split_orphan_think,
     thinking_controls_scope,
@@ -83,6 +84,7 @@ _TOOL_CALL_LEAK_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _MCQ_MAX_TOKENS = 2048
+_DS41F_SHORT_DIRECT_MAX_TOKENS = 1536
 
 
 def _is_mcq_prompt(prompt: str) -> bool:
@@ -457,6 +459,24 @@ def _execute_direct_with_budget(
     is_code_task = bool(_CODE_TASK_RE.search(request.prompt))
     is_ds41f = str(initial_role) in DS41F_ROLES
     is_debug_task = bool(_DEBUG_TASK_RE.search(request.prompt))
+    bounded_thinking_off = not request.thinking_budget and env_bool(
+        "ORCHESTRATOR_DS41F_BOUNDED_THINKING_OFF", default=True
+    )
+    attempted_roles: set[str] = set()
+
+    def ds41f_thinking_off(role: str, *, bounded: bool) -> bool:
+        return bounded_thinking_off and bounded and role in DS41F_ROLES
+
+    def upgrade_thinking_controls(
+        role: str, *, reasoning_effort: int | None = None, reasoning_budget_tokens: int | None = None
+    ):
+        if ds41f_thinking_off(role, bounded=True):
+            return thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
+        return thinking_controls_scope(
+            enable_thinking=True,
+            reasoning_effort=reasoning_effort,
+            reasoning_budget_tokens=reasoning_budget_tokens,
+        )
 
     if inline_patch:
         default_tokens = max(1, env_int("ORCHESTRATOR_DIRECT_PATCH_MAX_TOKENS", 6144))
@@ -565,6 +585,17 @@ def _execute_direct_with_budget(
             and _is_read_only_analysis_prompt(request.prompt, request.context or "")
         )
     )
+
+    def primary_call_is_bounded(n_tokens: int) -> bool:
+        generation_cap = request.max_tokens or current_generation_cap()
+        return (
+            is_mcq
+            or _closed_book_fast
+            or strictly_pinned
+            or n_tokens <= _DS41F_SHORT_DIRECT_MAX_TOKENS
+            or (generation_cap is not None and generation_cap <= n_tokens)
+        )
+
     gate_mode = uncertainty_gate_mode()
     gate_enabled = (
         generic_followups
@@ -593,6 +624,8 @@ def _execute_direct_with_budget(
                 enable_thinking=None if budget else False, reasoning_budget_tokens=budget
             )
         elif compaction_limit:
+            controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
+        elif ds41f_thinking_off(str(initial_role), bounded=primary_call_is_bounded(n_tokens)):
             controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
         elif not is_ds41f:
             controls = nullcontext()
@@ -658,6 +691,7 @@ def _execute_direct_with_budget(
             )
         with controls:
             if output is None:
+                attempted_roles.add(str(initial_role))
                 output = primitives.llm_call(
                     prompt_override if prompt_override is not None else direct_prompt,
                     role=str(initial_role),
@@ -879,6 +913,11 @@ def _execute_direct_with_budget(
             reasoning_effort=None,
             json_schema=None,
         ):
+            max_tokens = _cap_direct_tokens(request, max_tokens)
+            if ds41f_thinking_off(str(role), bounded=primary_call_is_bounded(max_tokens)):
+                enable_thinking = False
+                reasoning_budget_tokens = 0
+                reasoning_effort = None
             kwargs = {
                 "role": role,
                 "n_tokens": max_tokens,
@@ -904,11 +943,13 @@ def _execute_direct_with_budget(
                 ),
                 budget_scope(reasoning_budget_tokens),
             ):
+                attempted_roles.add(str(role))
                 return primitives.llm_call(prompt, **kwargs)
 
         if (
             generic_followups
             and get_strict_solo_role() is None
+            and not request.force_role
             and not _closed_book_fast
             and should_use_consultation_cascade(
                 str(initial_role),
@@ -1131,8 +1172,8 @@ def _execute_direct_with_budget(
                 get_strict_solo_role() is None
                 and gate_mode == "enforce"
                 and decision.action != "accept"
+                and not request.force_role
                 and not strictly_pinned
-                and not (keep_off_coder and decision.action == "escalate_gpu1")
             ):
                 from src.routing.effort_controller import architect_escalation_allowed
 
@@ -1142,40 +1183,64 @@ def _execute_direct_with_budget(
                     or not architect_escalation_allowed(getattr(request, "routing_effort", None))
                     else "architect_general"
                 )
-                upgrade_controls = (
-                    thinking_controls_scope(enable_thinking=True, reasoning_effort=15)
-                    if target == "architect_general"
-                    else thinking_controls_scope(enable_thinking=True, reasoning_budget_tokens=1536)
-                )
-                with upgrade_controls:
-                    upgraded = primitives.llm_call(
-                        direct_prompt,
-                        role=target,
-                        n_tokens=1536
+                gpu_url = urls.get("coder_escalation") if isinstance(urls, dict) else None
+                targets = (target,)
+                if (
+                    target == "architect_general"
+                    and isinstance(gpu_url, str)
+                    and gpu_url.strip()
+                    and "coder_escalation" not in attempted_roles
+                    and not keep_off_coder
+                    and decision.summary.get("uncertainty_signal") != "explicit_consult"
+                    and getattr(routing, "difficulty_band", None) != "hard"
+                ):
+                    targets = ("coder_escalation", target)
+                for target in targets:
+                    if target in attempted_roles or (target == "coder_escalation" and keep_off_coder):
+                        continue
+                    target_tokens = (
+                        _DS41F_SHORT_DIRECT_MAX_TOKENS
                         if target == "architect_general"
-                        else _cap_direct_tokens(request, max(default_tokens, 3072)),
-                        skip_suffix=True,
+                        else max(default_tokens, 3072)
                     )
-                getter = getattr(primitives, "get_last_inference_meta", None)
-                upgrade_meta = (
-                    getter()
-                    if callable(getter)
-                    else getattr(primitives, "_last_inference_meta", None)
-                )
-                keep_primary = (
-                    isinstance(upgrade_meta, dict)
-                    and upgrade_meta.get("completion_reason") == "length"
-                    and isinstance(answer, str)
-                    and bool(answer.strip())
-                    and not answer.lstrip().startswith("[ERROR")
-                )
-                if keep_primary:
-                    gate_telemetry["escalation_truncated_kept_primary"] = True
-                elif isinstance(upgraded, str):
-                    upgraded = split_orphan_think(upgraded)[1].strip()
-                    if upgraded and not upgraded.startswith("[ERROR:"):
-                        answer = upgraded
-                        initial_role = target
+                    attempted_roles.add(target)
+                    try:
+                        with upgrade_thinking_controls(
+                            target,
+                            reasoning_effort=15 if target == "architect_general" else None,
+                            reasoning_budget_tokens=1536 if target == "coder_escalation" else None,
+                        ):
+                            upgraded = primitives.llm_call(
+                                direct_prompt,
+                                role=target,
+                                n_tokens=_cap_direct_tokens(request, target_tokens),
+                                skip_suffix=True,
+                            )
+                    except Exception:
+                        log.debug("Uncertainty gate upgrade failed for %s", target, exc_info=True)
+                        continue
+                    getter = getattr(primitives, "get_last_inference_meta", None)
+                    upgrade_meta = (
+                        getter()
+                        if callable(getter)
+                        else getattr(primitives, "_last_inference_meta", None)
+                    )
+                    keep_primary = (
+                        isinstance(upgrade_meta, dict)
+                        and upgrade_meta.get("completion_reason") == "length"
+                        and isinstance(answer, str)
+                        and bool(answer.strip())
+                        and not answer.lstrip().startswith("[ERROR")
+                    )
+                    if keep_primary:
+                        gate_telemetry["escalation_truncated_kept_primary"] = True
+                    elif isinstance(upgraded, str):
+                        upgraded = split_orphan_think(upgraded)[1].strip()
+                        if upgraded and not upgraded.startswith("[ERROR:"):
+                            answer = upgraded
+                            initial_role = target
+                            gate_telemetry.pop("escalation_truncated_kept_primary", None)
+                            break
         except Exception:
             log.debug("Uncertainty gate failed open", exc_info=True)
 
@@ -1311,35 +1376,33 @@ def _execute_direct_with_budget(
                         )
                         if _cb_fast:
                             gate_telemetry["dm_post_frontdoor"]["closed_book_fast"] = True
-                        controls = (
-                            thinking_controls_scope(
-                                enable_thinking=True,
-                                reasoning_effort=_closed_book_effort() if _cb_fast else 20,
-                                reasoning_budget_tokens=(
-                                    max(128, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_THINK_BUDGET", 384))
-                                    if _cb_fast
-                                    else 1536
-                                ),
-                            )
+                        upgrade_tokens = (
+                            max(256, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", 768))
+                            if _cb_fast
+                            else 2560
                             if target == "architect_general"
-                            else thinking_controls_scope(
-                                enable_thinking=True, reasoning_budget_tokens=1536
-                            )
+                            else max(default_tokens, 3584)
                         )
-                        with controls:
+                        with upgrade_thinking_controls(
+                            target,
+                            reasoning_effort=(
+                                _closed_book_effort()
+                                if _cb_fast
+                                else 20
+                                if target == "architect_general"
+                                else None
+                            ),
+                            reasoning_budget_tokens=(
+                                max(128, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_THINK_BUDGET", 384))
+                                if _cb_fast
+                                else 1536
+                            ),
+                        ):
+                            attempted_roles.add(target)
                             upgraded = primitives.llm_call(
                                 direct_prompt,
                                 role=target,
-                                n_tokens=(
-                                    _cap_direct_tokens(
-                                        request,
-                                        max(256, env_int("ORCHESTRATOR_DS41F_CLOSED_BOOK_MAX_TOKENS", 768)),
-                                    )
-                                    if _cb_fast
-                                    else 2560
-                                )
-                                if target == "architect_general"
-                                else _cap_direct_tokens(request, max(default_tokens, 3584)),
+                                n_tokens=_cap_direct_tokens(request, upgrade_tokens),
                                 skip_suffix=True,
                             )
                         getter = getattr(primitives, "get_last_inference_meta", None)
@@ -1481,11 +1544,12 @@ def _execute_direct_with_budget(
                                             request,
                                             max(512, env_int("ORCHESTRATOR_DM_POST_SPEC_MAX_TOKENS", 2048)),
                                         )
-                                with thinking_controls_scope(
-                                    enable_thinking=True,
+                                with upgrade_thinking_controls(
+                                    "architect_general",
                                     reasoning_effort=_eff,
                                     reasoning_budget_tokens=_bud,
                                 ):
+                                    attempted_roles.add("architect_general")
                                     upgraded = primitives.llm_call(
                                         _esc_prompt,
                                         role="architect_general",
@@ -1554,16 +1618,35 @@ def _execute_direct_with_budget(
             answer = _formalize_output(answer, request.prompt, fmt_spec, primitives)
 
     # Entropy-inspired output quality check
-    answer, initial_role = _quality_escalate(
-        answer,
-        direct_prompt,
-        primitives,
-        initial_role,
-        allow_escalation=generic_followups and not bool(request.force_role),
-        request_id=request.request_id or routing.task_id,
-        progress_logger=getattr(state, "progress_logger", None),
-        task_id=routing.task_id,
-    )
+    quality_target = Role.CODER_ESCALATION
+    if str(quality_target) in attempted_roles:
+        quality_target = Role.ARCHITECT_GENERAL
+
+    allow_quality_escalation = generic_followups and not keep_off_coder and not request.force_role
+    quality_controls = nullcontext()
+    if quality_target == Role.ARCHITECT_GENERAL:
+        from src.routing.effort_controller import architect_escalation_allowed
+
+        allow_quality_escalation = (
+            allow_quality_escalation
+            and str(quality_target) not in attempted_roles
+            and architect_escalation_allowed(getattr(request, "routing_effort", None))
+        )
+        if ds41f_thinking_off(str(quality_target), bounded=True):
+            quality_controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
+
+    with quality_controls:
+        answer, initial_role = _quality_escalate(
+            answer,
+            direct_prompt,
+            primitives,
+            initial_role,
+            allow_escalation=allow_quality_escalation,
+            escalation_role=quality_target,
+            request_id=request.request_id or routing.task_id,
+            progress_logger=getattr(state, "progress_logger", None),
+            task_id=routing.task_id,
+        )
 
     from src.features import features as _fsf_features
 

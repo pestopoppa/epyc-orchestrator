@@ -21,6 +21,7 @@ from typing import Any, Union
 from pydantic_graph import BaseNode, End
 
 from src.env_parsing import env_int
+from src.solo_isolation import get_strict_solo_role
 from src.features import features as _get_features
 from src.roles import Role
 
@@ -182,6 +183,69 @@ def _record_escalation_role(state: TaskState, role: Role) -> None:
     state.record_role(role)
 
 
+def _next_escalation_role(state: TaskState, target: Role) -> Role:
+    if target == Role.CODER_ESCALATION and (
+        state.current_role == target or target in state.role_history
+    ):
+        return Role.ARCHITECT_GENERAL
+    return target
+
+
+def _handle_model_escalation(
+    ctx: Ctx, artifacts: dict[str, Any], fallback: Role, *, log_escalation
+) -> Role | None:
+    if not artifacts.pop("_escalation_requested", False):
+        return None
+
+    state = ctx.state
+    requested = artifacts.pop("_escalation_target", None)
+    reason = artifacts.pop("_escalation_reason", "Model requested")
+    already_logged = bool(artifacts.pop("_escalation_handoff_logged", False))
+    repl_artifacts = getattr(ctx.deps.repl, "artifacts", None)
+    for key in (
+        "_escalation_requested",
+        "_escalation_target",
+        "_escalation_reason",
+        "_escalation_handoff_logged",
+    ):
+        state.artifacts.pop(key, None)
+        if isinstance(repl_artifacts, dict):
+            repl_artifacts.pop(key, None)
+
+    target = Role.from_string(requested) if isinstance(requested, str) else None
+    if target not in (Role.CODER_ESCALATION, Role.ARCHITECT_GENERAL):
+        target = fallback
+    target = _next_escalation_role(state, target)
+    if (
+        get_strict_solo_role() is not None
+        or target == state.current_role
+        or state.escalation_count >= ctx.deps.config.max_escalations
+        or artifacts.get("_context_budget_exhausted")
+        or _is_infra_failure(artifacts)
+    ):
+        return None
+
+    state.artifacts.update(artifacts)
+    state.escalation_count += 1
+    state.consecutive_failures = 0
+    from_role = str(state.current_role)
+    _record_escalation_role(state, target)
+    if not already_logged:
+        from src.orchestration.ask_telemetry import ask_telemetry_enabled, emit_escalate_handoff
+
+        if ask_telemetry_enabled():
+            emit_escalate_handoff(
+                progress_logger=getattr(ctx.deps, "progress_logger", None),
+                task_id=state.task_id,
+                from_role=from_role,
+                target_role=str(target),
+                reason=str(reason),
+                source="graph_handoff",
+                primitives=getattr(ctx.deps, "primitives", None),
+            )
+    log_escalation(ctx, from_role, str(target), f"Model-initiated: {reason}")
+    return target
+
 
 # ── Node classes (unified via decision_gates.decide_after_turn — A2-10) ─
 
@@ -247,6 +311,16 @@ def _apply_pg_transition(
     terminal: bool = False,
     use_escalation_role_helper: bool = False,
 ):
+    if escalate_to is not None:
+        requested = _handle_model_escalation(
+            ctx, artifacts, escalate_to, log_escalation=_log_escalation
+        )
+        if requested is not None:
+            return select_start_node(requested)
+        target = _next_escalation_role(ctx.state, escalate_to)
+        if target != escalate_to:
+            escalate_to, escalate_cls = target, ArchitectNode
+
     decision = decide_after_turn(
         ctx,
         output,
@@ -277,7 +351,9 @@ class FrontdoorNode(BaseNode[TaskState, TaskDeps, TaskResult]):
 
     async def run(
         self, ctx: Ctx
-    ) -> Union["FrontdoorNode", "CoderEscalationNode", "WorkerNode", End[TaskResult]]:
+    ) -> Union[
+        "FrontdoorNode", "CoderEscalationNode", "WorkerNode", "ArchitectNode", End[TaskResult]
+    ]:
         if _get_features().langgraph_frontdoor:
             return await _run_via_langgraph(ctx, "frontdoor")
         limited = _check_pg_pre_turn_limits(ctx, "frontdoor")
@@ -303,7 +379,7 @@ class WorkerNode(BaseNode[TaskState, TaskDeps, TaskResult]):
 
     async def run(
         self, ctx: Ctx
-    ) -> Union["WorkerNode", "CoderEscalationNode", End[TaskResult]]:
+    ) -> Union["WorkerNode", "CoderEscalationNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_worker:
             return await _run_via_langgraph(ctx, "worker")
         limited = _check_pg_pre_turn_limits(ctx, "worker")
@@ -328,7 +404,7 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
 
     async def run(
         self, ctx: Ctx
-    ) -> Union["CoderNode", "ArchitectNode", End[TaskResult]]:
+    ) -> Union["CoderNode", "CoderEscalationNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_coder:
             return await _run_via_langgraph(ctx, "coder")
         limited = _check_pg_pre_turn_limits(ctx, "coder")
@@ -337,36 +413,6 @@ class CoderNode(BaseNode[TaskState, TaskDeps, TaskResult]):
 
         state = ctx.state
         output, error, is_final, artifacts = await _execute_turn(ctx, state.current_role)
-        state.artifacts.update(artifacts)
-
-        if artifacts.get("_escalation_requested"):
-            artifacts.pop("_escalation_target", None)
-            reason = artifacts.pop("_escalation_reason", "Model requested")
-            artifacts.pop("_escalation_requested", None)
-            already_logged = bool(artifacts.pop("_escalation_handoff_logged", False))
-            state.escalation_count += 1
-            state.consecutive_failures = 0
-            from_role = str(state.current_role)
-            _record_escalation_role(state, Role.ARCHITECT_GENERAL)
-            if not already_logged:
-                from src.orchestration.ask_telemetry import (
-                    ask_telemetry_enabled,
-                    emit_escalate_handoff,
-                )
-
-                if ask_telemetry_enabled():
-                    emit_escalate_handoff(
-                        progress_logger=getattr(ctx.deps, "progress_logger", None),
-                        task_id=state.task_id,
-                        from_role=from_role,
-                        target_role=str(Role.ARCHITECT_GENERAL),
-                        reason=str(reason),
-                        source="graph_handoff",
-                        primitives=getattr(ctx.deps, "primitives", None),
-                    )
-            _log_escalation(ctx, from_role, str(Role.ARCHITECT_GENERAL), f"Model-initiated: {reason}")
-            return ArchitectNode()
-
         return _apply_pg_transition(
             ctx, output, error, is_final, artifacts,
             self_cls=CoderNode,
@@ -411,7 +457,7 @@ class IngestNode(BaseNode[TaskState, TaskDeps, TaskResult]):
 
     async def run(
         self, ctx: Ctx
-    ) -> Union["IngestNode", "ArchitectNode", End[TaskResult]]:
+    ) -> Union["IngestNode", "CoderEscalationNode", "ArchitectNode", End[TaskResult]]:
         if _get_features().langgraph_ingest:
             return await _run_via_langgraph(ctx, "ingest")
         limited = _check_pg_pre_turn_limits(ctx, "ingest")
