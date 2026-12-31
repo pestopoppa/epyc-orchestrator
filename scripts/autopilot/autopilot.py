@@ -165,6 +165,8 @@ import harness_layers
 import rejected_mutation_ledger
 import reproposal_rate
 from planner_coordinator import (
+    SAFE_FALLBACK_NUMERIC_PARAMS,
+    SAFE_FALLBACK_NUMERIC_SURFACE,
     mutator_exploration_due,
     plan_with_providers,
     review_preseeded_seed,
@@ -7754,6 +7756,35 @@ def _repair_critic_reject_fallback_for_w8(
     )
     if seed_skip is not None:
         return action, rationale, seed_skip, False
+
+    if (
+        (rationale or {}).get("critic_reject_numeric_fallback")
+        and action.get("type") == "numeric_trial"
+        and action.get("surface") == SAFE_FALLBACK_NUMERIC_SURFACE
+        and action.get("params") == SAFE_FALLBACK_NUMERIC_PARAMS
+    ):
+        replacement, reason = _first_unblacklisted_numeric_trial_action(
+            blacklist,
+            trial_counter=trial_counter,
+        )
+        if replacement is None:
+            skip = SkipOutcome(
+                "skipped",
+                f"critic fallback numeric_trial unavailable: {reason}",
+                "planner_coordinator",
+            )
+            return action, rationale, skip, False
+        rationale = {
+            **(rationale or {}),
+            "critic_reject_numeric_fallback_rotated": True,
+            "critic_reject_numeric_fallback_original": dict(action),
+        }
+        log.info(
+            "Rotated static critic fallback %s to numeric_trial on %s with Optuna parameters.",
+            action,
+            replacement["surface"],
+        )
+        action = replacement
 
     action, rationale = _replace_w8_candidate_generation_deferral(
         action,
