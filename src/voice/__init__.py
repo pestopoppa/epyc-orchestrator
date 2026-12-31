@@ -82,6 +82,7 @@ from src.voice.routing_config import (
 )
 from src.voice.tinyasr_adapter import (
     TinyASRDecodeResult,
+    TinyASRHotwordConfig,
     TinyASRPinConfig,
     TinyASRTranscriber,
     TinyASRUnavailableError,
@@ -172,6 +173,7 @@ __all__ = [
     "SileroVadWeightAudit",
     "SileroVadWeightPin",
     "TinyASRDecodeResult",
+    "TinyASRHotwordConfig",
     "TinyASRPinConfig",
     "TinyASRTranscriber",
     "TinyASRUnavailableError",

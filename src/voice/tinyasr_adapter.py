@@ -9,9 +9,10 @@ import json
 import re
 import struct
 import time
+import unicodedata
 import wave
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 
@@ -23,6 +24,55 @@ _CHUNK_FRAMES = 3200
 
 class TinyASRUnavailableError(RuntimeError):
     """The pinned runtime or weights cannot be used."""
+
+
+@dataclass(frozen=True)
+class TinyASRHotwordConfig:
+    """Explicit phrases for the optional Apache-2.0 tinyasr-server engine-v2 API."""
+
+    phrases: tuple[str, ...]
+    boost: float = 1.3
+    beam: int = 4
+    max_phrases: int = 2000
+
+    def __post_init__(self) -> None:
+        if type(self.max_phrases) is not int or not 1 <= self.max_phrases <= 2000:
+            raise ValueError("max_phrases must be between 1 and 2,000")
+        if isinstance(self.phrases, (str, bytes)) or len(self.phrases) > self.max_phrases:
+            raise ValueError("phrases must be a list within max_phrases (at most 2,000)")
+        if not 0 < self.boost <= 3.4028234663852886e38 or not C.c_float(self.boost).value:
+            raise ValueError("boost must be finite and positive as a float32")
+        if type(self.beam) is not int or not 1 <= self.beam <= 2**32 - 1:
+            raise ValueError("beam must be a positive uint32")
+        phrases = {}
+        for raw in self.phrases:
+            if not isinstance(raw, str) or "\0" in raw:
+                raise ValueError("each hotword phrase must be a string without NUL")
+            phrase = " ".join(unicodedata.normalize("NFKC", raw).split())
+            if phrase:
+                phrases.setdefault(phrase.casefold(), phrase)
+        object.__setattr__(self, "phrases", tuple(phrases.values()))
+
+    @classmethod
+    def domain_defaults(cls) -> TinyASRHotwordConfig:
+        return cls(
+            (
+                "Qwen4",
+                "MI210",
+                "DFlash2",
+                "GateSight",
+                "MOBIUS",
+                "llama-server",
+                "AutoPilot",
+                "epyc-orchestrator",
+                "epyc-inference-research",
+                "llama.cpp",
+                "TinyASR",
+                "ROCm",
+                "NextPlaid",
+                "Qwen Coder",
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -38,6 +88,7 @@ class TinyASRPinConfig:
     model_path: Path
     vad_path: Path
     vad_sha256: str
+    hotwords: TinyASRHotwordConfig | None = None
 
     def __post_init__(self) -> None:
         for name, length in (("runtime_commit", 40), ("model_sha256", 64), ("vad_sha256", 64)):
@@ -95,6 +146,8 @@ def _bind_api(api: C.CDLL) -> None:
 class TinyASRDecodeResult:
     transcript: str
     first_token_latency_ms: float | None
+    hotwords_applied: bool = False
+    fallback_reason: str | None = None
 
 
 class TinyASRTranscriber:
@@ -120,6 +173,15 @@ class TinyASRTranscriber:
             raise TinyASRUnavailableError(f"TinyASR C API unavailable: {exc}") from exc
         if self._api.tinyasr_version() != _ABI_VERSION:
             raise TinyASRUnavailableError(f"TinyASR requires C API ABI {_ABI_VERSION}")
+        self._phrase_payload = b""
+        self._set_phrases = None
+        if config.hotwords and config.hotwords.phrases:
+            self._phrase_payload = "\n".join(config.hotwords.phrases).encode("utf-8")
+            # https://github.com/alesha-pro/tinyasr-server/blob/main/patches/tinyasr-engine-v2.patch
+            self._set_phrases = getattr(self._api, "tinyasr_file_set_phrases", None)
+            if self._set_phrases is not None:
+                self._set_phrases.restype = None
+                self._set_phrases.argtypes = [C.c_void_p, C.c_char_p, C.c_float]
         error = C.create_string_buffer(512)
         self._model = self._api.tinyasr_load(model, len(model), vad, len(vad), error, len(error))
         if not self._model:
@@ -154,13 +216,26 @@ class TinyASRTranscriber:
             if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (_SAMPLE_RATE, 1, 2):
                 raise ValueError("TinyASR requires mono 16 kHz PCM16 WAV")
             error = C.create_string_buffer(512)
+            hotwords = self.config.hotwords
+            beam = hotwords.beam if self._set_phrases is not None else self.config.beam_size
             handle = self._api.tinyasr_file_new(
-                self._model, language.encode("ascii"), self.config.beam_size, error, len(error)
+                self._model, language.encode("ascii"), beam, error, len(error)
             )
             if not handle:
                 raise RuntimeError(error.value.decode("utf-8", errors="replace"))
             try:
-                return self._decode(handle, wav, started)
+                applied = self._set_phrases is not None
+                if applied:
+                    self._set_phrases(handle, self._phrase_payload, hotwords.boost)
+                return replace(
+                    self._decode(handle, wav, started),
+                    hotwords_applied=applied,
+                    fallback_reason=(
+                        "engine_v2_phrase_symbol_unavailable"
+                        if self._phrase_payload and not applied
+                        else None
+                    ),
+                )
             finally:
                 self._api.tinyasr_file_free(handle)
 
