@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -31,11 +33,28 @@ FLAG_ALIASES = {
     "--lora-scaled": "--lora",
     "--cache-ram": "--cache-ram",
     "--prefill-budget-target-ms": "--prefill-budget-target-ms",
+    "-b": "-b",
+    "--batch-size": "-b",
+    "-ub": "-ub",
+    "--ubatch-size": "-ub",
+    "-ngl": "-ngl",
+    "--gpu-layers": "-ngl",
+    "--n-gpu-layers": "-ngl",
+    "--spec-type": "--spec-type",
     "-tb": "-tb",
     "--threads-batch": "-tb",
     "--threads-http": "--threads-http",
 }
-WATCHED = ("-m", "-md", "--lora", "--cache-ram", "--prefill-budget-target-ms")
+PREFILL_BUDGET = "--prefill-budget-target-ms"
+SHAPE_FLAGS = ("-b", "-ub", PREFILL_BUDGET)
+DEFAULT_BATCH = "2048"
+DEFAULT_UBATCH = "512"
+WATCHED = ("-m", "-md", "--lora", "--cache-ram", *SHAPE_FLAGS)
+PREFILL_ITER = re.compile(
+    r"prefill-budget:\s+iter\b.*?\bdecode_rows\s*=\s*(\d+)\b"
+    r".*?\bprompt\s*=\s*(\d+)\b.*?\bbudget\s*=\s*\d+\b"
+)
+
 ProcessProvider = Callable[[], Mapping[int, Sequence[str]]]
 ConfigProvider = Callable[[str], Mapping | None]
 BaselineProvider = Callable[[Path, bool], tuple[dict[int, list[str]], dict[str, bool]]]
@@ -68,7 +87,120 @@ def launch_options(argv: Sequence[str]) -> dict[str, str | list[str]]:
     return {flag: entries[0] if len(entries) == 1 else entries for flag, entries in values.items()}
 
 
-def projected_commands(manifest: dict, registry: dict, topology: dict, paths: Mapping) -> dict:
+def check_serving_shape_parity(
+    declared_cmd: Sequence[str],
+    live_cmd: Sequence[str],
+    *,
+    min_gpu_ubatch: int = 2048,
+    allow_ubatch_below: bool = False,
+    override_reason: str | None = None,
+) -> dict:
+    """Compare serving options and enforce the GPU prefill policy."""
+    issues = []
+    try:
+        declared, live = map(launch_options, (declared_cmd, live_cmd))
+        for options in (declared, live):
+            options.setdefault("-b", DEFAULT_BATCH)
+        for flag in SHAPE_FLAGS:
+            expected, actual = declared.get(flag), live.get(flag)
+            if expected != actual:
+                issues.append({"flag": flag, "expected": expected, "actual": actual})
+        for options in (declared, live):
+            for flag in (*SHAPE_FLAGS, "-ngl", "--spec-type"):
+                if isinstance(options.get(flag), list):
+                    raise ValueError(f"{flag} must appear at most once")
+            effective = min(int(options["-b"]), int(options.get("-ub", DEFAULT_UBATCH)))
+            if effective <= 0:
+                raise ValueError("batch and ubatch must be positive")
+
+        layers = live.get("-ngl", "0")
+        gpu = layers == "all" or (layers.isdecimal() and int(layers) > 0)
+        if (
+            gpu
+            and effective < min_gpu_ubatch
+            and not (allow_ubatch_below or (override_reason and override_reason.strip()))
+        ):
+            issues.append(
+                {
+                    "flag": "-ub",
+                    "expected": min_gpu_ubatch,
+                    "actual": effective,
+                    "reason": "GPU effective ubatch min(batch, ubatch) below minimum",
+                }
+            )
+        if gpu and PREFILL_BUDGET in live and live.get("--spec-type") == "draft-dflash":
+            issues.append(
+                {
+                    "flag": PREFILL_BUDGET,
+                    "actual": live[PREFILL_BUDGET],
+                    "reason": "mixed decode and DFlash2 timing can clamp prefill to the floor",
+                }
+            )
+    except ValueError as exc:
+        issues.append({"error": str(exc)})
+    return {"ok": not issues, "issues": issues}
+
+
+def check_prefill_floor_clamp(
+    lines: Iterable[str] | str,
+    *,
+    floor_tokens: int = 64,
+    max_clamped_fraction: float = 0.20,
+    min_mixed_iters: int = 10,
+) -> dict:
+    """Audit mixed decode/prefill iterations in a llama-server log tail."""
+    mixed = clamped = 0
+    for line in lines.splitlines() if isinstance(lines, str) else lines:
+        match = PREFILL_ITER.search(line)
+        if match:
+            decode, prompt = map(int, match.groups())
+            if decode > 0 and prompt > 0:
+                mixed += 1
+                clamped += prompt <= floor_tokens
+    fraction = clamped / mixed if mixed else 0.0
+    ok = mixed >= min_mixed_iters and fraction <= max_clamped_fraction
+    reason = "mixed prefill floor-clamp fraction within limit"
+    if mixed < min_mixed_iters:
+        reason = f"insufficient mixed iterations ({mixed} < {min_mixed_iters})"
+    elif not ok:
+        reason = (
+            f"mixed prefill floor-clamp fraction {fraction:.1%} exceeds {max_clamped_fraction:.1%}"
+        )
+    return {
+        "ok": ok,
+        "mixed_iters": mixed,
+        "clamped_iters": clamped,
+        "clamped_fraction": fraction,
+        "reason": reason,
+    }
+
+
+def check_prefill_probe_tps(
+    measured_tps: float, catalog_tps: float, *, min_ratio: float = 0.70
+) -> dict:
+    """Compare measured 8K prefill throughput against the catalog."""
+    if not (
+        math.isfinite(measured_tps)
+        and measured_tps >= 0
+        and math.isfinite(catalog_tps)
+        and catalog_tps > 0
+    ):
+        return {"ok": False, "ratio": None, "reason": "invalid measured or catalog throughput"}
+    ratio = measured_tps / catalog_tps
+    if not math.isfinite(ratio):
+        return {"ok": False, "ratio": None, "reason": "non-finite throughput ratio"}
+    ok = ratio >= min_ratio
+    comparison = "meets" if ok else "falls below"
+    return {
+        "ok": ok,
+        "ratio": ratio,
+        "reason": f"prefill ratio {ratio:.1%} {comparison} {min_ratio:.1%}",
+    }
+
+
+def projected_commands(
+    manifest: dict, registry: dict, topology: dict, paths: Mapping, *, priors: Mapping | None = None
+) -> dict:
     """Project the watched options from tracked model and launch declarations."""
 
     def expand(token: str) -> str:
@@ -82,6 +214,8 @@ def projected_commands(manifest: dict, registry: dict, topology: dict, paths: Ma
         model: str | None,
         draft: str | None = None,
         role_row: dict | None = None,
+        cache: Mapping | None = None,
+        default_ubatch: int | None = None,
     ) -> list[str]:
         if not model:
             raise ValueError(f":{port} is missing the tracked model path")
@@ -108,6 +242,25 @@ def projected_commands(manifest: dict, registry: dict, topology: dict, paths: Ma
             value = next((block[field] for block in sources if block.get(field) is not None), None)
             if value is not None:
                 argv += [flag, expand(str(value))]
+        for field, flag in (("batch", "-b"), ("ubatch", "-ub")):
+            values = [
+                str(value)
+                for value in (
+                    (row.get("serving_shape") or {}).get(field),
+                    ((role_row or {}).get("serving_shape") or {}).get(field),
+                    (cache or {}).get(field),
+                    row.get(f"{field}_tokens", row.get(field)),
+                )
+                if value is not None
+            ]
+            if len(set(values)) > 1:
+                raise ValueError(
+                    f":{port} serving shape {field} disagrees across declarations: {values}"
+                )
+            if values:
+                argv += [flag, values[0]]
+            elif field == "ubatch" and default_ubatch is not None:
+                argv += [flag, str(default_ubatch)]
         return argv
 
     ports = manifest["port_map"]
@@ -115,6 +268,8 @@ def projected_commands(manifest: dict, registry: dict, topology: dict, paths: Ma
     registry_rows = registry["server_mode"]
     instances = topology.get("numa_config", {})
     commands = {}
+    prior_roles = (priors or {}).get("roles", {})
+    default_ubatch = manifest.get("launch_shape", {}).get("default_ubatch_tokens")
     for role, meta in manifest["role_launch_meta"].items():
         mode = meta["mode"]
         if mode == "embedding":
@@ -146,9 +301,20 @@ def projected_commands(manifest: dict, registry: dict, topology: dict, paths: Ma
             raise ValueError(f"{role} has no tracked port")
         prior_role = "frontdoor" if mode == "eval_batch_frontdoor" else role
         role_row = registry.get("roles", {}).get(prior_role)
+        prior_serving = prior_roles.get(prior_role, {}).get("serving", {})
+        runtime = prior_serving.get("launch", {}).get("runtime") or {}
+        cache = {**(prior_serving.get("serving_shape") or {}), **(runtime.get("cache") or {})}
         for instance in instances.get(role, {}).get("instances") or [{"port": port}]:
             instance_port = int(instance["port"])
-            commands[instance_port] = command(instance_port, row, model, draft, role_row)
+            commands[instance_port] = command(
+                instance_port,
+                row,
+                model,
+                draft,
+                role_row,
+                cache,
+                default_ubatch if mode in {"default", "eval_batch_frontdoor"} else None,
+            )
 
     embedding = manifest.get("embedding", {})
     for port in embedding.get("pool_ports", []):
@@ -194,6 +360,7 @@ def load_baseline(root: Path, v14: bool) -> tuple[dict[int, list[str]], dict[str
         read_yaml(tracked(REGISTRY)),
         read_yaml(tracked(TOPOLOGY)),
         tokens,
+        priors=read_yaml(tracked("orchestration/derived/stack_priors.yaml")),
     )
     if v14:
         namespace = {"__name__": "_tracked_v14"}
@@ -247,7 +414,10 @@ def live_config(base_url: str) -> Mapping | None:
 
 
 def compare_processes(
-    processes: Mapping[int, Sequence[str]], commands: dict[int, list[str]]
+    processes: Mapping[int, Sequence[str]],
+    commands: dict[int, list[str]],
+    *,
+    overrides: Mapping[int, str] | None = None,
 ) -> list:
     expected = {port: launch_options(argv) for port, argv in commands.items()}
     drift = []
@@ -265,7 +435,14 @@ def compare_processes(
             drift.append({"pid": pid, "port": port, "error": "no tracked launch declaration"})
             continue
         thread_flags = ("-tb", "--threads-http")
-        for flag in (*WATCHED, *(flag for flag in thread_flags if flag in expected[port])):
+        shape = check_serving_shape_parity(
+            commands[port], argv, override_reason=(overrides or {}).get(port)
+        )
+        drift.extend({"pid": pid, "port": port, **issue} for issue in shape["issues"])
+        for flag in (
+            *(flag for flag in WATCHED if flag not in SHAPE_FLAGS),
+            *(flag for flag in thread_flags if flag in expected[port]),
+        ):
             wanted, observed = expected[port].get(flag), actual.get(flag)
             if wanted != observed:
                 drift.append(
@@ -302,6 +479,39 @@ def main(
     parser.add_argument(
         "--config-url", default="http://127.0.0.1:8000", help="orchestrator API base URL"
     )
+    parser.add_argument(
+        "--allow-small-ubatch",
+        action="append",
+        nargs=2,
+        default=[],
+        metavar=("PORT", "REASON"),
+        help="declare a reason for accepting a small GPU ubatch",
+    )
+    parser.add_argument(
+        "--benchmark-shape",
+        action="append",
+        nargs=3,
+        default=[],
+        metavar=("PORT", "BATCH", "UBATCH"),
+        type=int,
+        help="compare a role's benchmark receipt batch and ubatch to its tracked launch shape",
+    )
+    parser.add_argument(
+        "--prefill-log",
+        action="append",
+        type=Path,
+        default=[],
+        help="audit the last 10000 lines of a live llama-server log",
+    )
+    parser.add_argument(
+        "--prefill-probe-tps",
+        action="append",
+        nargs=2,
+        type=float,
+        default=[],
+        metavar=("MEASURED", "CATALOG"),
+        help="audit measured post-reload 8K prefill throughput",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--argv-only", action="store_true", help="check only llama-server command lines"
@@ -315,6 +525,8 @@ def main(
         "live_process_count": None,
         "argv_drift": [],
         "feature_drift": [],
+        "benchmark_shape_drift": [],
+        "prefill_checks": [],
         "errors": errors,
     }
     try:
@@ -324,7 +536,31 @@ def main(
             report["live_process_count"] = len(processes)
             if not processes and not args.no_live_ok:
                 errors.append("no live llama-server processes")
-            report["argv_drift"] = compare_processes(processes, commands)
+            overrides = {int(port): reason for port, reason in args.allow_small_ubatch}
+            report["argv_drift"] = compare_processes(processes, commands, overrides=overrides)
+        for port, batch, ubatch in args.benchmark_shape:
+            if port not in commands:
+                errors.append(
+                    f":{port} has no tracked launch declaration for its benchmark receipt"
+                )
+                continue
+            declared = launch_options(commands[port])
+            for flag, wanted, default in (
+                ("-b", batch, DEFAULT_BATCH),
+                ("-ub", ubatch, DEFAULT_UBATCH),
+            ):
+                actual = declared.get(flag, default)
+                if str(wanted) != actual:
+                    report["benchmark_shape_drift"].append(
+                        {"port": port, "flag": flag, "expected": wanted, "actual": actual}
+                    )
+        for path in args.prefill_log:
+            with path.open(encoding="utf-8", errors="replace") as log:
+                result = check_prefill_floor_clamp(deque(log, maxlen=10000))
+            report["prefill_checks"].append({"log": str(path), **result})
+        for measured, catalog in args.prefill_probe_tps:
+            result = check_prefill_probe_tps(measured, catalog)
+            report["prefill_checks"].append({"probe": "8K prefill", **result})
         if not args.argv_only:
             payload = config_provider(args.config_url)
             if payload is not None:
@@ -343,7 +579,8 @@ def main(
         subprocess.SubprocessError,
     ) as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
-    ok = not (errors or report["argv_drift"] or report["feature_drift"])
+    drift = report["argv_drift"] + report["feature_drift"] + report["benchmark_shape_drift"]
+    ok = not (errors or drift) and all(check["ok"] for check in report["prefill_checks"])
     report["ok"] = ok
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -351,7 +588,7 @@ def main(
         print(f"{'PASS' if ok else 'FAIL'} stack drift check (origin/main)")
         for error in errors:
             print(f"  {error}")
-        for row in report["argv_drift"] + report["feature_drift"]:
+        for row in drift + report["prefill_checks"]:
             print(f"  {json.dumps(row, sort_keys=True)}")
     return 0 if ok else 1
 
