@@ -48,47 +48,47 @@ contract:
   - quality_overall
   - memory_cost
   fallback_policy: Consumers may use local fallback values only as explicit degraded mode when this generated contract is missing or invalid.
-compiled_at: '2026-12-29T10:40:46Z'
+compiled_at: '2026-12-31T11:11:37Z'
 status: compiled_with_gaps
 coverage_scope: descriptor_role_bindings
 precedence_spec: docs/reference/stack-truth-precedence.md
 source_artifacts:
   registry:
     path: orchestration/model_registry.yaml
-    sha256: 31adeec1c3b645cd67ebec72eec0d07df285ca1b74c6b9e250204173f4043335
-    repo_commit: ecc70ee5e
+    sha256: 702d5d7f72694f65d17e42449f504cd8cd9e9c59235df3e4f000be5ac3c0bf83
+    repo_commit: 3a3bb3985
   descriptors:
     path: orchestration/model_descriptors.yaml
     sha256: 13fb4007d1c1dd6679bf0f3e3ce73dcf45fb5cbe35e2b6e946eb6b154ace5078
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
   stack_manifest:
     path: scripts/server/stack_manifest.py
     sha256: 00b431c672e773495e8f33605739ddd61b2888d5830358ca7927e3fe23885a1f
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
   stack_numa:
     path: scripts/server/stack_numa.py
     sha256: c0001026d21383aae2dc65af9b5eadffa10a32cbfe738b90a814613d355fa032
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
   launch_manifest:
     path: orchestration/launch_manifest.yaml
-    sha256: 702122daff56cf8e0a41f12fc5a7217e2a0591552b9fac50a21449e5a78a4b03
-    repo_commit: ecc70ee5e
+    sha256: bb18d51ad01a7c7ac9db9435ea7658723368892b87892d13e313cedea553df8f
+    repo_commit: 3a3bb3985
   stack_topology:
     path: orchestration/stack_topology.yaml
     sha256: a59046d3b3bc5d603c9250f323729205622611033dbd76d821092fe879942c59
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
   orchestrator_stack:
     path: scripts/server/orchestrator_stack.py
-    sha256: e13462fb47a173ebdf369b4b531528b7d5e4880b260b67aafaac8b6c44e5e2a7
-    repo_commit: ecc70ee5e
+    sha256: 866dad4cce703a0909523943afbf77a6f24bcbe415f95c54877a1e257bae9ec4
+    repo_commit: 3a3bb3985
   stack_paths:
     path: scripts/server/stack_paths.py
     sha256: e83936fbc2d32347e6de7f416379aeb3c48021adda12016d9475e4c932b73133
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
   stack_runtime:
     path: scripts/server/stack_runtime.py
     sha256: 984d27262e1f1d5a5332d0b4a3e6fb96fb8095fc890ddaa93da07bff52eb1c99
-    repo_commit: ecc70ee5e
+    repo_commit: 3a3bb3985
 roles:
   architect_critic:
     role: architect_critic
@@ -139,8 +139,8 @@ roles:
             slots: 4
             slots_by_port:
               8083: 4
-            ubatch: 512
-            batch: 512
+            ubatch: 2048
+            batch: 2048
             kv_type_k: q8_0
             kv_type_v: q4_0
             kv_hadamard: false
@@ -496,8 +496,8 @@ roles:
             slots: 4
             slots_by_port:
               8083: 4
-            ubatch: 512
-            batch: 512
+            ubatch: 2048
+            batch: 2048
             kv_type_k: q8_0
             kv_type_v: q4_0
             kv_hadamard: false

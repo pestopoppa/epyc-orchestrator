@@ -16,8 +16,8 @@ def test_v14_prefill_and_thread_drift():
         )
         for port in (8070, 8074, 8083)
     }
-    for port in (8070, 8083):
-        assert drift.launch_options(commands[port])[budget] == "150"
+    assert drift.launch_options(commands[8070])[budget] == "150"
+    assert budget not in drift.launch_options(commands[8083])
 
     hybrid = commands[8074]
     assert budget not in drift.launch_options(hybrid)

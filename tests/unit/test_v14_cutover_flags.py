@@ -39,7 +39,10 @@ def test_prefill_budget(port):
     base = ["server"]
     assert m.apply_v14(base, port, enabled=False) == base
     after = m.apply_v14(base, port, enabled=True)
-    if port in (8070, 8083):
+    if port == 8083:
+        assert flag not in after
+        assert m.apply_v14([*base, flag, "50", f"{flag}=75"], port, enabled=True) == after
+    elif port == 8070:
         assert after[-2:] == [flag, "150"]
         assert m.apply_v14([*base, flag, "50", f"{flag}=75"], port, enabled=True) == after
     else:
@@ -378,8 +381,6 @@ def test_8083_swap(monkeypatch):
         "draft-dflash",
         "--spec-draft-n-max",
         "7",
-        "--prefill-budget-target-ms",
-        "150",
     ]
 
 

@@ -7855,8 +7855,8 @@ server_mode:
     ctx_checkpoints: 32
     serving_shape:
       n_ctx: 268288
-      batch: 512
-      ubatch: 512
+      batch: 2048
+      ubatch: 2048
       kv_unified: true
       kv_quant:
         k: q8_0
@@ -7866,7 +7866,7 @@ server_mode:
       vram_runtime_growth_gib: 8.08
       vram_runtime_growth_evidence: kv-cache-program.md KVU-16h measured +8.08 GiB peak above 38.03 GiB load (59.80 GiB total at 393216 ctx); growth bounded to ~1.42 GiB post-656c9a66b.
       vram_non_kv_drafter: dflash2
-      vram_non_kv_ubatch: 512
+      vram_non_kv_ubatch: 2048
       kv_bytes_per_token: 34816
       kv_bytes_per_token_by_dtype:
         f16: 65536
