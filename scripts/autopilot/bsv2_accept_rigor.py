@@ -21,11 +21,31 @@ State lives in ``ctx.state["bsv2_rigor"]`` (JSON-safe lists/dicts).
 
 from __future__ import annotations
 
+import os
 from typing import Any, Iterable, Mapping
 
 STATUSES = ("completed", "solver_limit", "infra_error", "candidate_error")
 BUDGET_UNITS = ("rollouts", "tokens")
 STATE_KEY = "bsv2_rigor"
+ENV_EVIMAP_SHADOW = "AUTOPILOT_EVIMAP_SHADOW"
+
+
+def evimap_shadow_enabled() -> bool:
+    """Default OFF; on only for 1/true/yes/on."""
+    return os.environ.get(ENV_EVIMAP_SHADOW, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def attach_evimap_shadow(record: dict[str, Any], **shadow_inputs: Any) -> dict[str, Any]:
+    """Add record['evimap_shadow'] (advisory only; accept/blockers untouched). No-op when flag off."""
+    if not evimap_shadow_enabled():
+        return record
+    try:
+        from src.autopilot_core.evimap_gate import shadow_summary
+
+        record["evimap_shadow"] = shadow_summary(**shadow_inputs)
+    except Exception as exc:  # shadow must never break BSV-2
+        record["evimap_shadow"] = {"error": f"{type(exc).__name__}: {exc}"}
+    return record
 _MAX_ROUNDS_KEPT = 200
 
 
