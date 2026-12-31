@@ -386,11 +386,9 @@ def apply_v14(
     if port == 8074:
         out = _strip(out, ("--prefill-budget-target-ms", "-tb", "--threads-batch", "--threads-http"))
         out += ["-tb", "48", "--threads-http", "8"]
-    elif port == 8070:
-        out = _strip(out, ("--prefill-budget-target-ms",))
-        out += ["--prefill-budget-target-ms", "150"]
-    elif port == 8083:
-        # Dense 27B decodes at ~4-5 ms/tok: a 150 ms budget pins prefill to the 64-tok floor.
+    elif port in (8070, 8083):
+        # server-context.cpp divides total mixed-iteration time (decode + DFlash2, ~165 ms) by
+        # prompt_tokens, so any ms budget collapses prefill to the 64-tok floor; never pass it.
         out = _strip(out, ("--prefill-budget-target-ms",))
     return out
 
