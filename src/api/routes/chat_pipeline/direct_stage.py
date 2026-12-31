@@ -204,8 +204,9 @@ _MULTI_Q_HINT = (
 )
 _CONCISE_HINT = (
     "Output ONLY the exact requested value or choice letter on the final line, "
-    "copying any identifier verbatim (do not drop prefixes or wrap in a markdown table, "
-    "bolding, or prose)."
+    "without a markdown table, bolding, or prose. Copy the entire source identifier "
+    "verbatim, including prefixes, underscores, and hyphens. For example, copy "
+    "foo_123 or ID-42 exactly as written."
 )
 
 
@@ -320,6 +321,29 @@ def _concise_lookup_hint(prompt: str) -> str:
         if m_head and not _OPEN_ENDED_RE.search(prompt):
             return _CONCISE_HINT
     return ""
+
+
+def _restore_dropped_identifier_prefix(answer: str, prompt: str, context: str = "") -> str:
+    """Restore a unique source identifier when its bare suffix never stands alone."""
+    raw = answer.strip()
+    if len(raw) < 3 or not re.fullmatch(r"[A-Za-z0-9]+", raw):
+        return answer
+
+    source = f"{prompt}\n{context}"
+    if raw not in source:
+        return answer
+
+    suffix = re.escape(raw)
+    if re.search(rf"(?<![A-Za-z0-9_-]){suffix}(?![A-Za-z0-9_-])", source):
+        return answer
+
+    matches = set(
+        re.findall(
+            rf"(?<![A-Za-z0-9_-])([A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*[_-]{suffix})(?![A-Za-z0-9_-])",
+            source,
+        )
+    )
+    return next(iter(matches)) if len(matches) == 1 else answer
 
 
 def _cap_direct_tokens(request: ChatRequest, default_tokens: int) -> int:
@@ -1669,6 +1693,9 @@ def _execute_direct_with_budget(
         should_fmt, fmt_spec = _should_formalize(request.prompt)
         if should_fmt:
             answer = _formalize_output(answer, request.prompt, fmt_spec, primitives)
+
+    if _hint == _CONCISE_HINT and not (is_mcq or is_code_task or is_debug_task):
+        answer = _restore_dropped_identifier_prefix(answer, request.prompt, request.context or "")
 
     # Entropy-inspired output quality check
     quality_target = Role.CODER_ESCALATION

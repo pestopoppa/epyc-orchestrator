@@ -231,6 +231,18 @@ def _ceil_div(chars: int, chars_per_token: float) -> int:
     return int(math.ceil(max(0, chars) / chars_per_token))
 
 
+def _conservative_prompt_tokens(text: str | None, effective_chars: int) -> int:
+    """Conservative token estimate; CJK/non-ASCII text costs ~1.25 tokens/char."""
+    base = _ceil_div(effective_chars, CONSERVATIVE_CHARS_PER_TOKEN)
+    if text is None or text.isascii():
+        return base
+    non_ascii = len(text) - len(text.encode("ascii", "ignore"))
+    ascii_n = len(text) - non_ascii
+    return max(
+        base, int(math.ceil(ascii_n / CONSERVATIVE_CHARS_PER_TOKEN + non_ascii * 1.25))
+    )
+
+
 def _long_context_threshold_tokens() -> int:
     """Specialist-routing threshold in tokens.
 
@@ -249,9 +261,11 @@ def _long_context_threshold_tokens() -> int:
 DEFAULT_ROUTING_DECODE_RESERVE_TOKENS = 4096
 
 
-def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[bool, str]:
+def _needs_long_context(
+    effective_chars: int, max_tokens: int | None, text: str | None = None
+) -> tuple[bool, str]:
     """(route to the long-context role?, human-readable reason for the log)."""
-    prompt_tokens = _ceil_div(effective_chars, CONSERVATIVE_CHARS_PER_TOKEN)
+    prompt_tokens = _conservative_prompt_tokens(text, effective_chars)
     decode = (
         max_tokens
         if isinstance(max_tokens, int) and max_tokens > 0
@@ -301,11 +315,13 @@ def _needs_long_context(effective_chars: int, max_tokens: int | None) -> tuple[b
     )
 
 
-def _long_context_target(effective_chars: int, max_tokens: int | None = None) -> str:
+def _long_context_target(
+    effective_chars: int, max_tokens: int | None = None, text: str | None = None
+) -> str:
     """ingest_long_context, unless its live per-request context cannot hold the
     request and a configured larger-context role can (context_overflow_roles)."""
     default_role = str(Role.INGEST_LONG_CONTEXT)
-    needed = _ceil_div(effective_chars, CONSERVATIVE_CHARS_PER_TOKEN)
+    needed = _conservative_prompt_tokens(text, effective_chars)
     from src.backends.prefix_len_router import (
         check_slot_fit,
         default_safety_margin_tokens,
@@ -642,11 +658,32 @@ _LONG_DOC_CODE_DEF_RE = re.compile(
     r"(?:^|\n)\s*(?:def\s+\w+\s*\(|class\s+\w+\s*[:(]|#include\s*[<\"])"
 )
 _CODE_WRITING_OR_FIXING_RE = re.compile(
-    r"\b(?:implement|write\s+a\s+(?:\w+\s+)?(?:script|function|class|program|algorithm|solution)|"
+    r"\b(?:implement\s+(?:a|an|the|this)?\s*(?:[\w-]+\s+){0,3}(?:function|method|class|module|algorithm|"
+    r"script|program|solution|parser|compiler|data\s+structure|api|endpoint|interface|handler|cli|"
+    r"command|fix|patch|feature|service|test|in\s+(?:python|c\+\+|cpp|rust|go|golang|java|"
+    r"javascript|typescript|bash|shell|sql|c\b))|write\s+a\s+(?:\w+\s+)?(?:script|function|class|program|algorithm|solution)|"
     r"reads?\s+from\s+(?:standard\s+input|stdin)|"
     r"fix\s+(?:only\s+)?the\s+bug|debug\s+the\s+following|provide\s+the\s+corrected\s+code)\b",
     re.IGNORECASE,
 )
+
+
+def _frontdoor_fits_context(prompt: str, context: str, max_tokens: int | None = None) -> bool:
+    """False only when frontdoor has a known live limit the request cannot fit."""
+    try:
+        limit = get_context_limit_resolver().limit_for_role(str(Role.FRONTDOOR))
+    except Exception:
+        return True
+    if limit is None:
+        return True
+    text = f"{prompt or ''}\n{context or ''}"
+    tokens = _conservative_prompt_tokens(text, len(text))
+    decode = (
+        max_tokens
+        if isinstance(max_tokens, int) and max_tokens > 0
+        else DEFAULT_ROUTING_DECODE_RESERVE_TOKENS
+    )
+    return limit.fits(tokens, decode)
 
 
 def _should_keep_long_doc_on_frontdoor(
@@ -670,6 +707,8 @@ def _should_keep_long_doc_on_frontdoor(
         or _is_code_impact_audit_prompt(prompt)
         or _has_diff_or_dense_source_paths(text)
     ):
+        return False
+    if not _frontdoor_fits_context(prompt, context):
         return False
     return True
 
@@ -776,11 +815,29 @@ def _refine_architect_pre_route(
         floor = _full_request_semantic_floor(prompt, context, live_roles)
         if floor and floor[0] == "coder_escalation":
             return floor
+    try:
+        long_threshold = int(os.environ.get("ORCHESTRATOR_LONG_DOC_MIN_CHARS", "12000"))
+    except ValueError:
+        long_threshold = 12000
+    is_long = len(text) >= long_threshold
+    if is_long:
+        directive = prompt if context else f"{prompt[:1500]}\n{prompt[-1500:]}"
+    else:
+        directive = text
     code_request = (
         "```" in text
         or _LONG_DOC_CODE_DEF_RE.search(text)
-        or _CODE_WRITING_OR_FIXING_RE.search(text)
+        or _CODE_WRITING_OR_FIXING_RE.search(directive)
     )
+    if (
+        gpu_first
+        and code_request
+        and is_long
+        and not _has_algorithmic_io_and_limits(text)
+        and not _has_coder_specialist_intent(prompt, context)
+        and _should_keep_long_doc_on_frontdoor(prompt, context, live_roles)
+    ):
+        return "frontdoor", "decision_model_pre_routing:long_doc_frontdoor"
     if gpu_first and code_request:
         return "coder_escalation", "decision_model_pre_routing:architect_to_coder_gpu_first"
     if (
@@ -841,9 +898,13 @@ def select_initial_route(
     long_context_enabled = bool(LONG_CONTEXT_CONFIG.get("enabled", True))
     effective_chars = len(request.prompt or "") + len(request.context or "")
     if long_context_enabled:
-        use_long, detail = _needs_long_context(effective_chars, request.max_tokens)
+        use_long, detail = _needs_long_context(
+            effective_chars, request.max_tokens, f"{request.prompt or ''}{request.context or ''}"
+        )
         if use_long:
-            target = _long_context_target(effective_chars, request.max_tokens)
+            target = _long_context_target(
+                effective_chars, request.max_tokens, f"{request.prompt or ''}{request.context or ''}"
+            )
             log.info("Long-context routing guard → %s: %s", target, detail)
             return [target], "long_context_guard", skill_context, skill_ids
         if effective_chars > 0:
