@@ -69,3 +69,11 @@ __all__ = [
     "REPLEnvironment",
     "create_repl_environment",
 ]
+
+from src.repl_environment.conjugacy_boundary import (
+    BranchPointReplayExecutor as BranchPointReplayExecutor,
+    ConjugacyCheckpointEnvelope as ConjugacyCheckpointEnvelope,
+    HostConsumption as HostConsumption,
+    ImmutableHostControls as ImmutableHostControls,
+    audit_sandbox_boundary as audit_sandbox_boundary,
+)
