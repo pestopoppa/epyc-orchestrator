@@ -120,6 +120,7 @@ from src.routing.reasoning_action import (
     reasoning_level_routing_action_enabled,
     select_reasoning_action,
 )
+from src.routing.stopharm_certifier import StopHarmStreamHook, certify_stopping
 from src.routing.uncertainty_escalation import (
     CalibrationCertificate,
     CalibrationReport,
@@ -139,6 +140,8 @@ from src.routing.uncertainty_escalation import (
 )
 
 __all__ = [
+    "StopHarmStreamHook",
+    "certify_stopping",
     "ALLOWED_METADATA_SIGNALS",
     "DEFAULT_LOCAL_PRICE_CARDS",
     "ArcCapabilityEstimate",

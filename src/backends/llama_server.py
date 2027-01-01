@@ -28,7 +28,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -58,6 +58,9 @@ from src.model_server import InferenceRequest, InferenceResult, ModelBackend
 from src.registry_loader import RoleConfig
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+if TYPE_CHECKING:
+    from src.routing.stopharm_certifier import StopHarmStreamHook
 
 logger = logging.getLogger(__name__)
 
@@ -1460,6 +1463,8 @@ class LlamaServerBackend(ModelBackend):
         role_config: RoleConfig,
         request: InferenceRequest,
         on_chunk: Any | None = None,
+        *,
+        stopharm_hook: StopHarmStreamHook | None = None,
     ) -> InferenceResult:
         """Stream inference and return text result (with optional per-chunk callback).
 
@@ -1472,6 +1477,7 @@ class LlamaServerBackend(ModelBackend):
             request: Inference request parameters.
             on_chunk: Optional callback ``(str) -> None`` called for each
                 text chunk received from the server.
+            stopharm_hook: Optional certified interceptor for tool-free chat reasoning.
 
         Returns:
             InferenceResult with output and metrics (same shape as batch).
@@ -1482,7 +1488,11 @@ class LlamaServerBackend(ModelBackend):
 
         # Tool-enabled calls need the complete raw response for loss detection.
         chat_payload = _chat_payload(request)
-        if chat_payload is not None and (on_chunk is None or chat_payload.get("tools")):
+        if stopharm_hook is not None and not stopharm_hook.active:
+            stopharm_hook = None
+        if chat_payload is not None and (
+            chat_payload.get("tools") or (on_chunk is None and stopharm_hook is None)
+        ):
             # The final streaming response has no raw generated content; defer
             # tool-enabled text until the batch parser-loss check has passed.
             result = self.infer(role_config, request)
@@ -1503,7 +1513,7 @@ class LlamaServerBackend(ModelBackend):
             return self._with_tool_parse_retry(
                 role_config, request,
                 lambda req: self._infer_stream_text_chat_completions(
-                    role_config, req, on_chunk, start_time,
+                    role_config, req, on_chunk, start_time, stopharm_hook=stopharm_hook,
                 ),
             )
 
@@ -1974,6 +1984,8 @@ class LlamaServerBackend(ModelBackend):
         request: InferenceRequest,
         on_chunk,
         start_time: float,
+        *,
+        stopharm_hook: StopHarmStreamHook | None = None,
     ) -> InferenceResult:
         """Streaming variant of /v1/chat/completions for use with the inference tap.
 
@@ -2099,6 +2111,22 @@ class LlamaServerBackend(ModelBackend):
                                     _rc = delta.get("reasoning_content")
                                     if isinstance(_rc, str) and _rc:
                                         reasoning_chunks.append(_rc)
+                                    if stopharm_hook is not None and stopharm_hook.intercept_event(evt):
+                                        # Return the prefix for the caller's calibrated answer protocol.
+                                        # Exiting the response context closes the unfinished stream.
+                                        return InferenceResult(
+                                            role=role_config.name,
+                                            output="",
+                                            tokens_generated=_server_count(
+                                                stream_timings.get("predicted_n")
+                                            ) or 0,
+                                            generation_speed=0.0,
+                                            elapsed_time=time.time() - start_time,
+                                            success=False,
+                                            partial=True,
+                                            completion_reason=stopharm_hook.stop_reason,
+                                            reasoning_content="".join(reasoning_chunks),
+                                        )
                                     content = delta.get("content")
                                     if content:
                                         chunks.append(content)

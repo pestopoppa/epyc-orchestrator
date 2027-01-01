@@ -18,7 +18,7 @@ import numpy as np
 FEATURES = [
     "step_index", "progress_ratio", "novel_argument_spans",
     "ungrounded_observation_tokens", "duplicate_tool_invocations",
-    "ignored_error_flags", "premature_submissions", "n_steps",
+    "ignored_error_flags", "premature_submissions", "prefix_steps",
 ]
 STEP_EVENTS = {
     "routing_decision", "routing_fallback", "escalation_triggered",
@@ -91,7 +91,6 @@ def fixture_trajectories(n: int = 120, seed: int = 0) -> list[dict[str, Any]]:
 
 def extract_step_features(events: list[dict[str, Any]]) -> np.ndarray:
     """(n_steps, len(FEATURES)) provenance indicators per step."""
-    n = len(events)
     seen: set[str] = set()
     sigs: set[str] = set()
     rows = []
@@ -107,14 +106,15 @@ def extract_step_features(events: list[dict[str, Any]]) -> np.ndarray:
         dup = int(sig in sigs)
         err = bool(_ERR.search(txt))
         ignored = int(prev_err and ev.get("event_type") not in ("escalation_triggered", "routing_fallback"))
-        prem = int(ev.get("event_type") == "exploration_completed"
-                   and d.get("tokens_spent", 1) == 0 and i < n - 1) \
-            + int(ev.get("event_type") == "exploration_completed" and d.get("tokens_spent", 1) == 0)
-        rows.append([i, i / max(1, n - 1), novel, ungrounded, dup, ignored, prem, n])
+        prem = int(
+            ev.get("event_type") == "exploration_completed" and d.get("tokens_spent", 1) == 0
+        )
+        # Normalize by the observed prefix. The final trajectory length is unknown here.
+        rows.append([i, i / max(1, i), novel, ungrounded, dup, ignored, prem, i + 1])
         seen |= toks
         sigs.add(sig)
         prev_err = err
-    return np.asarray(rows, dtype=np.float64)
+    return np.asarray(rows, dtype=np.float64).reshape(-1, len(FEATURES))
 
 
 def build_dataset(trajs: list[dict[str, Any]]):
