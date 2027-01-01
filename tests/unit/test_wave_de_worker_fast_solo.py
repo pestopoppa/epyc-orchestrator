@@ -338,7 +338,8 @@ def test_dashboard_solo_refs_all_production_models(monkeypatch, tmp_path, unavai
                     for baseline in dashboard_autopilot._solo_tier_refs(tier, anchor_rows[tier])
                     if baseline["id"] == model
                 )
-                assert ref == fallback
+                layout = ("shortLabel", "xLabel", "xRow", "xRowCount")
+                assert {k: v for k, v in ref.items() if k not in layout} == fallback
                 assert f"{prefix}artifact_path" not in result
                 assert f"{prefix}code_sha" not in result
                 continue

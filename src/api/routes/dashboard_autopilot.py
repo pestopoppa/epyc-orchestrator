@@ -593,6 +593,57 @@ def _stratified_solo_ref(
     }
 
 
+_XAXIS_SHORT_NAMES = {"ds41f": "DS41F", "qwen4": "Qwen4", "lfm25": "LFM2.5"}
+_XAXIS_CHAR_PX = 6.4
+_XAXIS_MARGIN_PX = 10.0
+
+
+def solo_xaxis_short_label(ref: dict[str, Any]) -> str:
+    """Concise bottom-axis name; the full ``label`` stays on the quality line/tooltip."""
+    model_id = str(ref.get("id", ""))
+    if model_id == "q38fn":
+        return "27B*" if ref.get("stratified_subset") else "27B"
+    if model_id in _XAXIS_SHORT_NAMES:
+        return _XAXIS_SHORT_NAMES[model_id]
+    label = str(ref.get("label") or model_id)
+    label = label.split(" (")[0].split(" + ")[0]
+    return label.rsplit("_", 1)[-1][:14] or model_id
+
+
+def assign_solo_xaxis_rows(
+    refs: list[dict[str, Any]],
+    plot_width: float = 640.0,
+    margin: float = _XAXIS_MARGIN_PX,
+) -> int:
+    """Greedy lane placement: sets ``shortLabel``/``xLabel``/``xRow`` on each ref.
+
+    Labels are centred at their linear-axis x position; a label goes in the first
+    row whose last box is at least ``margin`` px away. Returns the row count so
+    the caller can extend the bottom SVG margin.
+    """
+    top = max((r["qph"] for r in refs if r.get("qph")), default=0) or 1.0
+    placed = []
+    for ref in sorted(refs, key=lambda r: r.get("qph") or 0):
+        short = solo_xaxis_short_label(ref)
+        text = f"{short} {ref.get('qph')} q/h"
+        half = len(text) * _XAXIS_CHAR_PX / 2
+        cx = (ref.get("qph") or 0) / top * plot_width
+        placed.append((ref, short, text, cx - half, cx + half))
+    row_ends: list[float] = []
+    for ref, short, text, left, right in placed:
+        row = next((i for i, end in enumerate(row_ends) if left >= end + margin), None)
+        if row is None:
+            row_ends.append(right)
+            row = len(row_ends) - 1
+        else:
+            row_ends[row] = right
+        ref["shortLabel"], ref["xLabel"], ref["xRow"] = short, text, row
+    count = max(len(row_ends), 1)
+    for ref in refs:
+        ref["xRowCount"] = count
+    return count
+
+
 def _solo_tier_refs(
     tier: str,
     row: dict[str, Any],
@@ -849,6 +900,8 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
                 "allow_delegation=False, 4x eval concurrency)",
                 default_model_token="DS41F-1214-AD-MXFP4",
             )
+            for tier_refs in result["by_tier"].values():
+                assign_solo_xaxis_rows(tier_refs)
             return result
     return None
 
