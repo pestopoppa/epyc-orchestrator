@@ -32,6 +32,8 @@ class ParamSpec:
 # ── Parameter surfaces ───────────────────────────────────────────
 
 SURFACES: dict[str, list[ParamSpec]] = {
+    # Default 0 ("off"); 0=off, 1=shadow, 2=0.01, 3=0.02, 4=0.05 (certified manifest thresholds; default-off)
+    "stopharm.alpha": [ParamSpec("stopharm.alpha", 0, 4, "int")],
     "repl.coder_turn_token_cap": [ParamSpec("repl.coder_turn_token_cap", 1024, 4096, "int")],  # Default 2560
     "thinking.frontdoor_hard_budget": [ParamSpec("thinking.frontdoor_hard_budget", 256, 1536, "int")],  # Default 768
     "delegation.ds41f_concise_effort": [ParamSpec("delegation.ds41f_concise_effort", 10, 35, "int")],  # Default 20

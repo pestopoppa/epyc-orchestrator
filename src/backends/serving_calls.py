@@ -547,6 +547,12 @@ def note_server_slot(id_slot: Any) -> None:
         note(server_slot=id_slot)
 
 
+def note_stopharm(telemetry: Any) -> None:
+    """Record v15.0 StopHarm stream telemetry; no-op unless a checkpoint was seen."""
+    if isinstance(telemetry, dict) and (telemetry.get("checkpoints") or 0) > 0:
+        note(stopharm=dict(telemetry))
+
+
 # ---------------------------------------------------------------------------
 # Prefix fingerprints (UFH14-B4)
 # ---------------------------------------------------------------------------

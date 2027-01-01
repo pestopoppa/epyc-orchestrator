@@ -141,6 +141,8 @@ class InferenceRequest:
     stream_output_tokens_source: str | None = field(default=None, repr=False)
     # UFH14-B1f: request-local caller budget; real field survives cache-router replace.
     thinking_budget: int | None = field(default=None, repr=False)
+    # v15.0 StopHarm per-request alpha override (None = env / default "off").
+    stopharm_alpha: str | None = None
 
     def __post_init__(self):
         """Sync max_tokens ↔ n_tokens bidirectionally.
@@ -213,6 +215,8 @@ class InferenceResult:
     # chunk/text estimates on some stream paths; this field never does.
     output_tokens_reported: int | None = None
     output_tokens_source: str | None = None
+    # v15.0 StopHarm SSE telemetry (None when the server sent none).
+    stopharm_telemetry: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""

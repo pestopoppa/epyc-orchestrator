@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from src.routing.stopharm_control import (
+    STOPHARM_ALPHA_ENV,
+    STOPHARM_ALPHA_LEVELS,
+    STOPHARM_MANIFEST_ENV,
+    StopHarmStreamTracker,
+    apply_stopharm_to_payload,
+    extract_stopharm_sse_fields,
+    parse_stopharm_alpha,
+    resolve_stopharm_override,
+)
 from src.routing.aragog_ablation import (
     CallOption,
     WorkflowTrace,
@@ -140,6 +150,14 @@ from src.routing.uncertainty_escalation import (
 )
 
 __all__ = [
+    "STOPHARM_ALPHA_ENV",
+    "STOPHARM_ALPHA_LEVELS",
+    "STOPHARM_MANIFEST_ENV",
+    "StopHarmStreamTracker",
+    "apply_stopharm_to_payload",
+    "extract_stopharm_sse_fields",
+    "parse_stopharm_alpha",
+    "resolve_stopharm_override",
     "StopHarmStreamHook",
     "certify_stopping",
     "ALLOWED_METADATA_SIGNALS",

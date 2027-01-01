@@ -119,6 +119,9 @@ def build_chat_payload(
             payload["tool_choice"] = chat_payload["tool_choice"]
 
     apply_sampling(payload, role_config, request)
+    from src.routing.stopharm_control import apply_stopharm_to_payload
+
+    apply_stopharm_to_payload(payload, request)
 
     if not stream:
         # Translate request.n_probs (or rtg_ask_telemetry) to OpenAI logprobs/top_logprobs.

@@ -261,6 +261,9 @@ ENV_PARAMS.setdefault("delegation", {})["min_synthesis_remaining_s"] = "ORCHESTR
 ENV_PARAMS.setdefault("chat", {})["long_doc_min_chars"] = "ORCHESTRATOR_LONG_DOC_MIN_CHARS"
 ENV_PARAMS.setdefault("delegation", {})["architect_synthesis_min_tokens"] = "ORCHESTRATOR_DELEGATION_SYNTH_MIN_TOKENS"
 
+# v15.0 StopHarm alpha: 0..4 ordinal or off|shadow|0.01|0.02|0.05 (parsed fail-closed by the runtime).
+ENV_PARAMS["stopharm"] = {"alpha": "ORCHESTRATOR_STOPHARM_ALPHA"}
+
 _REVIEW_PLANE_SECTION = "delegation"
 _AXA3_POLICY_SECTION = "placement_policy"
 _AP3_ROLE_RESTART_SECTION = "role_restart"

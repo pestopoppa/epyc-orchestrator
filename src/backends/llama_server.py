@@ -139,6 +139,30 @@ def _is_empty_long_generation(output: str, elapsed_s: float) -> bool:
     return threshold > 0 and not (output or "").strip() and elapsed_s >= threshold
 
 
+def _stopharm_finish(tracker: Any, role: str, endpoint: str) -> dict[str, Any] | None:
+    """Finalize v15.0 StopHarm stream telemetry (note + one log line); None when absent."""
+    telemetry = tracker.to_dict() if tracker is not None else None
+    if telemetry is None:
+        return None
+    serving_calls.note_stopharm(telemetry)
+    logger.info(
+        "stopharm telemetry role=%s endpoint=%s checkpoints=%d triggered=%s min_prob=%.4g last_prob=%.4g",
+        role, endpoint, telemetry["checkpoints"], telemetry["triggered"],
+        telemetry["min_prob"], telemetry["last_prob"],
+    )
+    return telemetry
+
+
+def _stopharm_from_body(body: Any, role: str, endpoint: str) -> dict[str, Any] | None:
+    if not isinstance(body, dict) or "stop_harm_prob" not in body:
+        return None
+    from src.routing.stopharm_control import StopHarmStreamTracker
+
+    tracker = StopHarmStreamTracker()
+    tracker.observe_event(body)
+    return _stopharm_finish(tracker, role, endpoint)
+
+
 def _server_count(value: Any) -> int | None:
     """A nonnegative integer count actually supplied by llama-server."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -915,6 +939,7 @@ class LlamaServerBackend(ModelBackend):
                     "llama_server:/completion.tokens_predicted"
                     if output_tokens_reported is not None else None
                 ),
+                stopharm_telemetry=_stopharm_from_body(result_data, role_config.name, "/completion"),
             )
 
         except httpx.TimeoutException:
@@ -1423,6 +1448,9 @@ class LlamaServerBackend(ModelBackend):
                     "llama_server:/v1/chat/completions.usage.completion_tokens"
                     if output_tokens_reported is not None else None
                 ),
+                stopharm_telemetry=_stopharm_from_body(
+                    data, role_config.name, "/v1/chat/completions"
+                ),
             )
         except NativeToolParseLoss:
             raise
@@ -1573,6 +1601,7 @@ class LlamaServerBackend(ModelBackend):
                 first_token_ms = 0.0
                 stream_chunks = 0
                 completion_reason = ""
+                stopharm_tracker = None
 
                 for line in response.iter_lines():
                     if not line:
@@ -1603,6 +1632,12 @@ class LlamaServerBackend(ModelBackend):
 
                     if native_attempt is not None:
                         native_attempt.observe(data)
+                    if "stop_harm_prob" in data:
+                        if stopharm_tracker is None:
+                            from src.routing.stopharm_control import StopHarmStreamTracker
+
+                            stopharm_tracker = StopHarmStreamTracker()
+                        stopharm_tracker.observe_event(data)
                     content = data.get("content", "")
                     if content:
                         if (
@@ -1749,6 +1784,9 @@ class LlamaServerBackend(ModelBackend):
                 output_tokens_source=(
                     "llama_server:/completion.stream.tokens_predicted"
                     if output_tokens_reported is not None else None
+                ),
+                stopharm_telemetry=_stopharm_finish(
+                    stopharm_tracker, role_config.name, "/completion"
                 ),
             )
 
@@ -1967,6 +2005,9 @@ class LlamaServerBackend(ModelBackend):
         from src.ufh_controls import apply_lora_to_payload
 
         apply_lora_to_payload(payload, self.config.base_url)
+        from src.routing.stopharm_control import apply_stopharm_to_payload
+
+        apply_stopharm_to_payload(payload, request)
 
         return payload
 
@@ -2026,6 +2067,7 @@ class LlamaServerBackend(ModelBackend):
         terminal_event_seen = False
         interrupted = False
         stream_usage: dict[str, Any] = {}
+        stopharm_tracker = None
         # llama-server attaches its `timings` object to the LAST chunk of a chat
         # stream (server-task.cpp to_json_oaicompat_chat_stream: `if (timings.prompt_n
         # >= 0) deltas.back().push_back({"timings", ...})`).
@@ -2101,6 +2143,12 @@ class LlamaServerBackend(ModelBackend):
                                 _evt_usage = evt.get("usage")
                                 if isinstance(_evt_usage, dict) and _evt_usage:
                                     stream_usage = _evt_usage
+                                if "stop_harm_prob" in evt:
+                                    if stopharm_tracker is None:
+                                        from src.routing.stopharm_control import StopHarmStreamTracker
+
+                                        stopharm_tracker = StopHarmStreamTracker()
+                                    stopharm_tracker.observe_event(evt)
                                 choices = evt.get("choices") or []
                                 _chunk_text = ""
                                 if choices:
@@ -2359,6 +2407,9 @@ class LlamaServerBackend(ModelBackend):
                 output_tokens_source=(
                     output_source
                     if output_tokens_reported is not None else None
+                ),
+                stopharm_telemetry=_stopharm_finish(
+                    stopharm_tracker, role_config.name, "/v1/chat/completions"
                 ),
             )
         except httpx.HTTPStatusError as e:
