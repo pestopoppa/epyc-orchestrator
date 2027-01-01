@@ -339,15 +339,85 @@ def compare_three_way(
     }
 
 
+def compare_streaming_eof_ruit(*, clock: Callable[[], float] = time.perf_counter) -> dict:
+    """Offline synthetic streaming/EouCache/RU-IT receipt. Opens no sockets."""
+    from src.voice import (
+        TinyASREouCache,
+        TinyASRStreamAdmission,
+        TinyASRBackpressureError,
+        TinyASRStreamingClient,
+        ruit_int4_qat_arm,
+        ws_decode_frame,
+    )
+
+    audio = bytes(range(256)) * 64
+    prefix_cost = 0.002
+
+    def encode(data: bytes) -> object:
+        time.sleep(prefix_cost)
+        return hashlib.sha256(data).hexdigest()
+
+    def decode(frames: object) -> str:
+        return f"transcript:{frames}"
+
+    cold = TinyASREouCache(encode, decode).finalize(audio, clock=clock)
+    warm_cache = TinyASREouCache(encode, decode)
+    warm_cache.probe(audio, accepted=False)
+    warm = warm_cache.finalize(audio, clock=clock)
+    frames: list[bytes] = []
+    client = TinyASRStreamingClient(frames.append, use_websocket=True)
+    client.start(("TinyASR",), language="ru-it")
+    client.audio(audio[:32])
+    client.end()
+    decoded = [ws_decode_frame(f)[2] for f in frames]
+    gate, outcomes = TinyASRStreamAdmission(), []
+    for i in range(4):
+        try:
+            outcomes.append(gate.admit(f"s{i}"))
+        except TinyASRBackpressureError as exc:
+            outcomes.append(exc.status)
+    arm = ruit_int4_qat_arm()
+    return {
+        "schema": "speech_tinyasr_streaming_eof_ruit_receipt.v1",
+        "offline": True,
+        "live_calls": 0,
+        "eou_cache": {
+            "cold": cold,
+            "warm": warm,
+            "transcript_parity": cold["transcript"] == warm["transcript"],
+            "latency_delta_ms": cold["latency_ms"] - warm["latency_ms"],
+        },
+        "streaming": {"frames": len(frames), "ndjson_bytes": sum(map(len, decoded)), "admission": outcomes},
+        "ruit_arm": asdict(arm),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline-receipt", type=Path, required=True)
+    parser.add_argument("--streaming-eof-ruit", action="store_true")
+    parser.add_argument("--baseline-receipt", type=Path)
     parser.add_argument("--pin-config", type=Path)
     parser.add_argument("--three-way", action="store_true")
     parser.add_argument("--baseline-only", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--max-wer-delta", type=float)
     args = parser.parse_args()
+    if args.streaming_eof_ruit:
+        import socket
+
+        def _blocked(*_a, **_k):
+            raise RuntimeError("sockets blocked in offline mode")
+
+        socket.socket.connect = _blocked
+        text = json.dumps(compare_streaming_eof_ruit(), indent=2, allow_nan=False) + "\n"
+        if args.output is None:
+            sys.stdout.write(text)
+        else:
+            with args.output.open("x", encoding="utf-8") as file:
+                file.write(text)
+        return
+    if args.baseline_receipt is None:
+        parser.error("--baseline-receipt is required")
     if args.baseline_only:
         if not args.three_way or args.pin_config is not None:
             parser.error("--baseline-only requires --three-way without --pin-config")
