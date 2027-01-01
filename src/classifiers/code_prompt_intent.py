@@ -49,10 +49,18 @@ _COMPACTION_RE = re.compile(
     r"\b(?:outputs?|logs?|stdout|stderr|traces?|transcripts?|(?:tool|command)\s+results?)\b",
     re.IGNORECASE,
 )
-_OUTPUT_LIMIT_RE = re.compile(
+_OUTPUT_CEILING_PREFIX = (
     r"(?:<=|≤|<|\b(?:under|below|within|at\s+most|no\s+more\s+than|"
     r"less\s+than|max(?:imum)?(?:\s+of)?|limit(?:ed)?\s+to)\s*)"
-    r"\s*(?P<limit>[1-9]\d{0,8})\s*(?P<unit>tokens?|words?)\b",
+)
+_OUTPUT_LIMIT_RE = re.compile(
+    _OUTPUT_CEILING_PREFIX + r"\s*(?P<limit>[1-9]\d{0,8})\s*(?P<unit>tokens?|words?)\b",
+    re.IGNORECASE,
+)
+_OUTPUT_CEILING_RE = re.compile(
+    _OUTPUT_CEILING_PREFIX + r"\s*\d+\s*(?:tokens?|words?|characters?|chars?)\b"
+    r"|\b\d+\s*(?:-\s*)?(?:tokens?|words?|characters?|chars?)\s+"
+    r"(?:limit|ceiling|cap|maximum|max|or\s+(?:less|fewer))\b",
     re.IGNORECASE,
 )
 _CODE_CHANGE_REQUEST_RE = re.compile(
@@ -256,6 +264,11 @@ def _strict_compaction_limit(prompt: str) -> tuple[int, str] | None:
 
 def _is_strict_budget_compaction_prompt(prompt: str) -> bool:
     return _strict_compaction_limit(prompt) is not None
+
+
+def has_explicit_output_ceiling(prompt: str) -> bool:
+    """Recognize stated output ceilings outside quoted source blocks."""
+    return bool(_OUTPUT_CEILING_RE.search(_directive_without_context(prompt)))
 
 
 def _is_code_impact_audit_prompt(prompt: str, context: str = "") -> bool:

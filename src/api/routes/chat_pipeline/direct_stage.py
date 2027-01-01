@@ -41,6 +41,7 @@ from src.classifiers.code_prompt_intent import (
     _is_inline_patch_prompt,
     _is_read_only_analysis_prompt,
     _strict_compaction_limit,
+    has_explicit_output_ceiling,
 )
 from src.classifiers.compaction_entities import (
     build_compaction_repair_prompt,
@@ -258,6 +259,11 @@ def _needs_abstention_escalation(answer: str, prompt: str) -> bool:
 _NO_TOOLS_REMINDER = (
     "\n\nTools are unavailable in this mode. Answer directly in plain text "
     "without <tool_call> or <function=...> markup."
+)
+_OUTPUT_CEILING_HINT = (
+    "Keep the final answer within the stated limit using the requested format. "
+    "Use dense, prose-free formatting where possible, keep required paths, IDs and code verbatim, "
+    "and omit introductions, filler and repeated labels."
 )
 
 
@@ -515,11 +521,11 @@ def _execute_direct_with_budget(
         default_tokens = max(1, env_int("ORCHESTRATOR_DIRECT_PATCH_MAX_TOKENS", 6144))
     elif is_mcq:
         default_tokens = mcq_tokens
-    elif is_code_task:
-        default_tokens = _CODE_MAX_TOKENS
-    elif is_debug_task:
+    elif not compaction_limit and (is_code_task or is_debug_task):
         default_tokens = _CODE_MAX_TOKENS
     else:
+        # A visible answer limit belongs in the prompt. The generation limit also
+        # needs to cover reasoning and any template markers before the answer.
         try:
             from src.config import get_config
 
@@ -528,9 +534,6 @@ def _execute_direct_with_budget(
             default_tokens = 4096
     if is_debug_task and generic_followups and not is_mcq:
         default_tokens = max(default_tokens, _CODE_MAX_TOKENS)
-    if compaction_limit:
-        # Never let the server hard-clip a short summary mid-word.
-        default_tokens = max(512, compaction_limit[0] * 2)
     if is_ds41f:
         # DS41F spends this same completion budget on reasoning and the answer.
         default_tokens = (
@@ -575,6 +578,8 @@ def _execute_direct_with_budget(
         _hint = _concise_lookup_hint(request.prompt)
     if _hint:
         direct_prompt = f"{direct_prompt}\n\n{_hint}"
+    if has_explicit_output_ceiling(request.prompt):
+        direct_prompt = f"{direct_prompt}\n\n{_OUTPUT_CEILING_HINT}"
 
     # F2: registry-selected agent file ahead of the task (flag default off -> no-op)
     from src.prompt_builders.agent_file import agent_file_block
@@ -665,8 +670,6 @@ def _execute_direct_with_budget(
                 reasoning_effort="low",
                 reasoning_budget_tokens=budget,
             )
-        elif compaction_limit:
-            controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
         elif ds41f_thinking_off(str(initial_role), bounded=primary_call_is_bounded(n_tokens)):
             controls = thinking_controls_scope(enable_thinking=False, reasoning_budget_tokens=0)
         elif not is_ds41f:
