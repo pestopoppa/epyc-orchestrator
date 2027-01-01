@@ -292,7 +292,8 @@ def test_dashboard_solo_refs_all_production_models(monkeypatch, tmp_path, unavai
     }
     bases = {
         "q38fn": (
-            "measured solo coder_escalation (:8083, Qwen3.8-27B-Q8_0 + DFlash2-Q8_0, "
+            "measured solo coder_escalation (:8083, "
+            "orcarouter_Qwen3.8-27B-Uncensored-Q8_0 + DFlash2-Q8_0, "
             "allow_delegation=False, 4x eval concurrency)"
         ),
         "ds41f": (

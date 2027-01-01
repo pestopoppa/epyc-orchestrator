@@ -433,11 +433,20 @@ def _t4_baseline_paths() -> list[Path]:
     return _baseline_paths(_T4_BASELINE_ENV, "t4*_baseline_*.json")
 
 
+_BASELINE_DATE_RE = re.compile(r"(?:^|[_-])(20\d{6})(?:$|[_.-])")
+_Q38FN_DEFAULT_LABEL = "orcarouter_Qwen3.8-27B-Uncensored-Q8_0 + DFlash2-Q8_0"
+
+
+def _baseline_date_key(path: Path) -> int:
+    match = _BASELINE_DATE_RE.search(path.stem)
+    return int(match.group(1)) if match else 0
+
+
 def _baseline_paths(env: str, pattern: str) -> list[Path]:
     raw = (os.environ.get(env) or "").strip()
     if raw:
         return [] if raw.lower() in {"off", "none"} else [Path(raw)]
-    found: list[tuple[int, Path]] = []
+    found: list[tuple[int, int, Path]] = []
     for directory in _T4_BASELINE_DIRS:
         try:
             candidates = list(Path(directory).glob(pattern))
@@ -445,10 +454,10 @@ def _baseline_paths(env: str, pattern: str) -> list[Path]:
             continue
         for path in candidates:
             try:
-                found.append((path.stat().st_mtime_ns, path))
+                found.append((_baseline_date_key(path), path.stat().st_mtime_ns, path))
             except OSError:
                 continue
-    return [path for _, path in sorted(found, reverse=True)]
+    return [path for _, _, path in sorted(found, reverse=True)]
 
 
 def _t4_baseline_label(dataset_path: str | None, artifact_path: Path) -> str:
@@ -537,16 +546,46 @@ def _logit_shift_quality(q_anchor: float, delta_logit: float) -> float:
     return round(3.0 * p_new, 3)
 
 
+def _receipt_model_label(meta: dict[str, Any]) -> str | None:
+    """Resolve an active display label from receipt metadata when supplied."""
+    explicit = meta.get("model_label")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    raw_model = meta.get("model")
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return None
+    label = raw_model.strip()
+    if "/" in label or label.endswith(".gguf"):
+        label = Path(label).stem
+    draft = meta.get("draft_model")
+    if isinstance(draft, str) and draft.strip():
+        draft_name = draft.strip()
+        if "/" in draft_name or draft_name.endswith(".gguf"):
+            draft_name = Path(draft_name).stem
+        if draft_name and draft_name not in label:
+            label = f"{label} + {draft_name}"
+    return label
+
+
 def _stratified_solo_ref(
-    row: dict[str, Any], label: str, basis: str, sampling_mode: str | None
+    row: dict[str, Any],
+    label: str,
+    basis: str,
+    sampling_mode: str | None,
+    fraction_label: str | None = None,
 ) -> dict[str, Any]:
     sampling = row.get("sampling")
     if not isinstance(sampling, dict):
         sampling = {}
     if sampling.get("mode") != "stratified_subset" and sampling_mode != "stratified_subset":
         return {}
+    frac = (
+        fraction_label.strip()
+        if isinstance(fraction_label, str) and fraction_label.strip()
+        else "1/3"
+    )
     return {
-        "label": f"{label} (1/3 strat. measured)",
+        "label": f"{label} ({frac} strat. measured)",
         "basis": f"{basis}, stratified subset extrapolated to full tier",
         "stratified_subset": True,
         "ci95": row.get("ci95"),
@@ -555,7 +594,11 @@ def _stratified_solo_ref(
 
 
 def _solo_tier_refs(
-    tier: str, row: dict[str, Any], sampling_mode: str | None = None
+    tier: str,
+    row: dict[str, Any],
+    sampling_mode: str | None = None,
+    fraction_label: str | None = None,
+    anchor_label: str | None = None,
 ) -> list[dict[str, Any]]:
     quality, rate = row.get("quality"), row.get("task_rate_qph")
     if (
@@ -580,7 +623,7 @@ def _solo_tier_refs(
         ),
         (
             "q38fn",
-            "Qwen3.8-27B-Q8_0 + DFlash2-Q8_0",
+            _Q38FN_DEFAULT_LABEL,
             "specialist (:8083)",
             "#2dd4bf",
             (0.20, 0.20, 0.65, -0.13),
@@ -615,12 +658,13 @@ def _solo_tier_refs(
                 ),
             }
         )
+    qwen4_label = anchor_label or "Qwen4-35B"
     basis = "measured solo frontdoor (allow_delegation=False, 4x eval concurrency)"
     refs.insert(
         2,
         {
             "id": "qwen4",
-            "label": "Qwen4-35B",
+            "label": qwen4_label,
             "role": "worker (:8070)",
             "color": "#facc15",
             "qDy": 10,
@@ -632,7 +676,7 @@ def _solo_tier_refs(
             "leak_count": row.get("leak_count"),
             "pass_rate": row.get("pass_rate"),
             "basis": basis,
-            **_stratified_solo_ref(row, "Qwen4-35B", basis, sampling_mode),
+            **_stratified_solo_ref(row, qwen4_label, basis, sampling_mode, fraction_label),
         },
     )
     return refs
@@ -648,7 +692,7 @@ def _qwen4_receipt_paths() -> list[Path]:
 
 def _q38fn_receipt_paths() -> list[Path]:
     return _baseline_paths(
-        "ORCHESTRATOR_QWEN38_27B_SOLO_REFS_PATH", "qwen38_27b_solo_t1_t4_baseline_*.json"
+        "ORCHESTRATOR_QWEN38_27B_SOLO_REFS_PATH", "*qwen38_27b*solo_t1_t4_baseline_*.json"
     )
 
 
@@ -666,7 +710,12 @@ def _overlay_lfm25_solo_refs(result: dict[str, Any]) -> None:
 
 
 def _overlay_solo_refs(
-    result: dict[str, Any], paths: list[Path], model_id: str, basis: str
+    result: dict[str, Any],
+    paths: list[Path],
+    model_id: str,
+    basis: str,
+    *,
+    default_model_token: str | None = None,
 ) -> None:
     for path in paths:
         try:
@@ -679,6 +728,12 @@ def _overlay_solo_refs(
         if not isinstance(meta, dict) or not isinstance(tiers, dict):
             continue
 
+        receipt_label = _receipt_model_label(meta)
+        effective_basis = (
+            basis.replace(default_model_token, receipt_label)
+            if receipt_label and default_model_token and default_model_token in basis
+            else basis
+        )
         updates = []
         for tier, refs in result["by_tier"].items():
             row = tiers.get(tier)
@@ -693,6 +748,11 @@ def _overlay_solo_refs(
             ):
                 continue
             ref = next(ref for ref in refs if ref["id"] == model_id)
+            base_label = (
+                receipt_label
+                if receipt_label
+                else ("DS41F-1214" if model_id == "ds41f" else ref["label"])
+            )
             update = {
                 "measured": True,
                 "expandX": model_id != "lfm25",
@@ -701,12 +761,18 @@ def _overlay_solo_refs(
                 "n_questions": row.get("n_questions"),
                 "leak_count": row.get("leak_count"),
                 "pass_rate": row.get("pass_rate"),
-                "basis": basis,
+                "basis": effective_basis,
+                **(
+                    {"label": base_label}
+                    if receipt_label
+                    else {}
+                ),
                 **_stratified_solo_ref(
                     row,
-                    "DS41F-1214" if model_id == "ds41f" else ref["label"],
-                    basis,
+                    base_label,
+                    effective_basis,
                     meta.get("sampling_mode"),
+                    meta.get("subset_fraction_label"),
                 ),
             }
             updates.append((ref, update))
@@ -738,11 +804,18 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
         meta, tiers = doc.get("meta"), doc.get("tiers")
         if not isinstance(meta, dict) or not isinstance(tiers, dict):
             continue
+        anchor_label = _receipt_model_label(meta)
         by_tier = {}
         for tier in ("1", "2", "3", "4"):
             row = tiers.get(tier)
             if isinstance(row, dict) and (
-                refs := _solo_tier_refs(tier, row, meta.get("sampling_mode"))
+                refs := _solo_tier_refs(
+                    tier,
+                    row,
+                    meta.get("sampling_mode"),
+                    meta.get("subset_fraction_label"),
+                    anchor_label,
+                )
             ):
                 by_tier[tier] = refs
         if by_tier:
@@ -764,8 +837,9 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
                 result,
                 _q38fn_receipt_paths(),
                 "q38fn",
-                "measured solo coder_escalation (:8083, Qwen3.8-27B-Q8_0 + DFlash2-Q8_0, "
+                f"measured solo coder_escalation (:8083, {_Q38FN_DEFAULT_LABEL}, "
                 "allow_delegation=False, 4x eval concurrency)",
+                default_model_token=_Q38FN_DEFAULT_LABEL,
             )
             _overlay_solo_refs(
                 result,
@@ -773,6 +847,7 @@ def _load_solo_model_refs() -> dict[str, Any] | None:
                 "ds41f",
                 "measured solo architect_general (:8074, DS41F-1214-AD-MXFP4, "
                 "allow_delegation=False, 4x eval concurrency)",
+                default_model_token="DS41F-1214-AD-MXFP4",
             )
             return result
     return None

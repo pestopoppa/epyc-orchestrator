@@ -28,6 +28,7 @@ def receipt():
 
 
 def test_multi_tier_refs(tmp_path, monkeypatch, receipt):
+    monkeypatch.setattr(autopilot, "_T4_BASELINE_DIRS", (tmp_path,))
     path = tmp_path / "override.json"
     path.write_text(json.dumps(receipt))
     monkeypatch.setenv(ENV, str(path))
