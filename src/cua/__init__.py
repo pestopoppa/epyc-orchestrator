@@ -1,5 +1,6 @@
 """Linux CUA sandbox harness (UFH-LINUX-CUA-SANDBOX-HARNESS-1)."""
 
+from src.cua.interax_work_facade import InteraxWorkFacade as InteraxWorkFacade
 from src.cua.linux_sandbox_harness import (
     AtSpiLinuxCuaAdapter,
     CaptchaChallengeRefusedError,
@@ -14,6 +15,7 @@ from src.cua.linux_sandbox_harness import (
 )
 
 __all__ = [
+    "InteraxWorkFacade",
     "AtSpiLinuxCuaAdapter",
     "CaptchaChallengeRefusedError",
     "EphemeralLinuxWorkspaceSpec",
