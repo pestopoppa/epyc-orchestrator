@@ -1,8 +1,8 @@
 # epyc-orchestrator
 
-Hierarchical multi-model orchestration for **local LLM inference** on AMD EPYC (CPU) and AMD Instinct (GPU). Routes tasks across 20 llama-server ports + 3 infrastructure services with automatic escalation, speculative decoding, KV-cache compression, a learned routing classifier, episodic memory, and a continuously-running autonomous-optimization loop (AutoPilot).
+Hierarchical multi-model orchestration for **hybrid local LLM inference** on AMD EPYC (CPU) and AMD Instinct (GPU). Routes tasks across a tiered llama-server fleet plus infrastructure services with automatic escalation, speculative decoding, KV-cache compression, a learned routing classifier, episodic memory, and a continuously-running autonomous-optimization loop (AutoPilot).
 
-Running on a single AMD EPYC 9655 (96C/192T, 1.13 TB DDR5-5600) with one AMD Instinct MI210 (gfx90a) GPU (hardware verified 2026-12-08).
+Running on a single AMD EPYC 9655 (96C/192T, 1.13 TB DDR5-5600) plus AMD Instinct MI210 (gfx90a, 64 GB HBM2e) GPU acceleration (hardware verified 2026-12-08). Live topology: [`docs/generated/current_stack_summary.md`](docs/generated/current_stack_summary.md) and [epyc-root wiki/inference-serving.md](https://github.com/pestopoppa/epyc-root/blob/main/wiki/inference-serving.md).
 
 ---
 
@@ -86,11 +86,11 @@ All servers in this snapshot ran on a single AMD EPYC 9655 via the `production-c
 
 The orchestrator includes an autonomous optimization loop (AutoPilot) that continuously improves prompts, routing, and model configurations through controlled experiments with safety gates.
 
-**513 trials completed** (96.3% trustworthy — 13 historically corrupted by a known chat-template bug, scrubbed). 4 optimizer species, tiered eval tower (T0 = 10 q / 30 s; T1 = 100 q / 5 min; T2 = 500+ q / 30 min), 4D Pareto archive, safety gate with MAD-based statistical noise filtering, atomic experiment journal with planner-trustworthiness gating, full crash-resilience (operator reloads no longer pollute; autopilot SIGKILL is recoverable via WAL-style in-flight marker).
+Live trial counts and status: see epyc-root [`handoffs/active/autopilot-program.md`](https://github.com/pestopoppa/epyc-root/blob/main/handoffs/active/autopilot-program.md) and [`progress/`](https://github.com/pestopoppa/epyc-root/tree/main/progress). 4 optimizer species, tiered eval tower (T0 = 10 q / 30 s; T1 = 100 q / 5 min; T2 = 500+ q / 30 min), 4D Pareto archive, safety gate with MAD-based statistical noise filtering, atomic experiment journal with planner-trustworthiness gating, full crash-resilience (operator reloads no longer pollute; autopilot SIGKILL is recoverable via WAL-style in-flight marker).
 
 ### Diagnostic Plots
 
-The plots committed below are a **2026-04-15 snapshot at trial 192** — captured before the May 2026 stack consolidation and the constrained-creativity / exogenous-restart upgrades. Refreshing them past the latest model swaps is queued under [readme-refresh.md](https://github.com/pestopoppa/epyc-root/blob/main/handoffs/active/readme-refresh.md).
+The plots committed below are a **2026-04-15 snapshot at trial 192** — captured before the May 2026 stack consolidation and the constrained-creativity / exogenous-restart upgrades. They are a historical snapshot and do not reflect later model swaps; for current state see the autopilot-program handoff and `progress/` linked above.
 
 #### Objectives Overview
 ![Objectives Overview](docs/autopilot/objectives_2x2.png)
@@ -157,13 +157,13 @@ Request → FastAPI (:8000) → ChatPipeline → Mode selection
                                             ├── REPL    → Tool loop → Response
                                             └── Delegated → Architect plan → Worker execution
 
-Model stack (NPS4; 1 full + 2 half instances per CPU role — quarters retired):
-  Tier A: frontdoor + architect_general (Qwen3.6-35B-A3B Q8 CPU; Qwen3.8-Flash-Next UD-IQ4_XS, full CPU :8074)
-  Tier B: architect_critic (Qwen3.8-27B Q8 on MI210 :8083; hosts coder_escalation + ingest_long_context)
-  (2026-09-27 ARCHITECT SWAP: the two architect labels swapped over unchanged processes.)
-  Tier C: Workers (gemma-4-26B-A4B MTP ×3 instances), vision (Qwen3-VL-30B on MI210)
-  Tier D: Embedders (6× BGE-large)
-  Speech: whisper.cpp STT :9000 + qwentts TTS :9002, both on MI210 (live 2026-08-02)
+Model stack (SSOT: docs/generated/current_stack_summary.md, orchestration/model_registry.yaml):
+  frontdoor / workers / toolrunner: Qwen4-35B-A3B Q4_K_M + MTP draft (:8070)
+  architect_general: DeepSeek-V4.1-Flash-1214 (MXFP4, :8074)
+  architect_critic / coder_escalation: Qwen3.8-27B Q8_0 + DFlash draft (:8083)
+  vision (worker_vision / vision_escalation): Qwen3-VL-30B-A3B Q4_K_M (:8086)
+  Speech: STT (:9000) + TTS (:9002)
+  Embedders: :8090-8095
 
 Routing: LearnedRoutingClassifier (98.7%, shadow mode) → falls through to MemRL
          → falls through to rule-based difficulty heuristics
