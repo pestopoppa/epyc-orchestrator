@@ -43,8 +43,16 @@ def test_dm_lora_v4_pin_detects_v3_drift():
         aux_only, {"server_mode": {}}, {}, {"models_dir": "/models"}
     )
     argv = commands[8198]
-    adapter = "/models/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v4-r16-f16.gguf"
+    adapter = "/models/lora/KnowLine-4B-Gen5.5-dm-counterfactual-v5-r16-f16.gguf"
     assert drift.launch_options(argv)["--lora"] == adapter
     assert drift.compare_processes({1: argv}, commands) == []
-    v3_argv = [arg.replace("-v4-r16-", "-v3-r16-") for arg in argv]
+    v3_argv = [arg.replace("-v5-r16-", "-v3-r16-") for arg in argv]
     assert [row["flag"] for row in drift.compare_processes({1: v3_argv}, commands)] == ["--lora"]
+
+
+def test_v14_small_ubatch_defaults_are_port_scoped():
+    from scripts.server import stack_drift_check as d
+
+    assert set(d.V14_SMALL_UBATCH_REASONS) == {8102, 8198}
+    argv = ["s", "--port", "8070", "-ngl", "99"]
+    assert d.check_serving_shape_parity(argv, argv)["issues"]

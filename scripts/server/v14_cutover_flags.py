@@ -34,7 +34,12 @@ FRONTDOOR_CDOPD_LORA = "/mnt/raid0/llm/models/lora/cdopd-qwen4-w5-pure-e23-r32-s
 FRONTDOOR_DF2_FT1_W4_DRAFT = (
     "/mnt/raid0/llm/models/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/df2-ft1-w4-scaleup-H-Q8_0.gguf"
 )
-SPECIALIST_27B_MODEL = "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf"
+SPECIALIST_27B_MODEL = (
+    "/mnt/raid0/llm/models/bartowski/orcarouter_Qwen3.8-27B-Uncensored-GGUF/"
+    "orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf"
+)
+MOBIUS_8198_MODEL = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
+MOBIUS_8198_LORA = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
 SPECIALIST_27B_GATESIGHT_MODEL = (
     "/mnt/raid0/llm/models/adapters/gatesight_qwen38_27b/gatesight_qwen38_27b.bin"
@@ -225,6 +230,15 @@ def apply_v14(
     out = list(argv)
     if enabled is None:
         enabled = _env_enabled()
+    if enabled and port == 8198:
+        # Mirror orchestrator_stack._resolve_aux_launch mobius branch (no -b/-ub: n_ubatch=n_ctx=4096).
+        out = _strip(
+            out,
+            ("-m", "--model", "--lora", "--lora-scaled", "--alias", "-c", "--ctx-size",
+             "--ctx-checkpoints", "--checkpoint-min-step", "-b", "--batch-size", "-ub", "--ubatch-size"),
+        )
+        return out + ["-m", MOBIUS_8198_MODEL, "--lora", MOBIUS_8198_LORA,
+                      "--alias", "mobius-1-flash", "-c", "4096"]
     if not enabled or port not in PORT_ROLES:
         return out
     if port == 8074:

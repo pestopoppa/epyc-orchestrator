@@ -341,7 +341,7 @@ def test_8072_draft():
 
 def test_other_ports_untouched():
     a = ["s", "--draft-max", "9"]
-    assert m.apply_v14(a, 8198, enabled=True) == a
+    assert m.apply_v14(a, 8199, enabled=True) == a
 
 
 def test_8083_swap(monkeypatch):
@@ -369,7 +369,7 @@ def test_8083_swap(monkeypatch):
         "--port",
         "8083",
         "-m",
-        "/mnt/raid0/llm/models/Qwen3.8-27B-Q8_0.gguf",
+        m.SPECIALIST_27B_MODEL,
         "-md",
         "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf",
         "--spec-type",
@@ -623,3 +623,11 @@ def test_gatesight_override_and_conflicts(conflict, monkeypatch, tmp_path):
     monkeypatch.setenv(m.GATESIGHT_8083_MODEL_ENV, override)
     env = m.apply_v14_env({**conflict, m.ENABLE_GATESIGHT_8083_ENV: "1"}, 8083, enabled=True)
     assert env.get("LLAMA_GATESIGHT_MODEL") == (None if conflict else override)
+
+
+def test_8198_mobius_projection():
+    a = ["llama-server", "--port", "8198", "-m", "k", "--lora", "l", "-c", "16384", "-b", "2048", "-ub", "2048"]
+    r = m.apply_v14(a, 8198, enabled=True)
+    assert r == ["llama-server", "--port", "8198", "-m", m.MOBIUS_8198_MODEL, "--lora",
+                 m.MOBIUS_8198_LORA, "--alias", "mobius-1-flash", "-c", "4096"]
+    assert m.apply_v14(a, 8198, enabled=False) == a

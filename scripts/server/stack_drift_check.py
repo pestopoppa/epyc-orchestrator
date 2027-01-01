@@ -49,6 +49,11 @@ PREFILL_BUDGET = "--prefill-budget-target-ms"
 SHAPE_FLAGS = ("-b", "-ub", PREFILL_BUDGET)
 DEFAULT_BATCH = "2048"
 DEFAULT_UBATCH = "512"
+# --v14 ports whose live ubatch is intentionally below the GPU minimum (documented, port-scoped).
+V14_SMALL_UBATCH_REASONS = {
+    8102: "LFM2.5-1.2B fast worker on GPU1 runs default -ub 512",
+    8198: "mobius-1-flash auto-sizes n_ubatch=n_ctx=4096; orchestrator_stack strips -ub",
+}
 WATCHED = ("-m", "-md", "--lora", "--cache-ram", *SHAPE_FLAGS)
 PREFILL_ITER = re.compile(
     r"prefill-budget:\s+iter\b.*?\bdecode_rows\s*=\s*(\d+)\b"
@@ -536,7 +541,8 @@ def main(
             report["live_process_count"] = len(processes)
             if not processes and not args.no_live_ok:
                 errors.append("no live llama-server processes")
-            overrides = {int(port): reason for port, reason in args.allow_small_ubatch}
+            overrides = {**(V14_SMALL_UBATCH_REASONS if args.v14 else {})}
+            overrides.update({int(port): reason for port, reason in args.allow_small_ubatch})
             report["argv_drift"] = compare_processes(processes, commands, overrides=overrides)
         for port, batch, ubatch in args.benchmark_shape:
             if port not in commands:
