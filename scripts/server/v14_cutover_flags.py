@@ -394,6 +394,8 @@ def apply_v14(
             "--spec-draft-n-max",
             "7",
         ]
+        out = _strip(out, ("--cache-ram",))
+        out += ["--cache-ram", "0"]
     elif port == 8102:
         out = _strip(out, ("--device", "-dev"))
         out += ["--device", "ROCm0"]

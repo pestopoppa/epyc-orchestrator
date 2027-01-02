@@ -7850,7 +7850,8 @@ server_mode:
     url: http://localhost:8083
     port: 8083
     slots: 4
-    cache_ram: 65536
+    # 0: host-RAM --cache-ram eviction froze :8083 (GDN; p50=4.7s, p95=21.7s, max=124.4s). In-VRAM slot KV prefix cache stays active.
+    cache_ram: 0
     cache_idle_slots: false
     ctx_checkpoints: 32
     serving_shape:

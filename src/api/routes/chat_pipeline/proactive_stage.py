@@ -402,6 +402,21 @@ async def _execute_dispatch_inner(request, routing, primitives, start_time) -> C
     )
 
 
+_DIFF_RE = _re.compile(r"(?m)^(diff --git |@@ -\d|\+\+\+ \S|--- (?:a/|/dev/null))")
+_REVIEW_RE = _re.compile(
+    r"\b(?:(?:code|diff|pr|pull[- ]request|patch)\s+review|review\s+(?:this|the|my)\s+"
+    r"(?:diff|patch|pr|pull request|code|commit)|log\s+(?:forensics|analysis)|"
+    r"(?:traceback|stack\s*trace|incident|root[- ]cause)\s+(?:forensics|analysis)|"
+    r"forensics|audit\s+(?:this|the)\s+(?:diff|patch|code|log))\b",
+    _re.I,
+)
+
+
+def _is_review_or_forensics_prompt(prompt: str) -> bool:
+    """Diff/code/PR review and log/traceback forensics are single-deliverable."""
+    return bool(_DIFF_RE.search(prompt) or _REVIEW_RE.search(prompt))
+
+
 async def _execute_proactive(
     request: ChatRequest,
     routing: RoutingResult,
@@ -456,6 +471,12 @@ async def _execute_proactive(
         _p = request.prompt
         _edge = _p[:600] + "\n" + _p[-600:] + "\n" + _ctx[:600] + "\n" + _ctx[-600:]
         if not has_architect_trigger(_edge):
+            return None
+
+    if _force_role != "proactive_delegation" and _is_review_or_forensics_prompt(
+        f"{request.prompt}\n{_ctx}"
+    ):
+        if not has_architect_trigger(request.prompt):
             return None
 
     complexity, _signals = classify_task_complexity(request.prompt)

@@ -218,7 +218,7 @@ def test_transition_gate_mobius_exact_and_fail_open(monkeypatch):
     from src.typed_decisions import transition_gates as tg
 
     monkeypatch.setenv("ORCHESTRATOR_DM_BACKEND", "mobius_llamacpp")
-    assert tg._fast_worker_gate_defaults() == ("enforce", 0.78)
+    assert tg._fast_worker_gate_defaults() == ("enforce", 0.65)
     assert tg.post_specialist_threshold() == 0.68
     assert tg.post_specialist_temperature() == 1.8171
     sink = []

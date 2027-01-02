@@ -376,6 +376,8 @@ def test_8083_swap(monkeypatch):
         "draft-dflash",
         "--spec-draft-n-max",
         "7",
+        "--cache-ram",
+        "0",
     ]
 
 

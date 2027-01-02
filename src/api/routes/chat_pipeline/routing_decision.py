@@ -755,8 +755,11 @@ def _promote_frontdoor_specialist_route(
     """Promote narrowly identified tasks only to available specialists."""
     if os.environ.get("ORCHESTRATOR_WAVE_AT_SPECIALIST_PROMOTION", "1") == "0":
         return None
-    if "coder_escalation" in live_roles and _is_code_impact_audit_prompt(prompt):
-        return "coder_escalation", "decision_model_pre_routing:code_impact_audit"
+    if _is_code_impact_audit_prompt(prompt):
+        if allow_architect and "architect_general" in live_roles:
+            return "architect_general", "decision_model_pre_routing:code_impact_audit"
+        if "coder_escalation" in live_roles:
+            return "coder_escalation", "decision_model_pre_routing:code_impact_audit"
     if (
         "coder_escalation" in live_roles
         and os.environ.get("ORCHESTRATOR_DEBUG_SPECIALIST_PROMOTION", "0") == "1"
@@ -805,7 +808,7 @@ def _refine_architect_pre_route(
     from src.classifiers.factual_risk import is_closed_book_niche_factual
 
     text = f"{prompt}\n{context}"
-    if _PROOF_RE.search(text):
+    if _PROOF_RE.search(text) or _is_code_impact_audit_prompt(prompt, context):
         return None
     gpu_first = (
         "coder_escalation" in live_roles
@@ -946,7 +949,7 @@ def select_initial_route(
                 log.debug("Live roles unavailable for code-impact audit routing", exc_info=True)
             else:
                 # Only the audit promotion applies to fallback routes.
-                if "coder_escalation" not in live_roles:
+                if "architect_general" not in live_roles and "coder_escalation" not in live_roles:
                     return roles, strategy, skill_context, skill_ids
                 promotion = _promote_frontdoor_specialist_route(
                     request.prompt, request.context or "", live_roles
@@ -1067,8 +1070,10 @@ def select_initial_route(
                     target_role, routing_strategy = refinement
             if target_role == "architect_general":
                 p_arch = _architect_consult_prob(gate_meta)
+                _audit_promoted = routing_strategy.endswith(":code_impact_audit")
                 if not effort_profile.allow_architect_pre_route or (
-                    effort_profile.architect_pre_route_min_prob > 0.0
+                    not _audit_promoted
+                    and effort_profile.architect_pre_route_min_prob > 0.0
                     and p_arch is not None
                     and float(p_arch) < effort_profile.architect_pre_route_min_prob
                 ):
