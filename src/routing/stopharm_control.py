@@ -128,6 +128,20 @@ def resolve_stopharm_override(
         return None
 
 
+def _is_structured_or_tool_payload(payload: Mapping[str, Any]) -> bool:
+    """True when injecting a free-text close_suffix ('</think>\\nFinal Answer:') would corrupt output."""
+    if payload.get("tools") or payload.get("tool_choice") or payload.get("grammar") or payload.get("json_schema"):
+        return True
+    rf = payload.get("response_format")
+    if isinstance(rf, Mapping):
+        rf_type = str(rf.get("type") or "").strip().lower()
+        if rf_type and rf_type != "text":
+            return True
+    elif rf:
+        return True
+    return False
+
+
 def apply_stopharm_to_payload(payload: dict[str, Any], request: Any | None = None) -> dict[str, Any] | None:
     alpha = getattr(request, "stopharm_alpha", None)
     if alpha is None:
@@ -137,6 +151,8 @@ def apply_stopharm_to_payload(payload: dict[str, Any], request: Any | None = Non
     manifest = getattr(request, "stopharm_manifest", None)
     override = resolve_stopharm_override(alpha, manifest_path=manifest, strict=False)
     if override is None:
+        return None
+    if override.get("stopharm_mode") == "enforce" and _is_structured_or_tool_payload(payload):
         return None
     payload.update(override)
     return override

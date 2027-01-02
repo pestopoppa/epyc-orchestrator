@@ -251,3 +251,34 @@ def test_autopilot_apply_and_restore(value, expect):
         pre = config_applicator.capture_reversible_param_preimage({"stopharm.alpha": value})
     if pre.get("status") == "ok":
         assert pre["env"][sc.STOPHARM_ALPHA_ENV] == {"present": True, "value": "shadow"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tools": [{"type": "function", "function": {"name": "get_weather"}}]},
+        {"tool_choice": "required"},
+        {"grammar": 'root ::= "yes" | "no"'},
+        {"json_schema": {"type": "object"}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}},
+        {"response_format": {"type": "json_object"}},
+    ],
+)
+def test_stopharm_enforce_bypassed_for_tools_and_structured_outputs(monkeypatch, extra):
+    monkeypatch.setenv(sc.STOPHARM_ALPHA_ENV, "0.05")
+    monkeypatch.delenv(sc.STOPHARM_MANIFEST_ENV, raising=False)
+    payload = {"messages": [{"role": "user", "content": "hi"}], **extra}
+    assert sc.apply_stopharm_to_payload(payload) is None
+    assert "stopharm_mode" not in payload
+    # Shadow mode remains allowed for passive telemetry
+    monkeypatch.setenv(sc.STOPHARM_ALPHA_ENV, "shadow")
+    assert sc.apply_stopharm_to_payload(payload) == {"stopharm_mode": "shadow"}
+
+
+def test_stopharm_enforce_allowed_for_plain_and_text_response_format(monkeypatch):
+    monkeypatch.setenv(sc.STOPHARM_ALPHA_ENV, "0.02")
+    monkeypatch.delenv(sc.STOPHARM_MANIFEST_ENV, raising=False)
+    payload = {"messages": [{"role": "user", "content": "solve"}], "response_format": {"type": "text"}}
+    out = sc.apply_stopharm_to_payload(payload)
+    assert out == {"stopharm_mode": "enforce", "stopharm_alpha": "0.02"}
+    assert payload["stopharm_mode"] == "enforce"
