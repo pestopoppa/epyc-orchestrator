@@ -791,6 +791,23 @@ def check_supersession(
     return flagged
 
 
+def check_supersession_with_state(
+    new_turn_text: str,
+    segments: list[ConsolidatedSegment],
+    turn_id: int,
+    state: Any,
+) -> tuple[list[ConsolidatedSegment], str]:
+    """check_supersession + deterministic resolved-state snapshot.
+
+    Overwrites in the new turn are folded into ``state`` (a ResolvedState) and the
+    'Resolved Current State' block is returned. RII attention suppression is
+    declined for Interax redirects; only snapshot injection is used.
+    """
+    flagged = check_supersession(new_turn_text, segments, turn_id)
+    state.ingest(new_turn_text, turn_id)
+    return flagged, state.render()
+
+
 def _extract_topic_tags(text: str) -> list[str]:
     """Extract topic tags from segment content for metadata filtering (CF-P3).
 
