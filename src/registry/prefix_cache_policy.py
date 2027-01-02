@@ -259,3 +259,92 @@ def numa_domain_cap_mib(
         raise PrefixCachePolicyError("bad NUMA domain declaration")
     free = domain_total_mib * (1.0 - reserve_fraction) - resident_mib
     return max(0.0, free / tenants)
+
+
+# ---------------------------------------------------------------------------
+# Hybrid-GDN host-RAM stall prevention + live-registry invariants
+# ---------------------------------------------------------------------------
+
+#: Live per-server invariants (orchestration/model_registry.yaml).
+HYBRID_GDN_PORT = 8083
+FRONTDOOR_PORT = 8070
+FRONTDOOR_MAX_CACHE_RAM_MIB = 65536
+TOTAL_CACHE_RAM_BUDGET_MIB = 256 * 1024
+
+
+def enforce_hybrid_gdn_cache_ram(
+    cache_ram_mib: int,
+    *,
+    hybrid_gdn: bool = False,
+    cache_ram_policy: str | None = None,
+    host_ram_stall_unsafe: bool = False,
+    clamp: bool = False,
+) -> int:
+    """Hybrid GDN/DeltaNet servers must run ``--cache-ram 0`` (VRAM slot KV cache only).
+
+    Host-RAM prompt-cache eviction on :8083 (Qwen3.8-27B) caused synchronous stalls
+    (p50=4.7s, p95=21.7s, max=124.4s). Returns the (possibly clamped) value; raises
+    :class:`PrefixCachePolicyError` when ``clamp`` is False and the value is > 0.
+    """
+    if cache_ram_mib < 0:
+        raise PrefixCachePolicyError(f"negative cache_ram_mib: {cache_ram_mib}")
+    if not (hybrid_gdn or cache_ram_policy == "vram_only" or host_ram_stall_unsafe):
+        return cache_ram_mib
+    if cache_ram_mib == 0:
+        return 0
+    if clamp:
+        return 0
+    raise PrefixCachePolicyError(
+        f"hybrid-GDN/vram_only server must have cache_ram_mib == 0 (got {cache_ram_mib}): "
+        "host-RAM prompt cache causes synchronous eviction stalls"
+    )
+
+
+def validate_live_registry_cache_ram(registry_path) -> list[str]:
+    """Check live per-server ``cache_ram`` invariants; return violations (empty = OK)."""
+    from pathlib import Path
+
+    import yaml
+
+    data = yaml.safe_load(Path(registry_path).read_text())
+    servers: list[tuple[str, dict]] = []
+
+    def walk(node, name: str) -> None:
+        if isinstance(node, dict):
+            if "port" in node and "cache_ram" in node:
+                servers.append((name, node))
+            for k, v in node.items():
+                walk(v, str(k))
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, name)
+
+    walk(data, "<root>")
+    violations: list[str] = []
+    total = 0
+    seen: set[tuple[str, object]] = set()
+    for name, cfg in servers:
+        key = (name, cfg["port"])
+        if key in seen:
+            continue
+        seen.add(key)
+        ram = cfg["cache_ram"]
+        port = cfg["port"]
+        if not isinstance(ram, int) or isinstance(ram, bool):
+            violations.append(f"{name}:{port} cache_ram not an int: {ram!r}")
+            continue
+        if ram < 0:
+            violations.append(f"{name}:{port} negative cache_ram {ram}")
+            continue
+        total += ram
+        if port == HYBRID_GDN_PORT and ram != 0:
+            violations.append(f"{name}:{port} hybrid-GDN cache_ram must be 0, got {ram}")
+        if port == FRONTDOOR_PORT and ram > FRONTDOOR_MAX_CACHE_RAM_MIB:
+            violations.append(f"{name}:{port} cache_ram {ram} > {FRONTDOOR_MAX_CACHE_RAM_MIB}")
+    if total > TOTAL_CACHE_RAM_BUDGET_MIB:
+        violations.append(f"total cache_ram {total} MiB > {TOTAL_CACHE_RAM_BUDGET_MIB} MiB")
+    ports = {c["port"] for _, c in servers}
+    for req in (HYBRID_GDN_PORT, FRONTDOOR_PORT):
+        if req not in ports:
+            violations.append(f"no server with port {req} and cache_ram found")
+    return violations

@@ -176,3 +176,58 @@ def test_selection_diagnostics_and_invalid_server():
     assert report["flags"] == ["--cache-ram", "8192"]
     with pytest.raises(PrefixCachePolicyError, match="unknown server"):
         evaluate(master, {"missing": config})
+
+
+# --- hybrid-GDN stall prevention + live registry invariants ---------------------------
+from pathlib import Path  # noqa: E402
+
+import yaml  # noqa: E402
+
+from src.registry.prefix_cache_policy import (  # noqa: E402
+    enforce_hybrid_gdn_cache_ram,
+    validate_live_registry_cache_ram,
+)
+
+_REGISTRY = Path(__file__).resolve().parents[2] / "orchestration" / "model_registry.yaml"
+
+
+def test_hybrid_gdn_rejects_nonzero_cache_ram():
+    for kw in ({"hybrid_gdn": True}, {"cache_ram_policy": "vram_only"}, {"host_ram_stall_unsafe": True}):
+        with pytest.raises(PrefixCachePolicyError):
+            enforce_hybrid_gdn_cache_ram(32768, **kw)
+        assert enforce_hybrid_gdn_cache_ram(0, **kw) == 0
+
+
+def test_hybrid_gdn_clamps_and_non_hybrid_passes_through():
+    assert enforce_hybrid_gdn_cache_ram(32768, hybrid_gdn=True, clamp=True) == 0
+    assert enforce_hybrid_gdn_cache_ram(16384) == 16384
+    with pytest.raises(PrefixCachePolicyError):
+        enforce_hybrid_gdn_cache_ram(-1)
+
+
+def test_live_registry_cache_ram_has_no_violations():
+    assert validate_live_registry_cache_ram(_REGISTRY) == []
+    by_port = {}
+
+    def walk(n):
+        if isinstance(n, dict):
+            if "port" in n and "cache_ram" in n:
+                by_port[n["port"]] = n["cache_ram"]
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+
+    walk(yaml.safe_load(_REGISTRY.read_text()))
+    assert by_port[8083] == 0
+    assert by_port[8070] == 32768
+
+
+def test_validate_flags_bad_registry(tmp_path):
+    p = tmp_path / "r.yaml"
+    p.write_text(
+        "a: {port: 8083, cache_ram: 4096}\nb: {port: 8070, cache_ram: 70000}\nc: {port: 1, cache_ram: -5}\n"
+    )
+    v = validate_live_registry_cache_ram(p)
+    assert len(v) == 3
