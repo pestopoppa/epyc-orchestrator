@@ -264,6 +264,9 @@ ENV_PARAMS.setdefault("delegation", {})["architect_synthesis_min_tokens"] = "ORC
 # v15.0 StopHarm alpha: 0..4 ordinal or off|shadow|0.01|0.02|0.05 (parsed fail-closed by the runtime).
 ENV_PARAMS["stopharm"] = {"alpha": "ORCHESTRATOR_STOPHARM_ALPHA"}
 
+# v7 utility router latency weight (router itself is default-OFF via ORCHESTRATOR_DM_V7_UTILITY_ROUTER).
+ENV_PARAMS["dm_v7"] = {"lambda": "ORCHESTRATOR_DM_V7_LAMBDA"}
+
 _REVIEW_PLANE_SECTION = "delegation"
 _AXA3_POLICY_SECTION = "placement_policy"
 _AP3_ROLE_RESTART_SECTION = "role_restart"

@@ -47,7 +47,7 @@ SPECIALIST_27B_STOPHARM_PROBE = (
 SPECIALIST_27B_STOPHARM_MANIFEST = (
     "/mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_threshold_manifest.json"
 )
-SPECIALIST_27B_STOPHARM_ALPHA = "0.02"
+SPECIALIST_27B_STOPHARM_ALPHA = "0.05"
 SPECIALIST_27B_STOPHARM_MODE = "off"
 SPECIALIST_27B_GATESIGHT_MODEL = (
     "/mnt/raid0/llm/models/adapters/gatesight_qwen38_27b/gatesight_qwen38_27b.bin"

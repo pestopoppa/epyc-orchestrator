@@ -35,6 +35,7 @@ DEFAULT_MOBIUS_DM_URL = "http://127.0.0.1:8198"
 MOBIUS_DECIDE_PATH = "/v1/mobius/decide"
 
 MOBIUS_FLASH_MODEL_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
+MOBIUS_FLASH_LORA_V7_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v7-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V5_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V6_1_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6.1-lora-f16.gguf"
 MOBIUS_FLASH_LORA_V6_RELPATH = "mobius_1_flash/gguf/mobius-1-flash-dm-v6-lora-f16.gguf"
@@ -442,4 +443,14 @@ __all__ = [
     "load_mobius_calibration",
     "mobius_abstention_thresholds",
     "mobius_temperatures",
+    "MOBIUS_FLASH_LORA_V7_RELPATH",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # Lazy re-export (utility_router_v7 imports this module; avoids a cycle).
+    if name in ("MobiusV7Calibration", "load_mobius_v7_calibration"):
+        from src.typed_decisions import utility_router_v7
+
+        return getattr(utility_router_v7, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

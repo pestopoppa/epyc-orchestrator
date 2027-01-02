@@ -35,6 +35,18 @@ from typing import TYPE_CHECKING, Any
 # ``src.typed_decisions.prepared_action`` no longer eagerly loads ``native`` and
 # ``runner``. Names resolve on first attribute access.
 _LAZY_EXPORTS: dict[str, str] = {
+    "MobiusV7Calibration": "src.typed_decisions.utility_router_v7",
+    "LiveHardwareSnapshot": "src.typed_decisions.utility_router_v7",
+    "V7PreRouteDecision": "src.typed_decisions.utility_router_v7",
+    "V7EscalationDecision": "src.typed_decisions.utility_router_v7",
+    "dm_v7_utility_router_enabled": "src.typed_decisions.utility_router_v7",
+    "evaluate_v7_pre_routing": "src.typed_decisions.utility_router_v7",
+    "evaluate_v7_post_frontdoor": "src.typed_decisions.utility_router_v7",
+    "evaluate_v7_post_specialist": "src.typed_decisions.utility_router_v7",
+    "load_mobius_v7_calibration": "src.typed_decisions.utility_router_v7",
+    "select_pre_routing_utility": "src.typed_decisions.utility_router_v7",
+    "predict_live_latency_s": "src.typed_decisions.utility_router_v7",
+    "stopharm_gamma": "src.typed_decisions.utility_router_v7",
     "Decision": "src.typed_decisions.types",
     "DecisionResult": "src.typed_decisions.types",
     "ELEPHANT1_PROFILE": "src.typed_decisions.sidecar_profiles",
@@ -112,6 +124,18 @@ if TYPE_CHECKING:  # pragma: no cover - static analysis only
     from src.typed_decisions.types import QuestionKind
 
 __all__ = [
+    "MobiusV7Calibration",
+    "LiveHardwareSnapshot",
+    "V7PreRouteDecision",
+    "V7EscalationDecision",
+    "dm_v7_utility_router_enabled",
+    "evaluate_v7_pre_routing",
+    "evaluate_v7_post_frontdoor",
+    "evaluate_v7_post_specialist",
+    "load_mobius_v7_calibration",
+    "select_pre_routing_utility",
+    "predict_live_latency_s",
+    "stopharm_gamma",
     "Decision",
     "DecisionResult",
     "ELEPHANT1_PROFILE",

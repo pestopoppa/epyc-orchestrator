@@ -7855,7 +7855,7 @@ server_mode:
     # v15.1 #7 StopHarm-27B (GO with DFlash2 active: alpha=0.05 -44.69% tok, 1.75x wall-clock, 6/6 acc; default-OFF server boot, per-request override via AutoPilot stopharm.alpha).
     stopharm_probe: /mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_predictor.safetensors
     stopharm_manifest: /mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_threshold_manifest.json
-    stopharm_alpha: '0.02'
+    stopharm_alpha: '0.05'
     stopharm_mode: 'off'
     cache_idle_slots: false
     ctx_checkpoints: 32

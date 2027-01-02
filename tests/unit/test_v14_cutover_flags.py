@@ -383,7 +383,7 @@ def test_8083_swap(monkeypatch):
         "--stopharm-manifest",
         m.SPECIALIST_27B_STOPHARM_MANIFEST,
         "--stopharm-alpha",
-        "0.02",
+        "0.05",
         "--stopharm-mode",
         "off",
     ]

@@ -860,6 +860,39 @@ def _refine_architect_pre_route(
     return None
 
 
+
+def _dm_v7_utility_router_enabled() -> bool:
+    from src.typed_decisions.utility_router_v7 import dm_v7_utility_router_enabled
+
+    return dm_v7_utility_router_enabled()
+
+
+def _try_dm_v7_route(request, decision_model_telemetry: dict | None) -> str | None:
+    """Default-OFF v7 utility route over live roles; None -> legacy routing."""
+    try:
+        from src.registry.stack_priors import live_stack_role_ids
+        from src.routing.effort_controller import resolve_effort_profile
+        from src.typed_decisions.utility_router_v7 import DM_V7_ROLES, evaluate_v7_pre_routing
+
+        live = set(live_stack_role_ids())
+        roles = [r for r in DM_V7_ROLES if r in live]
+        if not resolve_effort_profile(getattr(request, "routing_effort", None)).allow_architect_pre_route:
+            roles = [r for r in roles if r != "architect_general"]
+        if not roles:
+            return None
+        decision = evaluate_v7_pre_routing(
+            request.prompt, request.context or "", available_roles=roles
+        )
+    except Exception:
+        log.warning("dm_v7 utility router unavailable; using legacy routing", exc_info=True)
+        return None
+    if decision is None:
+        return None
+    if isinstance(decision_model_telemetry, dict):
+        decision_model_telemetry.update(decision.telemetry())
+    return decision.role
+
+
 def select_initial_route(
     request: ChatRequest,
     state,
@@ -957,6 +990,11 @@ def select_initial_route(
                 if promotion:
                     roles, strategy = [promotion[0]], f"{strategy}:code_impact_audit"
         return roles, strategy, skill_context, skill_ids
+
+    if _dm_v7_utility_router_enabled():
+        v7_route = _try_dm_v7_route(request, decision_model_telemetry)
+        if v7_route is not None:
+            return [v7_route], "dm_v7_utility_router", skill_context, skill_ids
 
     cached_memrl_route = None
     if features().decision_model_pre_routing or pandora_enabled():
