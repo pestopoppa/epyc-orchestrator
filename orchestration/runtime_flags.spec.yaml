@@ -34,13 +34,6 @@
 
 version: 1
 
-# Bucket A1 + A2 (2026-12-08 triage, operator-authorized 2026-12-10/11
-# 2x MI210 v12 rollout) follow src/feature_waves.py through baseline:
-# 23/23 Bucket A1 + 9/10 Bucket A2 enabled (only autopilot_speed_physical_bound
-# held pending v12 speed_ceiling_table refresh).
-# SELECTOR-HARDEN 2026-12-11: repl_embedding_pool + tool_selector promoted
-# through baseline (C3 66/66, B2 89.4%, A_pick 77.3% vs A 48.5%).
-# Other Bucket B/C flags and existing explicit pins are unchanged.
 flags:
   accurate_token_counting: baseline
   agent_file_injection: baseline
@@ -48,6 +41,8 @@ flags:
   approval_gates: baseline
   architect_boundary_sentence: baseline
   architect_delegation: baseline
+  architect_deterministic_tools: baseline
+  architect_typed_delegate_compute: baseline
   architect_untrusted_boundary_sentence: baseline
   atif_tamper_scan: baseline
   autopilot_alert_push: baseline
@@ -97,7 +92,10 @@ flags:
   dcp_colbert_prior_decisions: baseline
   dcp_for_consult: baseline
   dcp_pre_assembly: baseline
-  decision_model_routing_v2: baseline # 30-Day Audit P0.1, production enabled
+  decision_model_pre_routing: baseline
+  decision_model_prefix_cache: baseline
+  decision_model_routing_v2: baseline
+  decoupled_cost_utility: baseline
   deep_research_mode: baseline
   deepconf: baseline
   deferred_tool_results: baseline
@@ -106,7 +104,9 @@ flags:
   deploy_ancestry_guard: baseline
   depth_model_overrides: baseline
   derived_prefill_timeout: baseline
+  det_verifier_cascade: baseline
   direct_concise_lookup: baseline
+  direct_deterministic_tools: baseline
   dispatch_gate_shadow: baseline
   dispatch_plan: baseline
   dispatch_prefix_grouping: baseline
@@ -125,6 +125,7 @@ flags:
   exec_write_flags: baseline
   explicit_giveup_tool: baseline
   explicit_repl_max_tokens_contract: baseline
+  factual_search_fallback: baseline
   final_schema_validation: baseline
   freehand_clamped_shell_timeout: baseline
   freehand_turn_resource_meter: baseline
@@ -147,8 +148,8 @@ flags:
   interwhen_verify_monitor: baseline
   jepa_swm_retrieval: baseline
   judge_commit_first: baseline
-  kv_pool_preemption: baseline
   kpf_exact_agents_bypass: baseline
+  kv_pool_preemption: baseline
   l3_textrow:
     expected: on
     reason: "STACKCHG-OCR-LIGHTON-20261117 (operator-approved 2026-11-17): scripts/server/orchestrator_stack.py env.setdefault ORCHESTRATOR_L3_TEXTROW=1 enables the empty-L3 text-row table fallback. The code default stays off; revert by relaunch/reload with the env =0 or POST /config."
@@ -227,6 +228,7 @@ flags:
   ri25_delegation_record_capture: baseline
   role_aware_compaction: baseline
   routing_classifier: baseline
+  routing_propensity_log: baseline
   rtg_ask_telemetry: baseline
   safeagents_selfprotect: baseline
   sag_citation_and_fts_expand: baseline
@@ -298,18 +300,16 @@ flags:
   tts_it_respell: baseline
   two_level_condensation: baseline
   typed_decisions: baseline
-  decision_model_prefix_cache: baseline
-  decision_model_pre_routing: baseline
   typed_decisions_cpu_sidecar: baseline
   typed_decisions_shadow: baseline
   typed_decisions_tool_args: baseline
   typed_decisions_validate_first: baseline
+  ufh14_c1_stack_policy: baseline
   uncertainty_escalation_signal: baseline
   unified_streaming: baseline
   untrusted_tool_text: baseline
   ure_uncertainty_escalation: baseline
   ure_uncertainty_shadow_log: baseline
-  ufh14_c1_stack_policy: baseline
   usage_root_capture: baseline
   user_modeling: baseline
   v1_chat_routing_parity: baseline
@@ -321,14 +321,14 @@ flags:
   web_fetch_guard: baseline
   web_research_rerank: baseline
   worker_call_budget: baseline
-  worker_fast_escalation_brief: baseline # 30-Day Audit P0.2, production enabled
-  worker_fast_format_rescue: baseline # 30-Day Audit P0.2, production enabled
-  worker_fast_repl_batch: baseline # 30-Day Audit P0.2, production enabled
-  worker_fast_routing: baseline # 30-Day Audit P0.2, production enabled
   worker_fast_deterministic_tools: baseline
+  worker_fast_escalation_brief: baseline
+  worker_fast_format_rescue: baseline
+  worker_fast_repl_batch: baseline
+  worker_fast_routing: baseline
   worker_fast_symbolic_tools: baseline
   worker_fast_tier0_verify: baseline
-  worker_fast_tool_compress: baseline # 30-Day Audit P0.2, production enabled
+  worker_fast_tool_compress: baseline
   worker_task_brief: baseline
 
 # Behaviour-gating keys inside orchestration/autopilot_state.json.

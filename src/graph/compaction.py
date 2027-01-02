@@ -635,7 +635,8 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
         if _get_features().session_compaction_llm_index is True:
             index_head = f"{_resolve_compaction_prompt()}\n\n---\n\n"
             # The cap bounds the WHOLE call input: prompt + separator + context.
-            index_input = _cap_index_input(ctx, to_externalize, len(index_head))
+            index_suffix = '\n\nRespond with JSON: {"index": [<one bullet string per entry>]}.'
+            index_input = _cap_index_input(ctx, to_externalize, len(index_head) + len(index_suffix))
             full_index_prompt = f"{index_head}{neutralise_control_tokens(index_input)}"  # CT-12.3c
             try:
                 typed = _typed_index_enabled()
@@ -648,10 +649,7 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
                 kw: dict[str, Any] = {"fallback_role": Role.WORKER_GENERAL.value}
                 if typed:
                     kw["json_schema"] = COMPACTION_INDEX_SCHEMA
-                    call_prompt = (
-                        full_index_prompt
-                        + '\n\nRespond with JSON: {"index": [<one bullet string per entry>]}.'
-                    )
+                    call_prompt = full_index_prompt + index_suffix
                 else:
                     call_prompt = full_index_prompt
                 try:
@@ -722,7 +720,7 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
             state.context = f"{authority}\n\n{state.context}"
 
         # The turn renderer consumes prompt, not context. Replace the exact previous
-        # context when embedded; otherwise attach the compact recovery block once.
+        # context only when it is embedded in the prompt.
         # Do not mutate REPL globals: externalized source remains available there.
         if isinstance(state.prompt, str):
             from src.prompt_builders.untrusted_data import wrap_untrusted_data_field
@@ -733,8 +731,7 @@ async def _maybe_compact_context(ctx: Any, *, force: bool = False) -> None:
                 state.prompt = state.prompt.replace(previous, compact_data, 1)
             elif old_context in state.prompt:
                 state.prompt = state.prompt.replace(old_context, compact_data, 1)
-            else:
-                state.prompt += "\n\n" + compact_data
+            # Not embedded: TaskState.context is never rendered, so append nothing.
 
         state.compaction_count += 1
         state.last_compaction_turn = state.turns
