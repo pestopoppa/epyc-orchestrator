@@ -1,4 +1,4 @@
-"""Linux CUA sandbox harness (UFH-LINUX-CUA-SANDBOX-HARNESS-1)."""
+"""Computer-use orchestration and sandbox primitives."""
 
 from src.cua.interax_work_facade import InteraxWorkFacade as InteraxWorkFacade
 from src.cua.linux_sandbox_harness import (
@@ -13,8 +13,48 @@ from src.cua.linux_sandbox_harness import (
     validate_cua_tool_call,
     verify_screen_generation,
 )
+from src.cua.rollout_vision_cache import (
+    RolloutVisionCache,
+    VisionFeatures,
+    VisionMode,
+    VisionTiming,
+)
+from src.cua.skycua_supervisor import (
+    AsymmetricSupervisor,
+    CompletionClaim,
+    CompletionVerification,
+    CompletionVerifier,
+    DecisionBoundary,
+    GateDecision,
+    GateReason,
+    GateScores,
+    Handback,
+    LocalPolicy,
+    ReviewKind,
+    SupervisorReview,
+    SupervisorState,
+    gate_scores,
+)
 
 __all__ = [
+    "AsymmetricSupervisor",
+    "CompletionClaim",
+    "CompletionVerification",
+    "CompletionVerifier",
+    "DecisionBoundary",
+    "GateDecision",
+    "GateReason",
+    "GateScores",
+    "Handback",
+    "LocalPolicy",
+    "ReviewKind",
+    "RolloutVisionCache",
+    "SupervisorReview",
+    "SupervisorState",
+    "VisionFeatures",
+    "VisionMode",
+    "VisionTiming",
+    "gate_scores",
     "InteraxWorkFacade",
     "AtSpiLinuxCuaAdapter",
     "CaptchaChallengeRefusedError",
