@@ -27,3 +27,4 @@ __all__ = [
     "validate_hook_request",
     "validate_hook_response",
 ]
+from src.hygiene.cli_canary_telemetry_audit import LocalEgressProxy, audit_profiles  # noqa: F401
