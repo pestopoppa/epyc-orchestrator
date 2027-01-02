@@ -14,6 +14,8 @@ DECISION_MODEL_STRATEGIES = frozenset(
         "decision_model_pre_routing",
         "decision_model_pre_routing:debug_specialist",
         "decision_model_pre_routing:closed_book_factual",
+        "dm_v7_utility_router",
+        "dm_v7_utility_router:dm_fast_worker_gate",
     }
 )
 
@@ -61,7 +63,7 @@ def _is_decision_model_strategy(name: str) -> bool:
     name = str(name)
     while name.startswith("cheap_first:"):
         name = name.split(":", 1)[1]
-    return name in DECISION_MODEL_STRATEGIES
+    return name in DECISION_MODEL_STRATEGIES or name.startswith("dm_v7_utility_router:")
 
 
 def _strategy_counts(payload: Mapping[str, Any]) -> tuple[int, int]:

@@ -10,6 +10,13 @@ from src.registry.slot_declarations import parse_slots_by_instance
 _log = logging.getLogger(__name__)
 
 
+def _fleet_layer_on() -> bool:
+    """WP-12 fleet layer flag (default ON; ORCHESTRATOR_FLEET_LAYER=0 rolls back)."""
+    from src.fleet import fleet_layer_enabled
+
+    return fleet_layer_enabled()
+
+
 def _full_or_gpu_slots(slots_by_shape: Any, server: Any) -> Any:
     sbs = slots_by_shape or {}
     if "full" in sbs:
@@ -231,7 +238,7 @@ class BackendMixin:
                 tuple(sorted(server_urls.items())),
                 num_slots,
                 tuple(sorted(static_chat_completions_roles())),
-                os.environ.get("ORCHESTRATOR_FLEET_LAYER"),
+                _fleet_layer_on(),
                 os.environ.get("ORCHESTRATOR_NATIVE_BATCH_SHARED_ROLES"),
                 tuple(id(o) for o in owners),
             )
@@ -284,14 +291,14 @@ class BackendMixin:
                     sorted(_chat_completion_roles),
                 )
 
-            # WP-12 fleet layer (ORCHESTRATOR_FLEET_LAYER=1, default OFF):
+            # WP-12 fleet layer (ORCHESTRATOR_FLEET_LAYER, default ON; =0 rolls back):
             # roles bound to a registry server_mode fleet share ONE backend
             # per physical fleet instead of N per-role copies. Roles the
             # fleet path handled are skipped by the legacy loop below; any
             # fleet-layer failure falls back to the legacy build (logged
-            # CRITICAL inside). Flag off → empty set, loop untouched.
+            # CRITICAL inside). Flag =0 → empty set, loop untouched.
             fleet_handled: frozenset[str] = frozenset()
-            if os.environ.get("ORCHESTRATOR_FLEET_LAYER") == "1":
+            if _fleet_layer_on():
                 fleet_handled = self._init_fleet_backends(
                     server_urls, num_slots, _chat_completion_roles
                 )
@@ -320,7 +327,7 @@ class BackendMixin:
             #
             # The fleet layer (_init_fleet_backends) already shares one CachingBackend
             # per fleet; this gives the legacy path the same slot-allocation coherence
-            # without requiring ORCHESTRATOR_FLEET_LAYER=1.
+            # independent of ORCHESTRATOR_FLEET_LAYER.
             _routers_by_url: dict[str, Any] = {}
 
             def _router_for(endpoint_url: str) -> Any:

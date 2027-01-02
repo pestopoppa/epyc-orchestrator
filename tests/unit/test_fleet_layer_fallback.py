@@ -15,7 +15,6 @@ fleet build is unavailable. All offline.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -110,7 +109,7 @@ def test_flag_off_fallback_map_unchanged(monkeypatch):
     made a legitimate topology edit (architect_general -> architect_critic after
     the W1 cutover) look like a failure of the flag-off path.
     """
-    monkeypatch.delenv("ORCHESTRATOR_FLEET_LAYER", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_FLEET_LAYER", "0")
     assert _FALLBACK_MAP, "legacy fallback map is empty — test is vacuous"
     for role, targets in _FALLBACK_MAP.items():
         assert get_fallback_roles(role) == list(targets)
@@ -227,7 +226,7 @@ def test_case5_forced_worker_math_fails_fast_zero_churn(
 def test_case5_flag_off_control_shows_legacy_churn(same_fleet_edge, prims, monkeypatch):
     """Flag-off control for the same scenario: the legacy map DOES retry
     worker_general (the churn the fleet layer removes)."""
-    monkeypatch.delenv("ORCHESTRATOR_FLEET_LAYER", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_FLEET_LAYER", "0")
     calls: list[str] = []
 
     def _failing_single(prompt, role, *args, **kwargs):

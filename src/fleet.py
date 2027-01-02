@@ -20,8 +20,9 @@ ESC-8 env-clobber class (``ORCHESTRATOR_STACK_NUMA_MODE=full`` wiring hot roles
 to dead full ports) structurally impossible rather than a setdefault-ordering
 accident (design §2.1).
 
-Everything in this module is inert unless ``ORCHESTRATOR_FLEET_LAYER=1``
-(default off). Flag-off, no production path imports it.
+The fleet layer is default-ON (RULING-20270102-004). Set
+``ORCHESTRATOR_FLEET_LAYER=0`` (or false/no/off) to roll back to the legacy
+per-role path; build/parity failures also fall back to legacy (fail-closed).
 """
 
 from __future__ import annotations
@@ -41,8 +42,11 @@ FLEET_LAYER_ENV = "ORCHESTRATOR_FLEET_LAYER"
 
 
 def fleet_layer_enabled() -> bool:
-    """Live read of the WP-12 rollout flag (default OFF)."""
-    return os.environ.get(FLEET_LAYER_ENV) == "1"
+    """Live read of the WP-12 rollout flag (default ON; explicit 0/false/no/off disables)."""
+    raw = os.environ.get(FLEET_LAYER_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 class FleetBuildError(RuntimeError):

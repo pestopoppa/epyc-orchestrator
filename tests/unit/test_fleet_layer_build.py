@@ -199,9 +199,9 @@ def _build_synthetic(tmp_path, *, ports=None, server_mode=None, numa=None):
 # ── Flag default ─────────────────────────────────────────────────────────────
 
 
-def test_fleet_layer_flag_default_off(monkeypatch):
+def test_fleet_layer_flag_default_on(monkeypatch):
     monkeypatch.delenv(FLEET_LAYER_ENV, raising=False)
-    assert fleet_layer_enabled() is False
+    assert fleet_layer_enabled() is True
     monkeypatch.setenv(FLEET_LAYER_ENV, "1")
     assert fleet_layer_enabled() is True
     monkeypatch.setenv(FLEET_LAYER_ENV, "0")

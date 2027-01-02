@@ -34,7 +34,7 @@ _FLAGS = (
             "Quarter->full reverse KV migration trigger."),
     EnvFlag("ORCHESTRATOR_CONTENTION_BACKFILL", False, None, "src/backends/concurrency_aware.py",
             "Contention backfill (also needs the shape-aware gate)."),
-    EnvFlag("ORCHESTRATOR_FLEET_LAYER", False, True, "src/llm_primitives/backend.py",
+    EnvFlag("ORCHESTRATOR_FLEET_LAYER", True, True, "src/llm_primitives/backend.py",
             "Fleet layer routing for native batches."),
     EnvFlag("ORCHESTRATOR_FRONTDOOR_TRACE", False, None, "src/llm_primitives/inference.py",
             "Frontdoor request tracing."),

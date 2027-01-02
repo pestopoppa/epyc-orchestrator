@@ -413,9 +413,9 @@ def test_case7_solo_prefer_full_keeps_full_at_concurrency_one(monkeypatch, tmp_p
 
 
 def test_flag_off_builds_legacy_per_role_backends(monkeypatch, tmp_path):
-    """With ORCHESTRATOR_FLEET_LAYER unset the builder path is the legacy
+    """With ORCHESTRATOR_FLEET_LAYER=0 the builder path is the legacy
     per-role build: independent backend objects per role, no URL rewrite."""
-    monkeypatch.delenv("ORCHESTRATOR_FLEET_LAYER", raising=False)
+    monkeypatch.setenv("ORCHESTRATOR_FLEET_LAYER", "0")
     # A fleet-state accessor that would blow up if consulted proves the
     # fleet path is never entered flag-off.
     monkeypatch.setattr(

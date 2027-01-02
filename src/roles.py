@@ -621,7 +621,7 @@ _FALLBACK_MAP: dict[Role, list[Role]] = {
 def get_fallback_roles(role: Role | str) -> list[Role]:
     """Get fallback roles for infrastructure failure (NOT task escalation).
 
-    WP-12 (``ORCHESTRATOR_FLEET_LAYER=1``, default off): same-fleet edges are
+    WP-12 (``ORCHESTRATOR_FLEET_LAYER``, default ON; =0 rolls back): same-fleet edges are
     compiled out — a candidate on the failing role's own physical fleet would
     retry the identical backend + identical (already-open) circuit, which is
     the ``forced_role_fallback`` churn class. Fallback is meaningful iff it
@@ -638,10 +638,12 @@ def get_fallback_roles(role: Role | str) -> list[Role]:
         role = Role.from_string(role)
         if role is None:
             return []
-    if os.environ.get("ORCHESTRATOR_FLEET_LAYER") == "1":
+    try:
+        from src.fleet import compiled_fleet_fallback_map, fleet_layer_enabled
+    except Exception:
+        fleet_layer_enabled = None  # type: ignore[assignment]
+    if fleet_layer_enabled is not None and fleet_layer_enabled():
         try:
-            from src.fleet import compiled_fleet_fallback_map
-
             compiled = compiled_fleet_fallback_map()
             if compiled is not None:
                 return list(compiled.get(role, ()))

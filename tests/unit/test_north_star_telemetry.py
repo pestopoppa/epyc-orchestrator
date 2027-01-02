@@ -121,3 +121,19 @@ def test_cheap_first_decision_model_counts_but_rules_does_not():
         }
     )
     assert rows.decision_model_coverage_pct == 50.0
+
+
+def test_dm_cov_counts_dm_v7_utility_router():
+    m = compute_north_star_metrics(
+        {
+            "solved_tasks": 1,
+            "routing_strategies": {
+                "dm_v7_utility_router": 2,
+                "dm_v7_utility_router:dm_fast_worker_gate": 1,
+                "cheap_first:dm_v7_utility_router": 1,
+                "other": 4,
+            },
+        }
+    )
+    assert m.decision_model_decisions == 4
+    assert m.total_orchestration_decisions == 8
