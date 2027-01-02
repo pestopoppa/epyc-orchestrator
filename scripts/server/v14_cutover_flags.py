@@ -39,7 +39,7 @@ SPECIALIST_27B_MODEL = (
     "orcarouter_Qwen3.8-27B-Uncensored-Q8_0.gguf"
 )
 MOBIUS_8198_MODEL = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
-MOBIUS_8198_LORA = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf"
+MOBIUS_8198_LORA = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-dm-v7-lora-f16.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
 SPECIALIST_27B_STOPHARM_PROBE = (
     "/mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_predictor.safetensors"

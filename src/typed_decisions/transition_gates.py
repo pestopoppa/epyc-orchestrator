@@ -437,6 +437,25 @@ def _run_gate(
         )
 
 
+def _v7_gate_result(v7_dec: Any, *, edge: str, mode: str, esc: str, safe: str, t0: float) -> TransitionGateResult:
+    """Map a DM-LoRA v7 utility decision into a TransitionGateResult."""
+    escalate = bool(v7_dec.should_escalate)
+    p_esc = max(0.0, min(1.0, 1.0 - float(v7_dec.p_verdict_correct)))
+    action = "escalate" if escalate else "accept"
+    return TransitionGateResult(
+        edge=edge,
+        mode=mode,
+        decision=esc if escalate else safe,
+        should_escalate=(mode == "enforce" and escalate),
+        p_escalate=p_esc,
+        raw_p_escalate=p_esc,
+        threshold=0.5,
+        temperature=1.0,
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        reason=f"dm_v7:{action}:{(v7_dec.target_role if escalate else '') or 'none'}",
+    )
+
+
 def evaluate_post_frontdoor_gate(
     *,
     request_text: str,
@@ -459,6 +478,15 @@ def evaluate_post_frontdoor_gate(
     mode = post_frontdoor_gate_mode()
     if mode == "off":
         return None
+    from src.typed_decisions.utility_router_v7 import dm_v7_utility_router_enabled, evaluate_v7_post_frontdoor
+
+    if dm_v7_utility_router_enabled():
+        _t0 = time.perf_counter()
+        v7_dec = evaluate_v7_post_frontdoor(prompt=request_text, answer=candidate_answer, client=client)
+        if v7_dec is not None:
+            return _v7_gate_result(
+                v7_dec, edge="post_frontdoor", mode=mode, esc="escalate", safe="accept", t0=_t0
+            )
     state = {
         "request": _head_tail(request_text, 800),
         "candidate_answer": _head_tail(candidate_answer, 400),
@@ -507,6 +535,17 @@ def evaluate_post_specialist_gate(
     mode = post_specialist_gate_mode()
     if mode == "off":
         return None
+    from src.typed_decisions.utility_router_v7 import dm_v7_utility_router_enabled, evaluate_v7_post_specialist
+
+    if dm_v7_utility_router_enabled():
+        _t0 = time.perf_counter()
+        v7_dec = evaluate_v7_post_specialist(
+            prompt=request_text, executing_role=specialist, answer=candidate_answer, client=client
+        )
+        if v7_dec is not None:
+            return _v7_gate_result(
+                v7_dec, edge="post_specialist", mode=mode, esc="reinvestigate", safe="finalize", t0=_t0
+            )
     state = {
         "request": _head_tail(request_text, 800),
         "candidate_answer": _head_tail(candidate_answer, 400),

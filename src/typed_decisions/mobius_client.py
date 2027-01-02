@@ -131,7 +131,7 @@ def resolve_mobius_artifact_paths(
         models_root, MOBIUS_FLASH_MODEL_RELPATH
     )
     lora = str(env.get(ENV_MOBIUS_LORA_PATH, "") or "").strip() or os.path.join(
-        models_root, MOBIUS_FLASH_LORA_V5_RELPATH
+        models_root, MOBIUS_FLASH_LORA_V7_RELPATH
     )
     return model, lora
 

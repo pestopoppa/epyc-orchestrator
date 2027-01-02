@@ -36,7 +36,7 @@ ENV_DM_V7_ESCALATION_MARGIN = "ORCHESTRATOR_DM_V7_ESCALATION_MARGIN"
 DEFAULT_DM_V7_CALIBRATION_PATH = (
     "/mnt/raid0/llm/artifacts/mobius_flash_dmlora_v7/mobius_dm_v7_calibration.json"
 )
-DEFAULT_DM_V7_LAMBDA = 0.002
+DEFAULT_DM_V7_LAMBDA = 0.005
 DM_V7_LAMBDA_BOUNDS = (0.0, 2.0)
 
 DM_V7_ROLES = ("worker_fast", "frontdoor", "coder_escalation", "architect_general")

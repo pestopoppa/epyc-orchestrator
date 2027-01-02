@@ -345,7 +345,7 @@ def test_stack_launch_mobius_and_legacy(monkeypatch):
     svc = svc._replace(argv=(*svc.argv, "--batch-size=512", "--ubatch-size", "256"))
     argv, _, _ = st._resolve_aux_launch(svc)
     assert argv[argv.index("-m") + 1].endswith("mobius-1-flash-BF16.gguf")
-    assert argv[argv.index("--lora") + 1].endswith("mobius-1-flash-dm-v5-lora-f16.gguf")
+    assert argv[argv.index("--lora") + 1].endswith("mobius-1-flash-dm-v7-lora-f16.gguf")
     assert argv.count("-c") == 1 and argv[argv.index("-c") + 1] == "4096"
     for redundant in ("-b", "--batch-size", "-ub", "--ubatch-size"):
         assert redundant not in argv
