@@ -56,6 +56,7 @@ from urllib.parse import urlparse
 
 from src.backends.serving_phases import phase_breakdown
 from src.runtime.git_head import resolve_git_head
+from src.telemetry.wal_sink import emit_if_enabled, wal_telemetry_enabled
 
 try:  # pragma: no cover - fcntl exists on every supported host
     import fcntl
@@ -907,6 +908,9 @@ def write_record(record: dict[str, Any]) -> bool:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         _feed_serving_params(record)
         _bump("recorded")
+        # Mirror only records successfully written to the serving log.
+        if wal_telemetry_enabled():
+            emit_if_enabled("serving_call", record)
         return True
     except Exception as exc:
         _bump("write_failed", exc)
