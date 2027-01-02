@@ -1034,7 +1034,10 @@ class LlamaServerBackend(ModelBackend):
         _f = _features()
         parse_on = bool(getattr(_f, "tool_call_parse_error_retry", False))
         leak_on = bool(getattr(_f, "tool_call_arg_leak_guard", False))
-        if not (parse_on or leak_on):
+        from src.backends import tool_leak_salvage as tls
+
+        salvage_on = tls.enabled()
+        if not (parse_on or leak_on or salvage_on):
             return attempt(request)
 
         import dataclasses
@@ -1058,7 +1061,22 @@ class LlamaServerBackend(ModelBackend):
                 leak = tag.find_call_leak(res.tool_calls)
                 if leak is not None:
                     return ("arg_leak", f"tool={leak[0]} key={leak[1]} marker={leak[2]}")
+            if salvage_on and res is not None:
+                lf = tls.classify_result(res, request)
+                if lf is not None:
+                    tls.record(lf.kind, "detected")
+                    return ("tool_leak", f"{lf.kind}:{lf.detail}")
             return None
+
+        def _salvage(res: InferenceResult) -> InferenceResult:
+            """Zero-roundtrip: a cleanly parsed leaked/buried call becomes a real tool call."""
+            lf = tls.classify_result(res, request)
+            if lf is not None and lf.salvageable:
+                tls.record(lf.kind, "detected")
+                tls.record(lf.kind, "salvaged")
+                logger.info("tool-call salvaged kind=%s role=%s", lf.kind, role_config.name)
+                return tls.apply_salvage(res, lf)
+            return res
 
         first_exc: NativeToolParseLoss | None = None
         result: InferenceResult | None = None
@@ -1066,6 +1084,8 @@ class LlamaServerBackend(ModelBackend):
             result = attempt(request)
         except NativeToolParseLoss as exc:
             first_exc = exc
+        if salvage_on and result is not None:
+            result = _salvage(result)
         first = _trigger(result, first_exc)
         if first is None:
             if first_exc is not None:
@@ -1075,7 +1095,10 @@ class LlamaServerBackend(ModelBackend):
             "tool-call %s role=%s (%s); re-prompting once",
             first[0], role_config.name, first[1][:300],
         )
-        correction = tag.CORRECTION if first[0] == "arg_leak" else tpr.CORRECTION
+        correction = (
+            tag.CORRECTION if first[0] == "arg_leak"
+            else tls.CORRECTION if first[0] == "tool_leak" else tpr.CORRECTION
+        )
         chat_payload = _chat_payload(request)
         if chat_payload is not None:
             retry_payload = dict(chat_payload)
@@ -1090,10 +1113,24 @@ class LlamaServerBackend(ModelBackend):
             )
         try:
             retried = attempt(retry_request)
+            if salvage_on:
+                retried = _salvage(retried)
             second = _trigger(retried, None)
+            extra = tls.max_retries() - 1 if first[0] == "tool_leak" else 0
+            while second is not None and second[0] == "tool_leak" and extra > 0:
+                extra -= 1
+                retried = attempt(retry_request)
+                retried = _salvage(retried)
+                second = _trigger(retried, None)
         except NativeToolParseLoss as exc:
             retried, second = None, _trigger(None, exc) or ("parse_error", f"native_parser_loss:{exc}")
         if second is not None:
+            if second[0] == "tool_leak":
+                tls.record(second[1].split(":", 1)[0], "exhausted")
+                raise tpr.ToolCallParseFailed(
+                    "tool call leak/silent stop persisted after bounded retry (model format error): "
+                    + second[1][:200]
+                )
             metrics.record(role_config.name, second[0], "failed", second[1])
             if second[0] == "arg_leak":
                 raise tag.ToolCallArgLeak(
@@ -1104,7 +1141,10 @@ class LlamaServerBackend(ModelBackend):
                 "tool call parse error persisted after one corrective retry (model format error)"
             )
         if retried is not None and retried.success:
-            metrics.record(role_config.name, first[0], "retried_ok", first[1])
+            if first[0] == "tool_leak":
+                tls.record(first[1].split(":", 1)[0], "retried_ok")
+            else:
+                metrics.record(role_config.name, first[0], "retried_ok", first[1])
         return retried  # type: ignore[return-value]
 
     def _attempt_thinking_exhausted_rescue(

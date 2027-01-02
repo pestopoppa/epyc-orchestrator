@@ -556,6 +556,32 @@ def non_ds41f_reasoning_effort(value: Any, *, role: str | None = None) -> str:
     return "low" if num <= 33 else mid if num <= 66 else "xhigh"
 
 
+ENV_NON_DS41F_EFFORT = "ORCHESTRATOR_NON_DS41F_REASONING_EFFORT"
+
+
+def routine_tool_effort(payload: dict[str, Any], role: str | None) -> str | None:
+    """Default-OFF: 'medium'/'low' for a routine tool-result continuation turn on a non-DS41F role.
+
+    None (leave effort untouched) when the env is empty/off/invalid, for DS41F roles, architect
+    roles, first turns (no prior tool result) and turns without tools.
+    """
+    import os
+
+    want = os.environ.get(ENV_NON_DS41F_EFFORT, "").strip().lower()
+    if want not in ("medium", "low"):
+        return None
+    name = str(role or "")
+    if name in DS41F_ROLES or "architect" in name:
+        return None
+    msgs = payload.get("messages")
+    if not payload.get("tools") or not isinstance(msgs, list) or not msgs:
+        return None
+    last = msgs[-1]
+    if not (isinstance(last, dict) and last.get("role") == "tool"):
+        return None
+    return want
+
+
 def ds41f_reasoning_effort(value: Any) -> str | int:
     """Keep template-valid efforts; fall back to the compact, env-configured integer."""
     if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 100:
@@ -581,6 +607,10 @@ def apply_thinking_controls(payload: dict[str, Any], role: str | None) -> None:
             payload.pop(key, None)
         if budget > 0:
             payload["reasoning_budget_tokens"] = budget
+    if "reasoning_effort" not in controls and "reasoning_effort" not in ctk:
+        routed = routine_tool_effort(payload, role)
+        if routed is not None:
+            ctk["reasoning_effort"] = routed
     if str(role or "") in DS41F_ROLES:
         if "reasoning_effort" in ctk:
             ctk["reasoning_effort"] = ds41f_reasoning_effort(ctk["reasoning_effort"])
