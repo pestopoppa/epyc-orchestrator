@@ -11,6 +11,7 @@ import struct
 import time
 import unicodedata
 import wave
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -143,11 +144,171 @@ def _bind_api(api: C.CDLL) -> None:
 
 
 @dataclass(frozen=True)
+class WordTiming:
+    text: str
+    start_s: float
+    end_s: float
+
+
+def parse_word_timing(word: dict) -> WordTiming | None:
+    """Parse one engine word dict; accepts start/end (s) or start_ms/end_ms. None if untimed."""
+    try:
+        if "start" in word and "end" in word:
+            start, end = float(word["start"]), float(word["end"])
+        elif "start_ms" in word and "end_ms" in word:
+            start, end = float(word["start_ms"]) / 1000, float(word["end_ms"]) / 1000
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= start <= end) or end == float("inf"):
+        return None
+    return WordTiming(str(word.get("text", "")), start, end)
+
+
+def parse_word_timestamps(payload: str | bytes | list) -> tuple[WordTiming, ...]:
+    items = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
+    return tuple(t for w in items if (t := parse_word_timing(w)) is not None)
+
+
+@dataclass(frozen=True)
+class SegmentTiming:
+    text: str
+    start_s: float
+    end_s: float
+    words: tuple[WordTiming, ...]
+
+
+def segment_words(words: tuple[WordTiming, ...], *, gap_s: float = 0.6) -> tuple[SegmentTiming, ...]:
+    """Segment-level timestamps: a silence gap >= gap_s between words starts a new segment."""
+    groups: list[list[WordTiming]] = []
+    for w in words:
+        if groups and w.start_s - groups[-1][-1].end_s < gap_s:
+            groups[-1].append(w)
+        else:
+            groups.append([w])
+    return tuple(
+        SegmentTiming(" ".join(w.text.strip() for w in g if w.text.strip()), g[0].start_s, g[-1].end_s, tuple(g))
+        for g in groups
+    )
+
+
+def paragraph_segments(
+    segments: tuple[SegmentTiming, ...], *, gap_s: float = 1.5
+) -> tuple[str, ...]:
+    """Paragraphing: a longer pause (>= gap_s) between segments starts a new paragraph."""
+    paras: list[list[str]] = []
+    prev: SegmentTiming | None = None
+    for seg in segments:
+        if prev is None or seg.start_s - prev.end_s >= gap_s:
+            paras.append([])
+        paras[-1].append(seg.text)
+        prev = seg
+    return tuple(" ".join(p) for p in paras)
+
+
+@dataclass(frozen=True)
+class LanguageIdResult:
+    language: str
+    confidence: float
+    fallback: bool
+    fallback_reason: str | None = None
+
+
+def resolve_language_id(
+    detected: str | None,
+    confidence: float | None,
+    *,
+    fallback_language: str,
+    min_confidence: float = 0.5,
+) -> LanguageIdResult:
+    """LID with explicit confidence; missing/low-confidence falls back and sets the flag."""
+    if not detected or confidence is None or confidence != confidence:
+        return LanguageIdResult(fallback_language, 0.0, True, "lid_unavailable")
+    confidence = max(0.0, min(1.0, float(confidence)))
+    if confidence < min_confidence:
+        return LanguageIdResult(fallback_language, confidence, True, "low_confidence")
+    return LanguageIdResult(detected, confidence, False)
+
+
+class OnsetLeadInBuffer:
+    """Pre-speech ring: keeps the last lead_in_ms of PCM16 so speech onset is not clipped."""
+
+    def __init__(self, lead_in_ms: int = 300, sample_rate: int = _SAMPLE_RATE) -> None:
+        if lead_in_ms < 0:
+            raise ValueError("lead_in_ms must be >= 0")
+        self._cap = sample_rate * lead_in_ms // 1000 * 2
+        self._ring = bytearray()
+        self._speech = bytearray()
+        self.onset_seen = False
+
+    def push(self, pcm16: bytes, *, is_speech: bool) -> None:
+        if self.onset_seen or is_speech:
+            self.onset_seen = True
+            self._speech += pcm16
+            return
+        self._ring += pcm16
+        if len(self._ring) > self._cap:
+            del self._ring[: len(self._ring) - self._cap]
+            if len(self._ring) % 2:
+                del self._ring[0]
+
+    @property
+    def lead_in(self) -> bytes:
+        return bytes(self._ring) if self.onset_seen else b""
+
+    def take(self) -> bytes:
+        """Lead-in + speech audio for the decoder; resets the buffer."""
+        out = self.lead_in + bytes(self._speech)
+        self._ring.clear()
+        self._speech.clear()
+        self.onset_seen = False
+        return out
+
+
+class HotwordGraphCache:
+    """LRU cache of compiled hotword graphs (default 8 entries) with counters."""
+
+    def __init__(self, max_entries: int = 8) -> None:
+        if type(max_entries) is not int or max_entries < 1:
+            raise ValueError("max_entries must be a positive int")
+        self.max_entries = max_entries
+        self._data: OrderedDict[tuple, object] = OrderedDict()
+        self.hits = self.misses = self.evictions = 0
+
+    @staticmethod
+    def key_for(config: TinyASRHotwordConfig) -> tuple:
+        return (tuple(sorted(p.casefold() for p in config.phrases)), config.boost, config.beam)
+
+    def get_or_build(self, config: TinyASRHotwordConfig, build: Callable[[TinyASRHotwordConfig], object]) -> object:
+        key = self.key_for(config)
+        if key in self._data:
+            self._data.move_to_end(key)
+            self.hits += 1
+            return self._data[key]
+        self.misses += 1
+        graph = build(config)
+        self._data[key] = graph
+        if len(self._data) > self.max_entries:
+            self._data.popitem(last=False)
+            self.evictions += 1
+        return graph
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def stats(self) -> dict[str, int]:
+        return {"hits": self.hits, "misses": self.misses, "evictions": self.evictions,
+                "size": len(self._data), "max_entries": self.max_entries}
+
+
+@dataclass(frozen=True)
 class TinyASRDecodeResult:
     transcript: str
     first_token_latency_ms: float | None
     hotwords_applied: bool = False
     fallback_reason: str | None = None
+    words: tuple[WordTiming, ...] = ()
 
 
 class TinyASRTranscriber:
@@ -241,6 +402,7 @@ class TinyASRTranscriber:
 
     def _decode(self, handle: int, wav: wave.Wave_read, started: float) -> TinyASRDecodeResult:
         words: list[str] = []
+        timings: list[WordTiming] = []
         first_token_latency_ms = None
 
         def drain() -> None:
@@ -254,6 +416,8 @@ class TinyASRTranscriber:
                     if words and not word.get("join", False):
                         words.append(" ")
                     words.append(token)
+                    if (t := parse_word_timing(word)) is not None:
+                        timings.append(t)
 
         remaining = wav.getnframes()
         while remaining:
@@ -269,7 +433,9 @@ class TinyASRTranscriber:
             remaining -= frames
         self._api.tinyasr_file_finish(handle)
         drain()
-        return TinyASRDecodeResult("".join(words).strip(), first_token_latency_ms)
+        return TinyASRDecodeResult(
+            "".join(words).strip(), first_token_latency_ms, words=tuple(timings)
+        )
 
 
 # ---------------------------------------------------------------------------

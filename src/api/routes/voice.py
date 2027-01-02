@@ -27,8 +27,11 @@ from src.api.state import AppState
 from src.api.streaming_bridge import drain_thread_task as _drain_thread_task
 from src.security.control_tokens import neutralise_control_tokens
 from src.session.sqlite_store import SQLiteSessionStore
+from src.voice.interax_voice_contract import DuplexVoiceContract
 
 router = APIRouter()
+_DUPLEX = DuplexVoiceContract()
+__all__ = ["router", "DuplexVoiceContract", "voice_duplex_control", "voice_duplex_telemetry"]
 logger = logging.getLogger(__name__)
 _WHISPER_NO_SPEECH = frozenset({"[blank_audio]", "(silence)", "[sound]"})
 
@@ -575,3 +578,24 @@ async def voice_summary_refresh(
         await lease_guard.__aexit__(None, None, None)
 
     return semantic_state.to_dict()
+
+
+class VoiceDuplexControl(BaseModel):
+    cancel_task_id: str | None = Field(default=None, max_length=256)
+    mutate_task_id: str | None = Field(default=None, max_length=256)
+    patch: dict[str, Any] = Field(default_factory=dict)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+@router.post("/voice/duplex/control")
+async def voice_duplex_control(body: VoiceDuplexControl) -> dict[str, Any]:
+    """Mid-flight cancel/mutate of duplex tasks (idempotent cancel, monotonic revision)."""
+    try:
+        return _DUPLEX.handle_control(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/voice/duplex/telemetry")
+async def voice_duplex_telemetry() -> dict[str, Any]:
+    return _DUPLEX.telemetry()
