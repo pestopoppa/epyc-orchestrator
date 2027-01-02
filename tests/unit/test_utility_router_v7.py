@@ -79,3 +79,17 @@ def test_v7_enabled_env_and_calibration_default(monkeypatch, tmp_path):
 def test_v7_pre_edge_has_eight_heads():
     from src.typed_decisions import utility_router_v7 as u
     assert len([h for h in u.DM_V7_HEADS if h.startswith(u.EDGE_PRE)]) == 8
+
+
+def test_v7_state_builders_bound_long_inputs_while_preserving_prompt_chars():
+    long_prompt = "A" * 50000
+    long_ctx = "B" * 20000
+    long_ans = "C" * 15000
+    pre = v7.build_pre_routing_state(long_prompt, context=long_ctx)
+    assert len(pre) < 4000
+    assert "\"prompt_chars\": 70000" in pre or "\"prompt_chars\":70000" in pre
+    assert "[...]" in pre
+    pf = v7.build_post_frontdoor_state(long_prompt, long_ans)
+    assert len(pf) < 4000 and "[...]" in pf
+    ps = v7.build_post_specialist_state(long_prompt, "coder_escalation", long_ans)
+    assert len(ps) < 4000 and "[...]" in ps

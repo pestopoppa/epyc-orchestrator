@@ -170,6 +170,21 @@ def _compact(state: dict[str, Any]) -> str:
     )
 
 
+_PRE_PROMPT_MAX_CHARS = 2400
+_PRE_CONTEXT_MAX_CHARS = 800
+_POST_PROMPT_MAX_CHARS = 1600
+_POST_ANSWER_MAX_CHARS = 1600
+
+
+def _head_tail(text: str | None, max_chars: int) -> str:
+    s = str(text or "")
+    if len(s) <= max_chars:
+        return s
+    head = (max_chars * 2) // 3
+    tail = max_chars - head - 7
+    return f"{s[:head]}\n[...]\n{s[-tail:]}" if tail > 0 else s[:max_chars]
+
+
 def build_pre_routing_state(
     prompt: str,
     *,
@@ -179,16 +194,32 @@ def build_pre_routing_state(
 ) -> str:
     chars = len(prompt or "") + len(context or "") if prompt_chars is None else int(prompt_chars)
     return _compact(
-        {"prompt": prompt, "context": context or None, "prompt_chars": chars, "tier": tier_hint}
+        {
+            "prompt": _head_tail(prompt, _PRE_PROMPT_MAX_CHARS),
+            "context": _head_tail(context, _PRE_CONTEXT_MAX_CHARS) if context else None,
+            "prompt_chars": chars,
+            "tier": tier_hint,
+        }
     )
 
 
 def build_post_frontdoor_state(prompt: str, answer: str) -> str:
-    return _compact({"prompt": prompt, "answer": answer})
+    return _compact(
+        {
+            "prompt": _head_tail(prompt, _POST_PROMPT_MAX_CHARS),
+            "answer": _head_tail(answer, _POST_ANSWER_MAX_CHARS),
+        }
+    )
 
 
 def build_post_specialist_state(prompt: str, executing_role: str, answer: str) -> str:
-    return _compact({"prompt": prompt, "executing_role": executing_role, "answer": answer})
+    return _compact(
+        {
+            "prompt": _head_tail(prompt, _POST_PROMPT_MAX_CHARS),
+            "executing_role": executing_role,
+            "answer": _head_tail(answer, _POST_ANSWER_MAX_CHARS),
+        }
+    )
 
 
 # ----------------------------------------------------------------- calibration
