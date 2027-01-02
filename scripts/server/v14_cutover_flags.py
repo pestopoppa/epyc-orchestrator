@@ -41,6 +41,14 @@ SPECIALIST_27B_MODEL = (
 MOBIUS_8198_MODEL = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-BF16.gguf"
 MOBIUS_8198_LORA = "/mnt/raid0/llm/models/mobius_1_flash/gguf/mobius-1-flash-dm-v5-lora-f16.gguf"
 SPECIALIST_27B_DRAFT = "/mnt/raid0/llm/models/Qwen3.8-27B-DFlash2-Q8_0.gguf"
+SPECIALIST_27B_STOPHARM_PROBE = (
+    "/mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_predictor.safetensors"
+)
+SPECIALIST_27B_STOPHARM_MANIFEST = (
+    "/mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_threshold_manifest.json"
+)
+SPECIALIST_27B_STOPHARM_ALPHA = "0.02"
+SPECIALIST_27B_STOPHARM_MODE = "off"
 SPECIALIST_27B_GATESIGHT_MODEL = (
     "/mnt/raid0/llm/models/adapters/gatesight_qwen38_27b/gatesight_qwen38_27b.bin"
 )
@@ -373,6 +381,14 @@ def apply_v14(
                 raise V14CutoverError(f"specialist model missing: {SPECIALIST_27B_MODEL!r}")
             if not Path(SPECIALIST_27B_DRAFT).is_file():
                 raise V14CutoverError(f"specialist draft missing: {SPECIALIST_27B_DRAFT!r}")
+            if not Path(SPECIALIST_27B_STOPHARM_PROBE).is_file():
+                raise V14CutoverError(
+                    f"specialist stopharm probe missing: {SPECIALIST_27B_STOPHARM_PROBE!r}"
+                )
+            if not Path(SPECIALIST_27B_STOPHARM_MANIFEST).is_file():
+                raise V14CutoverError(
+                    f"specialist stopharm manifest missing: {SPECIALIST_27B_STOPHARM_MANIFEST!r}"
+                )
         out = _strip(
             out,
             (
@@ -382,6 +398,11 @@ def apply_v14(
                 "--spec-type",
                 "--spec-draft-n-max",
                 "--draft-max",
+                "--cache-ram",
+                "--stopharm-probe",
+                "--stopharm-manifest",
+                "--stopharm-alpha",
+                "--stopharm-mode",
             ),
         )
         out += [
@@ -393,9 +414,17 @@ def apply_v14(
             "draft-dflash",
             "--spec-draft-n-max",
             "7",
+            "--cache-ram",
+            "0",
+            "--stopharm-probe",
+            SPECIALIST_27B_STOPHARM_PROBE,
+            "--stopharm-manifest",
+            SPECIALIST_27B_STOPHARM_MANIFEST,
+            "--stopharm-alpha",
+            SPECIALIST_27B_STOPHARM_ALPHA,
+            "--stopharm-mode",
+            SPECIALIST_27B_STOPHARM_MODE,
         ]
-        out = _strip(out, ("--cache-ram",))
-        out += ["--cache-ram", "0"]
     elif port == 8102:
         out = _strip(out, ("--device", "-dev"))
         out += ["--device", "ROCm0"]

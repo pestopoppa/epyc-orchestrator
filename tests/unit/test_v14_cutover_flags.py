@@ -378,18 +378,27 @@ def test_8083_swap(monkeypatch):
         "7",
         "--cache-ram",
         "0",
+        "--stopharm-probe",
+        m.SPECIALIST_27B_STOPHARM_PROBE,
+        "--stopharm-manifest",
+        m.SPECIALIST_27B_STOPHARM_MANIFEST,
+        "--stopharm-alpha",
+        "0.02",
+        "--stopharm-mode",
+        "off",
     ]
 
 
-@pytest.mark.parametrize("missing", ["model", "draft", None])
+@pytest.mark.parametrize("missing", ["model", "draft", "stopharm_probe", "stopharm_manifest", None])
 def test_8083_verify_paths(monkeypatch, tmp_path, missing):
-    for kind in ("model", "draft"):
-        path = tmp_path / f"{kind}.gguf"
+    for kind in ("model", "draft", "stopharm_probe", "stopharm_manifest"):
+        path = tmp_path / f"{kind}.bin"
         monkeypatch.setattr(m, f"SPECIALIST_27B_{kind.upper()}", str(path))
         if kind != missing:
             path.touch()
     if missing:
-        with pytest.raises(m.V14CutoverError, match=f"specialist {missing} missing"):
+        label = missing.replace("_", " ")
+        with pytest.raises(m.V14CutoverError, match=f"specialist {label} missing"):
             m.apply_v14([], 8083, enabled=True, verify_paths=True)
     else:
         assert m.apply_v14([], 8083, enabled=True, verify_paths=True) == m.apply_v14(
