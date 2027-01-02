@@ -76,8 +76,6 @@ _QDEFS: dict[str, dict[str, tuple[tuple[str, ...], str]]] = {
             )
             for r in DM_V7_ROLES
         },
-        "fast_worker_gate": (_YN, "Should this request be routed to worker_fast?"),
-        "route_tier": (_TIERS, "Which reasoning tier best fits the request's actual work?"),
     },
     EDGE_POST_FD: {
         "verdict_correct": (
@@ -130,7 +128,14 @@ def build_questions(edge: str) -> tuple[Question, ...]:
 
 # ----------------------------------------------------------------- flags
 def dm_v7_utility_router_enabled() -> bool:
-    return os.environ.get(ENV_DM_V7_UTILITY_ROUTER, "0").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get(ENV_DM_V7_UTILITY_ROUTER, "").strip()
+    if raw:
+        return raw.lower() in ("1", "true", "yes", "on")
+    cal = os.environ.get(ENV_DM_V7_CALIBRATION_PATH, "").strip() or DEFAULT_DM_V7_CALIBRATION_PATH
+    try:
+        return Path(cal).is_file()
+    except OSError:
+        return False
 
 
 def _env_float(name: str, default: float) -> float:

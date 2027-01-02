@@ -22,10 +22,12 @@ MEDIANS = {
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
+def _clean_env(monkeypatch, tmp_path):
     for n in (v7.ENV_DM_V7_UTILITY_ROUTER, v7.ENV_DM_V7_CALIBRATION_PATH, v7.ENV_DM_V7_LAMBDA,
               v7.ENV_DM_V7_ESCALATION_MARGIN, "ORCHESTRATOR_STOPHARM_ALPHA"):
         monkeypatch.delenv(n, raising=False)
+    # hermetic: no live calibration => v7 default-off, lambda default 0.002
+    monkeypatch.setenv(v7.ENV_DM_V7_CALIBRATION_PATH, str(tmp_path / "absent_cal.json"))
 
 
 def cal_dict(platt=None, temps=None):
@@ -67,13 +69,11 @@ def pre_results(p_pass, buckets=None):
 
 
 # ------------------------------------------------------------------ contract
-def test_head_contract_17():
-    assert len(v7.DM_V7_HEADS) == 17
-    assert len(v7.build_questions(v7.EDGE_PRE)) == 10
+def test_head_contract_15():
+    assert len(v7.DM_V7_HEADS) == 15
+    assert len(v7.build_questions(v7.EDGE_PRE)) == 8
     assert len(v7.build_questions(v7.EDGE_POST_FD)) == 4
     assert len(v7.build_questions(v7.EDGE_POST_SPEC)) == 3
-    assert v7.head_options("pre_routing_cap_cost.route_tier") == (
-        "simple_worker", "hard_code_math", "architect_consult", "uncertain")
     assert v7.head_options("post_specialist.post_specialist") == ("accept", "reinvestigate")
 
 
@@ -209,7 +209,7 @@ def test_queue_pressure_and_unhealthy_exclusion():
 
 
 def test_lambda_clamped(monkeypatch):
-    assert v7.resolve_dm_v7_lambda() == 0.002
+    assert v7.resolve_dm_v7_lambda() == v7.DEFAULT_DM_V7_LAMBDA
     monkeypatch.setenv(v7.ENV_DM_V7_LAMBDA, "99")
     assert v7.resolve_dm_v7_lambda() == 2.0
     monkeypatch.setenv(v7.ENV_DM_V7_LAMBDA, "-3")
@@ -287,7 +287,7 @@ def test_enabled_single_batched_call_and_fail_closed(monkeypatch, tmp_path):
     calls = []
     d = v7.evaluate_v7_pre_routing("solve", client=fake_client(calls), calibration_path=cp)
     assert d is not None and d.role == "worker_fast"
-    assert len(calls) == 1 and len(calls[0]["questions"]) == 10 and calls[0]["adapted"] is True
+    assert len(calls) == 1 and len(calls[0]["questions"]) == 8 and calls[0]["adapted"] is True
     assert json.loads(calls[0]["state"])["prompt"] == "solve"
     # healthy-role restriction
     d = v7.evaluate_v7_pre_routing("solve", client=fake_client([]), calibration_path=cp,

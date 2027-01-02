@@ -19,6 +19,9 @@ STOPHARM_ENFORCE_ALPHAS = frozenset({"0.01", "0.02", "0.05"})
 STOPHARM_ALPHA_ENV = "ORCHESTRATOR_STOPHARM_ALPHA"
 STOPHARM_MANIFEST_ENV = "ORCHESTRATOR_STOPHARM_MANIFEST"
 
+DEFAULT_STOPHARM_MANIFEST_PATH = "/mnt/raid0/llm/artifacts/stopharm_predictor_27b_v1/stopharm_threshold_manifest.json"
+DEFAULT_STOPHARM_ALPHA = "0.02"
+
 _MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 
@@ -95,12 +98,23 @@ def resolve_stopharm_override(
     strict: bool = False,
 ) -> dict[str, Any] | None:
     if alpha is None:
-        alpha = os.environ.get(STOPHARM_ALPHA_ENV, "off")
+        alpha = os.environ.get(STOPHARM_ALPHA_ENV, "").strip() or None
+    explicit = alpha is not None
+    if manifest_path is None:
+        manifest_path = os.environ.get(STOPHARM_MANIFEST_ENV, "").strip() or None
+    if manifest_path is None and Path(DEFAULT_STOPHARM_MANIFEST_PATH).is_file():
+        manifest_path = DEFAULT_STOPHARM_MANIFEST_PATH
+    if not explicit:
+        try:
+            present = bool(manifest_path) and Path(manifest_path).is_file()
+        except OSError:
+            present = False
+        if not present:
+            return None
+        alpha = DEFAULT_STOPHARM_ALPHA
     a = parse_stopharm_alpha(alpha, strict=strict)
     if a == "off":
         return None
-    if manifest_path is None:
-        manifest_path = os.environ.get(STOPHARM_MANIFEST_ENV, "").strip() or None
     manifest: dict[str, Any] | None = None
     try:
         if manifest_path:
@@ -145,9 +159,7 @@ def _is_structured_or_tool_payload(payload: Mapping[str, Any]) -> bool:
 def apply_stopharm_to_payload(payload: dict[str, Any], request: Any | None = None) -> dict[str, Any] | None:
     alpha = getattr(request, "stopharm_alpha", None)
     if alpha is None:
-        alpha = os.environ.get(STOPHARM_ALPHA_ENV)
-    if alpha is None:
-        return None
+        alpha = os.environ.get(STOPHARM_ALPHA_ENV, "").strip() or None
     manifest = getattr(request, "stopharm_manifest", None)
     override = resolve_stopharm_override(alpha, manifest_path=manifest, strict=False)
     if override is None:

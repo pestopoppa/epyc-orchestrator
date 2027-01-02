@@ -1504,6 +1504,30 @@ def _live_api_env(keys: "list[str] | tuple[str, ...]") -> dict[str, str | None] 
         return None
 
 
+_GO_ENV_PREFIXES = ("ORCHESTRATOR_DM_V7_", "ORCHESTRATOR_STOPHARM_")
+
+
+def _live_api_go_env() -> dict[str, str]:
+    """Live API env keys for promoted GO features, preserved across reloads."""
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", r"uvicorn src\.api:app"],
+            capture_output=True, text=True, timeout=5,
+        )
+        pids = [p for p in result.stdout.split() if p.strip().isdigit()]
+        if not pids:
+            return {}
+        raw = Path(f"/proc/{pids[0]}/environ").read_bytes()
+        out: dict[str, str] = {}
+        for pair in raw.decode("utf-8", errors="ignore").split("\0"):
+            k, sep, v = pair.partition("=")
+            if sep and k.startswith(_GO_ENV_PREFIXES):
+                out[k] = v
+        return out
+    except Exception:
+        return {}
+
+
 class EnvRestartApplicator:
     """Apply env-backed params by staging env vars and optionally reloading API."""
 
@@ -3363,6 +3387,8 @@ def _reload_api_via_stack(
 
     env = os.environ.copy()
     env["AUTOPILOT_AUTHORIZED_RELOAD"] = "1"
+    for key, val in _live_api_go_env().items():
+        env.setdefault(key, val)
     for key in env_unset or []:
         env.pop(key, None)
     if env_overrides:

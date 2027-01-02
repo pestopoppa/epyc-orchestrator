@@ -60,3 +60,22 @@ def test_fallback_when_v7_returns_none(monkeypatch):
     assert tg.evaluate_post_frontdoor_gate(request_text="q", candidate_answer="a") == "legacy"
     assert tg.evaluate_post_specialist_gate(request_text="q", candidate_answer="a") == "legacy"
     assert called == ["post_frontdoor", "post_specialist"]
+
+
+def test_v7_enabled_env_and_calibration_default(monkeypatch, tmp_path):
+    from src.typed_decisions import utility_router_v7 as u
+    cal = tmp_path / "cal.json"
+    monkeypatch.setenv(u.ENV_DM_V7_CALIBRATION_PATH, str(cal))
+    monkeypatch.delenv(u.ENV_DM_V7_UTILITY_ROUTER, raising=False)
+    assert u.dm_v7_utility_router_enabled() is False
+    cal.write_text("{}")
+    assert u.dm_v7_utility_router_enabled() is True
+    monkeypatch.setenv(u.ENV_DM_V7_UTILITY_ROUTER, "0")
+    assert u.dm_v7_utility_router_enabled() is False
+    monkeypatch.setenv(u.ENV_DM_V7_UTILITY_ROUTER, "on")
+    assert u.dm_v7_utility_router_enabled() is True
+
+
+def test_v7_pre_edge_has_eight_heads():
+    from src.typed_decisions import utility_router_v7 as u
+    assert len([h for h in u.DM_V7_HEADS if h.startswith(u.EDGE_PRE)]) == 8

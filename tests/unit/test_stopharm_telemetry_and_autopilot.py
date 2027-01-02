@@ -23,7 +23,8 @@ config_applicator = importlib.import_module("scripts.autopilot.config_applicator
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
+def _clean_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(sc, "DEFAULT_STOPHARM_MANIFEST_PATH", str(tmp_path / "absent_default.json"))
     monkeypatch.delenv(sc.STOPHARM_ALPHA_ENV, raising=False)
     monkeypatch.delenv(sc.STOPHARM_MANIFEST_ENV, raising=False)
 
@@ -282,3 +283,34 @@ def test_stopharm_enforce_allowed_for_plain_and_text_response_format(monkeypatch
     out = sc.apply_stopharm_to_payload(payload)
     assert out == {"stopharm_mode": "enforce", "stopharm_alpha": "0.02"}
     assert payload["stopharm_mode"] == "enforce"
+
+
+def test_default_manifest_auto_enables_alpha_002(monkeypatch, tmp_path):
+    m = _manifest(tmp_path / "default.json")
+    monkeypatch.setattr(sc, "DEFAULT_STOPHARM_MANIFEST_PATH", str(m))
+    out = sc.resolve_stopharm_override()
+    assert out["stopharm_mode"] == "enforce" and out["stopharm_alpha"] == "0.02"
+    for off in ("off", "0"):
+        monkeypatch.setenv(sc.STOPHARM_ALPHA_ENV, off)
+        assert sc.resolve_stopharm_override() is None
+    monkeypatch.setenv(sc.STOPHARM_ALPHA_ENV, "shadow")
+    assert sc.resolve_stopharm_override() == {"stopharm_mode": "shadow"}
+
+
+def test_no_manifest_no_alpha_fails_closed():
+    assert sc.resolve_stopharm_override() is None
+
+
+def test_reload_preserves_go_env(monkeypatch):
+    monkeypatch.setattr(
+        config_applicator, "_live_api_go_env",
+        lambda: {"ORCHESTRATOR_DM_V7_UTILITY_ROUTER": "1", "ORCHESTRATOR_STOPHARM_ALPHA": "0.02"},
+    )
+    monkeypatch.setenv("ORCHESTRATOR_STOPHARM_ALPHA", "off")
+    seen = {}
+    monkeypatch.setattr(config_applicator.subprocess, "run", lambda *a, **k: seen.update(k) or None)
+    monkeypatch.setattr(config_applicator, "health_check", lambda url: True)
+    monkeypatch.setattr(config_applicator.time, "sleep", lambda s: None)
+    config_applicator._reload_api_via_stack({"ORCHESTRATOR_DM_V7_UTILITY_ROUTER": "0"}, "http://x")
+    assert seen["env"]["ORCHESTRATOR_DM_V7_UTILITY_ROUTER"] == "0"
+    assert seen["env"]["ORCHESTRATOR_STOPHARM_ALPHA"] == "off"

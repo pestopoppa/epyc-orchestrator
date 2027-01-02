@@ -290,7 +290,7 @@ class MobiusDecisionClient:
     def __init__(
         self,
         base_url: str | None = None,
-        timeout_s: float = 5.0,
+        timeout_s: float = 12.0,
         http_post: Callable[..., Any] | None = None,
     ) -> None:
         self.base_url = (base_url or resolve_mobius_dm_url()).rstrip("/")
