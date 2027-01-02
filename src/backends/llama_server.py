@@ -28,7 +28,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterator
 
 import httpx
 
@@ -43,6 +43,11 @@ from src.backends.llama_wire import (
     request_timeout,
     sanitize_json_schema_for_llama_gbnf,
     stream_read_timeout_result,
+)
+from src.backends.llama_wire.results import (
+    GrammarRejection,
+    ReasoningEffortRejection,
+    raise_deterministic_rejection,
 )
 from src.backends.native_tool_parse import NativeToolParseLoss, detect_loss
 from src.backends.grammar_guard import reject_unsafe_grammar
@@ -65,6 +70,42 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _kv_caller = ContextVar("kv_preemption_caller", default=None)
+_chat_reasoning = ContextVar[tuple[str | None, bool | None] | None](
+    "llama_chat_reasoning", default=None
+)
+
+
+@contextmanager
+def chat_reasoning_scope(
+    *, reasoning_effort: str | None, enable_thinking: bool | None
+) -> Iterator[None]:
+    """Carry ingress controls through the OpenAI pipeline and its worker thread."""
+    token = _chat_reasoning.set((reasoning_effort, enable_thinking))
+    try:
+        yield
+    finally:
+        _chat_reasoning.reset(token)
+
+
+def _apply_chat_reasoning(payload: dict[str, Any]) -> None:
+    controls = _chat_reasoning.get()
+    if controls is None or controls == (None, None):
+        return
+    effort, enable_thinking = controls
+    ctk = dict(payload.get("chat_template_kwargs") or {})
+    if effort is not None:
+        # Forward the exact effort so the serving template can validate it.
+        payload["reasoning_effort"] = effort
+        if effort == "none":
+            ctk.pop("reasoning_effort", None)
+            # Older servers only read the template switch.
+            if enable_thinking is None:
+                enable_thinking = False
+        else:
+            ctk["reasoning_effort"] = effort
+    if enable_thinking is not None:
+        ctk["enable_thinking"] = enable_thinking
+    payload["chat_template_kwargs"] = ctk
 
 
 # Logit probe output file (append-only JSONL)
@@ -345,7 +386,7 @@ def _response_text(response: Any) -> str:
 
 
 def _overflow_from_error_response(response: Any) -> ContextOverflowInfo | None:
-    """Classify an HTTP >= 400 llama-server response as a context overflow.
+    """Raise deterministic HTTP rejections, or classify a context overflow.
 
     Streaming responses have an unread body; read it first (bounded: the server
     sends a small JSON error object, server-context.cpp:4362-4365).
@@ -360,7 +401,9 @@ def _overflow_from_error_response(response: Any) -> ContextOverflowInfo | None:
         response.read()
     except Exception:
         pass
-    return classify_error_body(_response_text(response), status)
+    body = _response_text(response)
+    raise_deterministic_rejection(body, status=status)
+    return classify_error_body(body, status)
 
 
 def _context_overflow_result(
@@ -798,6 +841,8 @@ class LlamaServerBackend(ModelBackend):
                 return _context_overflow_result(role_config, overflow, time.time() - start_time)
             response.raise_for_status()
             result_data = response.json()
+            if isinstance(result_data, dict) and "error" in result_data:
+                raise_deterministic_rejection(result_data)
 
             elapsed = time.time() - start_time
 
@@ -1164,6 +1209,7 @@ class LlamaServerBackend(ModelBackend):
             os.environ.get("ORCHESTRATOR_THINKING_EXHAUSTED_SAME_ROLE_RESCUE", "1") == "0"
             or not reasoning_text.strip()
             or getattr(self._thinking_rescue_state, "active", False)
+            or any(key in payload for key in ("grammar", "json_schema", "response_format"))
         ):
             return None
         rescue_start = time.perf_counter()
@@ -1279,6 +1325,7 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        _apply_chat_reasoning(payload)
         if self._gatesight_port:
             gatesight_compact.compact_before_request(
                 self.config.base_url, payload.get("id_slot"), self.client
@@ -1312,6 +1359,8 @@ class LlamaServerBackend(ModelBackend):
                 return _context_overflow_result(role_config, overflow, time.time() - start_time)
             response.raise_for_status()
             data = response.json()
+            if isinstance(data, dict) and "error" in data:
+                raise_deterministic_rejection(data)
             verbose = data.pop("__verbose", None)
             raw_generation = verbose.get("content") if isinstance(verbose, dict) else None
             del verbose
@@ -1492,7 +1541,7 @@ class LlamaServerBackend(ModelBackend):
                     data, role_config.name, "/v1/chat/completions"
                 ),
             )
-        except NativeToolParseLoss:
+        except (NativeToolParseLoss, GrammarRejection, ReasoningEffortRejection):
             raise
         except httpx.HTTPStatusError as e:
             elapsed = time.time() - start_time
@@ -1660,6 +1709,7 @@ class LlamaServerBackend(ModelBackend):
                         # (server-context.cpp:4540-4550) — e.g. every in-flight
                         # request when a unified KV pool runs dry. Ignoring it
                         # used to return the partial text (or "") as a success.
+                        raise_deterministic_rejection(data)
                         overflow = classify_error_payload(data)
                         if overflow is not None:
                             return _context_overflow_result(
@@ -2089,6 +2139,7 @@ class LlamaServerBackend(ModelBackend):
             apply_pinned_slot_fn=_apply_pinned_slot,
             chat_template_kwargs_fn=_chat_template_kwargs,
         )
+        _apply_chat_reasoning(payload)
         if self._gatesight_port:
             gatesight_compact.compact_before_request(
                 self.config.base_url, payload.get("id_slot"), self.client
@@ -2150,6 +2201,7 @@ class LlamaServerBackend(ModelBackend):
                                 evt = _json.loads(data)
                                 if isinstance(evt, dict) and "error" in evt:
                                     # In-band stream error (server-context.cpp:4540-4550).
+                                    raise_deterministic_rejection(evt)
                                     overflow = classify_error_payload(evt)
                                     if overflow is not None:
                                         return _context_overflow_result(
@@ -2460,6 +2512,8 @@ class LlamaServerBackend(ModelBackend):
             return http_status_failure(
                 role_config.name, "chat_completions stream", e.response, elapsed, _response_text
             )
+        except (GrammarRejection, ReasoningEffortRejection):
+            raise
         except Exception as e:
             elapsed = time.time() - start_time
             if not _is_transport_error(e):

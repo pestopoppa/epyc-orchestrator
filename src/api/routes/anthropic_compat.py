@@ -15,18 +15,21 @@ import os
 import uuid
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.api.dependencies import dep_app_state
 from src.api.models.openai import OpenAIChatRequest
 from src.api.routes import openai_compat
 from src.api.state import AppState
+from src.backends.llama_server import chat_reasoning_scope
+from src.backends.llama_wire.results import ReasoningEffortRejection
 
 router = APIRouter()
 
 ENABLED_ENV = "ORCHESTRATOR_ANTHROPIC_INGRESS_ENABLED"
 _STOP_MAP = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 # Audit sink: callable(AuditRecord) -> None. When set, persistence failure fails closed (503).
 _audit_persist: Callable[[Any], None] | None = None
@@ -279,6 +282,32 @@ def _stream_events(resp: dict[str, Any]):
     yield _sse("message_stop", {"type": "message_stop"})
 
 
+def _thinking_options(body: dict[str, Any]) -> tuple[str | None, bool | None]:
+    output_config = body.get("output_config")
+    effort = None
+    if output_config is not None:
+        if not isinstance(output_config, dict):
+            raise _IngressError(400, "output_config must be an object")
+        if "effort" in output_config:
+            effort = output_config["effort"]
+            if effort not in _EFFORT_LEVELS:
+                supported = ", ".join(_EFFORT_LEVELS)
+                raise _IngressError(400, f"output_config.effort must be one of {supported}")
+
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "disabled":
+        effort = "none"
+
+    template_kwargs = body.get("chat_template_kwargs")
+    source = body
+    if isinstance(template_kwargs, dict) and "enable_thinking" in template_kwargs:
+        source = template_kwargs
+    enable_thinking = source.get("enable_thinking")
+    if "enable_thinking" in source and not isinstance(enable_thinking, bool):
+        raise _IngressError(400, "enable_thinking must be a boolean")
+    return effort, enable_thinking
+
+
 def _build_request(body: dict[str, Any]) -> tuple[OpenAIChatRequest, str | None]:
     if not body.get("model") or not isinstance(body.get("messages"), list) or not body.get("max_tokens"):
         raise _IngressError(400, "model, messages and max_tokens are required")
@@ -325,12 +354,21 @@ async def anthropic_messages(http_request: Request, state: AppState = Depends(de
         body = await http_request.json()
         if not isinstance(body, dict):
             raise _IngressError(400, "body must be a JSON object")
+        effort, enable_thinking = _thinking_options(body)
         req, strict = _build_request(body)
     except (_IngressError, ValueError) as exc:
         if isinstance(exc, _IngressError):
             return _err(exc.status, exc.message)
         return _err(400, f"invalid request: {exc}")
-    result = await openai_compat.openai_chat_completions(req, http_request, state)
+    try:
+        with chat_reasoning_scope(reasoning_effort=effort, enable_thinking=enable_thinking):
+            result = await openai_compat.openai_chat_completions(req, http_request, state)
+    except ReasoningEffortRejection as exc:
+        return _err(400, str(exc))
+    except HTTPException as exc:
+        if isinstance(exc.__cause__, ReasoningEffortRejection):
+            return _err(400, str(exc.__cause__))
+        raise
     if isinstance(result, JSONResponse) or not hasattr(result, "choices"):
         return result
     try:
