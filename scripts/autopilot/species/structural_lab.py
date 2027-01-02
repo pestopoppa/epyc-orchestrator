@@ -100,6 +100,32 @@ def _inspect_leading_autopilot_commits(repo_root: Path) -> tuple[str, set[str]]:
     return base, touched
 
 
+def _reconcile_restored_git_files(repo_root: Path, rels: list[str], cp_name: str) -> list[str]:
+    """Commit only restored tracked files that differ from HEAD; never raises."""
+    try:
+        d = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", "HEAD", "--", *rels],
+            capture_output=True, text=True, timeout=20,
+        )
+        changed = [f for f in d.stdout.splitlines() if f.strip()] if d.returncode == 0 else []
+        if not changed:
+            return []
+        c = subprocess.run(
+            ["git", "-C", str(repo_root), "-c", "user.name=autopilot",
+             "-c", "user.email=autopilot@local", "commit", "--only",
+             "-m", f"autopilot: rollback {cp_name} (reconcile restored files)",
+             "--", *changed],
+            capture_output=True, text=True, timeout=30,
+        )
+        if c.returncode != 0:
+            log.warning("rollback git reconcile failed: %s", (c.stderr or c.stdout).strip()[:300])
+            return []
+        return changed
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("rollback git reconcile error: %s", exc)
+        return []
+
+
 def _current_git_head_sha() -> str:
     """Return ORCH_ROOT's git HEAD sha, or "" (fail-open) if unavailable."""
     try:
@@ -334,6 +360,14 @@ class StructuralLab:
         if stale_git_checkpoint and cp_sha and cp_sha == human_base_sha:
             # Only dominated autopilot prompt/config commits sit above the checkpoint base.
             stale_git_checkpoint = False
+        reverted_tracked_rels: set[str] = set()
+
+        def _track(path: Path) -> None:
+            try:
+                reverted_tracked_rels.add(path.resolve().relative_to(ORCH_ROOT.resolve()).as_posix())
+            except (ValueError, OSError):
+                pass
+
         if stale_git_checkpoint and autopilot_touched:
             for rel in sorted(autopilot_touched):
                 if rel != "orchestration/classifier_config.yaml" and not restore_prompts:
@@ -348,6 +382,7 @@ class StructuralLab:
                 if r.returncode != 0:
                     continue
                 (ORCH_ROOT / rel).write_bytes(r.stdout)
+                reverted_tracked_rels.add(rel)
                 restored.append(f"{rel}:reverted_autopilot_to_{human_base_sha[:8]}")
         if stale_git_checkpoint:
             log.warning(
@@ -363,6 +398,9 @@ class StructuralLab:
                 skipped_git_files.append("prompts/:skipped_stale_git")
             else:
                 shutil.copytree(prompts_cp, PROMPTS_DIR, dirs_exist_ok=True)
+                for f in prompts_cp.rglob("*"):
+                    if f.is_file():
+                        _track(PROMPTS_DIR / f.relative_to(prompts_cp))
                 restored.append("prompts/")
 
         # Restore classifier config
@@ -372,7 +410,14 @@ class StructuralLab:
                 skipped_git_files.append("classifier_config.yaml:skipped_stale_git")
             else:
                 shutil.copy2(cc, CLASSIFIER_CONFIG)
+                _track(CLASSIFIER_CONFIG)
                 restored.append("classifier_config.yaml")
+
+        git_reconciled: list[str] = []
+        if cur_sha and reverted_tracked_rels:
+            git_reconciled = _reconcile_restored_git_files(
+                ORCH_ROOT, sorted(reverted_tracked_rels), checkpoint_path.name
+            )
 
         # Restore or clear planner memory explicitly. Older checkpoints did not
         # carry these artifacts; clearing is safer than keeping post-checkpoint
@@ -411,6 +456,8 @@ class StructuralLab:
 
         log.info("Restored %d files from %s", len(restored), checkpoint_path.name)
         result: dict[str, Any] = {"status": "ok", "restored": restored, "from": str(checkpoint_path)}
+        if git_reconciled:
+            result["git_reconciled"] = git_reconciled
         if skipped_git_files:
             result["skipped_git_files"] = skipped_git_files
         if skipped_live_state:
